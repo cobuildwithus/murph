@@ -105,7 +105,83 @@ const hostedWebPrismaPredeployHistoricalMigrationIds = new Set([
   "20260707180000_hosted_vault_share_projection_scopes",
 ]);
 
+// These cutovers depend on completed operational prerequisites and the exact reviewed SQL.
+const hostedWebPrismaCutoverDigests = new Map([
+  // Old Web game routes are unavailable until the replacement deploy is live.
+  ["20261102230000_game_seat_storage", "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff"],
+  // All readable domain roots have been rotated before this constraint is installed.
+  ["20261204000000_hosted_domain_root_authority_ml_dsa_65_only", "57018d60430bf5728f7a240eca59932295bdc9b1918781f0c9201226576657a1"],
+]);
+
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
+  [
+    "20261206160000_health_commitment_ends_on",
+    // The partial index keeps one open-ended goal per idea. Old Web writes a null end, so its starts stay unique.
+    new Set(["DROP INDEX"]),
+  ],
+  [
+    "20261203220000_hosted_domain_root_authority_ml_dsa_65",
+    // The replacement accepts every existing P-256 envelope and adds ML-DSA-65.
+    new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
+    "20261130040000_game_everyone_photo_hidden",
+    // Earlier writers omit the flag, so every profile keeps its photo on Everyone.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
+    "20261129230000_health_activity_kind_ride_hike",
+    // Only widens the activity-kind cache to ride and hike; old rows and writers remain valid.
+    // Replace atomically with NOT VALID, then validate without the metadata lock.
+    new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
+    "20261126140000_health_post_game_scope",
+    // The health_post table is tiny before launch, and this deploy rebuilds its feed index.
+    new Set(["DROP INDEX"]),
+  ],
+  [
+    "20261126120000_health_post_card_keys",
+    // Earlier writers omit the keys and receive the same empty list as existing posts.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
+    "20261126060000_game_area_art_claims",
+    // Zero released claims preserves existing fences. The status check only widens.
+    new Set(["ADD COLUMN NOT NULL", "ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
+    "20261119213000_game_place_art_story",
+    // Only widens place art kinds to stories; old rows and writers remain valid.
+    // Replace atomically with NOT VALID, then validate without the metadata lock.
+    new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
+    "20261116210000_game_profile_not_for_me",
+    // A constant empty-array default preserves existing rows and old writers.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
+    "20261115190000_linq_group_risk_ledger",
+    // Widens leave reasons atomically; zero attempts and nullable status preserve
+    // every old marker and insert. New-table constraints have no legacy writers.
+    new Set(["ADD COLUMN NOT NULL", "ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
+    "20261112080000_linq_group_leave_assistant_reason",
+    // Only widens the existing bounded reasons; old rows and writers remain valid.
+    // Replace atomically with NOT VALID, then validate without the metadata lock.
+    new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
+    "20261107010000_game_reminder_every_day",
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
+    "20261106220000_game_reminders",
+    // Constant defaults preserve existing rows and old writers.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
   [
     "20261102120000_hosted_cold_ingest_media",
     // Widens media_kind with integration-ingest and adds a check that only
@@ -258,6 +334,11 @@ const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
     new Set(["ADD CONSTRAINT CHECK", "ALTER COLUMN SET NOT NULL"]),
   ],
   [
+    "20261125120000_clinical_record_message_mode",
+    // Both new member columns have constant defaults for every existing writer.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
     "20260922170000_hosted_sponsorship_topup_margin",
     // A strict expansion from the historical $5 grant to $4 or $5 grants.
     // Preserve old writers and frozen purchases before deploying the new catalog.
@@ -289,6 +370,80 @@ const gameV1CompatibleStatements = new Set([
   'ALTER TABLE "game_entry" DROP CONSTRAINT "game_entry_attempt_check"',
   `ALTER TABLE "game_entry" ADD CONSTRAINT "game_entry_attempt_check" CHECK ("kind" IN ('photo', 'heart_rate', 'words', 'route', 'reps', 'excuse') AND "attempt" BETWEEN 0 AND 2 AND ("attempt" = 0) = ("kind" = 'excuse')) NOT VALID`,
 ]);
+
+// Change photo: the share's primary key moves to its already unique storage
+// key, which the next statement adopts. Live code reads share rows by column.
+const gameProgressShareAttemptsCompatibleStatements = new Set([
+  'ALTER TABLE "game_progress_share" DROP CONSTRAINT "game_progress_share_pkey"',
+]);
+
+// The former required claim satisfies the browser branch for all legacy writes.
+// Only this widening and the matching native binding can deploy before readers.
+const clinicalNativeReturnExpansion = [
+  'ALTER TABLE "clinical_record_oauth_session"',
+  'ALTER COLUMN "connect_intent_claim_hash" DROP NOT NULL,',
+  'ADD COLUMN "app_return" TEXT,',
+  'ADD CONSTRAINT "clinical_record_oauth_session_return_binding" CHECK (',
+  '("app_return" IS NULL AND "connect_intent_claim_hash" IS NOT NULL) OR',
+  `("app_return" IS NOT NULL AND "app_return" IN ('ios', 'ios-dev') AND "connect_intent_claim_hash" IS NULL)`,
+  ') NOT VALID',
+].join(" ");
+
+// Existing profiles and older writers use the default none/null/null cover. NOT VALID
+// enforces the shape on future writes without scanning the profile table during deploy.
+const healthProfileCoverExpansion = [
+  "ALTER TABLE \"game_profile\"",
+  "ADD COLUMN \"cover_kind\" TEXT NOT NULL DEFAULT 'none',",
+  "ADD COLUMN \"cover_photo_key\" TEXT,",
+  "ADD COLUMN \"cover_art\" TEXT,",
+  "ADD CONSTRAINT \"game_profile_cover_check\" CHECK (",
+  "(cover_kind = 'none' AND cover_photo_key IS NULL AND cover_art IS NULL) OR",
+  "(cover_kind = 'photo' AND cover_photo_key IS NOT NULL AND cover_art IS NULL) OR",
+  "(cover_kind = 'art' AND cover_photo_key IS NULL AND cover_art IS NOT NULL AND cover_art IN ('leaf','cream','ink','gold'))",
+  ") NOT VALID",
+].join(" ");
+
+// Existing rows and writers take the photo default. The live-slot index replaces the post-only index.
+const healthPrivateImageExpansion = new Set([
+  [
+    'ALTER TABLE "health_post_attachment"',
+    `ADD COLUMN "kind" TEXT NOT NULL DEFAULT 'photo' CHECK ("kind" IN ('photo', 'painting')),`,
+    'ADD COLUMN "image_key" TEXT,',
+    'ADD COLUMN "migration_image_key" TEXT,',
+    'ALTER COLUMN "storage_key_encrypted" DROP NOT NULL',
+  ].join(" "),
+  'DROP INDEX "health_post_attachment_post_id_key"',
+]);
+
+// Both medal tables keep their primary keys during the Images expansion.
+const medalPrivateImageExpansion = new Set([
+  'ALTER TABLE "game_progress_share_photo" ADD COLUMN "image_key" TEXT',
+  'CREATE UNIQUE INDEX "game_progress_share_photo_image_key_key" ON "game_progress_share_photo" ("image_key")',
+  'ALTER TABLE "game_progress_share" ADD COLUMN "image_key" TEXT',
+  'CREATE UNIQUE INDEX "game_progress_share_image_key_key" ON "game_progress_share" ("image_key")',
+]);
+
+// Old ready rows and writers keep bytes. New writes carry exactly one kind-specific payload.
+const placeArtPrivateImageExpansion = new Set([
+  [
+    'ALTER TABLE "game_place_art"',
+    'ADD COLUMN "image_key" TEXT,',
+    'ADD COLUMN "story_json" TEXT,',
+    'DROP CONSTRAINT "game_place_art_ready_bytes_check",',
+    'ADD CONSTRAINT "game_place_art_payload_check" CHECK (',
+    "num_nonnulls(bytes, image_key, story_json) = CASE WHEN status = 'ready' THEN 1 ELSE 0 END",
+    "AND (image_key IS NULL OR kind IN ('poster', 'map'))",
+    "AND (story_json IS NULL OR kind = 'story')",
+    ") NOT VALID",
+  ].join(" "),
+  'CREATE UNIQUE INDEX "game_place_art_image_key_key" ON "game_place_art" ("image_key")',
+]);
+
+// Every legacy position satisfies this widening. Keep the nonnegative check on writes.
+const workingOnPositionExpansion = [
+  "ALTER TABLE health_working_on DROP CONSTRAINT health_working_on_position_check,",
+  "ADD CONSTRAINT health_working_on_position_check CHECK (position >= 0) NOT VALID",
+].join(" ");
 
 const incompatiblePredeploySqlPatterns = [
   {
@@ -491,17 +646,29 @@ export async function findHostedWebPrismaPredeployDestructiveMigrations(
 
     const sqlPath = path.join(migrationsDir, entry.name, "migration.sql");
     const sql = await readFile(sqlPath, "utf8");
-    // Owner-approved direct game cutover (2026-11-02): exact bytes only.
-    // Old Web game routes are unavailable until the replacement deploy is live.
-    if (entry.name === "20261102230000_game_seat_storage"
-      && createHash("sha256").update(sql).digest("hex") === "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff") continue;
+    const cutoverDigest = hostedWebPrismaCutoverDigests.get(entry.name);
+    if (cutoverDigest && createHash("sha256").update(sql).digest("hex") === cutoverDigest) continue;
     const sqlStatements = splitSqlStatements(sql)
+      .filter(statement => entry.name !== "20261205120000_place_art_private_images"
+        || !placeArtPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
+      .filter(statement => entry.name !== "20261204120000_medal_private_images"
+        || !medalPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
+      .filter(statement => entry.name !== "20261203140000_health_private_images"
+        || !healthPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
+      .filter((statement) => entry.name !== "20261129120000_health_working_on_positions"
+        || statement.replace(/\s+/gu, " ").trim() !== workingOnPositionExpansion)
+      .filter((statement) => entry.name !== "20261127130000_health_profile"
+        || statement.replace(/\s+/gu, " ").trim() !== healthProfileCoverExpansion)
+      .filter((statement) => entry.name !== "20261124120000_clinical_native_return"
+        || statement.replace(/\s+/gu, " ").trim() !== clinicalNativeReturnExpansion)
       .filter((statement) => entry.name !== "20261022071000_game_negotiation"
         || !gameNegotiationCompatibleStatements.has(statement.replace(/\s+/gu, " ").trim()))
       .filter((statement) => entry.name !== "20261022220000_game_v1"
         || !gameV1CompatibleStatements.has(statement.replace(/\s+/gu, " ").trim()))
       .filter((statement) => entry.name !== "20261101230000_game_many_per_pair"
-        || !gameManyPerPairCompatibleStatements.has(statement.replace(/\s+/gu, " ").trim()));
+        || !gameManyPerPairCompatibleStatements.has(statement.replace(/\s+/gu, " ").trim()))
+      .filter((statement) => entry.name !== "20261119200000_game_progress_share_attempts"
+        || !gameProgressShareAttemptsCompatibleStatements.has(statement.replace(/\s+/gu, " ").trim()));
     const compatibleReasons =
       hostedWebPrismaPredeployCompatibleMigrationReasons.get(entry.name);
     const destructivePattern = incompatiblePredeploySqlPatterns.find(
@@ -528,6 +695,7 @@ async function main(): Promise<void> {
 }
 
 function loadHostedWebEnvFiles(): void {
+  if (process.env.MURPH_PRISMA_SKIP_ENV_FILES === "1") return;
   for (const envPath of [".env.local", ".env"]) {
     const absoluteEnvPath = path.join(CONFIG_DIR, envPath);
 

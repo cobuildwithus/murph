@@ -7,7 +7,7 @@ import {
   selectHostedAuthorityVerifyPublicKeyPem,
   selectHostedRecipientPrivateKeyForDecrypt,
   serializeAdditionalAuthenticatedData,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
+  unwrapHostedDomainRootKeyForRecipient,
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -26,6 +26,7 @@ export interface HostedWorkerCryptoEnv {
   HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION?: string;
   HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: string;
   HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON?: string;
+  HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2?: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON?: string;
@@ -142,31 +143,12 @@ async function unwrapWorkerDomainRoot(input: {
     envelope: input.envelope,
     userId: input.userId,
   });
-  if (!input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION && isHostedCryptoProductionEnv(input.env)) {
-    throw new Error("HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION is required in production.");
-  }
-  const authorityVerifyKeyring = createHostedAuthorityVerifyKeyring({
-    activeKeyVersionName: input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION
-      ?? input.envelope.authoritySignature.keyVersionName,
-    activePublicKeyPem: input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.replace(/\\n/g, "\n"),
-    keyringJson: input.env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
-  });
-  const authorityPublicKeyPem = selectHostedAuthorityVerifyPublicKeyPem({
-    keyring: authorityVerifyKeyring,
-    keyVersionName: input.envelope.authoritySignature.keyVersionName,
-  });
-  const valid = await verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
-    envelope: input.envelope,
-    publicKeyPem: authorityPublicKeyPem,
-  });
-  if (!valid) {
-    throw new Error(`Hosted ${input.domain} root envelope authority signature is invalid.`);
-  }
+  await verifyWorkerDomainRootAuthority(input.envelope, input.env);
   const wrap = findHostedDomainRootWrap({
     envelope: input.envelope,
     recipient: "cloudflare-automation-secret",
   });
-  if (!wrap || wrap.kind !== "p256-ecdh-aesgcm") {
+  if (!wrap || wrap.recipient !== "cloudflare-automation-secret") {
     throw new Error(`Hosted ${input.domain} root envelope is missing Cloudflare automation wrap.`);
   }
   const expectedContext = buildHostedDomainRootWrapContext({
@@ -179,20 +161,13 @@ async function unwrapWorkerDomainRoot(input: {
   if (serializeAdditionalAuthenticatedData(expectedContext) !== serializeAdditionalAuthenticatedData(wrap.encryptionContext)) {
     throw new Error(`Hosted ${input.domain} root envelope wrap context mismatch.`);
   }
-  const recipientPrivateKeyring = createHostedRecipientPrivateKeyring({
-    activePrivateJwk: parseP256PrivateJwk(
-      input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
-    ),
-    activeRecipient: "cloudflare-automation-secret",
-    activeRecipientKeyId: input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
-    keyringJson: input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
-  });
+  const recipientPrivateKeyring = workerAutomationPrivateKeyring(input.env);
   const recipientPrivateKey = selectHostedRecipientPrivateKeyForDecrypt({
     keyring: recipientPrivateKeyring,
     recipient: "cloudflare-automation-secret",
     recipientKeyId: wrap.recipientKeyId,
   });
-  const rootKey = await unwrapHostedDomainRootKeyWithP256Ecdh({
+  const rootKey = await unwrapHostedDomainRootKeyForRecipient({
     privateJwk: recipientPrivateKey.privateJwk,
     wrap,
   });
@@ -200,6 +175,41 @@ async function unwrapWorkerDomainRoot(input: {
     throw new Error(`Hosted ${input.domain} root envelope decrypted to an invalid root length.`);
   }
   return { envelope: input.envelope, rootKey };
+}
+
+export async function verifyWorkerDomainRootAuthority(envelope: HostedDomainRootKeyEnvelopeV1, env: HostedWorkerCryptoEnv) {
+  if (!env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION && isHostedCryptoProductionEnv(env)) {
+    throw new Error("HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION is required in production.");
+  }
+  const authorityVerifyKeyring = createHostedAuthorityVerifyKeyring({
+    activeKeyVersionName: env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION
+      ?? envelope.authoritySignature.keyVersionName,
+    activePublicKeyPem: env.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.replace(/\\n/g, "\n"),
+    keyringJson: env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+    keyringJson2: env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+  });
+  const authorityPublicKeyPem = selectHostedAuthorityVerifyPublicKeyPem({
+    keyring: authorityVerifyKeyring,
+    keyVersionName: envelope.authoritySignature.keyVersionName,
+  });
+  const valid = await verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
+    envelope,
+    publicKeyPem: authorityPublicKeyPem,
+  });
+  if (!valid) {
+    throw new Error(`Hosted ${envelope.domain} root envelope authority signature is invalid.`);
+  }
+}
+
+export function workerAutomationPrivateKeyring(env: HostedWorkerCryptoEnv) {
+  return createHostedRecipientPrivateKeyring({
+    activePrivateJwk: JSON.parse(
+      env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
+    ),
+    activeRecipient: "cloudflare-automation-secret",
+    activeRecipientKeyId: env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+    keyringJson: env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
+  });
 }
 
 function isHostedCryptoProductionEnv(env: HostedWorkerCryptoEnv): boolean {
@@ -270,21 +280,4 @@ function requireHostedRuntimeCryptoContextEnvelope(
     throw new TypeError(`Hosted runtime crypto context must include ${domain} envelope.`);
   }
   return envelope;
-}
-
-function parseP256PrivateJwk(value: string): JsonWebKey {
-  const jwk = JSON.parse(value) as JsonWebKey;
-  if (
-    jwk.kty !== "EC"
-    || jwk.crv !== "P-256"
-    || typeof jwk.d !== "string"
-    || typeof jwk.x !== "string"
-    || typeof jwk.y !== "string"
-    || jwk.d.length === 0
-    || jwk.x.length === 0
-    || jwk.y.length === 0
-  ) {
-    throw new TypeError("Cloudflare automation private JWK must be a P-256 EC private JWK with x, y, and d.");
-  }
-  return { crv: "P-256", d: jwk.d, kty: "EC", x: jwk.x, y: jwk.y };
 }

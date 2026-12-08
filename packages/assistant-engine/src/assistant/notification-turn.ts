@@ -1,6 +1,11 @@
+import { clinicalReplyTurnKey } from '@murphai/hosted-execution/clinical-records-boundary'
+import { buildAssistantReplyBubbleDeliveryIdempotencyKey } from '@murphai/runtime-state/assistant-ids'
+import { recordAcceptedRecap } from '../assistant-codex/dynamic-tools/games.js'
+import { prepareRecapExecution } from './recap-execution.js'
+import { isAssistantProviderCapacityError } from './automation/auto-reply-retry.js'
 import { deliverAssistantGameBootstrapMessage, prepareAssistantGameBootstrap, recoverAssistantGameBootstrapResult } from './game-chat-bootstrap.js'
-import type { HostedGameChatBootstrapResult, HostedGameGroupMissedCheckInPolicy } from '@murphai/hosted-execution/runtime-control'
-import { resolveUsageOptimizerFeedbackScope, type UsageOptimizerFeedbackScope } from './weekly-usage-optimizer.js'
+import type { HostedGameChatBootstrapResult, HostedGameEveningCheckInPolicy, HostedGameGroupMissedCheckInPolicy, HostedGamePrivateEveningCheckInPolicy, HostedGamePrivateKickoffPolicy } from '@murphai/hosted-execution/runtime-control'
+import { resolveUsageOptimizerFeedbackScope } from './weekly-usage-optimizer.js'
 import { prepareAssistantFollowUpEvaluationInput } from './follow-ups.js'
 import * as z from '@murphai/contracts/zod-runtime'
 import type {
@@ -34,7 +39,7 @@ import {
   stripAutomationAvailabilityConflictEvidenceForProvider,
 } from '@murphai/core'
 import { createAssistantRuntimeStateService } from './runtime-state-service.js'
-import { normalizeAssistantExecutionContext, type AssistantExecutionContext } from './execution-context.js'
+import { normalizeAssistantExecutionContext, type AssistantExecutionContext, type AssistantHostedExecutionContext } from './execution-context.js'
 import { resolveAssistantExecutionDefaultTarget } from './execution-context.js'
 import { resolveAssistantExecutionOperatorDefaults } from './execution-context.js'
 import { resolveAssistantSessionForMessage } from './session-resolution.js'
@@ -42,13 +47,13 @@ import { resolveAssistantSessionTarget } from './session-resolution.js'
 import { resolveAssistantTurnSharedPlan } from './turn-plan.js'
 import { resolveAssistantConversationScope } from './conversation-policy.js'
 import { prepareAssistantCronNotificationInput } from './cron/output-history.js'
+import { readNotificationDeliveryHistory } from './notification-history.js'
 import {
   executeCodexTurnWithRecovery,
   type AssistantCodexTurnThreadScopeProfile,
 } from './codex-turn-runner.js'
 import { normalizeCodexEvent } from '../assistant-codex-events.js'
 import {
-  readCodexThreadCompatibilityFingerprint,
   readCodexThreadRouteFingerprint,
   type CodexThreadIdentity,
 } from './codex-thread-route.js'
@@ -57,10 +62,7 @@ import {
   recordAssistantUsageEvent,
 } from './service-usage.js'
 import {
-  applyAssistantSessionCodexResumeStateAction,
   persistAssistantTurnAndSession,
-  resolveAssistantProviderResumeStateAction,
-  type AssistantProviderResumeStateAction,
 } from './turn-finalizer.js'
 import { resolveAssistantTurnRoute } from './service-turn-routes.js'
 import { createAssistantTurnId } from './turns.js'
@@ -87,7 +89,14 @@ import {
   finalizeAssistantTurnFromDeliveryOutcome,
   resolveAssistantCurrentAudienceDeliveryFields,
   resolveAssistantHostedDeliveryIdempotency,
+  resolveHostedAssistantDeliveryTransportIdempotentOverride,
 } from './delivery-service.js'
+import {
+  assistantChannelSupportsReplyBubbles,
+  placeAssistantResponseMediaInReplyBubbles,
+  splitAssistantReplyBubbles,
+  stripAssistantReplyBubbleDelimiters,
+} from './reply-bubbles.js'
 import { normalizeAssistantResponseMediaList } from './response-media.js'
 import {
   hasAssistantSeenFirstContact,
@@ -97,7 +106,7 @@ import {
 import {
   emitHostedAssistantContextSessionResolvedTrace,
 } from './hosted-context-diagnostics.js'
-import { createAssistantHostedToolContext } from './hosted-tool-context.js'
+import { createAssistantHostedToolContext, type AssistantSavedGameRecapVideo } from './hosted-tool-context.js'
 import {
   assistantDeliveryOutcomeSupersedesTypingIndicator,
   startAssistantChannelTypingIndicator,
@@ -147,7 +156,6 @@ const assistantNotificationDecisionSchema = z.discriminatedUnion('kind', [
 const ASSISTANT_MAINTENANCE_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'maintenance',
   threadScope: 'isolated-thread',
   toolProfile: 'maintenance-turn',
@@ -155,7 +163,6 @@ const ASSISTANT_MAINTENANCE_TURN_PROFILE: Required<
 const ASSISTANT_CONTEXT_HANDOFF_NOTIFICATION_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'conversation',
   threadScope: 'isolated-thread',
   toolProfile: 'output-only-turn',
@@ -163,7 +170,6 @@ const ASSISTANT_CONTEXT_HANDOFF_NOTIFICATION_TURN_PROFILE: Required<
 const ASSISTANT_OPERATOR_MESSAGE_NOTIFICATION_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'operator-message',
   threadScope: 'isolated-thread',
   toolProfile: 'output-only-turn',
@@ -171,7 +177,6 @@ const ASSISTANT_OPERATOR_MESSAGE_NOTIFICATION_TURN_PROFILE: Required<
 const ASSISTANT_SYSTEM_NOTIFICATION_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'system-notification',
   threadScope: 'isolated-thread',
   toolProfile: 'output-only-turn',
@@ -179,7 +184,6 @@ const ASSISTANT_SYSTEM_NOTIFICATION_TURN_PROFILE: Required<
 const ASSISTANT_INTERACTIVE_NOTIFICATION_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'conversation',
   threadScope: 'isolated-thread',
   toolProfile: 'provider-turn',
@@ -187,7 +191,6 @@ const ASSISTANT_INTERACTIVE_NOTIFICATION_TURN_PROFILE: Required<
 const ASSISTANT_GAME_RECAP_NOTIFICATION_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'conversation',
   threadScope: 'isolated-thread',
   toolProfile: 'game-host-turn',
@@ -219,10 +222,13 @@ export type AssistantNotificationPromptProfile =
 
 export type AssistantNotificationResponsePolicy =
   | HostedGameGroupMissedCheckInPolicy
+  | HostedGameEveningCheckInPolicy
+  | HostedGamePrivateEveningCheckInPolicy
+  | HostedGamePrivateKickoffPolicy
   | { kind: 'allow_send_or_skip' }
   | { kind: 'require_send' }
   | { kind: 'require_send_exact_text'; text: string }
-  | { kind: 'require_game_recap'; eventId: string; gameId: string; pairFingerprint: string; loreAccess?: 'read' }
+  | { kind: 'require_game_recap'; eventId: string; gameId: string; pairFingerprint: string; loreAccess?: 'read'; show?: true; video?: true }
   | { kind: 'require_game_rematch'; eventId: string; gameId: string; termsVersion: number }
   | { kind: 'game_missed_check_in'; eventId: string; firstMissedDate: string; gameId: string; memberId: string; pairFingerprint: string }
 
@@ -394,31 +400,18 @@ export async function sendAssistantNotificationLocal(
         resolved,
         source: 'assistant-notification',
       })
-      const withPostTurnDeliveryExpectations = (
-        result: AssistantNotificationResult,
-      ): AssistantNotificationResult =>
-        groupEmailSendResult
-          ? {
-              ...result,
-              postTurnDeliveryExpectations: {
-                ...(result.postTurnDeliveryExpectations ?? {}),
-                ...(groupEmailPendingDeliveryIntentId
-                  ? { groupEmailPendingDeliveryIntentId }
-                  : {}),
-                groupEmailSendResult,
-              },
-            }
-          : result
+      const withPostTurnDeliveryExpectations = (result: AssistantNotificationResult): AssistantNotificationResult => ({
+        ...result,
+        ...(groupEmailSendResult ? { postTurnDeliveryExpectations: {
+          ...(result.postTurnDeliveryExpectations ?? {}),
+          ...(groupEmailPendingDeliveryIntentId ? { groupEmailPendingDeliveryIntentId } : {}), groupEmailSendResult,
+        } } : {}),
+      })
       const sharedPlan = await resolveAssistantTurnSharedPlan(messageInput, resolved)
       const conversationScope = resolveAssistantConversationScope(
         sharedPlan.conversationPolicy.audience,
       )
-      if (conversationScope === 'unverified-external') {
-        throw new VaultCliError(
-          'ASSISTANT_AUDIENCE_UNVERIFIED',
-          'Notification audience could not be verified as direct or group.',
-        )
-      }
+      assertVerifiedNotificationAudience(conversationScope)
       const firstContactDocIds = resolveAssistantNotificationFirstContactDocIds({
         input: messageInput,
         session: resolved.session,
@@ -455,6 +448,10 @@ export async function sendAssistantNotificationLocal(
         )
       }
 
+      messageInput.prompt = await buildNotificationPromptWithDeliveryHistory({
+        input, messageInput, session: resolved.session, sharedPlan,
+      })
+
       const turnId = createAssistantTurnId()
       const hostedExecutionContext = resolveAssistantNotificationHostedExecutionContext(
         input,
@@ -462,15 +459,14 @@ export async function sendAssistantNotificationLocal(
       )
       const route = resolveAssistantTurnRoute(messageInput, defaults, resolved)
       let savedGameRecapChatLine: string | null = null
+      let savedGameRecapVideo: AssistantSavedGameRecapVideo | undefined
       const gameRecapTurn = hostedExecutionContext?.gameRecapScope != null
       const groupMissedTurn = responsePolicy.kind === 'game_group_missed_check_in'
-      const textOnlyGameTurn = gameRecapTurn || groupMissedTurn
+      const textOnlyGameTurn = textOnlyGameNotification(gameRecapTurn, responsePolicy)
       const hostedToolContext = hostedExecutionContext
         ? createAssistantHostedToolContext({
             beforeToolExecution: input.beforeToolExecution
-              ? async () => {
-                  await input.beforeToolExecution?.()
-                }
+              ? async () => { await input.beforeToolExecution?.() }
               : undefined,
             computerToolsAvailable:
               typeof hostedExecutionContext.providerFetch === 'function',
@@ -493,8 +489,9 @@ export async function sendAssistantNotificationLocal(
             },
             ...buildAssistantGameRecapToolContextFields({
               enabled: gameRecapTurn,
-              recordSavedChatLine: (chatLine) => {
+              recordSavedChatLine: (chatLine, video) => {
                 savedGameRecapChatLine = chatLine
+                savedGameRecapVideo = video
               },
             }),
             route,
@@ -507,15 +504,16 @@ export async function sendAssistantNotificationLocal(
       let typingIndicator: ReturnType<typeof startAssistantNotificationTyping> = null
 
       try {
+        const recapPreparation = await prepareRecapNotification(hostedExecutionContext, hostedToolContext)
+        if (recapPreparation.kind !== 'continue') return withPostTurnDeliveryExpectations(await completePreparedRecapNotification(recapPreparation, {
+          firstContactDocIds, input, messageInput, resolved, sharedPlan }))
+        const recapExecution = await prepareRecapExecution({ vault: input.vault,
+          hosted: hostedExecutionContext, session: resolved.session, serviceTier: messageInput.serviceTier })
+        messageInput.serviceTier = recapExecution.serviceTier
         const notificationProviderRequestStarted =
           messageInput.onProviderRequestStarted ?? null
         let notificationProviderRequestStartedAt: string | undefined
-        const notificationTurnProfile = resolveAssistantNotificationTurnProfile(
-          input,
-          resolveUsageOptimizerFeedbackScope({ conversationScope, executionContext, messageInput }),
-        )
-        const notificationThreadScope =
-          notificationTurnProfile?.threadScope ?? 'session-thread'
+        const notificationTurnProfile = resolveAssistantNotificationTurnProfile(input)
         const providerOutcome = await executeCodexTurnWithRecovery({
           allowFinishWithoutReply: false,
           input: messageInput,
@@ -538,45 +536,25 @@ export async function sendAssistantNotificationLocal(
             : undefined,
           plan: sharedPlan,
           progressDelivery,
-          ...(notificationTurnProfile
-            ? { profile: notificationTurnProfile }
-            : {}),
-          resolvedSession: resolved.session,
+          profile: notificationTurnProfile,
+          resolvedSession: recapExecution.providerSession,
           route,
           turnCreatedAt,
           turnId,
           hostedToolContext,
         })
+        recapExecution.restoreRoomSession(providerOutcome)
         if (providerOutcome.kind === 'failed_terminal') {
           const nonReplayableProviderWork =
             resolveAssistantNotificationProviderNonReplayableWork({
               input,
               rawEvents: providerOutcome.rawEvents ?? [],
             })
-          const failedSession =
-            await applyAssistantSessionCodexResumeStateAction({
-              action: resolveAssistantProviderResumeStateAction({
-                codexThreadId: providerOutcome.codexThreadId,
-                threadScope: notificationThreadScope,
-              }),
-              assistantContractFingerprint:
-                providerOutcome.assistantContractFingerprint,
-              codexRolloutRelativePath:
-                providerOutcome.codexRolloutRelativePath,
-              codexThreadId: providerOutcome.codexThreadId,
-              routeFingerprint:
-                readCodexThreadRouteFingerprint(providerOutcome.route),
-              threadCompatibilityFingerprint:
-                readCodexThreadCompatibilityFingerprint(providerOutcome.route),
-              session: providerOutcome.session,
-              vault: input.vault,
-            })
           const failedProviderResult = {
-            attemptCount: providerOutcome.attemptCount,
             provider: providerOutcome.route.provider,
             providerOptions: providerOutcome.route.providerOptions,
             route: providerOutcome.route,
-            session: failedSession,
+            session: providerOutcome.session,
             usage: providerOutcome.usage,
             usageAttribution: providerOutcome.usageAttribution,
           }
@@ -596,6 +574,7 @@ export async function sendAssistantNotificationLocal(
             providerResult: failedProviderResult,
             turnId,
           })
+          await recapExecution.retain(providerOutcome)
           throw annotateAssistantNotificationError(
             providerOutcome.error,
             {
@@ -603,7 +582,7 @@ export async function sendAssistantNotificationLocal(
                 stage: 'provider',
                 input: messageInput,
                 route: providerOutcome.route,
-                session: failedSession,
+                session: providerOutcome.session,
               }),
               assistantNotificationProviderNonReplayableWork:
                 nonReplayableProviderWork,
@@ -618,12 +597,6 @@ export async function sendAssistantNotificationLocal(
             rawEvents: providerResult.rawEvents ?? [],
           })
         const selectedRoute = providerResult.route
-        const providerResumeStateAction =
-          resolveAssistantNotificationProviderResumeStateAction({
-            input,
-            providerResult,
-            threadScope: notificationThreadScope,
-          })
         await recordAssistantUsageEvent({
           executionContext,
           ...(notificationProviderRequestStartedAt === undefined
@@ -639,6 +612,7 @@ export async function sendAssistantNotificationLocal(
           providerResult,
           turnId,
         })
+        await recapExecution.retain(providerOutcome)
         const providerValidationErrorDetails = {
           ...buildAssistantNotificationObservabilityDetails({
             stage: 'provider',
@@ -653,8 +627,7 @@ export async function sendAssistantNotificationLocal(
           providerResult.providerAuthoredResponse ?? providerResult.response
         const runtimeOwnsFinalPresentation = runtimeOwnsNotificationPresentation(providerResult, groupMissedTurn)
         const hasAppendOnlyRuntimePresentation =
-          (providerResult.responseCard === null ||
-            providerResult.responseCard === undefined) &&
+          providerResult.responseCard == null &&
           providerAuthoredResponse.length > 0 &&
           providerResult.response !== providerAuthoredResponse &&
           providerResult.response.startsWith(providerAuthoredResponse)
@@ -731,7 +704,7 @@ export async function sendAssistantNotificationLocal(
             plan: sharedPlan,
             persistUserPromptToTranscript: false,
             providerResult,
-            providerResumeStateAction,
+            providerResumeStateAction: 'preserve-existing',
             session: providerResult.session,
             turnCreatedAt,
             turnId,
@@ -790,7 +763,7 @@ export async function sendAssistantNotificationLocal(
             plan: sharedPlan,
             persistUserPromptToTranscript: false,
             providerResult,
-            providerResumeStateAction,
+            providerResumeStateAction: 'preserve-existing',
             session: providerResult.session,
             turnCreatedAt,
             turnId,
@@ -804,6 +777,7 @@ export async function sendAssistantNotificationLocal(
             card: textOnlyGameTurn ? null : providerResult.responseCard ?? null,
             media: textOnlyGameTurn ? [] : responseMedia,
             message: responseText,
+            recapVideo: savedGameRecapVideo,
             session: savedSession,
             sharedPlan,
             turnId,
@@ -866,6 +840,7 @@ export async function sendAssistantNotificationLocal(
           card: textOnlyGameTurn ? null : providerResult.responseCard ?? null,
           media: textOnlyGameTurn ? [] : responseMedia,
           message: responseText,
+          recapVideo: savedGameRecapVideo,
           session: providerResult.session,
           sharedPlan,
           turnId,
@@ -899,7 +874,7 @@ export async function sendAssistantNotificationLocal(
               plan: sharedPlan,
               persistUserPromptToTranscript: false,
               providerResult,
-              providerResumeStateAction,
+              providerResumeStateAction: 'preserve-existing',
               session: deliveryOutcome.session,
               turnCreatedAt,
               turnId,
@@ -953,6 +928,11 @@ export async function sendAssistantNotificationLocal(
           response: responseText,
           session: committedDeliveryOutcome.session,
         })
+      } catch (error) {
+        const completed = await completeFailedRecap(error, hostedExecutionContext, hostedToolContext, savedGameRecapChatLine,
+          messageInput.serviceTier === 'flex')
+        return withPostTurnDeliveryExpectations(await completePreparedRecapNotification(completed, {
+          firstContactDocIds, input, messageInput, resolved, sharedPlan }))
       } finally {
         await stopAssistantChannelTypingIndicator(typingIndicator, {
           providerStop: !assistantDeliveryOutcomeSupersedesTypingIndicator(
@@ -1109,11 +1089,16 @@ function resolveAssistantNotificationHostedExecutionContext(
   return executionContext?.hosted ?? null
 }
 
+/** The outbox keeps the accepted identity only; the sender finds the host's file from it. */
+function outboxRecapVideo(video: AssistantSavedGameRecapVideo | undefined) {
+  return video ? { generationId: video.generationId, hash: video.hash, byteLength: video.byteLength } : undefined
+}
+
 function buildAssistantGameRecapToolContextFields(input: {
   enabled: boolean
-  recordSavedChatLine(chatLine: string): void
+  recordSavedChatLine(chatLine: string, video?: AssistantSavedGameRecapVideo): void
 }): {
-  recordSavedGameRecapChatLine?: (chatLine: string) => void
+  recordSavedGameRecapChatLine?: (chatLine: string, video?: AssistantSavedGameRecapVideo) => void
 } {
   if (!input.enabled) return {}
   return {
@@ -1163,6 +1148,7 @@ async function sendAssistantExactTextNotificationLocal(input: {
   input: AssistantNotificationInput
   messageInput: AssistantMessageInput
   privateCompletionContinuitySessionId: string | null
+  recapVideo?: AssistantSavedGameRecapVideo
   responseText: string
   session: AssistantSession
   sharedPlan: Awaited<ReturnType<typeof resolveAssistantTurnSharedPlan>>
@@ -1219,6 +1205,7 @@ async function sendAssistantExactTextNotificationLocal(input: {
       deferPrivateCompletionContinuity
         ? input.privateCompletionContinuitySessionId
         : undefined,
+    recapVideo: outboxRecapVideo(input.recapVideo),
     session: input.session,
     sharedPlan: input.sharedPlan,
     turnId,
@@ -1373,13 +1360,17 @@ async function abandonQueuedNotificationDeliveryAfterCommitFailure(input: {
     return
   }
 
-  await markAssistantOutboxIntentMirrorTerminalById({
-    error: input.error,
-    intentId: input.deliveryOutcome.intentId,
-    onlyCurrentStatuses: ['pending', 'retryable', 'awaiting_approval'],
-    status: 'abandoned',
-    vault: input.vault,
-  })
+  for (const intentId of input.deliveryOutcome.bubbleIntentIds ?? [
+    input.deliveryOutcome.intentId,
+  ]) {
+    await markAssistantOutboxIntentMirrorTerminalById({
+      error: input.error,
+      intentId,
+      onlyCurrentStatuses: ['pending', 'retryable', 'awaiting_approval'],
+      status: 'abandoned',
+      vault: input.vault,
+    })
+  }
 }
 
 function assistantNotificationDeliveryAcceptedFirstContact(input: {
@@ -1694,6 +1685,25 @@ function buildAssistantNotificationMessageInput(
   }
 }
 
+type DeliverNotificationBubble = ReturnType<typeof createAssistantRuntimeStateService>['outbox']['deliverMessage']
+
+function bindClinicalReplyDelivery(input: AssistantMessageInput, deliver: DeliverNotificationBubble): DeliverNotificationBubble {
+  if (!input.deliveryIdempotencyKey?.startsWith('clinical-change:')) return deliver
+  return async bubble => {
+    const target = input.threadId
+    const key = bubble.deliveryIdempotencyKey
+    const matches = target && key && bubble.channel === 'linq' && bubble.threadIsDirect && bubble.threadId === target
+      && !bubble.explicitTarget && bubble.bindingDelivery?.kind === 'thread' && bubble.bindingDelivery.target === target
+    const authority = matches ? await input.executionContext?.hosted?.resolveScheduledLinqRoute?.({
+      homeRouteFallbackAllowed: false, idempotencyKey: key, signal: input.abortSignal, target, targetKind: 'thread',
+    }) : null
+    if (!authority?.clinicalReplyAuthorized || authority.deliveryBlockCode || !authority.threadIsDirect || authority.target !== target) {
+      throw new VaultCliError('ASSISTANT_CLINICAL_REPLY_AUTHORITY_UNAVAILABLE', 'The clinical reply is no longer authorized.')
+    }
+    return deliver(bubble)
+  }
+}
+
 async function deliverAssistantNotificationMessage(input: {
   gameChatBootstrap?: AssistantNotificationInput['gameChatBootstrap']
   followUpRequest?: import("@murphai/contracts").AutomationFollowUpRequest | null
@@ -1704,6 +1714,7 @@ async function deliverAssistantNotificationMessage(input: {
   media?: readonly AssistantResponseMedia[] | null
   message: string
   privateCompletionContinuitySessionId?: string | null
+  recapVideo?: AssistantSavedGameRecapVideo
   session: AssistantSession
   sharedPlan: Awaited<ReturnType<typeof resolveAssistantTurnSharedPlan>>
   turnId: string
@@ -1713,10 +1724,11 @@ async function deliverAssistantNotificationMessage(input: {
       bootstrap: input.gameChatBootstrap, card: input.card, media: input.media,
       followUpRequest: input.followUpRequest, message: input.message,
       memberId: input.input.executionContext?.hosted?.memberId,
-      session: input.session, vault: input.input.vault,
+      session: input.session, turnId: input.turnId, vault: input.input.vault,
     })
   }
   const state = createAssistantRuntimeStateService(input.input.vault)
+  const deliverBubble = bindClinicalReplyDelivery(input.input, state.outbox.deliverMessage)
   const deliveryFieldsBase = resolveAssistantCurrentAudienceDeliveryFields({
     input: input.input,
     precedence: 'audience-first',
@@ -1746,36 +1758,182 @@ async function deliverAssistantNotificationMessage(input: {
     channel: deliveryFields.channel,
     media: requestedMedia,
   })
-  const outcome = await state.outbox.deliverMessage({
-    answeredMailboxItemIds: input.input.answeredMailboxItemIds ?? [],
-    reviewedAssistantAskCompletionExpiresAt:
-      input.input.reviewedAssistantAskCompletionExpiresAt ?? null,
-    followUpRequest: input.followUpRequest ?? undefined,
-    followUpEvaluatedThrough: input.input.outboxFollowUpEvaluatedThrough,
-    automationAuthority: input.input.outboxAutomationAuthority ?? null,
-    automationContextReferences:
-      input.input.outboxAutomationContextReferences ?? null,
-    plannedOccurrenceAt: input.input.outboxPlannedOccurrenceAt ?? null,
-    scheduledOccurrenceAt: input.input.scheduledOccurrenceAt ?? null,
-    externalThreadRouteAuthority:
-      input.input.outboxExternalThreadRouteAuthority ?? null,
-    turnId: input.turnId,
+  // Scheduled turns get the same `---` texting-rhythm prompt as replies, so
+  // they split into bubbles the same way `deliverAssistantReply` does.
+  const bubbles = resolveAssistantNotificationBubbles({
+    card: input.card,
+    channel: deliveryFields.channel,
     message: input.message,
-    dedupeToken: input.dedupeToken,
-    deliveryIdempotencyKey: hostedDelivery.deliveryIdempotencyKey,
-    deliveryTransportIdempotent: hostedDelivery.deliveryTransportIdempotent,
-    signal: input.input.abortSignal,
-    ...deliveryFields,
-    card: input.card ?? null,
-    media,
-    ...(input.privateCompletionContinuitySessionId === undefined
-      ? {}
-      : {
-          privateCompletionContinuitySessionId:
-            input.privateCompletionContinuitySessionId,
-        }),
-    dispatchMode: input.input.deliveryDispatchMode,
+    reviewedAskCompletion: Boolean(
+      input.input.reviewedAssistantAskCompletionExpiresAt,
+    ),
   })
+  const bubbleMedia = placeAssistantResponseMediaInReplyBubbles({
+    bubbleCount: bubbles.length,
+    media,
+  })
+  const sharedFields = buildAssistantNotificationOutboxSharedFields({
+    card: input.card,
+    deliveryFields,
+    input: input.input,
+    turnId: input.turnId,
+  })
+  const baseKey = hostedDelivery.deliveryIdempotencyKey
+  const replyKey = baseKey?.startsWith('clinical-change:') ? clinicalReplyTurnKey(baseKey, input.turnId) : baseKey
+  const bubbleKeyPrefix = replyKey ?? input.dedupeToken
+  const leading = await deliverAssistantNotificationLeadingBubbles({
+    count: bubbles.length - 1,
+    send: async (index, session) => {
+      const bubbleKey = buildAssistantReplyBubbleDeliveryIdempotencyKey({
+        deliveryIdempotencyKey: bubbleKeyPrefix,
+        index,
+        turnId: input.turnId,
+      })
+      return toAssistantNotificationDeliveryOutcome({
+        media: bubbleMedia[index]!,
+        outcome: await deliverBubble({
+          ...sharedFields,
+          answeredMailboxItemIds: [],
+          message: bubbles[index]!,
+          media: bubbleMedia[index]!,
+          dedupeToken: bubbleKey,
+          deliveryIdempotencyKey: bubbleKey,
+          deliveryTransportIdempotent:
+            resolveHostedAssistantDeliveryTransportIdempotentOverride({
+              channel: deliveryFields.channel,
+              deliveryIdempotencyKey: bubbleKey,
+              executionContext: input.input.executionContext,
+              media: bubbleMedia[index]!,
+            }),
+        }),
+        session,
+      })
+    },
+    session: input.session,
+  })
+  if (leading.failed) {
+    return leading.failed
+  }
+  const finalOutcome = toAssistantNotificationDeliveryOutcome({
+    media: bubbleMedia.at(-1)!,
+    outcome: await deliverBubble({
+      ...sharedFields,
+      answeredMailboxItemIds: input.input.answeredMailboxItemIds ?? [],
+      followUpRequest: input.followUpRequest ?? undefined,
+      message: bubbles.at(-1)!,
+      media: bubbleMedia.at(-1)!,
+      dedupeToken: input.dedupeToken,
+      deliveryIdempotencyKey: replyKey,
+      deliveryTransportIdempotent: hostedDelivery.deliveryTransportIdempotent,
+      recapVideo: outboxRecapVideo(input.recapVideo),
+      ...(input.privateCompletionContinuitySessionId === undefined
+        ? {}
+        : {
+            privateCompletionContinuitySessionId:
+              input.privateCompletionContinuitySessionId,
+          }),
+    }),
+    session: leading.session,
+  })
+  return withAssistantNotificationBubbleIntentIds({
+    media: bubbleMedia.flat(),
+    outcome: finalOutcome,
+    precedingIntentIds: leading.intentIds,
+  })
+}
+
+function resolveAssistantNotificationBubbles(input: {
+  card: AssistantResponseCard | null | undefined
+  channel: string | null
+  message: string
+  reviewedAskCompletion: boolean
+}): string[] {
+  if (input.card || !assistantChannelSupportsReplyBubbles(input.channel)) {
+    return [input.message]
+  }
+  return input.reviewedAskCompletion
+    ? [stripAssistantReplyBubbleDelimiters(input.message)]
+    : splitAssistantReplyBubbles(input.message)
+}
+
+function buildAssistantNotificationOutboxSharedFields<
+  DeliveryFields extends object,
+>(input: {
+  card: AssistantResponseCard | null | undefined
+  deliveryFields: DeliveryFields
+  input: AssistantMessageInput
+  turnId: string
+}) {
+  const message = input.input
+  return {
+    reviewedAssistantAskCompletionExpiresAt:
+      message.reviewedAssistantAskCompletionExpiresAt ?? null,
+    followUpEvaluatedThrough: message.outboxFollowUpEvaluatedThrough,
+    automationAuthority: message.outboxAutomationAuthority ?? null,
+    automationContextReferences:
+      message.outboxAutomationContextReferences ?? null,
+    plannedOccurrenceAt: message.outboxPlannedOccurrenceAt ?? null,
+    scheduledOccurrenceAt: message.scheduledOccurrenceAt ?? null,
+    externalThreadRouteAuthority:
+      message.outboxExternalThreadRouteAuthority ?? null,
+    turnId: input.turnId,
+    signal: message.abortSignal,
+    ...input.deliveryFields,
+    card: input.card ?? null,
+    dispatchMode: message.deliveryDispatchMode,
+  }
+}
+
+// Sends every bubble but the last, stopping at the first failure.
+async function deliverAssistantNotificationLeadingBubbles(input: {
+  count: number
+  send: (index: number, session: AssistantSession) => Promise<AssistantDeliveryOutcome>
+  session: AssistantSession
+}): Promise<{
+  failed: AssistantDeliveryOutcome | null
+  intentIds: string[]
+  session: AssistantSession
+}> {
+  let session = input.session
+  const intentIds: string[] = []
+  for (let index = 0; index < input.count; index += 1) {
+    const outcome = await input.send(index, session)
+    if (outcome.kind === 'failed') {
+      return { failed: outcome, intentIds, session }
+    }
+    if ('intentId' in outcome && outcome.intentId) {
+      intentIds.push(outcome.intentId)
+    }
+    session = outcome.session
+  }
+  return { failed: null, intentIds, session }
+}
+
+function withAssistantNotificationBubbleIntentIds(input: {
+  media: AssistantResponseMedia[]
+  outcome: AssistantDeliveryOutcome
+  precedingIntentIds: readonly string[]
+}): AssistantDeliveryOutcome {
+  const { media, outcome } = input
+  return outcome.kind === 'queued' && input.precedingIntentIds.length > 0
+    ? {
+        ...outcome,
+        bubbleIntentIds: [...input.precedingIntentIds, outcome.intentId],
+        media,
+      }
+    : { ...outcome, media }
+}
+
+function toAssistantNotificationDeliveryOutcome(input: {
+  media: AssistantResponseMedia[]
+  outcome: Awaited<
+    ReturnType<
+      ReturnType<typeof createAssistantRuntimeStateService>['outbox']['deliverMessage']
+    >
+  >
+  session: AssistantSession
+}): AssistantDeliveryOutcome {
+  const { media, outcome } = input
   switch (outcome.kind) {
     case 'sent':
       return {
@@ -1815,23 +1973,6 @@ async function deliverAssistantNotificationMessage(input: {
         session: input.session,
       }
   }
-}
-
-function resolveAssistantNotificationProviderResumeStateAction(input: {
-  input: AssistantNotificationInput
-  providerResult: { codexThreadId?: string | null }
-  threadScope: AssistantCodexTurnThreadScopeProfile['threadScope']
-}): AssistantProviderResumeStateAction {
-  if (input.input.notificationPromptProfile === 'context-handoff') {
-    return 'clear'
-  }
-  if (input.threadScope === 'isolated-thread') {
-    return 'preserve-existing'
-  }
-
-  return normalizeNullableString(input.providerResult.codexThreadId)
-    ? 'persist-from-provider-turn'
-    : 'preserve-existing'
 }
 
 function createAssistantMaintenanceNotificationResolvedSession(input: {
@@ -1966,8 +2107,7 @@ function isAssistantNotificationScheduledOccurrence(
 
 function resolveAssistantNotificationTurnProfile(
   input: AssistantNotificationInput,
-  usageOptimizerScope: UsageOptimizerFeedbackScope | null,
-): Required<AssistantCodexTurnThreadScopeProfile> | null {
+): Required<AssistantCodexTurnThreadScopeProfile> {
   if (isAssistantNotificationMaintenanceExactSkip(input)) {
     return ASSISTANT_MAINTENANCE_TURN_PROFILE
   }
@@ -1984,16 +2124,20 @@ function resolveAssistantNotificationTurnProfile(
     return ASSISTANT_INTERACTIVE_NOTIFICATION_TURN_PROFILE
   }
   if (input.executionContext?.hosted?.gameRecapScope != null) {
-    return ASSISTANT_GAME_RECAP_NOTIFICATION_TURN_PROFILE
+    return input.executionContext.hosted.gameRecapScope.show ? ASSISTANT_INTERACTIVE_NOTIFICATION_TURN_PROFILE : ASSISTANT_GAME_RECAP_NOTIFICATION_TURN_PROFILE
   }
   if (input.executionContext?.hosted?.gameMissedCheckInScope != null) {
     return ASSISTANT_GAME_RECAP_NOTIFICATION_TURN_PROFILE
   }
-  if (isAssistantOnboardingGoalCheckinNotification(input) || usageOptimizerScope !== null) {
+  if (isAssistantOnboardingGoalCheckinNotification(input)) {
     return ASSISTANT_INTERACTIVE_NOTIFICATION_TURN_PROFILE
   }
+  // A scheduled occurrence never shares the conversation's Codex thread. Its
+  // tool list differs from a reply's and thread/resume cannot replace tools,
+  // so sharing only made each side restart the other. It reads the
+  // conversation as transcript history instead.
   return isAssistantNotificationScheduledOccurrence(input)
-    ? null
+    ? ASSISTANT_INTERACTIVE_NOTIFICATION_TURN_PROFILE
     : ASSISTANT_SYSTEM_NOTIFICATION_TURN_PROFILE
 }
 
@@ -2118,12 +2262,44 @@ function runtimeOwnsNotificationPresentation(result: ExecutedAssistantProviderTu
   return result.responseCard != null || result.providerAuthoredResponse != null && result.response !== result.providerAuthoredResponse
 }
 
+function textOnlyGameNotification(gameRecapTurn: boolean, policy: AssistantNotificationResponsePolicy): boolean {
+  return gameRecapTurn || policy.kind === 'game_group_missed_check_in' || policy.kind === 'game_evening_check_in'
+    || policy.kind === 'game_private_evening_check_in' || policy.kind === 'game_private_kickoff'
+}
+
+async function buildNotificationPromptWithDeliveryHistory(context: {
+  input: AssistantNotificationInput
+  messageInput: AssistantMessageInput
+  session: AssistantSession
+  sharedPlan: Awaited<ReturnType<typeof resolveAssistantTurnSharedPlan>>
+}): Promise<string> {
+  const { input, messageInput, session, sharedPlan } = context
+  const policy = input.responsePolicy ?? { kind: 'allow_send_or_skip' }
+  // A missed-day note reports a miss once per event; last night's question never covers it.
+  if (!assistantNotificationAllowsSkip(policy) || policy.kind === 'game_missed_check_in'
+    || policy.kind === 'game_group_missed_check_in'
+    || input.turnPolicy?.kind === 'maintenance-exact-skip' || input.notificationPromptProfile) {
+    return messageInput.prompt
+  }
+  const history = await readNotificationDeliveryHistory({
+    vault: input.vault,
+    destination: resolveAssistantCurrentAudienceDeliveryFields({
+      input: messageInput, session, sharedPlan,
+    }),
+  })
+  return history ? `${messageInput.prompt}\n\n${history}` : messageInput.prompt
+}
+
+function assistantNotificationAllowsSkip(policy: AssistantNotificationResponsePolicy): boolean {
+  return policy.kind === 'allow_send_or_skip' || policy.kind === 'game_missed_check_in'
+    || policy.kind === 'game_group_missed_check_in' || policy.kind === 'game_evening_check_in'
+    || policy.kind === 'game_private_evening_check_in' || policy.kind === 'game_private_kickoff'
+}
+
 function assertAssistantNotificationSkipAllowed(
   policy: AssistantModelBackedNotificationResponsePolicy,
 ): void {
-  if (policy.kind === 'allow_send_or_skip' || policy.kind === 'game_missed_check_in' || policy.kind === 'game_group_missed_check_in') {
-    return
-  }
+  if (assistantNotificationAllowsSkip(policy)) return
 
   throw new VaultCliError(
     'ASSISTANT_NOTIFICATION_RESPONSE_REQUIRED',
@@ -2293,4 +2469,57 @@ function startAssistantNotificationTyping(input: {
     input: input.messageInput, precedence: 'audience-first',
     session: input.resolved.session, sharedPlan: input.sharedPlan,
   })
+}
+
+function assertVerifiedNotificationAudience(scope: ReturnType<typeof resolveAssistantConversationScope>): asserts scope is Exclude<typeof scope, 'unverified-external'> {
+  if (scope === 'unverified-external') throw new VaultCliError(
+    'ASSISTANT_AUDIENCE_UNVERIFIED', 'Notification audience could not be verified as direct or group.')
+}
+
+async function completePreparedRecapNotification(prepared: { kind: 'retired' } | { kind: 'recovered'; text: string; video?: AssistantSavedGameRecapVideo },
+  input: Omit<Parameters<typeof sendAssistantExactTextNotificationLocal>[0], 'responseText' | 'session' | 'privateCompletionContinuitySessionId'> & {
+    resolved: { session: AssistantSession; privateCompletionContinuitySessionId?: string | null }
+  }): Promise<AssistantNotificationResult> {
+  if (prepared.kind === 'retired') return {
+    decision: { kind: 'skip', privateSummary: 'Recap generation retired.' },
+    deliveryOutcome: null, response: null, session: input.resolved.session }
+  return sendAssistantExactTextNotificationLocal({ ...input, responseText: prepared.text, recapVideo: prepared.video,
+    session: input.resolved.session, privateCompletionContinuitySessionId: input.resolved.privateCompletionContinuitySessionId ?? null })
+}
+
+async function prepareRecapNotification(hosted: AssistantHostedExecutionContext | null | undefined,
+  context: ReturnType<typeof createAssistantHostedToolContext> | null,
+  failed = false): Promise<{ kind: 'continue' } | { kind: 'retired' } | { kind: 'recovered'; text: string; video?: AssistantSavedGameRecapVideo }> {
+  const scope = hosted?.gameRecapScope
+  if (!scope?.show || !hosted?.groupTool) return { kind: 'continue' }
+  const origin = { kind: 'game_recap' as const, gameId: scope.gameId, eventId: scope.eventId }
+  // A wake that asked for a video asks which one Web accepted, so a retried turn can still send it.
+  const recovered = await hosted.groupTool.request({ action: 'read_game', origin, recapRead: { kind: 'recover', ...(failed ? { failed: true } : {}), ...(scope.video ? { video: true } : {}) } })
+  if (recovered.result.status !== 'ok') {
+    if ('error' in recovered.result && recovered.result.error === 'recap_generation_retired') return { kind: 'retired' }
+    throw new Error('Recap completion is unavailable.')
+  }
+  if ('chatLine' in recovered.result && recovered.result.chatLine) {
+    let video: AssistantSavedGameRecapVideo | undefined
+    const recording = context ? { ...context, recordSavedGameRecapChatLine: (_line: string, accepted?: AssistantSavedGameRecapVideo) => {
+      video = accepted
+      context.recordSavedGameRecapChatLine?.(_line, accepted)
+    } } : null
+    await recordAcceptedRecap({ context: recording, origin: scope }, recovered.result, true)
+    return { kind: 'recovered', text: recovered.result.chatLine, ...(video ? { video } : {}) }
+  }
+  return { kind: 'continue' }
+}
+
+async function completeFailedRecap(error: unknown, hosted: AssistantHostedExecutionContext | null | undefined,
+  context: ReturnType<typeof createAssistantHostedToolContext> | null, savedChatLine: string | null,
+  onFlex: boolean) {
+  if (!hosted?.gameRecapScope?.show || savedChatLine !== null) throw error
+  // Inside the Flex budget, keep unfinished writing on the exact generation
+  // instead of sealing a template (or retiring a remake), so the mailbox can
+  // retry capacity. Once on the standard tier, failures settle as before.
+  if (onFlex && isAssistantProviderCapacityError(error)) throw error
+  const completed = await prepareRecapNotification(hosted, context, true)
+  if (completed.kind === 'continue') throw error
+  return completed
 }

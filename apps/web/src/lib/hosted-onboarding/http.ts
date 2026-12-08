@@ -1,3 +1,5 @@
+import { withPublicApiCryptoScope } from "../hosted-web/request-crypto-scope";
+import { RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import { Prisma } from "@prisma/client";
 
 import {
@@ -114,8 +116,12 @@ function mapHostedOnboardingError(error: unknown) {
   }
 
   const mapping = mapDomainJsonError(error);
-  // Result-size attribution is log-only; preserve the existing response body.
-  if (error.code === "CONNECTED_APPS_RESULT_TOO_LARGE") {
+  // The delivery owner already records expected projection deferrals.
+  if (error.code === "HOSTED_VAULT_SHARE_DELIVERY_DEFERRED") {
+    return { ...mapping, log: null };
+  }
+  // Operational diagnostics belong only in the route log.
+  if (error.code === "CONNECTED_APPS_RESULT_TOO_LARGE" || error.code === "PROGRESS_UNAVAILABLE") {
     delete mapping.error.details;
   }
   const logDetails = describeHostedOnboardingDomainErrorDetailsForLog(error.details);
@@ -140,7 +146,7 @@ function mapHostedOnboardingBodyReadError(
   error: unknown,
   options: HostedOnboardingBoundedBodyOptions,
 ): unknown {
-  if (!(error instanceof RangeError)) {
+  if (!(error instanceof RequestBodyTooLargeError)) {
     return error;
   }
 
@@ -446,4 +452,6 @@ const hostedOnboardingJsonRouteHelpers = createJsonRouteHelpers({
 
 export const jsonOk = hostedOnboardingJsonRouteHelpers.jsonOk;
 export const jsonError = hostedOnboardingJsonRouteHelpers.jsonError;
-export const withJsonError = hostedOnboardingJsonRouteHelpers.withJsonError;
+export function withJsonError<TArgs extends unknown[]>(handler: (...args: TArgs) => Promise<Response>) {
+  return hostedOnboardingJsonRouteHelpers.withJsonError(withPublicApiCryptoScope(handler));
+}

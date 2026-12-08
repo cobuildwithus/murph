@@ -52,6 +52,12 @@ export interface HostedLocalDevHarness {
   ): Promise<{ attemptId: string; ok: true; startedAt: string }>;
   assertNoInterventions(): void;
   assertStripeListenerAlive(): void;
+  /**
+   * Freezes the owned `stripe listen` process, so Stripe events stop reaching
+   * the web app the way a missing endpoint subscription or outage would.
+   * Returns the function that lets it run again.
+   */
+  pauseStripeListenerForTest(): () => void;
   config: ReturnType<typeof resolveHostedLocalDevConfig>;
   /** The app-session HMAC key the web process runs with. */
   hostedAppSessionHmacKey: string;
@@ -163,6 +169,7 @@ export async function startHostedLocalDevHarness(input: {
   resetPersistDir?: boolean;
   statusHeaders?: (userId: string) => HeadersInit;
   statusPath?: (userId: string) => string;
+  reportReadinessTimings?: boolean;
   streamLogs?: boolean;
   testControls?: boolean;
   webProcessEnvOverrides?: NodeJS.ProcessEnv;
@@ -229,6 +236,7 @@ export async function startHostedLocalDevHarness(input: {
     stack = await startHostedLocalDevStack({
       env: runtimeEnv,
       pipeOutput: streamLogs,
+      reportReadinessTimings: input.reportReadinessTimings,
       ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
       ...(input.webProcessEnvOverrides
         ? { webProcessEnvOverrides: input.webProcessEnvOverrides }
@@ -281,6 +289,24 @@ export async function startHostedLocalDevHarness(input: {
             "The hosted-local scenario requires its owned stripe listen process to remain alive.",
           );
         }
+      },
+      pauseStripeListenerForTest: (): (() => void) => {
+        const child = stack?.processes.stripe?.child;
+        if (!child?.pid || child.exitCode !== null) {
+          throw new Error("The hosted-local scenario has no running stripe listen process to pause.");
+        }
+        const pid = child.pid;
+        process.kill(pid, "SIGSTOP");
+        let resumed = false;
+        return (): void => {
+          if (resumed) {
+            return;
+          }
+          resumed = true;
+          if (child.exitCode === null) {
+            process.kill(pid, "SIGCONT");
+          }
+        };
       },
       config: {
         ...config,

@@ -1,3 +1,4 @@
+import { seedStoredAccount } from "./store-test-helpers.ts";
 import { describe, expect, it } from "vitest";
 
 import { SqliteDeviceSyncStore } from "../src/store.ts";
@@ -12,7 +13,7 @@ describe("bounded sync-result metadata", () => {
         junctionTemporalSweepV1: "synthetic-sweep",
         junctionProfileSummaryCheckedAt: "2025-04-01T00:00:00.000Z",
         junctionProfileSummaryNormalizationRevision: 2,
-        junctionHistoricalBackfillStatus: "coverage_v3_complete",
+        junctionHistoricalBackfillStatus: "coverage_v4_complete",
         junctionHistoricalBackfillEmptyAttempts: 0,
         junctionHistoricalBackfillLastEmptyAt: null,
         junctionHistoricalBackfillWindowStart: "2025-01-01",
@@ -23,7 +24,7 @@ describe("bounded sync-result metadata", () => {
         ...progress,
       };
       try {
-        const account = store.upsertAccount({
+        const account = seedStoredAccount(store, {
           provider: "junction",
           externalAccountId: "synthetic-progress-account",
           credential: { kind: "provider_config", providerConfigKey: "junction", credentialMetadata: {} },

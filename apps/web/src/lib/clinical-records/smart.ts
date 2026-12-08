@@ -1,8 +1,11 @@
+import type { DeviceSyncAppConnectReturn } from "@murphai/device-syncd/types";
+import { epicTokenRequest, type EpicClientAuth } from "./epic-client-auth";
+import { isClinicalReturnState } from "./return-query";
 import { createHash, randomBytes } from "node:crypto";
 
 import { normalizeClinicalFhirPatientId } from "@murphai/clinical-records";
 
-import { clinicalRecordsError } from "./errors";
+import { clinicalOAuthErrorName, clinicalRecordsError } from "./errors";
 import {
   buildEpicBetaSmartResourceScope,
   buildEpicBinarySmartResourceScope,
@@ -45,14 +48,28 @@ export function createSmartPkce(): {
   };
 }
 
-export function createSmartState(): { state: string; stateHash: string } {
-  const state = `crs_${randomBytes(32).toString("base64url")}`;
+export function createSmartState(appReturn: DeviceSyncAppConnectReturn | null = null): { state: string; stateHash: string } {
+  const nonce = randomBytes(32).toString("base64url");
+  const state = appReturn ? `crs_${appReturn}_${nonce}` : `crs_${nonce}`;
   return { state, stateHash: hashSmartState(state) };
 }
 
 export function normalizeSmartStateHash(state: string): string | null {
-  return /^crs_[A-Za-z0-9_-]{43}$/u.test(state) ? hashSmartState(state) : null;
+  return isClinicalReturnState(state) ? hashSmartState(state) : null;
 }
+
+type SmartPermissionVersion = "v1" | "v2";
+
+/** Decides which advertised OAuth endpoints may receive credentials. */
+export interface SmartEndpointTrust {
+  authorization(value: unknown, fhirBase: URL): string;
+  token(value: unknown, fhirBase: URL): string;
+}
+
+const SAME_ORIGIN_ENDPOINT_TRUST: SmartEndpointTrust = {
+  authorization: (value, fhirBase) => requirePinnedEndpoint(value, fhirBase, "SMART authorization endpoint"),
+  token: (value, fhirBase) => requirePinnedEndpoint(value, fhirBase, "SMART token endpoint"),
+};
 
 export async function discoverSmartConfiguration(input: {
   requestOfflineAccess?: boolean;
@@ -60,6 +77,8 @@ export async function discoverSmartConfiguration(input: {
   fhirBaseUrl: string;
   requestedBaseScopes: readonly string[];
   resourceTypes: readonly string[];
+  endpointTrust?: SmartEndpointTrust;
+  permissionVersion?: SmartPermissionVersion;
 }): Promise<SmartConfiguration> {
   const fhirBase = new URL(input.fhirBaseUrl);
   const metadataUrl = new URL(`${fhirBase.pathname.replace(/\/$/u, "")}/.well-known/smart-configuration`, fhirBase.origin);
@@ -82,21 +101,25 @@ export async function discoverSmartConfiguration(input: {
   const capabilities = requireStringArray(body.capabilities, "SMART capabilities", 128);
   const scopeSelection = selectSmartRequestedScopes({
     capabilities,
+    permissionVersion: input.permissionVersion,
     requestOfflineAccess: input.requestOfflineAccess,
     requestedBaseScopes: input.requestedBaseScopes,
     resourceTypes: input.resourceTypes,
   });
+  const trust = input.endpointTrust ?? SAME_ORIGIN_ENDPOINT_TRUST;
   return {
-    authorizationEndpoint: requirePinnedEndpoint(body.authorization_endpoint, fhirBase, "SMART authorization endpoint"),
+    authorizationEndpoint: trust.authorization(body.authorization_endpoint, fhirBase),
     requestedResourceTypes: scopeSelection.resourceTypes,
     requestedScopes: scopeSelection.scopes,
-    tokenEndpoint: requirePinnedEndpoint(body.token_endpoint, fhirBase, "SMART token endpoint"),
+    tokenEndpoint: trust.token(body.token_endpoint, fhirBase),
   };
 }
 
 export function selectSmartRequestedScopes(input: {
   requestOfflineAccess?: boolean;
   capabilities: readonly string[];
+  /** A registration pinned to one SMART version requires that exact capability. */
+  permissionVersion?: SmartPermissionVersion;
   requestedBaseScopes: readonly string[];
   resourceTypes: readonly string[];
 }): { resourceTypes: string[]; scopes: string[] } {
@@ -107,11 +130,13 @@ export function selectSmartRequestedScopes(input: {
       "The provider does not advertise standalone patient launch support.",
     );
   }
-  const permissionVersion = capabilities.has("permission-v2")
-    ? "v2"
-    : capabilities.has("permission-v1")
-      ? "v1"
-      : null;
+  const permissionVersion = input.permissionVersion
+    ? capabilities.has(`permission-${input.permissionVersion}`) ? input.permissionVersion : null
+    : capabilities.has("permission-v2")
+      ? "v2"
+      : capabilities.has("permission-v1")
+        ? "v1"
+        : null;
   if (!permissionVersion) {
     throw providerUnavailable(
       "CLINICAL_RECORD_SMART_SCOPES_UNSUPPORTED",
@@ -152,6 +177,7 @@ export function buildSmartAuthorizationUrl(input: {
   clientId: string;
   redirectUri: string;
   requestedScopes: readonly string[];
+  nonce?: string;
   state: string;
 }): string {
   const url = new URL(input.authorizationEndpoint);
@@ -160,6 +186,7 @@ export function buildSmartAuthorizationUrl(input: {
     client_id: input.clientId,
     code_challenge: input.challenge,
     code_challenge_method: "S256",
+    ...(input.nonce ? { nonce: input.nonce } : {}),
     redirect_uri: input.redirectUri,
     response_type: "code",
     scope: input.requestedScopes.join(" "),
@@ -169,35 +196,28 @@ export function buildSmartAuthorizationUrl(input: {
 }
 
 export async function exchangeSmartAuthorizationCode(input: {
-  clientSecret?: string;
-  clientId: string;
+  auth: EpicClientAuth;
   code: string;
   fetchImpl?: typeof fetch;
   redirectUri: string;
   requestedScopes: readonly string[];
   tokenEndpoint: string;
+  validateIdToken?: (value: unknown) => Promise<void>;
   verifier: string;
 }): Promise<SmartTokenResponse> {
-  const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), {
-    body: new URLSearchParams({
-      ...(!input.clientSecret ? { client_id: input.clientId } : {}),
-      code: input.code,
-      code_verifier: input.verifier,
-      grant_type: "authorization_code",
-      redirect_uri: input.redirectUri,
-    }),
-    headers: {
-      Accept: "application/json",
-      ...(input.clientSecret ? { Authorization: smartClientAuthorization(input.clientId, input.clientSecret) } : {}),
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    method: "POST",
-    redirect: "manual",
-  }, SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED");
+  const request = await epicTokenRequest(input.auth, input.tokenEndpoint, {
+    code: input.code, code_verifier: input.verifier, grant_type: "authorization_code", redirect_uri: input.redirectUri,
+  });
+  const requestStartedAt = performance.now();
+  const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
+    SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED");
   if (!response.ok) {
+    await warnTokenRejection("Clinical token exchange rejected.", "clinical_token_exchange_rejected",
+      response, input.auth, requestStartedAt);
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED", "The provider did not complete authorization.");
   }
   const body = requireRecord(await readBoundedJson(response), "SMART token response");
+  if (input.validateIdToken) await input.validateIdToken(body.id_token);
   const tokenType = requireBoundedString(body.token_type, "SMART token type", 40);
   if (tokenType.toLowerCase() !== "bearer") {
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_INVALID", "The provider returned an unsupported token type.");
@@ -218,28 +238,36 @@ export async function exchangeSmartAuthorizationCode(input: {
   assertUsefulScopesGranted(input.requestedScopes, grantedScopes);
   const refreshToken = input.requestedScopes.includes("offline_access") && grantedScopes.includes("offline_access") && body.refresh_token !== undefined
     ? requireBoundedString(body.refresh_token, "SMART refresh token", 65_536) : undefined;
-  return { accessToken, expiresInSeconds, grantedScopes, patientId, ...(refreshToken ? { refreshToken } : {}) };
+  // Offline access exists only with a refresh token. Daily notices and the runner's
+  // repeat check read this scope as a connection that syncs again.
+  return { accessToken, expiresInSeconds, patientId, ...(refreshToken ? { refreshToken } : {}),
+    grantedScopes: refreshToken ? grantedScopes : grantedScopes.filter((scope) => scope !== "offline_access") };
 }
 
 export async function refreshSmartAccessToken(input: {
-  clientId: string;
-  clientSecret: string;
+  auth: Exclude<EpicClientAuth, { method: "public" }>;
   refreshToken: string;
   tokenEndpoint: string;
+  sendGrantedScopes?: boolean;
   grantedScopes: readonly string[];
   fetchImpl?: typeof fetch;
-}): Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number; grantedScopes: readonly string[]; patientId?: string }> {
-  const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), {
-    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: input.refreshToken }),
-    headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded",
-      Authorization: smartClientAuthorization(input.clientId, input.clientSecret) },
-    method: "POST", redirect: "manual",
-  }, SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_REFRESH_FAILED");
-  if (!response.ok) throw clinicalRecordsError({
-    code: response.status === 429 || response.status >= 500 ? "CLINICAL_RECORD_SMART_REFRESH_TEMPORARILY_UNAVAILABLE" : "CLINICAL_RECORD_SMART_REFRESH_REJECTED",
-    httpStatus: 503, retryable: response.status === 429 || response.status >= 500,
-    message: "The provider could not renew medical-record access.",
+}): Promise<{ accessToken: string; successorReturned: boolean; refreshToken: string; expiresInSeconds: number; grantedScopes: readonly string[]; patientId?: string }> {
+  const request = await epicTokenRequest(input.auth, input.tokenEndpoint, {
+    grant_type: "refresh_token", refresh_token: input.refreshToken,
+    ...(input.sendGrantedScopes && { scope: input.grantedScopes.join(" ") }),
   });
+  const requestStartedAt = performance.now();
+  const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
+    SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_REFRESH_FAILED");
+  if (!response.ok) {
+    await warnTokenRejection("Clinical token refresh rejected.", "clinical_token_refresh_rejected",
+      response, input.auth, requestStartedAt);
+    throw clinicalRecordsError({
+      code: response.status === 429 || response.status >= 500 ? "CLINICAL_RECORD_SMART_REFRESH_TEMPORARILY_UNAVAILABLE" : "CLINICAL_RECORD_SMART_REFRESH_REJECTED",
+      httpStatus: 503, retryable: response.status === 429 || response.status >= 500,
+      message: "The provider could not renew medical-record access.",
+    });
+  }
   const body = requireRecord(await readBoundedJson(response), "SMART refresh response");
   if (requireBoundedString(body.token_type, "SMART token type", 40).toLowerCase() !== "bearer") {
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_INVALID", "The provider returned an unsupported token type.");
@@ -255,14 +283,22 @@ export async function refreshSmartAccessToken(input: {
   if (!expiresInSeconds) throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_INVALID", "The provider did not return an access lifetime.");
   return {
     accessToken: requireBoundedString(body.access_token, "SMART access token", 65_536),
+    successorReturned: body.refresh_token !== undefined,
     refreshToken: body.refresh_token === undefined ? input.refreshToken : requireBoundedString(body.refresh_token, "SMART refresh token", 65_536),
     expiresInSeconds, grantedScopes, ...(patientId ? { patientId } : {}),
   };
 }
 
-function smartClientAuthorization(clientId: string, clientSecret: string): string {
-  const encoded = (value: string) => new URLSearchParams({ value }).toString().slice(6);
-  return `Basic ${Buffer.from(`${encoded(clientId)}:${encoded(clientSecret)}`, "utf8").toString("base64")}`;
+// A signed client that a portal cannot verify fails slowly when the portal times out fetching our key set.
+async function warnTokenRejection(message: string, eventCode: string, response: Response,
+  auth: EpicClientAuth, requestStartedAt: number) {
+  const timeToHeadersMs = Math.round(performance.now() - requestStartedAt);
+  const body = await readBoundedJson(response).catch(() => null);
+  const oauthError = body && typeof body === "object" ? Reflect.get(body, "error") : null;
+  console.warn(message, {
+    eventCode, providerStatus: response.status, oauthError: clinicalOAuthErrorName(oauthError),
+    authMethod: auth.method, timeToHeadersMs,
+  });
 }
 
 async function fetchWithTimeout(
@@ -348,7 +384,7 @@ export function readGrantedSmartResourceTypes(
   return readGrantedEpicBetaResourceTypes(scopes, candidates);
 }
 
-function requirePinnedEndpoint(value: unknown, fhirBase: URL, label: string): string {
+export function requirePinnedEndpoint(value: unknown, fhirBase: URL, label: string): string {
   const text = requireBoundedString(value, label, 2_048);
   const endpoint = new URL(text);
   if (

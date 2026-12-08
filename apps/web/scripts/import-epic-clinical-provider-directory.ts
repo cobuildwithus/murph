@@ -1,3 +1,6 @@
+import { ORACLE_ACQUISITION_POLICY, ORACLE_INTEGRATION_ID } from "../src/lib/clinical-records/oracle-policy";
+import type { DirectoryFacilityTuple } from "../src/lib/clinical-records/directory-geography";
+import { postalCentroid } from "../src/lib/clinical-records/postal-centroids";
 import { createHash } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -6,13 +9,19 @@ import { pathToFileURL } from "node:url";
 import {
   EPIC_ACQUISITION_POLICY,
   EPIC_ACQUISITION_POLICY_ID,
-  type EpicAcquisitionPolicy,
 } from "../src/lib/clinical-records/epic-policy";
 import {
   CLINICAL_PROVIDER_DIRECTORY_SCHEMA,
   buildEpicProviderDirectoryEntryId,
   parseClinicalProviderDirectory,
 } from "../src/lib/clinical-records/provider-directory";
+import {
+  assertDirectoryRefreshCounts,
+  holdDirectoryChangesForReview,
+  isOracleUpstreamId,
+  oracleFhirTenant,
+  type HeldDirectoryChange,
+} from "../src/lib/clinical-records/provider-directory-artifact";
 
 const MAX_INPUT_BYTES = 256 * 1_024 * 1_024;
 const BRAND_IDENTIFIER_SYSTEM = "https://open.epic.com/brand-identifier";
@@ -30,21 +39,22 @@ const EPIC_SANDBOX_ENTRY = {
 
 type JsonRecord = Record<string, unknown>;
 
-interface EpicProviderDirectoryArtifactV2 {
+interface ProviderDirectoryArtifactV2 {
   entries: Array<{
     aliases: string[];
     brandName: string;
-    clientIdEnvironmentKey:
-      | "EPIC_SMART_CLIENT_ID"
-      | "EPIC_SMART_NON_PRODUCTION_CLIENT_ID";
+    clientIdEnvironmentKey?: "EPIC_SMART_CLIENT_ID" | "EPIC_SMART_NON_PRODUCTION_CLIENT_ID";
+    integration?: typeof ORACLE_INTEGRATION_ID;
+    upstreamId?: string;
     fhirBaseUrl: string;
     id: string;
-    locations: Array<[string | null, string | null, string | null, string | null]>;
+    locations: DirectoryFacilityTuple[];
     policyId: string;
   }>;
   generatedAt: string;
-  policies: readonly EpicAcquisitionPolicy[];
+  policies: readonly (typeof EPIC_ACQUISITION_POLICY | typeof ORACLE_ACQUISITION_POLICY)[];
   schema: typeof CLINICAL_PROVIDER_DIRECTORY_SCHEMA;
+  sources?: { vendor: "oracle"; commit: string; url: string; sha256: string }[];
   sourceBundleSha256: string;
   version: string;
 }
@@ -58,7 +68,7 @@ if (entrypointPath && import.meta.url === pathToFileURL(path.resolve(entrypointP
 }
 
 async function main(): Promise<void> {
-  const { inputPath, outputPath } = parseArguments(process.argv.slice(2));
+  const { allowCountDrop, heldOutputPath, inputPath, outputPath, oracleInput, oracleCommit } = parseArguments(process.argv.slice(2));
   if (inputPath !== "-") {
     const inputStats = await stat(inputPath);
     if (!inputStats.isFile() || inputStats.size <= 0 || inputStats.size > MAX_INPUT_BYTES) {
@@ -68,9 +78,104 @@ async function main(): Promise<void> {
   const sourceBytes = inputPath === "-"
     ? await readBoundedStdin()
     : await readFile(inputPath);
-  const artifact = buildEpicProviderDirectoryArtifact(sourceBytes);
+  let oracle: OracleSource | undefined;
+  if (oracleInput && oracleCommit) {
+    const info = await stat(oracleInput);
+    if (!info.isFile() || info.size > MAX_ORACLE_BYTES) throw new RangeError("Oracle source exceeds 32 MiB.");
+    oracle = { bytes: await readFile(oracleInput), commit: oracleCommit };
+  }
+  const previous = await readFile(outputPath, "utf8");
+  const { artifact, held } = refreshEpicProviderDirectory(sourceBytes, previous, { allowCountDrop, oracle });
   await writeFile(outputPath, `${JSON.stringify(artifact)}\n`, { encoding: "utf8", mode: 0o644 });
-  process.stdout.write(`Wrote ${artifact.entries.length} Epic Clinical Records directory entries to ${path.relative(process.cwd(), outputPath)}.\n`);
+  if (heldOutputPath) await writeFile(heldOutputPath, `${JSON.stringify(held)}\n`, { encoding: "utf8", mode: 0o644 });
+  process.stdout.write(`Wrote ${artifact.entries.length} Clinical Records directory entries to ${path.relative(process.cwd(), outputPath)}.\n`);
+  if (held.length) process.stdout.write(`Held ${held.length} directory changes for review.\n`);
+}
+
+// Applies the shared refresh hold against the committed directory text: existing
+// entries keep their published connection fields, entries missing upstream stay
+// as published, held new entries are left out, and the held changes go to a person.
+export function refreshEpicProviderDirectory(
+  source: string | Uint8Array,
+  previousText: string,
+  options: { allowCountDrop?: boolean; oracle?: OracleSource } = {},
+): { artifact: ProviderDirectoryArtifactV2; held: HeldDirectoryChange[] } {
+  // The production parser proves the committed shape before its raw entries are reused.
+  const previous: ProviderDirectoryArtifactV2 = JSON.parse(previousText);
+  const prior = parseClinicalProviderDirectory(previous);
+  const upstream = buildEpicProviderDirectoryArtifact(source);
+  if (options.oracle) appendOracleDirectory(upstream, options.oracle);
+  else if (previous.policies.some(policy => policy.id === ORACLE_ACQUISITION_POLICY.id)) throw new TypeError("Refreshing a mixed directory requires the pinned Oracle input.");
+  const { entries, held } = holdDirectoryChangesForReview(previous, upstream);
+  // The publication checker pins the committed policy definitions as well as entries.
+  // Only the reviewed bootstrap can introduce the Oracle definition.
+  const artifact = { ...upstream, entries, policies: previous.policies };
+  const parsed = parseClinicalProviderDirectory(artifact);
+  if (!options.allowCountDrop) assertDirectoryRefreshCounts(prior, parsed);
+  return { artifact, held };
+}
+
+const MAX_ORACLE_BYTES = 32 * 1024 * 1024;
+interface OracleSource { bytes: Uint8Array; commit: string }
+
+/** Builds the upstream candidate. Automatic publication must still apply the refresh hold. */
+export function appendOracleDirectory(artifact: ProviderDirectoryArtifactV2, { bytes, commit }: OracleSource): void {
+  if (!/^[a-f0-9]{40}$/u.test(commit)) throw new TypeError("Expected a pinned Oracle commit.");
+  if (!bytes.length || bytes.length > MAX_ORACLE_BYTES) throw new RangeError("Oracle source is missing or exceeds 32 MiB.");
+  const bundle = requireRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), "Oracle bundle");
+  if (bundle.resourceType !== "Bundle" || bundle.type !== "collection") throw new TypeError("Expected an Oracle collection Bundle.");
+  const resources = requireArray(bundle.entry, "Oracle entries").map(entry =>
+    requireRecord(requireRecord(entry, "Oracle entry").resource, "Oracle resource"));
+  const endpoints = indexActiveOracleEndpoints(resources);
+  // Like Epic, an unusable row is skipped. A tenant publishes once: the organization with the lowest id wins.
+  const organizationId = (resource: JsonRecord) => (typeof resource.id === "string" ? resource.id : "");
+  const organizations = resources
+    .filter(resource => resource.resourceType === "Organization" && resource.active !== false && Array.isArray(resource.endpoint))
+    .sort((left, right) => {
+      const [a, b] = [organizationId(left), organizationId(right)];
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  const ids = new Set<string>();
+  for (const resource of organizations) {
+    const brandName = optionalString(resource.name, 160);
+    if (!brandName) continue;
+    for (const link of resource.endpoint as unknown[]) {
+      const endpoint = endpoints.get(readReference(link) ?? "");
+      if (!endpoint) continue;
+      const id = "oracle-" + createHash("sha256").update(endpoint.tenant).digest("hex").slice(0, 20);
+      if (ids.has(id)) continue;
+      ids.add(id);
+      const oid = readIdentifier(resource.identifier, "urn:ietf:rfc:3986");
+      artifact.entries.push({
+        aliases: [], brandName, fhirBaseUrl: endpoint.base, id,
+        integration: ORACLE_INTEGRATION_ID, locations: readLocations(resource),
+        policyId: ORACLE_ACQUISITION_POLICY.id, ...(isOracleUpstreamId(oid) ? { upstreamId: oid } : {}),
+      });
+    }
+  }
+  artifact.entries.sort((left, right) => left.id.localeCompare(right.id));
+  artifact.policies = [EPIC_ACQUISITION_POLICY, ORACLE_ACQUISITION_POLICY];
+  artifact.sources = [{ vendor: "oracle", commit,
+    url: `https://raw.githubusercontent.com/oracle-samples/ignite-endpoints/${commit}/oracle_health_fhir_endpoints/millennium_patient_r4_endpoints.json`,
+    sha256: createHash("sha256").update(bytes).digest("hex") }];
+  parseClinicalProviderDirectory(artifact);
+}
+
+function indexActiveOracleEndpoints(resources: JsonRecord[]) {
+  const endpoints = new Map<string, { base: string; tenant: string } | null>();
+  for (const resource of resources) {
+    if (resource.resourceType !== "Endpoint" || resource.status !== "active") continue;
+    const address = resource.address;
+    const id = optionalString(resource.id, 100);
+    if (!id || typeof address !== "string" || !address.endsWith("/")) continue;
+    const base = address.slice(0, -1);
+    const tenant = oracleFhirTenant(base);
+    if (!tenant) continue;
+    // Two endpoints with one id make the reference ambiguous, so neither publishes.
+    const reference = `Endpoint/${id}`;
+    endpoints.set(reference, endpoints.has(reference) ? null : { base, tenant });
+  }
+  return endpoints;
 }
 
 async function readBoundedStdin(): Promise<Buffer> {
@@ -92,7 +197,7 @@ async function readBoundedStdin(): Promise<Buffer> {
 
 export function buildEpicProviderDirectoryArtifact(
   source: string | Uint8Array,
-): EpicProviderDirectoryArtifactV2 {
+): ProviderDirectoryArtifactV2 {
   const sourceBytes = typeof source === "string" ? Buffer.from(source, "utf8") : source;
   if (sourceBytes.byteLength <= 0 || sourceBytes.byteLength > MAX_INPUT_BYTES) {
     throw new RangeError("Epic User-access Brands bundle is missing or exceeds the 256 MiB import bound.");
@@ -136,7 +241,7 @@ export function buildEpicProviderDirectoryArtifact(
     brandIdentifier: string;
     brandName: string;
     endpoint: string;
-    facilities: Array<{ city: string | null; name: string | null; postalCode: string | null; state: string | null }>;
+    facilities: DirectoryFacilityTuple[];
   }>();
 
   for (const organization of organizations) {
@@ -150,18 +255,11 @@ export function buildEpicProviderDirectoryArtifact(
       brandIdentifier,
       brandName,
       endpoint,
-      facilities: readAddresses(organization.resource.address, brandName),
+      facilities: readLocations(organization.resource),
     });
   }
 
-  for (const organization of organizations) {
-    const parentReference = readReference(organization.resource.partOf);
-    if (!parentReference) continue;
-    const primary = primaryBrands.get(parentReference);
-    if (!primary) continue;
-    const facilityName = optionalString(organization.resource.name, 180);
-    primary.facilities.push(...readAddresses(organization.resource.address, facilityName));
-  }
+  attachFacilities(organizations, primaryBrands);
 
   const entries = [
     EPIC_SANDBOX_ENTRY,
@@ -170,14 +268,10 @@ export function buildEpicProviderDirectoryArtifact(
         aliases: [...new Set(brand.aliases)].sort((left, right) => left.localeCompare(right)),
         brandName: brand.brandName,
         clientIdEnvironmentKey: "EPIC_SMART_CLIENT_ID" as const,
-        locations: deduplicateFacilities(brand.facilities).map((facility) =>
-          [
-            facility.name,
-            facility.city,
-            facility.state,
-            facility.postalCode,
-          ] satisfies [string | null, string | null, string | null, string | null]
-        ),
+        locations: [...new Map(brand.facilities.map(tuple => [JSON.stringify(tuple), tuple])).values()]
+          .sort((left, right) => (left[2] ?? "").localeCompare(right[2] ?? "")
+            || (left[1] ?? "").localeCompare(right[1] ?? "") || (left[0] ?? "").localeCompare(right[0] ?? "")
+            || JSON.stringify(left).localeCompare(JSON.stringify(right), "en")),
         fhirBaseUrl: brand.endpoint,
         id: buildEpicProviderDirectoryEntryId(brand.brandIdentifier),
         policyId: EPIC_ACQUISITION_POLICY_ID,
@@ -185,7 +279,7 @@ export function buildEpicProviderDirectoryArtifact(
   ]
     .sort((left, right) => left.id.localeCompare(right.id));
 
-  const artifact: EpicProviderDirectoryArtifactV2 = {
+  const artifact: ProviderDirectoryArtifactV2 = {
     entries,
     generatedAt,
     policies: [EPIC_ACQUISITION_POLICY],
@@ -197,19 +291,52 @@ export function buildEpicProviderDirectoryArtifact(
   return artifact;
 }
 
-function parseArguments(args: string[]): { inputPath: string; outputPath: string } {
-  let input: string | null = null;
-  let output = DEFAULT_OUTPUT;
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index];
-    if (argument === "--input") input = args[index + 1] ?? null;
-    if (argument === "--output") output = args[index + 1] ?? output;
-    if (argument === "--input" || argument === "--output") index += 1;
+function attachFacilities(
+  organizations: readonly { resource: JsonRecord; fullUrl: string }[],
+  primaryBrands: ReadonlyMap<string, { facilities: DirectoryFacilityTuple[] }>,
+) {
+  const byReference = new Map(organizations.map(org => [org.fullUrl, org]));
+  const owners = new Map([...primaryBrands.keys()].map(ref => [ref, ref]));
+  for (const organization of organizations) {
+    if (primaryBrands.has(organization.fullUrl) || organization.resource.active === false) continue;
+    const visited = new Set<string>();
+    let ref: string | null = organization.fullUrl;
+    while (ref && !owners.has(ref) && !visited.has(ref)) {
+      visited.add(ref);
+      const parent = byReference.get(ref);
+      ref = parent && parent.resource.active !== false ? readReference(parent.resource.partOf) : null;
+    }
+    const owner = ref ? owners.get(ref) : undefined;
+    for (const child of visited) owners.set(child, owner ?? "");
+    if (owner) primaryBrands.get(owner)!.facilities.push(...readLocations(organization.resource));
   }
-  if (!input) throw new TypeError("Usage: --input <downloaded Epic Brands Bundle> [--output <versioned artifact path>]");
+}
+
+function parseArguments(args: string[]) {
+  const values = new Map<string, string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]!;
+    if (!["--input", "--output", "--held-output", "--oracle-input", "--oracle-commit"].includes(argument)) continue;
+    const value = args[index + 1];
+    if (!value || value.startsWith("--")) throw new TypeError(`Missing ${argument} path.`);
+    values.set(argument, value);
+    index += 1;
+  }
+  const input = values.get("--input");
+  if (!input) {
+    throw new TypeError("Usage: --input <downloaded Epic Brands Bundle> [--output <versioned artifact path>] "
+      + "[--oracle-input <patient endpoint bundle> --oracle-commit <sha>] [--held-output <held change report>] [--allow-count-drop]");
+  }
+  const oracleInput = values.get("--oracle-input");
+  const oracleCommit = values.get("--oracle-commit");
+  if (Boolean(oracleInput) !== Boolean(oracleCommit)) throw new TypeError("Oracle input and commit are required together.");
+  const heldOutput = values.get("--held-output");
   return {
+    oracleInput, oracleCommit,
+    allowCountDrop: args.includes("--allow-count-drop"),
+    heldOutputPath: heldOutput ? path.resolve(heldOutput) : null,
     inputPath: input === "-" ? input : path.resolve(input),
-    outputPath: path.resolve(output),
+    outputPath: path.resolve(values.get("--output") ?? DEFAULT_OUTPUT),
   };
 }
 
@@ -238,45 +365,21 @@ function readReference(value: unknown): string | null {
   return optionalString((value as JsonRecord).reference, 240);
 }
 
-function readAddresses(value: unknown, name: string | null): Array<{ city: string | null; name: string | null; postalCode: string | null; state: string | null }> {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
-    const record = item as JsonRecord;
-    const city = optionalString(record.city, 120);
-    const state = optionalString(record.state, 80);
-    const postalCode = optionalString(record.postalCode, 24);
-    return city || state || postalCode ? [{ city, name, postalCode, state }] : [];
+function readLocations(resource: JsonRecord): DirectoryFacilityTuple[] {
+  const name = optionalString(resource.name, 180);
+  const aliases = [...new Set(readStringArray(resource.alias, 20, 120))].sort();
+  const addresses = Array.isArray(resource.address) && resource.address.length ? resource.address : [{}];
+  return addresses.flatMap((address): DirectoryFacilityTuple[] => {
+    if (!address || typeof address !== "object" || Array.isArray(address)) return [];
+    const city = optionalString(address.city, 120);
+    const state = optionalString(address.state, 80);
+    const postalCode = optionalString(address.postalCode, 24);
+    const lines = readStringArray(address.line, 4, 180);
+    if (!city && !state && !postalCode && !lines.length && (!resource.partOf || !name)) return [];
+    // Epic's first address line usually repeats the facility name.
+    const street = lines.filter(line => line !== name);
+    return [[name, city, state, postalCode, street, aliases, postalCentroid(postalCode)]];
   });
-}
-
-function deduplicateFacilities(
-  facilities: Array<{ city: string | null; name: string | null; postalCode: string | null; state: string | null }>,
-) {
-  const unique = new Map<string, typeof facilities[number]>();
-  for (const facility of facilities) {
-    const key = [facility.name, facility.city, facility.state, facility.postalCode]
-      .map((value) => value?.toLocaleLowerCase("en-US") ?? "")
-      .join("|");
-    const existing = unique.get(key);
-    if (!existing || compareExactFacility(facility, existing) < 0) {
-      unique.set(key, facility);
-    }
-  }
-  return [...unique.values()].sort((left, right) =>
-    (left.state ?? "").localeCompare(right.state ?? "")
-    || (left.city ?? "").localeCompare(right.city ?? "")
-    || (left.name ?? "").localeCompare(right.name ?? "")
-  );
-}
-
-function compareExactFacility(
-  left: { city: string | null; name: string | null; postalCode: string | null; state: string | null },
-  right: { city: string | null; name: string | null; postalCode: string | null; state: string | null },
-): number {
-  const leftKey = JSON.stringify([left.name, left.city, left.state, left.postalCode]);
-  const rightKey = JSON.stringify([right.name, right.city, right.state, right.postalCode]);
-  return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
 }
 
 function normalizePublicHttpsUrl(value: unknown): string | null {

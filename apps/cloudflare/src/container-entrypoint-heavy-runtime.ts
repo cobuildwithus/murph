@@ -1,3 +1,5 @@
+import { hostedFlexModelCatalogPath, HOSTED_ASSISTANT_ASTRA_MODEL } from "@murphai/hosted-execution/assistant-model";
+import { measureModelRequestContract } from "./deploy-model-request-contract.ts";
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -22,6 +24,7 @@ import {
 
 import {
   DEPLOY_LIVE_MODEL_TURN_SMOKE_EXPECTED_OUTPUT,
+  type DeployAdmissionTier,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_PROMPT,
   readDeployLiveModelTurnSmokeCodexOutputText,
@@ -38,7 +41,7 @@ import {
 } from "./runner-container-ca-env.ts";
 
 const HOSTED_CONTAINER_CODEX_SHELL_SMOKE_TIMEOUT_MS = 45_000;
-const HOSTED_CONTAINER_CODEX_SHELL_SMOKE_MODEL = "gpt-6.1-sol";
+const HOSTED_CONTAINER_CODEX_SHELL_SMOKE_MODEL = "gpt-6.2-sol";
 const HOSTED_CONTAINER_LIVE_MODEL_TURN_SMOKE_TIMEOUT_MS = 60_000;
 const HOSTED_CONTAINER_LIVE_MODEL_TURN_SMOKE_STDOUT_TAIL_MAX_CHARS = 16 * 1024;
 const HOSTED_CONTAINER_LIVE_MODEL_TURN_SMOKE_ERROR_MESSAGE_MAX_CHARS = 512;
@@ -96,8 +99,10 @@ export interface HostedContainerHeavyRuntimeCore {
     signal: AbortSignal;
     tlsCaCertificatePem?: string;
   }): Promise<HostedContainerDirectR2PresignedPutSmokeResult>;
+  measureModelRequestContract(signal: AbortSignal): Promise<string>;
   runLiveModelTurnSmoke(input: {
     model: string;
+    serviceTier?: DeployAdmissionTier;
     signal: AbortSignal;
   }): Promise<HostedContainerLiveModelTurnSmokeResult>;
   runWorkspaceInvocation: typeof runHostedWorkspaceInvocation;
@@ -259,7 +264,9 @@ async function runHostedContainerCodexShellSmoke(input: {
 // production turns use. The raw key never enters the container.
 async function runHostedContainerLiveModelTurnSmoke(input: {
   model: string;
+  serviceTier?: DeployAdmissionTier;
   signal: AbortSignal;
+  localCaptureUrl?: string;
 }): Promise<HostedContainerLiveModelTurnSmokeResult> {
   return await withHostedContainerCodexSmokeWorkspace(input.model, async (workspace) =>
     await new Promise((resolve, reject) => {
@@ -273,6 +280,8 @@ async function runHostedContainerLiveModelTurnSmoke(input: {
       const child = spawn("codex", [
         "exec",
         "--json",
+        ...(input.localCaptureUrl ? ["-c", `model_providers.hosted-shell-smoke.base_url=${JSON.stringify(input.localCaptureUrl)}`] : []),
+        ...(input.serviceTier === "default" ? ["--image", path.join(workspace.smokeVaultRoot, "admission.png")] : []),
         "--skip-git-repo-check",
         "-",
       ], {
@@ -364,7 +373,7 @@ async function runHostedContainerLiveModelTurnSmoke(input: {
         ));
       });
       child.stdin?.end(DEPLOY_LIVE_MODEL_TURN_SMOKE_PROMPT);
-    }));
+    }), input.serviceTier ?? (input.model === DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL ? undefined : "default"));
 }
 
 // Smoke failure text may embed Codex stdout/stderr. Keep only bounded,
@@ -427,6 +436,7 @@ function buildHostedContainerLiveModelTurnSmokeStdoutSafeText(value: string): st
 async function withHostedContainerCodexSmokeWorkspace<T>(
   model: string,
   run: (workspace: { codexHome: string; smokeVaultRoot: string }) => Promise<T>,
+  serviceTier?: DeployAdmissionTier,
 ): Promise<T> {
   const workspaceRoot = await mkdtemp(path.join(tmpdir(), "hosted-codex-shell-smoke-"));
   let codexWorkspaceRoot: string | null = null;
@@ -453,6 +463,12 @@ async function withHostedContainerCodexSmokeWorkspace<T>(
       recursive: true,
     });
     await chmod(smokeVaultRoot, 0o700);
+    // A synthetic solid-color tile exercises image input without reading any member data.
+    if (serviceTier === "default") {
+      await writeFile(path.join(smokeVaultRoot, "admission.png"), Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAe0lEQVR4nO3PUQkAIBTAwJfCRkaxfwVD+HEIgwW4zTr764YLGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLXjsAjeSALUfSpQiAAAAAElFTkSuQmCC", "base64",
+      ), { mode: 0o600 });
+    }
     await writeFile(
       path.join(smokeVaultRoot, "vault.json"),
       `${JSON.stringify({
@@ -477,9 +493,13 @@ async function withHostedContainerCodexSmokeWorkspace<T>(
       ].join("\n"),
       { mode: 0o600 },
     );
+    // Standard probes retain the native instructions and exercise image input.
+    // Priority probes exercise the same complete tool contract with a short synthetic task.
+    const instructionFile = serviceTier === "priority" ? path.join(smokeVaultRoot, "admission-instructions.md") : undefined;
+    if (instructionFile) await writeFile(instructionFile, "Return the requested acknowledgement.", { mode: 0o600 });
     await writeFile(
       path.join(codexHome, "config.toml"),
-      buildHostedContainerCodexShellSmokeConfig(model),
+      buildHostedContainerCodexShellSmokeConfig(model, serviceTier, instructionFile),
       { mode: 0o600 },
     );
 
@@ -530,16 +550,23 @@ function isPathInside(candidate: string, parent: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-export function buildHostedContainerCodexShellSmokeConfig(model: string): string {
-  const modelCatalogJson = readHostedCodexModelCatalogJsonPath();
+export function buildHostedContainerCodexShellSmokeConfig(model: string, serviceTier?: DeployAdmissionTier, instructionFile?: string): string {
+  const webAdmission = serviceTier !== undefined;
+  const catalog = readHostedCodexModelCatalogJsonPath();
+  if (webAdmission && !catalog) throw new Error("Hosted web admission requires the candidate image model catalog.");
+  const modelCatalogJson = serviceTier === "flex" && catalog ? hostedFlexModelCatalogPath(catalog)
+    : webAdmission && model === HOSTED_ASSISTANT_ASTRA_MODEL ? `${catalog}.astra` : catalog;
 
   return [
     `model = ${JSON.stringify(model)}`,
+    ...(instructionFile ? [`model_instructions_file = ${JSON.stringify(instructionFile)}`] : []),
     ...(modelCatalogJson
       ? [`model_catalog_json = ${JSON.stringify(modelCatalogJson)}`]
       : []),
     'model_provider = "hosted-shell-smoke"',
     'model_reasoning_effort = "low"',
+    ...(webAdmission ? ['web_search = "live"'] : []),
+    ...(serviceTier && serviceTier !== "default" ? [`service_tier = "${serviceTier}"`] : []),
     'approval_policy = "never"',
     'sandbox_mode = "danger-full-access"',
     "check_for_update_on_startup = false",
@@ -549,6 +576,7 @@ export function buildHostedContainerCodexShellSmokeConfig(model: string): string
     "",
     "[features]",
     "plugins = false",
+    ...(webAdmission ? ["standalone_web_search = true"] : []),
     "multi_agent_v2 = true",
     "",
     '[model_providers."hosted-shell-smoke"]',
@@ -558,6 +586,7 @@ export function buildHostedContainerCodexShellSmokeConfig(model: string): string
     'wire_api = "responses"',
     'requires_openai_auth = false',
     "supports_websockets = false",
+    ...(webAdmission ? ["supports_standalone_web_search = true"] : []),
     // The deploy-smoke egress fence admits exactly one provider request, so a
     // retry could only be refused and would hide the original failure.
     "request_max_retries = 0",
@@ -1042,6 +1071,8 @@ export const hostedContainerHeavyRuntime: HostedContainerHeavyRuntimeCore = {
   runCodexShellSmoke: runHostedContainerCodexShellSmoke,
   runDirectR2PresignedPutSmoke: runHostedContainerDirectR2PresignedPutSmoke,
   runLiveModelTurnSmoke: runHostedContainerLiveModelTurnSmoke,
+  measureModelRequestContract: signal => measureModelRequestContract((probe, localCaptureUrl) =>
+    runHostedContainerLiveModelTurnSmoke({ ...probe, localCaptureUrl, signal })),
   runWorkspaceInvocation: runHostedWorkspaceInvocation,
   async warmCodexBinary(input) {
     // Only the runner image bakes this catalog beside the pinned Codex binary.

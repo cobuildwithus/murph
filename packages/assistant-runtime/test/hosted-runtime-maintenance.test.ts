@@ -1,9 +1,10 @@
+import { snapshotHostedWorkspaceFixture, restoreHostedWorkspaceFixture } from "./hosted-workspace-snapshot-fixture.ts";
 import assert from "node:assert/strict";
 
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HOSTED_RUNTIME_LOG_REQUEST_MAX_ENTRIES,
   type HostedRuntimeLogRequest,
@@ -11,10 +12,6 @@ import {
 import { parseHostedRuntimeLogRequest } from "@murphai/hosted-execution/parsers";
 import { SqliteDeviceSyncStore } from "@murphai/device-syncd/service";
 import { sanitizeHostedExecutionStructuredLogDetails } from "@murphai/hosted-execution";
-import {
-  restoreHostedExecutionContext,
-  snapshotHostedExecutionContext,
-} from "@murphai/runtime-state/node";
 import { DEVICE_SYNC_DB_RELATIVE_PATH } from "@murphai/runtime-state/node/runtime-paths";
 
 import {
@@ -163,10 +160,10 @@ import {
 import {
   buildHostedDeviceSyncFailureJobLineage,
   buildHostedDeviceSyncPassLineageDiagnostics,
-  resolveHostedDeviceSyncNextWakeAt,
   runHostedDeviceSyncPass,
   runHostedDeviceSyncWakeLane,
 } from "../src/hosted-runtime/device-sync-maintenance.ts";
+import { resolveHostedDeviceSyncNextWakeAt } from "../src/hosted-runtime/device-sync-wake-projection.ts";
 import {
   drainHostedRuntimeLogWritesBestEffort,
 } from "../src/hosted-runtime/runtime-logs.ts";
@@ -228,10 +225,10 @@ const DEVICE_SYNC_CONFIG = {
   publicBaseUrl: "https://device-sync.example.test",
   secret: "secret_123",
 } as const;
-const FIXED_MAINTENANCE_VAULT_ROOT = "/tmp/vault-root";
+let maintenanceVaultRoot: string;
 const DENSE_RAW_RETENTION_MAILBOX_DEDUPE_KEY = "device-sync.wake:dense-raw-retention";
 
-async function readDenseRawRetentionMailboxItem(vaultRoot = FIXED_MAINTENANCE_VAULT_ROOT) {
+async function readDenseRawRetentionMailboxItem(vaultRoot = maintenanceVaultRoot) {
   const state = await readHostedSystemMailboxState(vaultRoot);
   return state.pending.find((item) =>
     item.mailboxDedupeKey === DENSE_RAW_RETENTION_MAILBOX_DEDUPE_KEY
@@ -241,7 +238,7 @@ async function readDenseRawRetentionMailboxItem(vaultRoot = FIXED_MAINTENANCE_VA
 
 async function expectDenseRawRetentionMailboxWakeAt(
   nextWakeAt: string | null,
-  vaultRoot = FIXED_MAINTENANCE_VAULT_ROOT,
+  vaultRoot = maintenanceVaultRoot,
 ): Promise<void> {
   const item = await readDenseRawRetentionMailboxItem(vaultRoot);
   if (!nextWakeAt) {
@@ -287,12 +284,13 @@ function createHostedAutomationRuntime(input: {
   };
 }
 
+afterEach(async () => {
+  await rm(maintenanceVaultRoot, { force: true, recursive: true });
+});
+
 beforeEach(async () => {
   vi.resetAllMocks();
-  await rm(FIXED_MAINTENANCE_VAULT_ROOT, {
-    force: true,
-    recursive: true,
-  });
+  maintenanceVaultRoot = await mkdtemp(path.join(tmpdir(), "maintenance-vault-"));
   mocks.closeHostedRuntimeDeviceSyncService.mockImplementation((service: { close?: () => void }) => {
     service.close?.();
   });
@@ -309,7 +307,7 @@ beforeEach(async () => {
     databasePath: ".runtime/projections/inboxd.sqlite",
     rebuiltCaptures: 0,
     runtimeDirectory: ".runtime/operations/inbox",
-    vault: "/tmp/vault-root",
+    vault: maintenanceVaultRoot,
   });
   mocks.createIntegratedInboxServices.mockReturnValue({
     init: mocks.initInboxRuntime,
@@ -449,7 +447,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_failure_log",
       {
         hosted: {
@@ -532,7 +530,7 @@ describe("runHostedAssistantAutomation", () => {
       return { nextWakeAt: null, progressed: true };
     });
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root", "req_skip_category",
+      maintenanceVaultRoot, "req_skip_category",
       { hosted: { memberId: "member_123", userEnvKeys: [] } },
       {
         eventId: "evt_skip_category", kind: "runtime.timer",
@@ -573,7 +571,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_failure_cap",
       {
         hosted: {
@@ -623,7 +621,7 @@ describe("runHostedAssistantAutomation", () => {
 
     await expect(
       runHostedAssistantAutomation(
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         "req_route_authority_failure",
         {
           hosted: {
@@ -684,7 +682,7 @@ describe("runHostedAssistantAutomation", () => {
       return { nextWakeAt: null, progressed: true };
     });
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_synthetic_reconciliation",
       { hosted: { memberId: "member_123", userEnvKeys: [] } },
       {
@@ -747,7 +745,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_cron_error_code",
       {
         hosted: {
@@ -807,7 +805,7 @@ describe("runHostedAssistantAutomation", () => {
       return { nextWakeAt: null, progressed: true };
     });
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_cron_provider_evidence",
       { hosted: { memberId: "member_123", userEnvKeys: [] } },
       {
@@ -866,7 +864,7 @@ describe("runHostedAssistantAutomation", () => {
       return { nextWakeAt: null, progressed: true };
     });
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_maintenance_evidence",
       { hosted: { memberId: "member_123", userEnvKeys: [] } },
       {
@@ -930,7 +928,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_patterns_failure_cap",
       {
         hosted: {
@@ -986,7 +984,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_onboarding_followup",
       {
         hosted: {
@@ -1076,7 +1074,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_turn_input",
       {
         hosted: {
@@ -1189,7 +1187,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_provider_bound_input",
       {
         hosted: {
@@ -1242,7 +1240,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_background_dynamic_context",
       {
         hosted: {
@@ -1291,7 +1289,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_dynamic_context_existing_pending_input",
       {
         hosted: {
@@ -1447,7 +1445,7 @@ describe("runHostedAssistantAutomation", () => {
       };
     });
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_candidate_query",
       {
         hosted: {
@@ -1537,7 +1535,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_queue_only_scanner",
       {
         hosted: {
@@ -1570,7 +1568,7 @@ describe("runHostedAssistantAutomation", () => {
 
     await expect(
       runHostedAssistantAutomation(
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         "req_bootstrap",
         {
           hosted: {
@@ -1600,7 +1598,6 @@ describe("runHostedAssistantAutomation", () => {
     const list = vi.fn<InboxServices["list"]>(async (input) => ({
       vault: input.vault,
       filters: {
-        sourceId: null,
         limit: input.limit ?? 50,
         afterCreatedAt: input.afterCreatedAt ?? null,
         afterOccurredAt: input.afterOccurredAt ?? null,
@@ -1649,13 +1646,12 @@ describe("runHostedAssistantAutomation", () => {
         await passInboxServices.list({
           limit: 1,
           requestId: "req_projection_show",
-          sourceId: null,
-          vault: "/tmp/vault-root",
+          vault: maintenanceVaultRoot,
         });
         await passInboxServices.show({
           captureId: "cap_projection",
           requestId: "req_projection_show",
-          vault: "/tmp/vault-root",
+          vault: maintenanceVaultRoot,
         });
 
         return {
@@ -1667,7 +1663,7 @@ describe("runHostedAssistantAutomation", () => {
 
     await expect(
       runHostedAssistantAutomation(
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         "req_projection_show",
         {
           hosted: {
@@ -1711,7 +1707,7 @@ describe("runHostedAssistantAutomation", () => {
     });
 
     const result = await runHostedAssistantAutomation(
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       "req_123",
       {
         hosted: {
@@ -1789,7 +1785,7 @@ describe("runHostedAssistantAutomation", () => {
 
     const runWithInputIds = (freshAssistantInputIds: readonly string[] = []) =>
       runHostedAssistantAutomation(
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         "req_123",
         {
           hosted: {
@@ -1853,7 +1849,7 @@ describe("runHostedAssistantAutomation", () => {
 
     await expect(
       runHostedAssistantAutomation(
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         "req_123",
         {
           hosted: {
@@ -1907,18 +1903,30 @@ describe("resolveHostedDeviceSyncNextWakeAt", () => {
     );
 
     try {
-      const account = store.upsertAccount({
-        provider: "junction",
-        externalAccountId: "junction-account",
-        displayName: "Junction Account",
-        scopes: ["offline"],
+      const account = store.hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "junction-account",
+          connectedAt: "2026-04-08T00:00:00.000Z",
+          displayName: "Junction Account",
+          scopes: ["offline"],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-04-08T00:00:00.000Z",
+        },
         tokens: {
           accessToken: "access-token",
           accessTokenEncrypted: "enc:access-token",
         },
-        connectedAt: "2026-04-08T00:00:00.000Z",
-        nextReconcileAt: "2026-04-08T01:00:00.000Z",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: "2026-04-08T01:00:00.000Z",
+        },
       });
+      assert.ok(account);
 
       const deviceSyncConfig: NonNullable<
         Parameters<typeof resolveHostedDeviceSyncNextWakeAt>[0]["deviceSyncConfig"]
@@ -2047,7 +2055,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       null,
       null,
       45_000,
@@ -2075,7 +2083,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       null,
       45_000,
@@ -2104,7 +2112,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       {
         providerConfigs: {
           junction: {
@@ -2153,7 +2161,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       deviceSyncPort,
       45_000,
@@ -2293,7 +2301,7 @@ describe("runHostedDeviceSyncPass", () => {
 
     const result = await runHostedDeviceSyncPass(
       completionWake,
-      FIXED_MAINTENANCE_VAULT_ROOT,
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -2356,7 +2364,7 @@ describe("runHostedDeviceSyncPass", () => {
       "2026-04-08T00:00:00.000Z",
       () => runHostedDeviceSyncPass(
         completionWake,
-        FIXED_MAINTENANCE_VAULT_ROOT,
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -2434,7 +2442,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        FIXED_MAINTENANCE_VAULT_ROOT,
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         {
           ...createMaintenanceDeviceSyncPortStub(),
@@ -2536,7 +2544,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        FIXED_MAINTENANCE_VAULT_ROOT,
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         {
           ...createMaintenanceDeviceSyncPortStub(),
@@ -2612,7 +2620,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -2727,7 +2735,7 @@ describe("runHostedDeviceSyncPass", () => {
         reason: "disconnected",
         userId: "member_123",
       },
-      FIXED_MAINTENANCE_VAULT_ROOT,
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -2754,6 +2762,7 @@ describe("runHostedDeviceSyncPass", () => {
     expect(mocks.promoteHostedCompletedDirtyPayloadAcks).not.toHaveBeenCalled();
     expect(mocks.reconcileHostedDeviceSyncControlPlaneState).not.toHaveBeenCalled();
     expect(mocks.pruneWearableDenseRawTimeseries).not.toHaveBeenCalled();
+    await expectDenseRawRetentionMailboxWakeAt(null);
     expect(close).toHaveBeenCalledTimes(1);
   });
 
@@ -2784,7 +2793,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -2846,7 +2855,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       {
         providerConfigs: {
           junction: {
@@ -2905,7 +2914,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       null,
       null,
       45_000,
@@ -2947,7 +2956,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -2983,7 +2992,7 @@ describe("runHostedDeviceSyncPass", () => {
             reason: "reconcile_due",
             userId: "member_123",
           },
-          "/tmp/vault-root",
+          maintenanceVaultRoot,
           DEVICE_SYNC_CONFIG,
           createMaintenanceDeviceSyncPortStub(),
           45_000,
@@ -3024,7 +3033,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -3064,7 +3073,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -3099,7 +3108,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -3176,7 +3185,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -3234,7 +3243,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -3302,7 +3311,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         passTimeoutMs,
@@ -3332,7 +3341,7 @@ describe("runHostedDeviceSyncPass", () => {
     expect(mocks.pruneWearableDenseRawTimeseries).toHaveBeenCalledWith(expect.objectContaining({
       maxBytes: 512 * 1024 * 1024,
       maxFiles: 25,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     }));
     assert.equal(
       mocks.pruneWearableDenseRawTimeseries.mock.calls[0]?.[0]?.deadlineMs,
@@ -3356,7 +3365,7 @@ describe("runHostedDeviceSyncPass", () => {
       skippedCount: 1,
       tombstonedDenseRawArtifactCount: 2,
     });
-    assert.equal(JSON.stringify(entry).includes("/tmp/vault-root"), false);
+    assert.equal(JSON.stringify(entry).includes(maintenanceVaultRoot), false);
     assert.equal(JSON.stringify(entry).includes("sampleValues"), false);
   });
 
@@ -3399,7 +3408,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -3411,7 +3420,7 @@ describe("runHostedDeviceSyncPass", () => {
     expect(mocks.pruneWearableDenseRawTimeseries).toHaveBeenCalledWith(expect.objectContaining({
       maxBytes: 512 * 1024 * 1024,
       maxFiles: 25,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     }));
   });
 
@@ -3467,11 +3476,11 @@ describe("runHostedDeviceSyncPass", () => {
       assert.equal(result.nextWakeAt, "2026-04-08T00:00:30.000Z");
       await expectDenseRawRetentionMailboxWakeAt("2026-04-08T00:00:30.000Z", vaultRoot);
 
-      const snapshot = await snapshotHostedExecutionContext({
+      const snapshot = await snapshotHostedWorkspaceFixture({
         operatorHomeRoot,
         vaultRoot,
       });
-      const restored = await restoreHostedExecutionContext({
+      const restored = await restoreHostedWorkspaceFixture({
         bundle: snapshot.bundle,
         workspaceRoot: restoredWorkspaceRoot,
       });
@@ -3536,7 +3545,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -3554,6 +3563,153 @@ describe("runHostedDeviceSyncPass", () => {
     });
     await expectDenseRawRetentionMailboxWakeAt("2026-04-08T00:00:30.000Z");
   });
+
+  it("clears the prearmed retry fence when a connection wake yields with retained continuation jobs", async () => {
+    const close = vi.fn();
+    let shouldYieldNow = false;
+    const wake = {
+      connectionId: "conn_yield_clear",
+      eventId: "evt_device_sync_yield_clear_fence",
+      kind: "device-sync.wake" as const,
+      occurredAt: "2026-04-08T00:00:00.000Z",
+      provider: "junction",
+      reason: "reconcile_due" as const,
+      userId: "member_123",
+    };
+
+    mocks.createHostedRuntimeDeviceSyncService.mockReturnValue({
+      close,
+      drainWorker: vi.fn(async () => {
+        vi.advanceTimersByTime(300_000);
+        shouldYieldNow = true;
+        return 10;
+      }),
+      getNextJobWakeAt: () => "2026-04-08T00:00:00.000Z",
+      getNextWakeAt: () => "2026-04-08T00:00:00.000Z",
+      listJobFailureDiagnostics: vi.fn(() => []),
+      listAccounts: vi.fn(() => []),
+      runSchedulerOnce: vi.fn(async () => undefined),
+    });
+    mocks.resolveHostedDeviceSyncWakeRecovery.mockReturnValue({
+      retryAt: "2026-04-08T00:00:00.000Z",
+      wake: {
+        ...wake,
+        hint: {
+          jobs: [{
+            availableAt: "2026-04-08T00:00:00.000Z",
+            dedupeKey: "synthetic-remaining-job",
+            kind: "resource",
+            maxAttempts: 2,
+            priority: 30,
+          }],
+        },
+      },
+    });
+
+    const result = await withHostedMaintenanceNow("2026-04-08T00:00:00.000Z", async () =>
+      runHostedDeviceSyncPass(
+        wake,
+        maintenanceVaultRoot,
+        DEVICE_SYNC_CONFIG,
+        createMaintenanceDeviceSyncPortStub(),
+        HOSTED_DEVICE_SYNC_PASS_TIMEOUT_MS,
+        {
+          retainFollowUpWakeUntilCheckpoint: true,
+          shouldYield: () => shouldYieldNow,
+        },
+      )
+    );
+
+    assert.equal(result.skipped, true);
+    assert.equal(result.processedJobs, 10);
+    assert.equal(result.nextWakeAt, "2026-04-08T00:05:30.000Z");
+    assert.equal(result.postCheckpointRecord?.kind, "device-sync.dirty-processed-batch");
+    if (result.postCheckpointRecord?.kind !== "device-sync.dirty-processed-batch") {
+      throw new Error("Expected retained continuation postCheckpointRecord.");
+    }
+    assert.equal(result.postCheckpointRecord.retainMailboxItemUntil, "2026-04-08T00:05:30.000Z");
+    await expectDenseRawRetentionMailboxWakeAt(null);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["runtime_timer", "dense_raw_retention_more"] as const)(
+    "refreshes the prearmed retry fence on yield when follow-up maintenance still owns retry: %s",
+    async (scenario) => {
+      const close = vi.fn();
+      let shouldYieldNow = false;
+
+      mocks.createHostedRuntimeDeviceSyncService.mockReturnValue({
+        close,
+        drainWorker: vi.fn(async () => {
+          if (scenario === "runtime_timer") {
+            vi.advanceTimersByTime(300_000);
+            shouldYieldNow = true;
+          }
+          return 0;
+        }),
+        getNextJobWakeAt: () => null,
+        getNextWakeAt: () => null,
+        listJobFailureDiagnostics: vi.fn(() => []),
+        listAccounts: vi.fn(() => []),
+        runSchedulerOnce: vi.fn(async () => undefined),
+      });
+      if (scenario === "dense_raw_retention_more") {
+        mocks.pruneWearableDenseRawTimeseries.mockImplementationOnce(async () => {
+          vi.advanceTimersByTime(300_000);
+          shouldYieldNow = true;
+          return {
+            bytesAfter: 1_000,
+            bytesBefore: 10_000,
+            bytesFreed: 9_000,
+            compactedReceiptCount: 0,
+            denseRawBytesAfter: 1_000,
+            denseRawBytesBefore: 10_000,
+            denseRawBytesFreed: 9_000,
+            hasMore: true,
+            mutated: true,
+            skippedCount: 0,
+            tombstonedCanonicalArtifactCount: 0,
+            tombstonedDenseRawArtifactCount: 5,
+            touchedPaths: [],
+          };
+        });
+      }
+
+      const result = await withHostedMaintenanceNow("2026-04-08T00:00:00.000Z", async () =>
+        runHostedDeviceSyncPass(
+          scenario === "runtime_timer"
+            ? {
+                eventId: "evt_device_sync_timer_yield_refresh_fence",
+                kind: "runtime.timer",
+                occurredAt: "2026-04-08T00:00:00.000Z",
+                triggerKind: "runtime_timer",
+                userId: "member_123",
+              }
+            : {
+                connectionId: "conn_yield_retention",
+                eventId: "evt_device_sync_retention_yield_refresh_fence",
+                kind: "device-sync.wake",
+                occurredAt: "2026-04-08T00:00:00.000Z",
+                provider: "junction",
+                reason: "reconcile_due",
+                userId: "member_123",
+              },
+          maintenanceVaultRoot,
+          DEVICE_SYNC_CONFIG,
+          createMaintenanceDeviceSyncPortStub(),
+          HOSTED_DEVICE_SYNC_PASS_TIMEOUT_MS,
+          {
+            shouldYield: () => shouldYieldNow,
+          },
+        )
+      );
+
+      assert.equal(result.skipped, true);
+      assert.equal(result.nextWakeAt, "2026-04-08T00:05:30.000Z");
+      await expectDenseRawRetentionMailboxWakeAt("2026-04-08T00:05:30.000Z");
+      expect(close).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does not start dense raw retention when the maintenance deadline is exhausted", async () => {
     const close = vi.fn();
@@ -3582,7 +3738,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         90_000,
@@ -3616,7 +3772,7 @@ describe("runHostedDeviceSyncPass", () => {
       runSchedulerOnce,
     });
     mocks.pruneWearableDenseRawTimeseries.mockRejectedValueOnce(
-      new Error("repair failed for /tmp/vault-root/raw/provider.json"),
+      new Error(`repair failed for ${maintenanceVaultRoot}/raw/provider.json`),
     );
 
     const result = await withHostedMaintenanceNow("2026-04-08T00:00:00.000Z", async () =>
@@ -3628,7 +3784,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -3660,7 +3816,7 @@ describe("runHostedDeviceSyncPass", () => {
     assert.ok(entry);
     assert.equal(entry.eventCode, "device-sync.dense_raw_retention");
     assert.equal(entry.level, "warn");
-    assert.equal(JSON.stringify(entry).includes("/tmp/vault-root"), false);
+    assert.equal(JSON.stringify(entry).includes(maintenanceVaultRoot), false);
     assert.deepEqual(entry.redactedJson, {
       errorSummary: "repair failed for <redacted-path>",
       failed: true,
@@ -3722,7 +3878,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -3821,7 +3977,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -3949,7 +4105,7 @@ describe("runHostedDeviceSyncPass", () => {
         reason: "connected",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -4011,7 +4167,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -4082,7 +4238,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -4159,7 +4315,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -4220,7 +4376,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -4279,7 +4435,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -4321,7 +4477,7 @@ describe("runHostedDeviceSyncPass", () => {
         triggerKind: "runtime_timer",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -4374,7 +4530,7 @@ describe("runHostedDeviceSyncPass", () => {
           triggerKind: "runtime_timer",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -4403,8 +4559,8 @@ describe("runHostedDeviceSyncPass", () => {
     providerRequestStage: "response_body",
     providerResponseHeadersPresent: true,
   };
-  // Known optional metadata pushes the final record past the shared 64-key cap.
-  const crowdedRequestDetails = {
+  // Optional request metadata must not displace the finite timeout evidence.
+  const requestDetails = {
     providerRequestAuthKind: "provider_config_api_key_header",
     providerRequestAuthPlacement: "headers",
     providerRequestBodyFieldNames: "none",
@@ -4416,13 +4572,10 @@ describe("runHostedDeviceSyncPass", () => {
     providerRequestQueryParameterNames: "none",
     providerResponseErrorCode: "temporarily_unavailable",
     providerResponseShapeKind: "json_object",
-    providerOAuthErrorCode: "invalid_grant",
-    providerOAuthGrantType: "refresh_token",
   };
 
   it.each<{
     code: string;
-    crowded?: boolean;
     expectedReason?: string;
     exhausted?: boolean;
     label: string;
@@ -4432,44 +4585,71 @@ describe("runHostedDeviceSyncPass", () => {
   }>([
     { label: "ordinary failure", code: "SYNC_JOB_FAILED" },
     {
-      label: "timeout evidence survives crowded metadata",
+      label: "timeout evidence survives request metadata",
       code: "JUNCTION_API_REQUEST_TIMEOUT",
-      crowded: true,
-      extraDetails: { ...crowdedRequestDetails, ...timeoutDetails },
-      expectedExtra: { ...crowdedRequestDetails, ...timeoutDetails },
+      extraDetails: { ...requestDetails, ...timeoutDetails },
+      expectedExtra: { ...requestDetails, ...timeoutDetails },
     },
     {
       label: "unbounded timeout evidence is rejected",
       code: "JUNCTION_API_REQUEST_TIMEOUT",
-      crowded: true,
-      extraDetails: { ...crowdedRequestDetails,
+      extraDetails: { ...requestDetails,
         providerRequestTimeoutMs: 300_001, providerRequestElapsedMs: Infinity,
         providerRequestAttempt: 101, providerRequestStage: "synthetic-private-stage",
         providerResponseHeadersPresent: "true" },
-      expectedExtra: crowdedRequestDetails,
+      expectedExtra: requestDetails,
     },
     {
       label: "malformed timeout evidence is rejected",
       code: "JUNCTION_API_REQUEST_TIMEOUT",
-      crowded: true,
-      extraDetails: { ...crowdedRequestDetails,
+      extraDetails: { ...requestDetails,
         providerRequestTimeoutMs: "12000", providerRequestElapsedMs: NaN,
         providerRequestAttempt: 1.5, providerRequestStage: ["response_body"],
         providerResponseHeadersPresent: 1 },
-      expectedExtra: crowdedRequestDetails,
+      expectedExtra: requestDetails,
     },
     {
       label: "timeout evidence on another failure is rejected",
       code: "SYNC_JOB_FAILED",
-      crowded: true,
-      extraDetails: { ...crowdedRequestDetails, ...timeoutDetails },
-      expectedExtra: crowdedRequestDetails,
+      extraDetails: { ...requestDetails, ...timeoutDetails },
+      expectedExtra: requestDetails,
+    },
+    ...[false, true].map((shape) => ({
+      label: `calendar record shape ${shape}`, code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
+      extraDetails: { normalizationRecordExpanded: shape }, expectedExtra: { normalizationRecordExpanded: shape },
+    })),
+    ...["explicit_calendar", "timestamp_calendar", "source_offset", "vault_timezone", "utc", "missing"].map((basis) => ({
+      label: `calendar day basis ${basis}`, code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
+      extraDetails: { normalizationDayBasis: basis }, expectedExtra: { normalizationDayBasis: basis },
+    })),
+    ...["before", "equal", "after", "missing"].map((relation) => ({
+      label: `calendar day relation ${relation}`, code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
+      extraDetails: { normalizationUtcDayRelation: relation, normalizationResolvedDayRelation: relation },
+      expectedExtra: { normalizationUtcDayRelation: relation, normalizationResolvedDayRelation: relation },
+    })),
+    {
+      label: "private calendar details are omitted", code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
+      extraDetails: { normalizationRecordExpanded: "synthetic-private-shape", normalizationDayBasis: "synthetic-private-timezone", normalizationUtcDayRelation: "2026-04-21", normalizationResolvedDayRelation: -14400 },
+    },
+    {
+      label: "calendar details on another failure are omitted", code: "SYNC_JOB_FAILED",
+      extraDetails: { normalizationRecordExpanded: true, normalizationDayBasis: "source_offset", normalizationUtcDayRelation: "equal", normalizationResolvedDayRelation: "before" },
     },
     {
       label: "oxygen classification", code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
       extraDetails: { normalizationValueKind: "number", normalizationValueRange: "zero", normalizationUnitKind: "percent", validationRetryDelayMs: 1_800_000 },
       expectedExtra: { normalizationValueKind: "number", normalizationValueRange: "zero", normalizationUnitKind: "percent", validationRetryDelayMs: 1_800_000 },
     },
+    ...["below_range", "above_range_up_to_10x", "above_range_10x_to_1000x", "above_range_over_1000x"].map((range) => ({
+      label: `sparse interval magnitude ${range}`, code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
+      extraDetails: { normalizationFailureReason: "sparse_interval.value_out_of_range", normalizationValueKind: "number", normalizationValueRange: range, normalizationUnitKind: "mg", validationRetryDelayMs: 1_800_000 },
+      expectedExtra: { normalizationFailureReason: "sparse_interval.value_out_of_range", normalizationValueKind: "number", normalizationValueRange: range, normalizationUnitKind: "mg", validationRetryDelayMs: 1_800_000 },
+    })),
+    ...["g", "ml", "l", "min", "s"].map((unit) => ({
+      label: `sparse interval unit ${unit}`, code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
+      extraDetails: { normalizationUnitKind: unit },
+      expectedExtra: { normalizationUnitKind: unit },
+    })),
     {
       label: "unsafe oxygen classification", code: "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION",
       extraDetails: { normalizationValueKind: "synthetic-private-value", normalizationValueRange: 150, normalizationUnitKind: { raw: "synthetic-private-unit" }, validationRetryDelayMs: -1 },
@@ -4505,7 +4685,7 @@ describe("runHostedDeviceSyncPass", () => {
       { label: "object reason", reason: { reason: "sample_count_mismatch" } },
     ].map((entry) => ({ ...entry, code: "JUNCTION_ECG_RECORDING_BINDING_INCOMPLETE" })),
     { label: "reason on another failure", code: "SYNC_JOB_FAILED", reason: "sample_count_mismatch" },
-  ])("emits exactly one sanitized job-failed event: $label", async ({ code, crowded = false, expectedReason, exhausted = false, reason, extraDetails = {}, expectedExtra = {} }) => {
+  ])("emits exactly one sanitized job-failed event: $label", async ({ code, expectedReason, exhausted = false, reason, extraDetails = {}, expectedExtra = {} }) => {
     const ecgFailure = code === "JUNCTION_ECG_RECORDING_BINDING_INCOMPLETE";
     const provider = ecgFailure || code === "JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION"
       || code === "JUNCTION_API_REQUEST_TIMEOUT" ? "junction" : "whoop";
@@ -4550,33 +4730,13 @@ describe("runHostedDeviceSyncPass", () => {
             junctionWorkoutStreamMaxTimestampCount: 100_000,
             junctionWorkoutStreamTimestampCardinalityKind: "over_limit",
             junctionWorkoutStreamTimestampCount: 100_127,
-            normalizationFailureReason: "temporal.timestamp_invalid",
+            normalizationFailureReason: extraDetails.normalizationFailureReason ?? "temporal.timestamp_invalid",
             normalizationRowOrdinal: 3,
             normalizationSourceProvider: "garmin",
             normalizationTimestampKind: "invalid",
             normalizationTimestampSemantics: "unknown",
             providerHttpStatus: 503,
-            providerOAuthErrorDescription: "Refresh token expired. Reconnect WHOOP.",
-            providerOAuthRequestBodyBuilderKind: "url_search_params_record",
-            providerOAuthRequestClientAuthPlacement: "body_parameters",
-            providerOAuthRequestClientCredentialPresent: true,
-            providerOAuthRequestClientIdPresent: true,
-            providerOAuthRequestContentType: "application_x_www_form_urlencoded",
-            providerOAuthRequestDuplicateParameterCount: 0,
-            providerOAuthRequestEncodingKind: "form_urlencoded",
-            providerOAuthRequestHasDuplicateParameters: false,
-            providerOAuthRequestMethod: "POST",
-            providerOAuthRequestOfflineScopePresent: true,
-            providerOAuthRequestParameterCount: 5,
-            providerOAuthRequestParameterNames: "client_id.client_secret.grant_type.refresh_token.scope",
-            providerOAuthRequestRefreshCredentialPresent: true,
-            providerOAuthRequestScopeCount: 1,
-            providerOAuthRequestScopePresent: true,
-            providerOAuthRequestScopeValue: "offline",
-            providerOAuthRequestTokenEndpointKind: "whoop_oauth_token",
-            providerOAuthResponseErrorDescriptionFieldPresent: true,
-            providerOAuthResponseErrorFieldPresent: true,
-            providerOAuthResponseShapeKind: "json_object",
+            providerResponseErrorDescription: "Provider temporarily unavailable.",
           },
           jobDisposition: exhausted ? "dead" : "queued",
           jobKind: "reconcile",
@@ -4639,7 +4799,7 @@ describe("runHostedDeviceSyncPass", () => {
         reason: "webhook_hint",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -4704,27 +4864,7 @@ describe("runHostedDeviceSyncPass", () => {
       nextReconcileAt: "2026-04-08T02:00:00.000Z",
       processedJobs: 1,
       providerHttpStatus: 503,
-      providerOAuthErrorDescription: "Refresh token expired. Reconnect WHOOP.",
-      providerOAuthRequestBodyBuilderKind: "url_search_params_record",
-      providerOAuthRequestClientAuthPlacement: "body_parameters",
-      providerOAuthRequestClientCredentialPresent: true,
-      providerOAuthRequestClientIdPresent: true,
-      providerOAuthRequestContentType: "application_x_www_form_urlencoded",
-      providerOAuthRequestDuplicateParameterCount: 0,
-      providerOAuthRequestEncodingKind: "form_urlencoded",
-      providerOAuthRequestHasDuplicateParameters: false,
-      providerOAuthRequestMethod: "POST",
-      providerOAuthRequestOfflineScopePresent: true,
-      providerOAuthRequestParameterCount: 5,
-      providerOAuthRequestParameterNames: "client_id.client_secret.grant_type.refresh_token.scope",
-      providerOAuthRequestRefreshCredentialPresent: true,
-      providerOAuthRequestScopeCount: 1,
-      providerOAuthRequestScopePresent: true,
-      providerOAuthRequestScopeValue: "offline",
-      providerOAuthRequestTokenEndpointKind: "whoop_oauth_token",
-      providerOAuthResponseErrorDescriptionFieldPresent: true,
-      providerOAuthResponseErrorFieldPresent: true,
-      providerOAuthResponseShapeKind: "json_object",
+      providerResponseErrorDescription: "Provider temporarily unavailable.",
       provider,
       setupPhase: null,
       status: "active",
@@ -4740,10 +4880,7 @@ describe("runHostedDeviceSyncPass", () => {
     // Exercise the shared bounded sanitizer with the fully populated diagnostic.
     expect(Object.keys(entry.redactedJson).length).toBeGreaterThan(32);
     const sharedDetails = sanitizeHostedExecutionStructuredLogDetails(entry.redactedJson);
-    if (crowded) {
-      expect(Object.keys(entry.redactedJson).length).toBeGreaterThan(64);
-      expect(Object.keys(sharedDetails ?? {}).length).toBeLessThanOrEqual(64);
-    }
+    expect(Object.keys(sharedDetails ?? {}).length).toBeLessThanOrEqual(64);
     for (const field of Object.keys(timeoutDetails)) {
       if (field in expectedExtra) {
         expect(entry.redactedJson).toHaveProperty(field, expectedExtra[field]);
@@ -4804,7 +4941,7 @@ describe("runHostedDeviceSyncPass", () => {
         accountStatus: null,
         code: "UNSAFE_FALLBACK_FAILED",
         details: {
-          providerOAuthErrorDescription: '{"accountId":"member_unsafe_123456"}',
+          providerResponseErrorDescription: '{"accountId":"member_unsafe_123456"}',
         },
         retryable: true,
       },
@@ -4867,7 +5004,7 @@ describe("runHostedDeviceSyncPass", () => {
         reason: "webhook_hint",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -4920,7 +5057,7 @@ describe("runHostedDeviceSyncPass", () => {
       "Hosted device-sync job failed.",
     );
     assert.equal(
-      unsafeFallbackEntry.redactedJson.providerOAuthErrorDescription,
+      unsafeFallbackEntry.redactedJson.providerResponseErrorDescription,
       "Hosted device-sync job failed.",
     );
 
@@ -5023,7 +5160,7 @@ describe("runHostedDeviceSyncPass", () => {
         reason: "webhook_hint",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -5148,7 +5285,7 @@ describe("runHostedDeviceSyncPass", () => {
           reason: "webhook_hint",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -5189,6 +5326,13 @@ describe("runHostedDeviceSyncPass", () => {
       await vi.advanceTimersByTimeAsync(25);
       await flushHostedRuntimeLogMicrotasks();
 
+      const settledBeforeLogRelease = await Promise.race([
+        passPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      assert.equal(settledBeforeLogRelease, true);
       assert.equal(passSettled, true);
       const result = await passPromise;
       assert.equal(result.processedJobs, HOSTED_DEVICE_SYNC_PASS_JOB_LIMIT);
@@ -5322,7 +5466,7 @@ describe("runHostedDeviceSyncPass", () => {
         reason: "webhook_hint",
         userId: "member_123",
       },
-      "/tmp/vault-root",
+      maintenanceVaultRoot,
       DEVICE_SYNC_CONFIG,
       createMaintenanceDeviceSyncPortStub(),
       45_000,
@@ -5419,7 +5563,7 @@ describe("runHostedDeviceSyncPass", () => {
           reason: "webhook_hint",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -5453,7 +5597,7 @@ describe("runHostedDeviceSyncPass", () => {
           reason: "webhook_hint",
           userId: "member_123",
         },
-        "/tmp/vault-root",
+        maintenanceVaultRoot,
         DEVICE_SYNC_CONFIG,
         createMaintenanceDeviceSyncPortStub(),
         45_000,
@@ -5557,7 +5701,7 @@ describe("runHostedAssistantAutomationLane", () => {
         },
       }),
       runtimeAttemptId: "attempt_terminal_non_reply",
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     await vi.waitFor(() => {
@@ -5635,7 +5779,7 @@ describe("runHostedAssistantAutomationLane", () => {
       providerStartCriticalPath: {
         mailboxImportDoneAtMonotonicMs: 0,
       },
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(result).toMatchObject({
@@ -5696,10 +5840,10 @@ describe("runHostedAssistantAutomationLane", () => {
         currentWorkingDirectory: null,
         env: {
           MURPH_HOSTED_RUNTIME_PROCESS: "1",
-          VAULT: "/tmp/vault-root",
+          VAULT: maintenanceVaultRoot,
         },
       },
-      vault: "/tmp/vault-root",
+      vault: maintenanceVaultRoot,
       vaultServices: expect.anything(),
     });
     const automationPassInput =
@@ -6000,7 +6144,7 @@ describe("runHostedAssistantAutomationLane", () => {
       onProviderRequestStarted,
       requestId: "request_synthetic_concurrent",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: FIXED_MAINTENANCE_VAULT_ROOT,
+      vaultRoot: maintenanceVaultRoot,
     });
     try {
       await started;
@@ -6037,7 +6181,7 @@ describe("runHostedAssistantAutomationLane", () => {
       requestId: "req_yield",
       runtime: createHostedAutomationRuntime(),
       shouldYieldBackgroundMaintenance,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     const automationPassInput =
@@ -6078,7 +6222,7 @@ describe("runHostedAssistantAutomationLane", () => {
       operationScope,
       requestId: "req_integrated_lane_bindings",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
       wake: {
         eventId: "evt_integrated_lane_bindings",
         kind: "runtime.timer",
@@ -6159,7 +6303,7 @@ describe("runHostedAssistantAutomationLane", () => {
       now: new Date("2026-04-08T00:00:00.000Z"),
       requestId: "req_current_foreground",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(shouldDeferCronDuringPass).toBe(true);
@@ -6224,7 +6368,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_provider_trace",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     const providerLog = (result.redactedLogEntries ?? []).find((entry) =>
@@ -6295,7 +6439,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_prepared_assistant_state",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.readHostedAssistantRuntimeState).not.toHaveBeenCalled();
@@ -6323,7 +6467,7 @@ describe("runHostedAssistantAutomationLane", () => {
       operatorHomeRoot,
       requestId: "req_direct_assistant_state",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.readHostedAssistantRuntimeState).toHaveBeenCalledWith({
@@ -6372,7 +6516,7 @@ describe("runHostedAssistantAutomationLane", () => {
         },
       }),
       runtimeAttemptId: "attempt_123",
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     const automationPassInput =
@@ -6435,7 +6579,7 @@ describe("runHostedAssistantAutomationLane", () => {
       runtime: createHostedAutomationRuntime({
         deviceSync: DEVICE_SYNC_CONFIG,
       }),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(result).toMatchObject({ nextWakeAt });
@@ -6502,7 +6646,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_background_scan_limit",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.runAssistantAutomationPass.mock.calls[0]?.[0]).toEqual(
@@ -6553,7 +6697,7 @@ describe("runHostedAssistantAutomationLane", () => {
       runnerIdleTtlMs: 180_000,
       requestId: "req_multiple_due_cron",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.runAssistantAutomationPass.mock.calls[0]?.[0]).toEqual(
@@ -6616,7 +6760,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_background_causal_batch",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.runAssistantAutomationPass.mock.calls[0]?.[0]).toEqual(
@@ -6654,7 +6798,7 @@ describe("runHostedAssistantAutomationLane", () => {
         },
         requestId: "req_123",
         runtime: createHostedAutomationRuntime(),
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
       });
 
       expect(result).toMatchObject({
@@ -6718,7 +6862,7 @@ describe("runHostedAssistantAutomationLane", () => {
         },
         requestId: "req_assistant_backlog",
         runtime: createHostedAutomationRuntime(),
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
       });
 
       expect(result.nextWakeAt).toBe("2026-04-08T00:00:00.000Z");
@@ -6765,7 +6909,7 @@ describe("runHostedAssistantAutomationLane", () => {
       freshAssistantInputIds: ["ain_exact_foreground"],
       requestId: "req_exact_foreground_scan",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.runAssistantAutomationPass.mock.calls[0]?.[0]).toEqual(
@@ -6816,7 +6960,7 @@ describe("runHostedAssistantAutomationLane", () => {
       freshAssistantInputIds: ["ain_foreground_with_reminder"],
       requestId: "req_foreground_with_reminder",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(result).toEqual(expect.objectContaining({
@@ -6825,7 +6969,10 @@ describe("runHostedAssistantAutomationLane", () => {
     }));
   });
 
-  it("exposes a foreground input retry before aggregate wake ownership is lost", async () => {
+  it.each(["foreground", "background"] as const)("exposes a %s input retry before aggregate wake ownership is lost", async (mode) => {
+    if (mode === "background") mocks.selectHostedAssistantInputIds.mockResolvedValueOnce({
+      inputIds: ["ain_existing_retry"], mode, pendingInputIds: ["ain_existing_retry"],
+    });
     const retryWakeAt = "2026-04-08T00:00:30.000Z";
     mocks.runAssistantAutomationPass.mockResolvedValueOnce({
       cronProcessed: 0,
@@ -6862,10 +7009,10 @@ describe("runHostedAssistantAutomationLane", () => {
           userEnvKeys: [],
         },
       },
-      freshAssistantInputIds: ["ain_foreground_retry"],
+      freshAssistantInputIds: mode === "foreground" ? ["ain_foreground_retry"] : [],
       requestId: "req_foreground_retry",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(result).toEqual(expect.objectContaining({
@@ -6915,7 +7062,7 @@ describe("runHostedAssistantAutomationLane", () => {
         },
         requestId: "req_assistant_capped_backlog",
         runtime: createHostedAutomationRuntime(),
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
       });
 
       expect(mocks.runAssistantAutomationPass.mock.calls[0]?.[0]).toEqual(
@@ -6970,7 +7117,7 @@ describe("runHostedAssistantAutomationLane", () => {
         },
         requestId: "req_assistant_capped_retry",
         runtime: createHostedAutomationRuntime(),
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
       });
 
       expect(result.nextWakeAt).toBe("2026-04-08T00:00:30.000Z");
@@ -6997,7 +7144,7 @@ describe("runHostedAssistantAutomationLane", () => {
       requestId: "req_123",
       runtime: createHostedAutomationRuntime(),
       skipAssistantAutomation: true,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     assert.deepEqual({ nextWakeAt: result.nextWakeAt }, { nextWakeAt: null });
@@ -7039,7 +7186,7 @@ describe("runHostedAssistantAutomationLane", () => {
       runtime: createHostedAutomationRuntime({
         deviceSync: DEVICE_SYNC_CONFIG,
       }),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(result).not.toHaveProperty("deviceSyncProcessed");
@@ -7071,7 +7218,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_123",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(result).toMatchObject({
@@ -7122,7 +7269,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_123",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
@@ -7161,7 +7308,7 @@ describe("runHostedAssistantAutomationLane", () => {
     } } };
     await runHostedDeviceSyncWakeLane({ wake, deviceSyncPort: createMaintenanceDeviceSyncPortStub(),
       resolvedConfig: { deviceSync: DEVICE_SYNC_CONFIG }, retainFollowUpWakeUntilCheckpoint: true,
-      runtimeLogPlatform: platform, timeoutMs: null, vaultRoot: "/tmp/vault-root" });
+      runtimeLogPlatform: platform, timeoutMs: null, vaultRoot: maintenanceVaultRoot });
     await drainHostedRuntimeLogWritesBestEffort();
     const first = logRequests.flatMap((r) => r.entries).find((e) => e.eventCode === "device-sync.pass_finished")?.redactedJson;
     expect(first).toMatchObject({ incomingRetainedJobCount: 1, outgoingRetainedJobCount: 1,
@@ -7172,7 +7319,7 @@ describe("runHostedAssistantAutomationLane", () => {
     logRequests.length = 0;
     await runHostedDeviceSyncWakeLane({ wake: outgoingWake, deviceSyncPort: createMaintenanceDeviceSyncPortStub(),
       resolvedConfig: { deviceSync: DEVICE_SYNC_CONFIG }, retainFollowUpWakeUntilCheckpoint: true,
-      runtimeLogPlatform: platform, timeoutMs: null, vaultRoot: "/tmp/vault-root" });
+      runtimeLogPlatform: platform, timeoutMs: null, vaultRoot: maintenanceVaultRoot });
     await drainHostedRuntimeLogWritesBestEffort();
     const second = logRequests.flatMap((r) => r.entries).find((e) => e.eventCode === "device-sync.pass_finished")?.redactedJson;
     expect(second?.incomingRetainedProgressFingerprint).toBe(first?.outgoingRetainedProgressFingerprint);
@@ -7185,7 +7332,7 @@ describe("runHostedAssistantAutomationLane", () => {
       logRequests.length = 0;
       await runHostedDeviceSyncWakeLane({ wake: changedWake, deviceSyncPort: createMaintenanceDeviceSyncPortStub(),
         resolvedConfig: { deviceSync: DEVICE_SYNC_CONFIG }, retainFollowUpWakeUntilCheckpoint: true,
-        runtimeLogPlatform: platform, timeoutMs: null, vaultRoot: "/tmp/vault-root" });
+        runtimeLogPlatform: platform, timeoutMs: null, vaultRoot: maintenanceVaultRoot });
       await drainHostedRuntimeLogWritesBestEffort();
       const pass = logRequests.flatMap(r => r.entries).find(e => e.eventCode === "device-sync.pass_finished")?.redactedJson;
       expect(pass?.deviceSyncConnectionKey).not.toBe(first?.deviceSyncConnectionKey);
@@ -7227,7 +7374,7 @@ describe("runHostedAssistantAutomationLane", () => {
       },
       requestId: "req_123",
       runtime: createHostedAutomationRuntime(),
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
 
     expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
@@ -7271,7 +7418,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
       runtimeLogPlatform: { logPort: { async write(request) {
         const parsed = parseHostedRuntimeLogRequest(request);
         logRequests.push(parsed); return { loggedCount: parsed.entries.length };
-      } } }, timeoutMs: null, vaultRoot: "/tmp/vault-root" });
+      } } }, timeoutMs: null, vaultRoot: maintenanceVaultRoot });
     await drainHostedRuntimeLogWritesBestEffort();
     const pass = logRequests.flatMap(request => request.entries)
       .find(entry => entry.eventCode === "device-sync.pass_finished")?.redactedJson;
@@ -7351,6 +7498,8 @@ describe("runHostedDeviceSyncWakeLane", () => {
         snapshotCanonicalWriteElapsedMs: 0,
         snapshotEventIdentityIndexCacheHitCount: 0,
         snapshotEventIdentityIndexElapsedMs: 0,
+        snapshotIngestInspectionElapsedMs: 125,
+        snapshotIngestInventoryCacheHitCount: 1,
         snapshotNormalizationElapsedMs: 0,
       }]),
       runSchedulerOnce: vi.fn(async () => undefined),
@@ -7396,7 +7545,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
       },
       shouldYieldDeviceSync,
       timeoutMs: 45_000,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
     });
     await drainHostedRuntimeLogWritesBestEffort();
 
@@ -7478,6 +7627,8 @@ describe("runHostedDeviceSyncWakeLane", () => {
             snapshotCanonicalWriteElapsedMs: 0,
             snapshotEventIdentityIndexCacheHitCount: 0,
             snapshotEventIdentityIndexElapsedMs: 0,
+            snapshotIngestInspectionElapsedMs: 125,
+            snapshotIngestInventoryCacheHitCount: 1,
             snapshotNormalizationElapsedMs: 0,
           }],
           deviceSyncJobTimingTruncated: false,
@@ -7574,13 +7725,17 @@ describe("runHostedDeviceSyncWakeLane", () => {
         resource: elapsedMs === 1_000 ? "blood_oxygen"
           : elapsedMs === 2_000 ? "electrocardiogram_voltage" : "sleep",
         snapshotImportCount: 4,
-        snapshotImportOutcomes: { applied: 1, noop: 1, failed: 1, unknown: 1 },
+        snapshotImportOutcomes: elapsedMs === 8_000
+          ? { applied: 0, noop: 4, failed: 0, unknown: 0 }
+          : { applied: 1, noop: 1, failed: 1, unknown: 1 },
         completeSourceDayImportOutcomes: { applied: 0, noop: 1, failed: 1, unknown: 0 },
         snapshotImportElapsedMs: 0,
         snapshotCanonicalCoreElapsedMs: 0,
         snapshotCanonicalWriteElapsedMs: 0,
         snapshotEventIdentityIndexCacheHitCount: 0,
         snapshotEventIdentityIndexElapsedMs: 0,
+        snapshotIngestInspectionElapsedMs: 0,
+        snapshotIngestInventoryCacheHitCount: 0,
         snapshotNormalizationElapsedMs: 0,
       }))),
       runSchedulerOnce: vi.fn(async () => undefined),
@@ -7601,7 +7756,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
         },
       },
       timeoutMs: 45_000,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
       wake: {
         eventId: "evt_device_sync_timing_sample",
         kind: "device-sync.wake",
@@ -7620,17 +7775,29 @@ describe("runHostedDeviceSyncWakeLane", () => {
     const timingSummaries = finishedEntry?.redactedJson
       ?.deviceSyncJobTimingSummaries;
     assert(finishedEntry);
+    assert.ok(Object.keys(finishedEntry.redactedJson ?? {}).length > 96);
+    assert.ok(Object.keys(finishedEntry.redactedJson ?? {}).length <= 128);
     assert(Array.isArray(timingSummaries));
     const timingSummaryObjects = timingSummaries as Array<
       Record<string, boolean | number | string | null>
     >;
     expect(finishedEntry?.redactedJson).toEqual(expect.objectContaining({
+      deviceSyncStageIdentityIndexCount: 72,
+      deviceSyncStageIdentityIndexTotalMs: 0,
+      deviceSyncStageNormalizationCount: 72,
+      deviceSyncStageProviderFetchCount: 0,
+      deviceSyncAppliedJobRowCount: 17,
+      deviceSyncNoopJobRowCount: 1,
+      deviceSyncFailedJobRowCount: 0,
+      deviceSyncOtherJobRowCount: 0,
+      deviceSyncNoopJobRowTotalMs: 8_000,
+      deviceSyncNoopImportTotalMs: 0,
       deviceSyncConnectionSourceReadCount: 171,
       deviceSyncContinuationProgressCommittedCount: 2,
-      deviceSyncImportAppliedCount: 18,
-      deviceSyncImportNoopCount: 18,
-      deviceSyncImportFailedCount: 18,
-      deviceSyncImportUnknownCount: 18,
+      deviceSyncImportAppliedCount: 17,
+      deviceSyncImportNoopCount: 21,
+      deviceSyncImportFailedCount: 17,
+      deviceSyncImportUnknownCount: 17,
       deviceSyncCompleteSourceDayImportAppliedCount: 0,
       deviceSyncCompleteSourceDayImportNoopCount: 18,
       deviceSyncCompleteSourceDayImportFailedCount: 18,
@@ -7651,7 +7818,18 @@ describe("runHostedDeviceSyncWakeLane", () => {
       deviceSyncJobTimingSampleLimit: 16,
       deviceSyncJobTimingTruncated: true,
     }));
-    const sharedDetails = sanitizeHostedExecutionStructuredLogDetails(finishedEntry.redactedJson);
+    const sharedDetails = sanitizeHostedExecutionStructuredLogDetails({
+      deviceSyncContinuationProgressCommittedCount:
+        finishedEntry.redactedJson?.deviceSyncContinuationProgressCommittedCount ?? null,
+      deviceSyncBloodOxygenCompletedJobCount:
+        finishedEntry.redactedJson?.deviceSyncBloodOxygenCompletedJobCount ?? null,
+      deviceSyncBloodOxygenImportAppliedCount:
+        finishedEntry.redactedJson?.deviceSyncBloodOxygenImportAppliedCount ?? null,
+      deviceSyncEcgCompletedJobCount:
+        finishedEntry.redactedJson?.deviceSyncEcgCompletedJobCount ?? null,
+      deviceSyncEcgImportAppliedCount:
+        finishedEntry.redactedJson?.deviceSyncEcgImportAppliedCount ?? null,
+    });
     expect(sharedDetails).toMatchObject({
       deviceSyncContinuationProgressCommittedCount: 2,
       deviceSyncBloodOxygenCompletedJobCount: 1,
@@ -7707,6 +7885,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
     completeSourceDayImportOutcomes: { applied: 0, failed: 0, noop: 0, unknown: 0 },
     snapshotImportElapsedMs: 0, snapshotCanonicalCoreElapsedMs: 0, snapshotCanonicalWriteElapsedMs: 0,
     snapshotEventIdentityIndexCacheHitCount: 0, snapshotEventIdentityIndexElapsedMs: 0,
+    snapshotIngestInspectionElapsedMs: 0, snapshotIngestInventoryCacheHitCount: 0,
     snapshotNormalizationElapsedMs: 0,
   });
   const runLineageLane = async (input: {
@@ -7751,7 +7930,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
         return { loggedCount: parsed.entries.length };
       } } },
       timeoutMs: 45_000,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
       wake,
     });
     await drainHostedRuntimeLogWritesBestEffort();
@@ -7972,6 +8151,8 @@ describe("runHostedDeviceSyncWakeLane", () => {
         snapshotCanonicalWriteElapsedMs: 0,
         snapshotEventIdentityIndexCacheHitCount: 0,
         snapshotEventIdentityIndexElapsedMs: 0,
+        snapshotIngestInspectionElapsedMs: 0,
+        snapshotIngestInventoryCacheHitCount: 0,
         snapshotNormalizationElapsedMs: 0,
       }]),
       runSchedulerOnce: vi.fn(async () => undefined),
@@ -7992,7 +8173,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
         },
       },
       timeoutMs: 45_000,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
       wake: {
         eventId: "evt_device_sync_local_progress",
         kind: "device-sync.wake",
@@ -8064,7 +8245,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
           },
           signal: controller.signal,
           timeoutMs: HOSTED_DEVICE_SYNC_PASS_TIMEOUT_MS,
-          vaultRoot: FIXED_MAINTENANCE_VAULT_ROOT,
+          vaultRoot: maintenanceVaultRoot,
           wake: {
             eventId: "evt_device_sync_long_drain",
             kind: "device-sync.wake",
@@ -8098,6 +8279,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
           expect(result.nextWakeReason).toBe("device-sync.reconcile");
           expect(result.nextWakeAt).not.toBeNull();
         }
+        await expectDenseRawRetentionMailboxWakeAt(null);
       } finally {
         controller.abort();
         vi.useRealTimers();
@@ -8160,7 +8342,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
           },
         },
         timeoutMs: 50,
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
         wake: {
           eventId: "evt_device_sync_worker_timeout",
           kind: "device-sync.wake",
@@ -8254,7 +8436,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
           },
         },
         timeoutMs: 45_000,
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
         wake: {
           eventId: "evt_device_sync_nonblocking_log",
           kind: "device-sync.wake",
@@ -8361,7 +8543,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
           },
         },
         timeoutMs: 100,
-        vaultRoot: "/tmp/vault-root",
+        vaultRoot: maintenanceVaultRoot,
       });
 
       await flushHostedRuntimeLogMicrotasks();
@@ -8429,7 +8611,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
         },
       },
       timeoutMs: 45_000,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
       wake: {
         eventId: "evt_device_sync_lane_failure",
         kind: "device-sync.wake",
@@ -8491,7 +8673,7 @@ describe("runHostedDeviceSyncWakeLane", () => {
         },
       },
       timeoutMs: 45_000,
-      vaultRoot: "/tmp/vault-root",
+      vaultRoot: maintenanceVaultRoot,
       wake: {
         eventId: "evt_device_sync_late_failure",
         kind: "device-sync.wake",

@@ -1,3 +1,4 @@
+import { ContractValidationError } from '@murphai/contracts/validation-error'
 import { Buffer } from 'node:buffer'
 
 import {
@@ -71,14 +72,10 @@ const NUTRITION_CARD_MONTHS = [
   'Nov',
   'Dec',
 ] as const
-const NUTRITION_CARD_NUMBER_FORMATTER = new Intl.NumberFormat('en-US', {
-  maximumFractionDigits: 3,
-  useGrouping: true,
-})
-const CHALLENGE_POINTS_NUMBER_FORMATTER = new Intl.NumberFormat('en-US', {
-  maximumFractionDigits: 0,
-  useGrouping: true,
-})
+// Created on first use: constructing an Intl.NumberFormat loads locale data,
+// which every process importing this module (each vault-cli call) would pay.
+let nutritionCardNumberFormatter: Intl.NumberFormat | undefined
+let challengePointsNumberFormatter: Intl.NumberFormat | undefined
 export const LINQ_IMESSAGE_APP_CARD_ORIGIN = MURPH_PRODUCT_ORIGIN
 
 export type AppCardEnvelopeV1 = {
@@ -395,12 +392,12 @@ export function buildLinqIMessageAppLayout(
 ): LinqIMessageAppLayout {
   const parsed = assistantResponseCardSchema.parse(card)
   if (parsed.kind === 'exercise_routine') {
-    throw new TypeError(
+    throw new ContractValidationError(
       'Exercise routine response cards do not have a native iMessage layout.',
     )
   }
   if (parsed.kind === 'telegram_rich_content') {
-    throw new TypeError(
+    throw new ContractValidationError(
       'Telegram rich content cards do not have a native iMessage layout.',
     )
   }
@@ -446,12 +443,12 @@ export function buildLinqIMessageAppCardImageUrl(
 ): string {
   const parsed = assistantResponseCardSchema.parse(card)
   if (parsed.kind === 'exercise_routine') {
-    throw new TypeError(
+    throw new ContractValidationError(
       'Exercise routine response cards do not have a native iMessage image URL.',
     )
   }
   if (parsed.kind === 'telegram_rich_content') {
-    throw new TypeError(
+    throw new ContractValidationError(
       'Telegram rich content cards do not have a native iMessage image URL.',
     )
   }
@@ -465,13 +462,13 @@ export function buildLinqIMessageAppCardImageUrl(
           buildIdentityFreeChallengeStandingsImageCard(parsed),
         )
   if (encoded.length > IMESSAGE_APP_CARD_IMAGE_PAYLOAD_MAX_LENGTH) {
-    throw new TypeError('The encoded app card image payload is too large.')
+    throw new ContractValidationError('The encoded app card image payload is too large.')
   }
   const url = `${MURPH_PRODUCT_ORIGIN}${
     IMESSAGE_APP_CARD_IMAGE_PATH_PREFIX
   }${encoded}${IMESSAGE_APP_CARD_IMAGE_PATH_SUFFIX}`
   if (url.length >= IMESSAGE_APP_CARD_URL_MAX_LENGTH) {
-    throw new TypeError('The encoded app card image exceeds the inline size limit.')
+    throw new ContractValidationError('The encoded app card image exceeds the inline size limit.')
   }
   return url
 }
@@ -490,11 +487,11 @@ export function buildLinqIMessageAppCardUrl(
     case 'challenge_standings':
       return encodeChallengeStandingsAppCardUrl(parsed)
     case 'exercise_routine':
-      throw new TypeError(
+      throw new ContractValidationError(
         'Exercise routine response cards do not have a native iMessage app URL.',
       )
     case 'telegram_rich_content':
-      throw new TypeError(
+      throw new ContractValidationError(
         'Telegram rich content cards do not have a native iMessage app URL.',
       )
   }
@@ -505,7 +502,7 @@ export function encodeDailyNutritionAppCardUrl(
 ): string {
   const parsed = assistantResponseCardSchema.parse(card)
   if (parsed.kind !== 'daily_nutrition') {
-    throw new TypeError('Expected a daily nutrition response card.')
+    throw new ContractValidationError('Expected a daily nutrition response card.')
   }
   return encodeAppCardEnvelopeUrl(encodeDailyNutritionAppCardPayload(parsed))
 }
@@ -531,7 +528,7 @@ export function encodeWorkoutSessionAppCardUrl(
 ): string {
   const parsed = compactTableResponseCardV1Schema.parse(card)
   if (!('workout' in parsed)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       'Expected a compact table with workout session detail.',
     )
   }
@@ -570,7 +567,7 @@ export function encodeChallengeStandingsAppCardUrl(
 ): string {
   const parsed = assistantResponseCardSchema.parse(card)
   if (parsed.kind !== 'challenge_standings') {
-    throw new TypeError('Expected a challenge standings response card.')
+    throw new ContractValidationError('Expected a challenge standings response card.')
   }
   return encodeAppCardEnvelopeUrl(
     encodeChallengeStandingsAppCardPayload(parsed),
@@ -652,7 +649,7 @@ function encodeAppCardEnvelopePayload(
 function encodeAppCardEnvelopeUrl(encoded: string): string {
   const url = `${IMESSAGE_APP_CARD_URL_PREFIX}${encoded}`
   if (url.length >= IMESSAGE_APP_CARD_URL_MAX_LENGTH) {
-    throw new TypeError('The encoded app card exceeds the inline size limit.')
+    throw new ContractValidationError('The encoded app card exceeds the inline size limit.')
   }
   return url
 }
@@ -940,7 +937,11 @@ function buildChallengeStandingsLinqLayout(
 }
 
 function formatChallengePoints(points: number): string {
-  return CHALLENGE_POINTS_NUMBER_FORMATTER.format(points)
+  challengePointsNumberFormatter ??= new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: 0,
+    useGrouping: true,
+  })
+  return challengePointsNumberFormatter.format(points)
 }
 
 function renderTelegramChallengeStandingsCardHtml(
@@ -1210,7 +1211,7 @@ function renderNutritionMetric(
 function readRequiredCalorieTotal(card: DailyNutritionResponseCard): number {
   const calorieTotal = card.totals.calories.total
   if (calorieTotal === null) {
-    throw new TypeError(
+    throw new ContractValidationError(
       'A daily nutrition response card requires a calorie total.',
     )
   }
@@ -1250,7 +1251,11 @@ function renderPartialNutritionLabel(
 }
 
 function formatNutritionCardNumber(value: number): string {
-  return NUTRITION_CARD_NUMBER_FORMATTER.format(value)
+  nutritionCardNumberFormatter ??= new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: 3,
+    useGrouping: true,
+  })
+  return nutritionCardNumberFormatter.format(value)
 }
 
 function formatNutritionCardDate(localDate: string): string {

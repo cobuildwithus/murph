@@ -5,7 +5,6 @@ import { test } from 'vitest'
 import { createVaultCli } from '../src/index.js'
 
 interface ScaffoldResult {
-  vault: string
   noun: string
   kind?: string
   payload: Record<string, unknown>
@@ -141,7 +140,7 @@ test.each(scaffoldCases)(
     }
 
     const scaffold = await readScaffold(command)
-    assert.equal(scaffold.vault, './vault')
+    assert.equal('vault' in scaffold, false)
     assert.equal(scaffold.noun, noun)
     assertPayloadFields(scaffold.payload, payloadFields)
   },
@@ -170,7 +169,7 @@ test('supplement LLM examples are copyable and avoid placeholder syntax', async 
   const batch = commandExample(manifest, 'supplement search-labels-batch')
   assert.match(
     batch,
-    /supplement search-labels-batch --query 'creatine' --query 'magnesium glycinate' --query 'blueprint bryan johnson' --limit 5/u,
+    /supplement search-labels-batch --query 'creatine' --query 'magnesium glycinate' --query 'blueprint bryan johnson' --limit 1/u,
   )
   assert.doesNotMatch(batch, /creatine,magnesium glycinate/u)
 

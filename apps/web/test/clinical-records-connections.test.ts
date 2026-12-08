@@ -1,4 +1,6 @@
+import { parseClinicalRecordConnectionsResponse } from "@/src/lib/clinical-records/client-contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import squareLogos from "@/src/lib/clinical-records/provider-logos-square.json";
 
 const mocks = vi.hoisted(() => ({
   assertHostedOnboardingMutationOrigin: vi.fn(),
@@ -8,8 +10,13 @@ const mocks = vi.hoisted(() => ({
   oauthUpdateMany: vi.fn(),
   requireHostedAppSessionFromRequest: vi.fn(),
   runUpdateMany: vi.fn(),
+  activeBearer: vi.fn(), bearer: vi.fn(), verifyNative: vi.fn(),
 }));
 
+vi.mock("@/src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentTx: mocks.verifyNative }));
+vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({
+  requireActiveHostedMemberAuthFromBearerToken: mocks.activeBearer, requireHostedMemberAuthFromBearerToken: mocks.bearer,
+}));
 vi.mock("@/src/lib/hosted-onboarding/app-session", () => ({
   requireHostedAppSessionFromRequest: mocks.requireHostedAppSessionFromRequest,
 }));
@@ -24,7 +31,9 @@ vi.mock("@/src/lib/prisma", () => ({
       updateMany: mocks.connectionUpdateMany,
     };
     return {
+      appleClinicalEnrollment: { findUnique: vi.fn().mockResolvedValue(null) },
       clinicalRecordConnection,
+      hostedMember: { findUniqueOrThrow: vi.fn().mockResolvedValue({ clinicalRecordMessageMode: "detail" }) },
       $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback({
         $queryRaw: vi.fn().mockResolvedValue([]),
         clinicalRecordConnection,
@@ -54,6 +63,42 @@ describe("Clinical Records connection lifecycle", () => {
     mocks.connectionUpdateMany.mockResolvedValue({ count: 1 });
     mocks.oauthUpdateMany.mockResolvedValue({ count: 1 });
     mocks.runUpdateMany.mockResolvedValue({ count: 1 });
+  });
+
+  it("projects grant, activity, capacity and actions without exposing credential material", async () => {
+    const { GET } = await import("../app/api/clinical-records/companion/sources/route");
+    const createdAt = new Date("2030-03-10T00:00:00Z");
+    const updatedAt = new Date("2030-03-10T01:00:00Z");
+    mocks.activeBearer.mockResolvedValue({ member: { id: "member-a" } });
+    const row = { id: "source-a", providerDirectoryEntryId: "epic-example", displayName: "Sample Portal",
+      connectedAt: createdAt, lastCheckedAt: null, lastErrorCode: null, status: "active", refreshTokenEncrypted: "sealed",
+      retrievalRuns: [{ status: "retrieving", createdAt, completedAt: null, outcomeCountsJson: null, requests: [{ updatedAt }] }],
+    };
+    mocks.connectionFindMany.mockResolvedValue([row, { ...row, providerDirectoryEntryId: "epic-1001", retrievalRuns: [{ ...row.retrievalRuns[0], requests: [] }] }, ...Array(18).fill(row), { ...row, status: "disconnected", refreshTokenEncrypted: null }]);
+    const response = await GET(new Request("https://app.example.test/api/clinical-records/companion/sources"));
+    const body = await response.json();
+    expect(body.messageMode).toBe("detail");
+    expect(body.canAdd).toBe(false);
+    expect(body.sources[0]).toEqual({ id: "source-a", providerId: "epic-example", name: "Sample Portal",
+      state: "getting_records", reason: null, lastImport: null, connectedAt: createdAt.toISOString(), lastCheckedAt: null,
+      lastActivityAt: updatedAt.toISOString(), updates: "daily", actions: ["start_over", "remove"] });
+    expect(body.sources[1].lastActivityAt).toBe(createdAt.toISOString());
+    expect(body.sources[1].logoPath).toBe(squareLogos["epic-1001"]);
+    expect(body.sources.at(-1)).toMatchObject({ state: "disconnected", updates: "one_time", lastActivityAt: null });
+    expect(mocks.connectionFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { memberId: "member-a" }, orderBy: expect.arrayContaining([{ disconnectedAt: { sort: "desc", nulls: "first" } }]),
+    }));
+  });
+
+  it("removes using the authority-reducing bearer route and returns the refreshed list", async () => {
+    const { POST } = await import("../app/api/clinical-records/companion/sources/[id]/remove/route");
+    const auth = { member: { id: "member-a" }, credential: "synthetic", sessionId: "session-a" };
+    mocks.bearer.mockResolvedValue(auth);
+    const response = await POST(new Request("https://app.example.test/"), { params: Promise.resolve({ id: "source-a" }) });
+    expect(await response.json()).toEqual({ sources: [], canAdd: true });
+    expect(mocks.activeBearer).not.toHaveBeenCalled();
+    expect(mocks.verifyNative).toHaveBeenCalledWith(auth, expect.anything());
+    expect(mocks.connectionUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "source-a", memberId: "member-a" } }));
   });
 
   it("clears patient credentials and invalidates older pending OAuth sessions on disconnect", async () => {
@@ -102,8 +147,7 @@ describe("Clinical Records connection lifecycle", () => {
       retrievalRuns: [{
         completedAt: new Date("2026-07-10T18:05:00.000Z"),
         id: "crr_1",
-        importedCount: 4,
-        reviewCount: 1,
+        outcomeCountsJson: { createdCount: 4, reviewDecisionCount: 1 },
         status: "complete",
       }],
       sourceSystem: "epic-fhir",
@@ -121,10 +165,10 @@ describe("Clinical Records connection lifecycle", () => {
         retrievalRuns: expect.objectContaining({
           select: {
             completedAt: true,
+            createdAt: true, generation: true,
+            requests: { orderBy: { updatedAt: "desc" }, take: 1, select: { updatedAt: true } },
             id: true,
-            importedCount: true,
             outcomeCountsJson: true,
-            reviewCount: true,
             status: true,
           },
           take: 1,
@@ -137,11 +181,23 @@ describe("Clinical Records connection lifecycle", () => {
     expect(connections).toEqual([expect.objectContaining({
       connectionId: "crc_1",
       lastErrorCode: null,
-      latestRun: expect.objectContaining({ runId: "crr_1", status: "complete" }),
+      latestRun: expect.objectContaining({
+        importedCount: 4, reviewCount: 1, runId: "crr_1", status: "complete",
+      }),
       status: "active",
     })]);
     expect(JSON.stringify(connections)).not.toContain("sealed-");
     expect(JSON.stringify(connections)).not.toContain("patient context");
+  });
+
+  it("lists Epic and other source systems together", async () => {
+    const row = { connectedAt: new Date(), displayName: "Sample network", status: "active", retrievalRuns: [] };
+    mocks.connectionFindMany.mockResolvedValue(["epic-fhir", "synthetic-fhir"].map((sourceSystem, index) => ({
+      ...row, sourceSystem, id: `crc_${index}`, providerDirectoryEntryId: `source-${index}`,
+    })));
+    const connections = await listClinicalRecordConnectionsForMember("member_sample");
+    expect(parseClinicalRecordConnectionsResponse({ ok: true, connections }).connections.map(row => row.sourceSystem))
+      .toEqual(["epic-fhir", "synthetic-fhir"]);
   });
 
   it("lets an authenticated server page reuse the member-bound safe projection", async () => {

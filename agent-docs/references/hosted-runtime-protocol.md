@@ -1,6 +1,6 @@
 # Hosted Mailbox Runtime Protocol
 
-Last verified: 2026-11-03
+Last verified: 2026-11-19
 
 ## Postgres runtime authority
 
@@ -9,9 +9,8 @@ authority, upload recovery, deployment skew and deferred schema cleanup. The Use
 binding, source bridge, temporary capability and finished migration state machine
 have been retired. Terminal wire fields remain for deployed readers. Web/Postgres
 owns admission and resources; native containers and Temporal retain execution
-and scheduling responsibilities. The current owner document supersedes older
-coordination details below. Mailbox, workspace, assistant, delivery, and historical
-latency-field contracts continue to apply.
+and scheduling responsibilities. This protocol covers mailbox, workspace,
+assistant, delivery, and historical latency-field contracts.
 
 ## Decision
 
@@ -35,7 +34,7 @@ The live ownership split is:
   appends one deterministic `device-sync.wake` mailbox handoff if the connection
   transitioned from clean to dirty, and completes trace acceptance in the same
   transaction. The post-commit Temporal signal carries only the mailbox pointer.
-  Routine Junction daily totals defer that handoff up to thirty minutes; the
+  Routine Junction daily totals defer that handoff up to sixty minutes; the
   scheduled recovery command releases due deadlines (see
   `docs/device-sync-hosted-control-plane.md`). Otherwise there is no periodic
   dirty-row recovery sweep. The existing scheduled
@@ -72,7 +71,10 @@ The live ownership split is:
   follow-up passes do not themselves resume Ask.
   Detached Ask stays paused through checkpoint-only effect drain and return.
   Its admission paths remain gated by background abort and owner handoff.
-  Clinical enrichment retains its existing foreground-pass resume boundary.
+  Clinical enrichment retains its existing foreground-pass resume boundary,
+  and also continues after a checkpoint when it is the only due work, within
+  the ten-minute bound in `ARCHITECTURE.md` § Hosted Clinical Records. Its
+  finished pages share one checkpoint per extraction window, as described there.
   Shutdown and owner handoff still abort and requeue the exact child. Other
   active-child deadlines and save-before-effect ordering still apply. This lets
   background runs reach ordinary container cleanup, including its 60-second
@@ -148,9 +150,9 @@ The live ownership split is:
   the web-authored body; Cloudflare still has no GCP KMS decrypt authority.
   Current and historical root callbacks are signed, user-bound,
   workspace-scoped resource authority. They do not repeat operation admission:
-  Temporal and UserRunner own mode-aware runtime admission (including
-  `inbox_media_retention` for an inactive member), Settings vault export owns
-  app-session, MFA, and consent admission, and ordinary browser-vault, media
+  Web/Postgres admits each runtime mode, including retention for a member with
+  inactive access. Settings vault export owns app-session, MFA, and consent
+  admission. Ordinary browser-vault, media
   staging, and ingress owners keep their existing active-access gates. This
   separation lets paused-member retention and an explicitly authorized
   Settings export restore encrypted workspace state without reopening ordinary
@@ -346,16 +348,10 @@ The hosted adapter is the mailbox importer. It decodes a conversation mailbox
 row into a bounded `AssistantInputEvent`, stages it in local runtime state,
 marks the active invocation dirty, and checkpoints that dirty state only at the
 runtime-owned idle-floor—or last-chance shutdown—`idle_shutdown` checkpoint.
-When replacement observes an inactive runtime fence, the `UserRunner` checks
-the durable current snapshot-upload session before clearing that fence. An
-exact attempt-and-generation match gets a one-second retry only while its
-runtime-owned heartbeat is less than 10 seconds old and no completion marker is
-present. The snapshot-session handshake has one six-second total deadline; the
-runtime starts its first heartbeat immediately after that response, then keeps
-serialized heartbeat attempts on a two-second start-to-start cadence for the
-full publication. This leaves the two-second heartbeat request inside the
-10-second stale boundary. A successful foreground preemption bypasses handoff
-preservation and stops heartbeat liveness before detached session cleanup.
+Snapshot upload obligations survive the attempt that created them. See
+[uploads and deletion](hosted-postgres-runtime.md#uploads-and-deletion) for
+session expiry, publication authority, and the legacy reader drain.
+
 For a v2 or absent baseline, the snapshot bridge carries its existing snapshot
 reference with the expected workspace version into session start. The Worker
 validates the active fence and reference namespace, then persists the reference
@@ -367,20 +363,10 @@ response is lost. Remove the omitted-field fallback only after old producers and
 legacy baseline formats have drained; the old Worker ignores the additive start
 field and continues its existing read.
 If `/complete` loses its response at the transport boundary, the runtime replays
-that exact completion request at most once under the original heartbeat,
-stored write-fence headers, and remaining commit timeout; non-OK HTTP responses
-and parse/validation failures are terminal. A queued runtime wake does not veto
-this exact replay because the original publication was already
-non-interruptible; the wake remains available after the canonical result. After
-Web accepts the checkpoint,
-the runtime stops heartbeating and best-effort records completion; a failed
-marker falls back to stale-heartbeat expiry. Absent, mismatched, completed, or
-stale sessions do not delay replacement. This
-bridges the shutdown publication race without imposing a fixed snapshot
-deadline or turning the much longer orphan-cleanup lifetime into startup
-liveness. A dead runtime can defer replacement for the 10-second liveness
-window plus at most one additional retry interval (one second) after its final
-heartbeat.
+that exact completion request at most once under the original write fence and
+remaining commit timeout. HTTP errors and invalid responses are terminal.
+A queued wake stays available after the non-interruptible publication settles.
+
 Plain-text Linq plus
 attachment-free Telegram and WhatsApp input does not initialize or import inbox
 projection. Linq input with link parts retains the existing projection path.
@@ -407,31 +393,12 @@ responses as retryable; a hosted device-sync import preserves that classificatio
 for its existing job backoff owner. Authority/header failures and other HTTP
 responses remain terminal, and artifact transport does not own an independent
 retry loop.
-External provider egress must not send exact runtime authority headers to
-third-party provider origins. Runtime provider fetches instead carry the
-bound-user header plus a short-lived opaque provider-egress token from the
-active invocation lease to the Worker egress authorizer. UserRunner stores only
-the token hash on the active write fence. The Worker validates the token against
-that hash, injects the Worker-owned provider credential on success, and strips
-the provider-egress token before forwarding upstream.
-Native child-process provider egress for OpenAI, Mapbox,
-`murph_data_api`, and `workers_ai_transcribe` uses a signed Murph provider
-credential in the provider's native credential slot instead of the
-injected-credential sentinel. That credential identifies provider kind, hosted
-user, and runner container name. It does not authorize egress by itself: the
-Worker verifies the signature, asks UserRunner whether the same runner has an
-active runtime for that user/provider, then injects the Worker-owned credential
-only after the provider request policy passes. Missing runner state, missing
-active runtime, wrong runner, wrong user, wrong provider, missing signing
-config, or validator failure all fail closed without provider secret
-injection. `ctx.containerId` and RunnerContainer active-user recovery are not
-provider-egress authority.
-Codex-native managed OpenAI standalone search uses that same boundary with one
-additional exact operation: `POST /v1/alpha/search`. The Worker rejects every
-other OpenAI search method or path, validates the signed OpenAI provider
-credential against the active user and runner, strips caller and runtime
-authority headers, and injects the Worker-owned OpenAI credential only after
-authorization succeeds.
+Provider egress uses the native controller’s immutable member binding and
+registered invocation receipt. The Worker checks the operation policy, strips
+caller authority headers and injects credentials only for an authorized request.
+The supported reader window and settlement rules are documented under
+[transactions and effects](hosted-postgres-runtime.md#transactions-and-effects).
+Codex standalone search admits only `POST /v1/alpha/search`.
 The pinned Codex release has a test-only, version-bound route-disposition
 inventory whose authoritative review input is the upstream
 `codex-rs/codex-api/src` tree. Required Linux CI resolves the version-derived
@@ -444,12 +411,6 @@ web-search turn through the production Worker interceptor. The inventory never
 generates or widens the Worker policy: a new source identity or binary candidate
 fails closed until its origin, method, transport, hosted reachability, and
 production policy are reviewed.
-Runtime-controlled delivery/control provider integrations such as Linq and
-Telegram still use provider-egress token proof when exact runtime
-authority headers are absent. There is no tokenless active-user-fence provider
-authorization path. Runner container names remain lifecycle/routing handles,
-not provider-egress authority outside the explicit signed provider credential
-identity checked by UserRunner.
 Hosted-local may rewrite loopback provider bases to the configured
 `HOSTED_EXECUTION_RUNNER_HOST_ALIAS` so Linux runner containers can reach host
 stubs through the Docker bridge. The provider-fetch allowlist may accept HTTP
@@ -467,10 +428,7 @@ Package-owned hosted checkpoint bridges must validate the current lease's
 `attemptId`, `leaseGeneration`, `userId`, and `workspaceVersion` against the
 checkpoint request before snapshot creation, direct snapshot upload, and web
 checkpoint publication.
-Legacy active-invocation heartbeat and container-stopped methods are inert
-compatibility shims, not lifecycle policy, and must be deleted after
-2026-05-25. Live lifecycle control is the runtime write fence plus explicit
-execution cleanup.
+The runtime write fence and explicit execution cleanup control the invocation lifecycle.
 
 ### Vault-Share Direct Read and Cutover
 
@@ -671,7 +629,9 @@ credentials, provider payloads and errors, raw health values, and private
 diagnostics. Connected sources meeting the existing source-stall or recovery-notice
 silence policy are reported as `needs-attention`, without changing stored source
 status or exposing arrival timestamps. A subsequent receipt clears that derived
-attention state. A connection sync-job time is not evidence that a health record or
+attention state. A source whose sign-in can no longer be refreshed is reported
+as `needs-reconnect`, matching the member's own connection screen; other source
+errors stay `needs-attention`. A connection sync-job time is not evidence that a health record or
 challenge metric arrived. Device data is never produced by the grantor runtime
 or stored in the share snapshot column. Duplicate public labels select one
 complete observation from the latest connection `connectedAt` and source
@@ -867,15 +827,16 @@ letting that runner consume the row. The converged token- and deferred-capable
 runner bundle, including first-materialization mode acknowledgment, is therefore
 the hard rollback floor before Web promotion.
 
-The existing `murph.hosted-vault-share-delivery-deferred.v1` warning retains
-its route-level reason. A `replacement_no_active_share` warning may additionally
+The `murph.hosted-vault-share-delivery-deferred.v1` info event retains
+its route-level reason. A `replacement_no_active_share` event may additionally
 include the first settled store `replacementDeferralReason`: `inactive_access`,
 `source_workspace_changed`, or `conditional_update_not_applied`. The last value
 does not distinguish a revoked grant from a first-materialization race already
 completed by another writer. The store invokes its optional observer only after
 the transaction settles and isolates observer exceptions. The route emits at
-most its existing single warning, with no identities, payloads, versions, error
-objects, new queries, or response changes. Group the fixed reason fields in
+most one info event; the HTTP mapper suppresses the duplicate error log for this
+expected retryable deferral. No identities, payloads, versions, error objects,
+new queries, or response changes are added. Group the fixed reason fields in
 natural production failures; a quiet window does not prove delivery recovery.
 
 The rollout is consumer-first and reader-before-backfill. First deploy the
@@ -1085,6 +1046,12 @@ default ownership so imported heads dormant behind enrichment, or left pending
 by an old runner, remain eligible for its existing usage-denial exemption.
 Actual AI-allowed stalls and unimported aged rows remain alertable.
 
+For a lone, fully imported game recap, the progress monitor allows a short
+assistant retry recorded by a system-progress checkpoint after acceptance.
+This covers the recap show's twenty-minute Flex budget and time for its
+standard-tier attempt. Grace ends fifteen minutes after the checkpoint or
+thirty minutes after acceptance, whichever comes first.
+
 No wire field or processing mode changes. New Web with an old runner can admit
 fresh work that the runner leaves pending. Once that runner publishes a current
 empty model-free projection, imported rows stay dormant rather than repeatedly
@@ -1111,6 +1078,18 @@ assistant phase has no inline device executor or turn-local dirty-ack buffer.
 Device hints, restored timers, imports, activity scheduling, and exact
 acknowledgments all use the workspace-owned mailbox path. Common durable effects
 retain their existing delivery and shutdown behavior.
+
+The runner drains ready ordered mailbox work in the same invocation. Adjacent ready
+member edits already queued at the start of a pass share one workspace snapshot. The runner
+applies them in queue order, checks for foreground work between edits, and
+publishes up to four individual receipts concurrently after the snapshot commits.
+The snapshot contains the exact outcomes. If publication stops partway, the
+next runner can retry those receipts using their original identities. A fenced
+progress update records the handled system sequence. On restore, it retires
+covered member-action receipts from the saved copy. A failed receipt or a
+blocked sequence instead requires a snapshot of the remaining work and retry
+deadline. Other mailbox items keep their existing checkpoint boundaries.
+Independent device and clinical imports keep their existing admission budgets.
 
 After the dedicated system-mailbox lane checkpoints completed workspace work,
 finishes projection, and records completion, it offers one additional bounded
@@ -1246,10 +1225,12 @@ Ordinary replies do not cancel independent device work. Observing a real
 conversation row opens an import-preparation yield window until provider start
 or phase/pass completion, with a 30-second fail-open cap per new row;
 repeated observations of that row do not reopen it.
-Only device-import preparation receives this deferral signal. The import waits
-while admission is open and retries the same downloaded snapshot in the same
-job after admission closes. Downloads, job ownership, attempts, partial progress,
-and canonical publication already underway are unchanged. Existing job yield,
+The first load of the device maintenance module also waits for this window to
+close, because evaluating the provider SDK occupies the runner event loop.
+An interrupted wait retains the mailbox item for the usual device retry. Once
+the module has started loading, sync passes share it. Downloads can overlap the
+assistant, and import preparation waits for admission to close before processing
+the same downloaded snapshot in the same job. Existing job yield,
 lease, timeout, and shutdown checks still interrupt the wait.
 Snapshot and workspace release boundaries stop admission and settle owned mutations.
 Canonical commits already underway finish persistence or rollback before the
@@ -1301,17 +1282,8 @@ request contract. Assistant-runtime and Cloudflare transport adapters must
 delegate to that parser instead of reconstructing a partial request, because
 silently omitting `processingMode` turns import-only work back into default
 assistant work and defeats the ownership rule.
-Runtime-fence liveness uses one container probe vocabulary: exact-active,
-inactive, mismatched, or indeterminate. The probe only answers whether the
-container still has the requested fence identity in flight. It does not own
-completion or replacement policy: UserRunner maps inactive fences to one
-controller-owned path that clears the stale fence by identity and starts a
-replacement when command budget remains. Committed-progress recovery stays in
-the accepted transport-failure path, where the invocation service owns that
-context. Ambiguous or mismatched foreground ownership is preserved/retried.
-Existing active fences that predate persisted container names resolve through
-the legacy unversioned per-user container name for liveness probes; fresh
-starts still use the current versioned container resolver.
+Native liveness is evidence about a specific attempt. Postgres owns claim,
+retirement and release. An uncertain stop retains the exact target.
 For foreground/default work behind an `inbox_media_retention` fence, the
 existing workspace-invocation abort seam is the sole preemption authority.
 Foreground/default work behind `system_mailbox` instead wakes the exact child,
@@ -1443,14 +1415,18 @@ map only to the `read_shared` member with that exact id. Display name, handle,
 or member order cannot substitute, and the opaque id cannot appear in the
 answer.
 
-When an approved-effect continuation, joined-group request, accepted-input completion, or closed
-`member.action.requested` reaches a dirty warm runtime, the mailbox prefetch may
+When an approved-effect continuation, joined-group request, accepted-input completion, closed
+`member.action.requested`, or `clinical-records.sync-requested` reaches a dirty warm runtime, the mailbox prefetch may
 import it before the routine idle checkpoint only when the entire fetched
 prefix contains pre-checkpoint-safe system wakes, optionally alongside
-queue-only `device-sync.wake` items. At least one foreground-safe wake must be
+queue-only `device-sync.wake` items. At least one eligible non-device wake must be
 present; a device-only prefix remains checkpoint-gated. Ordered import retains
 the device items in the existing system queue, while the foreground-causal
-execution selector services only the eligible continuations.
+execution selector services only the eligible continuations. Clinical requests
+stage pointers for the existing workspace worker. It claims one retrieval at a
+time and checks for the next eligible run when the claim finishes. Generations
+of the same run remain ordered through publication. A different run can start
+while the preceding outcome awaits its checkpoint.
 One shared import context revalidates the decoded request adapter shape
 throughout that pre-checkpoint pass, including pre-assistant follow-up imports
 and foreground reruns. A consented-member request remains checkpoint-gated;
@@ -1460,9 +1436,10 @@ the existing foreground-causal delivery path, and a member action uses its
 existing provider-free foreground-causal service path. Foreground-safe import does
 not itself advance the normal quiet checkpoint. Any unrelated system wake in
 that prefix keeps the whole system prefix checkpoint-gated. If the blocked page
-contains an Ask, finishing the conversation import requests the existing checkpoint
-immediately, before decoding that page. This preserves Ask validity without
-admitting the unrelated notification early. Decoded consented-member deferrals
+contains a clinical request, Ask or assistant notification, finishing the conversation import
+requests the existing checkpoint immediately, before decoding that page. This
+preserves Ask validity and timely notification service without admitting the
+unsafe prefix early. Maintenance-only prefixes retain ordinary idle batching. Decoded consented-member deferrals
 also request an early checkpoint after foreground completion. A progressed foreground-causal
 pass re-enters the existing bounded pass loop after admitting any newly arrived
 personal input first, so multiple safe items or a safe item imported during the
@@ -1997,7 +1974,7 @@ idle checkpoints safely resend them until the durable floor confirms the
 accepted transaction.
 
 Mailbox retention clears payload ciphertext in place rather than deleting an
-accepted conversation gap. At the inclusive 14-day deadline, an unconsumed
+accepted conversation gap. At the inclusive 30-day deadline, an unconsumed
 conversation row receives `policy_non_reply.content_expired`, `consumed_at`, and
 content-retirement metadata in the same statement that deletes its payload
 sidecar and clears inline payload fields. The lane counter advances only through
@@ -2019,10 +1996,10 @@ version must retry instead of overwriting that wake. The existing hourly cron
 signals five due snapshots per successful run; each wake scrubs receipt-backed
 captures, parser output, projections, inputs, and stamped transcripts while leaving the
 unstamped legacy pair intact. Operators must preflight aggregate queue capacity
-and may not declare phase one complete until no due snapshot remains. After 14
-complete days and phase-one drain completion, a separate phase-two migration
-may re-arm persisted snapshots again and the runtime may retire every remaining
-unstamped user entry. Until both gates pass, fail-closed legacy scrubbing is
+and confirm that no due snapshot remains. Phase two requires both a drained
+queue and 30 complete days since verified runner convergence. A separate
+migration may then re-arm persisted snapshots and the runtime may retire
+every remaining unstamped user entry. Until both gates pass, fail-closed legacy scrubbing is
 forbidden because it can erase recent paired conversation history
 irreversibly.
 
@@ -2069,6 +2046,11 @@ monitor records only an aggregate excluded-system-lane count and never changes
 mailbox acknowledgements, allowance, or execution. When allowance returns, the
 original handling age applies again. This remains a contiguous-frontier monitor,
 not proof of completion for every later retained system item.
+Access restoration is different: while a `runtime-control:access-restored:`
+marker is still pending in the system lane, every row ahead of it was queued
+while the member had no access. That head ages from the newest pending marker
+and alerts after 60 minutes, not 15, because draining the backlog takes several
+wakes. Once the marker is handled, later rows use the ordinary clock.
 Every other unhandled system head ages from mailbox creation.
 Imported `member.activated`, `device-sync.wake`, and `meal-photo.captured` heads
 may await a foreground checkpoint within its existing publication deadline.
@@ -2196,77 +2178,35 @@ the supported unified fleet cutover and adds no persistent format or rollback
 floor; deployment constraints remain in
 [`apps/cloudflare/DEPLOY.md`](../../apps/cloudflare/DEPLOY.md#retired-member-shell-prewarm-transport).
 
-The release-scoped ENAM standby is a separate optimization. A memberless
-coordinator maintains at most one advertised
-pristine slot after exact release, image fingerprints, architecture,
-heavy-runtime, and content-free Codex App Server initialize/stop readiness all
-pass. In allocation mode, one storage transaction removes that slot from ready
-and records an opaque claim tombstone only for fence-free `default` work from
-authenticated Web-direct ingress with a validated direct-attempt identity or
-an authenticated request carrying `conversationWorkPending: true`. Temporal
-derives that fact from fresh admitted conversation lag; generic default mode
-alone does not qualify. Background-only processing and spoofed direct inputs
-keep the unchanged exact-user target. A trusted foreground replacement may claim the
-slot after the exact-user background fence is cleared rather than reusing a
-child that is still shutting down. The requesting `UserRunner`
-durably reserves the opaque stop target before immutable bind-once member
-attachment, then opens its normal write fence and restores the encrypted
-workspace. The real resident Codex App Server remains post-restore because its
-launch identity is member-specific. Coordinator claim and bind share one 1,000 ms
-deadline, capped by the remaining foreground command budget; no-ready,
-stale-release, or coordinator failure before slot ownership
-uses the unchanged exact-user cold target. A pending standby target is
-reconciled before fresh-claim eligibility. For a member-bound target, one
-bounded RPC to that standby-container owner validates the immutable slot, its
-release, and the exact member, then reads native-container liveness. Only an
-explicit warm status is `retained`; the durable `bound` row by itself is not.
-Warm retention renews the handoff idle window and may repeat for the same
-member without another coordinator claim. An explicit native stop or an exact
-prior-release binding enters the existing one-way `retiring` to `retired` scrub
-path. `UserRunner` clears only its exact stop target and only after that
-retirement settles, after which the same eligible authenticated conversation
-request may perform one normal fresh claim. Unknown native status,
-failed retirement, foreign-member state, contradictory release authority, or
-any result-identity mismatch retains the pending target and yields without a
-second container. An ambiguous bind after the opaque target is reserved follows
-the same retry rule, including when the retry arrives through Temporal.
-Replenishment, readiness re-proving, orphan retirement, and stale-release drain
-remain outside the accepted-message path. A claimed slot is never rebound or
-returned to ready. Group chats do not own standby lifecycle; the member's
-`UserRunner` remains the allocation and stop-target owner. Fenced preparation
-reuses the exact immutable binding receipt from allocation or retained resolution
-within that request, or reads it when no receipt exists. Invocation and wake
-authorize the live bound member inside the slot owner. Withdrawal and account
-deletion send that owner the exact slot/member target; the owner validates it and
-acknowledges only after native destruction and durable retirement. Callers need no
-binding readback after this acknowledgement. A member mismatch fails closed. A successful
-fresh-start acceptance records the closed standby allocation outcome, bounded
-reason, and elapsed milliseconds in the existing orchestration latency phase
-breakdown and structured log. The selection log records the same metadata
-before fence or readiness work so a later caller-budget exit remains
-diagnosable without adding member or container identifiers. Failed, retried, or
-superseded starts do not emit an accepted attribution.
+A release-scoped memberless coordinator prepares and advertises pristine standby
+slots. Only admitted foreground conversation work may claim one. Web records
+the allocation before the external claim and the selected slot before immutable
+member binding. A bound slot never returns to shared inventory. Replenishment
+and readiness checks stay outside the accepted-message path.
 
-Normal idle or completed-invocation cleanup retires the immutable member slot
-only after native destruction succeeds and the interaction generation remains
-unchanged. It then sends a best-effort retirement notification to the existing
-user owner without awaiting that owner from the slot lifecycle lock. The user
-owner reads the exact slot's durable retired binding outside its admission lock,
-then conditionally clears only the matching pending target under that lock. An
-active write fence or replacement target prevents the clear. No retirement hint
-alone grants authority, and the notification adds no remote wait under the
-foreground admission lock. A missed notification retains ordinary next-admission
-reconciliation; the already-retired slot can answer without another native
-liveness or destroy request. Warm reuse and uncertain stops retain their existing
-ownership and recovery behavior. This uses existing slot states and bindings and
-requires no Web, Temporal, or container-image wire change.
+A retirement notice follows native destruction and durable retirement. It adds
+no remote wait under the lifecycle lock. Web clears only the matching target
+under its owner lock. An uncertain result retains the target for reconciliation.
+See [claim, launch, completion, and recovery](hosted-postgres-runtime.md#claim-launch-completion-and-recovery).
 
-Fresh allocation records `runnerTargetReconcileElapsedMs`, `standbyClaimElapsedMs`,
-and `runnerTargetBindElapsedMs` separately within the existing orchestration
-phase. Steps that were not needed record zero. `standbyAllocationElapsedMs` remains
-the complete allocation duration, including pending-target reconciliation and
-cold binding; it is not the coordinator RPC duration. Container readiness is
-recorded separately by the existing fresh-start timestamps.
+A Web direct ensure itemises the Worker's own cold path in the orchestration
+phase. The Worker's step wrapper sums each step's elapsed time within that one
+ensure, including rejected attempts: `runtimeOwnerClaimElapsedMs` (owner
+`claim`), `runnerTargetReconcileElapsedMs` (`resolveRetainedStandbySlot`),
+`runnerTargetRetireElapsedMs` (owner `retire`/`release` plus any slot stop and
+readback), `standbyClaimElapsedMs` (coordinator claim), `runnerTargetSelectElapsedMs`
+(owner `select_target`), `runnerTargetBindElapsedMs` (`bindStandbySlot`),
+`containerReadinessElapsedMs` and `invocationStartElapsedMs` (which includes the
+slot's own `prepare_launch`). A step that did not run is absent.
+`runnerTargetPathKind` names the first target decision: `retained_warm`,
+`retained_retired` (its successor shows in the select and bind timings),
+`standby` or `fallback`. The direct handler returns these on the existing
+orchestration latency response header; Web's control client sanitizes them
+against its own contract and records them with the direct ensure's timing.
+Neither side waits on them, and no request or log line is added. Old Web ignores
+the header and an old Worker sends none, so Web and Cloudflare may deploy in
+either order. Temporal-only cold starts are not itemised. Retry reasons stay in
+the `runner.processing_finished` runtime log, not the trace.
 
 Worker logs also report coordinator handler duration and remaining deadline,
 and caller RPC settlement duration, outcome and late completion. The existing
@@ -2319,28 +2259,8 @@ targets, so the first exchange is available to later normal turns without
   outcome starts no runtime wake and retains the exact encrypted reply for
   same-event recovery.
 
-Historical shell-prewarm diagnostics remain readable after transport retirement.
-Their bounded sources remain `linq-instant-start`, `linq-message-routing`,
-`linq-typing-started`, or `unknown`; unknown never implies typing.
-Stored observations describe historical shell-prewarm operations and retain
-their triggering source, bounded orchestration attempt and phase timestamps,
-first causal hint timestamp,
-completion time and duration, coalesced hint count, and one terminal
-outcome (`cold_start_observed`, `start_issued_warm`, `superseded`, or `failed`).
-The historical producer allowed later hints only to increment that operation's
-bounded hint count until readiness consumed it; they could not launch a second
-operation or replace the causal timestamp. These observations do not imply port
-or health readiness. Current runtime preparation no longer forwards readiness
-hint observations. The latency schema, merge sanitizers, and aggregate report
-retain the stored historical fields without adding runtime work. Historical
-stops, explicit destruction, or Durable Object eviction could erase an optional
-observation, so absent evidence means `no observed prewarm`, not proof that no
-hint occurred. The aggregate cold-start report includes chronology-safe typing
-hints and exact-id-matched message-routing
-hints on uniquely matched Web-direct traces whose reply belongs to the same
-runtime attempt. It omits instant-start, unknown-source, ambiguous, backlog,
-and attempt-handoff rows rather than guessing, and returns no member, mailbox,
-trace, delivery, or runtime-attempt identifiers.
+The latency contract no longer lists the retired shell-prewarm diagnostics; a
+stored row that still carried them would be read with those leaves dropped.
 The signal
 reconciles both the foreground conversation lane and the already-durable
 activation item. Web then
@@ -2416,30 +2336,13 @@ without reaching the provider, later provider starts retain the canonical path
 but omit the subdivision so earlier group work and pass-shared history scans are
 not misattributed; the scan-nesting statement applies only to an emitted complete
 subdivision.
-Historical pre-cutover UserRunner telemetry recorded optional constructor-start,
-constructor-finish, and first-`ensureRuntimeProcessingForUser` epoch-millisecond
-facts in the existing in-memory orchestration phase. Production runner
-construction occurs between the two constructor stamps; recording and
-propagation add no request, storage write, provider call, awaited logging step,
-or second logging system. These are facts about the Durable Object instance
-activation, not about every request, so a warm request can carry stamps older
-than its Cloudflare route timestamp. The identifier-free cold-start report emits
-the route-to-constructor, constructor-initialization, and
-constructor-to-first-ensure slices only when
-`route <= constructor start <= constructor finish <= first ensure` and the
-instance's first-ensure stamp equals the current RPC-entry stamp. Warm or
-otherwise ambiguous chronology remains eligible for the existing route-to-RPC
-aggregate but emits none of the three activation-only slices.
 Because Web strictly parses phase-breakdown leaves and assistant milestone
-values, deploy Web/Vercel first so its reader accepts the additive cold-start
-fields, the already-shipped `foreground_input_selected` diagnostic event and
-`foregroundInputSelectedAtEpochMs` leaf, and the new
-`assistant_input_accepted_for_execution` event and
-`assistantInputAcceptedForExecutionAtEpochMs` leaf before a runner emits them.
-During rollout skew, a warm old runner's legacy event remains accepted and
-stored under its prior exact-attempt ownership semantics; it is not translated
-into or counted as execution acceptance. Rollback Cloudflare Worker/runner
-first, then Web/Vercel.
+values, deploy Web/Vercel first so its reader accepts any new runner-emitted
+leaf or milestone before a runner emits it, and roll back Cloudflare
+Worker/runner first, then Web/Vercel. Stored rows that carry a leaf the current
+contract no longer lists (for example the retired UserRunner, shell-prewarm,
+standby-allocation and container-start leaves) are read and merged with that
+leaf dropped, never rejected.
 The web-owned `provider_started` field
 means the runtime observed a local Codex `turn/start`; it is not evidence of an
 upstream OpenAI request or first token. The runtime may also emit metadata-only
@@ -3251,6 +3154,21 @@ It omits member/account/job identifiers, payloads,
 cursors, provider responses, health values, and raw errors. The marker declares
 the total observed count, sample limit, and truncation state. The Web parser must
 accept the object-array field before a runner capable of emitting it is deployed.
+The same pass-finished row carries flat numeric count, total-millisecond, and
+maximum-millisecond fields for lock wait, local write/preparation, receipt
+construction/log work, artifact-store puts, Web status checkpoint callbacks,
+device-sync runtime snapshot reads, local SQLite progress commits, provider
+fetches, identity indexing, normalization, and foreground-yield waits. These
+totals cover every claimed job in the bounded pass, before the slowest-16 sample
+is selected. Provider fetch and importer maxima are per claimed job group;
+artifact upload maxima are per concurrent upload wave. Applied/no-op/failed/
+other job-row counts classify each claimed group by its imports and outcome;
+the no-op job elapsed total counts a wholly no-op group's wall time once, and
+the no-op import total counts every importer call that returned no-op. Nested
+stages and concurrent uploads can overlap, so their shares of pass elapsed time
+are diagnostic and must not be summed as an exclusive partition. The
+pass-finished parser permits up to 128 scalar fields; other runtime-log events
+retain the 96-field limit. Deploy the Web reader before the runner image.
 
 Hosted runtime wake projection reads unfinished job deadlines only. Provider
 cadence remains in Web's `DeviceConnection.nextReconcileAt`; completing a
@@ -3484,61 +3402,37 @@ reads produce no device context and must not be interpreted as proof that the
 user has no connection.
 
 Hosted Stripe webhook routes keep raw request bodies and Stripe signatures in
-the route/service verification path only. After verification, web stores the
-minimal `HostedStripeEvent` receipt and starts a Stripe-specific Vercel Workflow
-with `{ eventId }`. The workflow uses one event-id step to re-fetch the Stripe
-event through the existing Stripe API reconciliation path, apply billing and
-activation mailbox facts behind the hosted Stripe receipt claim, and signal
-Temporal when activation appended runtime work. Step inputs and outputs stay
-pointer-only; any member or activation ids needed for retry are re-derived
-inside the step from web-owned Postgres and Stripe. Raw Stripe
-payloads, signatures, customer objects, invoice objects, provider headers, and
-mailbox payloads must not be Workflow inputs or step outputs. The minute cron
-drain remains a receipt retry fallback for due Stripe rows.
+the route/service verification path only. After verification, Web stores the
+minimal `HostedStripeEvent` receipt and starts a pointer-only Vercel Workflow
+with `{ eventId }`. Its single step invokes one receipt-owned reconciliation
+attempt. The receipt owns claiming, backoff, poisoning, retained activation
+pointers and completion; it is completed only after required activation
+acknowledgements. The workflow has no independent retry policy. The minute cron
+selects bounded due receipt IDs and dispatches the same execution transport;
+lost dispatches remain due and duplicate dispatches meet the receipt claim.
+Workflow execution remains necessary because existing Stripe/member mutation
+budgets can exceed the cron request duration. Raw Stripe payloads, signatures,
+customer objects, invoice objects, provider headers and mailbox payloads are
+never workflow inputs or step outputs; unexpected step errors are replaced with
+a fixed safe error. Preserve old deployments until their pinned Stripe runs
+have drained: older completed receipts can still depend on those runs for their
+activation handoff. Do not reset all completed receipts to compensate.
 
-Cloudflare does not acquire a web run row and does not reconcile durable work.
-Only Temporal decides when Cloudflare should process. The short-lived
-`ensure-processing` command asks the per-user Durable Object to make processing
-active by starting a runner, waking a ready child, recording a pending wake while
-the child is still starting, or replacing an old runtime write fence after
-startup grace only when no active child exists. The command returns
-`retry_later` instead of pretending success when Cloudflare cannot confirm fresh
-start or fresh wake acceptance. Fresh starts begin the runtime write fence, then
-overlap container readiness with hosted workspace read, workspace-version
-binding, runtime config/secrets preparation, and container job construction
-before returning accepted. Inside that preparation, the signed workspace read,
-workspace ownership validation, and exact workspace-version fence binding
-precede the runtime-store ensure and job construction. Failures in that
-pre-handoff path clear the fresh fence and return `retry_later`. Because
-readiness is overlapped, a failed preparation may still leave a best-effort
-warm shell behind; write-fence
-ownership remains the only authority to invoke or commit runtime work. The Temporal
-caller sends its existing ensure-processing HTTP timeout as an internal header.
-An expected managed AI usage denial observed by the workspace read is not a
-transport preparation failure. Cloudflare binds the denied allowance to the
-fresh write fence and narrows a default invocation to the existing
+The Worker handles `ensure-processing` against the Postgres owner. Input
+preparation and native readiness overlap. Only an admitted attempt may launch
+or commit runtime work.
+
+Managed AI usage denial narrows a default invocation to the existing
 `system_mailbox` path, which imports system work, may run one bounded
 model-free deterministic device-sync, member-channel reconciliation,
 operator-maintenance, browser-vault refresh, reported-metric, member-action,
 member-preference, or clinical-acquisition item, and exits
 before foreground assistant admission. Other system items retain their default
 owner and are not consumed by this recovery mode.
-It binds that effective processing mode into the same fence so controller
-priority, preemption, and the container job
-cannot diverge; the fence also rejects all metered provider egress if the runtime
-reaches one unexpectedly. Explicit media
-retention remains model-free.
-This keeps a racing payloadless direct wake from manufacturing `runtime_error`
-state or mutating restored assistant recovery while Web and Temporal remain the
-usage-policy and durable-reconciliation owners.
-The existing signed usage-record response carries Web's decision from the same
-locked allowance settlement. A false, malformed, or unavailable settlement
-monotonically revokes managed-AI admission on the exact active attempt and
-generation; it never changes write authority or re-enables admission. The
-first paid request adds no new admission round trip, while every later provider
-request continues through the existing active-fence check and is denied after
-the crossing settlement completes.
-Cloudflare treats that value as an operational hint only: the foreground
+Launch binds the effective processing mode and allowance to the attempt.
+An explicit media-retention pass remains model-free. Pending or denied usage
+settlement blocks further managed provider spending on the exact attempt.
+The caller supplies its ensure-processing timeout as a budget hint. The foreground
 pre-accept budget is clamped by Cloudflare's configured web-control timeout, and
 workspace read/readiness steps are capped by the remaining budget. Fresh starts
 give authoritative container readiness at most 20 seconds within that remaining
@@ -3562,8 +3456,10 @@ pre-destroy state read and native destruction promise, and its caller-side guard
 keeps a separate one-second margin. Native destruction completion is the stop
 receipt; cached SDK lifecycle status and a delayed `onStop` callback are not
 additional settlement gates. A definitely stopped native container skips both
-status reads and destruction during retained-target retirement. The slot's
-existing retirement fence and exact-generation checks remain authoritative.
+status reads and destruction during retained-target retirement. After verified
+terminal retirement, the Worker clears the exact target through `target_retired`
+and reclaims through Postgres; [runtime ownership](hosted-postgres-runtime.md)
+owns the target fence and bounded admission loop.
 If the container RPC settles with a timeout or transport failure, the fresh fence is compare-cleared as
 before. If cleanup remains unsettled at its deadline or only the outer guard
 elapses, Cloudflare preserves the fresh fence: the lifecycle RPC has not proved
@@ -3574,15 +3470,6 @@ seconds and the remaining command time minus the one-second caller guard. The
 cleanup allowance is not subtracted up front: a healthy 7–8 second cold start
 can still succeed under the default ten-second command, while cleanup that
 cannot fit causes the outer guard to preserve the fence.
-Accepted starts and wakes return an owner recheck aligned to the
-expected idle checkpoint horizon rather than a short durable-lag polling loop. A
-same-version runtime fence whose child is missing remains protected by the
-startup grace window. When an identity-aware direct wake proves that the exact
-stored prior-version container has no active child, UserRunner immediately
-compare-and-swap replaces that fence. Concurrent replacement callers converge
-on the authoritative current fence record returned by the same compare-and-swap.
-A wake-unconfirmed active child is not replaced; the caller retries until the
-child finishes, becomes wakeable, or is no longer active.
 Foreground requests notify an existing system-mailbox child under its stored exact
 fence, including trusted Web direct requests. A verified accepted wake remains
 accepted; it does not become a five-second handoff retry or force an abort and
@@ -3602,106 +3489,12 @@ The wake owner checks the member binding once, records activity, and preserves
 the existing timeout, identity proof, bounded metadata drain, and stop/abort
 fences. Its existing entry timestamp includes that binding check. Cold starts
 continue through the explicit readiness owner; a wake cannot create a new child.
-UserRunner calls the unified `ensureProcessing` RPC supported by all production
-container classes, including retained-image classes. There is no alternate
-legacy wake RPC; a missing method remains an unconfirmed wake. Node HTTP wake
-response compatibility is independent and retains its existing identity checks.
-A failed transport call to an accepted invocation does not prove the invocation
-died. Before clearing the write fence after an invoke transport failure, the
-UserRunner probes the RunnerContainer for the exact fence identity
-(`attemptId`, `leaseGeneration`, `userId`); a still-active matching attempt
-keeps its fence so wakes keep routing to the live invocation. If that accepted
-attempt has no durable committed progress yet and the local active-operation
-pointer is missing, the fence is preserved for the next identity-aware wake
-recheck instead of being cleared from the pointer alone; only the wake path may
-then replace the fence after it explicitly reports no active child. Inactive
-liveness is explicit no-active-child proof, so the controller clears and
-replaces that fence directly instead of asking web status to complete it first.
-While RunnerContainer still holds a transport-uncertain exact operation, a
-numeric zero child-health count is not inactive proof because that read can
-overtake child admission. Liveness retains the exact operation while the shell
-is running. An explicit absent wake response, or an exact completed receipt
-observed by the lifecycle alarm, initiates the existing exact abort-and-stop path
-and becomes inactive only after that path settles; only a verified stopped shell
-may clear the local operation without the abort. A running platform container
-overrides a stale stopped status.
-For the active-wake probe, a verifiably stopped container shell
-(`ctx.container.running === false`) is the same explicit no-active-child proof.
-Committed-progress recovery stays in the transport-failure adapter, where the
-transport outcome is the thing being reconciled. Only explicit inactive proof
-may enter accepted committed-progress recovery. A newer workspace version plus
-a changed, non-null checkpoint timestamp proves committed prefix progress even
-when newer durable mailbox lag remains; recovery clears the exact fence and the
-owner-release callback asks Temporal to process actionable remaining lag.
-Version-only administrative transitions are not runtime commit proof. In
-particular, retention rollout rearm advances the workspace CAS version without
-changing checkpoint time, so a runtime that read the pre-rearm workspace cannot
-checkpoint over the due wake and an ambiguous transport failure cannot
-misclassify the migration as runtime completion. Mismatch may clear a
-transport-failure fence because it proves that the active child is not the
-fenced attempt. Active, unsupported, error, and timeout probe outcomes preserve
-the fence regardless of whether a status read appears to show progress. Exact
-successful completion clears the fence only by the matching attempt identity.
-This prevents duplicate replacement while a live child may still be running and
-leaves replacement ownership in the exact identity-aware wake path.
-After a successful hosted runtime invocation settles, the container entrypoint
-clears the invocation's wake and abort pointers, decrements its active-job
-count, and cleans request transport. Only then does the container process send
-the parsed result plus its exact attempt and generation to the existing
-internal runner-control host. This release-first order lets a successor use the
-process as soon as the durable fence is cleared instead of receiving a busy
-response. Outbound interception binds the request to the container's user and
-runner, then forwards it to that per-user UserRunner. UserRunner re-reads the
-current runtime fence inside its atomic completion method and uses the existing
-full-token completion compare-and-swap; a stale, duplicate, wrong-user, or
-wrong-generation receipt is a no-op. The compare-and-swap winner alone may emit
-the existing owner-release callback. This process-origin receipt survives
-replacement of the RunnerContainer Durable Object activation and its in-memory
-active-operation record. Both a fetch abort and an independent hard deadline
-bound the receipt to one second, and any failure preserves the completed runner
-result. The ordinary outer RunnerContainer-to-UserRunner result remains the
-normal completion path. Structured receipt outcomes distinguish only
-`recorded` from `not_recorded`; UserRunner logs the exact durable reason. The
-receipt adds no poller, queue, stored recovery job, or second completion
-authority, and does not make checkpoint success, idle expiry, container stop,
-or elapsed time completion authority.
-After that exact compare-and-swap succeeds, `UserRunner` may also make one
-best-effort metadata-only RPC to the token's exact runner-container name. The
-RPC carries only attempt, generation, and user identity. It is lifecycle advice,
-not completion authority: `RunnerContainer` must match it to the successful
-outer result retained in memory before it can run the existing warm-shell
-lifecycle decision. That result is the sole owner of the interaction generation,
-captured when its invocation enters the container; the notification carries
-identity only. The two in-memory halves accept either arrival order. A mismatch,
-newer interaction, Durable Object activation reset, RPC failure, active child,
-retained warmth, or uncertain status/health leaves the ordinary
-`sleepAfter` timer as the cleanup owner. No durable notification, retry loop,
-queue, scheduler, or second lifecycle owner is added.
-An ordinary synchronous active-fence read only observes the registered operation:
-it does not advance the interaction generation or postpone completion cleanup.
-Inactive, aborting, and transport/cleanup-uncertain reads retain their existing
-lifecycle coordination; actual readiness and wake arrivals still advance it.
-When the outer RunnerContainer active-operation pointer is missing, a container
-wake response must carry explicit identity-checked wake metadata before an
-accepted wake is trusted; identity-blind accepted responses from deploy-skewed
-or legacy bridges are treated as unconfirmed and retried rather than as proof of
-the fenced child. Explicit identity-blind rejected responses from legacy bridges
-(`x-runtime-wake-accepted: 0`) fall back to the container health active-job
-count: a valid numeric zero active-job count is explicit no-active-child proof,
-while missing wake headers and active, missing, malformed, or unavailable health
-remain unconfirmed.
-The Durable Object keeps lease, in-flight invocation, alarm, and short-lived
-coordination metadata only. It does not persist queue history, per-message
-completion, outbox truth, assistant channel enablement state, or checkpoint
-recovery truth. When a write-fenced invocation exists, the write fence is commit
-authority and active ownership truth for orchestration; useful runtime progress
-is still proven only by the later durable checkpoint. Local Durable Object
-promises are allowed to coalesce work, but they are not durable work truth. The
-alarm path is limited to workspace snapshot orphan cleanup; it is not write-fence
-maintenance, semantic wake, or mailbox-work scheduling. Durable mailbox lag is
-durable recovery truth; when it is observed while Cloudflare still owns an
-active write fence, Cloudflare may coalesce it into the active runner instead of
-starting duplicate execution. The hosted runtime owns the foreground
+An active wake requires identity-verified acknowledgement from the native
+container. An ambiguous response preserves the attempt for reconciliation.
+Native stop evidence, exact completion and release follow the
+[Postgres recovery contract](hosted-postgres-runtime.md#claim-launch-completion-and-recovery).
+
+The hosted runtime owns the foreground
 conversation-mailbox import loop, imports late rows through the same mailbox
 state/input-store path as the initial import, and then notifies the
 assistant-engine active-turn controller. If the foreground wake path does not
@@ -3714,8 +3507,7 @@ a terminal import does not invent one.
 
 The runtime reads `HostedWorkspace`, validates workspace version/user metadata,
 then restores the encrypted local workspace before fetching mailbox rows. A new
-v2 foreground lease restores from durable workspace snapshot truth and clears
-the legacy dirty live-runtime marker before restore; dirty local runtime files
+v2 foreground lease restores from durable workspace snapshot truth; dirty local runtime files
 are valid only inside the currently owned write-fenced invocation and must not
 carry across leases. The
 restored `.runtime/operations/assistant/hosted-mailbox.json` file is the
@@ -3974,7 +3766,11 @@ When ordinary mailbox import produces or reuses a canonical write receipt, the r
 publishes the receipt-log fingerprint and the advanced imported watermark in
 the same status checkpoint. That progress checkpoint is still required when
 the receipt fingerprint is already durable: receipt durability proves the
-canonical write, not the corresponding mailbox watermark. Pending attachment
+canonical write, not the corresponding mailbox watermark. An import that performs
+no canonical write does not publish an extra pre-provider status checkpoint
+merely because an earlier turn left an active receipt fingerprint; concurrent
+status publishers read mailbox watermarks before wakes so a live import cannot
+be published without its due wake. Pending attachment
 backups are excluded from the provider-start barrier. A completed attachment
 backup publishes its receipt status before releasing canonical write ownership,
 so a later writer observes the same receipt chain. A later attachment capture
@@ -4257,8 +4053,8 @@ but never makes it portable; invalid capture metadata fails snapshot planning
 closed. Idle maintenance separately gives unprotected video a zero-length
 retention window, preserving descriptors and parser derivatives while the
 canonical retention transaction appends the tombstone and deletes the bytes.
-The one derived-cache exception is the exact query SQLite triplet
-`.runtime/projections/query.sqlite{,-wal,-shm}`: carrying it avoids a foreground
+The one derived-cache exception is the three published query SQLite section files
+`.runtime/projections/query-{entities,metrics,wearables}.sqlite`: carrying it avoids a foreground
 canonical rescan after a cold restore, while normal source-manifest validation
 still discards and rebuilds stale copies. New archives use the POSIX PAX format
 so canonical source-file subsecond mtimes survive restore and keep an otherwise
@@ -4546,10 +4342,16 @@ priority ahead of that offer.
 The runtime quiet window derives from `HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS`,
 with a shared ten-minute default. There is no independent checkpoint setting.
 Newly accepted foreground-priority work restarts the window; ordinary maintenance
-and no-progress probes do not. A consented-member Ask observed as deferred by
+and no-progress probes do not. Worker-only progress wakes recheck the dirty
+window and allow an idle snapshot to finish. A coalesced wake carrying new
+input still interrupts the snapshot. A consented-member Ask observed as deferred by
 its admission gate advances the existing checkpoint deadline after foreground
 work, preserving checkpoint-before-service ordering without spending its entire
-ten-minute validity on idle batching. Ask authority and expiry remain unchanged.
+ten-minute validity on idle batching. A checkpoint-gated assistant notification
+observed in the bounded system prefetch also advances that deadline rather than
+waiting out the idle window. It still waits for successful checkpoint publication
+before import; snapshot failure cannot admit it. Ask authority and expiry remain
+unchanged.
 A no-progress phase that requests only a runtime-projection checkpoint
 preserves any active quiet window. If the preceding checkpoint has completed,
 that metadata correction does not start a second quiet window; it still
@@ -4678,12 +4480,10 @@ native application and ship no deletion migration. Physical deletion requires
 checkpointed retirement of every stored target; the deployment contract is owned by
 [`apps/cloudflare/DEPLOY.md`](../../apps/cloudflare/DEPLOY.md#retiring-the-selected-account-size-experiment).
 
-- per-user Durable Object routing
-- lease/fencing generation
+- native execution and liveness evidence for the exact Postgres-owned attempt
 - the stable `cloudflare-hosted-runner` runtime identity and runner-bundle
   manifest public release SHA injected into hosted assistant issue capture; a
   Cloudflare version UUID and private deployment-workflow SHA are not substitutes
-- alarm/fence coordination
 - container invocation
 - no signed usage-allow decision or live Web usage-gate callback in runner-start
   authority; Temporal consumes the web-owned member-access decision, and
@@ -4694,9 +4494,10 @@ checkpointed retirement of every stored target; the deployment contract is owned
   allowance, change write authority, or create durable spend truth
 - direct-R2 snapshot upload-session plumbing plus legacy encrypted
   bundle/artifact/env/journal object plumbing
-- worker-to-web callback signing
-- verification of signed ingress/runtime root envelopes plus Cloudflare P-256
-  recipient unwrap; Cloudflare must not hold GCP KMS decrypt authority
+- ML-DSA-65 worker-to-web callback signing
+- ML-DSA-65 verification of signed ingress/runtime root envelopes and Cloudflare automation
+  recipient unwrap by key ID using ML-KEM-768. Web holds GCP
+  KMS decrypt authority
 - signed Assistant Ask Web-control transport and normal runner-container process
   hosting; Cloudflare does not own ask routing, membership, queueing, or results
 
@@ -4816,22 +4617,23 @@ selection, mapping, or batch rotation. The fields never imply that exact-row
 stamping or the contiguous floor advanced; durable consumption remains that
 proof.
 
-Finished snapshot timing is sequential: `snapshotLeaseReadBeforeSnapshotElapsedMs`,
-`snapshotSessionStartElapsedMs`, `snapshotRuntimeSymlinkPruneElapsedMs`,
-`snapshotTerminalWriteOperationPruneElapsedMs`, `snapshotGeneratedDeliveryPruneElapsedMs`,
-`snapshotPendingInputCompactionElapsedMs`, `snapshotAssistantRuntimeResiduePruneElapsedMs`,
-`snapshotMediaReferencesPublishElapsedMs`, `snapshotArchivePlanElapsedMs`,
-`snapshotArchiveBuildElapsedMs`, `snapshotLeaseReadBeforeUploadElapsedMs`,
-`snapshotDirectR2UploadElapsedMs`, `snapshotLeaseReadBeforeCheckpointElapsedMs`,
-`snapshotSessionCompleteElapsedMs`, and `snapshotTemporaryCleanupElapsedMs` account
-for the checkpoint window. Residue timing includes its provider-cleanup recovery
-read. Archive-plan timing includes tree walking, validation and size diagnostics;
-archive-build timing now covers only tar, compression and encryption. Historical
-archive-build timings included planning. Sum these sequential fields against
-`snapshotElapsedMs`, allowing a small remainder for synchronous bookkeeping and
-existing diagnostic calls. Presign and PUT timings are nested within direct-upload
-timing and must not be added again. A throwing step records elapsed time before
-the existing failure or best-effort cleanup handler runs; no new event is emitted.
+The [runtime-log parser](../../packages/hosted-execution/src/parsers/runtime-log.ts) owns the wire fields and redaction rules.
+Snapshot phase durations run sequentially within the total. Presign and
+PUT nest inside direct-upload time. Historical archive-build timing included
+planning. Current archive planning includes traversal and size validation,
+and build measures compression and encryption. A throwing step records time
+before the existing failure handler runs.
+
+Idle snapshot completion publishes `hostedOutboxQuiescentSnapshotId` in checkpoint
+redacted status, using the existing generated-delivery cleanup's complete outbox
+inventory. Only a trusted inventory with no active or confirmation-pending intent
+publishes the current snapshot ID; all other results, including cleanup failure,
+publish null. Incoming status cannot preserve an older witness. The witness is
+private control metadata, not a delivery receipt or public log field. Operator
+group-line moves may use it only against the current validated member-bound
+snapshot while holding an idle runtime owner lock; the architecture's delivery
+settlement rules retain all other route and pending-work checks. Old writers and
+either-side rollback fail closed without another scan or foreground operation.
 
 Every finished event reports `assistantRuntimeResiduePruneAttemptedCount` and
 `assistantRuntimeResiduePruneCompletedCount` as zero or one, plus the existing
@@ -4947,14 +4749,14 @@ The existing `foreground-delivery-phase-started` row adds fixed optional
 numeric attribution for the interval after the most recent automation lane
 returns: `turnTimingPreForegroundMs` is the monotonic total,
 `turnTimingPreForegroundPreludeMs` covers the intervening foreground/maintenance
-classification, `turnTimingDeviceWakeProjectionMs` covers follow-up wake selection
-(including nested `turnTimingDeviceWakeModuleLoadMs` when configured),
+classification, `turnTimingDeviceWakeProjectionMs` covers follow-up wake selection,
 `turnTimingSystemMailboxWakeProjectionMs` covers the existing mailbox next-wake
 read, and `turnTimingProviderCleanupPlanningMs` covers the existing cleanup plan.
-The total includes adjacent unlabelled work; children are non-exhaustive and the
-module duration is nested within device projection. These numbers do not move
-the existing milestone or delivery anchors, add calls, flush logs, or change
-wake/cleanup behavior. A skipped module load is absent, not zero. The timings
+The total includes adjacent unlabelled work; children are non-exhaustive. Wake
+selection reads the local job store through a module that stays out of the
+deferred device-sync maintenance graph, so it never loads provider code on the
+reply path. These numbers do not move the existing milestone or delivery
+anchors, add calls, flush logs, or change wake/cleanup behavior. The timings
 are emitted only on the existing foreground milestone through its queued log
 owner. They are diagnostic attribution, not a latency improvement.
 
@@ -5115,37 +4917,17 @@ only: no message content, member, phone, chat, mailbox, delivery, or trace
 identifiers. The monitor is observability-only: it does not append mailbox work,
 signal Temporal, wake Cloudflare, alter usage gates, or participate in
 foreground reply ownership.
-Mailbox fetch replies carry optional fixed numeric `Server-Timing` metrics.
-The Worker's existing web-control response log copies the allowlisted values
-into `mailboxWeb*Ms`: auth, parse, transaction start, fence, member, access,
-projection, usage, transaction finish, group presentation, crypto, serialization,
-and total. Transaction start includes connection admission and BEGIN; transaction
-finish includes response projection and commit. Auth includes signature and
-replay checks. These adjacent Web phases approximately sum to the Web total.
-`mailboxWorker*Ms` separates preparation, Web fetch, response-body read, crypto
-context resolution, payload decryption, serialization, and total. Decode success
-and failure counts describe inline items only. Web total nests inside Worker
-Web fetch; do not add the two totals or call their difference pure network time.
-Web initialization before handler entry is outside the Web total.
-`mailboxWorkerCallbackPrepareMs` measures URL/header preparation and callback
-signing inside the existing Web client. `mailboxWorkerFetchHeadersMs` measures
-only its fetch call through response headers; neither field includes response
-body consumption. They subdivide, rather than replace, `mailboxWorkerWebFetchMs`.
-Cloudflare production clocks advance on I/O, so zero preparation/decrypt time
-is not proof of zero CPU cost. Compare HTTP-header wait with Web total to bound
-the remaining transport/platform time, not to claim pure network latency.
-`mailboxVercelRegions` retains only the bounded region path from `x-vercel-id`,
-never its opaque request suffix. Missing or malformed metadata is omitted.
-Web's mailbox timing owner additionally records first-module, signed-request age,
-query and pool timings; use those existing records before adding more probes.
-Missing headers are valid during rollout. No private header text, payloads,
-new request, or awaited telemetry is added.
+Mailbox fetch timing spans Web handling and the Worker callback. Web auth,
+pool admission, transaction, and response phases nest inside Worker fetch.
+The difference includes platform overhead and pre-handler initialization.
+Cloudflare clocks advance on I/O, so a zero duration cannot establish zero
+CPU cost. Region diagnostics strip the opaque request suffix. Missing timing
+headers are valid during rollout.
 
 Orchestration phase telemetry is interpreted causally: direct-request routing
-ends at the Cloudflare route/auth stamps, Durable Object activation ends at
-`userRunnerEnsureStartedAtEpochMs`, stale-fence recovery is the active-wake and
-replacement-clear interval, and fresh container allocation/readiness ends at
-`freshStartContainerReadyAtEpochMs`. The outer Temporal-signal-to-runner span is
+ends at the Cloudflare route/auth stamps, stale-fence recovery is the active-wake
+and replacement-clear interval, and a direct ensure's own fresh-start steps are
+the Worker step durations described above. The outer Temporal-signal-to-runner span is
 not a single Temporal activity duration; the direct wake may win before the
 Temporal activity begins.
 
@@ -5185,48 +4967,10 @@ and explicit no-child results. These fields are stamped onto the existing trace
 payload with no additional I/O. Prefer the same-call elapsed scalars when direct
 and Temporal retries may have contributed independently merged epoch
 timestamps.
-An actual cold readiness RPC also carries optional numeric-only subdivisions.
-`freshStartContainerReadinessRequestedAtEpochMs` and
-`freshStartContainerLifecycleLockAcquiredAtEpochMs` bound lifecycle-lock wait;
-`freshStartContainerStateReadFinishedAtEpochMs` and
-`freshStartContainerStartIssuedAtEpochMs` expose the state/read-to-start gap;
-`freshStartContainerOnStartAtEpochMs` records Cloudflare's lifecycle hook; and
-`freshStartContainerPortsReadyAtEpochMs` records resolution of
-`startAndWaitForPorts`, after both the configured port and `onStart` are ready.
-The local cold-start benchmark reports start-to-ports, process-to-listen, and
-listen-to-ports percentiles from these stamps so a hosted canary can distinguish
-container boot time from managed port-proxy delay.
-The explicit private health fetch is bounded by
-`freshStartContainerHealthStartedAtEpochMs` and
-`freshStartContainerHealthFinishedAtEpochMs`, followed by
-`freshStartContainerReadyObservedAtEpochMs` and the existing caller-side ready
-stamp. The health payload additionally supplies
-`freshStartContainerProcessStartedAtEpochMs` and
-`freshStartContainerListeningAtEpochMs`; subtract only that same-process pair
-for the exact Node-to-listen duration. The operational report also presents
-start-issue-to-process and listen-to-platform-port-ready cross-owner epoch
-deltas as directional diagnostics, dropping a sample when clock ordering is
-invalid and retaining the start-issue-to-ports total as the authoritative
-platform wait. Old warm containers may omit the health
-timestamps, and a lifecycle generation whose hook was not observed may omit the
-`onStart` stamp. Missing diagnostic fields never fail readiness. These stamps
-add no request, polling loop, persisted state owner, or reply-path work.
 
-Failed authoritative startup confirmation has one failure-only local
-observation because Durable Object RPC does not preserve custom properties on a
-thrown error. `Hosted execution container startup confirmation failed.` carries
-`runtimeStartupFailureStage`, `runtimeStartupFailureElapsedMs`,
-`runtimeStartupConfirmTimeoutMs`, and `runtimeStartupCleanupUnsettled`. When the
-validated caller supplied one, it also carries the same opaque
-`orchestrationAttemptId` already present on the UserRunner warning so operators
-can join the caller deadline to its exact container-local stage. It carries no
-user, workspace, message, command, provider, path, URL, prompt, transcript,
-argument, payload, health value, credential, environment value, raw error,
-stack, or hash. Elapsed time is a non-negative integer saturated at 60,000 ms.
-The four container-local stages are `lifecycle_lock_or_state_read`,
-`warm_health_or_cleanup`, `cold_start_or_ports`, and
-`cold_health_or_finalization`. The cleanup boolean overlays the stage that
-triggered cleanup instead of replacing it.
+A failed startup can carry a bounded, container-local readiness stage and
+elapsed time. A caller-side deadline alone cannot identify which local step
+failed. Correlate the exact attempt and aggregate by stage.
 
 Only when the local cold `startAndWaitForPorts` catch has run, that same warning
 also carries `runtimeStartupColdWaitFailure`: `instance_start_aborted` matches
@@ -5276,44 +5020,8 @@ identifiers, payloads, credentials, and headers other than the forwarded-Web
 boolean never enter the log. The diagnostic adds no retry, request, persisted
 state, provider interaction, or user-visible behavior.
 
-The existing UserRunner startup-confirmation warnings add the same bounded
-elapsed field and one of two caller-owned stages. `rpc_unattributed` means the
-RPC failed, timed out, was unavailable, or returned legacy cleanup-unsettled
-without a safely transported local stage; it must never be guessed into a
-container-local bucket. `caller_deadline` means the command budget or the outer
-startup guard elapsed. The generic
-`Hosted runner runtime processing startup confirmation failed.` warning also
-records its already-selected closed retry reason. After readiness dispatch, the
-UserRunner failure warnings also record the effective
-`runtimeStartupConfirmTimeoutMs`; pre-dispatch command-budget exhaustion omits
-it because no readiness timeout was assigned. Retry selection, fence
-clearing or preservation, cleanup, readiness, and exception/RPC behavior remain
-unchanged. Both observations reuse the existing structured logger and add no
-awaited I/O, timer, retry, state, queue, or telemetry backend. During skew, an
-old RunnerContainer simply lacks the local observation while a new UserRunner
-retains `rpc_unattributed`; an old UserRunner
-ignores the new local log, so either side can roll back independently.
-
-After at least two hours of natural traffic, aggregate the exact UserRunner
-warning by stage, retry reason/error code, and coarse elapsed bucket; aggregate
-the exact RunnerContainer failure-only message separately by the same stage
-enum and cleanup flag. Cloudflare-owned event metadata may be used internally
-to compare failed instances with later runtime-processing acceptance, but only
-aggregate counts leave that boundary. Confirm whether the dominant category
-still recurs on the deployed revision without synthetic production traffic.
-This instrumentation is internal-only: no Product UX review outcome or
-changelog item applies.
-
-Fence-attempt diagnostics remain one coherent bundle across replacement races.
-When a replacement compare-and-swap loses, UserRunner drops the superseded
-fence's observation, active-wake, and replacement-clear leaves before probing
-the authoritative record returned by the store. The container entrypoint may
-then stamp accepted/finished evidence onto that clean pending wake. At the
-initial assistant-runtime import, the invocation-header seed owns overlapping
-orchestration leaves; pending-wake timing and non-overlapping caller context are
-still preserved. Web keeps the first populated trace leaves, so mixed-attempt
-bundles must be prevented at these producer boundaries rather than repaired
-after persistence.
+On a replacement race, discard observations from the superseded fence before
+recording its successor. Web retains the first populated trace fields.
 The hosted runtime also emits metadata-only phase boundary logs to stdout/stderr
 for supervisor correlation. Those phase logs carry fixed-vocabulary phase names
 and status plus bounded metadata-only correlation, count, and timing fields. The

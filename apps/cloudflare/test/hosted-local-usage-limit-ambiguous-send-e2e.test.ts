@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 
 import {
   buildHostedExecutionMemberActivatedWake,
@@ -29,6 +28,7 @@ import {
   readHostedLocalAssistantProviderToolOutputs,
 } from "./helpers/hosted-local-e2e-support.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -52,7 +52,7 @@ const guestPhone = buildLinqRecipientPhoneNumber(guestUserId);
 const handoffOwnerPhone = buildLinqRecipientPhoneNumber(handoffOwnerUserId);
 const linqApiToken = "linq-local-usage-limit-token";
 const linqWebhookSecret = "linq-local-usage-limit-webhook-secret";
-const assistantModel = "gpt-6.1-sol";
+const assistantModel = "gpt-6.2-sol";
 const firstInboundText = "Can you help me plan tomorrow's workout?";
 const secondInboundText = "Can you also update the plan for Saturday?";
 const firstAssistantReply = "Absolutely — here's a focused plan for tomorrow.";
@@ -72,7 +72,7 @@ const handoffGroupMessage = "The weekly check-in is ready for the group.";
 const blockedGroupFollowUpText = `BLOCKED_GROUP_FOLLOW_UP_${runId}`;
 const blockedGroupFollowUpReply = "This response must wait for renewed usage.";
 const usageLimitNoticeUrl =
-  "https://withmurph.ai/settings?usageRecovery=true#subscription";
+  "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 
 const streamDevLogs = process.env.MURPH_E2E_STREAM_DEV_LOGS === "1";
 const workerPersistDirOverride = process.env.MURPH_E2E_CF_PERSIST_DIR?.trim() || null;
@@ -523,7 +523,11 @@ describe("hosted local usage-limit ambiguous send e2e", () => {
   }, 420_000);
 
   it("releases one multi-sender group backlog as one attributable reply", async () => {
-    requireLinqStub().setChatIsGroup(groupChatId, true);
+    requireLinqStub().setChatIsGroup(groupChatId, true, [
+      { handle: buildLinqHomePhoneNumber(groupOwnerUserId), isMe: true, status: "active" },
+      { handle: groupOwnerPhone, isMe: false, status: "active" },
+      { handle: guestPhone, isMe: false, status: "active" },
+    ]);
 
     const groupReplyPath = `/chats/${encodeURIComponent(groupChatId)}/messages`;
     const bootstrapSendBaseline = requireLinqStub().countObservedSends(groupReplyPath);
@@ -1163,25 +1167,13 @@ function compareMailboxSeq(left: string, right: string): number {
   return leftSeq > rightSeq ? 1 : leftSeq < rightSeq ? -1 : 0;
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 function requireLinqStub(): HostedLocalLinqStub {

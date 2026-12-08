@@ -87,7 +87,7 @@ describe("verify-dependency-policy", () => {
         "    resolution: {integrity: sha512-vulnerable}",
         "  ws@7.5.10:",
         "    resolution: {integrity: sha512-outside-range}",
-        "  ws@8.20.0:",
+        "  ws@8.22.2:",
         "    resolution: {integrity: sha512-vulnerable}",
         "",
       ]);
@@ -113,7 +113,7 @@ describe("verify-dependency-policy", () => {
         expect(stderr).toContain("pnpm-lock.yaml contains qs@6.15.1");
         expect(stderr).toContain("pnpm-lock.yaml contains uuid@11.1.0");
         expect(stderr).toContain("pnpm-lock.yaml contains brace-expansion@5.0.5");
-        expect(stderr).toContain("pnpm-lock.yaml contains ws@8.20.0");
+        expect(stderr).toContain("pnpm-lock.yaml contains ws@8.22.2");
         expect(stderr).not.toContain("brace-expansion@1.1.15");
         expect(stderr).not.toContain("brace-expansion@2.1.1");
         expect(stderr).not.toContain("ws@7.5.10");
@@ -142,7 +142,7 @@ describe("verify-dependency-policy", () => {
         "    resolution: {integrity: sha512-prerelease}",
         "  brace-expansion@5.0.6-rc.0:",
         "    resolution: {integrity: sha512-prerelease}",
-        "  ws@8.20.1-beta.1:",
+        "  ws@8.23.0-beta.1:",
         "    resolution: {integrity: sha512-prerelease}",
         "",
       ]);
@@ -161,12 +161,61 @@ describe("verify-dependency-policy", () => {
         expect(stderr).toContain("pnpm-lock.yaml contains axios@1.16.0-beta.1");
         expect(stderr).toContain("pnpm-lock.yaml contains esbuild@0.28.1-rc.0");
         expect(stderr).toContain("pnpm-lock.yaml contains brace-expansion@5.0.6-rc.0");
-        expect(stderr).toContain("pnpm-lock.yaml contains ws@8.20.1-beta.1");
+        expect(stderr).toContain("pnpm-lock.yaml contains ws@8.23.0-beta.1");
         expect(stderr).toContain("requires a stable release, not a prerelease");
         return;
       }
 
       throw new Error("Expected dependency policy verification to reject prerelease guarded entries.");
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects forbidden UI packages (@radix-ui/* and framer-motion) in workspace manifests", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "murph-dependency-policy-"));
+
+    try {
+      writePolicyFixture(tempRoot, [
+        "lockfileVersion: '9.0'",
+        "settings:",
+        "  autoInstallPeers: true",
+        "",
+      ]);
+      mkdirSync(path.join(tempRoot, "apps", "web"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, "apps", "web", "package.json"),
+        JSON.stringify(
+          {
+            name: "@murphai/web",
+            dependencies: {
+              "@radix-ui/react-dialog": "1.1.0",
+              "framer-motion": "12.0.0",
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      try {
+        execFileSync(process.execPath, [path.join(tempRoot, "scripts", "verify-dependency-policy.mjs")], {
+          cwd: tempRoot,
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (error) {
+        const stderr = error instanceof Error && "stderr" in error
+          ? String(error.stderr)
+          : "";
+
+        expect(stderr).toContain("@radix-ui/react-dialog is forbidden");
+        expect(stderr).toContain("framer-motion is forbidden");
+        return;
+      }
+
+      throw new Error("Expected dependency policy verification to reject @radix-ui/* and framer-motion.");
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

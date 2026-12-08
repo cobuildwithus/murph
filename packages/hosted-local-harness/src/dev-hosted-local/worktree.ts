@@ -1,9 +1,12 @@
+import { HOSTED_LOCAL_REQUIRED_STATE_ENV_NAMES } from "./persisted-state.ts";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { createHostedAuthorityVerifyKeyring, parseHostedRecipientPublicJwk } from "@murphai/runtime-state";
+import { parseCallbackKeyJsonObject, parseCallbackPublicKeyring } from "@murphai/hosted-execution/auth";
 
 import {
   sanitizeHostedLocalGenericEnvironment,
@@ -13,7 +16,6 @@ import {
   DEFAULT_DATABASE_URL,
   HOSTED_LOCAL_CLOUDFLARE_ACCOUNT_ID,
   HOSTED_LOCAL_HTTPS_ORIGIN,
-  HOSTED_LOCAL_PERSISTED_STATE_ENV_NAMES,
   HOSTED_LOCAL_PUBLIC_WEB_BASE_URL_ENV,
   HOSTED_LOCAL_WORKTREE_ROOT,
   HOSTED_LOCAL_WORKTREE_SCOPE_ENV,
@@ -22,7 +24,7 @@ import {
   repoRoot,
 } from "./constants.ts";
 import { resolveHostedLocalDevConfig } from "./config.ts";
-import { parsePrivateEcP256Jwk } from "./crypto.ts";
+import { automationPublicJwkFromPrivateJson, parsePrivateCallbackSigningJwk } from "./crypto.ts";
 import {
   buildHostedRunnerLocalBuildId,
   isHostedLocalTruthyEnvValue,
@@ -591,7 +593,7 @@ async function isHostedLocalWorktreeCryptoStateMissing(
 
 function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
   const parsed = parseEnvText(contents);
-  const missing = HOSTED_LOCAL_PERSISTED_STATE_ENV_NAMES.filter(
+  const missing = HOSTED_LOCAL_REQUIRED_STATE_ENV_NAMES.filter(
     (name) => !parsed[name]?.trim(),
   );
   if (missing.length > 0) {
@@ -604,43 +606,50 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
 
   for (const name of [
     "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-    "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
     "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
   ] as const) {
     try {
-      parsePrivateEcP256Jwk(parsed[name]!, name);
+      if (name === "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK") {
+        createPrivateKey({ format: "jwk", key: parsePrivateCallbackSigningJwk(parsed[name], name) });
+      } else {
+        automationPublicJwkFromPrivateJson(parsed[name]);
+      }
     } catch {
       throw new Error(`has invalid ${name}`);
     }
   }
 
-  for (const name of [
-    "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
-    "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK",
-    "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON",
-  ] as const) {
-    assertJsonRecordEnv(parsed[name]!, name);
+  const publicKeyName = "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK";
+  try {
+    parseHostedRecipientPublicJwk(JSON.parse(parsed[publicKeyName]), publicKeyName);
+  } catch {
+    throw new Error(`has invalid ${publicKeyName}`);
+  }
+  createHostedAuthorityVerifyKeyring({
+    activeKeyVersionName: parsed.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
+    activePublicKeyPem: parsed.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+    keyringJson: parsed.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+    keyringJson2: parsed.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+  });
+
+  const keyringName = "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON";
+  try {
+    parseCallbackPublicKeyring(parseCallbackKeyJsonObject(parsed[keyringName], keyringName));
+  } catch {
+    throw new Error(`has invalid ${keyringName}`);
   }
 
-  const authorityPublicKey = parsed.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM;
-  if (
-    !authorityPublicKey.includes("-----BEGIN PUBLIC KEY-----")
-    || !authorityPublicKey.includes("-----END PUBLIC KEY-----")
-  ) {
-    throw new Error("has invalid HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM");
-  }
+  assertLocalAuthorityPrivateKey(parsed);
 }
 
-function assertJsonRecordEnv(value: string, name: string): void {
-  let parsed: unknown;
+function assertLocalAuthorityPrivateKey(parsed: Record<string, string>): void {
+  const pem = parsed.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM;
   try {
-    parsed = JSON.parse(value);
+    if (createPrivateKey(pem.replaceAll("\\n", "\n")).asymmetricKeyType === "ml-dsa-65") return;
   } catch {
-    throw new Error(`has invalid ${name}`);
+    // Report the invalid binding without printing its contents.
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(`has invalid ${name}`);
-  }
+  throw new Error("has invalid HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM");
 }
 
 function assertHostedLocalWorktreeLocalCryptoMode(

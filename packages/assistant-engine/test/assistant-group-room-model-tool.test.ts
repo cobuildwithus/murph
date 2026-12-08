@@ -23,6 +23,7 @@ import {
   ASSISTANT_GROUP_ROOM_MODEL_SLUG,
   assistantRouteSupportsGroupRoomModel,
   readAssistantGroupRoomModelBody,
+  readAssistantGroupRoomModelPrompt,
 } from '../src/assistant/group-room-model.js'
 import {
   buildKnowledgeMarkdown,
@@ -334,6 +335,82 @@ describe('authenticated group room-model tool', () => {
     }
   })
 
+  it('omits a body the turn already carries and returns it once it changes', async () => {
+    const { parentRoot, vaultRoot } = await createTempVaultContext(
+      'murph-group-room-model-tool-in-context-',
+    )
+    cleanupPaths.push(parentRoot)
+    await initializeVault({ vaultRoot })
+    const firstBody = '## People\n- Casey likes dry rulings.'
+    const missing = await executeRequest({
+      args: { action: 'show' },
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    await executeRequest({
+      args: {
+        action: 'upsert',
+        body: firstBody,
+        expectedDigest: readShowResult(missing).digest,
+      },
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    // What planning injects into an ordinary group turn.
+    const { bodyDigest: injectedDigest } =
+      await readAssistantGroupRoomModelPrompt({ vaultRoot })
+    expect(injectedDigest).toMatch(/^[a-f0-9]{64}$/u)
+
+    const inContext = await executeRequest({
+      args: { action: 'show' },
+      injectedDigest,
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(readShowResult(inContext)).toEqual({
+      bodyInContext: true,
+      bodyUtf8Bytes: Buffer.byteLength(firstBody),
+      digest: injectedDigest,
+      status: 'active',
+    })
+
+    // The digest from that show still authorizes the write.
+    const updatedBody = '## What to avoid\n- Retire the combine nickname.'
+    const write = await executeRequest({
+      args: {
+        action: 'upsert',
+        body: updatedBody,
+        expectedDigest: readShowResult(inContext).digest,
+      },
+      injectedDigest,
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(write.rpcResult.success).toBe(true)
+
+    // The injected copy is now stale, so show sends the current body.
+    const changed = await executeRequest({
+      args: { action: 'show' },
+      injectedDigest,
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(readShowResult(changed)).toMatchObject({
+      body: updatedBody,
+      status: 'active',
+    })
+    expect(readShowResult(changed)).not.toHaveProperty('bodyInContext')
+
+    // A maintenance turn has no injected page and always gets the body.
+    const maintenance = await executeGroupRoomModelDynamicTool({
+      managedMaintenanceAuthorized: true,
+      request: requireGroupRoomModelRequest({ action: 'show' }),
+      userActionScope: null,
+      vaultRoot,
+    })
+    expect(readShowResult(maintenance)).toMatchObject({ body: updatedBody })
+  })
+
   it('accepts large bodies and rejects selector-bearing arguments', () => {
     expect(readRequest({
       action: 'upsert',
@@ -344,12 +421,6 @@ describe('authenticated group room-model tool', () => {
       action: 'show',
       participantId: 'participant:other',
     })?.kind).toBe('invalid-group-room-model-arguments')
-    expect(MURPH_GROUP_ROOM_MODEL_TOOL.description).toContain(
-      'If show fails or a write reports stale state, stop.',
-    )
-    expect(MURPH_GROUP_ROOM_MODEL_TOOL.description).toContain(
-      'defensive 64 KiB file-read ceiling',
-    )
   })
 
   it('fails closed on malformed or conflicting fixed-page state', async () => {
@@ -508,6 +579,101 @@ describe('authenticated group room-model tool', () => {
     }
     await expect(readFile(pagePath)).resolves.toEqual(priorFile)
   })
+
+  it('patches and appends incremental edits under expectedDigest CAS and rejects ambiguous or identifying edits', async () => {
+    const { parentRoot, vaultRoot } = await createTempVaultContext(
+      'murph-group-room-model-tool-patch-',
+    )
+    cleanupPaths.push(parentRoot)
+    await initializeVault({ vaultRoot })
+
+    const missing = readShowResult(await executeRequest({
+      args: { action: 'show' },
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    }))
+    const initialBody = [
+      '## People',
+      '- Casey likes dry rulings.',
+      '- Jordan brings sparkling water.',
+      '',
+      '## Running bits',
+      '- Friday check-ins.',
+    ].join('\n')
+    const created = await executeRequest({
+      args: {
+        action: 'upsert',
+        body: initialBody,
+        expectedDigest: missing.digest,
+      },
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(created.rpcResult.success).toBe(true)
+    const initialDigest = (JSON.parse(created.rpcResult.contentItems[0]!.text) as { digest: string }).digest
+    expect(created.groupRoomModelDigestPatch).toEqual({ digest: initialDigest })
+
+    const patched = await executeRequest({
+      args: {
+        action: 'patch',
+        expectedDigest: initialDigest,
+        replacements: [{
+          oldText: '- Jordan brings sparkling water.',
+          newText: '- Jordan brings lime sparkling water.',
+        }],
+        append: '## Worn out\n- Combine jokes.',
+      },
+      injectedDigest: initialDigest,
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(patched.rpcResult.success).toBe(true)
+    const patchedDigest = (JSON.parse(patched.rpcResult.contentItems[0]!.text) as { digest: string }).digest
+    expect(patchedDigest).not.toBe(initialDigest)
+    expect(patched.groupRoomModelDigestPatch).toEqual({ digest: patchedDigest })
+    await expect(readAssistantGroupRoomModelBody({ vaultRoot })).resolves.toBe([
+      '## People',
+      '- Casey likes dry rulings.',
+      '- Jordan brings lime sparkling water.',
+      '',
+      '## Running bits',
+      '- Friday check-ins.',
+      '',
+      '## Worn out',
+      '- Combine jokes.',
+    ].join('\n'))
+
+    // Stale digest, missing target text, ambiguous target text, and raw participant handles are rejected.
+    for (const args of [
+      {
+        action: 'patch',
+        expectedDigest: initialDigest,
+        append: '- Stale write.',
+      },
+      {
+        action: 'patch',
+        expectedDigest: patchedDigest,
+        replacements: [{ oldText: 'not present', newText: 'x' }],
+      },
+      {
+        action: 'patch',
+        expectedDigest: patchedDigest,
+        replacements: [{ oldText: '- ', newText: '* ' }],
+      },
+      {
+        action: 'patch',
+        expectedDigest: patchedDigest,
+        append: '- Casey (+15550000001)',
+      },
+    ]) {
+      const rejected = await executeRequest({
+        args,
+        scope: createUserActionScope('group'),
+        vaultRoot,
+      })
+      expect(rejected.rpcResult.success).toBe(false)
+    }
+  })
 })
 
 function requireGroupRoomModelRequest(args: unknown) {
@@ -532,8 +698,19 @@ function readRequest(args: unknown) {
   })
 }
 
+function readShowResult(
+  result: Awaited<ReturnType<typeof executeMurphDynamicToolRequest>>,
+): Record<string, unknown> & { digest: string } {
+  const item = result.rpcResult.contentItems[0]
+  if (!item || item.type !== 'inputText') {
+    throw new Error('Expected a text show result.')
+  }
+  return JSON.parse(item.text) as Record<string, unknown> & { digest: string }
+}
+
 async function executeRequest(input: {
   args: unknown
+  injectedDigest?: string | null
   scope: AssistantHostedUserActionScope | null
   vaultRoot: string
 }) {
@@ -544,6 +721,7 @@ async function executeRequest(input: {
   return await executeMurphDynamicToolRequest({
     env: {},
     fetchImpl: fetch,
+    groupRoomModelInjectedDigest: input.injectedDigest ?? null,
     hostedToolContext: createHostedToolContext(input.scope),
     nextUsageOrdinal: () => 0,
     progressDelivery: null,

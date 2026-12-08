@@ -1,12 +1,23 @@
+export { buildRecapScoreProtocolProbe, buildRecapVideoProtocolProbe } from './game-tools.ts';
+export { RECAP_SHOW_CRAFT } from "./recap-show-craft.ts";
 export { GAME_MISSED_ROOM_MAX_GAMES, gameGroupMissedCheckInPolicySchema, type HostedGameGroupMissedCheckInPolicy } from "./game-group-missed.ts";
+export { gameEveningCheckInPolicySchema, gamePrivateEveningCheckInPolicySchema, gamePrivateKickoffPolicySchema,
+  buildGamePrivateEveningInstructions, buildGamePrivateKickoffInstructions,
+  type HostedGameEveningCheckInPolicy, type HostedGamePrivateEveningCheckInPolicy, type HostedGamePrivateKickoffPolicy } from "./game-group-missed.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { elevenLabsMusicModelIds } from "@murphai/contracts/elevenlabs-music";
+import type { HostedCustomConnectionManifestEntry } from "./custom-connections.ts";
 import type { HostedGameChatBootstrapRequest, HostedGameChatBootstrapResponse } from "./game-bootstrap-control.ts";
 export { hostedGameChatBootstrapRequestSchema, hostedGameChatBootstrapResponseSchema } from "./game-bootstrap-control.ts";
 export type { HostedGameChatBootstrapRequest, HostedGameChatBootstrapResponse, HostedGameChatBootstrapResult } from "./game-bootstrap-control.ts";
-export { GAME_PRIZE_WORDS, GAME_LIVE_LORE_GUIDANCE, GAME_ROOM_FAR_APART_HOURS, gameZoneSpreadHours, buildGameProposalInstructions, buildGameTalkInstructions, buildGameKickoffInstructions, buildGameRematchInstructions, buildGameChangeCancelledInstructions, buildGameChangeExpiredInstructions, buildGameChangeResolvedInstructions, buildGameInviteCancelledInstructions, buildGameMissedDayInstructions, buildGameRecapInstructions } from "./game-chat-notifications.ts";
+export { GAME_PRIZE_WORDS, GAME_LIVE_LORE_GUIDANCE, GAME_ROOM_FAR_APART_HOURS, gameZoneSpreadHours, buildGameBothWinOfferInstructions, buildGameProposalInstructions, buildGameTalkInstructions, buildGameKickoffInstructions, buildGameRematchInstructions, buildGameChangeCancelledInstructions, buildGameChangeExpiredInstructions, buildGameChangeResolvedInstructions, buildGameInviteCancelledInstructions, buildGameCalledOffInstructions, buildGameMissedDayInstructions, buildGameEveningCheckInInstructions, buildGameRecapInstructions } from "./game-chat-notifications.ts";
 export type { GameNoticeRoom } from "./game-chat-notifications.ts";
+import type { HostedLeaveGroupRequest, HostedLeaveGroupResponse } from "./leave-group.ts";
+export { hostedLeaveGroupReasonSchema, hostedLeaveGroupRequestSchema, hostedLeaveGroupResponseSchema } from "./leave-group.ts";
+export type { HostedLeaveGroupRequest, HostedLeaveGroupResponse } from "./leave-group.ts";
 import type { HostedGameToolRequest, HostedGameToolResponse } from "./game-tools.ts";
-export { GAME_RECAP_GENERATION_RETIRED, parseGameRecapEventId, hostedGameToolRequestSchema, hostedGameToolResponseSchema, hostedGameUpdateSchema, hostedGameChatStateSchema, hostedGamePhotoSchema, hostedGameRecapSchema } from "./game-tools.ts";
-export type { HostedGameToolRequest, HostedGameToolResponse, HostedGameUpdate, HostedGamePhoto, HostedGameChatState, HostedGameRecap } from "./game-tools.ts";
+export { GAME_ACTIVITIES, GAME_TOOL_ACTIONS, GAME_RECAP_GENERATION_RETIRED, parseGameRecapEventId, hostedGameToolRequestSchema, hostedGameToolResponseSchema, hostedGameUpdateSchema, hostedGameChatStateSchema, hostedGamePhotoSchema, hostedGameRecapSchema, hostedGameRecapWriterSchema } from "./game-tools.ts";
+export type { GameActivity, GameLeaveOutcome, HostedGameToolRequest, HostedGameToolResponse, HostedGameUpdate, HostedGamePhoto, HostedGameChatState, HostedGameRecap } from "./game-tools.ts";
 import {
   HOSTED_MAILBOX_LANES,
   type HostedMailboxLane,
@@ -182,7 +193,9 @@ export const HOSTED_MAILBOX_KINDS = [
   "assistant.notification.requested",
   "assistant.ask.requested",
   "assistant.ask.completed",
+  "clinical-records.apple-batch",
   "clinical-records.sync-requested",
+  "clinical-records.change-recorded",
   "clinical-records.enrichment-requested",
   "device-sync.wake",
   "journal.group-fact.recorded",
@@ -206,11 +219,9 @@ export type HostedRuntimeControlMailboxKind =
 
 export const HOSTED_AI_USAGE_ALLOWANCE_PRICED_MODELS = [
   "gpt-6.1-terra",
-  "gpt-6.1-sol",
-  "gpt-6-sol",
+  "gpt-6.2-sol",
   "gpt-6-luna",
-  "gpt-6-astra",
-  "gpt-5.6-luna",
+  "gpt-6.2-astra",
 ] as const;
 
 export type HostedAiUsageAllowancePricedModel =
@@ -218,18 +229,19 @@ export type HostedAiUsageAllowancePricedModel =
 
 // Retired usage remains ingestible during rollout and replay. Never use this
 // accounting-only type as an execution or deployment allowlist.
-export type HostedAiUsageLedgerModel = HostedAiUsageAllowancePricedModel | "gpt-5.6-sol";
+const retiredUsageModels = ["gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra"] as const;
+export type HostedAiUsageLedgerModel = HostedAiUsageAllowancePricedModel | (typeof retiredUsageModels)[number];
 
 export function normalizeHostedAiUsageLedgerModelId(value: string): HostedAiUsageLedgerModel | null {
   const historical = value.trim().toLowerCase().split("/").at(-1)?.replace(/-\d{4}-\d{2}-\d{2}$/u, "");
-  return historical === "gpt-5.6-sol" ? historical : normalizeHostedAiUsageAllowancePricedModelId(value);
+  return retiredUsageModels.find((model) => model === historical) ?? normalizeHostedAiUsageAllowancePricedModelId(value);
 }
 
 export const HOSTED_AI_USAGE_OPENAI_FLEX_TOKEN_PRICING_MODELS =
   [
     ...HOSTED_AI_USAGE_ALLOWANCE_PRICED_MODELS,
     // Historical usage evidence must retain its original Flex pricing basis.
-    "gpt-5.6-sol",
+    ...retiredUsageModels,
   ] as readonly HostedAiUsageLedgerModel[];
 
 export type HostedAiUsageOpenAiFlexTokenPricingModel =
@@ -241,6 +253,7 @@ export const HOSTED_AI_USAGE_ALLOWANCE_OPENAI_IMAGE_PRICED_MODELS = [
   "gpt-image-2",
   "gpt-image-2.5-flare",
   "gpt-image-2.6-flare",
+  "gpt-image-2.6-sunburst",
 ] as const;
 
 export type HostedAiUsageAllowanceOpenAiImagePricedModel =
@@ -259,9 +272,7 @@ export const HOSTED_AI_USAGE_ALLOWANCE_ELEVENLABS_TTS_PRICED_MODELS = [
 export type HostedAiUsageAllowanceElevenLabsTtsPricedModel =
   (typeof HOSTED_AI_USAGE_ALLOWANCE_ELEVENLABS_TTS_PRICED_MODELS)[number];
 
-export const HOSTED_AI_USAGE_ALLOWANCE_ELEVENLABS_MUSIC_PRICED_MODELS = [
-  "music_v2",
-] as const;
+export const HOSTED_AI_USAGE_ALLOWANCE_ELEVENLABS_MUSIC_PRICED_MODELS = elevenLabsMusicModelIds;
 
 export type HostedAiUsageAllowanceElevenLabsMusicPricedModel =
   (typeof HOSTED_AI_USAGE_ALLOWANCE_ELEVENLABS_MUSIC_PRICED_MODELS)[number];
@@ -274,32 +285,6 @@ const HOSTED_AI_USAGE_OPENAI_TOKEN_PRICING_PROVIDER_NAMES = new Set<string>([
 export const HOSTED_AI_USAGE_ALLOWANCE_ACCEPTED_MODEL_IDS = [
   ...HOSTED_AI_USAGE_ALLOWANCE_PRICED_MODELS,
 ] as const;
-
-export const HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA =
-  "murph.hosted-ai-usage-allow-decision.v1";
-export const HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG = "HMAC-SHA256";
-
-export interface HostedAiUsageAllowDecisionBody {
-  allowed: true;
-  expiresAt: string;
-  issuedAt: string;
-  nonce: string;
-  schema: typeof HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA;
-  userId: string;
-}
-
-export interface HostedAiUsageAllowDecisionSignature {
-  alg: typeof HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG;
-  keyId: string;
-  signature: string;
-}
-
-export interface HostedAiUsageAllowDecision
-  extends HostedAiUsageAllowDecisionBody {
-  signature: HostedAiUsageAllowDecisionSignature;
-}
-
-export type HostedRunnerNudgeRequest = Record<string, never>;
 
 export function isHostedAiUsageAllowancePricedModelId(
   value: string,
@@ -443,96 +428,6 @@ export function resolveHostedAiUsageTokenPricingBasis(input: {
     : "standard";
 }
 
-export async function signHostedAiUsageAllowDecision(input: {
-  body: HostedAiUsageAllowDecisionBody;
-  keyId?: string | null;
-  secret: string;
-}): Promise<HostedAiUsageAllowDecision> {
-  const keyId = normalizeHostedAiUsageAllowDecisionText(input.keyId) ?? "v1";
-  const signature = await signHostedAiUsageAllowDecisionPayload({
-    payload: buildHostedAiUsageAllowDecisionSigningPayload(input.body),
-    secret: input.secret,
-  });
-
-  return {
-    ...input.body,
-    signature: {
-      alg: HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG,
-      keyId,
-      signature,
-    },
-  };
-}
-
-export async function verifyHostedAiUsageAllowDecision(input: {
-  decision: HostedAiUsageAllowDecision;
-  secret: string;
-}): Promise<boolean> {
-  const expected = await signHostedAiUsageAllowDecisionPayload({
-    payload: buildHostedAiUsageAllowDecisionSigningPayload(input.decision),
-    secret: input.secret,
-  });
-
-  return constantTimeStringEqual(expected, input.decision.signature.signature);
-}
-
-export function parseHostedAiUsageAllowDecision(
-  value: unknown,
-): HostedAiUsageAllowDecision {
-  const record = requireHostedAiUsageAllowDecisionObject(value, "AI usage allow decision");
-  const signature = requireHostedAiUsageAllowDecisionObject(
-    record.signature,
-    "AI usage allow decision signature",
-  );
-
-  return {
-    allowed: requireHostedAiUsageAllowDecisionAllowed(record.allowed),
-    expiresAt: requireHostedAiUsageAllowDecisionIsoDate(record.expiresAt, "expiresAt"),
-    issuedAt: requireHostedAiUsageAllowDecisionIsoDate(record.issuedAt, "issuedAt"),
-    nonce: requireHostedAiUsageAllowDecisionText(record.nonce, "nonce"),
-    schema: requireHostedAiUsageAllowDecisionSchema(record.schema),
-    signature: {
-      alg: requireHostedAiUsageAllowDecisionSignatureAlg(signature.alg),
-      keyId: requireHostedAiUsageAllowDecisionText(signature.keyId, "signature.keyId"),
-      signature: requireHostedAiUsageAllowDecisionText(
-        signature.signature,
-        "signature.signature",
-      ),
-    },
-    userId: requireHostedAiUsageAllowDecisionText(record.userId, "userId"),
-  };
-}
-
-export function parseHostedRunnerNudgeRequest(value: unknown): HostedRunnerNudgeRequest {
-  if (value === null || value === undefined) {
-    return {};
-  }
-
-  const record = requireHostedAiUsageAllowDecisionObject(value, "runner nudge request");
-  const keys = Object.keys(record);
-  if (keys.length === 0) {
-    return {};
-  }
-
-  throw new TypeError("runner nudge request must not include legacy fields.");
-}
-
-export function buildHostedAiUsageAllowDecisionBody(input: {
-  expiresAt: Date | string;
-  issuedAt: Date | string;
-  nonce: string;
-  userId: string;
-}): HostedAiUsageAllowDecisionBody {
-  return {
-    allowed: true,
-    expiresAt: normalizeHostedAiUsageAllowDecisionDate(input.expiresAt, "expiresAt"),
-    issuedAt: normalizeHostedAiUsageAllowDecisionDate(input.issuedAt, "issuedAt"),
-    nonce: requireHostedAiUsageAllowDecisionText(input.nonce, "nonce"),
-    schema: HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA,
-    userId: requireHostedAiUsageAllowDecisionText(input.userId, "userId"),
-  };
-}
-
 function normalizeHostedAiUsageAllowancePricedModelCandidate(
   value: string,
 ): HostedAiUsageAllowancePricedModel | null {
@@ -543,155 +438,6 @@ function normalizeHostedAiUsageAllowanceOpenAiImageModelCandidate(
   value: string,
 ): HostedAiUsageAllowanceOpenAiImagePricedModel | null {
   return isHostedAiUsageAllowanceOpenAiImagePricedModelId(value) ? value : null;
-}
-
-function buildHostedAiUsageAllowDecisionSigningPayload(
-  body: HostedAiUsageAllowDecisionBody,
-): ArrayBuffer {
-  return encodeHostedAiUsageAllowDecisionUtf8(canonicalHostedAiUsageAllowDecisionJson({
-    allowed: true,
-    expiresAt: body.expiresAt,
-    issuedAt: body.issuedAt,
-    nonce: body.nonce,
-    schema: body.schema,
-    userId: body.userId,
-  }));
-}
-
-async function signHostedAiUsageAllowDecisionPayload(input: {
-  payload: ArrayBuffer;
-  secret: string;
-}): Promise<string> {
-  const secret = requireHostedAiUsageAllowDecisionText(input.secret, "secret");
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encodeHostedAiUsageAllowDecisionUtf8(secret),
-    { hash: "SHA-256", name: "HMAC" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, input.payload);
-  return encodeHostedAiUsageAllowDecisionBase64Url(new Uint8Array(signature));
-}
-
-function canonicalHostedAiUsageAllowDecisionJson(value: unknown): string {
-  if (value === null) {
-    return "null";
-  }
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    if (typeof value === "number" && !Number.isFinite(value)) {
-      throw new TypeError("Cannot canonicalize non-finite number.");
-    }
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((entry) => canonicalHostedAiUsageAllowDecisionJson(entry)).join(",")}]`;
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .filter((key) => record[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalHostedAiUsageAllowDecisionJson(record[key])}`)
-      .join(",")}}`;
-  }
-  throw new TypeError("Cannot canonicalize unsupported JSON value.");
-}
-
-function encodeHostedAiUsageAllowDecisionUtf8(value: string): ArrayBuffer {
-  const encoded = new TextEncoder().encode(value);
-  const buffer = new ArrayBuffer(encoded.byteLength);
-  new Uint8Array(buffer).set(encoded);
-  return buffer;
-}
-
-function encodeHostedAiUsageAllowDecisionBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  const maxLength = Math.max(leftBytes.byteLength, rightBytes.byteLength);
-  let diff = leftBytes.byteLength ^ rightBytes.byteLength;
-
-  for (let index = 0; index < maxLength; index += 1) {
-    diff |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
-  }
-
-  return diff === 0;
-}
-
-function normalizeHostedAiUsageAllowDecisionText(
-  value: string | null | undefined,
-): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const normalized = value.trim();
-  return normalized.length > 0 ? normalized : null;
-}
-
-function requireHostedAiUsageAllowDecisionObject(
-  value: unknown,
-  label: string,
-): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function requireHostedAiUsageAllowDecisionText(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.trim().length === 0 || value !== value.trim()) {
-    throw new TypeError(`AI usage allow decision ${label} must be a non-empty trimmed string.`);
-  }
-  return value;
-}
-
-function requireHostedAiUsageAllowDecisionIsoDate(value: unknown, label: string): string {
-  const text = requireHostedAiUsageAllowDecisionText(value, label);
-  if (!Number.isFinite(Date.parse(text))) {
-    throw new TypeError(`AI usage allow decision ${label} must be an ISO date string.`);
-  }
-  return text;
-}
-
-function normalizeHostedAiUsageAllowDecisionDate(value: Date | string, label: string): string {
-  const date = value instanceof Date ? value : new Date(value);
-  if (!Number.isFinite(date.getTime())) {
-    throw new TypeError(`AI usage allow decision ${label} must be a valid date.`);
-  }
-  return date.toISOString();
-}
-
-function requireHostedAiUsageAllowDecisionAllowed(value: unknown): true {
-  if (value !== true) {
-    throw new TypeError("AI usage allow decision allowed must be true.");
-  }
-  return true;
-}
-
-function requireHostedAiUsageAllowDecisionSchema(
-  value: unknown,
-): typeof HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA {
-  if (value !== HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA) {
-    throw new TypeError("AI usage allow decision schema is invalid.");
-  }
-  return HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA;
-}
-
-function requireHostedAiUsageAllowDecisionSignatureAlg(
-  value: unknown,
-): typeof HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG {
-  if (value !== HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG) {
-    throw new TypeError("AI usage allow decision signature alg is invalid.");
-  }
-  return HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG;
 }
 
 export const HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA = "murph.hosted-mailbox-item.v1";
@@ -790,7 +536,7 @@ function requireHostedMailboxPayloadAadString(value: string, label: string): str
   const normalized = value.trim();
 
   if (!normalized) {
-    throw new TypeError(`Hosted mailbox payload AAD ${label} must be a non-empty string.`);
+    throw new ContractValidationError(`Hosted mailbox payload AAD ${label} must be a non-empty string.`);
   }
 
   return normalized;
@@ -994,7 +740,10 @@ export const HOSTED_PRODUCT_FEEDBACK_KINDS = [
   "feature_interest",
   "feature_request",
   "frustration",
+  "moderation_review",
 ] as const;
+
+export const HOSTED_ROLEPLAY_REVIEW_SUMMARY = "Review requested for explicit sexual roleplay.";
 
 export type HostedProductFeedbackKind =
   (typeof HOSTED_PRODUCT_FEEDBACK_KINDS)[number];
@@ -1033,20 +782,19 @@ export function sanitizeHostedProductFeedbackSummary(value: string): string {
 export interface HostedRuntimeProductFeedbackRecord {
   idempotencyKey: string;
   kind: HostedProductFeedbackKind;
-  relatedChangelogItemIds: string[];
   summary: string;
 }
 
 export const HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX = "Support escalation:";
 export const HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX = "Usage optimization audit:";
 export const HOSTED_USAGE_OPTIMIZATION_AUDIT_REJECTIONS = [
-  "wrong_kind", "changelog_linked", "missing_prefix", "summary_too_long", "empty_report",
+  "wrong_kind", "missing_prefix", "summary_too_long", "empty_report",
 ] as const;
 export type HostedUsageOptimizationAuditRejection =
   (typeof HOSTED_USAGE_OPTIMIZATION_AUDIT_REJECTIONS)[number];
 
 export function isHostedUsageOptimizationAuditFeedback(
-  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "relatedChangelogItemIds" | "summary">,
+  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "summary">,
   onRejection?: (reason: HostedUsageOptimizationAuditRejection) => void,
 ): boolean {
   // Observe the existing short-circuit rules once, without a second validator.
@@ -1055,7 +803,6 @@ export function isHostedUsageOptimizationAuditFeedback(
     return false;
   };
   return (feedback.kind === "feature_request" || reject("wrong_kind"))
-    && (feedback.relatedChangelogItemIds.length === 0 || reject("changelog_linked"))
     && (feedback.summary.startsWith(HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX) || reject("missing_prefix"))
     && (feedback.summary.length <= 1800 || reject("summary_too_long"))
     && (feedback.summary.slice(HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX.length).trim().length > 0 || reject("empty_report"));
@@ -1070,13 +817,9 @@ export function isHostedProductSupportEscalationSummary(
 }
 
 export function isHostedProductSupportEscalationFeedback(
-  feedback: Pick<
-    HostedRuntimeProductFeedbackRecord,
-    "kind" | "relatedChangelogItemIds" | "summary"
-  >,
+  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "summary">,
 ): boolean {
   return feedback.kind === "frustration"
-    && feedback.relatedChangelogItemIds.length === 0
     && isHostedProductSupportEscalationSummary(feedback.summary);
 }
 
@@ -1440,14 +1183,12 @@ export const HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_EVENT_ID_PREFIX =
   "assistant.notification.requested:group-context-handoff:";
 export const HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_MAX_CODE_POINTS = 4_000;
 export const HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_TTL_MS = 10 * 60 * 1_000;
+export const HOSTED_RUNTIME_GROUP_JOURNAL_EVENT_ID_PREFIX = "group_journal_";
+// A private group Journal question not delivered within this window is dropped.
+export const HOSTED_RUNTIME_GROUP_JOURNAL_QUESTION_TTL_MS = 24 * 60 * 60 * 1_000;
 export const HOSTED_RUNTIME_GROUP_SENDER_HANDLE_MAX_CODE_POINTS = 512;
-// JSON can escape one code point to six bytes. One KiB covers the fixed
-// request envelope, projection scopes, quotes, and commas.
-export const HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES = 1_024
-  + HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_MAX_CODE_POINTS * 6
-  + HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX
-    * HOSTED_RUNTIME_GROUP_SENDER_HANDLE_MAX_CODE_POINTS
-    * 6;
+// Vercel Functions request ceiling: https://vercel.com/docs/functions/limitations#request-body-size
+export const HOSTED_WEB_REQUEST_MAX_BYTES = 4.5 * 1024 * 1024;
 export const HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_PROJECTION_SCOPES = 3;
 export const HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_MEMBERS = 200;
 export const HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_RECORDS_PER_PROJECTION =
@@ -1579,6 +1320,7 @@ export type HostedRuntimeGroupParticipantDisplayNamesResult =
 
 export type HostedRuntimeGroupToolRequest =
   | HostedGameChatBootstrapRequest
+  | HostedLeaveGroupRequest
   | HostedGameToolRequest
   | {
       action: "ask";
@@ -1646,6 +1388,11 @@ export type HostedRuntimeGroupToolRequest =
       permissionText: string;
     }
   | { action: "revoke_disclosure_grant"; grantId: string }
+  | {
+      action: "revoke_health_sharing";
+      membershipId: string;
+      projectionScopes: readonly HostedVaultShareSelectableProjectionScope[];
+    }
   | { action: "read_current"; disclosureGrantCursor?: string }
   | {
       action: "prepare_next_group";
@@ -1780,6 +1527,7 @@ export type HostedRuntimeGroupJournalActionResult =
 
 export type HostedRuntimeGroupToolResponse =
   | HostedGameChatBootstrapResponse
+  | HostedLeaveGroupResponse
   | HostedGameToolResponse
   | {
       action: "ask";
@@ -1823,6 +1571,12 @@ export type HostedRuntimeGroupToolResponse =
       result:
         | { status: "revoked" }
         | { status: "already_revoked" }
+        | { status: "unavailable"; unavailableReason: string };
+    }
+  | {
+      action: "revoke_health_sharing";
+      result:
+        | { status: "revoked" | "already_revoked" }
         | { status: "unavailable"; unavailableReason: string };
     }
   | {
@@ -2146,7 +1900,10 @@ export type HostedRuntimeGroupEmailEffectResponse =
 export type HostedRuntimeFamilyPlanToolAction =
   | "create_invite"
   | "read_status"
+  | "revoke_invite"
   | "start_checkout";
+
+export const HOSTED_RUNTIME_FAMILY_PLAN_INVITE_IDS_PARAM = "includeInviteIds";
 
 export const HOSTED_PLAN_CODES = ["pulse", "edge"] as const;
 export type HostedPlanCode = (typeof HOSTED_PLAN_CODES)[number];
@@ -2170,6 +1927,7 @@ export type HostedRuntimeFamilyPlanToolRequest =
   | {
       action: "read_status";
     }
+  | { action: "revoke_invite"; inviteId: string }
   | {
       action: "start_checkout";
       confirmedTrialConversion?: true;
@@ -2202,6 +1960,7 @@ export interface HostedRuntimeFamilyPlanToolMember {
 
 export interface HostedRuntimeFamilyPlanToolInvite {
   acceptUrl: string | null;
+  inviteId?: string;
   expiresAt: string;
   planCode: HostedFamilyPlanCode;
   status: string;
@@ -2260,6 +2019,10 @@ export type HostedRuntimeFamilyPlanToolResponse =
   | {
       action: "read_status";
       result: HostedRuntimeFamilyPlanToolStatusResponse;
+    }
+  | {
+      action: "revoke_invite";
+      result: { status: "revoked" | "nothing_pending" };
     }
   | {
       action: "start_checkout";
@@ -2381,8 +2144,6 @@ export const HOSTED_RUNTIME_LATENCY_TRACE_MILESTONES = [
 
 export const HOSTED_RUNTIME_ASSISTANT_MILESTONES = [
   "pending_reply_admitted",
-  // Web input compatibility only; current runners do not emit this.
-  "foreground_input_selected",
   "assistant_input_accepted_for_execution",
   "linq_typing_request_started",
   "linq_typing_accepted",
@@ -2400,45 +2161,23 @@ export type HostedRuntimeAssistantMilestone =
 export type HostedRuntimeLatencyTraceMilestone =
   (typeof HOSTED_RUNTIME_LATENCY_TRACE_MILESTONES)[number];
 
-export const HOSTED_STANDBY_ALLOCATION_OUTCOMES = [
-  "claimed",
-  "disabled",
+/** The first native target a fresh start took within one ensure. */
+export const HOSTED_RUNTIME_TARGET_PATH_KINDS = [
+  "retained_warm",
+  "retained_retired",
+  "standby",
   "fallback",
-  "retained",
 ] as const;
 
-export type HostedStandbyAllocationOutcome =
-  (typeof HOSTED_STANDBY_ALLOCATION_OUTCOMES)[number];
-
-export const HOSTED_STANDBY_ALLOCATION_REASONS = [
-  "bind_completed",
-  "bind_recovered",
-  "bind_rejected",
-  "bindings_unavailable",
-  "claim_deadline_expired",
-  "claim_disabled",
-  "claim_failed",
-  "claim_no_ready_slot",
-  "claim_stale_release",
-  "claim_timed_out",
-  "exact_user_pending",
-  "mode_not_allocate",
-  "not_trusted_web_direct",
-  "processing_mode_not_default",
-  "retained",
-] as const;
-
-export type HostedStandbyAllocationReason =
-  (typeof HOSTED_STANDBY_ALLOCATION_REASONS)[number];
+export type HostedRuntimeTargetPathKind =
+  (typeof HOSTED_RUNTIME_TARGET_PATH_KINDS)[number];
 
 export interface HostedRuntimeLatencyPhaseBreakdown {
   schemaVersion: number;
   // Control-plane orchestration diagnostics before the runner-container DO
   // starts dispatch. Timestamps come from different hosts and are for coarse
-  // span splitting only. UserRunner constructor and first-ensure timestamps are
-  // facts about one Durable Object activation, so they can predate a warm
-  // request's route timestamp. The two bounded ids correlate one Web direct
-  // ensure with the runtime invocation it launched.
+  // span splitting only. The two bounded ids correlate one Web direct ensure
+  // with the runtime invocation it launched.
   orchestration?: {
     ingressConversationIsGroup?: boolean;
     temporalActivityStartedAtEpochMs?: number;
@@ -2461,35 +2200,14 @@ export interface HostedRuntimeLatencyPhaseBreakdown {
       | "retry_later";
     directEnsureAction?: "started" | "replaced" | "woken" | "already_running";
     directEnsureRuntimeAttemptId?: string;
-    shellPrewarmExpectedOrchestrationAttemptId?: string;
-    shellPrewarmOrchestrationAttemptId?: string;
-    shellPrewarmRequestStartedAtEpochMs?: number;
-    shellPrewarmRuntimeControlAuthStartedAtEpochMs?: number;
-    shellPrewarmRuntimeControlAuthFinishedAtEpochMs?: number;
-    shellPrewarmCloudflareRouteReceivedAtEpochMs?: number;
-    shellPrewarmUserRunnerConstructorStartedAtEpochMs?: number;
-    shellPrewarmUserRunnerConstructorFinishedAtEpochMs?: number;
-    shellPrewarmUserRunnerRpcStartedAtEpochMs?: number;
-    shellPrewarmConsentLockAcquiredAtEpochMs?: number;
-    shellPrewarmAdmissionReadStartedAtEpochMs?: number;
-    shellPrewarmAdmissionReadFinishedAtEpochMs?: number;
     runtimeControlAuthStartedAtEpochMs?: number;
     runtimeControlAuthFinishedAtEpochMs?: number;
     cloudflareRouteReceivedAtEpochMs?: number;
     runtimeInvocationOrchestrationAttemptId?: string;
     triggeredByWebDirect?: boolean;
-    userRunnerConstructorStartedAtEpochMs?: number;
-    userRunnerConstructorFinishedAtEpochMs?: number;
-    userRunnerFirstEnsureRuntimeProcessingAtEpochMs?: number;
-    userRunnerRpcStartedAtEpochMs?: number;
     runtimeConsentLockAcquiredAtEpochMs?: number;
     healthDataAdmissionReadStartedAtEpochMs?: number;
     healthDataAdmissionReadFinishedAtEpochMs?: number;
-    userRunnerEnsureStartedAtEpochMs?: number;
-    runnerStateBindStartedAtEpochMs?: number;
-    runnerStateBindFinishedAtEpochMs?: number;
-    runnerStateReadStartedAtEpochMs?: number;
-    runnerStateReadFinishedAtEpochMs?: number;
     activeFenceObservedAtEpochMs?: number;
     activeFenceTargetWasPriorVersion?: boolean;
     activeWakeStartedAtEpochMs?: number;
@@ -2502,41 +2220,21 @@ export interface HostedRuntimeLatencyPhaseBreakdown {
     replacementFenceClearElapsedMs?: number;
     replacedStaleFence?: boolean;
     freshStartRequestedAtEpochMs?: number;
+    // Worker step durations within one direct ensure, summed when the bounded
+    // admission loop repeats a step. The handler reports them on its response.
+    runtimeOwnerClaimElapsedMs?: number;
+    runnerTargetPathKind?: HostedRuntimeTargetPathKind;
     runnerTargetReconcileElapsedMs?: number;
+    runnerTargetRetireElapsedMs?: number;
     standbyClaimElapsedMs?: number;
+    runnerTargetSelectElapsedMs?: number;
     runnerTargetBindElapsedMs?: number;
-    standbyAllocationElapsedMs?: number;
-    standbyAllocationOutcome?: HostedStandbyAllocationOutcome;
-    standbyAllocationReason?: HostedStandbyAllocationReason;
+    containerReadinessElapsedMs?: number;
+    // Includes the slot's own `prepare_launch` owner command.
+    invocationStartElapsedMs?: number;
     freshStartFenceBoundAtEpochMs?: number;
-    freshStartContainerReadinessRequestedAtEpochMs?: number;
-    freshStartContainerLifecycleLockAcquiredAtEpochMs?: number;
-    freshStartContainerStateReadFinishedAtEpochMs?: number;
-    freshStartContainerStartIssuedAtEpochMs?: number;
-    freshStartContainerOnStartAtEpochMs?: number;
-    freshStartContainerPortsReadyAtEpochMs?: number;
-    freshStartContainerHealthStartedAtEpochMs?: number;
-    freshStartContainerHealthFinishedAtEpochMs?: number;
-    freshStartContainerProcessStartedAtEpochMs?: number;
-    freshStartContainerListeningAtEpochMs?: number;
-    freshStartContainerReadyObservedAtEpochMs?: number;
-    freshStartContainerReadyAtEpochMs?: number;
     freshStartInvocationPreparedAtEpochMs?: number;
     freshStartInvocationAcceptedAtEpochMs?: number;
-    shellPrewarmFirstHintAtEpochMs?: number;
-    shellPrewarmFinishedAtEpochMs?: number;
-    shellPrewarmOperationElapsedMs?: number;
-    shellPrewarmHintCount?: number;
-    shellPrewarmOutcome?:
-      | "cold_start_observed"
-      | "failed"
-      | "start_issued_warm"
-      | "superseded";
-    shellPrewarmSource?:
-      | "linq-instant-start"
-      | "linq-message-routing"
-      | "linq-typing-started"
-      | "unknown";
     workspaceReadElapsedMs?: number;
     runtimeStoreEnsureElapsedMs?: number;
     runtimeInvocationPreparationElapsedMs?: number;
@@ -2646,7 +2344,6 @@ export interface HostedRuntimeLatencyPhaseBreakdown {
   // request or token boundary that the runtime cannot observe.
   assistant?: {
     pendingReplyAdmittedAtEpochMs?: number;
-    foregroundInputSelectedAtEpochMs?: number;
     assistantInputAcceptedForExecutionAtEpochMs?: number;
     linqTypingRequestStartedAtEpochMs?: number;
     linqTypingAcceptedAtEpochMs?: number;
@@ -2703,51 +2400,11 @@ export type HostedRuntimeMailboxToAssistantTimingSubdivisionInspection =
 export function inspectHostedRuntimeMailboxToAssistantTimingSubdivision(
   preProvider: NonNullable<HostedRuntimeLatencyPhaseBreakdown["preProvider"]>,
 ): HostedRuntimeMailboxToAssistantTimingSubdivisionInspection {
-  const {
-    assistantPhaseCallbackToAssistantPhaseMs,
-    foregroundPassToWorkspaceForegroundPassMs,
-    mailboxImportDoneToForegroundPassMs,
-    workspaceForegroundPassToAssistantPhaseCallbackMs,
-  } = preProvider;
-  if (
-    assistantPhaseCallbackToAssistantPhaseMs === undefined
-    && foregroundPassToWorkspaceForegroundPassMs === undefined
-    && mailboxImportDoneToForegroundPassMs === undefined
-    && workspaceForegroundPassToAssistantPhaseCallbackMs === undefined
-  ) {
-    return { kind: "absent" };
-  }
-  if (
-    assistantPhaseCallbackToAssistantPhaseMs === undefined
-    || foregroundPassToWorkspaceForegroundPassMs === undefined
-    || mailboxImportDoneToForegroundPassMs === undefined
-    || workspaceForegroundPassToAssistantPhaseCallbackMs === undefined
-  ) {
-    return { kind: "invalid" };
-  }
-
-  const subdivision = {
-    mailboxImportDoneToForegroundPassMs,
-    foregroundPassToWorkspaceForegroundPassMs,
-    workspaceForegroundPassToAssistantPhaseCallbackMs,
-    assistantPhaseCallbackToAssistantPhaseMs,
-  };
-  const values = Object.values(subdivision);
-  if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) {
-    return { kind: "invalid" };
-  }
-  const sum = values.reduce<number>((total, value) => total + value, 0);
-  if (
-    !Number.isSafeInteger(sum)
-    || !Number.isSafeInteger(preProvider.mailboxImportDoneToAssistantPhaseMs)
-    || preProvider.mailboxImportDoneToAssistantPhaseMs !== sum
-  ) {
-    return { kind: "invalid" };
-  }
-  return {
-    kind: "complete",
-    subdivision,
-  };
+  return inspectTimingSubdivision(
+    preProvider,
+    HOSTED_RUNTIME_MAILBOX_TO_ASSISTANT_TIMING_SUBDIVISION_KEYS,
+    preProvider.mailboxImportDoneToAssistantPhaseMs,
+  );
 }
 
 export const HOSTED_RUNTIME_AUTOMATION_LANE_TIMING_SUBDIVISION_KEYS = [
@@ -2779,75 +2436,33 @@ export type HostedRuntimeAutomationLaneTimingSubdivisionInspection =
 export function inspectHostedRuntimeAutomationLaneTimingSubdivision(
   preProvider: NonNullable<HostedRuntimeLatencyPhaseBreakdown["preProvider"]>,
 ): HostedRuntimeAutomationLaneTimingSubdivisionInspection {
-  const {
-    automationCandidateScanMs,
-    automationCrossSessionContextMs,
-    automationGroupAndOperationScopeMs,
-    automationInputSelectionMs,
-    automationPassSetupMs,
-    automationPromptPreparationMs,
-    automationReadinessMs,
-    automationServiceHandoffMs,
-    automationSessionPreflightMs,
-    automationTerminalEvidenceMs,
-  } = preProvider;
-  if (
-    automationCandidateScanMs === undefined
-    && automationCrossSessionContextMs === undefined
-    && automationGroupAndOperationScopeMs === undefined
-    && automationInputSelectionMs === undefined
-    && automationPassSetupMs === undefined
-    && automationPromptPreparationMs === undefined
-    && automationReadinessMs === undefined
-    && automationServiceHandoffMs === undefined
-    && automationSessionPreflightMs === undefined
-    && automationTerminalEvidenceMs === undefined
-  ) {
-    return { kind: "absent" };
-  }
-  if (
-    automationCandidateScanMs === undefined
-    || automationCrossSessionContextMs === undefined
-    || automationGroupAndOperationScopeMs === undefined
-    || automationInputSelectionMs === undefined
-    || automationPassSetupMs === undefined
-    || automationPromptPreparationMs === undefined
-    || automationReadinessMs === undefined
-    || automationServiceHandoffMs === undefined
-    || automationSessionPreflightMs === undefined
-    || automationTerminalEvidenceMs === undefined
-  ) {
-    return { kind: "invalid" };
-  }
+  return inspectTimingSubdivision(
+    preProvider,
+    HOSTED_RUNTIME_AUTOMATION_LANE_TIMING_SUBDIVISION_KEYS,
+    preProvider.automationLaneToAssistantServiceMs,
+  );
+}
 
-  const subdivision = {
-    automationReadinessMs,
-    automationInputSelectionMs,
-    automationPassSetupMs,
-    automationCandidateScanMs,
-    automationGroupAndOperationScopeMs,
-    automationTerminalEvidenceMs,
-    automationSessionPreflightMs,
-    automationCrossSessionContextMs,
-    automationPromptPreparationMs,
-    automationServiceHandoffMs,
-  };
-  const values = Object.values(subdivision);
-  if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) {
+function inspectTimingSubdivision<Key extends string>(
+  source: Partial<Record<NoInfer<Key>, number>>,
+  keys: readonly Key[],
+  expectedTotal: number | undefined,
+): { kind: "absent" } | { kind: "invalid" } | { kind: "complete"; subdivision: Record<Key, number> } {
+  const entries: [Key, number][] = [];
+  let sum = 0;
+  for (const key of keys) {
+    const duration = source[key];
+    if (duration === undefined) continue;
+    if (!Number.isSafeInteger(duration) || duration < 0) return { kind: "invalid" };
+    entries.push([key, duration]);
+    sum += duration;
+  }
+  if (entries.length === 0) return { kind: "absent" };
+  if (entries.length !== keys.length || !Number.isSafeInteger(sum) || sum !== expectedTotal) {
     return { kind: "invalid" };
   }
-  const sum = values.reduce<number>((total, value) => total + value, 0);
-  if (
-    !Number.isSafeInteger(sum)
-    || !Number.isSafeInteger(preProvider.automationLaneToAssistantServiceMs)
-    || preProvider.automationLaneToAssistantServiceMs !== sum
-  ) {
-    return { kind: "invalid" };
-  }
-  return {
-    kind: "complete",
-    subdivision,
-  };
+  // Every declared key has one checked value.
+  return { kind: "complete", subdivision: Object.fromEntries(entries) as Record<Key, number> };
 }
 
 export const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEYS = [
@@ -2891,35 +2506,14 @@ export const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS: Record<
     "directEnsureResultKind",
     "directEnsureAction",
     "directEnsureRuntimeAttemptId",
-    "shellPrewarmExpectedOrchestrationAttemptId",
-    "shellPrewarmOrchestrationAttemptId",
-    "shellPrewarmRequestStartedAtEpochMs",
-    "shellPrewarmRuntimeControlAuthStartedAtEpochMs",
-    "shellPrewarmRuntimeControlAuthFinishedAtEpochMs",
-    "shellPrewarmCloudflareRouteReceivedAtEpochMs",
-    "shellPrewarmUserRunnerConstructorStartedAtEpochMs",
-    "shellPrewarmUserRunnerConstructorFinishedAtEpochMs",
-    "shellPrewarmUserRunnerRpcStartedAtEpochMs",
-    "shellPrewarmConsentLockAcquiredAtEpochMs",
-    "shellPrewarmAdmissionReadStartedAtEpochMs",
-    "shellPrewarmAdmissionReadFinishedAtEpochMs",
     "runtimeControlAuthStartedAtEpochMs",
     "runtimeControlAuthFinishedAtEpochMs",
     "cloudflareRouteReceivedAtEpochMs",
     "runtimeInvocationOrchestrationAttemptId",
     "triggeredByWebDirect",
-    "userRunnerConstructorStartedAtEpochMs",
-    "userRunnerConstructorFinishedAtEpochMs",
-    "userRunnerFirstEnsureRuntimeProcessingAtEpochMs",
-    "userRunnerRpcStartedAtEpochMs",
     "runtimeConsentLockAcquiredAtEpochMs",
     "healthDataAdmissionReadStartedAtEpochMs",
     "healthDataAdmissionReadFinishedAtEpochMs",
-    "userRunnerEnsureStartedAtEpochMs",
-    "runnerStateBindStartedAtEpochMs",
-    "runnerStateBindFinishedAtEpochMs",
-    "runnerStateReadStartedAtEpochMs",
-    "runnerStateReadFinishedAtEpochMs",
     "activeFenceObservedAtEpochMs",
     "activeFenceTargetWasPriorVersion",
     "activeWakeStartedAtEpochMs",
@@ -2932,33 +2526,18 @@ export const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS: Record<
     "replacementFenceClearElapsedMs",
     "replacedStaleFence",
     "freshStartRequestedAtEpochMs",
+    "runtimeOwnerClaimElapsedMs",
+    "runnerTargetPathKind",
     "runnerTargetReconcileElapsedMs",
+    "runnerTargetRetireElapsedMs",
     "standbyClaimElapsedMs",
+    "runnerTargetSelectElapsedMs",
     "runnerTargetBindElapsedMs",
-    "standbyAllocationElapsedMs",
-    "standbyAllocationOutcome",
-    "standbyAllocationReason",
+    "containerReadinessElapsedMs",
+    "invocationStartElapsedMs",
     "freshStartFenceBoundAtEpochMs",
-    "freshStartContainerReadinessRequestedAtEpochMs",
-    "freshStartContainerLifecycleLockAcquiredAtEpochMs",
-    "freshStartContainerStateReadFinishedAtEpochMs",
-    "freshStartContainerStartIssuedAtEpochMs",
-    "freshStartContainerOnStartAtEpochMs",
-    "freshStartContainerPortsReadyAtEpochMs",
-    "freshStartContainerHealthStartedAtEpochMs",
-    "freshStartContainerHealthFinishedAtEpochMs",
-    "freshStartContainerProcessStartedAtEpochMs",
-    "freshStartContainerListeningAtEpochMs",
-    "freshStartContainerReadyObservedAtEpochMs",
-    "freshStartContainerReadyAtEpochMs",
     "freshStartInvocationPreparedAtEpochMs",
     "freshStartInvocationAcceptedAtEpochMs",
-    "shellPrewarmFirstHintAtEpochMs",
-    "shellPrewarmFinishedAtEpochMs",
-    "shellPrewarmOperationElapsedMs",
-    "shellPrewarmHintCount",
-    "shellPrewarmOutcome",
-    "shellPrewarmSource",
     "workspaceReadElapsedMs",
     "runtimeStoreEnsureElapsedMs",
     "runtimeInvocationPreparationElapsedMs",
@@ -3041,7 +2620,6 @@ export const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS: Record<
   ],
   assistant: [
     "pendingReplyAdmittedAtEpochMs",
-    "foregroundInputSelectedAtEpochMs",
     "assistantInputAcceptedForExecutionAtEpochMs",
     "linqTypingRequestStartedAtEpochMs",
     "linqTypingAcceptedAtEpochMs",
@@ -3088,18 +2666,6 @@ export const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_BOOLEAN_LEAF_KEYS =
 
 const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_STRING_LEAF_VALUES:
   Readonly<Record<string, readonly string[]>> = {
-    "orchestration.shellPrewarmOutcome": [
-      "cold_start_observed",
-      "failed",
-      "start_issued_warm",
-      "superseded",
-    ],
-    "orchestration.shellPrewarmSource": [
-      "linq-instant-start",
-      "linq-message-routing",
-      "linq-typing-started",
-      "unknown",
-    ],
     "orchestration.directEnsureResultKind": [
       "legacy_accepted",
       "runtime_processing_accepted",
@@ -3111,10 +2677,7 @@ const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_STRING_LEAF_VALUES:
       "woken",
       "already_running",
     ],
-    "orchestration.standbyAllocationOutcome":
-      HOSTED_STANDBY_ALLOCATION_OUTCOMES,
-    "orchestration.standbyAllocationReason":
-      HOSTED_STANDBY_ALLOCATION_REASONS,
+    "orchestration.runnerTargetPathKind": HOSTED_RUNTIME_TARGET_PATH_KINDS,
   };
 
 export type HostedRuntimeLatencyPhaseBreakdownLeafRule =
@@ -3122,7 +2685,6 @@ export type HostedRuntimeLatencyPhaseBreakdownLeafRule =
   | { kind: "enum_string"; values: readonly string[] }
   | { kind: "lease_generation" }
   | { kind: "orchestration_attempt_id" }
-  | { kind: "shell_prewarm_attempt_id" }
   | { kind: "opaque_identifier" }
   | { kind: "safe_integer" };
 
@@ -3168,15 +2730,6 @@ function readHostedRuntimeLatencyPhaseBreakdownLeafRule(
     )
   ) {
     return { kind: "orchestration_attempt_id" };
-  }
-  if (
-    phase === "orchestration"
-    && (
-      leafKey === "shellPrewarmExpectedOrchestrationAttemptId"
-      || leafKey === "shellPrewarmOrchestrationAttemptId"
-    )
-  ) {
-    return { kind: "shell_prewarm_attempt_id" };
   }
   if (
     phase === "orchestration"
@@ -3240,6 +2793,48 @@ const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS: Record<
   provider: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.provider),
 };
 
+/** Admit the complete diagnostic breakdown only when every phase and leaf is valid. */
+export function readHostedRuntimeLatencyPhaseBreakdown(value: unknown): HostedRuntimeLatencyPhaseBreakdown | null {
+  if (!isHostedRuntimeLatencyPhaseBreakdownRecord(value)
+    || !isSafeHostedRuntimeLatencyPhaseBreakdownNumber(value.schemaVersion)
+    || Object.keys(value).some((key) => key !== "schemaVersion" && !HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEY_SET.has(key))) {
+    return null;
+  }
+
+  const breakdown: HostedRuntimeLatencyPhaseBreakdown = { schemaVersion: value.schemaVersion };
+  for (const phase of HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEYS) {
+    const fields = value[phase];
+    if (fields === undefined) continue;
+    if (!isHostedRuntimeLatencyPhaseBreakdownRecord(fields)
+      || Object.keys(fields).some((key) => !HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS[phase].has(key))) {
+      return null;
+    }
+
+    const parsed: Record<string, HostedRuntimeLatencyPhaseBreakdownJsonLeaf> = {};
+    for (const key of HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS[phase]) {
+      // Runner progress arrives through the separate progress trace writer.
+      // The latency event reader has always tolerated and omitted this leaf.
+      if (phase === "assistant" && key === "progressUpdateAcceptedAtEpochMs") continue;
+      const leaf = fields[key];
+      if (leaf === undefined) continue;
+      if (!isHostedRuntimeLatencyPhaseBreakdownLeafSafe(phase, key, leaf)) return null;
+      parsed[key] = leaf;
+    }
+    breakdown[phase] = parsed;
+  }
+
+  if (breakdown.orchestration && !isHostedRuntimeDirectEnsureOutcomeConsistent(breakdown.orchestration)) {
+    return null;
+  }
+  if (breakdown.preProvider && (
+    inspectHostedRuntimeMailboxToAssistantTimingSubdivision(breakdown.preProvider).kind === "invalid"
+    || inspectHostedRuntimeAutomationLaneTimingSubdivision(breakdown.preProvider).kind === "invalid"
+  )) {
+    return null;
+  }
+  return breakdown;
+}
+
 export function sanitizeHostedRuntimeOrchestrationLatencyDiagnostics(
   value: unknown,
 ): HostedRuntimeOrchestrationLatencyDiagnostics | null {
@@ -3265,13 +2860,11 @@ export function sanitizeHostedRuntimeOrchestrationLatencyDiagnostics(
 
 // Diagnostic JSON can be merged repeatedly as late runtime phases arrive.
 // Existing leaves win so retries cannot clobber earlier timestamps, while stale
-// stored leaves are dropped before the next write. Admission, legacy selection,
-// execution acceptance, and accepted progress can be observed more than once
-// across retries: retain their earliest timestamps when callbacks arrive out of
-// order.
+// stored leaves are dropped before the next write. Admission, execution
+// acceptance, and accepted progress can be observed more than once across
+// retries: retain their earliest timestamps when callbacks arrive out of order.
 const HOSTED_RUNTIME_ASSISTANT_EARLIEST_TIMESTAMP_LEAF_KEYS = new Set([
   "pendingReplyAdmittedAtEpochMs",
-  "foregroundInputSelectedAtEpochMs",
   "assistantInputAcceptedForExecutionAtEpochMs",
   "progressUpdateAcceptedAtEpochMs",
 ]);
@@ -3282,7 +2875,7 @@ export function mergeHostedRuntimeLatencyPhaseBreakdownJson(input: {
   phases: readonly HostedRuntimeLatencyPhaseBreakdownPhase[];
 }): HostedRuntimeLatencyPhaseBreakdownJsonMergeResult {
   if (!isHostedRuntimeLatencyPhaseBreakdownRecord(input.incoming)) {
-    throw new TypeError("Hosted runtime latency phaseBreakdown must be an object.");
+    throw new ContractValidationError("Hosted runtime latency phaseBreakdown must be an object.");
   }
   assertHostedRuntimeLatencyPhaseBreakdownLeavesSafe(input.incoming);
 
@@ -3330,7 +2923,7 @@ export function mergeHostedRuntimeLatencyPhaseBreakdownJson(input: {
         continue;
       }
       if (!isHostedRuntimeLatencyPhaseBreakdownLeafSafe(phase, leafKey, leaf)) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `Hosted runtime latency phaseBreakdown ${phase}.${leafKey} must match the latency schema type.`,
         );
       }
@@ -3413,27 +3006,27 @@ function assertHostedRuntimeLatencyPhaseBreakdownLeavesSafe(
   for (const [key, entry] of Object.entries(value)) {
     if (key === "schemaVersion") {
       if (!isSafeHostedRuntimeLatencyPhaseBreakdownNumber(entry)) {
-        throw new TypeError("Hosted runtime latency phaseBreakdown schemaVersion must be a non-negative safe integer.");
+        throw new ContractValidationError("Hosted runtime latency phaseBreakdown schemaVersion must be a non-negative safe integer.");
       }
       continue;
     }
     if (!isHostedRuntimeLatencyPhaseBreakdownRecord(entry)) {
-      throw new TypeError(`Hosted runtime latency phaseBreakdown ${key} must be an object.`);
+      throw new ContractValidationError(`Hosted runtime latency phaseBreakdown ${key} must be an object.`);
     }
     if (!HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEY_SET.has(key)) {
-      throw new TypeError(`Hosted runtime latency phaseBreakdown ${key} is not allowed.`);
+      throw new ContractValidationError(`Hosted runtime latency phaseBreakdown ${key} is not allowed.`);
     }
 
     const phase = key as HostedRuntimeLatencyPhaseBreakdownPhase;
     const allowedLeafKeys = HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS[phase];
     for (const [leafKey, leaf] of Object.entries(entry)) {
       if (!allowedLeafKeys.has(leafKey)) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `Hosted runtime latency phaseBreakdown ${key}.${leafKey} is not allowed.`,
         );
       }
       if (!isHostedRuntimeLatencyPhaseBreakdownLeafSafe(phase, leafKey, leaf)) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `Hosted runtime latency phaseBreakdown ${key}.${leafKey} must match the latency schema type.`,
         );
       }
@@ -3442,7 +3035,7 @@ function assertHostedRuntimeLatencyPhaseBreakdownLeavesSafe(
       key === "orchestration"
       && !isHostedRuntimeDirectEnsureOutcomeConsistent(entry)
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime latency phaseBreakdown orchestration direct ensure outcome is inconsistent.",
       );
     }
@@ -3499,8 +3092,6 @@ function isHostedRuntimeLatencyPhaseBreakdownLeafSafe(
         && /^(?:0|[1-9]\d*)$/u.test(value);
     case "orchestration_attempt_id":
       return isHostedRuntimeDirectEnsureOrchestrationAttemptId(value);
-    case "shell_prewarm_attempt_id":
-      return isHostedRuntimeShellPrewarmOrchestrationAttemptId(value);
     case "opaque_identifier":
       return isHostedRuntimeLatencyOpaqueIdentifier(value);
     case "safe_integer":
@@ -3515,13 +3106,6 @@ export function isHostedRuntimeDirectEnsureOrchestrationAttemptId(
 ): value is string {
   return typeof value === "string"
     && /^web-ingress-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value);
-}
-
-export function isHostedRuntimeShellPrewarmOrchestrationAttemptId(
-  value: unknown,
-): value is string {
-  return typeof value === "string"
-    && /^web-prewarm-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value);
 }
 
 function isHostedRuntimeLatencyOpaqueIdentifier(value: unknown): value is string {
@@ -3634,6 +3218,8 @@ export interface HostedWorkspaceState {
 }
 
 export interface HostedWorkspaceReadResponse {
+  /** Optional invocation-scoped MCP manifest preloaded during start to avoid a Turn-1 Web hop. */
+  customConnections?: HostedCustomConnectionManifestEntry[];
   fetchedAt: string;
   /** Derived from personal member signup; rechecked at each provider attempt. */
   hostedAssistantPriorityUntil?: string;
@@ -3682,6 +3268,7 @@ export type HostedIdleCheckpointTrigger =
   (typeof HOSTED_IDLE_CHECKPOINT_TRIGGERS)[number];
 
 export interface HostedWorkspaceCheckpointRequest {
+  clinicalReplies?: { runId: string; turnId: string }[];
   attemptId: string;
   browserVaultReplicaRef?: HostedBrowserVaultReplicaCursorRef;
   expectedWorkspaceVersion: string;
@@ -3725,6 +3312,9 @@ export const HOSTED_RUNTIME_WEB_PROTOCOL_ADMISSION_VERSION = 1;
 export const HOSTED_RUNTIME_WEB_PROTOCOL_ADMISSION_MAX_BYTES = 16 * 1024;
 
 export interface HostedRuntimeWebProtocolAdmission {
+  pricedAssistantModels: readonly string[];
+  recapScore: { upload: unknown; asset: unknown };
+  recapVideo: { part: unknown; write: unknown; recover: unknown; result: unknown };
   kind: typeof HOSTED_RUNTIME_WEB_PROTOCOL_ADMISSION_KIND;
   schemaVersion: typeof HOSTED_RUNTIME_WEB_PROTOCOL_ADMISSION_VERSION;
   nonce: string;
@@ -3883,6 +3473,8 @@ export const HOSTED_CANONICAL_WRITE_RECEIPT_REDACTED_STATUS_KEYS = [
 ] as const;
 
 export type HostedRuntimeRedactedScalar = boolean | null | number | string;
+/** Snapshot-bound settlement evidence, produced only by the trusted full outbox scan. */
+export const HOSTED_OUTBOX_QUIESCENT_SNAPSHOT_STATUS_KEY = "hostedOutboxQuiescentSnapshotId";
 export type HostedRuntimeRedactedObject = Record<string, HostedRuntimeRedactedScalar>;
 export type HostedRuntimeRedactedValue =
   | HostedRuntimeRedactedScalar
@@ -4069,7 +3661,7 @@ function readHostedRuntimeRetryableMailboxBlockedCount(value: unknown): bigint {
   if (typeof rawCount === "string" && /^[0-9]+$/u.test(rawCount)) {
     return BigInt(rawCount);
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime retryable mailbox blocked count must be a non-negative integer.",
   );
 }

@@ -51,6 +51,19 @@
           "maxAge": 2678400
         }
       }
+    },
+    {
+      "id": "delete-hosted-clinical-batches-after-8d",
+      "enabled": true,
+      "conditions": {
+        "prefix": "hosted-clinical/batches/"
+      },
+      "deleteObjectsTransition": {
+        "condition": {
+          "type": "Age",
+          "maxAge": 691200
+        }
+      }
     }
   ]
 }

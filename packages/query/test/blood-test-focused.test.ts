@@ -1,3 +1,5 @@
+import { readFreshQueryProjectionSections } from "../src/projection/freshness.ts";
+import { currentQueryProjectionLocation } from "../src/projection/schema.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -6,10 +8,10 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, test, vi } from "vitest";
 import * as core from "@murphai/core";
-import { QUERY_DB_RELATIVE_PATH } from "@murphai/runtime-state/node";
+import { QUERY_PROJECTION_SECTION_RELATIVE_PATHS } from "@murphai/runtime-state/node";
 import { timeCliDispatch, withCliTiming } from "@murphai/runtime-state/node/cli-timing";
 import type { CliTiming } from "@murphai/runtime-state/cli-timing";
-import { getQueryProjectionStatus, listBloodTests, listCanonicalEntities, showBloodTest } from "../src/index.ts";
+import { getQueryProjectionStatus, listBloodTests, listCanonicalEntities, listDiagnosticTests, showBloodTest, showDiagnosticTest } from "../src/index.ts";
 import * as source from "../src/vault-source.ts";
 
 const roots: string[] = [];
@@ -44,7 +46,7 @@ async function measuredList(root: string, options: Parameters<typeof listBloodTe
   return value;
 }
 
-test("blood lists classify/filter before limit, preserve aliases, dates, ordering and full global parity", async () => {
+test("blood lists classify/filter before limit, preserve aliases, dates, ordering and stored entity parity", async () => {
   const { root, rows } = await fixture();
   const options = [{}, { text: "TARGET", limit: 1 }, { from: "2026-03-04", to: "2026-03-04" },
     { text: "target", status: "mixed", limit: 1 }, { text: "missing" }, { limit: 0 }];
@@ -57,10 +59,12 @@ test("blood lists classify/filter before limit, preserve aliases, dates, orderin
   assert.equal((await showBloodTest(root, "synthetic-alias"))?.id, "evt_target_b");
   assert.equal((await getQueryProjectionStatus(root)).exists, false);
   await listCanonicalEntities(root, { limit: null });
-  assert.equal((await getQueryProjectionStatus(root)).fresh, true);
-  let database = await readFile(path.join(root, QUERY_DB_RELATIVE_PATH));
+  assert.deepEqual([...await readFreshQueryProjectionSections(
+    currentQueryProjectionLocation(root), await source.listCanonicalSourceManifest(root),
+  )], ["entities"]);
+  let database = await readFile(path.join(root, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities));
   assert.deepEqual(await Promise.all(options.map(selection => measuredList(root, selection))), cold);
-  assert.deepEqual(await readFile(path.join(root, QUERY_DB_RELATIVE_PATH)), database);
+  assert.deepEqual(await readFile(path.join(root, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities)), database);
   for (const revision of [2, 3]) {
     await core.withCanonicalWriteLock(root, () => appendFile(path.join(root, shard), JSON.stringify({ ...rows[3],
       title: "Corrected target", occurredAt: "2026-03-07T08:00:00Z",
@@ -69,15 +73,30 @@ test("blood lists classify/filter before limit, preserve aliases, dates, orderin
     const corrected = await measuredList(root);
     assert.equal(corrected.some(row => row.id === "evt_target_a"), revision === 2);
     if (revision === 2) assert.equal(corrected[0]?.title, "Corrected target");
-    assert.deepEqual(await readFile(path.join(root, QUERY_DB_RELATIVE_PATH)), database);
+    assert.deepEqual(await readFile(path.join(root, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities)), database);
     assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-    // Explicit global work is still required, not silently certified by the list.
+    // Explicit entity publication is still required, not silently certified by the list.
     await listCanonicalEntities(root, { limit: null });
-    assert.equal((await getQueryProjectionStatus(root)).fresh, true);
+    assert.deepEqual([...await readFreshQueryProjectionSections(
+      currentQueryProjectionLocation(root), await source.listCanonicalSourceManifest(root),
+    )], ["entities"]);
     assert.equal(JSON.stringify(await measuredList(root)), JSON.stringify(corrected));
-    // Compare the next stale read against this last committed global generation.
-    database = await readFile(path.join(root, QUERY_DB_RELATIVE_PATH));
+    // Compare the next stale read against this last committed entity generation.
+    database = await readFile(path.join(root, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities));
   }
+});
+
+test("diagnostic lists read every test event with the blood-test filters, ordering and lookup", async () => {
+  const { root } = await fixture();
+  const all = await listDiagnosticTests(root);
+  assert.deepEqual(all.map(row => row.id), ["evt_urine", "evt_other_blood", "evt_target_a", "evt_target_b", "evt_older"]);
+  assert.ok(all.every(row => row.kind === "test"));
+  assert.deepEqual((await listDiagnosticTests(root, { text: "urine" })).map(row => row.id), ["evt_urine"]);
+  assert.deepEqual((await listDiagnosticTests(root, { from: "2026-03-05", limit: 1 })).map(row => row.id), ["evt_urine"]);
+  assert.equal((await showDiagnosticTest(root, "evt_urine"))?.specimenType, "urine");
+  assert.equal((await showDiagnosticTest(root, "synthetic-alias"))?.id, "evt_target_b");
+  assert.equal(await showBloodTest(root, "evt_urine"), null);
+  assert.equal((await listBloodTests(root, { text: "urine" })).length, 0);
 });
 
 test("blood lists isolate unrelated families but reject malformed selected events without publication", async () => {
@@ -93,7 +112,7 @@ test("blood lists isolate unrelated families but reject malformed selected event
   } });
   assert.equal((await getQueryProjectionStatus(root)).exists, false);
   await rm(unrelated); await listCanonicalEntities(root);
-  const before = await readFile(path.join(root, QUERY_DB_RELATIVE_PATH));
+  const before = await readFile(path.join(root, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities));
   await core.withCanonicalWriteLock(root, () => appendFile(path.join(root, shard), "{malformed synthetic event\n"));
   const error = await source.readCanonicalEntityFamilySource(root, "event").then(() => null, (error: unknown) => error);
   assert.ok(error instanceof Error);
@@ -102,7 +121,7 @@ test("blood lists isolate unrelated families but reject malformed selected event
       assert.ok(actual instanceof Error); assert.equal(actual.constructor, error.constructor); assert.equal(actual.message, error.message); return true;
     });
   }
-  assert.deepEqual(await readFile(path.join(root, QUERY_DB_RELATIVE_PATH)), before);
+  assert.deepEqual(await readFile(path.join(root, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities)), before);
 });
 
 test("a blood reader captures the locked event generation and remains reentrant with a queued reader", async () => {
@@ -138,5 +157,7 @@ test("empty blood history stays empty without creating a global projection", asy
   assert.equal((await getQueryProjectionStatus(root)).exists, false);
   await listCanonicalEntities(root);
   assert.deepEqual(await measuredList(root), []);
-  assert.equal((await getQueryProjectionStatus(root)).fresh, true);
+  assert.deepEqual([...await readFreshQueryProjectionSections(
+    currentQueryProjectionLocation(root), await source.listCanonicalSourceManifest(root),
+  )], ["entities"]);
 });

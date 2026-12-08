@@ -1,10 +1,11 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { z } from 'incur'
 
 import {
   groupChallengeScoreInputSchema,
   groupChallengeScoreResultSchema,
   scoreGroupChallenge,
-} from '@murphai/assistant-engine'
+} from '@murphai/assistant-engine/group-challenge-scorecard'
 import {
   emptyArgsSchema,
 } from '@murphai/operator-config/command-helpers'
@@ -12,7 +13,7 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   inputFileOptionSchema,
   loadJsonInputObject,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/json-input'
 import { publicValidationIssue } from './public-validation-issue.js'
 
 export const knowledgeChallengeScoreCommandDescription =
@@ -60,7 +61,7 @@ export function createKnowledgeChallengeScoreCommandDefinition() {
       try {
         return scoreGroupChallenge(parsed.data)
       } catch (error) {
-        if (!(error instanceof TypeError)) {
+        if (!(error instanceof ContractValidationError) && !(error instanceof TypeError)) {
           throw error
         }
         throw new VaultCliError(

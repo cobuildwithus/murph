@@ -110,7 +110,7 @@ finds a legacy row only after acquiring the phone lock.
    pnpm release:production:migrate && pnpm build
    ```
 
-   On main-branch Vercel production deploys, `release:production:migrate` runs Prisma migrations, regenerates the hosted web Prisma client, then runs `pnpm --dir apps/web linq:sync-lines -- --skip-provider-inventory`. The new migration only adds nullable `hosted_thread_route.account_lookup_key` plus its query index, so a successful predeploy migration remains compatible with the previously deployed application if a later build step fails. Do not drop `hosted_linq_line.active_member_limit` in this rollout.
+   On main-branch Vercel production deploys, `release:production:migrate` runs Prisma migrations, regenerates the hosted web Prisma client, then runs `pnpm --dir apps/web linq:sync-lines -- --skip-provider-inventory`. The new migration only adds nullable `hosted_thread_route.account_lookup_key` plus its query index, so a successful predeploy migration remains compatible with the previously deployed application if a later build step fails. The separate postdeploy contract migration owns the `hosted_linq_line.active_member_limit` drop.
 
    The guarded line sync backfills current env-configured lines and verifies at least one configured assignable DB line exists before DB-backed assignment code serves traffic. Provider inventory sync stays on the explicit operator/contact-card path so production deploys do not depend on the Linq inventory API.
 
@@ -178,14 +178,10 @@ Current application code no longer parses
 Weighted planning and the separate proactive new-conversation quota retain their
 existing owners and behavior.
 
-The postdeploy contract migration
-`20260910180000_drop_linq_active_member_limit` drops the retired nullable
-`hosted_linq_line.active_member_limit` column. Keep this migration out of `main`
-until every gate below is satisfied: merging it admits automatic execution by
-`hosted-web-contract-migrations.yml` after the replacement deployment. The
-preceding code release retains the column for older Web builds and operator
-scripts, including Prisma whole-row upserts that select the field implicitly.
-The pre-merge gates are all of the following:
+The [Linq contract migration](../apps/web/prisma/contract-migrations/20260910180000_drop_linq_active_member_limit/migration.sql)
+drops the retired nullable `hosted_linq_line.active_member_limit` column.
+The postdeploy workflow discovers this SQL under `contract-migrations/`.
+Applying it in an environment requires all of the following:
 
 1. The replacement Web build and Prisma client are deployed, and the production
    alias is proven before and after the configured prior-function drain.
@@ -199,10 +195,9 @@ The pre-merge gates are all of the following:
 
 The automatic contract lane proves deployment provenance and HTTP drain; it
 does not attest operator CLI completion, prevent an old checkout from being
-run, or settle a deployment-pinned Workflow. Establish those separate gates
-before admitting this migration to `main`; a draft PR is not deployment proof.
-After the lane applies it, verify the column is absent and ordinary configured
-sync, provider inventory, and weighted/sticky routing succeed.
+run, or settle a deployment-pinned Workflow. Verify those gates separately.
+Check the environment's contract migration record and schema for the drop,
+then verify configured sync, provider inventory, and weighted/sticky routing.
 
 Before the physical drop, the code release can be reverted while retaining the
 column. After the drop, recovery is a forward deployment of the replacement or

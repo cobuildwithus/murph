@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  hostedAppleClinicalObjectKey,
   hostedBundleUserPrefix,
   hostedMediaObjectKey,
   hostedGameMediaObjectKey,
@@ -52,6 +53,18 @@ describe("hosted runner user data cleanup", () => {
     expect(bucket.objects.has(coldKey)).toBe(false);
     expect(bucket.objects.has(otherKey)).toBe(true);
     expect(read).not.toHaveBeenCalledWith(coldKey);
+  });
+
+  it("erases clinical stages only in the deleted member namespace", async () => {
+    const bucket = new ListableMemoryEncryptedR2Bucket();
+    const stage = "b".repeat(32);
+    const own = hostedAppleClinicalObjectKey(USER_ID, stage);
+    const other = hostedAppleClinicalObjectKey("unrelated-member", stage);
+    await bucket.put(own, "ciphertext");
+    await bucket.put(other, "ciphertext");
+    await deleteHostedUserR2DataBeforeStateDeletion({ bucket, userId: USER_ID });
+    expect(await bucket.get(own)).toBeNull();
+    expect(await bucket.get(other)).not.toBeNull();
   });
 
   it("deletes staged meal photos during user erasure", async () => {

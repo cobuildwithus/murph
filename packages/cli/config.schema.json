@@ -1042,6 +1042,10 @@
                           "type": "string",
                           "minLength": 1,
                           "maxLength": 128
+                        },
+                        "raw": {
+                          "description": "Also include the exact stored Markdown, including YAML frontmatter, in automation.markdown.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -1216,8 +1220,13 @@
                   }
                 },
                 "compact": {
+                  "default": true,
+                  "description": "Omit duplicate raw JSON stdout and injected default flags after successful parsing. Enabled by default.",
+                  "type": "boolean"
+                },
+                "includeStdout": {
                   "default": false,
-                  "description": "Replace duplicate raw JSON output with an empty stdout string after successful parsing.",
+                  "description": "Include duplicate raw child stdout and injected default flags in batch results.",
                   "type": "boolean"
                 },
                 "stopOnError": {
@@ -1718,6 +1727,64 @@
                         "input": {
                           "type": "string",
                           "description": "Structured JSON payload in @file.json form or - for stdin."
+                        }
+                      }
+                    }
+                  }
+                },
+                "show": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "options": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "requestId": {
+                          "description": "Optional caller-supplied request id for audit correlation.",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      }
+                    }
+                  }
+                },
+                "list": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "options": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "requestId": {
+                          "description": "Optional caller-supplied request id for audit correlation.",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "from": {
+                          "description": "Optional inclusive lower date bound in YYYY-MM-DD form.",
+                          "type": "string",
+                          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                        },
+                        "to": {
+                          "description": "Optional inclusive upper date bound in YYYY-MM-DD form.",
+                          "type": "string",
+                          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                        },
+                        "text": {
+                          "description": "Optional case-insensitive text filter across test labels and result rows.",
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "limit": {
+                          "default": 10,
+                          "description": "Maximum number of results to return, from 1 to 200.",
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 200
                         }
                       }
                     }
@@ -2349,6 +2416,10 @@
                           "type": "string",
                           "minLength": 1,
                           "maxLength": 128
+                        },
+                        "raw": {
+                          "description": "Also include the exact stored Markdown, including YAML frontmatter, in scheduledLog.markdown.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -3762,6 +3833,10 @@
                         "compact": {
                           "description": "Return only document existence plus each record's id, section, and text.",
                           "type": "boolean"
+                        },
+                        "full": {
+                          "description": "Include raw document.markdown, sourcePath, and sourceLine storage metadata.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -3776,7 +3851,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "compact": {
-                          "description": "Return the mutation outcome and exact affected record without the full memory document.",
+                          "description": "Accepted for compatibility; memory writes are already compact.",
+                          "type": "boolean"
+                        },
+                        "full": {
+                          "description": "Also return the full memory document and the affected record's storage metadata.",
                           "type": "boolean"
                         }
                       }
@@ -3792,7 +3871,7 @@
                       "additionalProperties": false,
                       "properties": {
                         "compact": {
-                          "description": "Return the mutation outcome and exact affected record without the full memory document.",
+                          "description": "Accepted for compatibility; memory writes are already compact.",
                           "type": "boolean"
                         },
                         "birthYear": {
@@ -3841,7 +3920,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "compact": {
-                          "description": "Return the mutation outcome and exact affected record without the full memory document.",
+                          "description": "Accepted for compatibility; memory writes are already compact.",
+                          "type": "boolean"
+                        },
+                        "full": {
+                          "description": "Also return the full memory document and the affected record's storage metadata.",
                           "type": "boolean"
                         },
                         "section": {
@@ -3867,7 +3950,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "compact": {
-                          "description": "Return the mutation outcome and exact affected record without the full memory document.",
+                          "description": "Accepted for compatibility; memory writes are already compact.",
+                          "type": "boolean"
+                        },
+                        "full": {
+                          "description": "Also return the full memory document and the affected record's storage metadata.",
                           "type": "boolean"
                         },
                         "section": {
@@ -3893,7 +3980,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "compact": {
-                          "description": "Return the mutation outcome and exact affected record without the full memory document.",
+                          "description": "Accepted for compatibility; memory writes are already compact.",
+                          "type": "boolean"
+                        },
+                        "full": {
+                          "description": "Also return the full memory document and the affected record's storage metadata.",
                           "type": "boolean"
                         }
                       }
@@ -4463,6 +4554,11 @@
                           "description": "Optional inclusive upper date bound in YYYY-MM-DD form.",
                           "type": "string",
                           "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                        },
+                        "includeEmpty": {
+                          "default": false,
+                          "description": "Include nutrients with zero contributing meals (null totals).",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -5538,7 +5634,7 @@
                           "maxLength": 240
                         },
                         "duration": {
-                          "description": "Typed duration in minutes. Required unless an applicable saved default or workout timestamps supply it.",
+                          "description": "Duration in minutes, when known. An applicable saved default or workout timestamps can supply it.",
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 1440
@@ -5952,7 +6048,7 @@
                           "description": "Required for event-backed edits when occurredAt or timeZone changes and dayKey is not patched directly. `keep` preserves the saved dayKey; `recompute` drops it so core recalculates from the explicit event timeZone."
                         },
                         "duration": {
-                          "description": "Replace duration in minutes.",
+                          "description": "Replace duration in minutes; nested workout timestamps are independent. When correcting a manually logged elapsed duration with a previously calculated end time, also pass --workout-ended-at from its saved start plus the corrected duration. Preserve independently measured or paused-session timing.",
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 1440
@@ -9389,10 +9485,10 @@
                                   "description": "Symptom name, such as headache or nausea."
                                 },
                                 "severity": {
+                                  "description": "Optional symptom severity on a 0-10 scale.",
                                   "type": "integer",
                                   "minimum": 0,
-                                  "maximum": 10,
-                                  "description": "Symptom severity on a 0-10 scale."
+                                  "maximum": 10
                                 },
                                 "bodyRegion": {
                                   "description": "Optional affected body region.",
@@ -9591,14 +9687,14 @@
                                   "description": "Medication name, such as metformin."
                                 },
                                 "dose": {
+                                  "description": "Medication dose amount. Provide --dose and --unit together when known.",
                                   "type": "number",
-                                  "minimum": 0,
-                                  "description": "Medication dose amount."
+                                  "minimum": 0
                                 },
                                 "unit": {
+                                  "description": "Medication dose unit. Provide --unit with --dose.",
                                   "type": "string",
-                                  "pattern": "^[A-Za-z0-9._/%-]+$",
-                                  "description": "Compact unit such as mg, bpm, ms, count, or %."
+                                  "pattern": "^[A-Za-z0-9._/%-]+$"
                                 },
                                 "occurredAt": {
                                   "description": "Optional occurrence timestamp in ISO 8601 form or YYYY-MM-DD form.",
@@ -9692,14 +9788,14 @@
                                   "description": "Supplement name, such as magnesium glycinate."
                                 },
                                 "dose": {
+                                  "description": "Supplement dose amount. Provide --dose and --unit together when known.",
                                   "type": "number",
-                                  "minimum": 0,
-                                  "description": "Supplement dose amount."
+                                  "minimum": 0
                                 },
                                 "unit": {
+                                  "description": "Supplement dose unit. Provide --unit with --dose.",
                                   "type": "string",
-                                  "pattern": "^[A-Za-z0-9._/%-]+$",
-                                  "description": "Compact unit such as mg, bpm, ms, count, or %."
+                                  "pattern": "^[A-Za-z0-9._/%-]+$"
                                 },
                                 "occurredAt": {
                                   "description": "Optional occurrence timestamp in ISO 8601 form or YYYY-MM-DD form.",
@@ -9970,11 +10066,6 @@
                           "minLength": 1,
                           "maxLength": 128
                         },
-                        "preset": {
-                          "description": "Optional preset id that supplies stream, delimiter, and column defaults.",
-                          "type": "string",
-                          "minLength": 1
-                        },
                         "stream": {
                           "description": "Optional stream identifier. Recognized aliases such as SpO2 are accepted, and the importer can infer the stream from recognizable CSV headers when unambiguous.",
                           "type": "string",
@@ -9991,7 +10082,7 @@
                           "minLength": 1
                         },
                         "unit": {
-                          "description": "Optional unit override. When omitted, the importer will use the preset unit or a stream-specific default.",
+                          "description": "Optional unit override. When omitted, the importer will use a stream-specific default.",
                           "type": "string",
                           "minLength": 1
                         },
@@ -10039,11 +10130,6 @@
                                   "type": "string",
                                   "minLength": 1,
                                   "maxLength": 128
-                                },
-                                "preset": {
-                                  "description": "Optional preset id that supplies stream, delimiter, and column defaults.",
-                                  "type": "string",
-                                  "minLength": 1
                                 },
                                 "stream": {
                                   "description": "Optional stream identifier. Recognized aliases such as SpO2 are accepted.",
@@ -10093,7 +10179,7 @@
                                   "enum": [
                                     "oxygen-night"
                                   ],
-                                  "description": "Optional summary preset. oxygen-night adds SpO2 thresholds and a cautious oxygen-trace screen."
+                                  "description": "Optional summary preset. oxygen-night adds numerical SpO2 thresholds."
                                 },
                                 "thresholdBelow": {
                                   "description": "Threshold burden to compute as value-below-N. Repeat --threshold-below for multiple thresholds.",
@@ -10124,11 +10210,6 @@
                                   "type": "string",
                                   "minLength": 1,
                                   "maxLength": 128
-                                },
-                                "preset": {
-                                  "description": "Optional preset id that supplies stream, delimiter, and column defaults.",
-                                  "type": "string",
-                                  "minLength": 1
                                 },
                                 "stream": {
                                   "description": "Optional stream identifier. Recognized aliases such as SpO2 are accepted.",
@@ -10238,7 +10319,7 @@
                           "enum": [
                             "oxygen-night"
                           ],
-                          "description": "Optional summary preset. oxygen-night adds SpO2 thresholds and a cautious oxygen-trace screen."
+                          "description": "Optional summary preset. oxygen-night adds numerical SpO2 thresholds."
                         },
                         "thresholdBelow": {
                           "description": "Threshold burden to compute as value-below-N. Repeat --threshold-below for multiple thresholds.",
@@ -10677,8 +10758,7 @@
                                   }
                                 },
                                 "limit": {
-                                  "default": 3,
-                                  "description": "Maximum number of daily summaries to return. Defaults to 3.",
+                                  "description": "Maximum number of daily summaries to return. Defaults to the whole --date/--from/--to range up to 14 days, or the newest 3 without a date filter. A cut result sets `truncated` and `remaining`.",
                                   "type": "integer",
                                   "exclusiveMinimum": 0,
                                   "maximum": 200
@@ -10788,8 +10868,7 @@
                                   }
                                 },
                                 "limit": {
-                                  "default": 3,
-                                  "description": "Maximum number of daily summaries to return. Defaults to 3.",
+                                  "description": "Maximum number of daily summaries to return. Defaults to the whole --date/--from/--to range up to 14 days, or the newest 3 without a date filter. A cut result sets `truncated` and `remaining`.",
                                   "type": "integer",
                                   "exclusiveMinimum": 0,
                                   "maximum": 200
@@ -10857,8 +10936,7 @@
                                   }
                                 },
                                 "limit": {
-                                  "default": 3,
-                                  "description": "Maximum number of daily summaries to return. Defaults to 3.",
+                                  "description": "Maximum number of daily summaries to return. Defaults to the whole --date/--from/--to range up to 14 days, or the newest 3 without a date filter. A cut result sets `truncated` and `remaining`.",
                                   "type": "integer",
                                   "exclusiveMinimum": 0,
                                   "maximum": 200
@@ -10916,8 +10994,7 @@
                                   }
                                 },
                                 "limit": {
-                                  "default": 3,
-                                  "description": "Maximum number of daily summaries to return. Defaults to 3.",
+                                  "description": "Maximum number of daily summaries to return. Defaults to the whole --date/--from/--to range up to 14 days, or the newest 3 without a date filter. A cut result sets `truncated` and `remaining`.",
                                   "type": "integer",
                                   "exclusiveMinimum": 0,
                                   "maximum": 200
@@ -10975,8 +11052,7 @@
                                   }
                                 },
                                 "limit": {
-                                  "default": 3,
-                                  "description": "Maximum number of daily summaries to return. Defaults to 3.",
+                                  "description": "Maximum number of daily summaries to return. Defaults to the whole --date/--from/--to range up to 14 days, or the newest 3 without a date filter. A cut result sets `truncated` and `remaining`.",
                                   "type": "integer",
                                   "exclusiveMinimum": 0,
                                   "maximum": 200
@@ -13164,6 +13240,24 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "medical-summary": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "options": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "requestId": {
+                          "description": "Optional caller-supplied request id for audit correlation.",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      }
+                    }
+                  }
+                },
                 "pack": {
                   "type": "object",
                   "additionalProperties": false,
@@ -15140,6 +15234,11 @@
                             "completed",
                             "stopped"
                           ]
+                        },
+                        "includeDetails": {
+                          "default": false,
+                          "description": "Include every typed field without truncating list summaries.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -15172,10 +15271,14 @@
                       "additionalProperties": false,
                       "properties": {
                         "limit": {
-                          "description": "Maximum label matches to return. Defaults to 5.",
+                          "description": "Maximum label matches to return. Defaults to 2.",
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 50
+                        },
+                        "fullLabel": {
+                          "description": "Return the complete source label and raw contaminant observations instead of the compact projection.",
+                          "type": "boolean"
                         },
                         "includeOffMarket": {
                           "description": "Include labels marked off-market.",
@@ -15205,10 +15308,14 @@
                           "description": "Supplement product, brand, or ingredient search text. Repeat --query for multiple values."
                         },
                         "limit": {
-                          "description": "Maximum label matches to return per query. Defaults to 5.",
+                          "description": "Maximum label matches to return per query. Defaults to 1.",
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 50
+                        },
+                        "fullLabel": {
+                          "description": "Return complete source labels and raw contaminant observations instead of compact projections.",
+                          "type": "boolean"
                         },
                         "includeOffMarket": {
                           "description": "Include labels marked off-market.",
@@ -15488,6 +15595,16 @@
                           "minLength": 1,
                           "maxLength": 128
                         },
+                        "kind": {
+                          "description": "Optional regimen kind, such as medication or habit.",
+                          "type": "string",
+                          "enum": [
+                            "medication",
+                            "supplement",
+                            "therapy",
+                            "habit"
+                          ]
+                        },
                         "status": {
                           "description": "Optional regimen status to filter by.",
                           "type": "string",
@@ -15734,6 +15851,24 @@
                           "type": "string",
                           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                           "description": "Calendar date in YYYY-MM-DD form."
+                        }
+                      }
+                    }
+                  }
+                },
+                "delete": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "options": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "requestId": {
+                          "description": "Optional caller-supplied request id for audit correlation.",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
                         }
                       }
                     }

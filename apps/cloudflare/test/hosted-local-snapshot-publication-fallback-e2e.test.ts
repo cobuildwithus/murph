@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -33,6 +33,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -51,7 +52,7 @@ const firstReplyText = "The rejected publication probe completed.";
 const secondReplyText = "The prior workspace snapshot restored cleanly.";
 const linqApiToken = "linq-local-test-token";
 const linqWebhookSecret = "linq-local-snapshot-publication-fallback-secret";
-const assistantModel = "gpt-6.1-sol";
+const assistantModel = "gpt-6.2-sol";
 const vaultRelativePath = `bank/hosted-e2e/snapshot-publication-${runId}.md`;
 const baselineMarker = `snapshot-publication-baseline-${runId}`;
 const baselineFileContents = [
@@ -622,21 +623,12 @@ function createBrowserVaultReplicaRef(
   };
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body: rawBody,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": `sha256=${signature}`,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
 }
 

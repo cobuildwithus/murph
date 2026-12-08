@@ -3,7 +3,7 @@ import { HostedBillingStatus } from "@prisma/client";
 import type { AssistantUsageRecord } from "@murphai/hosted-execution/assistant-usage";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createPrismaClient } from "@/src/lib/prisma";
-import { readHostedAiUsageGate, reconcileHostedAiUsageAllowancePeriodForMemberTx, resolveHostedAiUsageGate, settleHostedAiUsageForAllowanceTx } from "@/src/lib/hosted-execution/usage-allowance";
+import { readHostedAiUsageGate, reconcileHostedAiUsageGateForBillingModeChangeTx, resolveHostedAiUsageGate, settleHostedAiUsageForAllowanceTx } from "@/src/lib/hosted-execution/usage-allowance";
 import { recordHostedAiUsageRecords, recordHostedAiUsageRecordsAndSendLimitNotices } from "@/src/lib/hosted-execution/usage";
 import { appendHostedUsageCreditGrantTx, lockHostedUsageCreditBeneficiaryTx } from "@/src/lib/hosted-execution/usage-credits";
 import { readHostedRuntimeAiAccessDecision, readHostedRuntimeAiAllowedMemberIds, readStrictHostedPersonAccess } from "@/src/lib/hosted-onboarding/member-access";
@@ -71,7 +71,7 @@ describe.skipIf(!enabled)("lapsed personal credit on PostgreSQL", () => {
       inputTokens: 1_000_000, memberId, occurredAt: now.toISOString(), outputTokens: 0, provider: "openai", providerName: "OpenAI",
       providerRequestId: usageId, providerRequestOutcome: "succeeded", providerRequestOrdinal: 0,
       rawUsageJson: null, rawUsageJsonHash: null, reasoningTokens: 0, reportingUserId: null,
-      requestedModel: "gpt-5.6-luna", routeId: null, schema: "murph.assistant-usage.v1", servedModel: "gpt-5.6-luna",
+      requestedModel: "gpt-6-luna", routeId: null, schema: "murph.assistant-usage.v1", servedModel: "gpt-6-luna",
       sessionId: usageId, surface: "hosted-web", tokenPricingBasis: "standard", totalTokens: 1_000_000,
       triggerKind: "message", turnId, turnProfileJson: null, usageId,
       usageExtractionSourcePath: "openai.responses.usage", usageExtractionVersion: "openai-responses-v1" };
@@ -94,7 +94,7 @@ describe.skipIf(!enabled)("lapsed personal credit on PostgreSQL", () => {
     const member = await prisma.hostedMember.findUniqueOrThrow({ where: { id: memberId } });
     expect(member.usageCreditBalanceUsdMicros).toBe(1_000_000n - settled.allowanceCostUsdMicros!);
     expect(member.billingStatus).toBe(status);
-    await prisma.$transaction(tx => reconcileHostedAiUsageAllowancePeriodForMemberTx({ memberId, now, tx }));
+    await prisma.$transaction(tx => reconcileHostedAiUsageGateForBillingModeChangeTx({ memberId, now, tx }));
     expect(await prisma.hostedAiUsagePeriod.findMany({ where: { memberId }, select: { limitUsdMicros: true } })).toEqual([{ limitUsdMicros: 0n }]);
     expect(await prisma.hostedUsageCreditEntry.count({ where: { beneficiaryMemberId: memberId, kind: "starter_grant" } })).toBe(1);
     expect(await prisma.hostedMemberBillingRef.findUniqueOrThrow({ where: { memberId } })).toMatchObject({ currentBillingPlanCode: "launch_max_monthly", currentPeriodEnd: periodEnd });

@@ -1,23 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const m = vi.hoisted(() => ({
-  consumed: vi.fn(),
+  bothCurrent: vi.fn(), consumed: vi.fn(), threadRoute: vi.fn(),
   entries: vi.fn(), reports: vi.fn(), witness: vi.fn(), groupAuthority: vi.fn(), lock: vi.fn(), wake: vi.fn(), challengeCase: vi.fn(), challengeInstructions: vi.fn(), currentChange: vi.fn(),
-  event: vi.fn(), receipts: vi.fn(), frozen: vi.fn(), recover: vi.fn(), receiptUpdate: vi.fn(), game: vi.fn(), current: vi.fn(), bind: vi.fn(),
+  event: vi.fn(), cancelledEvent: vi.fn(), receipts: vi.fn(), frozen: vi.fn(), recover: vi.fn(), receiptUpdate: vi.fn(), game: vi.fn(), current: vi.fn(), bind: vi.fn(),
   state: vi.fn(), rematchNotice: vi.fn(), identity: vi.fn(), discover: vi.fn(), exact: vi.fn(), bootstrap: vi.fn(), proposal: vi.fn(),
   destination: vi.fn(), mailbox: vi.fn(), prepare: vi.fn(), append: vi.fn(), signal: vi.fn(), route: vi.fn(),
-  missedBatch: vi.fn(), reserveMissed: vi.fn(), recapMaterial: vi.fn(), recapMessages: vi.fn(), transcript: vi.fn(), room: vi.fn(),
+  sameRoom: vi.fn(), reminders: vi.fn(), missedBatch: vi.fn(), reserveMissed: vi.fn(), recapMaterial: vi.fn(), recapMessages: vi.fn(), transcript: vi.fn(), room: vi.fn(),
 }));
 vi.mock("../src/lib/prisma", () => {
-  const db = { $queryRaw: m.lock, gameEvent: { findUnique: m.event, createMany: m.witness }, gameEntry: { findMany: m.entries }, gameReport: { findMany: m.reports }, hostedThreadRoute: { findFirst: async () => ({ containerMemberId: "room" }) }, hostedLinqDelivery: { findMany: (input: { where: { payloadSchema?: string } }) => input.where.payloadSchema ? m.frozen(input) : m.receipts(input), updateMany: m.receiptUpdate }, game: { findUnique: m.game, findUniqueOrThrow: m.game, findFirst: m.current, updateMany: m.bind } };
+  const db = { $queryRaw: m.lock, gameEvent: { findUnique: m.event, findFirst: m.cancelledEvent, createMany: m.witness }, gameEntry: { findMany: m.entries }, gameReport: { findMany: m.reports }, hostedThreadRoute: { findFirst: m.threadRoute }, hostedLinqDelivery: { findMany: (input: { where: { payloadSchema?: string } }) => input.where.payloadSchema ? m.frozen(input) : m.receipts(input), updateMany: m.receiptUpdate }, game: { findUnique: m.game, findUniqueOrThrow: m.game, findFirst: m.current, findMany: m.sameRoom, updateMany: m.bind } };
   return { getPrisma: () => ({ ...db, $transaction: async (fn: (tx: typeof db) => unknown) => fn(db) }) };
 });
-vi.mock("../src/lib/game/service", () => ({ readGameChatState: m.state, readGameNoticeRoom: m.room, readGameMissedCheckInBatch: m.missedBatch, readGameRematchNotice: m.rematchNotice,
+vi.mock("../src/lib/game/service", () => ({ isBothWinOfferCurrent: m.bothCurrent, readGameChatState: m.state, readGameNoticeRoom: m.room, readGameMissedCheckInBatch: m.missedBatch, readGameRematchNotice: m.rematchNotice,
   readGameChallengeCase: m.challengeCase, readGameChallengeInstructions: m.challengeInstructions, readCurrentGameChange: m.currentChange,
   readGameRecapMaterial: m.recapMaterial, reserveDueGameMissedDayCheckIns: m.reserveMissed }));
 vi.mock("../src/lib/game/chat-tool", () => ({ readGameRecapChatMessages: m.recapMessages, readGameChatTranscript: m.transcript }));
-vi.mock("../src/lib/game/chat-membership", async original => ({ ...await original<typeof import("../src/lib/game/chat-membership")>(), bindPairGameChat: async (_id: string, _players: string[], candidate: string | null) => candidate, findExistingGameChat: m.discover, requireExactChat: m.exact, readGroupGameChatAuthority: m.groupAuthority, readGroupGameNoticeAuthority: m.groupAuthority }));
+vi.mock("../src/lib/game/reminder-notification", () => ({ sendDueGameReminders: m.reminders }));
+vi.mock("../src/lib/game/chat-membership", async original => ({ ...await original<typeof import("../src/lib/game/chat-membership")>(), bindPairGameChat: async (_id: string, _players: string[], candidate: string | null) => candidate, findExistingGameChat: m.discover, requireExactChat: m.exact, readGameChatAuthority: m.groupAuthority, readGroupGameNoticeAuthority: m.groupAuthority }));
 vi.mock("../src/lib/game/chat-bootstrap", () => ({ prepareGameChatBootstrap: m.bootstrap, reconcileFrozenGameChatBootstrapReceipt: m.recover }));
-vi.mock("../src/lib/game/chat-delivery", () => ({ deliverGameChangeProposal: m.proposal, readGameProposalDeliveryPlayers: async () => ["person-a", "person-b"] }));
+vi.mock("../src/lib/game/chat-delivery", () => ({ deliverGameChangeProposal: m.proposal, readGameProposalDeliveryPlayers: async () => ({ memberIds: ["person-a", "person-b"], contacts: [], resolvedContacts: [], keys: { current: null, candidates: [] }, threadId: "chat" }) }));
 vi.mock("../src/lib/hosted-onboarding/hosted-member-identity-store", () => ({ readHostedMemberIdentity: m.identity }));
 vi.mock("../src/lib/hosted-onboarding/linq-observability-identifiers", () => ({ createHostedLinqDeliveryIdempotencyLookupKey: (key: string) => `hash:${key}` }));
 vi.mock("../src/lib/hosted-onboarding/linq-delivery-store", () => ({ buildHostedLinqDeliveryId: (key: string) => key }));
@@ -38,6 +39,15 @@ const pending = { v: 1, id: "proposal", proposedByMemberId: "person-a", expected
 const receipt = { id: "receipt", status: "awaiting_generation", sourceRef: "game", template: "game_started", attemptedAt: now, createdAt: now, payloadOwnerMemberId: "room", idempotencyKey: "hash:game-started:game" };
 
 describe("durable game chat lifecycle", () => {
+  it("shares the real deadline and abort signal with reminders and drains despite their failure", async () => {
+    const controller = new AbortController();
+    m.reminders.mockRejectedValueOnce(new Error("Synthetic reminder failure"));
+    const start = Date.now();
+    await expect(drainGameChatLifecycle({ now, signal: controller.signal })).resolves.toMatchObject({ attempted: 1 });
+    expect(m.reminders).toHaveBeenCalledExactlyOnceWith(now, { signal: controller.signal, deadlineMs: expect.any(Number) });
+    expect(m.reminders.mock.calls[0]![1].deadlineMs).toBeGreaterThanOrEqual(start + 90_000);
+    expect(m.reserveMissed).toHaveBeenCalledExactlyOnceWith(now);
+  });
   it.each([false, true])("publishes compact group facts only at the prepared revision; edited before append: %s", async edited => {
     const group = { ...game, maxPlayers: 10, audienceKey: "original", status: "invited", terms: { v: 1, versions: [{ n: edited ? 2 : 1, fromDay: 0, schedule: { count: 5 }, stakes: [] }] } };
     m.game.mockResolvedValue(group); m.current.mockResolvedValue(group); m.groupAuthority.mockResolvedValue({ memberIds: players });
@@ -60,8 +70,9 @@ describe("durable game chat lifecycle", () => {
     expect(m.receiptUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "skipped", skipReason: "game_lifecycle_superseded" }) }));
   });
   beforeEach(() => {
-    vi.resetAllMocks();
+    vi.resetAllMocks(); m.threadRoute.mockResolvedValue({ containerMemberId: "room" });
     m.consumed.mockResolvedValue(false);
+    m.groupAuthority.mockResolvedValue({ memberIds: players });
     m.entries.mockResolvedValue([]); m.reports.mockResolvedValue([]); m.witness.mockResolvedValue({ count: 1 });
     m.lock.mockResolvedValue([]);
     m.reserveMissed.mockResolvedValue(0);
@@ -85,6 +96,45 @@ describe("durable game chat lifecycle", () => {
     const [sql, ...values] = m.lock.mock.calls[0] as [string[], ...unknown[]];
     expect(sql.join("?")).toMatch(/DISTINCT ON \(chat\)[\s\S]*source_ref IS NOT NULL[\s\S]*ORDER BY attempted_at, id LIMIT \?$/u);
     expect(values).toEqual([expect.arrayContaining(["game_started", "game_group_missed", "game_challenge"]), now, now, 10]);
+  });
+
+  it.each(["awaiting_generation", "generation_queued"])("both-win publishes or recovers one bound offer: %s", async status => {
+    m.receipts.mockResolvedValue([{ ...receipt, status, template: "game_both_win", idempotencyKey: "hash:game-both-win:game" }]);
+    m.bothCurrent.mockResolvedValue({ row: { startedAt: new Date("2026-01-01T00:00:00.000Z") }, state: { players: players.map(memberId => ({ memberId })),
+      entries: players.map(memberId => ({ memberId, dayIndex: 4, kind: "words", withdrawnAt: null })) } });
+    const seats = players.map((memberId, seat) => ({ memberId, seat, firstName: seat ? "Leo" : "Ava" }));
+    m.state.mockResolvedValue({ games: [{ id: "game", status: "live", lengthDays: 7, players: seats,
+      terms: { tasks: [{ seat: 0, text: "Read" }, { seat: 1, text: "Walk" }], stakes: [{ kind: "prize", item: "Choose lunch" }] } },
+    { id: "earlier", status: "settled", lengthDays: 5, players: seats, terms: { tasks: [], stakes: [{ kind: "dare", item: "Sing" }, { kind: "both_get", item: "Tacos" }] } },
+    { id: "elsewhere", status: "settled", lengthDays: 5, players: seats, terms: { tasks: [], stakes: [{ kind: "prize", item: "Private prize from another chat" }] } },
+    { id: "group", status: "settled", maxPlayers: 10, lengthDays: 5, players: seats, terms: { tasks: [], stakes: [{ kind: "prize", item: "Group prize" }] } }] });
+    // The database says which settled games were this pair's, in this chat.
+    m.sameRoom.mockResolvedValue([{ id: "earlier" }]);
+    m.transcript.mockResolvedValue([{ playerName: "Ava", text: "ramen after this", sentAt: "2026-01-02T00:00:00.000Z" }]);
+    if (status === "generation_queued") m.mailbox.mockResolvedValue({ id: "mailbox", consumedAt: null });
+    await expect(drainGameChatLifecycle({ now })).resolves.toEqual({ attempted: 1, queued: 1, deferred: 0 });
+    if (status === "awaiting_generation") {
+      const notice = m.prepare.mock.calls[0][0].envelope.notification;
+      expect(notice).toMatchObject({ deliveryIdempotencyKey: "game-both-win:game", responsePolicy: { kind: "require_send" }, deliveryDispatchMode: "queue-only" });
+      expect(JSON.parse(notice.instructions.split("\n").at(-1))).toEqual({ players: [{ firstName: "Ava", task: "Read" }, { firstName: "Leo", task: "Walk" }], dayReached: 5, lengthDays: 7,
+        currentPrize: "Choose lunch", earlierPrizes: ["Sing"], transcript: [{ playerName: "Ava", text: "ramen after this" }] });
+      expect(notice.instructions).not.toMatch(/Private prize from another chat|Group prize/u);
+      expect(m.sameRoom).toHaveBeenCalledWith({ where: { id: { in: ["earlier", "elsewhere", "group"] }, status: "settled", maxPlayers: 2, chatContainerMemberId: "room",
+        players: { every: { memberId: { in: players } } } }, select: { id: true } });
+      expect(m.transcript).toHaveBeenCalledWith({ containerMemberId: "room", playerNamesByMemberId: seats.map(({ memberId, firstName }) => ({ memberId, name: firstName })), since: new Date("2026-01-01T00:00:00.000Z") });
+    } else expect(m.prepare).not.toHaveBeenCalled();
+    expect(m.signal).toHaveBeenCalledOnce(); expect(m.discover).not.toHaveBeenCalled(); expect(m.bootstrap).not.toHaveBeenCalled();
+  });
+  it.each(["missed", "finished", "pending", "already_added", "unbound", "cancelled", "settled"])("both-win skips stale generation and recovery without sending: %s", async cause => {
+    for (const status of ["awaiting_generation", "generation_queued"]) {
+      m.receipts.mockResolvedValue([{ ...receipt, status, template: "game_both_win", idempotencyKey: "hash:game-both-win:game" }]);
+      m.bothCurrent.mockResolvedValue(null);
+      m.game.mockResolvedValue({ ...game, chatContainerMemberId: cause === "unbound" ? null : "room", status: cause === "cancelled" ? "void" : cause === "settled" ? "settled" : "live" });
+      await expect(drainGameChatLifecycle({ now })).resolves.toEqual({ attempted: 1, queued: 0, deferred: 1 });
+      expect(m.receiptUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ data: { status: "skipped", skippedAt: now, skipReason: "game_lifecycle_superseded", retryAfterAt: null } }));
+    }
+    expect(m.prepare).not.toHaveBeenCalled(); expect(m.signal).not.toHaveBeenCalled();
+    expect(m.discover).not.toHaveBeenCalled(); expect(m.bootstrap).not.toHaveBeenCalled();
   });
 
   it.each(["awaiting_generation", "generation_queued"])("queues or recovers one bound Prove it notice: %s", async status => {
@@ -130,7 +180,7 @@ describe("durable game chat lifecycle", () => {
     expect(notification).toMatchObject({ deliveryIdempotencyKey: "game-rematch:game", responsePolicy: { kind: "require_send" } });
     expect(notification.instructions).toContain("say yes right here or Shake on it in the Murph app, or ask for changes here or in the app");
     expect(m.rematchNotice).toHaveBeenCalledExactlyOnceWith("game", players);
-    expect(m.exact).toHaveBeenCalledExactlyOnceWith("room", ["+15555550101", "+15555550102"]);
+    expect(m.groupAuthority).toHaveBeenCalledWith(expect.objectContaining({ chatContainerMemberId: "room" }), "room");
     expect(m.current).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "game", status: { in: ["invited"] }, chatContainerMemberId: "room" } }));
     expect(m.discover).not.toHaveBeenCalled(); expect(m.bootstrap).not.toHaveBeenCalled();
   });
@@ -146,6 +196,23 @@ describe("durable game chat lifecycle", () => {
     expect(notification.instructions).toContain("murph.write_recap");
     expect(notification.instructions).toContain("The bounded room transcript.");
     expect(m.discover).not.toHaveBeenCalled(); expect(m.bootstrap).not.toHaveBeenCalled();
+  });
+  it.each([undefined, "synthetic_request"])("asks the runner for the show as a video only with the video flag on; regeneration=%s", async (regenerationId) => {
+    const eventId = `game-recap:game${regenerationId ? `:${regenerationId}` : ""}`;
+    vi.stubEnv("MURPH_GAME_RECAP_SHOW_ENABLED", "true");
+    try {
+      for (const [flag, expected] of [[undefined, { show: true }], ["true", { show: true, video: true }]] as const) {
+        if (flag) vi.stubEnv("MURPH_GAME_RECAP_VIDEO_ENABLED", flag);
+        m.prepare.mockClear();
+        m.game.mockResolvedValue({ ...game, maxPlayers: 2, status: "settled" });
+        m.receipts.mockResolvedValue([{ ...receipt, template: "game_recap", sourceRef: `game${regenerationId ? `:${regenerationId}` : ""}`, idempotencyKey: `hash:${eventId}` }]);
+        await drainGameChatLifecycle({ now });
+        const policy = m.prepare.mock.calls[0][0].envelope.notification.responsePolicy;
+        expect(policy).toEqual({ kind: "require_game_recap", gameId: "game", eventId, pairFingerprint: gamePairLoreFingerprint(players), ...expected });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
   it("queues group recaps with the original-audience key and read-only lore, failing closed without it", async () => {
     const audienceKey = "synthetic-original-audience";
@@ -255,10 +322,20 @@ describe("durable game chat lifecycle", () => {
     expect(notification.instructions).toContain("earlier game invite");
     expect(notification.instructions).toContain("one brief, plain line");
     expect(notification.deliveryIdempotencyKey).toBe("game-cancelled:game");
-    expect(m.exact).toHaveBeenCalledExactlyOnceWith("room", ["+15555550101", "+15555550102"]);
+    expect(m.groupAuthority).toHaveBeenCalledWith(expect.objectContaining({ chatContainerMemberId: "room" }), "room");
     expect(m.current).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "game", status: { in: ["void"] }, chatContainerMemberId: "room" } }));
     expect(m.state).not.toHaveBeenCalled(); expect(m.discover).not.toHaveBeenCalled(); expect(m.bootstrap).not.toHaveBeenCalled();
     expect(m.append).toHaveBeenCalledOnce();
+  });
+  it("announces a game everyone agreed to call off as called off, not as an unstarted invite", async () => {
+    m.game.mockResolvedValue({ ...game, status: "void" });
+    m.cancelledEvent.mockResolvedValue({ payload: { v: 1, calledOff: true, proposalId: "proposal" } });
+    m.receipts.mockResolvedValue([{ ...receipt, template: "game_cancelled" }]);
+    await expect(drainGameChatLifecycle({ now })).resolves.toEqual({ attempted: 1, queued: 1, deferred: 0 });
+    const { instructions } = m.prepare.mock.calls[0][0].envelope.notification;
+    expect(instructions).toContain("Everyone still playing agreed to call off this game early");
+    expect(instructions).not.toMatch(/invite|before it started/u);
+    expect(m.cancelledEvent).toHaveBeenCalledWith({ where: { gameId: "game", type: "cancelled" }, select: { payload: true } });
   });
   it("recovers a cancelled invite wake without a second notice", async () => {
     m.game.mockResolvedValue({ ...game, status: "void" });
@@ -281,7 +358,7 @@ describe("durable game chat lifecycle", () => {
     m.game.mockResolvedValue({ ...game, status: "void" }); m.current.mockResolvedValue(null);
     await expect(deliverGameChatLifecycle("game", "cancelled")).resolves.toBe(false);
     expect(m.append).not.toHaveBeenCalled();
-    m.exact.mockRejectedValue(new Error("Changed roster"));
+    m.groupAuthority.mockRejectedValue(new Error("Changed roster"));
     await expect(deliverGameChatLifecycle("game", "cancelled")).rejects.toThrow("Changed roster");
     expect(m.append).not.toHaveBeenCalled();
   });
@@ -361,7 +438,7 @@ describe("durable game chat lifecycle", () => {
       where: { id: "receipt", source: "game_lifecycle", status: "awaiting_generation", attemptedAt: now, OR: [{ retryAfterAt: null }, { retryAfterAt: { lte: now } }] },
       data: { attemptedAt: now, retryAfterAt: expect.any(Date) },
     });
-    expect(m.exact).toHaveBeenCalledExactlyOnceWith("room", ["+15555550101", "+15555550102"]);
+    expect(m.groupAuthority).toHaveBeenCalledWith(expect.objectContaining({ chatContainerMemberId: "room" }), "room");
     expect(m.append).toHaveBeenCalledOnce();
     expect(m.receiptUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ where: { idempotencyKey: "hash:game-started:game", source: "game_lifecycle", status: "awaiting_generation" }, data: { status: "generation_queued", retryAfterAt: expect.any(Date), payloadOwnerMemberId: "room" } }));
     const notification = m.prepare.mock.calls[0][0].envelope.notification;
@@ -401,6 +478,16 @@ describe("durable game chat lifecycle", () => {
     await expect(drainGameChatLifecycle({ now })).resolves.toEqual({ attempted: 1, queued: 1, deferred: 0 });
     expect(m.signal).toHaveBeenCalledExactlyOnceWith({ expectedUserId: "room", mailboxItemId: "queued" });
     expect(m.prepare).not.toHaveBeenCalled(); expect(m.discover).not.toHaveBeenCalled(); expect(m.bootstrap).not.toHaveBeenCalled();
+  });
+  it.each([2, 10])("reserves route-less recovery for pair bootstrap, maxPlayers: %s", async maxPlayers => {
+    m.receipts.mockResolvedValue([{ ...receipt, status: "generation_queued" }]);
+    m.game.mockResolvedValue({ ...game, maxPlayers });
+    m.mailbox.mockResolvedValue({ id: "queued", consumedAt: null });
+    m.threadRoute.mockResolvedValue(null);
+    m.groupAuthority.mockResolvedValue(null);
+    const result = await drainGameChatLifecycle({ now });
+    expect(result.queued).toBe(maxPlayers === 2 ? 1 : 0);
+    expect(m.signal).toHaveBeenCalledTimes(maxPlayers === 2 ? 1 : 0);
   });
   it("hands consumed work to runtime retry ownership without rewriting provider status", async () => {
     m.receipts.mockResolvedValue([{ ...receipt, status: "generation_queued" }]);
@@ -465,7 +552,7 @@ describe("durable game chat lifecycle", () => {
     const state = await m.state();
     m.state.mockResolvedValue({ games: [{ ...state.games[0], status }] });
     await expect(drainGameChatLifecycle({ now })).resolves.toEqual({ attempted: 1, queued: 1, deferred: 0 });
-    expect(m.exact).toHaveBeenCalledExactlyOnceWith("room", ["+15555550101", "+15555550102"]);
+    expect(m.groupAuthority).toHaveBeenCalledWith(expect.objectContaining({ chatContainerMemberId: "room" }), "room");
     expect(m.append).toHaveBeenCalledOnce();
     expect(m.prepare.mock.calls[0][0].envelope.notification).toMatchObject({
       deliveryIdempotencyKey: "game-change-cancelled:game:proposal", responsePolicy: { kind: "require_send" },

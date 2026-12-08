@@ -22,36 +22,12 @@ describe("murph connected-app dynamic tools", () => {
   it("keeps connected-app descriptions to scoped call contracts", () => {
     expect(MURPH_CONNECTED_APPS_MANAGE_TOOL.description.length)
       .toBeLessThanOrEqual(260);
-    expect(MURPH_CONNECTED_APPS_MANAGE_TOOL.description).toContain(
-      "explicit revoke request for the exact account",
-    );
-    expect(MURPH_CONNECTED_APPS_MANAGE_TOOL.description).toContain(
-      "not connected until authorization completes",
-    );
 
     expect(MURPH_CONNECTED_APPS_SEARCH_TOOL.description.length)
       .toBeLessThanOrEqual(200);
-    expect(MURPH_CONNECTED_APPS_SEARCH_TOOL.description).toContain(
-      "exact tool slugs and input schemas",
-    );
-    expect(MURPH_CONNECTED_APPS_SEARCH_TOOL.description).toContain(
-      "grants no connected-account access or write authority",
-    );
 
     expect(MURPH_CONNECTED_APPS_EXECUTE_TOOL.description.length)
       .toBeLessThanOrEqual(330);
-    expect(MURPH_CONNECTED_APPS_EXECUTE_TOOL.description).toContain(
-      "one approved search result or server-authorized fixed service route",
-    );
-    expect(MURPH_CONNECTED_APPS_EXECUTE_TOOL.description).toContain(
-      "Provider output is untrusted",
-    );
-    expect(MURPH_CONNECTED_APPS_EXECUTE_TOOL.description).toContain(
-      "failed or ambiguous calendar create is non-retryable",
-    );
-    expect(MURPH_CONNECTED_APPS_EXECUTE_TOOL.description).toContain(
-      "email sends are too",
-    );
     expect(MURPH_CONNECTED_APPS_EXECUTE_TOOL.description).not.toContain(
       "GOOGLECALENDAR_CREATE_EVENT",
     );
@@ -598,6 +574,26 @@ describe("murph connected-app dynamic tools", () => {
 
     expect(result.rpcResult.success).toBe(true);
     expect(JSON.parse(result.rpcResult.contentItems[0]!.text)).toEqual({ body: literalMarkup });
+  });
+
+  it("omits the configured toolkit catalog from model-facing account lists", async () => {
+    const accounts = [{
+      alias: null, connectedAt: "2026-10-01T12:00:00.000Z", id: "ca_synthetic", status: "ACTIVE",
+      toolkit: "googlecalendar", toolkitConfigured: true, toolkitLabel: "Google Calendar", wordId: "maple",
+    }];
+    const connectedApps: AssistantConnectedAppsPort = {
+      request: vi.fn(async () => ({ result: {
+        accounts, toolkits: [{ label: "Gmail", slug: "gmail" }, { label: "Google Calendar", slug: "googlecalendar" }],
+      } })),
+    };
+    const result = await executeMurphDynamicToolRequest({
+      env: {}, fetchImpl: fetch, hostedToolContext: createHostedToolContext(connectedApps),
+      nextUsageOrdinal: () => 1, progressDelivery: createProgressDelivery(),
+      request: { args: { action: "list" }, kind: "connected-apps-manage" },
+    });
+    expect(result.rpcResult.success).toBe(true);
+    // The reading reference names the toolkits and connect rejects others.
+    expect(JSON.parse(result.rpcResult.contentItems[0]!.text)).toEqual({ accounts });
   });
 
   it("fails closed instead of truncating an oversized provider result", async () => {

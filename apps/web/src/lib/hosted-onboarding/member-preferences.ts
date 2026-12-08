@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import {
@@ -62,7 +63,26 @@ type HostedMemberPersonalityColumns = {
   assistantUnhinged: number | null;
 };
 
-export async function upsertHostedMemberAssistantPreferencesTx(input: {
+export const lockedAssistantPreferencesSelect = {
+  assistantPersona: true,
+  assistantPersonaCausalSeq: true,
+  assistantDetail: true,
+  assistantDetailCausalSeq: true,
+  assistantHumor: true,
+  assistantHumorCausalSeq: true,
+  assistantPush: true,
+  assistantPushCausalSeq: true,
+  assistantUnhinged: true,
+  assistantUnhingedCausalSeq: true,
+  assistantTone: true,
+  assistantToneCausalSeq: true,
+  assistantVoice: true,
+  assistantVoiceCausalSeq: true,
+  id: true,
+} as const;
+
+type PreferencesWrite = {
+  appendWake?: typeof appendHostedMailboxEnvelopeTx;
   causalOrigin?: "event" | "turn";
   memberId: string;
   occurredAt: string;
@@ -70,30 +90,16 @@ export async function upsertHostedMemberAssistantPreferencesTx(input: {
   preferences: HostedMemberAssistantPreferencesUpdate;
   prisma: Prisma.TransactionClient;
   updateId?: string;
-}): Promise<HostedMemberAssistantPreferencesResult> {
+};
+
+export async function upsertHostedMemberAssistantPreferencesTx(input: PreferencesWrite): Promise<HostedMemberAssistantPreferencesResult> {
   await lockHostedMemberRow(input.prisma, input.memberId);
 
   const member = await input.prisma.hostedMember.findUnique({
     where: {
       id: input.memberId,
     },
-    select: {
-      assistantPersona: true,
-      assistantPersonaCausalSeq: true,
-      assistantDetail: true,
-      assistantDetailCausalSeq: true,
-      assistantHumor: true,
-      assistantHumorCausalSeq: true,
-      assistantPush: true,
-      assistantPushCausalSeq: true,
-      assistantUnhinged: true,
-      assistantUnhingedCausalSeq: true,
-      assistantTone: true,
-      assistantToneCausalSeq: true,
-      assistantVoice: true,
-      assistantVoiceCausalSeq: true,
-      id: true,
-    },
+    select: lockedAssistantPreferencesSelect,
   });
 
   if (!member) {
@@ -104,8 +110,16 @@ export async function upsertHostedMemberAssistantPreferencesTx(input: {
     });
   }
 
+  return updateLockedHostedMemberAssistantPreferencesTx(member, input);
+}
+
+export async function updateLockedHostedMemberAssistantPreferencesTx(
+  member: Prisma.HostedMemberGetPayload<{ select: typeof lockedAssistantPreferencesSelect }>,
+  options: Omit<PreferencesWrite, "memberId">,
+): Promise<HostedMemberAssistantPreferencesResult> {
+  const input = { ...options, memberId: member.id };
   if (!Number.isFinite(Date.parse(input.occurredAt))) {
-    throw new TypeError("Assistant preference logical ordering time is invalid.");
+    throw new ContractValidationError("Assistant preference logical ordering time is invalid.");
   }
   const currentOccurredAt =
     await readHostedAssistantPreferenceOccurredAtByCausalSeq({
@@ -170,7 +184,7 @@ export async function upsertHostedMemberAssistantPreferencesTx(input: {
     });
   }
 
-  const append = await appendHostedMailboxEnvelopeTx({
+  const append = await (input.appendWake ?? appendHostedMailboxEnvelopeTx)({
     envelope: buildHostedExecutionMemberPreferencesUpdatedWake({
       ...(input.causalOrigin ? { causalOrigin: input.causalOrigin } : {}),
       eventId: eventId ?? buildHostedMemberPreferencesUpdatedEventId({

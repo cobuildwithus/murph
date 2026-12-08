@@ -1,3 +1,5 @@
+import { lstat } from "node:fs/promises";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { stageMealPhotoDeletion } from "./meal-photo-files.ts";
 import type { EventRecord } from "@murphai/contracts";
 import {
@@ -7,7 +9,7 @@ import {
   isStrictIsoDate,
   publicEventImportJsonlRowPayloadSchemasByKind,
 } from "@murphai/contracts";
-import { startCliPhase } from "@murphai/runtime-state/node/cli-timing";
+import { startCliPhase, timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 
 import { emitAuditRecord } from "../../audit.ts";
 import { VAULT_LAYOUT } from "../../constants.ts";
@@ -19,8 +21,12 @@ import { VaultError } from "../../errors.ts";
 import { startEventOwnerOperation, withEventOwnerScanTiming } from "../../event-owner-timing.ts";
 import {
   listEventLedgerShardPaths,
+  listEventLedgerShardSources,
   readEventLedgerShardRecords,
+  type EventLedgerShardFileVersion,
+  type EventLedgerShardSource,
 } from "../../event-ledger-storage.ts";
+import { resolveVaultPath } from "../../path-safety.ts";
 import {
   buildEventSpineEnvelope,
   buildEventSpineLifecycle,
@@ -285,6 +291,23 @@ function buildEventRecord(
   );
 }
 
+export function workoutAttestation(record: EventRecord) {
+  const stamp = record.dataOrigin?.normalizerVersion;
+  return stamp && ["junction-workout.v2", "junction-reported-run.v1", "oura-workout.v1", "whoop-typed-workout.v1"].includes(stamp) ? stamp : undefined;
+}
+
+export function withoutWorkoutAttestation(record: EventRecord): EventRecord {
+  if (!workoutAttestation(record) || !record.dataOrigin) return record;
+  const { normalizerVersion: _stamp, ...dataOrigin } = record.dataOrigin;
+  return { ...record, dataOrigin };
+}
+
+export function revokeWorkout(record: EventRecord): EventRecord {
+  const clean = withoutWorkoutAttestation(record);
+  if (clean.kind !== "activity_session" || !clean.workout || !clean.externalRef || !["whoop", "oura", "junction"].includes(clean.externalRef.system)) return clean;
+  return { ...clean, workout: { ...clean.workout, deviceWorkoutRevoked: true } };
+}
+
 // Validates one canonical event payload through the same contract path as the
 // single-event upsert, gated to the public-write kinds, without touching the
 // ledger. Batch import builds records up front so an invalid payload can
@@ -326,17 +349,16 @@ export function buildPublicEventImportRecord(
     );
   }
 
-  return buildEventRecord(payload, fallbackTimeZone);
+  return withoutWorkoutAttestation(buildEventRecord(payload, fallbackTimeZone));
 }
 
 // Import decisions are produced by trusted domain owners after their own
-// evidence validation. Unlike generic public JSONL payloads, a verified workout
-// CSV decision may preserve an activity session whose duration is unknown.
+// evidence validation and validated against the decision payload schema.
 export function buildEventImportDecisionRecord(
   payload: JsonObject,
   fallbackTimeZone?: string,
 ): EventRecord {
-  return buildEventRecord(payload, fallbackTimeZone);
+  return withoutWorkoutAttestation(buildEventRecord(payload, fallbackTimeZone));
 }
 
 export function toEventLedgerFile(occurredAt: string): string {
@@ -375,8 +397,12 @@ function externalRefMatches(record: { externalRef?: unknown }, input: FindEventB
   return externalRef.system === input.system &&
     externalRef.resourceType === input.resourceType &&
     externalRef.resourceId === input.resourceId &&
-    (input.version === undefined || externalRef.version === input.version) &&
-    (input.facet === undefined || (input.facet === null ? externalRef.facet === undefined : externalRef.facet === input.facet));
+    revisionMatches(externalRef, input);
+}
+
+function revisionMatches(revision: { version?: unknown; facet?: unknown }, input: FindEventByExternalRefInput): boolean {
+  return (input.version === undefined || revision.version === input.version) &&
+    (input.facet === undefined || (input.facet === null ? revision.facet === undefined : revision.facet === input.facet));
 }
 
 export async function findEventByExternalRef(
@@ -385,38 +411,125 @@ export async function findEventByExternalRef(
   return (await findEventsByExternalRefs({ vaultRoot: input.vaultRoot, refs: [input] }))[0] ?? null;
 }
 
-/** Resolve a bounded caller batch with two ledger scans, rather than two per identity. */
+const externalIdentityKey = (ref: unknown): string => {
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return "";
+  const value = ref as Record<string, unknown>;
+  return JSON.stringify([value.system, value.resourceType, value.resourceId]);
+};
+
+/**
+ * One ledger shard's event ids, and the revisions under each external
+ * identity, as the shard's file stood when it was read. A lookup reads a shard
+ * again only once its file has changed, so repeated lookups between writes do
+ * not parse the whole ledger. Any write changes the file's change time, and a
+ * replaced file has a new inode. A revision without an event id keeps its row,
+ * so a lookup it matches still fails validation.
+ */
+type IdentityRevision = { id?: string; row?: JsonObject; version: unknown; facet: unknown; admitted: boolean };
+type ShardIdentityIndex = { stamp: string; size: number; ids: ReadonlySet<string>; byIdentity: ReadonlyMap<string, readonly IdentityRevision[]> };
+const shardIdentityIndexes = new Map<string, ShardIdentityIndex>();
+// Bounds what indexes retain; past it, older indexes are dropped and read again.
+const MAX_INDEXED_ROWS = 250_000;
+let indexedRows = 0;
+
+async function readShardIdentityIndex(vaultRoot: string, source: EventLedgerShardSource): Promise<ShardIdentityIndex> {
+  const absolutePath = resolveVaultPath(vaultRoot, source.sourcePath).absolutePath;
+  // Stamp before the read: a write in between only makes the next lookup read
+  // again. Only a regular file is kept, so the reader checks anything else.
+  const stats = await lstat(absolutePath, { bigint: true }).catch(() => null);
+  const stamp = stats?.isFile() ? `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}` : null;
+  const cached = shardIdentityIndexes.get(absolutePath);
+  if (stamp && cached?.stamp === stamp) return cached;
+  const ids = new Set<string>();
+  const byIdentity = new Map<string, IdentityRevision[]>();
+  let size = 0;
+  for (const row of await readEventLedgerShardRecords({ vaultRoot, relativePath: source.logicalPath })) {
+    const id = typeof row.id === "string" ? row.id : undefined;
+    if (id) ids.add(id);
+    const identity = externalIdentityKey(row.externalRef);
+    if (!identity) continue;
+    const { version, facet } = row.externalRef as JsonObject;
+    const revision = { ...(id ? { id } : { row: row as JsonObject }), version, facet, admitted: !(row.lifecycle && typeof row.lifecycle === "object" && "state" in row.lifecycle && row.lifecycle.state === "deleted") };
+    const bucket = byIdentity.get(identity);
+    if (bucket) bucket.push(revision);
+    else byIdentity.set(identity, [revision]);
+    size++;
+  }
+  const index = { stamp: stamp ?? "", size: size + ids.size, ids, byIdentity };
+  if (cached) {
+    shardIdentityIndexes.delete(absolutePath);
+    indexedRows -= cached.size;
+  }
+  if (stamp && index.size <= MAX_INDEXED_ROWS) {
+    if (indexedRows + index.size > MAX_INDEXED_ROWS) {
+      shardIdentityIndexes.clear();
+      indexedRows = 0;
+    }
+    shardIdentityIndexes.set(absolutePath, index);
+    indexedRows += index.size;
+  }
+  return index;
+}
+
+/** All physical ids ever bound to each requested parent, including replaced and edited events. */
+export async function historicalClinicalParentIds(vaultRoot: string, refs: readonly { system: string; resourceType: string; resourceId: string; version?: string }[]) {
+  const ids = refs.map(() => new Set<string>());
+  if (!refs.length) return ids;
+  for (const shard of await listEventLedgerShardSources(vaultRoot)) {
+    const index = await readShardIdentityIndex(vaultRoot, shard);
+    refs.forEach((ref, i) => {
+      for (const revision of index.byIdentity.get(externalIdentityKey(ref)) ?? []) {
+        if (revision.id && revision.facet === undefined && (ref.version === undefined || (revision.admitted && ref.version === revision.version))) ids[i]!.add(revision.id);
+      }
+    });
+  }
+  return ids;
+}
+
+/** The events with a revision matching one of the requests, as a full scan would choose them. */
+async function externalRefCandidates(vaultRoot: string, requests: ReadonlyMap<string, readonly FindEventByExternalRefInput[]>): Promise<Set<string>> {
+  const candidateIds = new Set<string>();
+  for (const source of await listEventLedgerShardSources(vaultRoot)) {
+    const index = await readShardIdentityIndex(vaultRoot, source);
+    for (const [identity, bucket] of requests) {
+      for (const revision of index.byIdentity.get(identity) ?? []) {
+        if (!bucket.some((request) => revisionMatches(revision, request))) continue;
+        candidateIds.add(revision.id ?? validateStoredEventRecord(revision.row!).id);
+      }
+    }
+  }
+  return candidateIds;
+}
+
+/**
+ * Resolve a bounded caller batch. Candidates are the events with a revision
+ * matching a request; the latest revision of each, read only from the shards
+ * that hold it, must still match.
+ */
 export async function findEventsByExternalRefs(input: {
   vaultRoot: string;
   refs: readonly Omit<FindEventByExternalRefInput, "vaultRoot">[];
 }): Promise<Array<EventRecord | null>> {
   if (input.refs.length === 0) return [];
-  const key = (ref: unknown): string => {
-    if (!ref || typeof ref !== "object" || Array.isArray(ref)) return "";
-    const value = ref as Record<string, unknown>;
-    return JSON.stringify([value.system, value.resourceType, value.resourceId]);
-  };
   const requests = new Map<string, FindEventByExternalRefInput[]>();
   for (const ref of input.refs) {
     const request = { ...ref, vaultRoot: input.vaultRoot };
-    const bucket = requests.get(key(ref)) ?? [];
+    const bucket = requests.get(externalIdentityKey(ref)) ?? [];
     bucket.push(request);
-    requests.set(key(ref), bucket);
+    requests.set(externalIdentityKey(ref), bucket);
   }
-  const relativePaths = await listEventLedgerShardPaths(input.vaultRoot);
-  const candidateIds = new Set<string>();
-  for (const relativePath of relativePaths) {
-    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath })) {
-      const candidates = requests.get(key(rawRecord.externalRef)) ?? [];
-      if (candidates.some((request) => externalRefMatches(rawRecord, request))) {
-        candidateIds.add(validateStoredEventRecord(rawRecord as JsonObject).id);
-      }
-    }
-  }
+  const candidateIds = await externalRefCandidates(input.vaultRoot, requests);
   if (candidateIds.size === 0) return input.refs.map(() => null);
+  const candidates = [...candidateIds];
+  // Each id is one pass over an archive's text, so a large batch parses it instead.
+  const containing = candidates.length <= 64 ? candidates : undefined;
   const latestByCandidateId = new Map<string, MatchedEventRecord>();
-  for (const relativePath of relativePaths) {
-    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath })) {
+  for (const source of await listEventLedgerShardSources(input.vaultRoot)) {
+    // Listed and stamped again, so a shard written since the candidates were found is read.
+    const index = await readShardIdentityIndex(input.vaultRoot, source);
+    if (!candidates.some((id) => index.ids.has(id))) continue;
+    const relativePath = source.logicalPath;
+    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath, ...(containing ? { containing } : {}) })) {
       if (typeof rawRecord.id !== "string" || !candidateIds.has(rawRecord.id)) continue;
       const entry = { relativePath, record: validateStoredEventRecord(rawRecord as JsonObject) };
       const latest = latestByCandidateId.get(entry.record.id);
@@ -427,12 +540,12 @@ export async function findEventsByExternalRefs(input: {
   for (const entry of latestByCandidateId.values()) {
     const ref = entry.record.externalRef;
     if (!ref) continue;
-    const bucket = latestByIdentity.get(key(ref)) ?? [];
+    const bucket = latestByIdentity.get(externalIdentityKey(ref)) ?? [];
     bucket.push(entry);
-    latestByIdentity.set(key(ref), bucket);
+    latestByIdentity.set(externalIdentityKey(ref), bucket);
   }
   return input.refs.map((ref) => {
-    const matching = (latestByIdentity.get(key(ref)) ?? []).filter((entry) =>
+    const matching = (latestByIdentity.get(externalIdentityKey(ref)) ?? []).filter((entry) =>
       externalRefMatches(entry.record, { ...ref, vaultRoot: input.vaultRoot }));
     const live = matching.filter((entry) => !isDeletedEventSpineRecord(entry.record));
     const latest = selectLatestEventSpineEntry(live.length > 0 ? live : matching);
@@ -450,7 +563,7 @@ export async function findEventsByRawRefs(
   input: FindEventsByRawRefsInput,
 ): Promise<EventRawRefMatch[][]> {
   if (input.rawRefs.length > 100) {
-    throw new TypeError("Event raw-reference lookup is limited to 100 references.");
+    throw new ContractValidationError("Event raw-reference lookup is limited to 100 references.");
   }
   if (input.rawRefs.length === 0) {
     return [];
@@ -549,6 +662,7 @@ export async function loadEventLedgerShardsById(
     const records = await readEventLedgerShardRecords({
       vaultRoot,
       relativePath,
+      containing: [eventId],
     });
     const matchingRecords = records
       .filter((record) => isMatchingEventId(record, eventId))
@@ -601,7 +715,7 @@ function assertExpectedEventRevision(input: {
 export async function readEvent(input: ReadEventInput): Promise<ReadEventResult> {
   const latestMatchedEvent = requireCurrentEvent(
     input.eventId,
-    await loadEventLedgerShardsById(input.vaultRoot, input.eventId),
+    await timeCliPhase("query-source-read", () => loadEventLedgerShardsById(input.vaultRoot, input.eventId)),
   );
   return {
     eventId: latestMatchedEvent.record.id,
@@ -615,18 +729,32 @@ export async function readOwnedEvent(
 ): Promise<ReadEventResult> {
   let relativePaths: string[];
   let candidateIds: Set<string>;
+  let ruledOutVersions: Map<string, { checkedIds: number; version: EventLedgerShardFileVersion }>;
 
   const endCandidates = startCliPhase("event-owner-candidates");
   try {
-    ({ relativePaths, candidateIds } = await withEventOwnerScanTiming(input.kind, "candidates", async () => {
+    ({ relativePaths, candidateIds, ruledOutVersions } = await withEventOwnerScanTiming(input.kind, "candidates", async () => {
       let relativePaths: string[];
       const endSource = startEventOwnerOperation("source");
       try { relativePaths = await listEventLedgerShardPaths(input.vaultRoot); }
       finally { endSource(); }
       const candidateIds = new Set<string>();
       const ownerField = input.kind === "document" ? "documentId" : "mealId";
-      for (const relativePath of relativePaths) {
-        const records = await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath });
+      // Search newest first. Once an owner is found, the same byte scan can
+      // rule out its event IDs in older archives when the physical shard file
+      // is unchanged on the revision pass.
+      const ruledOutVersions = new Map<string, { checkedIds: number; version: EventLedgerShardFileVersion }>();
+      for (const relativePath of relativePaths.slice().reverse()) {
+        const checkedIds = candidateIds.size;
+        const records = await readEventLedgerShardRecords({
+          vaultRoot: input.vaultRoot,
+          relativePath,
+          containing: [input.ownerId],
+          probe: checkedIds > 0 && checkedIds <= 64 ? {
+            values: [...candidateIds],
+            onAbsent: (version) => ruledOutVersions.set(relativePath, { checkedIds, version }),
+          } : undefined,
+        });
         const endSelect = startEventOwnerOperation("select");
         try {
           for (const rawRecord of records) {
@@ -648,7 +776,7 @@ export async function readOwnedEvent(
             `${input.kind} event owner "${input.ownerId}" was not found.`,
           );
         }
-        return { relativePaths, candidateIds };
+        return { relativePaths, candidateIds, ruledOutVersions };
       } finally { endSelect(); }
     }));
   } finally {
@@ -659,8 +787,17 @@ export async function readOwnedEvent(
   try {
     return await withEventOwnerScanTiming(input.kind, "revisions", async () => {
       const matchesById = new Map<string, MatchedEventRecord[]>();
+      const containing = [...candidateIds];
       for (const relativePath of relativePaths) {
-        const records = await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath });
+        const ruledOut = ruledOutVersions.get(relativePath);
+        const records = await readEventLedgerShardRecords({
+          vaultRoot: input.vaultRoot,
+          relativePath,
+          containing,
+          skipIfUnchanged: ruledOut && ruledOut.checkedIds === candidateIds.size
+            ? ruledOut.version
+            : undefined,
+        });
         const endSelect = startEventOwnerOperation("select");
         try {
           for (const rawRecord of records) {
@@ -807,9 +944,10 @@ async function upsertEventLocked(
   const lifecycle = buildEventSpineLifecycle(
     latestMatchedEvent ? eventSpineRevision(latestMatchedEvent.record) + 1 : 1,
   );
-  const eventRecord = isDraftUpsertInput(input)
+  const draft = isDraftUpsertInput(input)
     ? buildTypedEventRecord(input.draft, vault.metadata.timezone, lifecycle)
     : buildEventRecord(input.payload, vault.metadata.timezone, lifecycle);
+  const eventRecord = latestMatchedEvent ? revokeWorkout(draft) : withoutWorkoutAttestation(draft);
 
   const existingPlan = await findExistingPlanCreation(input.vaultRoot, eventRecord, suppliedEventId);
   if (existingPlan) return existingPlan;

@@ -25,6 +25,7 @@ import {
   stringId,
   toIso,
   trimToLength,
+  eligibleWorkoutSource,
 } from "./shared-normalization.ts";
 
 import type {
@@ -665,15 +666,11 @@ function emitWhoopRecovery(
   const recoverySleepEndAt = toIso(recoverySleep?.end);
   const recoverySleepStartAt = toIso(recoverySleep?.start);
   const occurredAt =
-    recoveryCycleEndAt
-    ?? recoveryCycleStartAt
-    ?? recoverySleepEndAt
-    ?? recoverySleepStartAt
-    ?? recordedAt;
+    recoverySleepEndAt ?? recoveryCycleStartAt ?? recoverySleepStartAt ?? version ?? recoveryCycleEndAt ?? recordedAt;
   const dayKey =
-    firstWhoopLocalDayKey(recoveryCycle, recoveryCycleEndAt, recoveryCycleStartAt) ??
-    firstWhoopLocalDayKey(recoverySleep, recoverySleepEndAt, recoverySleepStartAt) ??
-    firstWhoopLocalDayKey(recovery, recordedAt);
+    firstWhoopLocalDayKey(recoverySleep, occurredAt) ??
+    firstWhoopLocalDayKey(recoveryCycle, occurredAt) ??
+    firstWhoopLocalDayKey(recovery, occurredAt);
   const score = asPlainObject(recovery.score);
 
   pushEvidencePart(
@@ -729,6 +726,25 @@ function emitWhoopCycle(
   );
 }
 
+function workoutZones(score: PlainObject | undefined) {
+  const durations = asPlainObject(score?.zone_durations);
+  if (!durations) return undefined;
+  const bins = ["zero", "one", "two", "three", "four", "five"].map((name, zone) => {
+    const ms = durations[`zone_${name}_milli`];
+    return typeof ms === "number" && Number.isFinite(ms) && ms >= 0
+      ? { zone, durationMinutes: ms / 60_000 } : null;
+  });
+  return bins.every(bin => bin !== null) ? bins : undefined;
+}
+
+function whoopWorkoutEvidence(workout: PlainObject) {
+  const source = asPlainObject(workout.source);
+  const declared = typeof workout.source === "string" ? workout.source : source?.provider ?? source?.slug;
+  const provider = typeof declared === "string" ? declared.trim().toLowerCase() : undefined;
+  const revoked = !eligibleWorkoutSource(workout) || Boolean(provider && provider !== "unknown" && provider !== "whoop");
+  return { trustedSource: !revoked && provider !== "unknown", revokesWorkout: Boolean(stringId(workout.id) && revoked) };
+}
+
 function emitWhoopWorkout(
   events: DeviceEventPayload[],
   evidenceParts: DeviceEvidencePartPayload[],
@@ -746,13 +762,15 @@ function emitWhoopWorkout(
     : "Workout";
   const activityType = slugify(sportName, "workout");
   const score = asPlainObject(workout.score);
+  const distanceMeters = finiteNumber(score?.distance_meter ?? workout.distance_meter);
 
   pushEvidencePart(
     evidenceParts,
     createEvidencePart(workoutRole, `workout-${workoutId}.json`, workout),
   );
 
-  if (occurredAt && durationMinutes) {
+  const { trustedSource, revokesWorkout } = whoopWorkoutEvidence(workout);
+  if (occurredAt && ((startAt && endAt && durationMinutes) || revokesWorkout)) {
     events.push(
       stripUndefined({
         kind: "activity_session",
@@ -762,21 +780,23 @@ function emitWhoopWorkout(
         source: "device",
         title: trimToLength(`WHOOP ${sportName}`, 160),
         evidenceRoles: [workoutRole],
+        ...(stringId(workout.id) && typeof workout.sport_name === "string" && trustedSource && {
+          dataOrigin: { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "whoop-typed-workout.v1" },
+        }),
         externalRef: makeExternalRef("workout", workoutId, version),
         fields: stripUndefined({
           activityType,
           durationMinutes,
-          distanceKm:
-            finiteNumber(score?.distance_meter ?? workout.distance_meter) !== undefined
-              ? Number(score?.distance_meter ?? workout.distance_meter) / 1000
-              : undefined,
+          distanceKm: distanceMeters === undefined ? undefined : distanceMeters / 1000,
           workout: {
             sourceApp: "whoop",
             sourceWorkoutId: workoutId,
+            deviceWorkoutRevoked: revokesWorkout ? true : undefined,
             startedAt: startAt,
             endedAt: endAt,
             sessionNote: `WHOOP ${sportName}`,
             metrics: buildWhoopWorkoutMetrics(workout, score),
+            heartRateZones: workout.score_state === "SCORED" ? workoutZones(score) : undefined,
             exercises: [],
           },
         }),

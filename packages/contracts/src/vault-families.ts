@@ -951,10 +951,12 @@ export const VAULT_JSONL_VALIDATION_FAMILIES: readonly VaultJsonlValidationFamil
   collectVaultJsonlValidationFamilies(),
 );
 
+const clinicalChangeReceiptDirectory = "ledger/clinical-change-receipts";
+
 export const VAULT_QUERY_SOURCE = Object.freeze({
   optionalFiles: listQuerySourceEntries("optional-file"),
   markdownRoots: listQuerySourceEntries("markdown-root"),
-  jsonlRoots: listQuerySourceEntries("jsonl-root"),
+  jsonlRoots: [...listQuerySourceEntries("jsonl-root"), clinicalChangeReceiptDirectory],
 });
 
 export const VAULT_LAYOUT = Object.freeze({
@@ -986,6 +988,7 @@ export const VAULT_LAYOUT = Object.freeze({
   ledgerDirectory: LEDGER_DIRECTORY,
   assessmentLedgerDirectory: ASSESSMENT_LEDGER_DIRECTORY,
   eventLedgerDirectory: EVENT_LEDGER_DIRECTORY,
+  clinicalChangeReceiptDirectory,
   integrationIngestLedgerDirectory: INTEGRATION_INGEST_LEDGER_DIRECTORY,
   metricSampleLedgerDirectory: METRIC_SAMPLE_LEDGER_DIRECTORY,
   sampleLedgerDirectory: SAMPLE_LEDGER_DIRECTORY,

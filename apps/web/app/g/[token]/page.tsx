@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { cache } from "react";
 
+import { isAppleMobileUserAgent, isOtherMobileUserAgent } from "@/src/lib/apple-mobile";
 import { gameInviteAppUrl } from "@/src/lib/game/access";
 import { readInvitePreview } from "@/src/lib/game/service";
 import { resolveDecodedRouteParam } from "@/src/lib/http";
-import { createMurphOgImageRef, createMurphPageMetadata, MURPH_NOINDEX_PAGE_ROBOTS } from "@/src/lib/site-metadata";
+import { createMurphOgImageRef, createMurphPageMetadata, MURPH_NOINDEX_PAGE_ROBOTS, MURPH_PUBLIC_SITE_URL } from "@/src/lib/site-metadata";
 
 import { GameInviteView } from "./game-invite-view";
 import { inviteShareCopy } from "./invite-copy";
@@ -39,11 +41,19 @@ export async function generateMetadata(props: GameInvitePageProps): Promise<Meta
 
 export default async function GameInvitePage(props: GameInvitePageProps) {
   const token = await resolveDecodedRouteParam(props.params, "token");
+  const userAgent = (await headers()).get("user-agent");
+  const onOtherPhone = isOtherMobileUserAgent(userAgent);
   return (
     <main className="flex min-h-dvh flex-col bg-[#1C1915]">
       {/* The night ground reaches past the page: overscroll and Safari's bars. */}
       <style>{"html,body{background:#1C1915}"}</style>
-      <GameInviteView appUrl={gameInviteAppUrl(token)} preview={await readPreview(token)} />
+      <GameInviteView
+        appUrl={gameInviteAppUrl(token)}
+        inviteUrl={`${MURPH_PUBLIC_SITE_URL}/g/${encodeURIComponent(token)}`}
+        onComputer={!isAppleMobileUserAgent(userAgent) && !onOtherPhone}
+        onOtherPhone={onOtherPhone}
+        preview={await readPreview(token)}
+      />
     </main>
   );
 }

@@ -176,7 +176,11 @@ describe("hosted web warning filters", () => {
 
   it.each([
     "The supports Web Crypto API method is an experimental feature and might change at any time",
+    "The encapsulateBits Web Crypto API method is an experimental feature and might change at any time",
+    "The decapsulateBits Web Crypto API method is an experimental feature and might change at any time",
     "The ML-DSA-44 Web Crypto API algorithm is an experimental feature and might change at any time",
+    "The ML-DSA-65 Web Crypto API algorithm is an experimental feature and might change at any time",
+    "The ML-KEM-768 Web Crypto API algorithm is an experimental feature and might change at any time",
   ])("suppresses only the exact crypto experimental notice: %s", async (message) => {
     const forwardedWarnings: unknown[][] = [];
     process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
@@ -195,10 +199,13 @@ describe("hosted web warning filters", () => {
     const cryptoFailure = Object.assign(new Error("Signature verification failed"), {
       name: "OperationError",
     });
-    const differentAlgorithm = message.replace("ML-DSA-44", "ML-DSA-65").replace(
-      "supports Web Crypto API method",
-      "different Web Crypto API method",
-    );
+    const differentAlgorithm = message
+      .replace(/ML-DSA-\d+/u, "ML-DSA-87")
+      .replace(/ML-KEM-\d+/u, "ML-KEM-1024")
+      .replace(
+        /(supports|encapsulateBits|decapsulateBits) Web Crypto API method/u,
+        "different Web Crypto API method",
+      );
     process.emitWarning(message, "Warning");
     process.emitWarning(message);
     process.emitWarning(`${message} (extra context)`, "ExperimentalWarning");

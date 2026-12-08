@@ -1,7 +1,7 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type {
   DeviceSyncJobInput,
   DeviceSyncWebhookAcceptanceMode,
-  DeviceSyncWebhookExternalAccountDiagnostic,
 } from "./types.ts";
 
 export const DEVICE_SYNC_PREPARED_WEBHOOK_SCHEMA =
@@ -13,7 +13,23 @@ const PREPARED_WEBHOOK_MAX_SERIALIZED_BYTES = 64 * 1024;
 const PREPARED_WEBHOOK_MAX_JOBS = 100;
 const PREPARED_WEBHOOK_MAX_PAYLOAD_FIELDS = 64;
 const PREPARED_WEBHOOK_MAX_STRING_LENGTH = 32 * 1024;
+// Room the rest of one event keeps beside its largest inline string.
+const PREPARED_WEBHOOK_INLINE_STRING_RESERVED_BYTES = 16 * 1024;
 const textEncoder = new TextEncoder();
+
+/**
+ * Whether one inline job-payload string fits a prepared event.
+ *
+ * A provider asks before it builds a job around inline data. An event that
+ * fails these limits can never be admitted, so the provider must emit a
+ * smaller job that fetches the data instead.
+ */
+export function fitsPreparedDeviceSyncWebhookInlineString(value: string): boolean {
+  return value.length <= PREPARED_WEBHOOK_MAX_STRING_LENGTH
+    && textEncoder.encode(JSON.stringify(value)).byteLength
+      <= PREPARED_WEBHOOK_MAX_SERIALIZED_BYTES
+        - PREPARED_WEBHOOK_INLINE_STRING_RESERVED_BYTES;
+}
 
 /**
  * Provider-authenticated webhook meaning frozen at public ingress.
@@ -27,7 +43,6 @@ export interface PreparedDeviceSyncWebhookV1 {
   acceptanceMode: DeviceSyncWebhookAcceptanceMode;
   dataSourceProviderSlug?: string | null;
   eventType: string;
-  externalAccountDiagnostic?: DeviceSyncWebhookExternalAccountDiagnostic;
   externalAccountId: string;
   jobs: DeviceSyncJobInput[];
   occurredAt?: string;
@@ -49,7 +64,7 @@ export function parsePreparedDeviceSyncWebhook(
     "acceptanceMode",
     "dataSourceProviderSlug",
     "eventType",
-    "externalAccountDiagnostic",
+    "externalAccountDiagnostic", // Ignored on retained V1 events from older producers.
     "externalAccountId",
     "jobs",
     "occurredAt",
@@ -63,13 +78,17 @@ export function parsePreparedDeviceSyncWebhook(
     "unknownAccountAction",
   ], "Prepared device webhook");
 
+  // Include any retained V1 fields in the limit before projecting the current record.
+  if (textEncoder.encode(JSON.stringify(record)).byteLength > PREPARED_WEBHOOK_MAX_SERIALIZED_BYTES) {
+    throw new ContractValidationError("Prepared device webhook is too large.");
+  }
   const jobs = requireArray(record.jobs, "Prepared device webhook jobs")
     .map(parsePreparedJob);
   if (jobs.length > PREPARED_WEBHOOK_MAX_JOBS) {
-    throw new RangeError("Prepared device webhook has too many jobs.");
+    throw new ContractValidationError("Prepared device webhook has too many jobs.");
   }
 
-  const prepared: PreparedDeviceSyncWebhookV1 = {
+  return {
     acceptanceMode: requireAcceptanceMode(record.acceptanceMode),
     eventType: requireString(record.eventType, "Prepared device webhook event type"),
     externalAccountId: requireString(
@@ -93,13 +112,6 @@ export function parsePreparedDeviceSyncWebhook(
           dataSourceProviderSlug: requireNullableString(
             record.dataSourceProviderSlug,
             "Prepared device webhook data source",
-          ),
-        }
-      : {}),
-    ...(record.externalAccountDiagnostic !== undefined
-      ? {
-          externalAccountDiagnostic: parseExternalAccountDiagnostic(
-            record.externalAccountDiagnostic,
           ),
         }
       : {}),
@@ -143,14 +155,6 @@ export function parsePreparedDeviceSyncWebhook(
         }
       : {}),
   };
-
-  if (
-    textEncoder.encode(JSON.stringify(prepared)).byteLength
-      > PREPARED_WEBHOOK_MAX_SERIALIZED_BYTES
-  ) {
-    throw new RangeError("Prepared device webhook is too large.");
-  }
-  return prepared;
 }
 
 function parsePreparedJob(value: unknown, index: number): DeviceSyncJobInput {
@@ -191,7 +195,7 @@ function parsePreparedJobPayload(
   const record = requireRecord(value, label);
   const entries = Object.entries(record);
   if (entries.length > PREPARED_WEBHOOK_MAX_PAYLOAD_FIELDS) {
-    throw new RangeError(`${label} has too many fields.`);
+    throw new ContractValidationError(`${label} has too many fields.`);
   }
   return Object.fromEntries(entries.map(([key, fieldValue]) => [
     requireString(key, `${label} field name`),
@@ -210,55 +214,18 @@ function parsePreparedJobPayloadValue(
     return value.map((entry, index) =>
       requireString(entry, `${label}[${index}]`, true));
   }
-  throw new TypeError(`${label} has an unsupported value.`);
-}
-
-function parseExternalAccountDiagnostic(
-  value: unknown,
-): DeviceSyncWebhookExternalAccountDiagnostic {
-  const label = "Prepared device webhook external account diagnostic";
-  const record = requireRecord(value, label);
-  assertExactKeys(record, [
-    "candidates",
-    "selectedExternalAccountIdHash",
-    "selectedPath",
-  ], label);
-  const candidates = requireArray(record.candidates, `${label} candidates`)
-    .map((candidate, index) => {
-      const candidateLabel = `${label} candidates[${index}]`;
-      const candidateRecord = requireRecord(candidate, candidateLabel);
-      assertExactKeys(candidateRecord, [
-        "kind",
-        "path",
-        "selected",
-        "valueHash",
-      ], candidateLabel);
-      return {
-        kind: requireDiagnosticCandidateKind(candidateRecord.kind),
-        path: requireString(candidateRecord.path, `${candidateLabel} path`),
-        selected: requireBoolean(candidateRecord.selected, `${candidateLabel} selected`),
-        valueHash: requireHash(candidateRecord.valueHash, `${candidateLabel} value hash`),
-      };
-    });
-  return {
-    candidates,
-    selectedExternalAccountIdHash: requireHash(
-      record.selectedExternalAccountIdHash,
-      `${label} selected hash`,
-    ),
-    selectedPath: requireNullableString(record.selectedPath, `${label} selected path`),
-  };
+  throw new ContractValidationError(`${label} has an unsupported value.`);
 }
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+    throw new ContractValidationError(`${label} must be an object.`);
   }
   return Object.fromEntries(Object.entries(value));
 }
 
 function requireArray(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value)) throw new TypeError(`${label} must be an array.`);
+  if (!Array.isArray(value)) throw new ContractValidationError(`${label} must be an array.`);
   return value;
 }
 
@@ -269,7 +236,7 @@ function assertExactKeys(
 ): void {
   const allowed = new Set(allowedKeys);
   const unexpected = Object.keys(record).find((key) => !allowed.has(key));
-  if (unexpected) throw new TypeError(`${label} contains unsupported field ${unexpected}.`);
+  if (unexpected) throw new ContractValidationError(`${label} contains unsupported field ${unexpected}.`);
 }
 
 function requireString(
@@ -282,7 +249,7 @@ function requireString(
     || (!allowEmpty && value.length === 0)
     || value.length > PREPARED_WEBHOOK_MAX_STRING_LENGTH
   ) {
-    throw new TypeError(`${label} must be a bounded string.`);
+    throw new ContractValidationError(`${label} must be a bounded string.`);
   }
   return value;
 }
@@ -295,7 +262,7 @@ function requireIsoTimestamp(value: unknown, label: string): string {
   const timestamp = requireString(value, label);
   const parsed = new Date(timestamp);
   if (Number.isNaN(parsed.valueOf()) || parsed.toISOString() !== timestamp) {
-    throw new TypeError(`${label} must be a canonical ISO timestamp.`);
+    throw new ContractValidationError(`${label} must be a canonical ISO timestamp.`);
   }
   return timestamp;
 }
@@ -303,7 +270,7 @@ function requireIsoTimestamp(value: unknown, label: string): string {
 function requireProvider(value: unknown): string {
   const provider = requireString(value, "Prepared device webhook provider");
   if (!PREPARED_WEBHOOK_PROVIDER_PATTERN.test(provider)) {
-    throw new TypeError("Prepared device webhook provider is invalid.");
+    throw new ContractValidationError("Prepared device webhook provider is invalid.");
   }
   return provider;
 }
@@ -311,22 +278,14 @@ function requireProvider(value: unknown): string {
 function requireTraceId(value: unknown): string {
   const traceId = requireString(value, "Prepared device webhook trace id");
   if (!PREPARED_WEBHOOK_TRACE_ID_PATTERN.test(traceId)) {
-    throw new TypeError("Prepared device webhook trace id is invalid.");
+    throw new ContractValidationError("Prepared device webhook trace id is invalid.");
   }
   return traceId;
 }
 
-function requireHash(value: unknown, label: string): string {
-  const hash = requireString(value, label);
-  if (!PREPARED_WEBHOOK_TRACE_ID_PATTERN.test(hash)) {
-    throw new TypeError(`${label} must be a SHA-256 hash.`);
-  }
-  return hash;
-}
-
 function requireFiniteNumber(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new TypeError(`${label} must be finite.`);
+    throw new ContractValidationError(`${label} must be finite.`);
   }
   return value;
 }
@@ -334,31 +293,19 @@ function requireFiniteNumber(value: unknown, label: string): number {
 function requirePositiveInteger(value: unknown, label: string): number {
   const number = requireFiniteNumber(value, label);
   if (!Number.isSafeInteger(number) || number < 1) {
-    throw new TypeError(`${label} must be a positive integer.`);
+    throw new ContractValidationError(`${label} must be a positive integer.`);
   }
   return number;
 }
 
-function requireBoolean(value: unknown, label: string): boolean {
-  if (typeof value !== "boolean") throw new TypeError(`${label} must be boolean.`);
-  return value;
-}
-
 function requireAcceptanceMode(value: unknown): DeviceSyncWebhookAcceptanceMode {
   if (value === "level_dirty_hint" || value === "durable_webhook_work") return value;
-  throw new TypeError("Prepared device webhook acceptance mode is invalid.");
+  throw new ContractValidationError("Prepared device webhook acceptance mode is invalid.");
 }
 
 function requireUnknownAccountAction(value: unknown): "accept" | "retry" {
   if (value === "accept" || value === "retry") return value;
-  throw new TypeError("Prepared device webhook unknown-account action is invalid.");
-}
-
-function requireDiagnosticCandidateKind(
-  value: unknown,
-): "client_user_id" | "external_account_id" {
-  if (value === "client_user_id" || value === "external_account_id") return value;
-  throw new TypeError("Prepared device webhook diagnostic candidate kind is invalid.");
+  throw new ContractValidationError("Prepared device webhook unknown-account action is invalid.");
 }
 
 function requireLiteral<Literal extends string>(
@@ -366,6 +313,6 @@ function requireLiteral<Literal extends string>(
   expected: Literal,
   label: string,
 ): Literal {
-  if (value !== expected) throw new TypeError(`${label} is unsupported.`);
+  if (value !== expected) throw new ContractValidationError(`${label} is unsupported.`);
   return expected;
 }

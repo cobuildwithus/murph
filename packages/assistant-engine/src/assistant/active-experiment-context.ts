@@ -92,16 +92,6 @@ export async function buildAssistantActiveExperimentContextBlock(
   return lines.join('\n')
 }
 
-export async function listAssistantExperimentFrontmatter(
-  vaultRoot: string,
-  options: AssistantActiveExperimentContextOptions = {},
-): Promise<ExperimentFrontmatter[]> {
-  return (await listAssistantExperimentFrontmatterWithCompleteness(
-    vaultRoot,
-    options,
-  )).records
-}
-
 async function listAssistantExperimentFrontmatterWithCompleteness(
   vaultRoot: string,
   options: AssistantActiveExperimentContextOptions,

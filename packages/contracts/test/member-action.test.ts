@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 
+// Frozen copy of the research release's age/r26/model/questions.json.
+import r26Questions from "../fixtures/r26/questions.json" with { type: "json" };
 import {
+  habitQuestionsV1,
   memberActionOutcomeV1Schema,
   memberActionRequestV1Schema,
+  oneOffAnswerSchema,
   parseMemberActionRequestV1,
   parseMemberActionOutcomeV1,
+  projectedCheckInSchema,
 } from "../src/member-action.ts";
 
 function validRequest() {
@@ -53,6 +58,41 @@ function validPresentation() {
     },
   };
 }
+
+describe("one-off assessment answers", () => {
+  const labels: Record<string, readonly string[]> = Object.fromEntries(Object.entries(habitQuestionsV1).map(
+    ([key, question]) => [key, Object.keys({ ...question.options, ...("legacy" in question ? question.legacy : {}) })]));
+
+  it("accepts exactly the R26 catalog's visible and legacy habit labels", () => {
+    expect(Object.keys(labels).sort()).toEqual(Object.keys(r26Questions).sort());
+    for (const [key, question] of Object.entries(r26Questions)) {
+      const expected = Object.keys({ ...question.options, ...("legacy" in question ? question.legacy : {}) });
+      expect([...labels[key]].sort(), key).toEqual(expected.sort());
+      for (const value of expected) {
+        const checkIn = {
+          id: "0240b999-80d5-4135-9258-e6e039bb213c", date: "2024-04-07",
+          response: { instrument: "you-answer", instrumentVersion: 1, answer: { key, value } },
+        };
+        expect(projectedCheckInSchema.parse(checkIn)).toEqual(checkIn);
+      }
+    }
+  });
+
+  it.each([
+    { key: "sitting_hours", value: "unlisted" },
+    { key: "sitting_hours", value: "Yes" },
+    { key: "unlisted", value: "Yes" },
+  ])("rejects an unrecognized habit pair ($key, $value)", answer => {
+    expect(oneOffAnswerSchema.safeParse(answer).success).toBe(false);
+  });
+
+  it.each([
+    ["2024-02-29", true], ["2023-02-29", false], ["2017", true], ["9999", true],
+    ["0000", false], ["123", false], ["12345", false], ["20xx", false],
+  ] as const)("validates quit date or year %s", (value, valid) => {
+    expect(oneOffAnswerSchema.safeParse({ key: "quitDate", value }).success).toBe(valid);
+  });
+});
 
 describe("member action contract", () => {
   it("reads retained repair requests and old-runner receipts during retirement", () => {
@@ -757,13 +797,18 @@ it("validates display-name actions with the memory name contract", () => {
 });
 
 
-it("accepts only bounded typed VO2 readings in the closed measurement action", () => {
-  const action = { kind: "measurement.add", version: 1, metric: "estimated-vo2-max", value: 42.5 };
-  for (const value of [10, 42.5, 90]) {
+it.each([
+  ["estimated-vo2-max", 10, 42.5, 90],
+  ["body-height", 50, 170.2, 272],
+  ["body-weight", 20, 81.6, 350],
+] as const)("accepts only bounded %s readings in the closed measurement action", (metric, min, middle, max) => {
+  const action = { kind: "measurement.add", version: 1, metric, value: middle };
+  for (const value of [min, middle, max]) {
     expect(parseMemberActionRequestV1({ ...validRequest(), action: { ...action, value } }).action)
       .toEqual({ ...action, value });
   }
-  for (const patch of [{ value: 9.9 }, { value: 90.1 }, { value: Infinity }, { value: NaN },
+  for (const patch of [{ value: min - 0.1 }, { value: max + 0.1 }, { value: Infinity }, { value: NaN },
+    { value: -Infinity }, { value: null }, { value: "170" },
     { metric: "weight" }, { unit: "ml/kg/min" }, { occurredAt: "2026-11-06" }, { version: 2 }]) {
     expect(memberActionRequestV1Schema.safeParse({ ...validRequest(), action: { ...action, ...patch } }).success).toBe(false);
   }

@@ -22,7 +22,14 @@ const publication = vi.hoisted(() => ({ signal: vi.fn(), route: vi.fn(), runtime
 vi.mock("../src/lib/hosted-orchestration/signal-runtime", () => ({ signalHostedMailboxAppendRuntime: publication.signal }));
 vi.mock("../src/lib/hosted-execution/runtime-owner", () => ({ requireHostedRuntimeCallbackTx: publication.runtime }));
 vi.mock("../src/lib/hosted-mailbox/runtime-access", () => ({ requireHostedRuntimeActiveAccessForUpdateTx: publication.access }));
-vi.mock("../src/lib/game/chat-membership", async original => ({ ...await original<typeof import("../src/lib/game/chat-membership")>(), requireExactChat: async () => {}, requireExactGameChat: publication.exact, readGameChatAudience: publication.audience }));
+vi.mock("../src/lib/game/chat-membership", async original => {
+  const actual = await original<typeof import("../src/lib/game/chat-membership")>();
+  return { ...actual, requireExactChat: async () => {}, requireExactGameChat: publication.exact, readGameChatAudience: publication.audience,
+    readGroupGameNoticeAuthority: async (...[game, room, prepared, prisma]: Parameters<typeof actual.readGroupGameNoticeAuthority>) =>
+      actual.readGameChatAuthority(game, room, prepared ?? await publication.audience(room), prisma, true) };
+});
+vi.mock("../src/lib/hosted-routing/thread-route-store", async original => ({ ...await original<object>(),
+  readHostedThreadRouteByThreadIdentity: async ({ threadId }: { threadId: string }) => ({ containerMemberId: threadId }) }));
 vi.mock("../src/lib/hosted-onboarding/hosted-member-identity-store", async original => ({ ...await original<typeof import("../src/lib/hosted-onboarding/hosted-member-identity-store")>(),
   readHostedMemberIdentity: async ({ memberId }: { memberId: string }) => ({ phoneNumber: publication.phones.get(memberId), phoneNumberVerifiedAt: new Date() }) }));
 vi.mock("../src/lib/hosted-routing/assistant-notification-destination", async original => ({ ...await original<typeof import("../src/lib/hosted-routing/assistant-notification-destination")>(),
@@ -95,7 +102,10 @@ async function remove(f: Fixture, entryId = f.entries[0]!.id) {
 const story = (f: Fixture) => f.db.game.findUniqueOrThrow({ where: { id: f.gameId } });
 const receipt = (f: Fixture) => f.db.hostedLinqDelivery.findUniqueOrThrow({ where: { idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(f.eventId)! } });
 const material = (f: Fixture) => readGameRecapMaterial(f.gameId, f.room, f.players, f.eventId);
-const dispatch = (f: Fixture) => f.db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: f.room, playerMemberIds: f.players, deliveryIdempotencyKey: f.eventId }));
+const dispatch = async (f: Fixture) => {
+  const audience = await publication.audience(f.room);
+  return f.db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: f.room, audience, deliveryIdempotencyKey: f.eventId }));
+};
 // Old Web removed the entry without clearing the stored story or recording a report.
 const oldRemoval = (f: Fixture, entryId = f.entries[0]!.id) => f.db.gameEntry.update({ where: { id: entryId }, data: {
   blurHash: null, mediaKeys: [], payloadEncrypted: null, textEncrypted: null, withdrawnAt: new Date(), withdrawnReason: "removed",
@@ -134,6 +144,8 @@ describe.skipIf(!enabled)("recap moderation witness PostgreSQL proof", () => {
   beforeEach(() => {
     vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://recaps.murph.test");
     publication.exact.mockImplementation(async (room: string) => publication.rooms.get(room) ?? []);
+    publication.audience.mockImplementation(async (room: string) => ({ memberIds: publication.rooms.get(room) ?? [],
+      contacts: [], resolvedContacts: [], keys: { current: null, candidates: [] }, threadId: room }));
   });
   afterEach(async () => {
     vi.unstubAllEnvs();
@@ -144,6 +156,71 @@ describe.skipIf(!enabled)("recap moderation witness PostgreSQL proof", () => {
     await getPrisma().hostedMember.deleteMany({ where: { id: { in: members.splice(0) } } });
   });
 
+  it.each(["earned", "lapsed", "absent"] as const)("both-win fallback is saved and replayed unchanged: %s", async kind => {
+    const f = await fixture();
+    vi.stubEnv("MURPH_GAME_RECAP_SHOW_ENABLED", "true");
+    for (const [seat, memberId] of f.players.entries()) await f.db.gameProfile.update({ where: { memberId }, data: {
+      firstNameEncrypted: (await sealGameText({ table: "game_profile", field: "first_name", rowId: memberId, memberId }, seat ? "Leo" : "Ava"))! } });
+    const stakes = [{ key: "prize", kind: "prize" }, ...(kind === "absent" ? [] : [{ key: "both", kind: "both_get" }])];
+    const words = { v: 1, versions: [{ n: 1, tasks: [{ seat: 0, text: "Walk" }, { seat: 1, text: "Read" }],
+      stakes: [{ key: "prize", item: "Choose lunch" }, { key: "both", item: "dinner out together" }] }] };
+    await f.db.game.update({ where: { id: f.gameId }, data: {
+      terms: { v: 1, versions: [{ n: 1, fromDay: 0, schedule: { count: 7 }, stakes }] },
+      termsWordsEncrypted: (await sealGameText({ table: "game", field: "terms_words", rowId: f.gameId, memberId: f.players[0]! }, JSON.stringify(words)))!,
+      result: { v: 1, termsVersion: 1, scores: f.players.map((memberId, seat) => ({ memberId, seat, score: kind === "lapsed" ? 6 : 7, misses: kind === "lapsed" ? 1 : 0 })) },
+    } });
+    const complete = () => handleGameChatTool({ memberId: f.room, runtimeIdentity: null, request: {
+      action: "read_game", origin: { kind: "game_recap", gameId: f.gameId, eventId: f.eventId }, recapRead: { kind: "recover", failed: true },
+    } });
+    const result = await complete();
+    const line = kind === "earned" ? "Both of you did every day. You both get dinner out together." : `The game ended in a ${kind === "lapsed" ? "6–6" : "7–7"} tie.`;
+    expect(result.result.chatLine?.split("\n")[0]).toBe(line);
+    expect((await readGame(f.gameId, f.players[0]!))?.recap?.chatLine).toBe(line);
+    expect(await complete()).toEqual(result);
+    expect(await dispatch(f)).toBe(true);
+  });
+
+  it.each([false, true])('completes failed shows: regeneration=%s', async regeneration => {
+    const initial = await fixture();
+    const f = regeneration ? await regenerate(initial) : initial;
+    vi.stubEnv('MURPH_GAME_RECAP_SHOW_ENABLED', 'true');
+    const before = (await story(f)).recapEncrypted;
+    const complete = () => handleGameChatTool({ memberId: f.room, runtimeIdentity: null, request: {
+      action: 'read_game', origin: { kind: 'game_recap', gameId: f.gameId, eventId: f.eventId }, recapRead: { kind: 'recover', failed: true },
+    } });
+    const result = await complete();
+    if (regeneration) {
+      expect(result.result).toMatchObject({ status: 'unavailable', error: GAME_RECAP_GENERATION_RETIRED });
+      expect(result.result.chatLine).toBeUndefined();
+      expect((await story(f)).recapEncrypted).toBe(before);
+      expect((await receipt(f)).status).toBe('skipped');
+      expect(await f.db.gameEvent.count({ where: { commandKey: `${f.eventId}:accepted` } })).toBe(0);
+      expect((await requestGameRecapRegeneration({ gameId: f.gameId, regenerationId: 'later_synthetic_retry', execute: true, operatorMemberId: 'system' })).outcome).toBe('reserved');
+    } else {
+      expect(result.result).toMatchObject({ status: 'ok' });
+      expect(result.result).not.toHaveProperty('recap');
+      expect(result.result.chatLine?.split('\n')).toHaveLength(2);
+      expect((await readGame(f.gameId, f.players[0]!))?.recap?.pages).toHaveLength(3);
+      expect((await story(f)).recapEncrypted).not.toBeNull();
+      expect(await complete()).toEqual(result);
+    }
+    expect(await f.db.hostedMailboxItem.count({ where: { userId: f.room } })).toBe(0);
+  });
+
+  it('replays accepted regeneration before handling a reported turn failure', async () => {
+    const f = await regenerate(await fixture());
+    vi.stubEnv('MURPH_GAME_RECAP_SHOW_ENABLED', 'true');
+    await sealGameRecap({ ...f.sealInput, recap: cleanRecap, assets: [] });
+    const before = (await story(f)).recapEncrypted;
+    const result = await handleGameChatTool({ memberId: f.room, runtimeIdentity: null, request: {
+      action: 'read_game', origin: { kind: 'game_recap', gameId: f.gameId, eventId: f.eventId }, recapRead: { kind: 'recover', failed: true },
+    } });
+    expect(result.result).toMatchObject({ status: 'ok', chatLine: expect.stringContaining(cleanRecap.chatLine) });
+    expect(result.result).not.toHaveProperty('recap');
+    expect((await readGame(f.gameId, f.players[0]!))?.recap?.chatLine).toBe(cleanRecap.chatLine);
+    expect((await story(f)).recapEncrypted).toBe(before);
+    expect((await receipt(f)).status).toBe('generation_queued');
+  });
   describe("retirement activation", () => {
     const unavailable = (action: "read_game" | "write_recap") => ({ action, result: { status: "unavailable", error: "recap_authority_unavailable" } });
     const terminal = (action: "read_game" | "write_recap") => ({ action, result: { status: "unavailable", error: GAME_RECAP_GENERATION_RETIRED } });
@@ -336,7 +413,7 @@ describe.skipIf(!enabled)("recap moderation witness PostgreSQL proof", () => {
       const f = await published();
       expect(await tool(f, "write_recap")).toEqual(savedResponse(f, recap));
       expect((await f.db.$transaction(async tx => {
-        await assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: f.room, playerMemberIds: f.players, deliveryIdempotencyKey: f.eventId });
+        await assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: f.room, audience: await publication.audience(f.room), deliveryIdempotencyKey: f.eventId });
         return recordHostedLinqRuntimeProviderDispatchFenceTx({ idempotencyKey: f.eventId, linqChatId: "synthetic-chat", sourceRef: f.eventId, targetKind: "thread", prisma: tx });
       })).claimed).toBe(true);
       const claimed = JSON.stringify(await receipt(f)), settlement = await unchangedSettlement(f);
@@ -470,7 +547,7 @@ describe.skipIf(!enabled)("recap moderation witness PostgreSQL proof", () => {
     const f = await fixture();
     await sealGameRecap(f.sealInput);
     expect((await f.db.$transaction(async tx => {
-      await assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: f.room, playerMemberIds: f.players, deliveryIdempotencyKey: f.eventId });
+      await assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: f.room, audience: await publication.audience(f.room), deliveryIdempotencyKey: f.eventId });
       return recordHostedLinqRuntimeProviderDispatchFenceTx({ idempotencyKey: f.eventId, linqChatId: "synthetic-chat", sourceRef: f.eventId, targetKind: "thread", prisma: tx });
     })).claimed).toBe(true);
     const claimed = await receipt(f); deliveryIds.push(claimed.id);

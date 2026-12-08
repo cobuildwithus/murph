@@ -157,6 +157,22 @@ describe("cyclomatic complexity source analysis", () => {
         { complexity: 2, name: "<anonymous>" },
       ]);
   });
+
+  it("fingerprints functions containing BigInt literals", () => {
+    const result = analyzeCyclomaticComplexity(
+      "fixture.ts",
+      `
+        function nextVersion(value: bigint) {
+          return value + 1n;
+        }
+      `,
+    );
+
+    expect(result.functions).toEqual([
+      expect.objectContaining({ complexity: 1, name: "nextVersion" }),
+    ]);
+    expect(result.functions[0]?.syntaxFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+  });
 });
 
 describe("cyclomatic complexity ratchet", () => {

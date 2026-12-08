@@ -327,6 +327,7 @@ describe("vault layout exports", () => {
         ASSESSMENT_LEDGER_DIRECTORY,
         EVENT_LEDGER_DIRECTORY,
         METRIC_SAMPLE_LEDGER_DIRECTORY,
+        "ledger/clinical-change-receipts",
       ],
     });
 
@@ -360,6 +361,7 @@ describe("vault layout exports", () => {
       ledgerDirectory: "ledger",
       assessmentLedgerDirectory: ASSESSMENT_LEDGER_DIRECTORY,
       eventLedgerDirectory: EVENT_LEDGER_DIRECTORY,
+      clinicalChangeReceiptDirectory: "ledger/clinical-change-receipts",
       integrationIngestLedgerDirectory: INTEGRATION_INGEST_LEDGER_DIRECTORY,
       metricSampleLedgerDirectory: METRIC_SAMPLE_LEDGER_DIRECTORY,
       sampleLedgerDirectory: SAMPLE_LEDGER_DIRECTORY,

@@ -1,13 +1,14 @@
+import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { CLINICAL_DOCUMENT_MAX_BYTES } from "@murphai/clinical-records";
+import { CLINICAL_DOCUMENT_MAX_BYTES, CLINICAL_TEXT_DOCUMENT_MAX_BYTES, clinicalDocumentTextWindow, hasClinicalEmbeddedMedia, isClinicalTextMediaType } from "@murphai/clinical-records";
 import { withCanonicalWriteLock } from "@murphai/core";
 import { runCommand } from "@murphai/parsers";
 import { readClinicalDocumentSourceText } from "@murphai/vault-usecases/clinical-records";
 
-const MAX_TEXT_BYTES = 600_000;
+const MAX_TEXT_BYTES = CLINICAL_TEXT_DOCUMENT_MAX_BYTES;
 const MAX_RENDER_BYTES = 16 * 1024 * 1024;
 const MAX_RENDER_DIMENSION = 2_000;
 const MAX_SOURCE_IMAGE_DIMENSION = 8_192;
@@ -43,6 +44,8 @@ interface DocumentPreparationInput {
   documentPath: string;
   mediaType: string;
   page: number;
+  /** When set, bytes with another SHA-256 are refused rather than read. */
+  sha256?: string;
   signal?: AbortSignal | null;
 }
 
@@ -50,11 +53,6 @@ type PreparedDocumentPage = Pick<PreparedClinicalEnrichmentDocument,
   "totalPages" | "extractedText" | "renderedPages">;
 
 type ImageMediaType = "image/png" | "image/jpeg";
-
-function isTextMediaType(mediaType: string): boolean {
-  return ["text/plain", "text/html", "application/xhtml+xml", "application/xml", "text/xml", "application/rtf", "text/rtf", "application/x-rtf"].includes(mediaType)
-    || mediaType.endsWith("+xml");
-}
 
 export async function prepareClinicalEnrichmentDocument(
   input: DocumentPreparationInput,
@@ -64,11 +62,11 @@ export async function prepareClinicalEnrichmentDocument(
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_PAGE_INVALID");
   }
   const mediaType = input.mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  const isText = isTextMediaType(mediaType);
+  const isText = isClinicalTextMediaType(mediaType);
   if (!isText && mediaType !== "application/pdf" && mediaType !== "image/png" && mediaType !== "image/jpeg") {
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_UNSUPPORTED");
   }
-  const bytes = await withCanonicalWriteLock(input.vaultRoot, () => readBoundedSource(input.documentPath));
+  const bytes = await readSourceUnderLock(input);
   input.signal?.throwIfAborted();
   if (bytes.length > CLINICAL_DOCUMENT_MAX_BYTES) {
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
@@ -100,15 +98,11 @@ async function prepareTextDocument(input: DocumentPreparationInput, bytes: Buffe
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
   }
   // Bound each model assignment rather than dropping the tail of a long chart.
-  // Overlap retains statements crossing a window; canonical fact keys dedupe it.
-  const characters = Array.from(extractedText);
-  const windowSize = 12_000;
-  const stride = 11_000;
-  const totalPages = Math.max(1, Math.ceil((characters.length - windowSize) / stride) + 1);
+  const window = clinicalDocumentTextWindow(extractedText, input.page);
+  const { totalPages } = window;
   assertRequestedPage(input.page, totalPages);
-  const start = (input.page - 1) * stride;
-  const hasEmbeddedMedia = /\\(?:pict|object)\b/u.test(bytes.toString("latin1")) || /<(?:img|svg|object)\b/iu.test(bytes.toString("utf8"));
-  return { totalPages, extractedText: characters.slice(start, start + windowSize).join(""),
+  const hasEmbeddedMedia = hasClinicalEmbeddedMedia(bytes);
+  return { totalPages, extractedText: window.text,
     ...(totalPages > 1 ? { textWindow: { index: input.page, total: totalPages } } : {}),
     ...(hasEmbeddedMedia && input.page === totalPages ? { coverageWarning: "Embedded document media has not been visually reviewed." } : {}),
     renderedPages: [], scratchRoots: [], async cleanup() {} };
@@ -145,11 +139,7 @@ async function preparePdfDocument(
 ): Promise<PreparedDocumentPage> {
   const pdfPath = path.join(scratchRoot, "source.pdf");
   await writeFile(pdfPath, bytes, { mode: 0o600 });
-  const info = await runCommand("pdfinfo", [pdfPath], pdfCommandOptions(input.signal));
-  const totalPages = Number(/^Pages:\s+(\d+)\s*$/mu.exec(info.stdout)?.[1]);
-  if (!Number.isSafeInteger(totalPages) || totalPages < 1 || totalPages > MAX_PAGES) {
-    throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
-  }
+  const totalPages = await readPdfPageCount(pdfPath, input.signal);
   assertRequestedPage(input.page, totalPages);
   const imagePath = await renderPdfPage(input, pdfPath, scratchRoot);
   const extractedText = await readPdfPageText(input, pdfPath);
@@ -159,6 +149,34 @@ async function preparePdfDocument(
     ...(extractedText ? { extractedText } : {}),
     renderedPages: [{ page: input.page, path: imagePath }],
   };
+}
+
+async function readPdfPageCount(pdfPath: string, signal: AbortSignal | null | undefined): Promise<number> {
+  const info = await runCommand("pdfinfo", [pdfPath], pdfCommandOptions(signal));
+  const totalPages = Number(/^Pages:\s+(\d+)\s*$/mu.exec(info.stdout)?.[1]);
+  if (!Number.isSafeInteger(totalPages) || totalPages < 1 || totalPages > MAX_PAGES) {
+    throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
+  }
+  return totalPages;
+}
+
+/** The page count preparation reports, without rendering, so later pages can be extracted ahead. */
+export async function countClinicalEnrichmentDocumentPages(input: Omit<DocumentPreparationInput, "page">): Promise<number> {
+  const mediaType = input.mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== "application/pdf") return (await prepareClinicalEnrichmentDocument({ ...input, page: 1 }).then(async (prepared) => {
+    await prepared.cleanup();
+    return prepared;
+  })).totalPages;
+  const bytes = await readSourceUnderLock(input);
+  if (bytes.length > CLINICAL_DOCUMENT_MAX_BYTES) throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
+  const scratchRoot = await realpath(await mkdtemp(path.join(tmpdir(), "clinical-enrichment-count-")));
+  try {
+    const pdfPath = path.join(scratchRoot, "source.pdf");
+    await writeFile(pdfPath, bytes, { mode: 0o600 });
+    return await readPdfPageCount(pdfPath, input.signal);
+  } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
 }
 
 async function renderPdfPage(input: DocumentPreparationInput, pdfPath: string, scratchRoot: string): Promise<string> {
@@ -195,6 +213,14 @@ async function readPdfPageText(input: DocumentPreparationInput, pdfPath: string)
 
 function assertRequestedPage(page: number, totalPages: number): void {
   if (page > totalPages) throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_PAGE_INVALID");
+}
+
+async function readSourceUnderLock(input: Pick<DocumentPreparationInput, "vaultRoot" | "documentPath" | "sha256">): Promise<Buffer> {
+  const bytes = await withCanonicalWriteLock(input.vaultRoot, () => readBoundedSource(input.documentPath));
+  if (input.sha256 !== undefined && createHash("sha256").update(bytes).digest("hex") !== input.sha256) {
+    throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_INVALID");
+  }
+  return bytes;
 }
 
 async function readBoundedSource(documentPath: string): Promise<Buffer> {

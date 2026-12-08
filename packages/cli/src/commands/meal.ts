@@ -20,14 +20,16 @@ import {
   listResultSchema,
   mealAddResultSchema,
   pathSchema,
+  recordListResultSchema,
+  recordShowResultSchema,
   showResultSchema,
   timeZoneSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import {
   inputFileOptionSchema,
   loadJsonInputObject,
-  normalizeRepeatableFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/json-input'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import {
   deleteMealRecord,
   editMealRecord,
@@ -55,6 +57,10 @@ import {
 } from './command-factory-primitives.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { publicValidationIssue } from './public-validation-issue.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const mealNameGuidance = MEAL_NAME_GUIDANCE
 const mealNameSchema = z.string().trim().describe(mealNameGuidance)
@@ -258,28 +264,21 @@ function buildMealNutritionFromOptions(
   const totals: NonNullable<MealNutrition['totals']> = {
     ...(payloadNutrition?.totals ?? {}),
   }
-  if (options.nutritionCalories !== undefined) {
-    totals.calories = options.nutritionCalories
-  }
-  if (options.nutritionProteinGrams !== undefined) {
-    totals.proteinGrams = options.nutritionProteinGrams
-  }
-  if (options.nutritionCarbsGrams !== undefined) {
-    totals.carbsGrams = options.nutritionCarbsGrams
-  }
-  if (options.nutritionFatGrams !== undefined) {
-    totals.fatGrams = options.nutritionFatGrams
-  }
-  if (options.nutritionFiberGrams !== undefined) {
-    totals.fiberGrams = options.nutritionFiberGrams
+  for (const [key, value] of [
+    ['calories', options.nutritionCalories],
+    ['proteinGrams', options.nutritionProteinGrams],
+    ['carbsGrams', options.nutritionCarbsGrams],
+    ['fatGrams', options.nutritionFatGrams],
+    ['fiberGrams', options.nutritionFiberGrams],
+  ] as const) {
+    if (value !== undefined) totals[key] = value
   }
 
-  const provenanceSource =
-    options.nutritionSource ?? payloadNutrition?.provenance?.source
-  const provenanceConfidence =
-    options.nutritionConfidence ?? payloadNutrition?.provenance?.confidence
-  const provenanceSourceDetail =
-    options.nutritionSourceDetail ?? payloadNutrition?.provenance?.sourceDetail
+  const payloadProvenance: Partial<NonNullable<MealNutrition['provenance']>> =
+    payloadNutrition?.provenance ?? {}
+  const provenanceSource = options.nutritionSource ?? payloadProvenance.source
+  const provenanceConfidence = options.nutritionConfidence ?? payloadProvenance.confidence
+  const provenanceSourceDetail = options.nutritionSourceDetail ?? payloadProvenance.sourceDetail
   const typedProvenanceProvided =
     options.nutritionSource !== undefined ||
     options.nutritionConfidence !== undefined ||
@@ -429,14 +428,14 @@ const mealNutritionGoalContextSchema = z.object({
 
 const mealNutritionTotalsResultSchema = z.object({
   goalContext: mealNutritionGoalContextSchema.optional(),
-  vault: pathSchema,
+  vault: pathSchema.optional(),
   filters: z.object({
     from: localDateSchema.nullable(),
     to: localDateSchema.nullable(),
   }),
   mealCount: z.number().int().nonnegative(),
   totals: mealNutritionTotalsSchema,
-  days: z.array(mealNutritionDaySchema),
+  days: z.array(mealNutritionDaySchema).optional(),
 })
 
 const mealAddWithDailyTotalsResultSchema = mealAddResultSchema.extend({
@@ -478,7 +477,8 @@ const mealNutrientTotalsResultSchema = z.object({
   }),
   mealCount: z.number().int().nonnegative(),
   nutrients: z.array(mealNutrientSchema),
-  days: z.array(mealNutrientDaySchema),
+  omittedEmptyCount: z.number().int().nonnegative().optional(),
+  days: z.array(mealNutrientDaySchema).optional(),
 })
 
 const mealAddTypedOptionShape = {
@@ -624,8 +624,8 @@ async function runMealAdd(
     eventId: result.event.id,
     lookupId: result.mealId,
     occurredAt: result.event.occurredAt ?? null,
-    photoPath: result.photo?.relativePath ?? null,
-    audioPath: result.audio?.relativePath ?? null,
+    ...(result.photo?.relativePath ? { photoPath: result.photo.relativePath } : {}),
+    ...(result.audio?.relativePath ? { audioPath: result.audio.relativePath } : {}),
     manifestFile: result.manifestPath,
     name: name ?? null,
     note: result.event.note ?? note ?? null,
@@ -639,7 +639,7 @@ async function runMealAdd(
   // must select the same meal window as an ordinary totals read.
   const localDate = result.event.dayKey
   try {
-    const data = mealNutritionTotalsResultSchema.parse(
+    const parsedTotals = mealNutritionTotalsResultSchema.parse(
       await services.query.showMealNutritionTotals({
         vault: vaultRoot,
         requestId,
@@ -648,6 +648,11 @@ async function runMealAdd(
         resolveGoals: true,
       }),
     )
+    const data = projectMealNutritionTotalsResult(parsedTotals, {
+      from: localDate,
+      to: localDate,
+      stripVault: true,
+    })
     return {
       ...saved,
       dailyTotals: {
@@ -701,6 +706,63 @@ function buildTotalsOnlyDailyNutritionCard(
   return card.success ? card.data : null
 }
 
+function projectMealNutritionTotalsResult(
+  result: z.infer<typeof mealNutritionTotalsResultSchema>,
+  options: {
+    from?: string
+    to?: string
+    stripVault?: boolean
+  },
+): z.infer<typeof mealNutritionTotalsResultSchema> {
+  const omitSingleDay = options.from !== undefined && options.from === options.to
+  const projected = { ...result }
+  if (options.stripVault) {
+    delete projected.vault
+  }
+  if (omitSingleDay) {
+    delete projected.days
+  }
+  return projected
+}
+
+function projectMealNutrientTotalsResult(
+  result: {
+    vault: string
+    filters: { from: string | null; to: string | null }
+    mealCount: number
+    nutrients: Array<z.infer<typeof mealNutrientSchema>>
+    days: Array<z.infer<typeof mealNutrientDaySchema>>
+  },
+  options: {
+    from?: string
+    to?: string
+    includeEmpty: boolean
+  },
+): z.infer<typeof mealNutrientTotalsResultSchema> {
+  const omitSingleDay = options.from !== undefined && options.from === options.to
+  const nutrients = options.includeEmpty
+    ? result.nutrients
+    : result.nutrients.filter((entry) => entry.contributingMealCount > 0)
+  const omittedEmptyCount = result.nutrients.length - nutrients.length
+  const days = omitSingleDay
+    ? undefined
+    : result.days.map((day) => ({
+        ...day,
+        nutrients: options.includeEmpty
+          ? day.nutrients
+          : day.nutrients.filter((entry) => entry.contributingMealCount > 0),
+      }))
+
+  return {
+    vault: result.vault,
+    filters: result.filters,
+    mealCount: result.mealCount,
+    nutrients,
+    ...(omittedEmptyCount > 0 ? { omittedEmptyCount } : {}),
+    ...(days !== undefined ? { days } : {}),
+  }
+}
+
 export function registerMealCommands(cli: Cli.Cli, services: VaultServices) {
   registerArtifactBackedEntityGroup(cli, {
     commandName: 'meal',
@@ -747,22 +809,22 @@ export function registerMealCommands(cli: Cli.Cli, services: VaultServices) {
       description: 'Show one meal by meal id.',
       argName: 'id',
       argSchema: mealLookupSchema,
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return showMealRecord(input.vault, input.id)
+        return projectRecordShowResult(await showMealRecord(input.vault, input.id))
       },
     },
     list: {
       description: 'List meal events with optional date bounds.',
       limitOption: commonListLimitOptionSchema,
-      output: listResultSchema,
+      output: recordListResultSchema,
       async run(input) {
-        return listMealRecords({
+        return projectRecordListResult(await listMealRecords({
           vault: input.vault,
           from: input.from,
           limit: input.limit,
           to: input.to,
-        })
+        }))
       },
     },
     manifest: {
@@ -863,13 +925,14 @@ export function registerMealCommands(cli: Cli.Cli, services: VaultServices) {
               stage: 'validation',
             })
           }
-          return services.query.showMealNutritionTotals({
+          const rawTotals = await services.query.showMealNutritionTotals({
             vault: String(options.vault ?? ''),
             requestId: typeof requestId === 'string' ? requestId : null,
             from,
             to,
             resolveGoals: options.resolveGoals === true,
           })
+          return projectMealNutritionTotalsResult(rawTotals, { from, to })
         },
       },
       {
@@ -878,7 +941,7 @@ export function registerMealCommands(cli: Cli.Cli, services: VaultServices) {
         description:
           'Show water, vitamin, and mineral totals from meal nutrition over an optional date range.',
         hint:
-          'Use `meal nutrients --from YYYY-MM-DD --to YYYY-MM-DD` for connected or saved meal nutrients. A null total means unavailable, and contributingMealCount smaller than mealCount means the nutrient is present on only part of the meal set. This read does not include source-app daily targets, percentages, or deficiency conclusions.',
+          'Use `meal nutrients --from YYYY-MM-DD --to YYYY-MM-DD` for connected or saved meal nutrients. Nutrients with zero contributing meals are omitted by default (pass --include-empty to list all 29). Single-day reads omit the duplicate days array. ContributingMealCount smaller than mealCount means the nutrient is present on only part of the meal set. This read does not include source-app daily targets, percentages, or deficiency conclusions.',
         options: {
           from: localDateSchema
             .optional()
@@ -886,17 +949,26 @@ export function registerMealCommands(cli: Cli.Cli, services: VaultServices) {
           to: localDateSchema
             .optional()
             .describe('Optional inclusive upper date bound in YYYY-MM-DD form.'),
+          includeEmpty: z
+            .boolean()
+            .default(false)
+            .describe('Include nutrients with zero contributing meals (null totals).'),
         },
         output: mealNutrientTotalsResultSchema,
         async run({ options, requestId }) {
           const from = typeof options.from === 'string' ? options.from : undefined
           const to = typeof options.to === 'string' ? options.to : undefined
           assertOrderedDateRange(from, to)
-          return services.query.showMealNutrientTotals({
+          const rawNutrients = await services.query.showMealNutrientTotals({
             vault: String(options.vault ?? ''),
             requestId: typeof requestId === 'string' ? requestId : null,
             from,
             to,
+          })
+          return projectMealNutrientTotalsResult(rawNutrients, {
+            from,
+            to,
+            includeEmpty: options.includeEmpty === true,
           })
         },
       },

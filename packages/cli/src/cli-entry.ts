@@ -10,7 +10,22 @@ import {
   hasEffectiveMcpFlag,
   planVaultCliInvocation,
   type CliInvocationPlan,
+  type KnownLazyRootCommand,
+  type PlannedVaultCliInvocation,
 } from './vault-cli-routing.js'
+
+const WARM_CODEX_SCOPED_ROOTS = new Set<KnownLazyRootCommand>([
+  'assistant',
+  'automation',
+  'batch',
+])
+
+function invocationMayStartWarmCodexAppServer(plan: CliInvocationPlan): boolean {
+  return (
+    plan.kind === 'full' ||
+    (plan.kind === 'scoped' && WARM_CODEX_SCOPED_ROOTS.has(plan.root))
+  )
+}
 
 export interface MurphCliRunOptions {
   exit?: ((code?: number) => void) | undefined
@@ -27,30 +42,37 @@ export async function runMurphCliEntrypoint(
   argv: string[] = process.argv.slice(2),
   options: MurphCliRunOptions = {},
 ): Promise<void> {
+  installBrokenPipeHandler()
+  installSqliteExperimentalWarningFilter()
+  loadCliEnvFiles()
   // Keep the timing wire/catalog out of the runner's static startup closure.
   // Native import caching shares the same ALS owner with middleware and queries.
   const { finishCliTimingAction, startCliPhase, withCliTiming } = await import(
     '@murphai/runtime-state/node/cli-timing'
   )
   return withCliTiming(async () => {
-    installBrokenPipeHandler()
-    installSqliteExperimentalWarningFilter()
-    loadCliEnvFiles()
     let actionCompleted = false
+    let mayStopWarmCodex = false
     try {
-      await runMurphCliActionInternal(argv, options)
+      const plannedInvocation = planVaultCliInvocation(argv, {
+        env: process.env,
+      })
+      mayStopWarmCodex = invocationMayStartWarmCodexAppServer(plannedInvocation.plan)
+      await runMurphCliActionInternal(argv, options, plannedInvocation)
       actionCompleted = true
     } finally {
       finishCliTimingAction()
-      const endTeardown = startCliPhase('teardown')
-      try {
-        await stopWarmCodexAppServerForCliExit()
-      } catch (error) {
-        if (actionCompleted) {
-          throw error
+      if (mayStopWarmCodex) {
+        const endTeardown = startCliPhase('teardown')
+        try {
+          await stopWarmCodexAppServerForCliExit()
+        } catch (error) {
+          if (actionCompleted) {
+            throw error
+          }
+        } finally {
+          endTeardown()
         }
-      } finally {
-        endTeardown()
       }
     }
   })
@@ -120,10 +142,10 @@ export async function runMurphCliAction(
 async function runMurphCliActionInternal(
   argv: string[],
   options: MurphCliRunOptions,
-): Promise<void> {
-  const plannedInvocation = planVaultCliInvocation(argv, {
+  plannedInvocation: PlannedVaultCliInvocation = planVaultCliInvocation(argv, {
     env: process.env,
-  })
+  }),
+): Promise<void> {
   const serveOptions = await createCliServeOptions(options.exit, options.stdout)
 
   if (plannedInvocation.plan.kind === 'version') {
@@ -133,7 +155,7 @@ async function runMurphCliActionInternal(
   }
 
   const { resolveDefaultVault, resolveOperatorHomeDirectory } = await import(
-    '@murphai/operator-config/operator-config'
+    '@murphai/operator-config/operator-config/storage'
   )
   const { vaultOverride } = plannedInvocation
   const defaultVault = vaultOverride.vault ?? await resolveDefaultVault(resolveOperatorHomeDirectory())
@@ -345,6 +367,9 @@ async function stopWarmCodexAppServerForCliExit(): Promise<void> {
 }
 
 export function loadCliEnvFiles(cwd = process.cwd()): void {
+  // Matches HOSTED_RUNTIME_PROCESS_ENV in @murphai/hosted-execution/env without
+  // pulling @murphai/hosted-execution onto the scoped vault-cli entry graph.
+  if (process.env.MURPH_HOSTED_RUNTIME_PROCESS === '1') return
   // Keep exported shell variables authoritative while allowing repo-local
   // `.env` files to provide defaults for operator commands.
   for (const fileName of ['.env.local', '.env']) {

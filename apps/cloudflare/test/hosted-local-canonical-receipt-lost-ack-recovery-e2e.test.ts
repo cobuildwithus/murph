@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -40,6 +40,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -64,7 +65,7 @@ const preferenceRecoveryReplyText =
   "Your saved preferences are restored and this conversation can continue.";
 const linqApiToken = "linq-local-test-token";
 const linqWebhookSecret = "linq-local-canonical-lost-ack-secret";
-const assistantModel = "gpt-6.1-sol";
+const assistantModel = "gpt-6.2-sol";
 const lostAckLogMessage =
   "Hosted-local test dropped a canonical checkpoint acknowledgement after the real checkpoint committed.";
 
@@ -820,21 +821,12 @@ function readRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body: rawBody,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": `sha256=${signature}`,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
 }
 

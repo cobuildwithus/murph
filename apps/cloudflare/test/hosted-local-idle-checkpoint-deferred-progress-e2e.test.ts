@@ -32,7 +32,7 @@ const runId = Date.now();
 const userId = `member_local_idle_checkpoint_deferred_${runId}`;
 const chatId = `chat_local_idle_checkpoint_deferred_${runId}`;
 const linqWebhookSecret = "linq-local-idle-checkpoint-deferred-secret";
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
 const firstUserText = "idle checkpoint deferred first input";
 const secondUserText = "idle checkpoint deferred second input";
 const firstReplyText = "First deferred checkpoint reply.";
@@ -818,19 +818,6 @@ function hasCommittedIdleCheckpointProgressEvidence(
     status.workspace?.redactedStatus?.hostedMailboxConversationImportedSeq;
   return typeof workspaceImportedSeq === "string"
     && compareMailboxSeq(workspaceImportedSeq, input.expectedConversationSeqEnd) >= 0;
-}
-
-function findDeferredMailboxImportLog(
-  logs: readonly HostedRuntimeLogEntry[],
-  input: {
-    expectedConversationSeqEnd: string;
-    expectedConversationSeqStart?: string;
-    expectedWorkspaceVersion?: string;
-  },
-): HostedRuntimeLogEntry | null {
-  return [...logs].reverse().find((entry) =>
-    isDeferredMailboxImportLog(entry, input)
-  ) ?? null;
 }
 
 function findForegroundMailboxProgressLog(

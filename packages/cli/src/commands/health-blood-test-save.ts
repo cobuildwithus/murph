@@ -1,4 +1,4 @@
-import { VaultError, appendBloodTest, upsertEvent } from "@murphai/core";
+import type { appendBloodTest } from "@murphai/core";
 import {
   BLOOD_TEST_FASTING_STATUSES,
   BLOOD_TEST_RESULT_FLAGS,
@@ -18,14 +18,11 @@ import {
   timeZoneSchema,
 } from "@murphai/operator-config/vault-cli-contracts";
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
+import type { VaultServices } from "@murphai/vault-usecases";
 import type { ZodIssue } from "@murphai/contracts/zod-runtime";
 import { Cli, z } from "incur";
 
-import { suggestedCommandsCta } from "./command-factory-primitives.js";
 import { createHealthEntityCrudGroup } from "./health-entity-command-registry.js";
 import { publicValidationIssue } from "./public-validation-issue.js";
 
@@ -691,6 +688,7 @@ function isUnsupportedSpecializedEventUpsert(error: unknown): boolean {
 }
 
 async function saveBloodTest(input: Parameters<typeof buildBloodTestAppendInput>[0]) {
+  const { VaultError, appendBloodTest, upsertEvent } = await import("@murphai/core");
   if (input.eventId !== undefined) {
     try {
       const upserted = await upsertEvent({
@@ -834,27 +832,7 @@ export function registerBloodTestCommands(
       });
       const saved = toBloodTestSaveResult(context.options.vault, result);
 
-      return context.ok(saved, {
-        cta: suggestedCommandsCta([
-          {
-            command: "blood-test show",
-            args: {
-              id: saved.eventId,
-            },
-            description: "Show the saved blood test.",
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: "blood-test list",
-            description: "List blood tests.",
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      });
+      return saved;
     },
   });
 

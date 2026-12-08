@@ -12,6 +12,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
+import * as runtimeState from '@murphai/runtime-state/node'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -85,6 +86,7 @@ import {
   deliverAssistantOutboxReaction,
   deliverAssistantOutboxMessage,
   listAssistantOutboxIntentsForAutoReplyRoute,
+  listAssistantOutboxIntentsForTurns,
   listAssistantOutboxIntentsLocal,
   markAssistantOutboxMessageVolumeReceiptRecorded,
   rescheduleAssistantOutboxMessageVolumeReceipt,
@@ -312,6 +314,23 @@ describe('assistant outbox runtime', () => {
     expect(onPersistenceTiming.mock.calls[1]?.[0]).not.toHaveProperty('turnTimingOutboxDiagnosticMs')
     expect(await readAssistantOutboxIntent(vaultRoot, intent.intentId))
       .toMatchObject({ intentId: intent.intentId, status: 'pending' })
+  })
+
+  it('does no filesystem work for an empty turn and leaves unrelated intent files unread', async () => {
+    const { paths, vaultRoot } = await createAssistantVault('assistant-outbox-turn-boundary-')
+    await expect(listAssistantOutboxIntentsForTurns(path.join(vaultRoot, 'never-opened'), [])).resolves.toEqual([])
+    await expect(access(path.join(vaultRoot, 'never-opened'))).rejects.toMatchObject({ code: 'ENOENT' })
+    const intent = await createIntent(vaultRoot, { channel: 'telegram', explicitTarget: 'fixture-room' })
+    const sibling = await saveAssistantOutboxIntent(vaultRoot, { ...intent, intentId: 'outbox_turn_sibling' })
+    const unrelated = await saveAssistantOutboxIntent(vaultRoot, {
+      ...intent, intentId: 'outbox_other_turn', turnId: 'turn_other',
+    })
+    const unrelatedPath = path.join(paths.outboxDirectory, `${unrelated.intentId}.json`)
+    await writeFile(unrelatedPath, '{invalid-json')
+    const boundary = await listAssistantOutboxIntentsForTurns(vaultRoot, [sibling.intentId])
+    expect(boundary.map(row => row.intentId).sort()).toEqual([intent.intentId, sibling.intentId].sort())
+    // Reading malformed intent JSON quarantines the file.
+    await expect(access(unrelatedPath)).resolves.toBeUndefined()
   })
 
   it('prepares only outbox and projection state for empty foreground reads and projection recovery', async () => {
@@ -1172,6 +1191,7 @@ describe('assistant outbox runtime', () => {
       'outbox_auto_reply_route_bound_100',
     )
 
+    const openDatabase = vi.spyOn(runtimeState, 'openSqliteRuntimeDatabase')
     const groupedNativeReplyHistory =
       await listAssistantOutboxIntentsForAutoReplyRoute({
         actorId: sent.actorId,
@@ -1185,6 +1205,7 @@ describe('assistant outbox runtime', () => {
         threadId: sent.threadId,
         vault: vaultRoot,
       })
+    expect(openDatabase).toHaveBeenCalledTimes(1)
     expect(groupedNativeReplyHistory).toHaveLength(100)
     expect(groupedNativeReplyHistory.slice(0, 2).map((intent) =>
       intent.intentId
@@ -3613,32 +3634,6 @@ describe('assistant outbox runtime', () => {
     expect(retry.media).toEqual(stableIntent.media)
   })
 
-  it('keeps same-text assistant segments distinct when their dedupe tokens differ', async () => {
-    const { vaultRoot } = await createAssistantVault('assistant-outbox-segment-dedupe-')
-
-    const firstSegment = await createIntent(vaultRoot, {
-      dedupeToken: 'assistant-segment:turn-segment-dedupe:0',
-      message: 'Same final text.',
-      sessionId: 'session-segment-dedupe',
-      turnId: 'turn-segment-dedupe',
-    })
-    const secondSegment = await createIntent(vaultRoot, {
-      dedupeToken: 'assistant-segment:turn-segment-dedupe:1',
-      message: 'Same final text.',
-      sessionId: 'session-segment-dedupe',
-      turnId: 'turn-segment-dedupe',
-    })
-    const retryFirstSegment = await createIntent(vaultRoot, {
-      dedupeToken: 'assistant-segment:turn-segment-dedupe:0',
-      message: 'Same final text.',
-      sessionId: 'session-segment-dedupe',
-      turnId: 'turn-segment-dedupe',
-    })
-
-    expect(secondSegment.intentId).not.toBe(firstSegment.intentId)
-    expect(retryFirstSegment.intentId).toBe(firstSegment.intentId)
-  })
-
   it('lists intents oldest-first and quarantines malformed inventory files', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-08T12:00:00.000Z'))
@@ -3718,6 +3713,109 @@ describe('assistant outbox runtime', () => {
       { message: 'Second bubble' },
       { message: 'Final bubble' },
     ])
+  })
+
+  describe('a stored intent that carries a recap video', () => {
+    // The identity Web accepted, and beside it the one decision the Linq sender saved.
+    const recapVideo = {
+      generationId: 'a'.repeat(32),
+      hash: 'b'.repeat(64),
+      byteLength: 5_200_000,
+      form: 'attachment',
+      attachmentId: 'synthetic-attachment',
+    }
+    const recapMessage = 'The mat entered evidence.\nWatch the recap: https://recaps.murph.test/recap/synthetic-game'
+    const seed = async (prefix: string) => {
+      const { paths, vaultRoot } = await createAssistantVault(prefix)
+      const seeded = await createIntent(vaultRoot, { channel: 'linq', message: recapMessage })
+      const file = path.join(paths.outboxDirectory, `${seeded.intentId}.json`)
+      return { file, seeded, vaultRoot }
+    }
+
+    it('is read, kept across rewrites and handed to the Linq sender beside the unchanged message', async () => {
+      const { file, seeded, vaultRoot } = await seed('assistant-outbox-recap-video-')
+      // Nothing writes the field: an intent made today has none, and is stored as before.
+      expect(seeded).not.toHaveProperty('recapVideo')
+      expect(JSON.parse(await readFile(file, 'utf8'))).not.toHaveProperty('recapVideo')
+
+      await writeFile(file, JSON.stringify({ ...seeded, recapVideo }), 'utf8')
+      await expect(readAssistantOutboxIntent(vaultRoot, seeded.intentId)).resolves.toEqual({ ...seeded, recapVideo })
+      await expect(listAssistantOutboxIntentsLocal(vaultRoot)).resolves.toMatchObject([{ intentId: seeded.intentId, recapVideo }])
+
+      mockedDeliverAssistantMessageOverBinding.mockResolvedValueOnce({
+        delivery: createDelivery({ channel: 'linq' }),
+        deliveryDeduplicated: false,
+        deliveryTransportIdempotent: false,
+        outboxIntentId: null,
+        session: undefined,
+      })
+      const sent = await dispatchAssistantOutboxIntent({ force: true, intentId: seeded.intentId, vault: vaultRoot })
+      expect(sent.intent.status).toBe('sent')
+      // The message and its media are as for an intent without the field; only the Linq sender's
+      // dependencies carry the saved decision, which it replays.
+      const delivered = mockedDeliverAssistantMessageOverBinding.mock.lastCall?.[0]
+      expect(delivered).toMatchObject({ message: recapMessage })
+      expect(delivered?.media ?? []).toEqual([])
+      expect(JSON.stringify(delivered)).not.toMatch(/recapVideo|synthetic-attachment/u)
+      expect(mockedDeliverAssistantMessageOverBinding.mock.lastCall?.[1]?.linqRecapVideo?.video).toEqual(recapVideo)
+      // The ownership-checked rewrite to "sent" kept the field whole.
+      await expect(readAssistantOutboxIntent(vaultRoot, seeded.intentId)).resolves.toMatchObject({ status: 'sent', recapVideo })
+      expect(JSON.parse(await readFile(file, 'utf8')).recapVideo).toEqual(recapVideo)
+    })
+
+    it.each([
+      ['a hash that is not one', { ...recapVideo, hash: 'not-a-hash' }],
+      ['a file over the size bound', { ...recapVideo, byteLength: 8_000_001 }],
+      ['no generation', { hash: recapVideo.hash, byteLength: recapVideo.byteLength }],
+      ['a path instead of an identity', 'media/recap.mp4'],
+      ['null', null],
+    ])('drops %s and still reads and sends the message', async (_name, malformed) => {
+      const { file, seeded, vaultRoot } = await seed('assistant-outbox-recap-video-malformed-')
+      await writeFile(file, JSON.stringify({ ...seeded, recapVideo: malformed }), 'utf8')
+      const stored = await readAssistantOutboxIntent(vaultRoot, seeded.intentId)
+      expect(stored).toEqual(seeded)
+      expect(stored?.recapVideo).toBeUndefined()
+      mockedDeliverAssistantMessageOverBinding.mockResolvedValueOnce({
+        delivery: createDelivery({ channel: 'linq' }),
+        deliveryDeduplicated: false,
+        deliveryTransportIdempotent: false,
+        outboxIntentId: null,
+        session: undefined,
+      })
+      const sent = await dispatchAssistantOutboxIntent({ force: true, intentId: seeded.intentId, vault: vaultRoot })
+      expect(sent.intent.status).toBe('sent')
+      expect(mockedDeliverAssistantMessageOverBinding.mock.lastCall?.[0]).toMatchObject({ message: recapMessage })
+    })
+
+    it('names the same identity Web returns', async () => {
+      const { recapVideoIdentitySchema } = await import('@murphai/contracts/recap-show')
+      const { assistantOutboxRecapVideoSchema } = await import('@murphai/operator-config/assistant-cli-contracts')
+      const identity = { generationId: recapVideo.generationId, hash: recapVideo.hash, byteLength: recapVideo.byteLength }
+      for (const candidate of [identity, { ...identity, byteLength: 8_000_000 }, { ...identity, byteLength: 8_000_001 }, { ...identity, byteLength: 0 },
+        { ...identity, hash: 'B'.repeat(64) }, { ...identity, generationId: '' }, { ...identity, generationId: 'g'.repeat(129) }, { hash: identity.hash }]) {
+        expect(assistantOutboxRecapVideoSchema.safeParse(candidate).success).toBe(recapVideoIdentitySchema.safeParse(candidate).success)
+      }
+      expect(assistantOutboxRecapVideoSchema.parse(recapVideo)).toEqual(recapVideo)
+    })
+
+    it.skipIf(process.env.MURPH_VERIFY_RECAP_SKEW !== '1')('is the outbox reader\'s rollback floor: the previous release refuses the intent', async () => {
+      const { execFileSync } = await import('node:child_process')
+      const { randomUUID } = await import('node:crypto')
+      const { fileURLToPath } = await import('node:url')
+      const { seeded } = await seed('assistant-outbox-recap-video-skew-')
+      const root = fileURLToPath(new URL('../../../', import.meta.url))
+      const old = new URL(`../../operator-config/src/.recap-video-outbox-skew-${randomUUID()}.ts`, import.meta.url)
+      await writeFile(old, execFileSync('git', ['show', '8e03afa98451f0b7ae0de30531dd8be715f12199:packages/operator-config/src/assistant-cli-contracts.ts'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }), { flag: 'wx' })
+      try {
+        const base = await import(old.href) as typeof import('@murphai/operator-config/assistant-cli-contracts')
+        // An intent without the field is the same record to both releases.
+        expect(base.assistantOutboxIntentSchema.parse(seeded)).toEqual(seeded)
+        // The previous release refuses one with it, which is what its reader quarantines.
+        expect(base.assistantOutboxIntentSchema.safeParse({ ...seeded, recapVideo }).success).toBe(false)
+      } finally {
+        await rm(old, { force: true })
+      }
+    })
   })
 
   it('quarantines stale outbox intents with removed legacy fields instead of normalizing them', async () => {
@@ -5243,7 +5341,27 @@ describe('assistant outbox runtime', () => {
     expect(setLinqMessageReaction).not.toHaveBeenCalled()
   })
 
-  it('keeps deduped Linq reaction updates non-idempotent', async () => {
+  it.each([
+    {
+      name: 'updated reaction and target',
+      reaction: 'laugh',
+      targetMessageId: 'linq-message-new',
+      legacyIdempotent: false,
+      answeredMailboxItemIds: ['mailbox-linq-reaction-update'],
+    },
+    {
+      name: 'unchanged legacy intent',
+      reaction: 'heart',
+      targetMessageId: 'linq-message-old',
+      legacyIdempotent: true,
+      answeredMailboxItemIds: [],
+    },
+  ] as const)('keeps Linq reaction non-idempotent for $name', async ({
+    reaction,
+    targetMessageId,
+    legacyIdempotent,
+    answeredMailboxItemIds,
+  }) => {
     const { vaultRoot } = await createAssistantVault(
       'assistant-outbox-linq-reaction-update-',
     )
@@ -5275,6 +5393,7 @@ describe('assistant outbox runtime', () => {
     const retryable = await saveAssistantOutboxIntent(vaultRoot, {
       ...queued.intent,
       attemptCount: 1,
+      deliveryTransportIdempotent: legacyIdempotent,
       lastAttemptAt: '2026-04-08T01:00:00.000Z',
       lastError: {
         code: 'ASSISTANT_LINQ_REACTION_FAILED',
@@ -5286,113 +5405,39 @@ describe('assistant outbox runtime', () => {
     })
 
     const sent = await deliverAssistantOutboxReaction({
-      answeredMailboxItemIds: ['mailbox-linq-reaction-update'],
+      answeredMailboxItemIds,
       channel: 'linq',
       dedupeToken: 'linq-reaction-slot',
       dependencies: {
         setLinqMessageReaction,
       },
       explicitTarget: 'linq-chat-update',
-      reaction: 'laugh',
+      reaction,
       sessionId: retryable.sessionId,
-      targetMessageId: 'linq-message-new',
+      targetMessageId,
       turnId: retryable.turnId,
       vault: vaultRoot,
     })
 
     expect(sent.kind).toBe('sent')
     expect(sent.intent.intentId).toBe(queued.intent.intentId)
-    expect(sent.intent.answeredMailboxItemIds).toEqual([
-      'mailbox-linq-reaction-update',
-    ])
+    expect(sent.intent.answeredMailboxItemIds).toEqual(answeredMailboxItemIds)
     expect(sent.intent.deliveryTransportIdempotent).toBe(false)
     expect(sent.intent.operation).toEqual({
       kind: 'message-reaction',
-      reaction: 'laugh',
+      reaction,
     })
-    expect(sent.intent.replyToMessageId).toBe('linq-message-new')
+    expect(sent.intent.replyToMessageId).toBe(targetMessageId)
     await expect(
       readAssistantOutboxIntent(vaultRoot, queued.intent.intentId),
     ).resolves.toMatchObject({
-      answeredMailboxItemIds: ['mailbox-linq-reaction-update'],
+      answeredMailboxItemIds,
       deliveryTransportIdempotent: false,
       operation: {
         kind: 'message-reaction',
-        reaction: 'laugh',
+        reaction,
       },
-      replyToMessageId: 'linq-message-new',
-    })
-    expect(setLinqMessageReaction).toHaveBeenCalledTimes(1)
-  })
-
-  it('rederives Linq reaction idempotency on unchanged dedupe hits', async () => {
-    const { vaultRoot } = await createAssistantVault(
-      'assistant-outbox-linq-reaction-dedupe-idempotency-',
-    )
-    const setLinqMessageReaction = vi.fn(async (input: {
-      reaction: 'heart' | 'thumbs_up' | 'laugh'
-      target: string
-      targetMessageId: string
-    }) => ({
-      reaction: input.reaction,
-      target: input.target,
-      targetKind: 'thread' as const,
-      targetMessageId: input.targetMessageId,
-    }))
-
-    const queued = await deliverAssistantOutboxReaction({
-      channel: 'linq',
-      dedupeToken: 'linq-reaction-same-slot',
-      dispatchMode: 'queue-only',
-      explicitTarget: 'linq-chat-same',
-      reaction: 'heart',
-      sessionId: 'session-linq-reaction-same',
-      targetMessageId: 'linq-message-same',
-      turnId: 'turn-linq-reaction-same',
-      vault: vaultRoot,
-    })
-    expect(queued.kind).toBe('queued')
-
-    const retryable = await saveAssistantOutboxIntent(vaultRoot, {
-      ...queued.intent,
-      attemptCount: 1,
-      deliveryTransportIdempotent: true,
-      lastAttemptAt: '2026-04-08T01:00:00.000Z',
-      lastError: {
-        code: 'ASSISTANT_LINQ_REACTION_FAILED',
-        message: 'legacy idempotency flag',
-      },
-      nextAttemptAt: '2099-01-01T00:00:00.000Z',
-      status: 'retryable',
-      updatedAt: '2026-04-08T01:00:00.000Z',
-    })
-
-    const sent = await deliverAssistantOutboxReaction({
-      channel: 'linq',
-      dedupeToken: 'linq-reaction-same-slot',
-      dependencies: {
-        setLinqMessageReaction,
-      },
-      explicitTarget: 'linq-chat-same',
-      reaction: 'heart',
-      sessionId: retryable.sessionId,
-      targetMessageId: 'linq-message-same',
-      turnId: retryable.turnId,
-      vault: vaultRoot,
-    })
-
-    expect(sent.kind).toBe('sent')
-    expect(sent.intent.intentId).toBe(queued.intent.intentId)
-    expect(sent.intent.deliveryTransportIdempotent).toBe(false)
-    await expect(
-      readAssistantOutboxIntent(vaultRoot, queued.intent.intentId),
-    ).resolves.toMatchObject({
-      deliveryTransportIdempotent: false,
-      operation: {
-        kind: 'message-reaction',
-        reaction: 'heart',
-      },
-      replyToMessageId: 'linq-message-same',
+      replyToMessageId: targetMessageId,
     })
     expect(setLinqMessageReaction).toHaveBeenCalledTimes(1)
   })
@@ -5705,7 +5750,7 @@ describe('assistant outbox runtime', () => {
       'assistant-segment-outbox-dedupe-',
     )
 
-    await deliverAssistantOutboxMessage({
+    const first = await deliverAssistantOutboxMessage({
       channel: 'telegram',
       dedupeToken: 'assistant-segment:turn-duplicate-text:0',
       dispatchMode: 'queue-only',
@@ -5716,7 +5761,7 @@ describe('assistant outbox runtime', () => {
       turnId: 'turn-duplicate-text',
       vault: vaultRoot,
     })
-    await deliverAssistantOutboxMessage({
+    const second = await deliverAssistantOutboxMessage({
       channel: 'telegram',
       dedupeToken: 'assistant-segment:turn-duplicate-text:1',
       dispatchMode: 'queue-only',
@@ -5727,7 +5772,7 @@ describe('assistant outbox runtime', () => {
       turnId: 'turn-duplicate-text',
       vault: vaultRoot,
     })
-    await deliverAssistantOutboxMessage({
+    const replayed = await deliverAssistantOutboxMessage({
       channel: 'telegram',
       dedupeToken: 'assistant-segment:turn-duplicate-text:1',
       dispatchMode: 'queue-only',
@@ -5739,50 +5784,53 @@ describe('assistant outbox runtime', () => {
       vault: vaultRoot,
     })
 
+    expect(first.kind).toBe('queued')
+    expect(second.kind).toBe('queued')
+    expect(replayed.kind).toBe('queued')
+    expect(second.intent.intentId).not.toBe(first.intent.intentId)
+    expect(replayed.intent.intentId).toBe(second.intent.intentId)
     const intents = await listAssistantOutboxIntentsLocal(vaultRoot)
     expect(intents.map((intent) => intent.message)).toEqual(['Done.', 'Done.'])
     expect(new Set(intents.map((intent) => intent.intentId)).size).toBe(2)
   })
 
-  it('persists inferred Linq thread delivery on queue-only intents before dispatch', async () => {
+  it.each(['linq', 'telegram'] as const)('persists inferred %s thread delivery before queued dispatch', async (channel) => {
     const { vaultRoot } = await createAssistantVault(
-      'assistant-outbox-linq-thread-inferred-',
+      `assistant-outbox-${channel}-thread-inferred-`,
     )
 
+    const answeredMailboxItemIds = channel === 'linq'
+      ? ['mailbox_item_prepared_retry_1', 'mailbox_item_prepared_retry_2']
+      : []
+    const threadId = `${channel}-thread-inferred`
     const queued = await deliverAssistantOutboxMessage({
-      answeredMailboxItemIds: [
-        'mailbox_item_prepared_retry_1',
-        'mailbox_item_prepared_retry_2',
-      ],
-      channel: 'linq',
+      answeredMailboxItemIds,
+      channel,
       dispatchMode: 'queue-only',
-      message: 'queue the Linq reminder',
-      sessionId: 'session-linq-thread-inferred',
-      threadId: 'linq-thread-inferred',
+      message: 'queue the reminder',
+      sessionId: `session-${channel}-thread-inferred`,
+      threadId,
       threadIsDirect: true,
-      turnId: 'turn-linq-thread-inferred',
+      turnId: `turn-${channel}-thread-inferred`,
       vault: vaultRoot,
     })
 
     expect(queued.kind).toBe('queued')
-    expect(queued.intent.answeredMailboxItemIds).toEqual([
-      'mailbox_item_prepared_retry_1',
-      'mailbox_item_prepared_retry_2',
-    ])
+    expect(queued.intent.answeredMailboxItemIds).toEqual(answeredMailboxItemIds)
     expect(queued.intent.bindingDelivery).toEqual({
       kind: 'thread',
-      target: 'linq-thread-inferred',
+      target: threadId,
     })
     expect(mockedDeliverAssistantMessageOverBinding).not.toHaveBeenCalled()
 
     mockedDeliverAssistantMessageOverBinding.mockResolvedValueOnce({
       delivery: createDelivery({
-        channel: 'linq',
+        channel,
         idempotencyKey: queued.intent.deliveryIdempotencyKey,
-        providerMessageId: 'provider-linq-thread-inferred',
-        providerThreadId: 'linq-thread-inferred',
+        providerMessageId: `provider-${channel}-thread-inferred`,
+        ...(channel === 'linq' ? { providerThreadId: threadId } : {}),
         sentAt: '2026-04-08T03:03:00.000Z',
-        target: 'linq-thread-inferred',
+        target: threadId,
         targetKind: 'thread',
       }),
       deliveryDeduplicated: false,
@@ -5800,81 +5848,15 @@ describe('assistant outbox runtime', () => {
     expect(dispatched.intent.status).toBe('sent')
     expect(mockedDeliverAssistantMessageOverBinding).toHaveBeenCalledWith(
       expect.objectContaining({
-        answeredMailboxItemIds: [
-          'mailbox_item_prepared_retry_1',
-          'mailbox_item_prepared_retry_2',
-        ],
+        answeredMailboxItemIds,
         session: {
           binding: expect.objectContaining({
-            channel: 'linq',
+            channel,
             delivery: {
               kind: 'thread',
-              target: 'linq-thread-inferred',
+              target: threadId,
             },
-            threadId: 'linq-thread-inferred',
-            threadIsDirect: true,
-          }),
-        },
-      }),
-      undefined,
-    )
-  })
-
-  it('persists inferred Telegram thread delivery on queue-only intents before dispatch', async () => {
-    const { vaultRoot } = await createAssistantVault(
-      'assistant-outbox-telegram-thread-inferred-',
-    )
-
-    const queued = await deliverAssistantOutboxMessage({
-      channel: 'telegram',
-      dispatchMode: 'queue-only',
-      message: 'queue the Telegram reminder',
-      sessionId: 'session-telegram-thread-inferred',
-      threadId: 'telegram-thread-inferred',
-      threadIsDirect: true,
-      turnId: 'turn-telegram-thread-inferred',
-      vault: vaultRoot,
-    })
-
-    expect(queued.kind).toBe('queued')
-    expect(queued.intent.bindingDelivery).toEqual({
-      kind: 'thread',
-      target: 'telegram-thread-inferred',
-    })
-    expect(mockedDeliverAssistantMessageOverBinding).not.toHaveBeenCalled()
-
-    mockedDeliverAssistantMessageOverBinding.mockResolvedValueOnce({
-      delivery: createDelivery({
-        channel: 'telegram',
-        idempotencyKey: queued.intent.deliveryIdempotencyKey,
-        providerMessageId: 'provider-telegram-thread-inferred',
-        sentAt: '2026-04-08T03:03:00.000Z',
-        target: 'telegram-thread-inferred',
-        targetKind: 'thread',
-      }),
-      deliveryDeduplicated: false,
-      deliveryTransportIdempotent: true,
-      outboxIntentId: null,
-      session: undefined,
-    })
-
-    const dispatched = await dispatchAssistantOutboxIntent({
-      intentId: queued.intent.intentId,
-      vault: vaultRoot,
-    })
-
-    expect(dispatched.deliveryError).toBeNull()
-    expect(dispatched.intent.status).toBe('sent')
-    expect(mockedDeliverAssistantMessageOverBinding).toHaveBeenCalledWith(
-      expect.objectContaining({
-        session: {
-          binding: expect.objectContaining({
-            channel: 'telegram',
-            delivery: {
-              kind: 'thread',
-              target: 'telegram-thread-inferred',
-            },
-            threadId: 'telegram-thread-inferred',
+            threadId,
             threadIsDirect: true,
           }),
         },

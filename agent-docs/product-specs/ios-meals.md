@@ -295,8 +295,8 @@ The replica Meals reader inventory is:
 
 | Reader | Pre-reader behavior when a meal carries `fiberGrams` |
 | --- | --- |
-| Web server: `browser-vault/loader.ts`, used by companion Meals list/detail/removal, Journal, numbers, demographics, and the production canary | Full and core parsers call the strict Meals schema and reject the key, even when null. Meals maps this failure to `MEALS_PROJECTION_UNAVAILABLE`; other core consumers also fail decoding. |
-| Browser bundle: `browser-vault/context.tsx` / `warm-store.ts` through `loader.ts`, and Settings data export through `export.ts` | The same strict full/core parsers reject it. An already-open tab keeps its old reader after Web promotion. |
+| Web server: `browser-vault/loader.ts`, used by companion Meals list/detail/removal, Journal, numbers, demographics, Home lab presence, and the production canary | Full and core parsers call the strict Meals schema and reject the key, even when null. Meals maps this failure to `MEALS_PROJECTION_UNAVAILABLE`; other core consumers also fail decoding. |
+| Browser readers: Settings data export through `export.ts`; older open tabs may retain the retired dashboard loader bundle | The same strict full/core parsers reject it. An already-open tab keeps its old reader after Web promotion. |
 | Hosted Cloudflare Worker: `browser-vault-store.ts` `encodeBrowserVaultReplicaChildren`, reached by runner outbound replica writes | Strictly parses the full replica before splitting and encrypting it; an old Worker rejects a new runner's fiber output. Ciphertext session delivery itself does not parse Meals. |
 | Hosted runner: `hosted-runtime/browser-vault-replica.ts` through `buildCompanionMealsProjection` | Validates its own built projection with the strict schema, but does not consume the saved replica Meals section. An old runner reads existing canonical fiber and omits it from its output, so it does not reject a new saved replica. |
 | Operational checkpoint recovery: `apps/cloudflare/scripts/checkpoint-recovery-replica.ts` | Its full-replica parser also rejects the key; run it from the reader release or newer. |
@@ -364,14 +364,14 @@ the same selection to session creation and decoding. It never wakes or refreshes
 the runtime and adds no persisted projection.
 
 The response has exactly `timeZone`, `savedAt` (replica generation timestamp),
-`freshness`, `window: { from, through }`, `demographics`, and `numbers`. The window is 365 inclusive
+`freshness`, `window: { from, through }`, `demographics`, `heightCm`, `weightKg`, and `numbers`. The window is 365 inclusive
 local dates ending today (all the replica keeps, `METRIC_LOOKBACK_DAYS`), so the
 app's charts can show up to a year, in the vault's canonical zone, already saved in core's
 `meals.timeZone` even for members with no meals. Legacy replicas without that zone
 return retryable 503 `NUMBERS_PROJECTION_UNAVAILABLE`; there is no UTC fallback.
 `freshness` uses the same age/generation assessment as Journal. A missing replica,
 missing legacy replica object or legacy empty session returns exactly
-`{ "numbers": null, "demographics": null, "freshness": "stale" }`. Missing requested buckets or unreadable
+`{ "numbers": null, "demographics": null, "heightCm": null, "weightKg": null, "freshness": "stale" }`. Missing requested buckets or unreadable
 saved data return the same retryable 503. A known generation-18 reference with a
 missing object or empty session also returns 503 instead of implying absence. Unknown query parameters return 400
 `NUMBERS_INVALID_REQUEST` before replica I/O.
@@ -382,6 +382,11 @@ Each is null when no usable daily value exists in the window; otherwise it has:
 - `unit`: respectively `bpm`, `minutes`, `steps`, `ml/kg/min`.
 - `source`: the latest value's source label, such as `WHOOP` or `Manual`, or null.
   The app ranks resting heart rate by it, because some devices read overnight.
+  Source preference applies within each date; it never removes other dates from
+  history. Device changes and health-store-only days remain in the series and
+  comparisons. The latest saved reading supplies the source label, including
+  explicit manual readings. Apple Health provenance alone does not identify an
+  Apple Watch.
 - `reported`: true when the latest value is manual, whether entered in the app
   or saved through chat; false for device readings. The server shares the
   exported manual-source rule with runtime projections. The app never compares
@@ -410,7 +415,20 @@ for heart rate, sleep and steps, and one decimal for VO2. Delta keeps the raw
 current-minus-baseline direction. No source IDs, labels, health context, meals,
 notes, lab rows or metric-selection metadata appear in this response.
 
-### Typed VO2 readings
+`heightCm` serves About you independently of memory demographics. It is the
+canonical latest-valid `body-height` selection from the already-loaded
+`metricsIndex`, in cm, or null. All sources participate, including manual,
+WHOOP, Junction and clinical measurements; canonical same-date source
+precedence and observation ordering remain unchanged. A height stands until a
+newer one replaces it, however old: the replica selects it from every point,
+past the 365-day lookback. `weightKg` is the same for `body-weight`, in kg.
+No height or
+weight history, source metadata or additional bucket is returned.
+`readCompanionBody` is the server helper for an already-authorized replica;
+the shared `readCompanionHealthSeries` result also includes `heightCm` and
+`weightKg` under its existing authority checks. Reads do not wake publication after an accepted save.
+
+### Typed measurements
 
 `POST /api/device-sync/companion/measurements` uses the native bearer session,
 active member access and Browser Vault consent. It accepts at most 1 KiB of JSON
@@ -425,8 +443,9 @@ and no query parameters:
 }
 ```
 
-The metric is closed to `estimated-vo2-max`; value must be finite and within
-10–90 inclusive. `requestedAt` is the real time of entry and may be at most
+The metric is closed to `estimated-vo2-max` (10–90 inclusive, mL/kg/min),
+`body-height` (50–272 inclusive, cm) and `body-weight` (20–350 inclusive, kg). Values must be finite; decimals are
+accepted. One range table owns validation for both. `requestedAt` is the real time of entry and may be at most
 24 hours ahead of server time. A delayed retry keeps its original timestamp and
 action id. A new entry uses a new id and time. Invalid input returns 400
 `MEASUREMENT_INVALID_REQUEST`; oversized bodies return 413. There is no caller
@@ -511,11 +530,12 @@ mailbox admission. This does not confirm the canonical write. Changed payload or
 timestamp under the same ID returns 409 `MEMBER_ACTION_ID_CONFLICT`; invalid
 fields return 400 `DEMOGRAPHICS_INVALID_REQUEST` (oversize is 413).
 
-Admission requires both the saved reference and decoded core to have generation
-18 or newer with demographics, otherwise retryable 503
-`DEMOGRAPHICS_PROJECTION_UNAVAILABLE`. It rechecks native auth, product access and
-current consent under the existing admission lock. Messages setup is unnecessary;
-Messages extension credentials do not gain demographic write authority.
+Admission requires the saved replica reference to have generation 18 or newer
+(without downloading or decrypting the `core` shard on save), otherwise
+retryable 503 `DEMOGRAPHICS_PROJECTION_UNAVAILABLE`. It rechecks native auth,
+product access and current consent under the existing admission lock. Messages
+setup is unnecessary; Messages extension credentials do not gain demographic
+write authority.
 
 `GET /api/device-sync/companion/member-actions/<actionId>` uses the same native
 bearer/current-consent boundary and no query parameters. It reads only the

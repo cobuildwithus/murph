@@ -23,7 +23,6 @@ const mocks = vi.hoisted(() => ({
   readHostedMemberBillingSnapshot: vi.fn(),
   readHostedMemberCoreState: vi.fn(),
   readHostedMemberPulseTrialBillingDecisionSnapshot: vi.fn(),
-  readHostedMemberStripeBillingLookupState: vi.fn(),
   readHostedMemberStripeBillingRef: vi.fn(),
   requireHostedStripeApi: vi.fn(),
   cancelStripeSubscription: vi.fn(),
@@ -69,8 +68,6 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-billing-store", async () => {
       mocks.acceptHostedMemberStripeCheckoutCompletionTx,
     clearHostedMemberStripeCheckoutAttemptForSessionTx:
       mocks.clearHostedMemberStripeCheckoutAttemptForSessionTx,
-    readHostedMemberStripeBillingLookupState:
-      mocks.readHostedMemberStripeBillingLookupState,
     readHostedMemberStripeBillingRef:
       mocks.readHostedMemberStripeBillingRef,
     writeHostedMemberStripeBillingRefTx: mocks.writeHostedMemberStripeBillingRef,
@@ -175,7 +172,6 @@ import {
   HostedStripeFamilySponsoredCleanupPendingError,
 } from "@/src/lib/hosted-onboarding/stripe-billing-events";
 import {
-  createHostedStripeCustomerLookupKey,
   createHostedStripeSubscriptionLookupKey,
 } from "@/src/lib/hosted-onboarding/contact-privacy";
 
@@ -280,12 +276,7 @@ describe("applyStripeCheckoutCompleted", () => {
       stripeCustomerId: "cus_123",
       stripeSubscriptionId: "sub_superseded",
     });
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValue({
-      stripeCustomerLookupKey:
-        createHostedStripeCustomerLookupKey("cus_123"),
-      stripeSubscriptionLookupKey:
-        createHostedStripeSubscriptionLookupKey("sub_123"),
-    });
+
     mocks.acceptHostedMemberStripeCheckoutCompletionTx.mockResolvedValue({
       billingRef: {},
       kind: "accepted",
@@ -602,7 +593,7 @@ describe("applyStripeCheckoutCompleted", () => {
     mocks.lookupHostedAccountGroupIdByStripeSubscriptionId.mockResolvedValue(
       "hbag_family",
     );
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValue(null);
+
     const session = {
       created: 1_744_416_000,
       customer: "cus_123",
@@ -688,7 +679,7 @@ describe("applyStripeCheckoutCompleted", () => {
         kind: "bound_subscription",
         ownerMemberId: "member_123",
       });
-      mocks.readHostedMemberStripeBillingLookupState.mockResolvedValue(null);
+
 
       for (const source of ["browser", "webhook"] as const) {
         if (source === "webhook") {

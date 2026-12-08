@@ -84,10 +84,7 @@ describe("hosted ops growth sponsorship metrics", () => {
         $queryRaw: vi.fn().mockRejectedValue(error),
       } as HostedGrowthSponsorshipQueryClient,
     )).resolves.toEqual({ available: false });
-    expect(errorSpy).toHaveBeenCalledWith(
-      "Failed to read hosted growth sponsorship metrics.",
-      error,
-    );
+    expect(errorSpy.mock.calls).toEqual([["Failed to read hosted growth sponsorship metrics."]]);
 
     errorSpy.mockRestore();
   });
@@ -113,15 +110,7 @@ describe("hosted ops growth sponsorship metrics", () => {
         }]),
       } as HostedGrowthSponsorshipQueryClient,
     )).resolves.toEqual({ available: false });
-    expect(errorSpy).toHaveBeenCalledWith(
-      "Failed to read hosted growth sponsorship metrics.",
-      expect.any(TypeError),
-    );
-    const loggedError = errorSpy.mock.calls[0]?.[1];
-    expect(loggedError).toBeInstanceOf(TypeError);
-    expect((loggedError as Error).message).toContain(
-      "activeMonthlyCapUsdCents",
-    );
+    expect(errorSpy.mock.calls).toEqual([["Failed to read hosted growth sponsorship metrics."]]);
 
     errorSpy.mockRestore();
   });

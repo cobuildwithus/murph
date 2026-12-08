@@ -128,17 +128,25 @@ export function parseStoredWearableSummary<TSummary>(
   summaryKind: StoredWearableMetricSummaryKind,
   summaryJson: string,
 ): TSummary | null {
-  const summary = parseJsonValue<TSummary | null>(summaryJson, null);
+  return parseStoredWearableSummaryValue<TSummary>(
+    summaryKind,
+    parseJsonValue<unknown>(summaryJson, null),
+  );
+}
+
+export function parseStoredWearableSummaryValue<TSummary>(
+  summaryKind: StoredWearableMetricSummaryKind,
+  value: unknown,
+): TSummary | null {
   // isJsonObject also rejects arrays, which `typeof` alone would let leak
   // into runtime summary lists as corrupt rows.
-  if (!isJsonObject(summary)) {
+  if (!isJsonObject(value)) {
     return null;
   }
 
-  delete summary.activitySessions;
-  delete summary[STORED_ACTIVITY_EVIDENCE_KEY];
+  const summary = cloneStoredWearableSummaryRecord(value);
   restoreStoredWearableMetricEnvelopes(summaryKind, summary);
-  return summary;
+  return summary as TSummary;
 }
 
 export function parseStoredWearableActivityRow<TSummary>(
@@ -148,19 +156,42 @@ export function parseStoredWearableActivityRow<TSummary>(
   metricCandidates: WearableActivityMetricCandidateEvidence[];
   sessions: WearableActivitySessionEvidence[];
 } | null {
-  const summary = parseJsonValue<TSummary | null>(summaryJson, null);
-  if (!isJsonObject(summary)) {
+  return parseStoredWearableActivityRowValue<TSummary>(
+    parseJsonValue<unknown>(summaryJson, null),
+  );
+}
+
+export function parseStoredWearableActivityRowValue<TSummary>(
+  value: unknown,
+): {
+  summary: TSummary;
+  metricCandidates: WearableActivityMetricCandidateEvidence[];
+  sessions: WearableActivitySessionEvidence[];
+} | null {
+  if (!isJsonObject(value)) {
     return null;
   }
-  const evidence = parseStoredWearableActivityEvidence(summary[STORED_ACTIVITY_EVIDENCE_KEY]);
+  const evidence = parseStoredWearableActivityEvidence(value[STORED_ACTIVITY_EVIDENCE_KEY]);
   if (!evidence) {
     return null;
   }
 
-  delete summary.activitySessions;
-  delete summary[STORED_ACTIVITY_EVIDENCE_KEY];
+  const summary = cloneStoredWearableSummaryRecord(value);
   restoreStoredWearableMetricEnvelopes("activity", summary);
-  return { summary, ...evidence };
+  return { summary: summary as TSummary, ...evidence };
+}
+
+function cloneStoredWearableSummaryRecord(
+  value: Record<string, unknown>,
+): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (key === "activitySessions" || key === STORED_ACTIVITY_EVIDENCE_KEY) {
+      continue;
+    }
+    copy[key] = structuredClone(value[key]);
+  }
+  return copy;
 }
 
 /** Validate activity evidence at the stored codec boundary. */
@@ -194,6 +225,7 @@ const storedActivityMetricCandidateEvidenceSchema:
       sourceProviderSlug: storedTokenSchema.nullable(),
       sourceType: storedTokenSchema.nullable(),
     }),
+    partialCountOfFinishedDay: z.literal(true).optional(),
     provider: storedTokenSchema,
     publicProvider: storedTokenSchema,
     recordedAt: storedTimestampSchema,
@@ -356,43 +388,50 @@ function decodeStoredWearableMetricEnvelope(metric: WearableMetricKey, stored: u
     return stored;
   }
 
-  // Legacy full and compact envelopes may still contain discarded prose.
-  if (isJsonObject(stored.confidence)) {
-    delete stored.confidence.reasons;
-  }
-
   if (!isCompactStoredEnvelope(stored)) {
+    // Legacy full envelopes may still contain discarded prose; strip without mutating cached inputs.
+    if (isJsonObject(stored.confidence) && "reasons" in stored.confidence) {
+      const { reasons: _reasons, ...confidence } = stored.confidence;
+      return { ...stored, confidence };
+    }
     return stored;
   }
 
   // The discriminator guarantees both are plain objects.
-  const confidence = stored.confidence as Record<string, unknown>;
-  const selection = stored.selection as Record<string, unknown>;
-
   return {
     candidates: [],
-    confidence: {
-      candidateCount: confidence.candidateCount ?? 1,
-      conflictingProviders: confidence.conflictingProviders ?? [],
-      exactDuplicateCount: confidence.exactDuplicateCount ?? 0,
-      level: confidence.level ?? "high",
-    },
+    confidence: decodeCompactStoredConfidence(stored.confidence as Record<string, unknown>),
     metric,
-    selection: {
-      occurredAt: selection.occurredAt ?? null,
-      paths: [],
-      provider: selection.provider ?? null,
-      recordedAt: selection.recordedAt ?? null,
-      recordIds: [],
-      resolution: selection.resolution ?? "direct",
-      sourceFamily: selection.sourceFamily ?? null,
-      sourceKind: selection.sourceKind ?? null,
-      title: selection.title ?? null,
-      fallbackFromMetric: selection.fallbackFromMetric ?? null,
-      fallbackReason: selection.fallbackReason ?? null,
-      unit: selection.unit ?? null,
-      value: selection.value ?? null,
-    },
+    selection: decodeCompactStoredSelection(stored.selection as Record<string, unknown>),
+  };
+}
+
+function decodeCompactStoredConfidence(confidence: Record<string, unknown>): Record<string, unknown> {
+  return {
+    candidateCount: confidence.candidateCount ?? 1,
+    conflictingProviders: Array.isArray(confidence.conflictingProviders)
+      ? [...confidence.conflictingProviders]
+      : [],
+    exactDuplicateCount: confidence.exactDuplicateCount ?? 0,
+    level: confidence.level ?? "high",
+  };
+}
+
+function decodeCompactStoredSelection(selection: Record<string, unknown>): Record<string, unknown> {
+  return {
+    occurredAt: selection.occurredAt ?? null,
+    paths: [],
+    provider: selection.provider ?? null,
+    recordedAt: selection.recordedAt ?? null,
+    recordIds: [],
+    resolution: selection.resolution ?? "direct",
+    sourceFamily: selection.sourceFamily ?? null,
+    sourceKind: selection.sourceKind ?? null,
+    title: selection.title ?? null,
+    fallbackFromMetric: selection.fallbackFromMetric ?? null,
+    fallbackReason: selection.fallbackReason ?? null,
+    unit: selection.unit ?? null,
+    value: selection.value ?? null,
   };
 }
 

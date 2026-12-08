@@ -9,6 +9,7 @@ import {
   ASSISTANT_TURN_PROFILE_MAX_TOOLS,
   ASSISTANT_USAGE_SCHEMA,
   buildAssistantMaintenanceUsageRecord,
+  buildAssistantTurnProfileToolIdentityLabel,
   buildHostedElevenLabsMusicUsageRecord,
   buildHostedElevenLabsTtsUsageRecord,
   buildHostedGeminiVideoAnalysisUsageRecord,
@@ -30,7 +31,7 @@ test("maintenance usage records parse, attribute, and dedupe like turn usage", (
     credentialSource: "platform",
     featureKey: "assistant_idle_compact",
     memberId: "member_123",
-    model: "gpt-6.1-sol",
+    model: "gpt-6.2-sol",
     occurredAt: PROVIDER_REQUEST_STARTED_AT,
     providerName: "hosted-openai",
     tokenPricingBasis: "openai-flex",
@@ -58,7 +59,7 @@ test("maintenance usage records parse, attribute, and dedupe like turn usage", (
   // providerRequestId so the two identities can never be conflated.
   assert.equal(record.sessionId, "asst_123");
   assert.equal(record.providerRequestId, "thread_abc");
-  assert.equal(record.requestedModel, "gpt-6.1-sol");
+  assert.equal(record.requestedModel, "gpt-6.2-sol");
   assert.equal(record.triggerKind, "automation_idle_compact");
   assert.equal(record.inputTokens, 104_000);
   assert.equal(
@@ -78,7 +79,7 @@ test("maintenance usage records parse, attribute, and dedupe like turn usage", (
       credentialSource: "member",
       featureKey: "assistant_idle_compact",
       memberId: "member_123",
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       occurredAt: PROVIDER_REQUEST_STARTED_AT,
       triggerKind: "automation_idle_compact",
       usage: {
@@ -95,7 +96,7 @@ test("maintenance usage records parse, attribute, and dedupe like turn usage", (
 test("measured maintenance identities isolate members, providers, and response operations", () => {
   const input = {
     assistantSessionId: "asst_123", codexThreadId: "thread_abc", credentialSource: "platform" as const,
-    featureKey: "assistant_idle_compact", memberId: "member_123", model: "gpt-6.1-sol",
+    featureKey: "assistant_idle_compact", memberId: "member_123", model: "gpt-6.2-sol",
     occurredAt: PROVIDER_REQUEST_STARTED_AT, providerName: "hosted-openai",
     providerRequestId: "response_compact_fixture", triggerKind: "automation_idle_compact",
     usage: { inputTokens: 100, cachedInputTokens: 50, cacheWriteTokens: 10,
@@ -118,7 +119,7 @@ test("usage records default and validate token pricing basis", () => {
     credentialSource: "platform",
     featureKey: "assistant_turn",
     memberId: "member_123",
-    model: "gpt-6.1-sol",
+    model: "gpt-6.2-sol",
     occurredAt: PROVIDER_REQUEST_STARTED_AT,
     triggerKind: "automation_cron",
     usage: {
@@ -420,17 +421,19 @@ test("hosted ElevenLabs TTS usage records carry character cost basis and dedupe 
   );
 });
 
-test("hosted ElevenLabs music usage retains the provider request start", () => {
+test.each(["music_v2", "music_v2_5"] as const)("hosted ElevenLabs %s usage retains the provider request start and model", (model) => {
   const record = buildHostedElevenLabsMusicUsageRecord({
     durationMs: 45_000,
     memberId: "member_123",
-    model: "music_v2",
+    model,
     occurredAt: PROVIDER_REQUEST_STARTED_AT,
     providerRequestId: "music_request_123",
   });
 
   assert.equal(record.occurredAt, PROVIDER_REQUEST_STARTED_AT);
   assert.equal(record.providerRequestId, "music_request_123");
+  assert.equal(record.requestedModel, model);
+  assert.deepEqual(parseAssistantUsageRecord({ ...record }), record);
   assert.deepEqual(record.rawUsageJson, { durationMs: 45_000 });
 });
 
@@ -1370,4 +1373,11 @@ test("optional finite CLI failures survive both profile versions and malformed d
     }
     assert.deepEqual(parseAssistantUsageRecord(baseline), baseline);
   }
+});
+
+test("remote MCP names always use a constant usage label while dynamic labels remain intact", () => {
+  for (const tool of [null, "read_notes", "remote_chosen_identity", "private.value", "x".repeat(500)]) {
+    assert.equal(buildAssistantTurnProfileToolIdentityLabel({ kind: "mcp_tool", tool }), "mcp_tool");
+  }
+  assert.equal(buildAssistantTurnProfileToolIdentityLabel({ kind: "dynamic_tool", tool: "read_notes" }), "t_read_notes");
 });

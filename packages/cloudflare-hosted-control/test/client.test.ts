@@ -1,3 +1,7 @@
+import { webcrypto } from "node:crypto";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import * as hostedParsers from "@murphai/hosted-execution/parsers";
+import * as runtimeState from "@murphai/runtime-state";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -14,9 +18,11 @@ import {
   type HostedBrowserVaultReplicaMetricBucketId,
   type HostedBrowserVaultReplicaRef,
 } from "@murphai/hosted-execution/contracts";
+import { HOSTED_RUNTIME_ORCHESTRATION_LATENCY_DIAGNOSTICS_HEADER } from "@murphai/hosted-execution/runtime-control";
 
 import {
   CloudflareHostedControlBrowserVaultReplicaNotFoundError,
+  CloudflareHostedControlMalformedResponseError,
   type CloudflareHostedControlClientOptions,
   createCloudflareHostedControlClient,
   readCloudflareHostedControlHttpError,
@@ -28,20 +34,145 @@ import {
 type ObservedRequest = { init?: RequestInit; url: string };
 
 describe("createCloudflareHostedControlClient", () => {
-  it("sends a member-bound voice control with the exact offer and runtime fence", async () => {
-    const fetchImpl = vi.fn(async () => createJsonResponse({ kind: "connected", sdp: "v=0\r\nanswer" }));
-    const client = createCloudflareHostedControlClient({
-      baseUrl: "https://runner.example.test", fetchImpl: fetchImpl as typeof fetch, getBearerToken: async () => "token-synthetic",
-    });
-    const request = { action: "connect" as const, callId: "call-synthetic", attemptId: "attempt-synthetic",
-      leaseGeneration: "3", sdp: "v=0\r\noffer" };
-    expect(await client.controlVoice({ userId: "member-synthetic", request })).toEqual({ kind: "connected", sdp: "v=0\r\nanswer" });
-    const [url, init] = vi.mocked(fetchImpl as typeof fetch).mock.calls[0]!;
-    expect(url).toBe("https://runner.example.test/internal/users/member-synthetic/runtime/voice");
-    expect(JSON.parse(String(init?.body))).toEqual(request);
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer token-synthetic");
-    expect(new Headers(init?.headers).get("x-hosted-execution-user-id")).toBe("member-synthetic");
+  it("sends Progress ciphertext through its dedicated owner-bound routes", async () => {
+    const calls: { path: string; method: string | undefined; body: BodyInit | null | undefined }[] = [];
+    const envelope = JSON.stringify({ alg: "AES-256-GCM-HKDF-SHA256", ciphertext: "c3ludGhldGlj", domain: "control", iv: "AAAAAAAAAAAAAAAA",
+      lane: "hosted-member-private-field", rootKeyId: "root-synthetic", schema: "murph.hosted-secure-box.v1", scope: "game-progress" });
+    const client = createCloudflareHostedControlClient({ baseUrl: "https://runner.example.test", getBearerToken: async () => "synthetic-token",
+      fetchImpl: async (url, init) => {
+        calls.push({ path: new URL(String(url)).pathname, method: init?.method, body: init?.body });
+        return createJsonResponse(init?.method === "POST" ? { stored: true } : { envelope, hash: "a".repeat(64) });
+      } });
+    const identity = { userId: "synthetic-owner", mediaId: `progress/${"b".repeat(32)}.jpg` };
+    await client.putProgressPic({ ...identity, envelope, hash: "a".repeat(64) });
+    expect(await client.readProgressPic(identity)).toEqual({ envelope, hash: "a".repeat(64) });
+    expect(calls.map(call => call.path)).toEqual(["/internal/users/synthetic-owner/progress-pics/stage", "/internal/users/synthetic-owner/progress-pics/read"]);
+    expect(calls[0]!.body).toBe(envelope);
   });
+
+  it.each([{}, { deleted: false }])("owns a malformed purge acknowledgement: %j", async (body) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(createJsonResponse(body));
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl,
+      getBearerToken: async () => "synthetic-token",
+    });
+
+    const result = client.purgeRuntimeResource({
+      userId: "member-synthetic",
+      resource: { kind: "snapshot", objectKey: "synthetic/snapshot" },
+    });
+    await expect(result).rejects.toBeInstanceOf(CloudflareHostedControlMalformedResponseError);
+    await expect(result).rejects.toMatchObject({
+      cause: expect.any(ContractValidationError),
+    });
+    await expect(result).rejects.toMatchObject({
+      cause: { name: "ContractValidationError", message: "Runtime resource deletion was not acknowledged." },
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["JSON decoding", () => new Response("not JSON"), SyntaxError],
+    ["response validation", () => createJsonResponse({}), ContractValidationError],
+  ] as const)("owns malformed successful responses from %s without replaying a mutation", async (_label, response, causeType) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response());
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl,
+      getBearerToken: async () => "synthetic-token",
+    });
+
+    const result = client.deleteUserData("member-synthetic");
+    await expect(result).rejects.toBeInstanceOf(CloudflareHostedControlMalformedResponseError);
+    await expect(result).rejects.toMatchObject({ cause: expect.any(causeType) });
+    await expect(result).rejects.not.toBeInstanceOf(TypeError);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    new TypeError("Synthetic parser bug."),
+    new ReferenceError("Synthetic parser bug."),
+    new SyntaxError("Synthetic parser bug."),
+  ])("preserves parser bugs: %s", async (error) => {
+    vi.spyOn(hostedParsers, "parseHostedRunnerStatusResponse").mockImplementationOnce(() => {
+      throw error;
+    });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(createJsonResponse({}));
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl,
+      getBearerToken: async () => "synthetic-token",
+    });
+
+    await expect(client.getRunnerStatus("member-synthetic")).rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the exact validation error as the cause", async () => {
+    const cause = new ContractValidationError("Synthetic validation failure.");
+    vi.spyOn(hostedParsers, "parseHostedRunnerStatusResponse").mockImplementationOnce(() => {
+      throw cause;
+    });
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(createJsonResponse({})),
+      getBearerToken: async () => "synthetic-token",
+    });
+    const error = await client.getRunnerStatus("member-synthetic").catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(CloudflareHostedControlMalformedResponseError);
+    expect((error as CloudflareHostedControlMalformedResponseError).cause).toBe(cause);
+  });
+
+  it.each([
+    new TypeError("fetch failed"),
+    new ContractValidationError("Synthetic body failure."),
+    new DOMException("Synthetic abort.", "AbortError"),
+    new DOMException("Synthetic timeout.", "TimeoutError"),
+  ])("preserves non-syntax body read failures: %s", async (error) => {
+    const response = createJsonResponse({});
+    vi.spyOn(response, "json").mockRejectedValueOnce(error);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl,
+      getBearerToken: async () => "synthetic-token",
+    });
+
+    await expect(client.getRunnerStatus("member-synthetic")).rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([400, 503])("preserves HTTP %s even when its body is not JSON", async (status) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response("not JSON", {
+      headers: { "content-type": "application/json" },
+      status,
+    }));
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl,
+      getBearerToken: async () => "synthetic-token",
+    });
+
+    const error = await client.getRunnerStatus("member-synthetic").catch((cause: unknown) => cause);
+    expect(readCloudflareHostedControlHttpError(error)).toMatchObject({ status });
+    expect(error).not.toBeInstanceOf(CloudflareHostedControlMalformedResponseError);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves transport failures without replay", async () => {
+    const error = new TypeError("fetch failed");
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(error);
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl,
+      getBearerToken: async () => "synthetic-token",
+    });
+
+    await expect(client.deleteUserData("member-synthetic")).rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("binds thumbnail delivery to the owner and tolerates an older Worker", async () => {
     const photo = { mediaId: "a".repeat(64), sha256: "b".repeat(64), byteSize: 123 };
     const delivery = { mediaId: photo.mediaId, url: "https://runner.example.test/private-thumbnail" };
@@ -60,6 +191,7 @@ describe("createCloudflareHostedControlClient", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("exposes only the narrowed execution-plane helpers", () => {
@@ -69,9 +201,10 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     expect(Object.keys(client).sort()).toEqual([
-      "controlVoice",
+      "beginClinicalBatch",
       "createBrowserVaultExportSession",
       "createBrowserVaultSession",
+      "deleteClinicalBatch",
       "deleteGameMedia",
       "deleteMealPhoto",
       "deleteUserData",
@@ -80,24 +213,39 @@ describe("createCloudflareHostedControlClient", () => {
       "gameImageDelivery",
       "getRunnerStatus",
       "mealThumbnailDeliveries",
+      "privateImageDelivery",
+      "purgePrivateImage",
       "purgeRuntimeResource",
       "putGameImage",
       "putGameMedia",
+      "putPrivateImage",
+      "putProgressPic",
+      "putRecapMedia",
+      "readClinicalBatch",
+      "readClinicalNoticeReaders",
       "readGameMedia",
+      "readProgressPic",
+      "readRecapMedia",
       "reconcileRuntimeHealthDataConsent",
       "sendTelegramUsageLimitNotice",
+      "stageClinicalBatch",
       "stageMealPhoto",
       "statGameImage",
       "statGameMedia",
+      "statPrivateImage",
     ]);
   });
 
+  it("rejects serving evidence for another request nonce", async () => {
+    const client = createCloudflareHostedControlClient({ baseUrl: "https://control.example.test",
+      getBearerToken: async () => "synthetic", fetchImpl: async () =>
+        Response.json({ nonce: "another-request", version: "synthetic", runner: 3, cloudflarePort: 3 }) });
+    await expect(client.readClinicalNoticeReaders()).rejects.toThrow();
+  });
+
   it("enqueues an opaque device-webhook envelope without binding member authority", async () => {
-    const keys = await crypto.subtle.generateKey(
-      { name: "ECDH", namedCurve: "P-256" },
-      true,
-      ["deriveBits"],
-    );
+    const keys = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+    if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
     const { sealDeviceWebhookQueueEnvelope } = await import(
       "../src/device-webhook-queue.ts"
     );
@@ -114,7 +262,7 @@ describe("createCloudflareHostedControlClient", () => {
         traceId: "1".repeat(64),
       },
       recipientKeyId: "automation:test",
-      recipientPublicJwk: await crypto.subtle.exportKey("jwk", keys.publicKey),
+      recipientPublicJwk: await webcrypto.subtle.exportKey("jwk", keys.publicKey),
     });
     const fetchImpl = vi.fn(async () => createJsonResponse({
       accepted: true,
@@ -175,8 +323,8 @@ describe("createCloudflareHostedControlClient", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("stages meal-photo JPEG bytes with bound metadata and validates the result", async () => {
-    const bytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
+  it("stages an app upload with its type and bound metadata and validates the result", async () => {
+    const bytes = new TextEncoder().encode("%PDF-1.7\n%%EOF\n");
     const sha256 = await sha256Hex(bytes);
     const fetchImpl = vi.fn(async () => createJsonResponse({
       byteLength: bytes.byteLength,
@@ -192,6 +340,7 @@ describe("createCloudflareHostedControlClient", () => {
     await expect(client.stageMealPhoto({
       bytes,
       captureId: "c".repeat(64),
+      contentType: "application/pdf",
       sha256,
       userId: "user_123",
     })).resolves.toEqual({
@@ -207,7 +356,7 @@ describe("createCloudflareHostedControlClient", () => {
     expect(new Uint8Array(init.body as ArrayBuffer)).toEqual(bytes);
     const headers = new Headers(init.headers);
     expect(headers.get("authorization")).toBe("Bearer token-123");
-    expect(headers.get("content-type")).toBe("image/jpeg");
+    expect(headers.get("content-type")).toBe("application/pdf");
     expect(headers.get("x-hosted-execution-user-id")).toBe("user_123");
     expect(headers.get("x-murph-meal-photo-capture-id")).toBe("c".repeat(64));
     expect(headers.get("x-murph-meal-photo-sha256")).toBe(sha256);
@@ -224,6 +373,7 @@ describe("createCloudflareHostedControlClient", () => {
     await expect(client.stageMealPhoto({
       bytes: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: "0".repeat(64),
       userId: "user_123",
     })).rejects.toThrow("Cloudflare meal-photo sha256 must match bytes.");
@@ -384,7 +534,10 @@ describe("createCloudflareHostedControlClient", () => {
 
     await expect(
       client.reconcileRuntimeHealthDataConsent("user_123"),
-    ).rejects.toThrow("processingAllowed did not match consentState");
+    ).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("processingAllowed did not match consentState") },
+    });
   });
 
   it("accepts an early runtime ensure-processing ack and still reports timing", async () => {
@@ -507,6 +660,30 @@ describe("createCloudflareHostedControlClient", () => {
         }
       }
     }
+  });
+
+  it.each([
+    ['{"containerReadinessElapsedMs":12,"runnerTargetPathKind":"standby","futureLeaf":1}',
+      { containerReadinessElapsedMs: 12, runnerTargetPathKind: "standby" }],
+    ["{not json", undefined],
+  ] as const)("keeps only known Worker step leaves without dropping other timing: %s", async (header, expected) => {
+    const onTiming = vi.fn();
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      fetchImpl: vi.fn(async () => createJsonResponse({ accepted: true }, {
+        headers: {
+          [HOSTED_RUNTIME_ENSURE_PROCESSING_HANDLER_DURATION_MS_HEADER]: "42",
+          [HOSTED_RUNTIME_ORCHESTRATION_LATENCY_DIAGNOSTICS_HEADER]: header,
+        },
+        status: 202,
+      })) as typeof fetch,
+      getBearerToken: async () => "token-123",
+    });
+
+    await client.ensureRuntimeProcessing({ onTiming, orchestrationAttemptId: "web-ingress-attempt-test", userId: "user_123" });
+
+    expect(onTiming).toHaveBeenCalledWith(expect.objectContaining({ directEnsureHandlerDurationMs: 42 }));
+    expect(onTiming.mock.calls[0]?.[0]?.stepLatency).toEqual(expected);
   });
 
   it("reports retry_later timing only after the response parses", async () => {
@@ -652,12 +829,7 @@ describe("createCloudflareHostedControlClient", () => {
     ).toThrow("Cloudflare hosted control userId must not be blank.");
     expect(() =>
       client.createBrowserVaultSession({
-        browserPublicKeyJwk: {
-          crv: "P-256",
-          kty: "EC",
-          x: "x-value",
-          y: "y-value",
-        },
+        browserPublicKeyJwk: browserPublicKey,
         replicaRef: createReplicaRef(),
         userId: "\n",
       })
@@ -859,12 +1031,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     })).resolves.toEqual(responseBody);
@@ -875,12 +1042,7 @@ describe("createCloudflareHostedControlClient", () => {
     expect(new Headers(request.init?.headers).get("authorization")).toBe("Bearer token-123");
     expect(new Headers(request.init?.headers).get(HOSTED_EXECUTION_USER_ID_HEADER)).toBe("user_123");
     expect(request.init?.body).toBe(JSON.stringify({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
     }));
   });
@@ -907,24 +1069,14 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedShards: ["core", "labs"],
       userId: "user_123",
     })).resolves.toEqual(responseBody);
 
     expect(JSON.parse(String(requireObservedRequest(observedRequest).init?.body))).toEqual({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedShards: ["core", "labs"],
     });
@@ -955,12 +1107,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00", "1f"],
       requestedShards: ["metricsIndex"],
@@ -968,12 +1115,7 @@ describe("createCloudflareHostedControlClient", () => {
     })).resolves.toEqual(responseBody);
 
     expect(JSON.parse(String(requireObservedRequest(observedRequest).init?.body))).toEqual({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00", "1f"],
       requestedShards: ["metricsIndex"],
@@ -997,18 +1139,14 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       userId: "user_123",
-    })).rejects.toThrow(
-      "metricBuckets must match requestedMetricBuckets exactly",
-    );
+    })).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("metricBuckets must match requestedMetricBuckets exactly") },
+    });
   });
 
   it("rejects selected browser vault responses with a different logical generation", async () => {
@@ -1027,18 +1165,14 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       userId: "user_123",
-    })).rejects.toThrow(
-      "replicaRef.generation must match the requested replicaRef.generation",
-    );
+    })).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("replicaRef.generation must match the requested replicaRef.generation") },
+    });
   });
 
   it("uses a distinct export session purpose for the fixed full replica selection", async () => {
@@ -1070,12 +1204,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultExportSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       userId: "user_123",
     })).resolves.toEqual(responseBody);
@@ -1086,28 +1215,53 @@ describe("createCloudflareHostedControlClient", () => {
     expect(body).not.toHaveProperty("requestedShards");
   });
 
-  it("accepts an old Worker legacy response for an export session", async () => {
+  it("uses the original monolithic request shape and rejects an upstream transport downgrade", async () => {
+    const replicaRef = createReplicaRef();
+    const response = createBrowserVaultSession({
+      encryptedReplica: createReplicaEnvelope(), replicaAad: createReplicaAad(), replicaKeyEnvelope: createExportFallbackEnvelope(),
+      replicaRef, state: "ready",
+    });
+    const { publicKeyJwk } = await runtimeState.generateHostedUserRecipientMlKem768KeyPair();
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test/",
+      fetchImpl: async (_url, init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({ browserPublicKeyJwk: publicKeyJwk, replicaRef });
+        return createJsonResponse(response);
+      },
+      getBearerToken: async () => "test-token",
+    });
+    await expect(client.createBrowserVaultExportSession({
+      acceptsBucketedReplica: false, browserPublicKeyJwk: publicKeyJwk, replicaRef, userId: "user_123",
+    })).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError", cause: { message: expect.stringContaining("recipient algorithm") },
+    });
+  });
+
+  it.each([true, false])("scopes P-256 to Settings export with bucket support %s", async (acceptsBucketedReplica) => {
     const replicaRef = createShardedReplicaRef();
+    const { publicKeyJwk } = await runtimeState.generateHostedUserRecipientKeyPair();
     const responseBody = createBrowserVaultSession({
       encryptedReplica: createReplicaEnvelope(),
       replicaAad: createReplicaAad(),
-      replicaKeyEnvelope: createReplicaKeyEnvelope(),
+      replicaKeyEnvelope: createExportFallbackEnvelope(),
       replicaRef: createReplicaRef(),
       state: "ready",
     });
     const client = createCloudflareHostedControlClient({
       baseUrl: "https://runner.example.test/root/",
-      fetchImpl: vi.fn(async () => createJsonResponse(responseBody)) as typeof fetch,
+      fetchImpl: async (_url, init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          browserPublicKeyJwk: publicKeyJwk, replicaRef, settingsExportP256Fallback: true,
+          ...(acceptsBucketedReplica ? { sessionPurpose: "export" } : {}),
+        });
+        return createJsonResponse(responseBody);
+      },
       getBearerToken: async () => "token-123",
     });
 
     await expect(client.createBrowserVaultExportSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      acceptsBucketedReplica, settingsExportP256Fallback: true,
+      browserPublicKeyJwk: publicKeyJwk,
       replicaRef,
       userId: "user_123",
     })).resolves.toEqual({
@@ -1132,12 +1286,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       requestedShards: ["core"],
@@ -1161,12 +1310,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       requestedShards: ["core"],
@@ -1175,6 +1319,26 @@ describe("createCloudflareHostedControlClient", () => {
       ...responseBody,
       replicaRef,
     });
+  });
+
+  it("aborts a browser vault session fetch at the caller's deadline", async () => {
+    const controller = new AbortController();
+    const deadline = new Error("Read deadline elapsed");
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test",
+      getBearerToken: async () => "test-token",
+      timeoutMs: 4_000,
+      fetchImpl: async (_url, init) => {
+        controller.abort(deadline);
+        init?.signal?.throwIfAborted();
+        throw new Error("Fetch did not receive the outer signal");
+      },
+    });
+    await expect(client.createBrowserVaultSession({
+      browserPublicKeyJwk: browserPublicKey,
+      replicaRef: createReplicaRef(), requestedShards: ["core", "labs"],
+      signal: controller.signal, userId: "lab-reader",
+    })).rejects.toBe(deadline);
   });
 
   it("rejects empty, duplicate, and unsupported browser vault shard requests", async () => {
@@ -1186,12 +1350,7 @@ describe("createCloudflareHostedControlClient", () => {
       getBearerToken: async () => "token-123",
     });
     const base = {
-      browserPublicKeyJwk: {
-        crv: "P-256" as const,
-        kty: "EC" as const,
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     };
@@ -1221,12 +1380,7 @@ describe("createCloudflareHostedControlClient", () => {
       getBearerToken: async () => "token-123",
     });
     const base = {
-      browserPublicKeyJwk: {
-        crv: "P-256" as const,
-        kty: "EC" as const,
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     };
@@ -1267,15 +1421,10 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
-    })).rejects.toThrow("Cloudflare browser vault session state must be ready.");
+    })).rejects.toMatchObject({ cause: { message: expect.stringContaining("Cloudflare browser vault session state must be ready.") } });
   });
 
   it("maps missing browser vault replica objects to a dedicated not-found error", async () => {
@@ -1291,12 +1440,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     const promise = client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     });
@@ -1320,12 +1464,7 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
     const promise = client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     });
@@ -1483,7 +1622,7 @@ describe("createCloudflareHostedControlClient", () => {
         });
       },
       message:
-        "Cloudflare browser vault session replicaKeyEnvelope.recipients[0].keyId must match the requested replica storage key id.",
+        "Cloudflare browser vault session replicaKeyEnvelope has an invalid ML-KEM recipient.",
       name: "recipient key differs from the request",
     },
   ]) {
@@ -1496,15 +1635,13 @@ describe("createCloudflareHostedControlClient", () => {
       });
 
       await expect(client.createBrowserVaultSession({
-        browserPublicKeyJwk: {
-          crv: "P-256",
-          kty: "EC",
-          x: "x-value",
-          y: "y-value",
-        },
+        browserPublicKeyJwk: browserPublicKey,
         replicaRef: createReplicaRef(),
         userId: "user_123",
-      })).rejects.toThrow(scenario.message);
+      })).rejects.toMatchObject({
+        name: "CloudflareHostedControlMalformedResponseError",
+        cause: { message: expect.stringContaining(scenario.message) },
+      });
     });
   }
 
@@ -1523,15 +1660,13 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
-    })).rejects.toThrow("Cloudflare browser vault session replicaRef must not be null.");
+    })).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Cloudflare browser vault session replicaRef must not be null.") },
+    });
   });
 
   it("rejects ready browser vault sessions that omit replica payload fields", async () => {
@@ -1549,15 +1684,13 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
-    })).rejects.toThrow("Cloudflare browser vault session encryptedReplica must be an object.");
+    })).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Cloudflare browser vault session encryptedReplica must be an object.") },
+    });
   });
 
   it("fetches runner status without a run record contract", async () => {
@@ -1594,9 +1727,10 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
 
-    await expect(client.getRunnerStatus("user_123")).rejects.toThrow(
-      "Hosted runner status userId must match the requested userId.",
-    );
+    await expect(client.getRunnerStatus("user_123")).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Hosted runner status userId must match the requested userId.") },
+    });
   });
 
   it("rejects runner status responses with a workspace for another user", async () => {
@@ -1609,9 +1743,10 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
 
-    await expect(client.getRunnerStatus("user_123")).rejects.toThrow(
-      "Hosted runner status workspace.userId must match the requested userId.",
-    );
+    await expect(client.getRunnerStatus("user_123")).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Hosted runner status workspace.userId must match the requested userId.") },
+    });
   });
 
   it("posts user data deletion requests and validates the bound user in the response", async () => {
@@ -1698,9 +1833,10 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
 
-    await expect(client.deleteUserData("user_123")).rejects.toThrow(
-      "Cloudflare user-data deletion result userId must match the requested userId.",
-    );
+    await expect(client.deleteUserData("user_123")).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Cloudflare user-data deletion result userId must match the requested userId.") },
+    });
   });
 
   it("rejects malformed user data deletion counts", async () => {
@@ -1719,9 +1855,10 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
 
-    await expect(client.deleteUserData("user_123")).rejects.toThrow(
-      "Cloudflare user-data deletion result r2.deletedObjectCount must be a non-negative integer.",
-    );
+    await expect(client.deleteUserData("user_123")).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Cloudflare user-data deletion result r2.deletedObjectCount must be a non-negative integer.") },
+    });
   });
 
   it("rejects legacy deletion responses without full Durable Object erasure evidence", async () => {
@@ -1740,9 +1877,10 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
 
-    await expect(client.deleteUserData("user_123")).rejects.toThrow(
-      "Cloudflare user-data deletion result durableObject.deleteAllCompleted must be a boolean.",
-    );
+    await expect(client.deleteUserData("user_123")).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError",
+      cause: { message: expect.stringContaining("Cloudflare user-data deletion result durableObject.deleteAllCompleted must be a boolean.") },
+    });
   });
 
 
@@ -1752,7 +1890,7 @@ describe("createCloudflareHostedControlClient", () => {
       alg: "AES-256-GCM-HKDF-SHA256",
       ciphertext: "c2VhbGVk",
       domain: "control",
-      iv: "aXY=",
+      iv: "AAAAAAAAAAAAAAAA",
       lane: "hosted-member-private-field",
       rootKeyId: "root-synthetic",
       schema: "murph.hosted-secure-box.v1",
@@ -1784,15 +1922,120 @@ describe("createCloudflareHostedControlClient", () => {
       expect(request.headers.get("content-type")).toBe("image/jpeg");
       expect(request.headers.get("x-hosted-execution-user-id")).toBe("user_123");
       const unconfirmed = gameMediaClient(() => createJsonResponse({ stored: false }));
-      await expect(unconfirmed.client.putGameImage({ bytes, contentType: "image/jpeg", mediaId, userId: "user_123" })).rejects.toThrow("not confirmed");
+      await expect(unconfirmed.client.putGameImage({ bytes, contentType: "image/jpeg", mediaId, userId: "user_123" })).rejects.toMatchObject({ cause: { message: expect.stringContaining("not confirmed") } });
       const delivery = { url: "https://imagedelivery.net/account/id/gameavatar?sig=synthetic&exp=1", expiresAt: "2030-01-01T00:00:00Z" };
       const signed = gameMediaClient(() => createJsonResponse(delivery));
       await expect(signed.client.gameImageDelivery({ mediaId, userId: "user_123", variant: "avatar" })).resolves.toEqual(delivery);
       expect(observed(signed.fetchImpl).headers.get("x-murph-image-variant")).toBe("avatar");
       expect(observed(signed.fetchImpl).headers.get("x-hosted-execution-user-id")).toBe("user_123");
+      const thumbnail = gameMediaClient(() => createJsonResponse(delivery));
+      await expect(thumbnail.client.gameImageDelivery({ mediaId, userId: "user_123", variant: "thumb" })).resolves.toEqual(delivery);
+      expect(observed(thumbnail.fetchImpl).headers.get("x-murph-image-variant")).toBe("thumb");
+      const face = gameMediaClient(() => createJsonResponse(delivery));
+      await expect(face.client.gameImageDelivery({ mediaId, userId: "user_123", variant: "face" })).resolves.toEqual(delivery);
+      expect(observed(face.fetchImpl).headers.get("x-murph-image-variant")).toBe("face");
       const missing = gameMediaClient(() => createJsonResponse({}, { status: 404 }));
       await expect(missing.client.gameImageDelivery({ mediaId, userId: "user_123", variant: "photo" })).resolves.toBeNull();
       await expect(missing.client.statGameImage({ mediaId, userId: "user_123" })).resolves.toBeNull();
+    });
+
+    it("stages, stats, signs and purges exclusive images under the bound owner", async () => {
+      const key = { mediaId: "x/e48decb7-2afd-4cb8-966d-c55c691ceb12", userId: "synthetic-owner" };
+      const bytes = new Uint8Array([255, 216, 255]), sha256 = "a".repeat(64);
+      const stage = gameMediaClient(() => createJsonResponse({ stored: true }));
+      await stage.client.putPrivateImage({ ...key, bytes, sha256: sha256.toUpperCase() });
+      const staged = observed(stage.fetchImpl);
+      expect(staged.headers.get("x-murph-image-sha256")).toBe(sha256);
+      expect(staged.headers.get("content-type")).toBe("image/jpeg");
+      expect(staged.init.body).toEqual(bytes);
+
+      const stat = gameMediaClient(() => createJsonResponse({ byteLength: bytes.length }));
+      await expect(stat.client.statPrivateImage(key)).resolves.toEqual({ byteLength: bytes.length });
+      const capability = { url: "https://imagedelivery.net/a/b/c?exp=1&sig=synthetic", expiresAt: "2030-01-01T00:00:00Z" };
+      const signed = gameMediaClient(() => createJsonResponse(capability));
+      await expect(signed.client.privateImageDelivery({ ...key, variant: "photo" })).resolves.toEqual(capability);
+      expect(observed(signed.fetchImpl).headers.get("x-murph-image-variant")).toBe("photo");
+      const purge = gameMediaClient(() => createJsonResponse({ deleted: true }));
+      await purge.client.purgePrivateImage(key);
+      for (const [call, method, suffix] of [
+        [stage, "POST", "stage"], [stat, "GET", "stat"], [signed, "GET", "delivery"], [purge, "DELETE", "purge"],
+      ] as const) {
+        const request = observed(call.fetchImpl);
+        expect(request.url).toBe(`https://runner.example.test/internal/users/${key.userId}/game-images/${suffix}`);
+        expect(request.init.method).toBe(method);
+        expect(request.headers.get("x-murph-game-media-id")).toBe(key.mediaId);
+        expect(request.headers.get("x-hosted-execution-user-id")).toBe(key.userId);
+        expect(request.headers.get("authorization")).toBe("Bearer token-123");
+      }
+      const missing = gameMediaClient(() => createJsonResponse({}, { status: 404 }));
+      await expect(missing.client.statPrivateImage(key)).resolves.toBeNull();
+      await expect(missing.client.privateImageDelivery({ ...key, variant: "avatar" })).resolves.toBeNull();
+      const unconfirmed = gameMediaClient(() => createJsonResponse({ deleted: false }));
+      await expect(unconfirmed.client.purgePrivateImage(key)).rejects.toMatchObject({ cause: { message: expect.stringContaining("deleted must be true") } });
+    });
+
+    it("keeps game and exclusive client keys disjoint before issuing requests", async () => {
+      const { client, fetchImpl } = gameMediaClient(() => createJsonResponse({}));
+      const privateKey = { mediaId: "x/e48decb7-2afd-4cb8-966d-c55c691ceb12", userId: "synthetic-owner" };
+      const gameKey = { ...privateKey, mediaId };
+      const bytes = new Uint8Array([1]);
+      await expect(client.gameImageDelivery({ ...privateKey, variant: "photo" })).rejects.toThrow();
+      await expect(client.statGameImage(privateKey)).rejects.toThrow();
+      await expect(client.putGameImage({ ...privateKey, bytes, contentType: "image/jpeg" })).rejects.toThrow();
+      await expect(client.privateImageDelivery({ ...gameKey, variant: "photo" })).rejects.toThrow();
+      await expect(client.statPrivateImage(gameKey)).rejects.toThrow();
+      await expect(client.purgePrivateImage(gameKey)).rejects.toThrow();
+      await expect(client.putPrivateImage({ ...gameKey, bytes, sha256: "a".repeat(64) })).rejects.toThrow();
+      await expect(client.putPrivateImage({ ...privateKey, bytes, sha256: "bad-digest" })).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+
+    it("binds recap storage to its owner and preserves storage failures", async () => {
+      const sealed = JSON.stringify(envelope), hash = "a".repeat(64), recapId = `recap/${"b".repeat(32)}/scene-0.jpg`;
+      const staged = gameMediaClient(() => createJsonResponse({ stored: true }));
+      await staged.client.putRecapMedia({ envelope: sealed, hash, mediaId: recapId, userId: "user_123" });
+      const request = observed(staged.fetchImpl);
+      expect(request.url).toBe("https://runner.example.test/internal/users/user_123/recap-media/stage");
+      expect(request.headers.get("x-hosted-execution-user-id")).toBe("user_123");
+      expect(request.headers.get("x-murph-recap-media-id")).toBe(recapId);
+      expect(request.headers.get("x-murph-recap-hash")).toBe(hash);
+      expect(request.init.body).toBe(sealed);
+      const found = gameMediaClient(() => createJsonResponse({ envelope: sealed, hash }));
+      await expect(found.client.readRecapMedia({ mediaId: recapId, userId: "user_123" })).resolves.toEqual({ envelope: sealed, hash });
+      const missing = gameMediaClient(() => createJsonResponse({}, { status: 404 }));
+      await expect(missing.client.readRecapMedia({ mediaId: recapId, userId: "user_123" })).resolves.toBeNull();
+      const failed = gameMediaClient(() => createJsonResponse({ stored: false }));
+      await expect(failed.client.putRecapMedia({ envelope: sealed, hash, mediaId: recapId, userId: "user_123" })).rejects.toMatchObject({ cause: { message: expect.stringContaining("not confirmed") } });
+    });
+
+    it.each([
+      ["invalid JSON", "not JSON"],
+      ["invalid shape", "{}"],
+      ["invalid domain", JSON.stringify({ ...envelope, domain: "runtime" })],
+    ])("owns recap envelope failures from %s", async (label, serialized) => {
+      const { client, fetchImpl } = gameMediaClient(() => createJsonResponse({ envelope: serialized, hash: "a".repeat(64) }));
+      const result = client.readRecapMedia({
+        mediaId: `recap/${"b".repeat(32)}/${"a".repeat(64)}.jpg`,
+        userId: "member-synthetic",
+      });
+
+      await expect(result).rejects.toBeInstanceOf(CloudflareHostedControlMalformedResponseError);
+      await expect(result).rejects.toMatchObject({ cause: expect.any(ContractValidationError) });
+      if (label === "invalid JSON") {
+        await expect(result).rejects.toMatchObject({ cause: { cause: expect.any(SyntaxError) } });
+      }
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([TypeError, SyntaxError])("preserves a recap validator bug: %s", async (ErrorType) => {
+      const error = new ErrorType("Synthetic envelope validator bug.");
+      vi.spyOn(runtimeState, "parseHostedSecureBoxEnvelope").mockImplementationOnce(() => { throw error; });
+      const { client } = gameMediaClient(() => createJsonResponse({ envelope: JSON.stringify(envelope), hash: "a".repeat(64) }));
+
+      await expect(client.readRecapMedia({
+        mediaId: `recap/${"b".repeat(32)}/${"a".repeat(64)}.jpg`,
+        userId: "member-synthetic",
+      })).rejects.toBe(error);
     });
 
     it("stages a sealed envelope bound to the owner and the photo's name", async () => {
@@ -2029,21 +2272,33 @@ function createReplicaEnvelope() {
   };
 }
 
+const browserPublicKey = { kty: "AKP", alg: "ML-KEM-768", pub: Buffer.alloc(1184, 2).toString("base64url") } as const;
+
 function createReplicaKeyEnvelope() {
+  const legacy = createExportFallbackEnvelope();
+  const { ephemeralPublicKeyJwk: _, ...recipient } = legacy.recipients[0]!;
+  return {
+    ...legacy,
+    schema: runtimeState.HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2,
+    recipients: [{ ...recipient, kind: "ml-kem-768-hkdf-sha256-aes-256-gcm" as const, kemCiphertext: Buffer.alloc(1088).toString("base64") }],
+  };
+}
+
+function createExportFallbackEnvelope() {
   return {
     createdAt: "2026-04-20T08:00:00.000Z",
     keyId: "hdk:browser-vault-replica:d",
     purpose: "browser-vault-replica" as const,
     recipients: [
       {
-        ciphertext: "ciphertext",
+        ciphertext: Buffer.alloc(48).toString("base64"),
         ephemeralPublicKeyJwk: {
           crv: "P-256",
           kty: "EC",
-          x: "ephemeral-x",
-          y: "ephemeral-y",
+          x: Buffer.alloc(32, 1).toString("base64url"),
+          y: Buffer.alloc(32, 2).toString("base64url"),
         },
-        iv: "iv",
+        iv: Buffer.alloc(12).toString("base64"),
         keyId: "hdk:browser-vault-replica:d",
         kind: "browser-session" as const,
       },

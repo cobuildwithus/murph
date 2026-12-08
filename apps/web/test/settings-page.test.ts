@@ -15,6 +15,9 @@ const VOICE_TEST_MESSAGE =
   "just picked a new voice for you! send me a voice memo so I can hear it";
 
 const mocks = vi.hoisted(() => ({
+  countHostedFamilySponsoredMembers: vi.fn(),
+  readHostedMemberAccountHint: vi.fn(),
+  getHostedAccountDeletionPageSession: vi.fn(),
   getHostedPageAuthSnapshot: vi.fn(),
 
   isHostedBillingPlanSelectionAvailable: vi.fn(),
@@ -175,6 +178,10 @@ vi.mock("next/navigation", () => ({
   }),
 }));
 
+vi.mock("@/src/lib/hosted-onboarding/app-session", () => ({
+  getHostedAccountDeletionPageSession: mocks.getHostedAccountDeletionPageSession,
+}));
+
 vi.mock("@/src/lib/hosted-onboarding/page-auth", () => ({
   getHostedPageAuthSnapshot: mocks.getHostedPageAuthSnapshot,
   getHostedDashboardPageAuthSnapshot: () => { throw new Error("Settings must not require paid dashboard access"); },
@@ -182,6 +189,11 @@ vi.mock("@/src/lib/hosted-onboarding/page-auth", () => ({
 
 vi.mock("@/src/lib/prisma", () => ({
   getPrisma: mocks.getPrisma,
+}));
+
+vi.mock("@/src/lib/hosted-onboarding/hosted-member-store", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/src/lib/hosted-onboarding/hosted-member-store")>(),
+  readHostedMemberAccountHint: mocks.readHostedMemberAccountHint,
 }));
 
 vi.mock("@/src/lib/hosted-execution/usage-activity", () => ({
@@ -283,6 +295,7 @@ vi.mock("@/src/components/settings/hosted-passkey-settings", () => ({
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/family-plan", () => ({
+  countHostedFamilySponsoredMembers: mocks.countHostedFamilySponsoredMembers,
   isHostedFamilyBillingPortalManageable: (billingStatus: string) =>
     ["active", "incomplete", "past_due", "paused", "unpaid"].includes(
       billingStatus,
@@ -306,6 +319,7 @@ const EMPTY_ACCOUNT_SETTINGS = {
     number: null,
     verifiedAt: null,
   },
+  referralIdentityKey: "member_123",
   telegram: {
     telegramUserId: null,
   },
@@ -353,6 +367,8 @@ beforeEach(() => {
   mocks.isHostedBillingPlanSelectionAvailable.mockResolvedValue(true);
   mockSettingsPageSnapshot();
   mocks.readHostedFamilyAccessForMember.mockResolvedValue(null);
+  mocks.readHostedMemberAccountHint.mockResolvedValue(null);
+  mocks.countHostedFamilySponsoredMembers.mockResolvedValue(0);
   mocks.readHostedFamilyDraftRecoveryStateForOwner.mockResolvedValue(null);
   mocks.readHostedFamilyOwnerSnapshotForMember.mockResolvedValue(null);
   mocks.readHostedConsentStatus.mockResolvedValue(
@@ -369,6 +385,7 @@ beforeEach(() => {
     credits: [],
     missions: [],
     missionsEnabled: false,
+    referralIdentityKey: "member_123",
   });
   mocks.readHostedUsageCreditPurchaseTargetForPayer.mockResolvedValue({
     beneficiaryMemberId: "member_123",
@@ -583,6 +600,40 @@ test("SettingsPage suppresses a personal plan return for a sponsored member", as
   );
 });
 
+test("a suspended owner can reopen deletion without enabling export", async () => {
+  const { hostedOnboardingError } = await import("@/src/lib/hosted-onboarding/errors");
+  mocks.getHostedPageAuthSnapshot.mockRejectedValueOnce(hostedOnboardingError({
+    code: "HOSTED_MEMBER_SUSPENDED", httpStatus: 403, message: "Suspended.",
+  }));
+  mocks.getHostedAccountDeletionPageSession.mockResolvedValueOnce({ member: { id: "member_123", suspendedAt: new Date() } });
+  mocks.readHostedMemberAccountHint.mockResolvedValueOnce("*** 0731");
+  const { default: Page } = await import("../app/settings/data-privacy/page");
+  renderToStaticMarkup(await Page());
+  expect(mocks.getHostedAccountDeletionPageSession).toHaveBeenCalledOnce();
+  expect(mocks.HostedDataPrivacySettings).toHaveBeenCalledWith({
+    accountHint: "*** 0731", authenticated: true, authorizationEnabled: false, familyCovered: 0,
+  }, undefined);
+});
+
+test("data privacy passes the signed-in account to the deletion controls", async () => {
+  mocks.getHostedPageAuthSnapshot.mockResolvedValue({
+    authenticated: true,
+    authenticatedMember: { billingStatus: "active", id: "member_123", suspendedAt: null },
+    session: {},
+  });
+  mocks.readHostedMemberAccountHint.mockResolvedValueOnce("*** 0731");
+  mocks.countHostedFamilySponsoredMembers.mockResolvedValueOnce(2);
+  const { default: Page } = await import("../app/settings/data-privacy/page");
+  renderToStaticMarkup(await Page());
+  expect(mocks.readHostedMemberAccountHint).toHaveBeenCalledWith(expect.objectContaining({ memberId: "member_123" }));
+  expect(mocks.countHostedFamilySponsoredMembers).toHaveBeenCalledWith(
+    expect.objectContaining({ ownerMemberId: "member_123" }),
+  );
+  expect(mocks.HostedDataPrivacySettings).toHaveBeenCalledWith({
+    accountHint: "*** 0731", authenticated: true, authorizationEnabled: true, familyCovered: 2,
+  }, undefined);
+});
+
 test.each(["active", "checkout"])(
   "SettingsDataPrivacyPage exposes the existing deletion owner for a %s member",
   async (stage) => {
@@ -612,8 +663,10 @@ test.each(["active", "checkout"])(
       expect(mocks.readHostedConsentStatus).not.toHaveBeenCalled();
       expect(mocks.readHostedAccountSettingsPageSnapshot).not.toHaveBeenCalled();
       expect(mocks.HostedDataPrivacySettings).toHaveBeenCalledWith({
+        accountHint: null,
         authenticated: true,
         authorizationEnabled: true,
+        familyCovered: 0,
       }, undefined);
     } finally {
 
@@ -962,7 +1015,7 @@ test("SettingsPage reads the app session and persisted account settings into the
     assistant: {
       configurationAvailable: true,
       dormantSolPreference: false,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       solAvailable: true,
     },
     email: {
@@ -973,6 +1026,7 @@ test("SettingsPage reads the app session and persisted account settings into the
       number: "+15550100002",
       verifiedAt: "2025-03-27T08:00:00.000Z",
     },
+    referralIdentityKey: "member_123",
     telegram: {
       telegramUserId: "456",
     },
@@ -1037,6 +1091,7 @@ test("SettingsPage reads the app session and persisted account settings into the
       },
     ],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   } as const;
   mocks.readHostedAiUsageActivity.mockResolvedValue(usageActivity);
 
@@ -1055,7 +1110,7 @@ test("SettingsPage reads the app session and persisted account settings into the
 
     assert.match(markup, /Hosted billing settings/);
     assert.match(markup, /Hosted AI usage activity/);
-    assert.match(markup, /Hosted assistant model gpt-6\.1-sol true/);
+    assert.match(markup, /Hosted assistant model gpt-6\.2-sol true/);
     assert.match(markup, /Hosted account settings \+15550100001/);
     assert.match(markup, /Manage wearables/);
     assert.match(markup, /href="\/connect"/);
@@ -1114,7 +1169,7 @@ test("SettingsPage reads the app session and persisted account settings into the
       configurationAvailable: true,
       expectedCurrentPlanCode: "launch_monthly",
       initialDormantSolPreference: false,
-      initialModel: "gpt-6.1-sol",
+      initialModel: "gpt-6.2-sol",
       solAvailable: true,
     }, undefined);
     expect(mocks.readHostedAccountSettingsPageSnapshot).toHaveBeenCalledWith({
@@ -2397,6 +2452,10 @@ test.each([
       memberId: "member_123",
       stripeCustomerId: "cus_123",
       stripeSubscriptionId: "sub_123",
+      ...(billingStatus === HostedBillingStatus.canceled ? {
+        scheduledBillingPlanCode: "launch_group_monthly",
+        scheduledBillingEffectiveAt: new Date("2026-08-01T00:00:00.000Z"),
+      } : {}),
     },
   });
 
@@ -2412,6 +2471,9 @@ test.each([
   expect(mocks.HostedBillingSettings).toHaveBeenCalledWith(
     expect.objectContaining({
       canManageBilling: suspendedAt === null,
+      scheduledBillingPlanCode: null,
+      scheduledBillingEffectiveAt: null,
+      canStartDirectPlan: billingStatus === HostedBillingStatus.canceled && suspendedAt === null,
       canUpgradeToEdge: false,
       usageTopUpOffers: [],
       usageTopUpPurchaseReturn: {
@@ -2455,6 +2517,7 @@ test("SettingsPage passes a pending Murph text line to account settings", async 
       number: "+15550100002",
       verifiedAt: "2025-03-27T08:00:00.000Z",
     },
+    referralIdentityKey: "member_123",
     telegram: {
       telegramUserId: null,
     },
@@ -2510,6 +2573,7 @@ test.each([
     account: {
       email: { address: "member@example.com", verifiedAt: "2025-03-27T08:30:00.000Z" },
       phone: { number: null, verifiedAt: null },
+      referralIdentityKey: "member_123",
       telegram: { telegramUserId: null },
     },
   });
@@ -2517,6 +2581,7 @@ test.each([
     credits: [],
     missions: [],
     missionsEnabled: missions,
+    referralIdentityKey: "member_123",
   });
   mocks.resolveMurphContactOptions.mockReturnValue(route ? [route] : []);
 
@@ -2571,6 +2636,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
         number: null,
         verifiedAt: null,
       },
+      referralIdentityKey: "member_123",
       telegram: {
         telegramUserId: null,
       },
@@ -2580,6 +2646,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
     credits: [],
     missions: [],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   });
   mocks.resolveMurphContactOptions.mockImplementation((input) =>
     input?.contactChannels?.email === true
@@ -2625,6 +2692,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
     }],
     missions: [],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   });
   renderToStaticMarkup(await SettingsPage({ searchParams: Promise.resolve({}) }));
   expect(mocks.HostedAiUsageActivity).toHaveBeenCalledWith(
@@ -2652,6 +2720,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
       title: "Completed mission",
     }],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   });
   renderToStaticMarkup(await SettingsPage({ searchParams: Promise.resolve({}) }));
   expect(mocks.HostedAiUsageActivity).toHaveBeenCalledWith(
@@ -2943,6 +3012,7 @@ test("SettingsPage awaits database-backed settings reads one at a time", async (
       credits: [],
       missions: [],
       missionsEnabled: false,
+      referralIdentityKey: "member_123",
     }),
   );
   mocks.readHostedPersonalUsageCreditOfferCodes.mockImplementation(
@@ -3105,6 +3175,7 @@ test("SettingsPage renders canonical Telegram ownership without reading provider
       number: null,
       verifiedAt: null,
     },
+    referralIdentityKey: "member_123",
     telegram: {
       telegramUserId: "456",
     },

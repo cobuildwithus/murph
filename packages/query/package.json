@@ -56,11 +56,27 @@
       "types": "./dist/query-visibility.d.ts",
       "import": "./dist/query-visibility.js",
       "default": "./dist/query-visibility.js"
+    },
+    "./scheduled-logs": {
+      "types": "./dist/scheduled-logs.d.ts",
+      "import": "./dist/scheduled-logs.js",
+      "default": "./dist/scheduled-logs.js"
+    },
+    "./automation": {
+      "types": "./dist/automation.d.ts",
+      "import": "./dist/automation.js",
+      "default": "./dist/automation.js"
+    },
+    "./medical-summary-pdf": {
+      "types": "./dist/medical-summary-pdf.d.ts",
+      "import": "./dist/medical-summary-pdf.js",
+      "default": "./dist/medical-summary-pdf.js"
     }
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "fonts"
   ],
   "scripts": {
     "build": "node ../../scripts/rm-paths.mjs dist .tsbuildinfo && node ../../scripts/run-typescript.mjs package -b tsconfig.json",
@@ -72,10 +88,12 @@
     "@murphai/contracts": "workspace:*",
     "@murphai/core": "workspace:*",
     "@murphai/health-metrics": "workspace:*",
-    "@murphai/runtime-state": "workspace:*"
+    "@murphai/runtime-state": "workspace:*",
+    "pdfkit": "0.21.0"
   },
   "devDependencies": {
-    "zod": "^4.5.4"
+    "zod": "^4.6.7",
+    "@types/pdfkit": "0.17.7"
   },
   "engines": {
     "node": ">=24.22.1"

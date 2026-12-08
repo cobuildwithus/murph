@@ -1,8 +1,10 @@
+import { parseInput, RequestInputError } from "@murphai/hosted-execution/request-input";
 import { readHostedExecutionRuntimeAuthority } from "@murphai/hosted-execution/auth";
 import {
   parseHostedRuntimeGroupToolRequest,
 } from "@murphai/hosted-execution/parsers";
 import {
+  GAME_TOOL_ACTIONS,
   HOSTED_RUNTIME_ASSISTANT_ASK_DIAGNOSTIC_CODE_HEADER,
   HOSTED_RUNTIME_ASSISTANT_ASK_REQUEST_ID_HEADER,
   HOSTED_RUNTIME_GROUP_CURRENT_SENDER_PROTOCOL_MARKER,
@@ -10,7 +12,7 @@ import {
   HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_LEGACY_VALUE,
   HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_PARAM,
   HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_VALUE,
-  HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES,
+  HOSTED_WEB_REQUEST_MAX_BYTES,
   isHostedRuntimeAssistantAskDiagnosticCode,
   type HostedRuntimeGroupCurrentSenderDirectResult,
   type HostedRuntimeGroupToolResponse,
@@ -49,13 +51,14 @@ export const POST = withJsonError(async (request: Request) => {
   // charged to the operation that has to finish inside it.
   const requestStartedAtMs = Date.now();
   const { payload, userId: memberId } = await requireHostedCloudflareCallbackJsonRequest(request, {
-    maxBodyBytes: HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES,
+    maxBodyBytes: HOSTED_WEB_REQUEST_MAX_BYTES,
   });
   const runtimeAuthority = readHostedExecutionRuntimeAuthority(new URL(request.url), request.headers);
   const currentSenderWire = readHostedCurrentSenderWire(payload);
-  const body = parseHostedRuntimeGroupToolRequest(currentSenderWire.payload, {
-    privateMediaDeliveryOrigin: readHostedExecutionControlOrigin(),
-  });
+  const privateMediaDeliveryOrigin = readHostedExecutionControlOrigin();
+  const body = parseInput(currentSenderWire.payload, (value) =>
+    parseHostedRuntimeGroupToolRequest(value, { privateMediaDeliveryOrigin }),
+  );
   const supportedProjectionScopeKeys =
     readHostedVaultShareSupportedProjectionScopeKeysFromRequest(request);
   const membershipInventoryProtocol = new URL(request.url).searchParams.get(
@@ -73,7 +76,7 @@ export const POST = withJsonError(async (request: Request) => {
         || membershipInventoryProtocol
           === HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_LEGACY_VALUE,
       memberId,
-      ...(body.action === "read_game" || body.action === "update_game" || body.action === "game_photo" || body.action === "write_recap" || body.action === "game_chat_bootstrap"
+      ...(body.action === "leave_group" || body.action === "game_chat_bootstrap" || GAME_TOOL_ACTIONS.some(action => action === body.action)
         ? { runtimeIdentity: runtimeAuthority ? { ...runtimeAuthority, userId: memberId } : null }
         : {}),
       request: body,
@@ -90,10 +93,9 @@ export const POST = withJsonError(async (request: Request) => {
   );
 
   if (body.action !== "ask") {
-    return jsonOk(encodeHostedCurrentSenderLegacyWireResponse(
-      await executeTool(),
-      currentSenderWire.compatibility,
-    ));
+    const result = await executeTool();
+    const headers = recapMediaScopeHeaders(body, result);
+    return jsonOk(encodeHostedCurrentSenderLegacyWireResponse(result, currentSenderWire.compatibility), 200, headers);
   }
 
   const responseHeaders = {
@@ -116,6 +118,19 @@ export const POST = withJsonError(async (request: Request) => {
     });
   }
 });
+
+function recapMediaScopeHeaders(body: ReturnType<typeof parseHostedRuntimeGroupToolRequest>, result: HostedRuntimeGroupToolResponse): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if ((body.action === 'read_game' || body.action === 'write_recap') && body.origin.kind === 'game_recap') {
+      if (body.action === 'read_game' && !body.recapRead && result.result.status === 'ok'
+        && 'recapGame' in result.result && result.result.recapGame && typeof result.result.recapGame === 'object' && 'material' in result.result.recapGame) {
+        headers['x-murph-recap-scope'] = body.origin.eventId;
+      } else if (body.action === 'write_recap' && result.result.status === 'ok' || body.action === 'read_game' && body.recapRead?.kind === 'recover') {
+        headers['x-murph-recap-scope'] = 'clear';
+      }
+    }
+    return headers;
+}
 
 function readHostedAssistantAskDiagnosticCode(error: unknown): string | undefined {
   if ((typeof error !== "object" && typeof error !== "function") || error === null) {
@@ -160,7 +175,7 @@ function readHostedCurrentSenderWire(
       ) !== HOSTED_RUNTIME_GROUP_CURRENT_SENDER_PROTOCOL_MARKER_VALUE
       || readHostedCurrentSenderWireAction(payload) !== "ask_current_sender"
     ) {
-      throw new TypeError("Hosted current-sender protocol is invalid.");
+      throw new RequestInputError("Hosted current-sender protocol is invalid.");
     }
     return {
       compatibility: null,
@@ -173,7 +188,7 @@ function readHostedCurrentSenderWire(
 
   const action = readHostedCurrentSenderWireAction(payload);
   if (action === "ask_current_sender") {
-    throw new TypeError("Hosted current-sender group protocol marker is required.");
+    throw new RequestInputError("Hosted current-sender group protocol marker is required.");
   }
   if (action === "message_current_sender") {
     assertHostedCurrentSenderLegacyWireShape(payload);
@@ -191,7 +206,7 @@ function assertHostedCurrentSenderLegacyWireShape(payload: unknown): void {
     || payload === null
     || Object.keys(payload).some((key) => key !== "action" && key !== "origin")
   ) {
-    throw new TypeError("Hosted current-sender legacy protocol is invalid.");
+    throw new RequestInputError("Hosted current-sender legacy protocol is invalid.");
   }
 }
 

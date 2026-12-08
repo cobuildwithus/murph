@@ -1,6 +1,9 @@
-import { clinicalDocumentAttachmentsSchema } from "./attachments.ts";
+import { CLINICAL_RECEIPT_PROTOCOL } from "./retrieval-limits.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { CLINICAL_DOCUMENT_MAX_ATTACHMENTS, clinicalDocumentAttachmentsSchema } from "./attachments.ts";
 export * from "./attachments.ts";
 export * from "./document-eligibility.ts";
+export * from "./document-text-window.ts";
 export * from "./enrichment.ts";
 export * from "./enrichment-date.ts";
 import { createHash } from "node:crypto";
@@ -64,6 +67,7 @@ const RAW_PATH_PATTERN = /^raw\/[A-Za-z0-9._/-]+$/u;
 const RELATIVE_PATH_PATTERN = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/u;
 const CLINICAL_FHIR_PATH_ID_PATTERN = /^[A-Za-z0-9._-]+$/u;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/u;
+const APPLE_HEALTH_CONNECTION_ID = /^apple-health-([a-f0-9]{64})$/u;
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const UNIT_PATTERN = /^[A-Za-z0-9._/%-]+$/u;
 const FHIR_RESOURCE_ID_PATTERN = /^[A-Za-z0-9.-]{1,64}$/u;
@@ -74,6 +78,9 @@ const FHIR_ABSOLUTE_PATIENT_PATH_PATTERN =
 const sha256HexSchema = z.string().regex(SHA256_HEX_PATTERN);
 
 export const clinicalSourceSystemSchema = z.enum(CLINICAL_SOURCE_SYSTEMS);
+// Companion evidence has its own namespace. SMART retrieval descriptors still
+// accept only hospital source systems.
+const clinicalImportSourceSystemSchema = z.enum([...CLINICAL_SOURCE_SYSTEMS, "apple-health-fhir"]);
 export const clinicalFhirResourceTypeSchema = z.enum(CLINICAL_FHIR_RESOURCE_TYPES);
 
 export const clinicalRawRelativePathSchema = z
@@ -352,9 +359,20 @@ export const clinicalFhirRetrievalSlicesSchema = z
 export const clinicalFhirRetrievalPlanSchema = z
   .object({
     schemaVersion: z.literal("murph.clinical-retrieval-plan.v1"),
+    evidenceRepresentation: z.literal("original-json-v1").optional(),
     slices: clinicalFhirRetrievalSlicesSchema,
   })
   .strict();
+
+// Anchored samples are never a completed chart search, even after an initial
+// query drains. Keep these slices out of provider retrieval plans.
+const appleHealthSlicesSchema = z.array(z.strictObject({
+  ...clinicalFhirRetrievalSliceIdentityShape,
+  coverage: z.literal("healthkit-anchor"),
+  queryFingerprint: sha256HexSchema,
+  resourceType: clinicalFhirResourceTypeSchema,
+})).min(1).max(CLINICAL_FHIR_MAX_RETRIEVAL_SLICES)
+  .refine((slices) => new Set(slices.map(retrievalSliceIdentityKey)).size === slices.length);
 
 export const clinicalRawManifestErrorSchema = z
   .object({
@@ -512,6 +530,28 @@ export const clinicalRawManifestBatchSchema = z.object({
   }
 });
 
+function hasInvalidAppleHealthManifestShape(manifest: {
+  sourceSystem: string;
+  connectionId: string;
+  retrievalSlices: readonly { coverage?: string }[];
+  completedRetrievalSlices: readonly unknown[];
+  requestedScopes: readonly unknown[];
+  grantedScopes: readonly unknown[];
+  documentAttachments?: unknown;
+  batch?: unknown;
+}): boolean {
+  const apple = manifest.sourceSystem === "apple-health-fhir";
+  if (manifest.retrievalSlices.some((slice) => (slice.coverage === "healthkit-anchor") !== apple)) {
+    return true;
+  }
+  return apple && (!APPLE_HEALTH_CONNECTION_ID.test(manifest.connectionId)
+    || manifest.completedRetrievalSlices.length > 0
+    || manifest.requestedScopes.length > 0
+    || manifest.grantedScopes.length > 0
+    || Boolean(manifest.documentAttachments)
+    || Boolean(manifest.batch));
+}
+
 export const clinicalRawManifestV3Schema = z
   .object({
     schemaVersion: z.literal("murph.clinical-raw-manifest.v3"),
@@ -519,14 +559,15 @@ export const clinicalRawManifestV3Schema = z
     connectionId: clinicalFhirPathIdSchema,
     retrievalJobId: clinicalFhirPathIdSchema,
     providerDirectoryEntryId: z.string().min(1).max(120).optional(),
-    sourceSystem: clinicalSourceSystemSchema,
+    sourceSystem: clinicalImportSourceSystemSchema,
     fhirBaseUrlHash: sha256HexSchema,
     patientIdHash: sha256HexSchema,
     fetchedAt: clinicalIsoDateTimeSchema,
     resourceFiles: clinicalRawManifestV3ResourceFilesSchema,
     batch: clinicalRawManifestBatchSchema.optional(),
+    retrievalProtocol: z.literal(CLINICAL_RECEIPT_PROTOCOL).optional(),
     documentAttachments: clinicalDocumentAttachmentsSchema.optional(),
-    retrievalSlices: clinicalFhirRetrievalSlicesSchema,
+    retrievalSlices: z.union([clinicalFhirRetrievalSlicesSchema, appleHealthSlicesSchema]),
     completedRetrievalSlices: z.array(clinicalFhirRetrievalSliceRefSchema)
       .max(CLINICAL_FHIR_MAX_RETRIEVAL_SLICES),
     requestedScopes: z.array(z.string().min(1).max(200)).max(50),
@@ -535,6 +576,9 @@ export const clinicalRawManifestV3Schema = z
   })
   .strict()
   .superRefine((manifest, context) => {
+    if (hasInvalidAppleHealthManifestShape(manifest)) {
+      context.addIssue({ code: "custom", message: "Apple Health evidence requires incomplete anchored slices without provider grants or downloads." });
+    }
     if (manifest.batch) {
       const batch = manifest.batch;
       const slice = manifest.retrievalSlices[0];
@@ -623,6 +667,21 @@ export const clinicalRawManifestSchema = z.union([
   clinicalRawManifestV2Schema,
 ]);
 
+/**
+ * Sits beside a snapshot's manifest once files it lists were retired as copies of
+ * evidence the vault keeps elsewhere. The manifest stays, so its digest still binds
+ * receipts and batch chains; listed paths are manifest-relative and may be absent.
+ */
+export const CLINICAL_RAW_RETIREMENT_FILENAME = "retired.json";
+export const clinicalRawRetirementSchema = z.object({
+  schemaVersion: z.literal("murph.clinical-raw-retirement.v1"),
+  manifestSha256: sha256HexSchema,
+  retiredAt: z.string().refine((value) => isStrictIsoDateTime(value), "Invalid ISO date-time string."),
+  files: z.array(clinicalRawRelativePathSchema).min(1)
+    .max(CLINICAL_RAW_MANIFEST_MAX_RESOURCE_FILES + CLINICAL_DOCUMENT_MAX_ATTACHMENTS),
+}).strict();
+export type ClinicalRawRetirement = z.infer<typeof clinicalRawRetirementSchema>;
+
 export const clinicalFhirExternalRefSchema = versionedExternalRefSchema.omit({ facet: true });
 
 const clinicalDecisionEvidenceSchema = z.array(clinicalEvidenceRefSchema).min(1).max(50);
@@ -666,6 +725,7 @@ export const clinicalImportUpsertDecisionSchema = z
   .object({
     action: z.literal("upsert"),
     payload: clinicalImportUpsertPayloadSchema,
+    retrievalRevision: z.literal(true).optional(),
   })
   .strict();
 
@@ -685,6 +745,7 @@ export const clinicalImportReviewDecisionSchema = z
     externalRef: clinicalFhirExternalRefSchema.optional(),
     reason: z.string().min(1).max(240),
     evidence: clinicalDecisionEvidenceSchema,
+    retrievalRevision: z.literal(true).optional(),
   })
   .strict();
 
@@ -701,7 +762,7 @@ export const clinicalImportPlanSchema = z
       .object({
         kind: z.literal("fhir"),
         rawManifestPath: clinicalFhirManifestPathSchema,
-        sourceSystem: clinicalSourceSystemSchema,
+        sourceSystem: clinicalImportSourceSystemSchema,
         connectionId: clinicalFhirPathIdSchema,
         retrievalJobId: clinicalFhirPathIdSchema,
       })
@@ -934,25 +995,35 @@ export function classifyClinicalFhirSourceRevision(lastUpdated: unknown): Clinic
 }
 
 /** The comparable `externalRef.version` for a resource in its retrieval batch, or undefined when it cannot be ordered. */
-export function resolveClinicalFhirSourceRevision(input: { lastUpdated: unknown; fetchedAt: string }): string | undefined {
+export function resolveClinicalFhirSourceRevision(input: {
+  lastUpdated: unknown; fetchedAt: string; sourceSystem?: ClinicalRawManifest["sourceSystem"];
+}): string | undefined {
   const revision = classifyClinicalFhirSourceRevision(input.lastUpdated);
   if (revision.source === "resource") return revision.version;
-  return revision.source === "batch" ? input.fetchedAt : undefined;
+  // An anchor replay may contain an older hospital revision. Its upload time
+  // orders deliveries only. Preserve the evidence until it can be ordered.
+  return revision.source === "batch" && input.sourceSystem !== "apple-health-fhir" ? input.fetchedAt : undefined;
 }
 
 export function externalRefForFhir(input: {
+  connectionId?: string;
   fhirBaseUrlHash: string;
   patientIdHash: string;
-  sourceSystem: ClinicalSourceSystem;
+  sourceSystem: ClinicalRawManifest["sourceSystem"];
   resourceType: string;
   resourceId: string;
   version: string;
 }) {
   const fhirBaseUrlHash = sha256HexSchema.parse(input.fhirBaseUrlHash);
   const patientIdHash = sha256HexSchema.parse(input.patientIdHash);
+  // HealthKit identifies a record by its source bundle, FHIR type and id.
+  // A hospital sourceURL can be absent on one delivery of the same record.
+  const sourceNamespace = input.sourceSystem === "apple-health-fhir"
+    ? sha256HexSchema.parse(APPLE_HEALTH_CONNECTION_ID.exec(input.connectionId ?? "")?.[1])
+    : fhirBaseUrlHash;
   const system = [
     input.sourceSystem,
-    fhirBaseUrlHash,
+    sourceNamespace,
     patientIdHash,
   ].join("-");
 
@@ -1022,7 +1093,7 @@ export function countClinicalFhirPageResources(content: string): number {
   try {
     value = JSON.parse(content);
   } catch {
-    throw new TypeError("Clinical FHIR raw page must be valid JSON.");
+    throw new ContractValidationError("Clinical FHIR raw page must be valid JSON.");
   }
 
   if (Array.isArray(value)) {
@@ -1032,7 +1103,7 @@ export function countClinicalFhirPageResources(content: string): number {
     !isClinicalFhirResourceRecord(value)
     || typeof value.resourceType !== "string"
   ) {
-    throw new TypeError("Clinical FHIR raw page must contain a FHIR resource or Bundle.");
+    throw new ContractValidationError("Clinical FHIR raw page must contain a FHIR resource or Bundle.");
   }
   if (value.resourceType !== "Bundle") {
     return 1;
@@ -1041,7 +1112,7 @@ export function countClinicalFhirPageResources(content: string): number {
     return 0;
   }
   if (!Array.isArray(value.entry)) {
-    throw new TypeError("Clinical FHIR Bundle entry must be an array.");
+    throw new ContractValidationError("Clinical FHIR Bundle entry must be an array.");
   }
   return value.entry.length;
 }
@@ -1104,3 +1175,5 @@ function isExpectedEpicPatientNotice(issue: object): boolean {
 }
 
 export { selectClinicalFhirResource, clinicalFhirResourceText, clinicalFhirResourceExtractionText, indexClinicalFhirResources } from "./enrichment.ts";
+
+export { clinicalSearchPageComparison, indexOriginalClinicalResources } from "./original-fhir.ts";

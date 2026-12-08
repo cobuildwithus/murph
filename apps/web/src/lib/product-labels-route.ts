@@ -27,6 +27,7 @@ type ProductLabelsLookupParam =
   | { key: "upc"; value: string };
 
 type ProductLabelsRouteQueries<TItem> = {
+  getByIds: (input: { ids: string[]; includeOffMarket: boolean }) => Promise<ReadonlyMap<string, TItem>>;
   getById: (input: {
     id: string;
     includeOffMarket: boolean;
@@ -51,6 +52,7 @@ type ProductLabelsRouteConfig<TItem> = ProductLabelsRouteQueries<TItem> & {
   };
   isUnconfiguredError?: (error: unknown) => boolean;
   numericExactIdPrefix?: `${string}:`;
+  projectCompactItem?: (item: TItem) => unknown;
   projectNutritionItem?: (item: TItem) => unknown;
   supportsGenericOnly?: boolean;
 };
@@ -106,6 +108,10 @@ export function createProductLabelsRouteHandlers<TItem>(
     const nutritionOnly =
       config.projectNutritionItem !== undefined &&
       params.get("nutritionOnly") === "true";
+    const compact =
+      !nutritionOnly &&
+      config.projectCompactItem !== undefined &&
+      params.get("compact") === "true";
     const startedAt = performance.now();
 
     try {
@@ -120,7 +126,7 @@ export function createProductLabelsRouteHandlers<TItem>(
         }
 
         return json({
-          item: projectProductLabelItem(config, item, nutritionOnly),
+          item: projectProductLabelItem(config, item, { compact, nutritionOnly }),
         });
       }
 
@@ -135,7 +141,7 @@ export function createProductLabelsRouteHandlers<TItem>(
         }
 
         return json({
-          item: projectProductLabelItem(config, item, nutritionOnly),
+          item: projectProductLabelItem(config, item, { compact, nutritionOnly }),
         });
       }
 
@@ -156,10 +162,11 @@ export function createProductLabelsRouteHandlers<TItem>(
 
       return json({
         items: items.map((item) =>
-          projectProductLabelItem(config, item, nutritionOnly)),
+          projectProductLabelItem(config, item, { compact, nutritionOnly })),
       });
     } catch (error) {
       return apiFailed(error, {
+        ...(compact ? { compact: true } : {}),
         durationMs: roundedDurationMs(startedAt),
         genericOnly,
         includeOffMarket,
@@ -212,10 +219,24 @@ export function createProductLabelsRouteHandlers<TItem>(
     const nutritionOnly =
       config.projectNutritionItem !== undefined &&
       payload.nutritionOnly === true;
+    const compact =
+      !nutritionOnly &&
+      config.projectCompactItem !== undefined &&
+      payload.compact === true;
     const uniqueQueries = dedupeBatchQueries(queries);
     const startedAt = performance.now();
 
     try {
+      const plans = uniqueQueries.map(q => resolveLabelLookupParams(q, config));
+      // Food GTINs prefer a UPC match. Only misses enter the exact-ID query.
+      const preferredUpcs = plans.flatMap(([first]) => first?.key === "upc" ? [first.value] : []);
+      const upcs = new Map(await mapLimit(preferredUpcs, BATCH_SEARCH_CONCURRENCY, async upc =>
+        [upc, await config.getByUpc({ upc, includeOffMarket })] as const));
+      const ids = plans.flatMap(plan => {
+        if (plan[0]?.key === "upc" && upcs.get(plan[0].value)) return [];
+        return plan.filter(lookup => lookup.key === "id").map(lookup => lookup.value);
+      });
+      const exact = ids.length ? await config.getByIds({ ids, includeOffMarket }) : new Map<string, TItem>();
       const uniqueResults = await mapLimit(
         uniqueQueries,
         BATCH_SEARCH_CONCURRENCY,
@@ -226,7 +247,7 @@ export function createProductLabelsRouteHandlers<TItem>(
             includeOffMarket,
             limit,
             q,
-          }),
+          }, { ids: exact, upcs }),
         }),
       );
       const resultByQuery = new Map(
@@ -242,11 +263,12 @@ export function createProductLabelsRouteHandlers<TItem>(
         return {
           query,
           items: items.map((item) =>
-            projectProductLabelItem(config, item, nutritionOnly)),
+            projectProductLabelItem(config, item, { compact, nutritionOnly })),
         };
       });
 
       return json({
+        ...(compact ? { compact: true } : {}),
         ...(genericOnly ? { genericOnly } : {}),
         includeOffMarket,
         limit,
@@ -256,6 +278,7 @@ export function createProductLabelsRouteHandlers<TItem>(
     } catch (error) {
       return apiFailed(error, {
         batchConcurrency: BATCH_SEARCH_CONCURRENCY,
+        ...(compact ? { compact: true } : {}),
         durationMs: roundedDurationMs(startedAt),
         genericOnly,
         includeOffMarket,
@@ -324,10 +347,12 @@ async function lookupProductLabels<TItem>(
     limit: number;
     q: string;
   },
+  batch?: { ids: ReadonlyMap<string, TItem>; upcs: ReadonlyMap<string, TItem | null> },
 ): Promise<TItem[]> {
-  for (const lookup of resolveLabelLookupParams(input.q, config)) {
+  const lookups = resolveLabelLookupParams(input.q, config);
+  for (const lookup of lookups) {
     if (lookup.key === "id") {
-      const item = await config.getById({
+      const item = batch ? batch.ids.get(lookup.value) : await config.getById({
         id: lookup.value,
         includeOffMarket: input.includeOffMarket,
       });
@@ -340,7 +365,7 @@ async function lookupProductLabels<TItem>(
     }
 
     if (lookup.key === "upc") {
-      const item = await config.getByUpc({
+      const item = batch?.upcs.has(lookup.value) ? batch.upcs.get(lookup.value) : await config.getByUpc({
         upc: lookup.value,
         includeOffMarket: input.includeOffMarket,
       });
@@ -366,11 +391,15 @@ async function lookupProductLabels<TItem>(
 function projectProductLabelItem<TItem>(
   config: ProductLabelsRouteConfig<TItem>,
   item: TItem,
-  nutritionOnly: boolean,
+  options: { compact: boolean; nutritionOnly: boolean },
 ): unknown {
-  return nutritionOnly && config.projectNutritionItem
-    ? config.projectNutritionItem(item)
-    : item;
+  if (options.nutritionOnly && config.projectNutritionItem) {
+    return config.projectNutritionItem(item);
+  }
+  if (options.compact && config.projectCompactItem) {
+    return config.projectCompactItem(item);
+  }
+  return item;
 }
 
 function resolveLabelLookupParams<TItem>(

@@ -1,7 +1,7 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   HostedBillingStatus,
   Prisma,
-  type PrismaClient,
 } from "@prisma/client";
 import { HOSTED_ASSISTANT_GPT_6_LUNA_MODEL } from "@murphai/hosted-execution/assistant-model";
 import { readHostedLinqProductionCanaryPhoneNumber } from "./linq-production-canary";
@@ -11,7 +11,6 @@ import {
   hostedPhoneLookupKeyMatchesValue,
 } from "./contact-privacy";
 import { assertHostedMemberNotSuspended } from "./entitlement";
-import { getPrisma } from "../prisma";
 import {
   HostedDomainRootPreparationMismatchError,
   type PreparedHostedDomainRootForWeb,
@@ -20,7 +19,6 @@ import {
   hostedOnboardingError,
 } from "./errors";
 import {
-  HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
   generateHostedMemberId,
 
   normalizePhoneNumber,
@@ -57,20 +55,6 @@ import {
 
   type HostedLinqParticipantContact,
 } from "./linq-participant-contact";
-
-export async function ensureHostedMemberForPhone(input: {
-  phoneNumber: string;
-  prisma?: PrismaClient;
-  phoneNumberVerifiedAt?: Date | null;
-}): Promise<HostedMemberCoreState> {
-  const prisma = input.prisma ?? getPrisma();
-
-  return prisma.$transaction((tx) => ensureHostedMemberForPhoneTx({
-    phoneNumber: input.phoneNumber,
-    phoneNumberVerifiedAt: input.phoneNumberVerifiedAt,
-    prisma: tx,
-  }), HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
-}
 
 export async function ensureHostedMemberForPhoneTx(input: {
   phoneNumber: string;
@@ -188,9 +172,6 @@ export async function ensureHostedMemberForPhoneResolutionTx(input: {
     ...phoneIdentityFields,
     memberId,
     prisma: input.prisma,
-    signupPhoneCodeSendAttemptId: null,
-    signupPhoneCodeSendAttemptStartedAt: null,
-    signupPhoneCodeSentAt: null,
     signupPhoneNumber: input.phoneNumber,
   });
 
@@ -242,7 +223,7 @@ export async function ensureHostedMemberForPendingLinqParticipantContactTx(input
   member: HostedMemberCoreState;
 }> {
   if (Number.isNaN(input.observedAt.getTime())) {
-    throw new TypeError("Hosted Linq participant contact observed timestamp must be valid.");
+    throw new ContractValidationError("Hosted Linq participant contact observed timestamp must be valid.");
   }
 
   await acquireHostedLinqParticipantContactLockTx({
@@ -320,9 +301,6 @@ export async function ensureHostedMemberForPendingLinqParticipantContactTx(input
     phoneNumber: null,
     phoneNumberVerifiedAt: null,
     prisma: input.prisma,
-    signupPhoneCodeSendAttemptId: null,
-    signupPhoneCodeSendAttemptStartedAt: null,
-    signupPhoneCodeSentAt: null,
     signupPhoneNumber: null,
   });
 
@@ -396,9 +374,6 @@ async function refreshHostedMemberForPhoneTx(input: {
     phoneNumberVerifiedAt:
       input.phoneNumberVerifiedAt ?? input.currentIdentity?.phoneNumberVerifiedAt ?? null,
     prisma: input.prisma,
-    signupPhoneCodeSendAttemptId: null,
-    signupPhoneCodeSendAttemptStartedAt: null,
-    signupPhoneCodeSentAt: null,
     signupPhoneNumber: input.phoneNumber,
   });
   return input.member;

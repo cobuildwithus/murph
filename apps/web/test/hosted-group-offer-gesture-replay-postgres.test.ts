@@ -66,13 +66,11 @@ vi.mock("@/src/lib/hosted-crypto/env", async (importOriginal) => {
   >("@/src/lib/hosted-crypto/gcp-kms");
   const authoritySignKeyVersionName =
     "projects/example/locations/global/keyRings/hosted/cryptoKeys/authority/cryptoKeyVersions/1";
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -85,8 +83,8 @@ vi.mock("@/src/lib/hosted-crypto/env", async (importOriginal) => {
   const gcpKms = createHostedGcpKmsClientFromEnv({
     HOSTED_CRYPTO_ENV: "test",
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
     NODE_ENV: "test",
   });
@@ -140,6 +138,23 @@ beforeEach(() => {
 });
 
 describe.skipIf(!runPostgres)("group offer gesture PostgreSQL replay boundaries", () => {
+  it.each(["join", "disclosure"] as const)("Telegram %s rolls back a server fault after the grant and spends redelivery once", async (kind) => {
+    await withFixture({ kind }, async (f) => {
+      const before = { memberships: await f.memberships(), shares: await f.shares(), grants: await f.grants() };
+      await expect(acceptHostedGroupOfferAffirmation({
+        ...f.affirmation(kind),
+        onAcceptedTx: async () => { throw new TypeError("Synthetic post-grant failure"); },
+      })).rejects.toThrow("Synthetic post-grant failure");
+      expect(await f.receipts()).toHaveLength(0);
+      expect({ memberships: await f.memberships(), shares: await f.shares(), grants: await f.grants() }).toEqual(before);
+      expect(await acceptHostedGroupOfferAffirmation(f.affirmation(kind))).toEqual({ status: "accepted", kind });
+      const accepted = { memberships: await f.memberships(), shares: await f.shares(), grants: await f.grants() };
+      // The provider did not observe the committed response.
+      expect(await acceptHostedGroupOfferAffirmation(f.affirmation(kind))).toEqual({ status: "replayed" });
+      expect(await f.receipts()).toHaveLength(1);
+      expect({ memberships: await f.memberships(), shares: await f.shares(), grants: await f.grants() }).toEqual(accepted);
+    });
+  });
   it.each([false, true])("Telegram join replay stays spent after leave (fresh rejoin: %s)", async (rejoin) => {
     await withFixture({}, async (f) => {
       const callback = f.callback("join", "original");
@@ -192,6 +207,32 @@ describe.skipIf(!runPostgres)("group offer gesture PostgreSQL replay boundaries"
       expect((await f.tap(f.callback("disclosure", "t3"))).handled).toBe(true);
       expect(await f.grants()).toHaveLength(1);
       expect(await f.receipts()).toHaveLength(3);
+    });
+  });
+
+  it("lets a member revoke a consented health share while keeping their group membership", async () => {
+    const { handleHostedRuntimeGroupTool } = await import("@/src/lib/hosted-groups/group-tool");
+    await withFixture({}, async (f) => {
+      const tap = f.callback("join", "health_share");
+      expect((await f.tap(tap)).handled).toBe(true);
+      const [membership] = await f.memberships();
+      const revoke = (memberId: string) => handleHostedRuntimeGroupTool({ memberId, request: {
+        action: "revoke_health_sharing", membershipId: membership.id,
+        projectionScopes: [{ projectionKind: "sleep-duration-days.v0" }],
+      } });
+      const before = await f.shares();
+      expect(before).toHaveLength(2);
+
+      expect(await revoke(f.ownerMemberId)).toMatchObject({ result: { status: "unavailable", unavailableReason: "membership_unavailable" } });
+      expect(await revoke(f.runtimeMemberId)).toMatchObject({ result: { status: "unavailable", unavailableReason: "personal_runtime_required" } });
+      expect(await f.shares()).toEqual(before);
+      expect(await revoke(f.memberId)).toEqual({ action: "revoke_health_sharing", result: { status: "revoked" } });
+      expect((await f.shares()).map((share) => share.projectionKind)).not.toContain("sleep-duration-days.v0");
+      expect(await f.shares()).toHaveLength(1);
+      expect(await f.memberships()).toEqual([membership]);
+      expect(await revoke(f.memberId)).toEqual({ action: "revoke_health_sharing", result: { status: "already_revoked" } });
+      expect((await f.tap(tap)).handled).toBe(false);
+      expect(await f.shares()).toHaveLength(1);
     });
   });
 
@@ -423,7 +464,7 @@ async function createFixture(input: { channel?: "linq" | "telegram"; kind?: Offe
     } else {
       await tx.hostedMemberIdentity.create({ data: {
         ...await buildHostedMemberIdentityPrivateColumns({ memberId, phoneNumber: handle, prisma: tx,
-          signupPhoneCodeSendAttemptId: null, signupPhoneCodeSendAttemptStartedAt: null, signupPhoneCodeSentAt: null, signupPhoneNumber: null }),
+          signupPhoneNumber: null }),
         memberId, phoneLookupKey: createHostedPhoneLookupKey(handle), phoneNumberVerifiedAt: postedAt,
       } });
     }

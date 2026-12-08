@@ -232,18 +232,12 @@ async function createSignedHostedCallbackRequest(input: {
   const key = await crypto.subtle.importKey(
     "jwk",
     input.privateKey,
-    {
-      name: "ECDSA",
-      namedCurve: "P-256",
-    },
+    "ML-DSA-65",
     false,
     ["sign"],
   );
   const signature = await crypto.subtle.sign(
-    {
-      hash: "SHA-256",
-      name: "ECDSA",
-    },
+    "ML-DSA-65",
     key,
     encodeHostedExecutionSignedRequestPayload({
       method: "POST",
@@ -292,7 +286,7 @@ async function buildPreparedThreadContainerCreation(input: {
       domain,
       {
         authoritySignature: {
-          alg: "GCP-KMS-EC-P256-SHA256",
+          alg: "GCP-KMS-ML-DSA-65",
           keyVersionName: TEST_AUTHORITY_KEY_VERSION_NAME,
           signature: "test-authority-signature",
           signedAt: preparedAt,
@@ -421,9 +415,6 @@ async function activateLinqGroupRoute(
     phoneNumber: participantPhone,
     prisma: fixture.observer,
 
-    signupPhoneCodeSendAttemptId: null,
-    signupPhoneCodeSendAttemptStartedAt: null,
-    signupPhoneCodeSentAt: null,
     signupPhoneNumber: null,
   });
   await fixture.observer.hostedMemberIdentity.create({
@@ -677,7 +668,7 @@ const ADDRESS_BOOK_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -685,13 +676,11 @@ function configureHostedAddressBookLocalCryptoForTest(): () => void {
   const previous = new Map(
     ADDRESS_BOOK_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -713,8 +702,8 @@ function configureHostedAddressBookLocalCryptoForTest(): () => void {
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/test/locations/global/keyRings/test/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
   });
   return () => {
@@ -1002,13 +991,30 @@ function pauseHostedMemberRoutingDemotionAfterWrite(input: {
   release: Deferred<void>;
   tx: Prisma.TransactionClient;
 }): Prisma.TransactionClient {
+  let paused = false;
+  const pauseOnce = async () => {
+    if (paused) return;
+    paused = true;
+    input.demoted.resolve();
+    await input.release.promise;
+  };
   const hostedMemberRouting = new Proxy(input.tx.hostedMemberRouting, {
     get(target, property) {
+      if (property === "findMany") {
+        return async (args?: Prisma.HostedMemberRoutingFindManyArgs) => {
+          const result = await target.findMany(args);
+          const isGroupChatLookup = Array.isArray(args?.where?.OR)
+            && args.where.OR.some((clause) => "linqChatLookupKey" in clause);
+          if (isGroupChatLookup && result.length === 0) {
+            await pauseOnce();
+          }
+          return result;
+        };
+      }
       if (property === "updateMany") {
         return async (args: Prisma.HostedMemberRoutingUpdateManyArgs) => {
           const result = await target.updateMany(args);
-          input.demoted.resolve();
-          await input.release.promise;
+          await pauseOnce();
           return result;
         };
       }
@@ -1443,6 +1449,60 @@ async function runVisibleAccessRace<T>(input: {
 describe.skipIf(!runPostgresConcurrencyProof)(
   "Linq group PostgreSQL ordering",
   () => {
+    it.each(["direct", "group"] as const)(
+      "rolls back partial %s admission and dedupes post-commit failure and lost-response redelivery",
+      async (audience) => {
+        const fixture = await createRouteFixture();
+        let directRoute: ActiveLinqDirectRoute | null = null;
+        try {
+          const route = audience === "direct"
+            ? (directRoute = await activateLinqDirectRoute(fixture))
+            : await activateLinqGroupRoute(fixture);
+          const common = {
+            createdAt: "2026-08-09T12:00:00.000Z",
+            eventId: `synthetic-redelivery-${randomUUID()}`,
+            messageId: `synthetic-message-${randomUUID()}`,
+            participantPhone: route.participantPhone,
+            text: "Synthetic redelivery proof",
+            threadId: fixture.threadId,
+          };
+          const event = audience === "direct"
+            ? buildRoutedDirectMessageEvent({ ...common, recipientPhone: route.canonicalRecipientPhone })
+            : buildRoutedGroupMessageEvent({ ...common, ownerPhone: route.canonicalRecipientPhone });
+          const admit = (failBeforeCommit = false) => fixture.messageClient.$transaction(async (tx) => {
+            const plan = await planHostedOnboardingLinqWebhook({
+              event, prisma: tx,
+              ...(audience === "group" ? { preparedThreadDeliveryRoute: route.canonicalPreparedDeliveryRoute } : {}),
+            });
+            expect(await tx.hostedMailboxItem.count({ where: { dedupeKey: event.event_id } })).toBe(1);
+            if (failBeforeCommit) throw new TypeError("Synthetic failure after mailbox append");
+            return plan;
+          });
+          await expect(admit(true)).rejects.toThrow("Synthetic failure after mailbox append");
+          expect(await fixture.observer.hostedMailboxItem.count({ where: { dedupeKey: event.event_id } })).toBe(0);
+          await expect((async () => {
+            await admit();
+            throw new RangeError("Synthetic post-commit failure");
+          })()).rejects.toThrow("Synthetic post-commit failure");
+          const stored = await fixture.observer.hostedMailboxItem.findMany({ where: { dedupeKey: event.event_id } });
+          // Direct and group admissions count against different members; read both.
+          const dailyWhere = { memberId: { in: [fixture.ownerMemberId, fixture.containerMemberId] } };
+          const daily = await fixture.observer.hostedLinqDailyState.findMany({ where: dailyWhere, orderBy: { memberId: "asc" } });
+          expect(stored).toHaveLength(1);
+          expect(daily.reduce((sum, row) => sum + row.inboundCount, 0)).toBe(1);
+          // The successful retry response can also be lost: replay it again.
+          for (let delivery = 0; delivery < 2; delivery += 1) {
+            await expect(admit()).resolves.toMatchObject({ response: { ok: true, duplicate: true } });
+            expect(await fixture.observer.hostedMailboxItem.findMany({ where: { dedupeKey: event.event_id } })).toEqual(stored);
+            expect(await fixture.observer.hostedLinqDailyState.findMany({ where: dailyWhere, orderBy: { memberId: "asc" } })).toEqual(daily);
+          }
+        } finally {
+          if (directRoute) await fixture.observer.hostedLinqLine.deleteMany({ where: { phoneNumberLookupKey: directRoute.recipientPhoneLookupKey } });
+          await cleanupRouteFixture(fixture);
+        }
+      },
+    );
+
     it.each([
       { startOrder: "operation-first" },
       { startOrder: "reconciliation-first" },
@@ -1553,8 +1613,7 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           signalAccepted: true,
           workflowId: "hosted-user-runtime:linq-lock-order-test",
         });
-        const callbackKey = generateKeyPairSync("ec", {
-          namedCurve: "prime256v1",
+        const callbackKey = generateKeyPairSync("ml-dsa-65", {
           privateKeyEncoding: { format: "jwk" },
           publicKeyEncoding: { format: "jwk" },
         });

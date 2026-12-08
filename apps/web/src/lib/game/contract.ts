@@ -1,3 +1,5 @@
+export { GAME_ACTIVITIES, type GameActivity } from "@murphai/hosted-execution/runtime-control";
+import type { GameRecapPresentation } from "@murphai/contracts/recap-show";
 /**
  * The weekly game's wire contract: the request bodies of the /api/game/v1
  * routes, the commands they become (the one internal write path, which Murph's
@@ -16,7 +18,7 @@ export type Weekday = (typeof GAME_WEEKDAYS)[number];
  */
 export type GameSchedule = { days: Weekday[] } | { count: number };
 
-export const GAME_STAKE_KINDS = ["winner_gets", "per_miss", "prize", "dare"] as const;
+export const GAME_STAKE_KINDS = ["winner_gets", "per_miss", "prize", "dare", "both_get"] as const;
 export type GameStakeKind = (typeof GAME_STAKE_KINDS)[number];
 
 export interface GameStake {
@@ -67,7 +69,7 @@ export interface GameTermsInput {
 }
 
 /**
- * A daily artifact, or an excuse for a missed day (on-device transcript only).
+ * A daily artifact, or a 1–500-character excuse for a missed day.
  * No audio, raw heart-rate samples, or route coordinates are stored.
  */
 export const GAME_ENTRY_KINDS = ["photo", "heart_rate", "words", "route", "reps", "excuse"] as const;
@@ -112,6 +114,15 @@ export interface GameInviteeLabel {
 
 /** PUT /me/profile */
 export interface SetProfileBody {
+  coverPhotoKey?: string;
+  coverArt?: "leaf" | "cream" | "ink" | "gold";
+  cover?: null;
+  /** Omitted keeps membership; joining again preserves the original join time. */
+  everyoneJoined?: boolean;
+  /** Omitted keeps it; false joins Everyone with name only, no photo on its boards. */
+  everyonePhoto?: boolean;
+  /** Whole list; omitted keeps it, [] clears it. */
+  notForMe?: string[];
   firstName?: string;
   timeZone?: string;
   /** Omitted keeps the current photo; null removes it. Must be your own upload. */
@@ -124,7 +135,11 @@ export interface SetPlayerPhotoBody {
   photoKey: string | null;
 }
 
+export type GameProfileCoverView = { kind: "photo"; url: string } | { kind: "art"; key: string };
+
 export interface GameProfileView {
+  cover?: GameProfileCoverView | null;
+  notForMe: string[];
   memberId: string;
   firstName: string;
   timeZone: string;
@@ -142,7 +157,24 @@ export interface CreateGameBody {
   /** The first name the challenger typed for the invitee. */
   inviteeFirstName?: string;
   inviteeLabel?: GameInviteeLabel;
+  /**
+   * One-on-one only: the number or email the challenger picked for the
+   * invitee. When it belongs to someone they already play with, the invite is
+   * addressed to that member; otherwise it's an open link, as without it.
+   */
+  inviteeRecipient?: GameInviteRecipient;
+  /**
+   * One-on-one only: the member the challenger picked from the people they
+   * have played, when the app has no number for them. Addressed under the
+   * same rule as `inviteeRecipient`; anyone else gets an open link.
+   */
+  inviteeMemberId?: string;
   previousGameId?: string;
+}
+
+export interface GameInviteRecipient {
+  kind: "phone" | "email";
+  value: string;
 }
 
 export interface GameInviteTargetInput {
@@ -229,9 +261,10 @@ export interface ReportGameBody {
 // fail with PLAYER_UNAVAILABLE. DELETE /blocks/:memberId unblocks; games that
 // ended stay ended. No bodies.
 
-/** Proposed in the app; the other player agrees in the game's shared chat. */
+/** Proposed in the app; the other player agrees in the game's shared chat. Call off is chat-only and needs every remaining player. */
 export type GameChange =
   | { kind: "start_now" }
+  | { kind: "call_off" }
   | { kind: "edit"; schedule?: GameSchedule; lengthDays?: number; startsOn?: string | null;
       tasks?: GameTask[]; defaultTask?: string; stakes?: GameStake[]; stakesApplyToWholeGame?: true };
 
@@ -260,6 +293,7 @@ export interface GamePendingChange {
 }
 
 export interface GameChangeControls {
+  requiresGroupChat?: boolean;
   canStartNow: boolean;
   canEdit: boolean;
   canEditSchedule: boolean;
@@ -270,7 +304,7 @@ export interface GameChangeControls {
 }
 
 /** Receipt for a speaker-owned day correction in the bound game chat. */
-export type GameDayOutcome = { date: string; status: "marked_incomplete" | "restored" | "already_incomplete" | "already_complete" | "no_artifact" };
+export type GameDayOutcome = { date: string; status: "marked_incomplete" | "restored" | "already_incomplete" | "already_complete" | "no_artifact" | "credited" | "words_needed" };
 
 export type ReplyToPostBody = { replyId: string } & (
   | { kind: "text"; text: string }
@@ -282,7 +316,20 @@ export type GameReplyView = { id: string; createdAt: string; mine: boolean } & (
   | { kind: "voice"; durationMs: number; levels: number[] }
 );
 
+export interface GameReminders {
+  minutes: number;
+  push: boolean;
+  text: boolean;
+  canText: boolean;
+  offGameIds: string[];
+  everyDayGameIds?: string[];
+  /** Games with their own time, in minutes after local midnight; every other game uses minutes. */
+  gameMinutes?: Record<string, number>;
+}
+
 export type GameCommand =
+  /** With timeForGameIds, minutes is the own time of just those games (none when empty), and the profile time stays. */
+  | ({ type: "setReminders"; timeForGameIds?: string[] } & Omit<GameReminders, "canText">)
   | ({ type: "replyToPost"; gameId: string; entryId: string } & ReplyToPostBody)
   | { type: "deleteReply"; gameId: string; replyId: string }
   /** POST /games/:id/challenges { entryId: string }. Actor comes from authentication. */
@@ -291,9 +338,11 @@ export type GameCommand =
   /** POST /games/:id/recap-watched: you finished its recap. Settled games only; safe to repeat. */
   | { type: "watchRecap"; gameId: string }
   | ({ type: "editTerms"; gameId: string } & EditGameTermsBody)
-  | { type: "setDayCompletion"; gameId: string; date: string; incomplete: boolean }
+  /** `credit` also counts a closed day with no post, as a post saying `text`: the player's own words. */
+  | { type: "setDayCompletion"; gameId: string; date: string; incomplete: boolean; credit?: true; text?: string }
   /** DELETE /games/:id cancels an unstarted invite. */
   | { type: "cancelInvite"; gameId: string }
+  | { type: "dismissInvite"; gameId: string }
   | ({ type: "proposeChange"; gameId: string } & ProposeGameChangeBody)
   | { type: "respondChange"; gameId: string; proposalId: string; decision: "approve" | "decline" | "cancel" }
   | ({ type: "setProfile" } & SetProfileBody)
@@ -329,6 +378,7 @@ export interface GamePermissions {
 }
 
 export interface GamePlayerView {
+  notForMe?: string[];
   participation?: GameParticipationView;
   memberId: string | null;
   seat: number;
@@ -411,11 +461,16 @@ export interface GameTicketView {
   id: string;
   kind?: GameStakeKind;
   what: string;
-  /** "expired" once it's past `useBy` unredeemed; expired tickets stay in the wallet. */
-  status: "open" | "redeemed" | "expired";
-  /** Redeem by this time: 14 days after the ticket was issued. */
-  useBy: string;
+  /** Tickets never expire: an open one stays open until its holder marks it done. */
+  status: "open" | "redeemed";
   owedByMemberId: string;
+  /**
+   * The verified phone number (E.164) of the player who owes this ticket, so
+   * the holder's Messages can open addressed to them. Only on an open,
+   * ticket the viewer holds in a two-player game, while that player
+   * is still in it (not left, not blocked). Never logged.
+   */
+  owedByPhone?: string;
   owedToMemberId: string;
   /** True when the viewer holds it (is owed). */
   youHold: boolean;
@@ -453,12 +508,16 @@ export interface GameView {
    * Absent otherwise. Clients that predate it ignore it.
    */
   recapWatched?: true;
+  /** Brief UI wait for a chat-bound recap, not a generation deadline. */
+  recapPending?: true;
   id: string;
   status: GameStatus;
   /** 1 for a new game, then 2, 3… along its rematch chain. */
   round: number;
   /** The settled game this one rematches; null for a new game. */
   previousGameId: string | null;
+  /** Settled game detail only. The viewer's direct open or settled rematch, if any. */
+  rematchGameId?: string | null;
   terms: GameTermsVersion;
   /** The picked Day 1, if the challenger chose one. */
   startsOn: string | null;
@@ -489,14 +548,20 @@ export interface GameView {
   inviteToken: string | null;
   inviteExpiresAt: string | null;
   result: { scores: { seat: number; score: number }[]; outcome: "won" | "lost" | "tie" | "perfect"; winnerSeats?: number[]; standings?: GameStandingView[] } | null;
-  recap: { superlatives?: Array<{ memberId: string; title: string; line: string }>; pages: Array<{ background: "night" | "paper" | "sage" | "sienna" | "slate"; blocks: Array<Record<string, unknown>> }>; scoreLine?: string; chatLine: string } | null;
+  recap: GameRecapPresentation | null;
   tickets: GameTicketView[];
 }
 
 export interface GameHomeView {
+  /** Present when this member can open Health wins. */
+  flags?: { health_feed: true };
+  record?: { timed: true; route: false };
+  groupInvitations?: { gameId: string; token: string }[];
   canStartGroups?: boolean;
-  me: { memberId: string; firstName: string | null; timeZone: string | null; avatarUrl: string | null; usualKind?: GameEntryKind | null };
-  /** Invite-only: whether this member may start a fresh game. Anyone may rematch. Older apps ignore it. */
+  me: { notForMe: string[]; memberId: string; firstName: string | null; timeZone: string | null; avatarUrl: string | null; usualKind?: GameEntryKind | null;
+    /** Caller-only verified NANP area-code hint. Missing means unknown. */
+    areaCode?: string };
+  /** Whether the global game switch is on. Older apps ignore it. */
   canStartGames: boolean;
   /**
    * Games and tickets with people you blocked are left out. Everyone you
@@ -536,12 +601,15 @@ export interface GameHistoryGroupView {
 }
 
 export interface GameHistoryPersonView {
+  notForMe?: string[];
   memberId: string;
   firstName: string;
   avatarUrl?: string;
   /** Only their own chosen photo, so the app knows a private one can't be set. */
   profileAvatarUrl?: string;
   record: { won: number; lost: number; tied: number };
+  /** Finished pair rounds, including rounds beyond the recap window. */
+  allTimeRecord?: GameHistoryPersonView["record"];
   games: GameHistoryGameView[];
 }
 
@@ -571,13 +639,14 @@ export interface GameBlockedPerson {
   firstName: string;
 }
 
-/** What an invite link shows. Only an open invite carries terms; cancellation may name the inviter. */
+/** Only an open invite carries personal details. Closed statuses are for authenticated readers. */
 export type GameInvitePreview =
   | {
       status: "open";
       maxPlayers?: 2 | 10;
       group?: GameGroupView;
       yourTask?: string;
+      yourTime?: { amount: number };
       alreadyIn?: { count: number; firstNames: string[]; avatarUrl: string | null };
       dayOne?: string | null;
       supportsNegotiation?: boolean;
@@ -586,6 +655,8 @@ export type GameInvitePreview =
       talkDelivery?: "pending" | "sent" | "failed";
       lengthDays?: number;
       inviterFirstName: string;
+      /** Current profile photo, signed briefly and included only after sign-in. */
+      inviterAvatarUrl?: string | null;
       /**
        * Never sent. The name a challenger types for the invitee is their own
        * private label, and this preview is served to anyone holding the link
@@ -596,10 +667,16 @@ export type GameInvitePreview =
       terms: GameTermsVersion;
       /** The picked Day 1, if the challenger chose one. */
       startsOn: string | null;
+      /**
+       * One-on-one with no picked Day 1: the earliest Day 1 the players
+       * already in allow if accepted now. The reader's own clock can make it
+       * later still.
+       */
+      earliestStart?: string | null;
       expiresAt: string | null;
     }
   | { status: "used"; talkDelivery?: "pending" | "sent" | "failed" }
-  | { status: "expired"; reason?: "cancelled"; inviterFirstName?: string; talkDelivery?: "pending" | "sent" | "failed" };
+  | { status: "expired"; reason?: "cancelled"; noPlayableDay?: true; talkDelivery?: "pending" | "sent" | "failed" };
 
 export type GameErrorCode =
   | "REPLY_USED"
@@ -626,11 +703,12 @@ export type GameErrorCode =
   | "CHALLENGE_USED"
   | "MEDIA_MISSING"
   | "TICKET_NOT_HELD"
-  | "TICKET_EXPIRED"
   | "PROFILE_REQUIRED"
   | "CHANGE_PENDING"
   | "CHANGE_EXPIRED"
   | "CHAT_UNAVAILABLE"
+  | "GAME_CHAT_REQUIRED"
+  | "GAME_CHAT_CHANGED"
   /** One of you blocked the other: no invite or rematch between you. */
   | "PLAYER_UNAVAILABLE"
   /** The write-time content check refused these words. */
@@ -640,7 +718,8 @@ export type GameErrorCode =
    * waits until the member agrees to their current versions. `details` names
    * the scope and its documents with those versions.
    */
-  | "TERMS_REQUIRED";
+  | "TERMS_REQUIRED"
+  | "HEALTH_DATA_REQUIRED";
 
 export interface GameError {
   code: GameErrorCode;

@@ -1,6 +1,6 @@
 # Device Sync Ingestion Invariants
 
-Last verified: 2026-09-20
+Last verified: 2026-11-16
 
 ## Purpose
 
@@ -59,12 +59,23 @@ snapshot is already reconciled; it does not need an empty Web callback.
    provider reads and execution. Webhook execution never consults a polling
    fingerprint to decide whether to import.
 
-3. **Unknown input degrades to fetch, never to silence.** Any webhook branch
-   that has "nothing to import right now" — empty payload, unknown
-   discriminator, oversized payload, unconfigured resource with no event-type
-   fallback — marks the connection dirty for the floor (a coalescible reconcile
-   over the event window). No silent-complete terminal branch exists: every
-   webhook branch ends in import, fetch, or a scheduled floor reconcile.
+3. **Data with a resource degrades to fetch, never to silence.** Junction
+   accepts only `daily.data.*`, `historical.data.*`, and
+   `provider.connection.created|updated` as work-bearing events. Other events,
+   including device metadata, and data events with no inferred resource return
+   no jobs. Ingress completes their claimed trace before account/source
+   admission and creates no dirty state, freshness observation, or runtime wake.
+   Redelivery is a duplicate; the scheduled six-hour reconcile remains the
+   recovery floor. The production Junction webhook endpoint is configured by
+   hand in the Junction dashboard (Svix): it must set no event-type filter, or
+   include `provider.connection.*`, `daily.data.*` and `historical.data.*`. A
+   filtered-out type only delays that data until the next reconcile, at most
+   six hours, so no monitor checks the endpoint. For data events with an
+   inferred resource, a branch that has "nothing to import right now" — empty
+   payload, unknown discriminator, oversized payload, unconfigured resource
+   with no event-type fallback — marks the connection dirty for the floor (a
+   coalescible reconcile over the event window). Every admitted resource job
+   ends in import, fetch, or a scheduled floor reconcile.
    The degrade reconcile coalesces on a day-floored window dedupe key, so a
    burst of such webhooks collapses to one floor wake. (Expected edge: a burst
    straddling 00:00 UTC can floor to two days and produce two reconciles —
@@ -106,26 +117,23 @@ snapshot is already reconciled; it does not need an empty Web callback.
    completed by this operation; unresolved planning eligibility alone cannot
    authorize an association. An intentionally raw-only row still converges when
    its prepared deterministic id is physically occupied by a corrected owner.
-   The exact-id
-   check reads a live shard backward from its append
-   tail and ordinarily stops after 8 MiB or 64 complete rows. If the newest row
-   itself crosses 8 MiB, the reader may finish only that row, bounded by the 128
-   MiB journal-row limit plus its preceding delimiter. A tail miss may perform
-   one authoritative target-shard scan whose result is reused by append
-   planning; it never performs a second full id scan. Core separately
-   suppresses a repeated row and audit when the same provider account has no
-   new canonical output, receipt state, or evidence identity. When a repeated
-   multi-part delivery changes only some evidence, the new ingest row retains
-   only those novel parts and only their output-role links under a distinct
-   per-delivery incremental-evidence marker inspected with the original
-   delivery ids. The marker is only a locator: it cannot authorize a no-op or
-   repair from incomplete proof. Missing canonical outputs fail closed before
-   reconciliation; otherwise the existing novelty owner proves every incoming
-   evidence fingerprint, receipt, and output link. When that proof is missing
-   or unsafe, ingestion fails open by retaining one complete received evidence
-   set, after which the next replay converges. A repair delivery also
-   retains the complete received evidence set rather than trusting damaged
-   historical proof. A batch whose novel evidence cannot be associated with
+   One invocation-scoped inspection under the canonical lock owns delivery ids,
+   evidence fingerprints, receipts, and event/sample links. The live tail reads
+   backward up to 8 MiB, validating the newest 64 rows and prefiltering older
+   rows by requested ids and payload hashes. An unproven generic receipt requires
+   parsing each row. If the newest row crosses 8 MiB, the reader may finish only
+   that row within the 128 MiB journal-row limit plus its delimiter. A proved
+   exact replay or complete evidence-and-output match may stop early; otherwise
+   one full shard scan supplies both proofs for persistence and append planning.
+   A tail budget limit alone never decides evidence novelty. Full scans also
+   retain observed ids so a final association id cannot require another scan.
+   Repeated deliveries with no new output, receipt, or evidence remain no-ops.
+   A multi-part delivery retains only novel parts and their output-role links
+   under its deterministic incremental-evidence marker. The marker is a locator,
+   never sufficient proof for a no-op or repair. Missing or unsafe proof retains
+   the complete incoming evidence set; ambiguous output ownership fails closed.
+   A repair delivery also retains the complete received evidence set rather than
+   trusting damaged historical proof. A batch whose novel evidence cannot be associated with
    its accepted prepared event, or whose prepared events share one canonical
    owner, likewise remains complete so later repair cannot lose the
    evidence-role mapping needed to reject ambiguity. Evidence for a newly
@@ -145,11 +153,11 @@ snapshot is already reconciled; it does not need an empty Web callback.
    whose stored event outputs are empty therefore returns `events: []`, even
    when another current record owns the incoming external ref; a manual edit or
    tombstone is not counted as a newly canonical import, and the result never
-   exposes an ambiguous input draft or distinct replacement owner. For a closed gzip/ZIP shard,
-   novelty uses the existing bounded archive reader because the amended
-   representation remains archived and cannot create a live-tail proof.
-   Missing, corrupt, unmatched oversized, or out-of-budget history fails open
-   by retaining one copy. A replay that first crosses a month boundary is
+   exposes an ambiguous input draft or distinct replacement owner. For a closed
+   gz/br/ZIP shard, the same inspection consumes the bounded archive reader through its integrity
+   check before any match can authorize a no-op. Missing or damaged evidence
+   proof retains incoming evidence only when delivery identity permits it.
+   A replay that first crosses a month boundary is
    likewise retained once and then
    dedupes in that new month. Changed and raw-only evidence remains durable. Thus
    importing a record more than once — or via a different path — is overlap-free
@@ -460,8 +468,11 @@ snapshot is already reconciled; it does not need an empty Web callback.
    matrix in an existing blood-pressure or note coverage slot. Its append-only
    route slots cover every configured Junction source within the 256-character
    scalar bound, and deployed blood-pressure and note values remain legacy read
-   inputs. An unrepresentable route fails before history egress instead of
-   advancing coverage. Blood pressure retains exact per-reading repair and notes
+   inputs. The packed bits carry no resource generation, so the matrix
+   envelope generation retires them: the previous envelope stays a read input
+   without its weight column, which it certified while fetched weight rows
+   were being dropped, and every other bit it holds stands. An unrepresentable
+   route fails before history egress instead of advancing coverage. Blood pressure retains exact per-reading repair and notes
    retain complete-fetch semantics. No second queue, retry store, or persisted
    lifecycle owns this history.
 
@@ -477,7 +488,17 @@ snapshot is already reconciled; it does not need an empty Web callback.
 
    The versioned scalar in connection metadata owns aggregate coverage status,
    attempt count, and the daily observation cadence across every unresolved
-   source; there is no per-source retry state or second retry store. A
+   source; there is no per-source retry state or second retry store.
+   Advancing its generation re-reads history; it does not re-open a settled
+   outcome. A connect window that reached `complete` or `exhausted` under an
+   older generation runs one summary re-read, over the connect window and on
+   to the start of the reconcile window, because a source that joined after
+   the connection date had its history fetched then. That run reads no
+   timeseries, queues no timeseries or temporal work, leaves the temporal
+   sweep marker alone, keeps the stored outcome unless current evidence proves
+   an exhausted window complete, and preserves an exhausted window's reconnect
+   markers until it finishes. A window still `retrying` under an older
+   generation restarts its ladder with the ordinary full backfill. A
    nonterminal source keeps that aggregate status `retrying` at the saturated
    daily cadence even when another source has reached a provider-specific
    recovery outcome. The durable reset-required fact belongs to the Garmin
@@ -785,6 +806,24 @@ and authority exclusions separately. Pull frequency is unchanged by this feature
   per-resource job fan-out, or another retry store. The exact-window job,
   scalar connection metadata, and provider-owned bounded ladder are the one
   recovery path.
+- Every import path for one timeseries resource must stamp the same source
+  instance id, because every canonical id hashes it. A reconcile or backfill
+  that stamps a different one than the data-webhook fetch stores each sample
+  twice. `packages/device-syncd/test/junction-timeseries-source-identity.test.ts`
+  runs every resource through both paths.
+- A sleep session's total and stage minutes are owned by the provider's session
+  id, which a sleep cycle names as `sleep_id`. The coverage window is the key
+  only for a record that carries no session id. A superseded window ref moves a
+  stored record across once, to one session: when an import holds several
+  sessions for one window, the session whose values the record holds takes it
+  (the first when none or several do) and the others start their own. The
+  window a session claims first moves through the session's first event in the
+  import, even when that copy names a rewritten window, but only in place of a
+  new record: an event that already reaches a record keeps it. Any other window
+  the session owns stays a stale copy, and no other session takes it. A record
+  the member deleted stays deleted, and each session imports as a new record.
+  Once the session owns a record, a window ref names at most a stale copy and
+  must not merge two live records.
 
 ## Related docs
 
@@ -795,13 +834,7 @@ and authority exclusions separately. Pull frequency is unchanged by this feature
 
 ## Fitbit to Google Health authority replacement
 
-- `fitbit` and `google_health` remain distinct persisted authorities while the browser projects one Fitbit / Pixel Watch card.
-- Legacy Fitbit stays active until Google Health has explicit authorization, both exact-source historical pulls are terminal, Google Health has a fresh supported fact, and its normalized capabilities cover every canonical resource actually produced by Fitbit. An advertised sparse resource whose exact Fitbit pull finishes empty creates no transfer obligation.
-- Accepted Fitbit daily facts remain canonically visible during verification but are provisional cutover evidence until an accepted provider pull reaches the close of that provider day. The committed event's valid IANA timezone owns the close, followed by its fixed offset; the latest close wins when one source/resource/day contains multiple accepted provenances. Invalid or absent provenance uses the existing globally closed UTC-12 boundary, never the member's mutable vault timezone. Interval resources fence on their accepted canonical end. Successor admission is strictly after each per-resource boundary.
-- Every source-bearing Fitbit or Google Health summary, daily aggregate, precise timeseries, and workout import uses the same provider-local canonical commit boundary. That boundary forwards the durable Fitbit fence, distinguishes provider pulls from inline deliveries, and records accepted Fitbit coverage from the committed import receipt; companion-only imports remain outside it.
-- Reauthorizing the same Google Health source advances its Web-owned source epoch and clears prior arrival, coverage, error, and lifecycle evidence in hosted state. Delayed runtime output from the prior epoch cannot restore those fields or satisfy migration freshness.
-- Google Health migration freshness is a first logical provider fact, not a transport-trace or retry-attempt timestamp. Web derives the existing successor-arrival mailbox identity from the prepared provider-job dedupe keys and exact connection epoch, independently of the Svix trace. It advances `lastDataAt` to the provider occurrence only for the first insertion whose frozen acceptance time and provider occurrence are both strictly after the effective exact-source `firstSeenAt`. When the same delivery confirms that source, its acceptance time also participates in the effective epoch. Duplicate, delayed, pre-epoch, and source-confirming deliveries therefore cannot certify a later authorization, whether the mailbox item is pending or consumed.
-- Exact-source history jobs bind their proof to that existing Web epoch. The authorization source slug and `firstSeenAt` participate in job deduplication and survive deferred retries and timeseries/workout continuations. A queued or running job whose binding no longer matches may leave already accepted canonical imports in place, but it is superseded before further provider work and cannot continue or write a terminal marker. Unbound legacy jobs likewise cannot certify migration completion.
-- Mixed or source-unknown migration data is retryable: ingress must not acknowledge the trace or create canonical dirty work by guessing.
-- Data-less historical completion is not a data-arrival fact. Its prepared resource fetch may be admitted while legacy Fitbit remains active only for Fitbit or unrelated sources, when every job has the same explicit admitted source, a bounded window, and no inline data carrier. Google Health history remains retryable until legacy Fitbit is terminal; admitting it earlier would let the migration-fenced executor consume its original window without fetching it. Keep data-arrival attribution absent; the existing provider read and canonical import boundaries still prove provenance and migration authority.
-- Cutover reuses the connection lock and source row. Pending dirty work must be drained and acknowledged before the exact Fitbit revoke claim or finalization; provider failure restores active legacy state and a bounded retry marker.
+- `fitbit` and `google_health` remain distinct persisted Junction authorities while the browser projects one Fitbit / Pixel Watch card. Google Health imports as an ordinary connected source without a legacy-history, resource-parity, fresh-fact, day-close, or canonical-coverage gate. Retained Fitbit and Google Health base facts may overlap; the generic wearable, metric, and board readers resolve the displayed day or series.
+- Exact-source historical jobs keep their existing authorization source slug and `firstSeenAt` binding through retries and continuations. Reauthorization advances the Web-owned source epoch. Jobs bound to an older epoch fail their next admission or lifecycle check; a source-bearing, bounded, data-less historical fetch is admitted for any connected source, including Google Health. Neither it nor a source-unknown webhook is a data-arrival fact. Inline data whose source cannot be established stays retryable when multiple live sources could have written it.
+- The runner checks current source and lifecycle authority at job admission. No job admitted after Fitbit is terminal starts a source-scoped Fitbit provider pull; a job already past admission may finish its fetch, and canonical import filters the terminal source. Runner source projection cannot restore Fitbit. A Fitbit fact prepared before Web confirms revocation may commit afterward as source-specific overlap without blocking Google Health. Accepted canonical imports retain source/resource receipts for import signals. A later complete-day temporal import may replace derived facets from either source while retaining base facts.
+- Google Health authorization starts the existing Fitbit revoke attempt, and bounded hosted maintenance revisits authorized pairs. The wake-local pass drains pending dirty work; Web refuses cutover while dirty work remains, then uses the existing connection lock, exact claim, provider revoke, definitive access check, and terminal source update. If revoke fails and a definitive check confirms Fitbit remains active, restore its active row for retry. If that check fails, keep the claim fenced for recovery. Once Fitbit is terminal, a later Google Health disconnect does not reactivate it; reconnect Google Health instead.

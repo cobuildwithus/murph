@@ -202,6 +202,31 @@ describe("hosted-local E2E suite preparation", () => {
     expect(commands()).toEqual(complete);
   });
 
+  test("Linq delivery only filters the single Vitest run when a shard is requested", async () => {
+    const run = async (processShard?: string) => {
+      runForegroundCommand.mockClear();
+      await runHostedLocalE2eSuite({
+        env: {}, prepareRunnerBundle: false, scenario: "linq-delivery", processShard,
+      });
+      const runs = runForegroundCommand.mock.calls.filter(([cmd]) => cmd.args.includes("vitest"));
+      expect(runs).toHaveLength(1);
+      return runs[0]![0].args;
+    };
+    expect(await run()).not.toContain("--testNamePattern");
+    expect(assertHostedLocalVitestSelection).not.toHaveBeenCalled();
+    const selected = [];
+    for (const shard of ["1/2", "2/2"]) {
+      const args = await run(shard);
+      expect(args).toContain("--testNamePattern");
+      selected.push(args[args.indexOf("--testNamePattern") + 1]);
+    }
+    expect(new Set(selected).size).toBe(2);
+    expect(assertHostedLocalVitestSelection).toHaveBeenCalledTimes(2);
+    for (const call of [1, 2]) {
+      expect(assertHostedLocalVitestSelection).toHaveBeenNthCalledWith(call, expect.objectContaining({ patterns: selected }));
+    }
+  });
+
   test.each(["", "0/2", "3/2", "1/1", "1/3", "1/2junk", "9007199254740993/2"])(
     "rejects invalid or stale process inventory %s before setup",
     async (processShard) => {
@@ -298,367 +323,192 @@ describe("hosted-local E2E suite preparation", () => {
     const vitestCalls = runForegroundCommand.mock.calls
       .map(([call]) => call)
       .filter((call) => call.args.includes("vitest"));
-    expect(vitestCalls).toHaveLength(29);
-    expect(vitestCalls[0]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-runtime-checkpoint-baseline-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-device-connect-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      env: expect.objectContaining({
-        MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-        MURPH_DEV_CF_PERSIST_DIR: expect.stringContaining(".tmp/hosted-local-e2e/"),
-        MURPH_DEV_WEB_PORT: expect.stringMatching(/^[3-9][0-9]{4}$/u),
-        MURPH_DEV_WORKER_PORT: expect.stringMatching(/^[4-9][0-9]{4}$/u),
-        MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE: "1",
-        MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-        MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-          expect.stringMatching(/^hosted-local-e2e-/u),
-        NEXT_DIST_DIR_MODE: "smoke",
-        NEXT_DIST_DIR_SUFFIX: expect.stringMatching(/^e2e-hosted-local-e2e-/u),
-        TEMPORAL_DEV_HEADLESS: "1",
-      }),
-      label: "Hosted local full-stack e2e suite 1/26",
-    }));
-    expect(vitestCalls[0]?.args).not.toContain(
-      "apps/cloudflare/test/hosted-local-idle-checkpoint-deferred-progress-e2e.test.ts",
-    );
-    expect(vitestCalls[0]?.args).not.toContain(
-      "apps/cloudflare/test/hosted-local-linq-scheduled-reminder-e2e.test.ts",
-    );
-    expect(vitestCalls[1]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-canonical-receipt-lost-ack-recovery-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label:
-        "Hosted local full-stack e2e scenario 2/26 canonical-receipt-lost-ack-recovery",
-    }));
-    expect(vitestCalls[1]?.args).not.toContain("--bail");
-    expect(vitestCalls[1]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[1]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[1]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[2]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-idle-checkpoint-deferred-progress-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 3/26 idle-checkpoint-deferred-progress",
-    }));
-    expect(vitestCalls[2]?.args).not.toContain("--bail");
-    expect(vitestCalls[2]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[2]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[2]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[3]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-idle-checkpoint-runtime-handoff-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 4/26 idle-checkpoint-runtime-handoff",
-    }));
-    expect(vitestCalls[3]?.args).not.toContain("--bail");
-    expect(vitestCalls[3]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[3]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[3]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[4]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-group-email-newsletter-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 5/26 group-email-newsletter",
-    }));
-    expect(vitestCalls[4]?.args).not.toContain("--bail");
-    expect(vitestCalls[4]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[4]?.env.MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS)
-      .toBeUndefined();
-    expect(vitestCalls[4]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[4]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[5]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-mailbox-platform-env-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-group-sleep-source-sharing-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-linq-first-contact-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-linq-group-route-drift-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-linq-home-line-reroute-retry-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-family-sponsored-group-roundtrip-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-linq-unknown-first-contact-fallback-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      env: expect.objectContaining({
-        MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE: "1",
-      }),
-      label: "Hosted local full-stack e2e suite 6/26",
-    }));
-    expect(vitestCalls[5]?.args).not.toContain(
-      "apps/cloudflare/test/hosted-local-linq-scheduled-reminder-e2e.test.ts",
-    );
-    expect(vitestCalls[6]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-linq-first-contact-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 7/26 linq-first-contact-test-controls",
-    }));
-    expect(vitestCalls[6]?.args).not.toContain("--bail");
-    expect(vitestCalls[6]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[6]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[6]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[7]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-onboarding-followup-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 8/26 linq-onboarding-followup",
-    }));
-    expect(vitestCalls[7]?.args).not.toContain("--bail");
-    expect(vitestCalls[7]?.args).not.toContain(
-      "apps/cloudflare/test/hosted-local-linq-scheduled-reminder-e2e.test.ts",
-    );
-    expect(vitestCalls[7]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[7]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[7]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[8]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-openai-egress-authority-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 9/26 openai-egress-authority",
-    }));
-    expect(vitestCalls[8]?.args).not.toContain("--bail");
-    expect(vitestCalls[8]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[8]?.env.MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS)
-      .toBeUndefined();
-    expect(vitestCalls[8]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[8]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[9]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-provider-egress-token-bridge-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 10/26 provider-egress-token-bridge",
-    }));
-    expect(vitestCalls[9]?.env.MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS)
-      .toBeUndefined();
-    expect(vitestCalls[10]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-warm-reuse-egress-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 11/26 warm-reuse-egress",
-    }));
-    expect(vitestCalls[10]?.env.MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS)
-      .toBeUndefined();
-    expect(vitestCalls[11]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-linq-scheduled-reminder-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 12/26 linq-scheduled-reminder process 1/3",
-    }));
-    expect(vitestCalls[11]?.args).not.toContain("--bail");
-    expect(vitestCalls[11]?.args).not.toContain(
-      "apps/cloudflare/test/hosted-local-linq-webhook-e2e.test.ts",
-    );
-    expect(vitestCalls[11]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[11]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[11]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[14]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-telegram-scheduled-reminder-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 13/26 telegram-scheduled-reminder",
-    }));
-    expect(vitestCalls[14]?.args).not.toContain("--bail");
-    expect(vitestCalls[14]?.args).not.toContain(
-      "apps/cloudflare/test/hosted-local-linq-webhook-e2e.test.ts",
-    );
-    expect(vitestCalls[14]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[14]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[14]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[15]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-linq-webhook-audio-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 14/26 linq-webhook-audio",
-    }));
-    expect(vitestCalls[15]?.args).not.toContain("--bail");
-    expect(vitestCalls[15]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[15]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[15]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    expect(vitestCalls[16]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-linq-webhook-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-linq-same-wake-batching-e2e.test.ts",
-        "apps/cloudflare/test/hosted-local-telegram-first-contact-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      env: expect.objectContaining({
-        MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE: "1",
-      }),
-      label: "Hosted local full-stack e2e suite 15/26",
-    }));
-    expect(vitestCalls[17]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-snapshot-publication-fallback-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label:
-        "Hosted local full-stack e2e scenario 16/26 snapshot-publication-fallback",
-    }));
-    expect(vitestCalls[17]?.args).not.toContain("--bail");
-    expect(vitestCalls[17]?.env).toEqual(expect.objectContaining({
-      MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-      MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-        expect.stringMatching(/^hosted-local-e2e-/u),
-    }));
-    expect(vitestCalls[17]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-      .toBeUndefined();
-    expect(vitestCalls[17]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-      .toBeUndefined();
-    for (const [index, name, file, usesTestControls] of [
-      [16, "computer-handoff-linq-roundtrip", "hosted-local-computer-handoff-linq-roundtrip", false],
-      [17, "retell-call-result-roundtrip", "hosted-local-retell-call-result-roundtrip", true],
-      [18, "usage-limit-ambiguous-send", "hosted-local-usage-limit-ambiguous-send", false],
-      [19, "codex-image-media-delivery", "hosted-local-codex-image-media-delivery", true],
-      [20, "retryable-outbox-foreground-restart", "hosted-local-retryable-outbox-foreground-restart", true],
-      [21, "shutdown-checkpoint-conversation-ahead", "hosted-local-shutdown-checkpoint-conversation-ahead", true],
-      [22, "vault-file-approval-resume", "hosted-local-vault-file-approval-resume", true],
-    ] as const) {
-      expect(vitestCalls[index + 2]).toEqual(expect.objectContaining({
-        args: expect.arrayContaining([
-          `apps/cloudflare/test/${file}-e2e.test.ts`,
-        ]),
-        command: "pnpm",
-        label: `Hosted local full-stack e2e scenario ${index + 1}/26 ${name}`,
-      }));
-      expect(vitestCalls[index + 2]?.args).not.toContain("--bail");
-      expect(vitestCalls[index + 2]?.env).toEqual(expect.objectContaining({
-        MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
-        MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
-        MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-          expect.stringMatching(/^hosted-local-e2e-/u),
-        ...(usesTestControls
-          ? { MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1" }
-          : {}),
-      }));
-      if (!usesTestControls) {
-        expect(vitestCalls[index + 2]?.env.MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS)
-          .toBeUndefined();
+    // Pin the launch boundaries, including fault controls, without duplicating every assertion per process.
+    const batches: readonly {
+      files: readonly string[];
+      name?: string;
+      controls?: boolean;
+      isolated?: boolean;
+      patterns?: readonly string[];
+    }[] = [
+      {
+        files: [
+          "hosted-runtime-checkpoint-baseline",
+          "hosted-local-device-connect",
+          "hosted-local-direct-r2-presigned-put",
+        ],
+      },
+      {
+        files: ["hosted-local-canonical-receipt-lost-ack-recovery"],
+        name: "canonical-receipt-lost-ack-recovery",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-idle-checkpoint-deferred-progress"],
+        name: "idle-checkpoint-deferred-progress",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-idle-checkpoint-runtime-handoff"],
+        name: "idle-checkpoint-runtime-handoff",
+        controls: true,
+        isolated: true,
+      },
+      { files: ["hosted-local-group-email-newsletter"], name: "group-email-newsletter", isolated: true },
+      {
+        files: [
+          "hosted-local-group-sleep-source-sharing",
+          "hosted-local-junction-link-connect",
+          "hosted-local-mailbox-platform-env",
+          "hosted-local-temporal-orchestration",
+          "hosted-local-timezone-injection",
+          "hosted-local-linq-first-contact",
+          "hosted-local-linq-group-route-drift",
+          "hosted-local-linq-home-line-reroute-retry",
+          "hosted-local-family-sponsored-group-roundtrip",
+          "hosted-local-linq-unknown-first-contact-fallback",
+        ],
+      },
+      {
+        files: ["hosted-local-linq-first-contact"],
+        name: "linq-first-contact-test-controls",
+        controls: true,
+        isolated: true,
+      },
+      { files: ["hosted-local-onboarding-followup"], name: "linq-onboarding-followup", isolated: true },
+      { files: ["hosted-local-openai-egress-authority"], name: "openai-egress-authority", isolated: true },
+      {
+        files: ["hosted-local-provider-egress-token-bridge"],
+        name: "provider-egress-token-bridge",
+        isolated: true,
+      },
+      { files: ["hosted-local-warm-reuse-egress"], name: "warm-reuse-egress", isolated: true },
+      {
+        files: ["hosted-local-linq-scheduled-reminder"],
+        name: "linq-scheduled-reminder",
+        isolated: true,
+        patterns: [
+          "^hosted local Linq scheduled reminder (e2e > preserves the scheduled image reminder|timing helpers > )",
+          "^hosted local Linq scheduled reminder e2e > delivers a due reminder",
+          "^hosted local Linq scheduled reminder e2e > delivers a scheduled nutrition card",
+        ],
+      },
+      {
+        files: ["hosted-local-telegram-scheduled-reminder"],
+        name: "telegram-scheduled-reminder",
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-linq-webhook-audio"],
+        name: "linq-webhook-audio",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: [
+          "hosted-local-linq-webhook",
+          "hosted-local-linq-same-wake-batching",
+          "hosted-local-telegram-first-contact",
+        ],
+      },
+      {
+        files: ["hosted-local-snapshot-publication-fallback"],
+        name: "snapshot-publication-fallback",
+        controls: true,
+        isolated: true,
+      },
+      { files: ["hosted-local-computer-handoff-linq-roundtrip"], name: "computer-handoff-linq-roundtrip" },
+      {
+        files: ["hosted-local-retell-call-result-roundtrip"],
+        name: "retell-call-result-roundtrip",
+        controls: true,
+        isolated: true,
+      },
+      { files: ["hosted-local-usage-limit-ambiguous-send"], name: "usage-limit-ambiguous-send" },
+      {
+        files: ["hosted-local-codex-image-media-delivery"],
+        name: "codex-image-media-delivery",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-retryable-outbox-foreground-restart"],
+        name: "retryable-outbox-foreground-restart",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-shutdown-checkpoint-conversation-ahead"],
+        name: "shutdown-checkpoint-conversation-ahead",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-vault-file-approval-resume"],
+        name: "vault-file-approval-resume",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-analyze-video-roundtrip"],
+        name: "analyze-video-roundtrip",
+        controls: true,
+        isolated: true,
+      },
+      {
+        files: ["hosted-local-foreground-reply-priority"],
+        name: "foreground-reply-priority",
+        controls: true,
+        isolated: true,
+        patterns: [
+          "^hosted local foreground reply priority e2e",
+          "^hosted local foreground checkpoint ordering e2e",
+        ],
+      },
+      {
+        files: ["hosted-local-stale-deferred-replay"],
+        name: "stale-deferred-replay",
+        controls: true,
+        isolated: true,
+      },
+    ];
+    let callIndex = 0;
+    for (const [batchIndex, batch] of batches.entries()) {
+      const batchLabel = batch.name ? "scenario" : "suite";
+      const prefix = `Hosted local full-stack e2e ${batchLabel} ${batchIndex + 1}/${batches.length}`;
+      const label = batch.name ? `${prefix} ${batch.name}` : prefix;
+      const patterns = batch.patterns ?? [null];
+      for (const [processIndex, pattern] of patterns.entries()) {
+        const call = vitestCalls[callIndex++];
+        expect(call?.label).toBe(patterns.length > 1
+          ? `${label} process ${processIndex + 1}/${patterns.length}` : label);
+        expect(call?.command).toBe("pnpm");
+        expect(call?.args.filter((arg) => arg.endsWith("-e2e.test.ts")))
+          .toEqual(batch.files.map((file) => `apps/cloudflare/test/${file}-e2e.test.ts`));
+        const filterIndex = call?.args.indexOf("--testNamePattern") ?? -1;
+        expect(filterIndex >= 0 ? call?.args[filterIndex + 1] : null).toBe(pattern);
+        expect(call?.args.includes("--bail")).toBe(batch.files.length > 1);
+        expect(call?.env).toEqual(expect.objectContaining({
+          MURPH_HEALTH_COMMONS_GENERATED_PREPARED: "1",
+          MURPH_HOSTED_WEB_PRISMA_GENERATED_PREPARED: "1",
+          MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID: expect.stringMatching(/^hosted-local-e2e-/u),
+        }));
+        expect(call?.env.MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS).toBe(batch.controls ? "1" : undefined);
+        expect(call?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE).toBe(batch.isolated ? undefined : "1");
+        expect(call?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID).toBeUndefined();
       }
-      expect(vitestCalls[index + 2]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_ONCE)
-        .toBe(usesTestControls ? undefined : "1");
-      expect(vitestCalls[index + 2]?.env.MURPH_HOSTED_LOCAL_E2E_RUNNER_SMOKE_PROVED_BUILD_ID)
-        .toBeUndefined();
     }
-    expect(vitestCalls[25]).toEqual(expect.objectContaining({
-      args: expect.arrayContaining([
-        "apps/cloudflare/test/hosted-local-analyze-video-roundtrip-e2e.test.ts",
-      ]),
-      command: "pnpm",
-      label: "Hosted local full-stack e2e scenario 24/26 analyze-video-roundtrip",
-    }));
-    expect(vitestCalls[25]?.env).toEqual(expect.objectContaining({
-      MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-    }));
-    for (const [index, processIndex, testNamePattern] of [
-      [24, 1, "^hosted local foreground reply priority e2e"],
-      [25, 2, "^hosted local foreground checkpoint ordering e2e"],
-    ] as const) {
-      expect(vitestCalls[index + 2]).toEqual(expect.objectContaining({
-        args: expect.arrayContaining([
-          "apps/cloudflare/test/hosted-local-foreground-reply-priority-e2e.test.ts",
-          "--testNamePattern",
-          testNamePattern,
-        ]),
-        command: "pnpm",
-        label:
-          `Hosted local full-stack e2e scenario 25/26 foreground-reply-priority process ${processIndex}/2`,
-      }));
-      expect(vitestCalls[index + 2]?.env).toEqual(expect.objectContaining({
-        MURPH_HOSTED_LOCAL_E2E_TEST_CONTROLS: "1",
-        MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID:
-          expect.stringMatching(/^hosted-local-e2e-/u),
-      }));
-    }
+    expect(vitestCalls).toHaveLength(callIndex);
+    expect(vitestCalls[0]?.env).toMatchObject({
+      MURPH_DEV_CF_PERSIST_DIR: expect.stringContaining(".tmp/hosted-local-e2e/"),
+      MURPH_DEV_WEB_PORT: expect.stringMatching(/^[3-9][0-9]{4}$/u),
+      MURPH_DEV_WORKER_PORT: expect.stringMatching(/^[4-9][0-9]{4}$/u),
+      NEXT_DIST_DIR_MODE: "smoke",
+      NEXT_DIST_DIR_SUFFIX: expect.stringMatching(/^e2e-hosted-local-e2e-/u),
+      TEMPORAL_DEV_HEADLESS: "1",
+    });
     expect(cleanupHostedRunnerContainers).toHaveBeenCalledTimes(31);
     expect(cleanupHostedRunnerContainers).toHaveBeenCalledWith(expect.objectContaining({
       ignoreErrors: false,

@@ -4,6 +4,7 @@ const edges = vi.hoisted(() => ({
   after: vi.fn<(task: () => Promise<void>) => void>(),
   authenticate: vi.fn(), complete: vi.fn(), retire: vi.fn(), release: vi.fn(),
   authorize: vi.fn(), claim: vi.fn(), notify: vi.fn(), loaded: vi.fn(),
+  readWorkspaceStartPayload: vi.fn(), readRuntimeCryptoContext: vi.fn(),
 }));
 vi.mock("next/server", async (original) => ({
   ...await original<typeof import("next/server")>(), after: edges.after,
@@ -28,6 +29,14 @@ vi.mock("@/src/lib/hosted-execution/runtime-upload-recovery", () => {
   edges.loaded("uploads");
   return {};
 });
+vi.mock("@/src/lib/hosted-workspace/read-response", () => {
+  edges.loaded("workspace-read");
+  return { readHostedWorkspaceStartPayload: edges.readWorkspaceStartPayload };
+});
+vi.mock("@/src/lib/hosted-crypto/domain-root-store", () => {
+  edges.loaded("runtime-crypto");
+  return { readHostedRuntimeCryptoContextForWorker: edges.readRuntimeCryptoContext };
+});
 
 const command = {
   operation: "complete", attemptId: "synthetic-attempt", generation: "7",
@@ -50,7 +59,7 @@ beforeEach(() => {
   vi.resetModules();
   vi.resetAllMocks();
   edges.authenticate.mockResolvedValue({ userId: identity.userId, payload: command });
-  edges.complete.mockResolvedValue(true);
+  edges.complete.mockResolvedValue({ applied: true, owner: null });
   edges.retire.mockResolvedValue(true);
   edges.release.mockResolvedValue(true);
   edges.authorize.mockResolvedValue({ cutover: "postgres", owner: null });
@@ -59,7 +68,7 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 describe("runtime ownership response", () => {
   it("waits for committed release, then responds before loading or waiting for the advisory hint", async () => {
-    const release = createDeferred<boolean>();
+    const release = createDeferred<{ applied: boolean; owner: null }>();
     const releasing = createDeferred<void>();
     // Completion and its final release now commit in one owner transaction.
     edges.complete.mockImplementationOnce(() => { releasing.resolve(); return release.promise; });
@@ -69,7 +78,7 @@ describe("runtime ownership response", () => {
     expect(edges.after).not.toHaveBeenCalled();
     expect(edges.loaded).not.toHaveBeenCalled();
 
-    release.resolve(true);
+    release.resolve({ applied: true, owner: null });
     await expect((await response).json()).resolves.toEqual({ cutover: "postgres", status: "updated", owner: null });
     expect(edges.after).toHaveBeenCalledOnce();
     expect(edges.loaded).not.toHaveBeenCalled();
@@ -99,7 +108,7 @@ describe("runtime ownership response", () => {
       ...command, immediateRecheckRequested: false,
     } });
     await expect((await post()).json()).resolves.toMatchObject({ status: "updated" });
-    edges.complete.mockResolvedValueOnce(false);
+    edges.complete.mockResolvedValueOnce({ applied: false, owner: null });
     await expect((await post()).json()).resolves.toMatchObject({ status: "stale" });
     expect(edges.after).toHaveBeenCalledOnce();
     await edges.after.mock.calls[0]![0]();
@@ -128,7 +137,7 @@ describe("runtime ownership response", () => {
       operation: stage, attemptId: command.attemptId, generation: command.generation,
       ...(stage === "retire" ? { completed: false } : { runnerContainerName: "synthetic-slot" }),
     } });
-    edges[stage].mockResolvedValueOnce(false);
+    edges[stage].mockResolvedValueOnce(stage === "complete" ? { applied: false, owner: null } : false);
     await expect((await post()).json()).resolves.toMatchObject({ status: "stale" });
     expect(edges.after).not.toHaveBeenCalled();
     expect(edges.loaded).not.toHaveBeenCalled();
@@ -166,15 +175,167 @@ describe("runtime ownership response", () => {
     expect(edges.loaded).not.toHaveBeenCalled();
   });
 
-  it.each(["admission"] as const)("tells the Worker why a claim was blocked (%s)", async (reason) => {
+  it.each(["admission", "start_budget"] as const)("tells the Worker why a claim was blocked (%s)", async (reason) => {
     edges.authenticate.mockResolvedValueOnce({ userId: identity.userId,
       payload: { operation: "claim", processingMode: "system_mailbox" } });
     const cutover = "postgres";
-    edges.claim.mockResolvedValueOnce({ cutover, status: "blocked", reason });
+    const retry = reason === "start_budget" ? { retryAt: "2026-11-12T14:03:00.000Z" } : {};
+    edges.claim.mockResolvedValueOnce({ cutover, status: "blocked", reason, ...retry });
     await expect((await post()).json()).resolves.toEqual({
-      cutover, status: "blocked", owner: null, blockedReason: reason,
+      cutover, status: "blocked", owner: null, blockedReason: reason, ...retry,
     });
     expect(edges.claim).toHaveBeenCalledExactlyOnceWith({ prisma: {}, userId: identity.userId, processingMode: "system_mailbox" });
+  });
+
+  it("bundles workspaceRead and runtimeCryptoContext on claimed responses without breaking on optional read errors", async () => {
+    const claimedOwnerRow = {
+      userId: identity.userId,
+      attemptId: "attempt-claimed",
+      generation: 1n,
+      phase: "starting" as const,
+      processingMode: "default" as const,
+      allocationId: "alloc-1",
+      runnerContainerName: null,
+      workspaceVersion: null,
+      platformAiUsageAllowed: false,
+      startedAt: new Date("2026-12-01T00:00:00.000Z"),
+      acceptedAt: null,
+      completedAt: null,
+      failureCount: 0,
+      lastErrorCode: null,
+    };
+    const claimedOwner = {
+      ...claimedOwnerRow,
+      generation: "1",
+      startedAt: "2026-12-01T00:00:00.000Z",
+    };
+    const workspaceRead = {
+      fetchedAt: "2026-12-01T00:00:00.000Z",
+      platformAiUsageAllowed: true,
+      workspace: null,
+    };
+    const runtimeCryptoContext = { wrappedKey: "opaque", schema: "v1" };
+
+    edges.authenticate.mockResolvedValueOnce({
+      userId: identity.userId,
+      payload: {
+        operation: "claim",
+        processingMode: "default",
+        includeWorkspace: true,
+        includeRuntimeCryptoContext: true,
+      },
+    });
+    edges.claim.mockResolvedValueOnce({ cutover: "postgres", status: "claimed", owner: claimedOwnerRow });
+    edges.readWorkspaceStartPayload.mockResolvedValueOnce({ workspace: { id: "ws-1" }, workspaceRead });
+    edges.readRuntimeCryptoContext.mockResolvedValueOnce(runtimeCryptoContext);
+    await expect((await post()).json()).resolves.toEqual({
+      cutover: "postgres",
+      status: "claimed",
+      owner: claimedOwner,
+      workspaceRead,
+      runtimeCryptoContext: { ...runtimeCryptoContext, fetchedAt: expect.any(String) },
+    });
+    expect(edges.readWorkspaceStartPayload).toHaveBeenCalledTimes(1);
+    expect(edges.readWorkspaceStartPayload).toHaveBeenCalledWith(expect.objectContaining({
+      includeCustomConnections: true,
+    }));
+    expect(edges.readRuntimeCryptoContext).toHaveBeenCalledTimes(1);
+
+    // Optional read failure never fails a committed claim.
+    edges.authenticate.mockResolvedValueOnce({
+      userId: identity.userId,
+      payload: {
+        operation: "claim",
+        processingMode: "default",
+        includeWorkspace: true,
+        includeRuntimeCryptoContext: true,
+      },
+    });
+    edges.claim.mockResolvedValueOnce({ cutover: "postgres", status: "claimed", owner: claimedOwnerRow });
+    edges.readWorkspaceStartPayload.mockRejectedValueOnce(new Error("synthetic workspace read error"));
+    edges.readRuntimeCryptoContext.mockRejectedValueOnce(new Error("synthetic crypto read error"));
+    await expect((await post()).json()).resolves.toEqual({
+      cutover: "postgres",
+      status: "claimed",
+      owner: claimedOwner,
+    });
+
+    // Existing (non-claimed) responses skip optional bundled reads completely.
+    edges.readWorkspaceStartPayload.mockClear();
+    edges.readRuntimeCryptoContext.mockClear();
+    edges.authenticate.mockResolvedValueOnce({
+      userId: identity.userId,
+      payload: {
+        operation: "claim",
+        processingMode: "default",
+        includeWorkspace: true,
+        includeRuntimeCryptoContext: true,
+      },
+    });
+    edges.claim.mockResolvedValueOnce({ cutover: "postgres", status: "existing", owner: claimedOwnerRow });
+    await expect((await post()).json()).resolves.toEqual({
+      cutover: "postgres",
+      status: "existing",
+      owner: claimedOwner,
+    });
+    expect(edges.readWorkspaceStartPayload).not.toHaveBeenCalled();
+    expect(edges.readRuntimeCryptoContext).not.toHaveBeenCalled();
+  });
+
+  it("preserves an already-completed workspaceRead at the enrichment deadline when runtimeCryptoContext is slow", async () => {
+    vi.useFakeTimers();
+    try {
+      const claimedOwnerRow = {
+        userId: identity.userId,
+        attemptId: "attempt-claimed-partial",
+        generation: 2n,
+        phase: "starting" as const,
+        processingMode: "default" as const,
+        allocationId: "alloc-2",
+        runnerContainerName: null,
+        workspaceVersion: null,
+        platformAiUsageAllowed: false,
+        startedAt: new Date("2026-12-01T00:00:00.000Z"),
+        acceptedAt: null,
+        completedAt: null,
+        failureCount: 0,
+        lastErrorCode: null,
+      };
+      const claimedOwner = {
+        ...claimedOwnerRow,
+        generation: "2",
+        startedAt: "2026-12-01T00:00:00.000Z",
+      };
+      const workspaceRead = {
+        fetchedAt: "2026-12-01T00:00:00.000Z",
+        platformAiUsageAllowed: true,
+        workspace: null,
+      };
+      edges.authenticate.mockResolvedValueOnce({
+        userId: identity.userId,
+        payload: {
+          operation: "claim",
+          processingMode: "default",
+          includeWorkspace: true,
+          includeRuntimeCryptoContext: true,
+        },
+      });
+      edges.claim.mockResolvedValueOnce({ cutover: "postgres", status: "claimed", owner: claimedOwnerRow });
+      edges.readWorkspaceStartPayload.mockResolvedValueOnce({ workspace: { id: "ws-1" }, workspaceRead });
+      edges.readRuntimeCryptoContext.mockReturnValueOnce(new Promise(() => {}));
+
+      const responsePromise = post();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const response = await responsePromise;
+      await expect(response.json()).resolves.toEqual({
+        cutover: "postgres",
+        status: "claimed",
+        owner: claimedOwner,
+        workspaceRead,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
 });

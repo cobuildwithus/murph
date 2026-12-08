@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HostedBillingStatus } from "@prisma/client";
 
 const transportBoundaryMocks = vi.hoisted(() => ({
+  claimHostedLinqProactiveConversationCapacityTx: vi.fn(),
   acquireHostedLinqChatOwnershipLockTx: vi.fn(),
   acquireHostedMemberHomeLinqRouteLockTx: vi.fn(),
   listHostedLinqHealthyProactiveLines: vi.fn(),
@@ -82,24 +83,16 @@ vi.mock("@/src/lib/hosted-onboarding/linq-home-routing", async () => {
   };
 });
 
-vi.mock("@/src/lib/hosted-onboarding/linq-line-store", async () => {
-  const actual = await vi.importActual<
-    typeof import("@/src/lib/hosted-onboarding/linq-line-store")
-  >("@/src/lib/hosted-onboarding/linq-line-store");
-  return {
-    // The per-line daily new-conversation budget is behaviour under test here,
-    // so the real claim runs against the stateful line rows in
-    // createHostedLinqLineCapacityPrisma.
-    claimHostedLinqProactiveConversationCapacityTx:
-      actual.claimHostedLinqProactiveConversationCapacityTx,
-    listHostedLinqHealthyProactiveLines:
-      transportBoundaryMocks.listHostedLinqHealthyProactiveLines,
-    readHostedLinqIncomingLineState:
-      transportBoundaryMocks.readHostedLinqIncomingLineState,
-    readHostedLinqReceiptCorrelatedRecoveryLineTx:
-      transportBoundaryMocks.readHostedLinqReceiptCorrelatedRecoveryLineTx,
-  };
-});
+vi.mock("@/src/lib/hosted-onboarding/linq-line-store", () => ({
+  claimHostedLinqProactiveConversationCapacityTx:
+    transportBoundaryMocks.claimHostedLinqProactiveConversationCapacityTx,
+  listHostedLinqHealthyProactiveLines:
+    transportBoundaryMocks.listHostedLinqHealthyProactiveLines,
+  readHostedLinqIncomingLineState:
+    transportBoundaryMocks.readHostedLinqIncomingLineState,
+  readHostedLinqReceiptCorrelatedRecoveryLineTx:
+    transportBoundaryMocks.readHostedLinqReceiptCorrelatedRecoveryLineTx,
+}));
 
 vi.mock("@/src/lib/hosted-onboarding/invite-service", () => ({
   buildHostedInviteUrl: vi.fn((inviteCode: string) => `https://join.test/${inviteCode}`),
@@ -241,11 +234,16 @@ const usageHostedLinqProviderEvent = {
   findMany: vi.fn().mockResolvedValue([]),
 };
 const usageTransactionPrisma = {
+  $executeRaw: vi.fn().mockResolvedValue(0),
+  $queryRaw: vi.fn().mockResolvedValue([]),
+  hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
   hostedLinqDelivery: usageHostedLinqDelivery,
   hostedLinqDeliveryMessage: usageHostedLinqDeliveryMessage,
   hostedLinqProviderEvent: usageHostedLinqProviderEvent,
 };
 const usagePrisma = {
+  $executeRaw: vi.fn().mockResolvedValue(0),
+  $queryRaw: vi.fn().mockResolvedValue([]),
   $transaction: vi.fn(async (
     operation: (prisma: typeof usageTransactionPrisma) => Promise<unknown>,
   ) => operation(usageTransactionPrisma)),
@@ -290,6 +288,8 @@ function createMemberParticipantSideEffect(input: {
 describe("hosted Linq webhook transport", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    transportBoundaryMocks.claimHostedLinqProactiveConversationCapacityTx
+      .mockResolvedValue(true);
     transportBoundaryMocks.acquireHostedLinqChatOwnershipLockTx.mockResolvedValue(undefined);
     transportBoundaryMocks.readHostedThreadRouteByThreadIdentity.mockResolvedValue(null);
     vi.mocked(sendHostedLinqChatMessage).mockResolvedValue({
@@ -396,7 +396,7 @@ describe("hosted Linq webhook transport", () => {
 
     await expect(
       drainHostedLinqSideEffectsDirect({
-        prisma: {} as never,
+        prisma: { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } } as never,
         sideEffects: [effect],
       }),
     ).resolves.toBeDefined();
@@ -594,6 +594,7 @@ describe("hosted Linq webhook transport", () => {
       threadId: "chat-group-replay-timeout",
     });
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -990,82 +991,6 @@ describe("hosted Linq webhook transport", () => {
           id: "hgrpjoa-deleted",
         }),
       }),
-    );
-    expect(claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
-    expect(sendHostedLinqChatMessage).not.toHaveBeenCalled();
-  });
-
-  it("retries planning when web membership appears before group-link dispatch", async () => {
-    const effect = createHostedWebhookLinqMessageSideEffect({
-      chatId: "chat-1",
-      groupJoinCode: "join-group",
-      groupJoinOutreachId: "hgrpjoa-web-joined",
-      inviteId: "invite-1",
-      memberId: "member-1",
-      occurredAt: "2026-03-26T12:00:00.000Z",
-      replyToMessageId: "message-1",
-      service: "sms",
-      sourceEventId: "event-group-web-joined",
-      threadIsDirect: true,
-      template: "invite_signup",
-    });
-    const prisma = createInviteSignupPrismaFixture({
-      existingGroupMembership: true,
-    });
-
-    await expect(
-      drainHostedLinqSideEffectsDirect({
-        prisma: prisma as never,
-        sideEffects: [effect],
-      }),
-    ).rejects.toMatchObject({
-      code: "HOSTED_GROUP_JOIN_MEMBERSHIP_CHANGED",
-      retryable: true,
-    });
-
-    expect(claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
-    expect(sendHostedLinqChatMessage).not.toHaveBeenCalled();
-  });
-
-  it("does not dispatch a newly planned generic link after a group link wins the member lock", async () => {
-    const effect = createHostedWebhookLinqMessageSideEffect({
-      chatId: "chat-1",
-      inviteId: "invite-1",
-      memberId: "member-1",
-      occurredAt: "2026-03-26T12:00:00.000Z",
-      replyToMessageId: "message-1",
-      sourceEventId: "event-generic-planned-before-group-accepted",
-      template: "invite_signup",
-    });
-    vi.mocked(readHostedLinqDailyState).mockResolvedValueOnce({
-      onboardingLinkSentAt: new Date("2026-03-26T12:00:01.000Z"),
-    } as never);
-    const prisma = createInviteSignupPrismaFixture();
-
-    await expect(
-      drainHostedLinqSideEffectsDirect({
-        prisma: prisma as never,
-        sideEffects: [effect],
-      }),
-    ).resolves.toEqual({
-      sentCount: 0,
-      skipped: [{
-        effectId: effect.effectId,
-        reason: "notice_already_claimed",
-        template: "invite_signup",
-      }],
-    });
-
-    expect(prisma.$queryRaw).toHaveBeenCalledWith(expect.any(Array), "member-1");
-    expect(readHostedLinqDailyState).toHaveBeenCalledWith({
-      memberId: "member-1",
-      occurredAt: "2026-03-26T12:00:00.000Z",
-      prisma: expect.any(Object),
-    });
-    expect(
-      prisma.$queryRaw.mock.invocationCallOrder[0],
-    ).toBeLessThan(
-      vi.mocked(readHostedLinqDailyState).mock.invocationCallOrder[0] ?? 0,
     );
     expect(claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
     expect(sendHostedLinqChatMessage).not.toHaveBeenCalled();
@@ -1606,8 +1531,9 @@ describe("hosted Linq webhook transport", () => {
   });
 
   it("rejects a route-less personal side effect after the chat becomes a durable group route", async () => {
-    const transactionClient = {};
+    const transactionClient = { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } };
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $transaction: vi.fn(async (
         operation: (tx: typeof transactionClient) => Promise<unknown>,
       ) => operation(transactionClient)),
@@ -1812,7 +1738,7 @@ describe("hosted Linq webhook transport", () => {
         });
       }),
     );
-    const prisma = {};
+    const prisma = { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } };
     const effect = createHostedWebhookLinqMessageSideEffect({
       chatId: "chat-1",
       dailyTextLimit: HOSTED_LINQ_DAILY_TEXT_LIMIT,
@@ -1855,6 +1781,7 @@ describe("hosted Linq webhook transport", () => {
 
   it("delivers legacy invite_signin side effects as invite signup replies", async () => {
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       hostedInvite: {
         findUnique: vi.fn().mockResolvedValue({
           inviteCode: "legacy-code",
@@ -2551,6 +2478,7 @@ describe("hosted Linq webhook transport", () => {
     }
     arrangeAuthorizedMemberParticipantLine();
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedInvite: {
         findUnique: vi.fn().mockResolvedValue({
@@ -2799,6 +2727,7 @@ describe("hosted Linq webhook transport", () => {
     const recoveryPhone = "+15550100042";
     const memberPhone = "+15551234567";
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -2876,6 +2805,7 @@ describe("hosted Linq webhook transport", () => {
     const memberPhone = "+15551234567";
     const scheduleAfterResponse = vi.fn();
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -2960,6 +2890,7 @@ describe("hosted Linq webhook transport", () => {
   it("revalidates a verified email participant before private recovery", async () => {
     const participantEmail = "member@example.test";
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -3010,6 +2941,7 @@ describe("hosted Linq webhook transport", () => {
     const backupPhone = "+15550100042";
     const memberPhone = "+15551234567";
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -3234,6 +3166,7 @@ describe("hosted Linq webhook transport", () => {
     const backupPhone = "+15550100042";
     const memberPhone = "+15551234567";
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -3323,6 +3256,7 @@ describe("hosted Linq webhook transport", () => {
       threadContainer: null,
     });
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: memberLock,
       hostedMember: {
         findUnique: memberAccessRead,
@@ -3405,6 +3339,7 @@ describe("hosted Linq webhook transport", () => {
     },
   ])("does not dispatch group-line recovery when $label", async ({ arrange }) => {
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
@@ -3551,7 +3486,7 @@ describe("hosted Linq webhook transport", () => {
 
     await expect(
       drainHostedLinqSideEffectsDirect({
-        prisma: {} as never,
+        prisma: { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } } as never,
         sideEffects: [effect],
       }),
     ).rejects.toThrow("send failed");
@@ -3582,11 +3517,11 @@ describe("hosted Linq webhook transport", () => {
     });
 
     await drainHostedLinqSideEffectsDirect({
-      prisma: {} as never,
+      prisma: { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } } as never,
       sideEffects: [effect],
     });
     await drainHostedLinqSideEffectsDirect({
-      prisma: {} as never,
+      prisma: { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } } as never,
       sideEffects: [effect],
     });
 
@@ -3656,7 +3591,7 @@ describe("hosted Linq webhook transport", () => {
     try {
       await expect(
         drainHostedLinqSideEffectsDirect({
-          prisma: {} as never,
+          prisma: { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } } as never,
           sideEffects: [effect],
         }),
       ).rejects.toThrow("send failed");
@@ -3679,12 +3614,12 @@ describe("hosted Linq webhook transport", () => {
       expect(claimHostedLinqQuotaReplyNotice).toHaveBeenCalledWith({
         memberId: "member-1",
         occurredAt: "2026-03-26T12:00:00.000Z",
-        prisma: {},
+        prisma: expect.objectContaining({ hostedLinqGroupLeave: expect.any(Object) }),
       });
       expect(releaseHostedLinqQuotaReplyNoticeClaim).toHaveBeenCalledWith({
         memberId: "member-1",
         occurredAt: "2026-03-26T12:00:00.000Z",
-        prisma: {},
+        prisma: expect.objectContaining({ hostedLinqGroupLeave: expect.any(Object) }),
       });
     } finally {
       errorSpy.mockRestore();
@@ -3697,6 +3632,7 @@ describe("hosted Linq webhook transport", () => {
       throw new Error("Expected test account lookup key.");
     }
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(null),
       },
@@ -3746,6 +3682,7 @@ describe("hosted Linq webhook transport", () => {
       throw new Error("Expected test account lookup key.");
     }
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       hostedLinqDelivery: {
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         upsert: vi.fn().mockResolvedValue({ id: "hld_route_current" }),
@@ -3796,6 +3733,7 @@ describe("hosted Linq webhook transport", () => {
       throw new Error("Expected test account lookup key.");
     }
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       hostedLinqDelivery: {
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         upsert: vi.fn().mockResolvedValue({ id: "hld_route_mismatch" }),
@@ -3901,7 +3839,7 @@ describe("hosted Linq webhook transport", () => {
 
     await expect(
       drainHostedLinqSideEffectsDirect({
-        prisma: {} as never,
+        prisma: { hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) } } as never,
         sideEffects: [effect],
       }),
     ).resolves.toBeDefined();
@@ -3909,7 +3847,7 @@ describe("hosted Linq webhook transport", () => {
     expect(claimHostedLinqQuotaReplyNotice).toHaveBeenCalledWith({
       memberId: "member-1",
       occurredAt: "2026-03-26T12:00:00.000Z",
-      prisma: {},
+      prisma: expect.objectContaining({ hostedLinqGroupLeave: expect.any(Object) }),
     });
     expect(sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
@@ -3917,6 +3855,7 @@ describe("hosted Linq webhook transport", () => {
   it("does not mark invite signup notices sent when delivery fails", async () => {
     vi.mocked(sendHostedLinqChatMessage).mockRejectedValueOnce(new Error("send failed"));
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedInvite: {
         findUnique: vi.fn().mockResolvedValue({
@@ -3986,6 +3925,7 @@ describe("hosted Linq webhook transport", () => {
       });
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
       hostedInvite: {
         findUnique: vi.fn().mockResolvedValue({
@@ -4081,17 +4021,29 @@ describe("hosted Linq webhook transport", () => {
     const dispatchNow = new Date("2026-03-27T12:00:00.000Z");
     const dispatchDayUtc = new Date("2026-03-27T00:00:00.000Z");
 
-    function arrangeAssignableRecoveryLine(): string {
-      const lookupKey = createHostedPhoneLookupKey(recoveryLinePhone);
-      if (!lookupKey) {
-        throw new Error("Expected a private recovery line lookup key.");
-      }
+    const claimCapacity =
+      transportBoundaryMocks.claimHostedLinqProactiveConversationCapacityTx;
+    const lookupKey = createHostedPhoneLookupKey(recoveryLinePhone);
+    const prisma = {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedLinqLine: {
+        findUnique: vi.fn(),
+      },
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(dispatchNow);
+      prisma.hostedLinqLine.findUnique.mockResolvedValue({
+        maxNewConversationsPerDay: 10,
+      });
       transportBoundaryMocks.readHostedLinqIncomingLineState.mockResolvedValue({
         kind: "assignable",
         phoneNumberLookupKey: lookupKey,
       });
-      return lookupKey;
-    }
+    });
+    afterEach(() => vi.useRealTimers());
 
     // Dispatch re-opens the token to reject links that expired while the
     // webhook sat in a backlog, so this fixture carries a real sealed token
@@ -4121,62 +4073,36 @@ describe("hosted Linq webhook transport", () => {
     }
 
     it("claims one new-conversation budget slot before opening the private chat", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 10,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
       const effect = buildGroupEmailRecoveryEffect(
         "event-group-email-budget-claimed",
       );
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({ sentCount: 1, skipped: [] });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({ sentCount: 1, skipped: [] });
 
-        expect(createHostedLinqChat).toHaveBeenCalledWith(
-          expect.objectContaining({
-            from: recoveryLinePhone,
-            idempotencyKey: effect.effectId,
-            to: [unknownSenderEmail],
-          }),
-        );
-        expect(line.proactiveConversationCount).toBe(4);
-        expect(line.proactiveConversationDayUtc).toEqual(dispatchDayUtc);
-        // The claim must stay bound to the dispatch UTC day and to a healthy,
-        // egress-enabled line, exactly like every other proactive opener.
-        expect(prisma.hostedLinqLine.updateMany).toHaveBeenCalledWith(
-          expect.objectContaining({
-            where: expect.objectContaining({
-              egressPolicy: "enabled",
-              healthStatus: "healthy",
-              phoneNumberLookupKey: lookupKey,
-              proactiveConversationCount: { lt: 10 },
-              proactiveConversationDayUtc: dispatchDayUtc,
-            }),
-          }),
-        );
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(createHostedLinqChat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: recoveryLinePhone,
+          idempotencyKey: effect.effectId,
+          to: [unknownSenderEmail],
+        }),
+      );
+      expect(claimCapacity).toHaveBeenCalledTimes(1);
+      expect(claimCapacity).toHaveBeenCalledWith({
+        dayUtc: dispatchDayUtc,
+        limit: 10,
+        phoneNumberLookupKey: lookupKey,
+        prisma,
+        requiredHealthStatus: "healthy",
+      });
+      expect(claimCapacity.mock.invocationCallOrder[0]).toBeLessThan(
+        vi.mocked(createHostedLinqChat).mock.invocationCallOrder[0]!,
+      );
     });
 
     it("does not spend another line slot for a correlated private recovery replay", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 10,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
       const effect = buildGroupEmailRecoveryEffect(
         "event-group-email-correlated-replay",
       );
@@ -4194,39 +4120,25 @@ describe("hosted Linq webhook transport", () => {
           template: "group_email_recovery",
         });
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({
-          sentCount: 0,
-          skipped: [{
-            effectId: effect.effectId,
-            reason: "notice_already_claimed",
-            template: "group_email_recovery",
-          }],
-        });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({
+        sentCount: 0,
+        skipped: [{
+          effectId: effect.effectId,
+          reason: "notice_already_claimed",
+          template: "group_email_recovery",
+        }],
+      });
 
-        expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-        expect(claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
-        expect(createHostedLinqChat).not.toHaveBeenCalled();
-        expect(line.proactiveConversationCount).toBe(3);
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(claimCapacity).not.toHaveBeenCalled();
+      expect(claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
+      expect(createHostedLinqChat).not.toHaveBeenCalled();
     });
 
     it("reuses the original line slot while a private recovery is in flight", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
       const retryAt = new Date("2026-03-27T12:15:00.000Z");
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 10,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
       const effect = buildGroupEmailRecoveryEffect(
         "event-group-email-in-flight-replay",
       );
@@ -4250,39 +4162,25 @@ describe("hosted Linq webhook transport", () => {
           retryAt,
         });
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({
-          sentCount: 0,
-          skipped: [{
-            effectId: effect.effectId,
-            reason: "notice_in_flight",
-            retryAt,
-            template: "group_email_recovery",
-          }],
-        });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({
+        sentCount: 0,
+        skipped: [{
+          effectId: effect.effectId,
+          reason: "notice_in_flight",
+          retryAt,
+          template: "group_email_recovery",
+        }],
+      });
 
-        expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-        expect(claimHostedLinqDeliveryProviderDispatchTx).toHaveBeenCalledTimes(1);
-        expect(createHostedLinqChat).not.toHaveBeenCalled();
-        expect(line.proactiveConversationCount).toBe(3);
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(claimCapacity).not.toHaveBeenCalled();
+      expect(claimHostedLinqDeliveryProviderDispatchTx).toHaveBeenCalledTimes(1);
+      expect(createHostedLinqChat).not.toHaveBeenCalled();
     });
 
     it("skips a recovery link whose token expired before dispatch without spending line budget", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 10,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
       // Two days of backlog: the token's 24-hour life is anchored to the
       // provider's observed send time so plan retries stay byte-identical, so a
       // late redelivery carries a link that is already dead on arrival.
@@ -4291,39 +4189,25 @@ describe("hosted Linq webhook transport", () => {
         "2026-03-25T11:59:00.000Z",
       );
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({
-          sentCount: 0,
-          skipped: [{
-            effectId: effect.effectId,
-            reason: "notice_target_unauthorized",
-            template: "group_email_recovery",
-          }],
-        });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({
+        sentCount: 0,
+        skipped: [{
+          effectId: effect.effectId,
+          reason: "notice_target_unauthorized",
+          template: "group_email_recovery",
+        }],
+      });
 
-        expect(createHostedLinqChat).not.toHaveBeenCalled();
-        // Freshness is checked before the capacity claim, so a link that cannot
-        // work never burns a slot the line could have spent on a live one.
-        expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-        expect(line.proactiveConversationCount).toBe(3);
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(createHostedLinqChat).not.toHaveBeenCalled();
+      // Freshness is checked before the capacity claim, so a link that cannot
+      // work never burns a slot the line could have spent on a live one.
+      expect(claimCapacity).not.toHaveBeenCalled();
     });
 
     it("still sends a recovery link whose token is inside its lifetime at dispatch", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 10,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
       // Issued 23.5 hours before dispatch: still inside the window, so the
       // freshness guard must let an aged-but-live link through rather than
       // rejecting anything that did not arrive immediately.
@@ -4332,71 +4216,60 @@ describe("hosted Linq webhook transport", () => {
         "2026-03-26T12:30:00.000Z",
       );
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({ sentCount: 1, skipped: [] });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({ sentCount: 1, skipped: [] });
 
-        expect(createHostedLinqChat).toHaveBeenCalledWith(
-          expect.objectContaining({
-            from: recoveryLinePhone,
-            idempotencyKey: effect.effectId,
-            to: [unknownSenderEmail],
-          }),
-        );
-        expect(line.proactiveConversationCount).toBe(4);
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(createHostedLinqChat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: recoveryLinePhone,
+          idempotencyKey: effect.effectId,
+          to: [unknownSenderEmail],
+        }),
+      );
+      expect(claimCapacity).toHaveBeenCalledTimes(1);
     });
 
-    it("skips the private chat once the line is at its daily new-conversation limit", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 3,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
+    it("skips the private chat when its capacity claim fails", async () => {
+      claimCapacity.mockResolvedValue(false);
       const effect = buildGroupEmailRecoveryEffect(
         "event-group-email-budget-exhausted",
       );
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({
-          sentCount: 0,
-          skipped: [{
-            effectId: effect.effectId,
-            reason: "notice_target_unauthorized",
-            template: "group_email_recovery",
-          }],
-        });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({
+        sentCount: 0,
+        skipped: [{
+          effectId: effect.effectId,
+          reason: "notice_target_unauthorized",
+          template: "group_email_recovery",
+        }],
+      });
 
-        expect(createHostedLinqChat).not.toHaveBeenCalled();
-        expect(claimHostedLinqDeliveryProviderDispatchTx)
-          .not.toHaveBeenCalled();
-        expect(line.proactiveConversationCount).toBe(3);
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(createHostedLinqChat).not.toHaveBeenCalled();
+      expect(claimHostedLinqDeliveryProviderDispatchTx)
+        .not.toHaveBeenCalled();
     });
 
-    it("still answers in the group when the line is at its daily new-conversation limit", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { line, prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 3,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 3,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
+    it.each(["setup", "email recovery"])("suppresses held %s after the source group leaves", async kind => {
+      const effect = kind === "setup" ? createHostedWebhookLinqMessageSideEffect({
+        chatId: "synthetic-left-group", occurredAt: "2026-03-27T11:59:00.000Z",
+        replyToMessageId: null, sourceEventId: "synthetic-held-setup", template: "group_setup",
+      }) : buildGroupEmailRecoveryEffect("synthetic-held-recovery");
+      prisma.hostedLinqGroupLeave.findFirst.mockResolvedValueOnce({ threadIdentityLookupKey: "synthetic-marker" });
+      await expect(drainHostedLinqSideEffectsDirect({ prisma: prisma as never, sideEffects: [effect], scheduleAfterResponse: () => undefined }))
+        .rejects.toMatchObject({ code: "HOSTED_THREAD_ROUTE_EGRESS_UNAUTHORIZED" });
+      expect(sendHostedLinqChatMessage).not.toHaveBeenCalled();
+      expect(createHostedLinqChat).not.toHaveBeenCalled();
+      expect(claimCapacity).not.toHaveBeenCalled();
+      expect(claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
+    });
+
+    it("still answers in the group without claiming private-conversation capacity", async () => {
+      claimCapacity.mockResolvedValue(false);
       const effect = createHostedWebhookLinqMessageSideEffect({
         chatId: "chat-group-email-budget",
         occurredAt: "2026-03-27T11:59:00.000Z",
@@ -4405,38 +4278,24 @@ describe("hosted Linq webhook transport", () => {
         template: "group_setup",
       });
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({ sentCount: 1, skipped: [] });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({ sentCount: 1, skipped: [] });
 
-        // The setup link replies into the existing group chat, so it must not
-        // consume the budget that only bounds newly opened conversations.
-        expect(sendHostedLinqChatMessage).toHaveBeenCalledWith(
-          expect.objectContaining({
-            chatId: "chat-group-email-budget",
-            idempotencyKey: effect.effectId,
-          }),
-        );
-        expect(createHostedLinqChat).not.toHaveBeenCalled();
-        expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-        expect(line.proactiveConversationCount).toBe(3);
-      } finally {
-        vi.useRealTimers();
-      }
+      // The setup link replies into the existing group chat, so it must not
+      // consume the budget that only bounds newly opened conversations.
+      expect(sendHostedLinqChatMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: "chat-group-email-budget",
+          idempotencyKey: effect.effectId,
+        }),
+      );
+      expect(createHostedLinqChat).not.toHaveBeenCalled();
+      expect(claimCapacity).not.toHaveBeenCalled();
     });
 
     it("renders canonical privacy-safe rotating group setup copy", async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(dispatchNow);
-      const lookupKey = arrangeAssignableRecoveryLine();
-      const { prisma } = createHostedLinqLineCapacityPrisma({
-        maxNewConversationsPerDay: 3,
-        phoneNumberLookupKey: lookupKey,
-        proactiveConversationCount: 0,
-        proactiveConversationDayUtc: dispatchDayUtc,
-      });
       const effect = createHostedWebhookLinqMessageSideEffect({
         chatId: "chat-group-inactive-sender",
         occurredAt: "2026-03-27T11:59:00.000Z",
@@ -4445,130 +4304,33 @@ describe("hosted Linq webhook transport", () => {
         template: "group_setup",
       });
 
-      try {
-        await expect(drainHostedLinqSideEffectsDirect({
-          prisma: prisma as never,
-          sideEffects: [effect],
-        })).resolves.toEqual({ sentCount: 1, skipped: [] });
+      await expect(drainHostedLinqSideEffectsDirect({
+        prisma: prisma as never,
+        sideEffects: [effect],
+      })).resolves.toEqual({ sentCount: 1, skipped: [] });
 
-        expect(sendHostedLinqChatMessage).toHaveBeenCalledWith(
-          expect.objectContaining({
-            chatId: "chat-group-inactive-sender",
-            idempotencyKey: effect.effectId,
-            message: expect.stringMatching(
-              /(?:active on Murph|active Murph member)/iu,
-            ),
-            replyToMessageId: "message-group-inactive-sender",
-          }),
-        );
-        const sentMessage = vi.mocked(sendHostedLinqChatMessage).mock.calls[0]?.[0]
-          .message;
-        expect(sentMessage).toContain("https://join.test/groups/start");
-        expect(sentMessage).not.toContain(
-          "someone in this chat needs to finish setting up Murph",
-        );
-        expect(sentMessage).not.toMatch(
-          /\b(?:account|access|billing|payment|subscription|trial|you|your)\b/iu,
-        );
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(sendHostedLinqChatMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: "chat-group-inactive-sender",
+          idempotencyKey: effect.effectId,
+          message: expect.stringMatching(
+            /(?:active on Murph|active Murph member)/iu,
+          ),
+          replyToMessageId: "message-group-inactive-sender",
+        }),
+      );
+      const sentMessage = vi.mocked(sendHostedLinqChatMessage).mock.calls[0]?.[0]
+        .message;
+      expect(sentMessage).toContain("https://join.test/groups/start");
+      expect(sentMessage).not.toContain(
+        "someone in this chat needs to finish setting up Murph",
+      );
+      expect(sentMessage).not.toMatch(
+        /\b(?:account|access|billing|payment|subscription|trial|you|your)\b/iu,
+      );
     });
   });
 });
-
-/**
- * One managed line row with the subset of `hostedLinqLine` behaviour the real
- * `claimHostedLinqProactiveConversationCapacityTx` depends on: the conditional
- * same-day increment and the new-day reset. Line-eligibility predicates are
- * accepted but not re-implemented; tests assert on the recorded `where` instead.
- */
-function createHostedLinqLineCapacityPrisma(input: {
-  maxNewConversationsPerDay: number | null;
-  phoneNumberLookupKey: string;
-  proactiveConversationCount: number | null;
-  proactiveConversationDayUtc: Date | null;
-}) {
-  const line = {
-    maxNewConversationsPerDay: input.maxNewConversationsPerDay,
-    phoneNumberLookupKey: input.phoneNumberLookupKey,
-    proactiveConversationCount: input.proactiveConversationCount,
-    proactiveConversationDayUtc: input.proactiveConversationDayUtc,
-  };
-  const hostedLinqLine = {
-    findUnique: vi.fn(async ({ where }: {
-      where: { phoneNumberLookupKey: string };
-    }) => (
-      where.phoneNumberLookupKey === line.phoneNumberLookupKey
-        ? { maxNewConversationsPerDay: line.maxNewConversationsPerDay }
-        : null
-    )),
-    updateMany: vi.fn(async ({ data, where }: {
-      data: {
-        proactiveConversationCount?: { increment: number } | number;
-        proactiveConversationDayUtc?: Date;
-      };
-      where: {
-        OR?: Array<{ proactiveConversationDayUtc?: null | { not: Date } }>;
-        phoneNumberLookupKey: string;
-        proactiveConversationCount?: { lt: number };
-        proactiveConversationDayUtc?: Date;
-      };
-    }) => {
-      if (where.phoneNumberLookupKey !== line.phoneNumberLookupKey) {
-        return { count: 0 };
-      }
-      const sameDay = where.proactiveConversationDayUtc === undefined
-        || line.proactiveConversationDayUtc?.getTime()
-          === where.proactiveConversationDayUtc.getTime();
-      const underLimit = where.proactiveConversationCount === undefined
-        || (line.proactiveConversationCount ?? 0)
-          < where.proactiveConversationCount.lt;
-      const startsNewDay = Boolean(where.OR?.some((predicate) => (
-        predicate.proactiveConversationDayUtc === null
-          ? line.proactiveConversationDayUtc === null
-          : Boolean(predicate.proactiveConversationDayUtc?.not)
-            && line.proactiveConversationDayUtc?.getTime()
-              !== predicate.proactiveConversationDayUtc?.not?.getTime()
-      )));
-      if (
-        where.OR === undefined
-          ? !(sameDay && underLimit)
-          : !startsNewDay
-      ) {
-        return { count: 0 };
-      }
-      if (typeof data.proactiveConversationCount === "number") {
-        line.proactiveConversationCount = data.proactiveConversationCount;
-      } else if (data.proactiveConversationCount?.increment) {
-        line.proactiveConversationCount =
-          (line.proactiveConversationCount ?? 0)
-          + data.proactiveConversationCount.increment;
-      }
-      if (data.proactiveConversationDayUtc) {
-        line.proactiveConversationDayUtc = data.proactiveConversationDayUtc;
-      }
-      return { count: 1 };
-    }),
-  };
-
-  return {
-    line,
-    prisma: {
-      $queryRaw: vi.fn().mockResolvedValue([]),
-      hostedLinqLine,
-      hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingRef: null,
-          billingStatus: HostedBillingStatus.active,
-          suspendedAt: null,
-          threadContainer: null,
-        }),
-      },
-    },
-  };
-}
 
 function buildAuthorizedLinqRouteFixture(input: {
   memberId: string;
@@ -4606,6 +4368,7 @@ function buildAuthorizedLinqRouteFixture(input: {
       threadId: input.threadId,
     },
     prisma: {
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       hostedThreadRoute: {
         findMany: vi.fn().mockResolvedValueOnce([
           {
@@ -4637,7 +4400,6 @@ function buildAuthorizedLinqRouteFixture(input: {
 function createInviteSignupPrismaFixture(
   input: {
     assignedLineLookupKey?: string | null;
-    existingGroupMembership?: boolean;
     groupJoinCode?: string;
     groupReplyAuthorized?: boolean;
     inviteAuthorized?: boolean;
@@ -4652,6 +4414,7 @@ function createInviteSignupPrismaFixture(
     ? createHostedPhoneLookupKey("+15550100001")
     : input.assignedLineLookupKey;
   const transactionClient = {
+    hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
     $executeRaw: vi.fn().mockResolvedValue(1),
     $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }]),
     hostedInvite: {
@@ -4695,9 +4458,7 @@ function createInviteSignupPrismaFixture(
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     hostedGroupMember: {
-      findUnique: vi.fn().mockResolvedValue(
-        input.existingGroupMembership ? { id: "hgrpm-existing" } : null,
-      ),
+      findUnique: vi.fn().mockResolvedValue(null),
     },
     hostedLinqDelivery: {
       findFirst: vi.fn().mockResolvedValue(null),

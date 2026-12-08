@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   automationFrontmatterSchema,
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
   AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
   buildAutomationSupportSeriesTag,
 } from "@murphai/contracts";
@@ -24,6 +25,7 @@ import {
   buildAutomationMarkdownPreview,
   listAutomations,
   patchAutomation,
+  pauseAutomationForUnavailableRoute,
   readAutomation,
   readAutomationMarkdown,
   reconcileAutomationSupportSeriesNamespace,
@@ -352,6 +354,73 @@ describe("markdown document primitives", () => {
       .toMatchObject({
         scheduleAnchorAt: "2026-07-30T03:00:00.000Z",
       });
+  });
+
+  it.each(["2030-01-16T12:00:00.000Z", "2030-01-14T00:00:00.000Z"])(
+    "ends a recurring break at the patch time when resumeAt is %s",
+    async (resumeAt) => {
+      const vaultRoot = await makeVaultRoot();
+      const schedule = { kind: "dailyLocal" as const, localTime: "18:00", timeZone: "UTC" };
+      const { record } = await upsertAutomation({
+        vaultRoot,
+        now: new Date("2030-01-12T12:00:00.000Z"),
+        ...createAutomationPayload({ schedule }),
+      });
+      const target = { lookup: record.automationId, vaultRoot };
+      const breakEnd = new Date("2030-01-21T00:00:00.000Z");
+      const breakPatch = await patchAutomation({
+        ...target,
+        expectedUpdatedAt: record.updatedAt,
+        now: new Date("2030-01-14T12:00:00.000Z"),
+        resumeAt: breakEnd,
+      });
+      expect(breakPatch.record).toMatchObject({
+        schedule,
+        scheduleAnchorAt: breakEnd.toISOString(),
+        status: "active",
+        updatedAt: "2030-01-14T12:00:00.000Z",
+      });
+      const edited = await patchAutomation({
+        ...target,
+        expectedUpdatedAt: breakPatch.record.updatedAt,
+        now: new Date("2030-01-15T12:00:00.000Z"),
+        instructions: "Remind me to open the greenhouse.",
+      });
+      expect(edited.record.scheduleAnchorAt).toBe(breakEnd.toISOString());
+      const now = new Date("2030-01-16T12:00:00.000Z");
+      await patchAutomation({
+        ...target,
+        expectedUpdatedAt: edited.record.updatedAt,
+        now,
+        resumeAt: new Date(resumeAt),
+      });
+      await expect(showAutomation({ vaultRoot, automationId: record.automationId }))
+        .resolves.toMatchObject({ schedule, scheduleAnchorAt: now.toISOString(), status: "active" });
+    },
+  );
+
+  it.each([
+    { kind: "at", at: "2030-01-21T18:00:00.000Z" },
+    { kind: "deviceActivity", after: "2030-01-13T00:00:00.000Z", activityKind: "walk" },
+  ] as const)("rejects a break for a $kind automation", async (schedule) => {
+    const vaultRoot = await makeVaultRoot();
+    const { record } = await upsertAutomation({
+      vaultRoot,
+      now: new Date("2030-01-12T12:00:00.000Z"),
+      ...createAutomationPayload({ schedule }),
+    });
+    await expect(patchAutomation({
+      vaultRoot,
+      lookup: record.automationId,
+      expectedUpdatedAt: record.updatedAt,
+      now: new Date("2030-01-14T12:00:00.000Z"),
+      resumeAt: new Date("2030-01-21T00:00:00.000Z"),
+    })).rejects.toMatchObject({
+      code: "VAULT_INVALID_INPUT",
+      message: "resumeAt requires a recurring time schedule.",
+    });
+    await expect(showAutomation({ vaultRoot, automationId: record.automationId }))
+      .resolves.toEqual(record);
   });
 
   it("commits a migrated schedule and its not-before anchor together without moving audit time", async () => {
@@ -922,6 +991,57 @@ describe("markdown document primitives", () => {
     );
   });
 
+  it("reserves route-unavailable pause authority to pauseAutomationForUnavailableRoute and revokes it on explicit member pause", async () => {
+    const vaultRoot = await makeVaultRoot();
+    const created = await upsertAutomation({
+      vaultRoot,
+      ...createAutomationPayload({
+        automationId: "automation_01K00000000000000000000004",
+        slug: "route-unavailable-pause-test",
+        tags: ["assistant", "scheduled"],
+      }),
+    });
+
+    await expect(patchAutomation({
+      vaultRoot,
+      lookup: created.record.automationId,
+      status: "paused",
+      tags: [...created.record.tags, AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG],
+    })).rejects.toThrow("reserved for internal reconciliation");
+
+    await expect(pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: "2020-01-01T00:00:00.000Z",
+      lookup: created.record.automationId,
+      vaultRoot,
+    })).resolves.toBeNull();
+
+    const hostPaused = await pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: created.record.updatedAt,
+      lookup: created.record.automationId,
+      now: new Date("2026-07-15T00:00:00.000Z"),
+      vaultRoot,
+    });
+    expect(hostPaused?.status).toBe("paused");
+    expect(hostPaused?.tags).toContain(AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG);
+
+    const explicitlyPaused = await patchAutomation({
+      vaultRoot,
+      lookup: created.record.automationId,
+      status: "paused",
+      now: new Date("2026-07-16T00:00:00.000Z"),
+    });
+    expect(explicitlyPaused.record.status).toBe("paused");
+    expect(explicitlyPaused.record.tags).not.toContain(
+      AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
+    );
+
+    await expect(pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: explicitlyPaused.record.updatedAt,
+      lookup: created.record.automationId,
+      vaultRoot,
+    })).resolves.toBeNull();
+  });
+
   it("patches one automation field while preserving omitted fields", async () => {
     const vaultRoot = await makeVaultRoot();
     const created = await upsertAutomation({
@@ -1319,15 +1439,15 @@ describe("markdown document primitives", () => {
 });
 
 
-it("reads retired stored Sol overrides as 6.1 Sol but rejects explicit writes", async () => {
+it("reads retired stored Sol overrides as 6.2 Sol but rejects explicit writes", async () => {
   const vaultRoot = await makeVaultRoot();
   const created = await upsertAutomation({ vaultRoot, ...createAutomationPayload({
-    assistantTargetOverride: { model: "gpt-6.1-sol", reasoningEffort: "xhigh" },
+    assistantTargetOverride: { model: "gpt-6.2-sol", reasoningEffort: "xhigh" },
   }) });
   const file = path.join(vaultRoot, created.record.relativePath);
-  await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("gpt-6.1-sol", "gpt-5.6-sol"));
+  await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("gpt-6.2-sol", "gpt-5.6-sol"));
   const read = await readAutomation({ vaultRoot, automationId: created.record.automationId });
-  expect(read.assistantTargetOverride).toEqual({ model: "gpt-6.1-sol", reasoningEffort: "xhigh" });
+  expect(read.assistantTargetOverride).toEqual({ model: "gpt-6.2-sol", reasoningEffort: "xhigh" });
   expect(await fs.readFile(file, "utf8")).toContain("gpt-5.6-sol");
   const edited = await patchAutomation({ vaultRoot, lookup: created.record.automationId, title: "Renamed reminder" });
   expect(edited.record.assistantTargetOverride).toEqual(read.assistantTargetOverride);

@@ -4,7 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Prisma } from "@prisma/client";
 import { parseHostedExecutionWake } from "@murphai/hosted-execution/parsers";
 import { getPrisma } from "@/src/lib/prisma";
-import { runGameCommand, reserveDueGameMissedDayCheckIns } from "@/src/lib/game/service";
+import { runGameCommand, reserveDueGameMissedDayCheckIns, readGameChatState, loadGameMissedCheckInGames } from "@/src/lib/game/service";
 import { gameAudienceKeys } from "@/src/lib/game/audience";
 import { sealGameText } from "@/src/lib/game/crypto";
 import { readGameChatTranscript } from "@/src/lib/game/chat-tool";
@@ -12,9 +12,10 @@ import { gameChatLifecycleEventId, reserveGameChatLifecycleTx, reserveGameMissed
 import { drainGameChatLifecycle, readOldestReceiptPerChat } from "@/src/lib/game/chat-lifecycle";
 import { GameChatAudienceError } from "@/src/lib/game/chat-membership";
 import { readGroupMissedDayDeliveryAuthority, prepareGroupMissedDay, reserveGroupGameMissedDay, isGroupMissedDayBatchCurrentTx } from "@/src/lib/game/group-missed-day";
+import { gameEveningEventId, isEveningBatchCurrentTx, prepareGameEveningCheckIn, readGameEveningDeliveryAuthority, reserveGameEveningCheckIn, privateRoomCheck } from "@/src/lib/game/evening-check-in";
 import { assertGameProposalDeliveryCurrentTx } from "@/src/lib/game/chat-delivery-authority";
 import { readGameProposalDeliveryPlayers } from "@/src/lib/game/chat-delivery";
-import { advanceHostedMailboxConsumedSeqByLane, acquireHostedMailboxCausalAppendLockTx, readHostedMailboxWakeByDedupeKey } from "@/src/lib/hosted-mailbox/store";
+import { advanceHostedMailboxConsumedSeqByLane, readHostedMailboxWakeByDedupeKey } from "@/src/lib/hosted-mailbox/store";
 import { recordHostedLinqRuntimeProviderDispatchFenceTx } from "@/src/lib/hosted-onboarding/linq-delivery-store";
 import { createHostedLinqDeliveryIdempotencyLookupKey } from "@/src/lib/hosted-onboarding/linq-observability-identifiers";
 import { createHostedEmailLookupKey, createHostedExternalThreadIdentityLookupKey } from "@/src/lib/hosted-onboarding/contact-privacy";
@@ -62,9 +63,9 @@ vi.mock("@/src/lib/hosted-crypto/env", async () => {
   const { createHostedAuthorityVerifyKeyring } = await vi.importActual<typeof import("@murphai/runtime-state")>("@murphai/runtime-state");
   const { createHostedGcpKmsClientFromEnv } = await vi.importActual<typeof import("@/src/lib/hosted-crypto/gcp-kms")>("@/src/lib/hosted-crypto/gcp-kms");
   const authoritySignKeyVersionName = "projects/example/locations/global/keyRings/hosted/cryptoKeys/authority/cryptoKeyVersions/1";
-  const key = generateKeyPairSync("ec", { namedCurve: "prime256v1", privateKeyEncoding: { format: "jwk" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const key = generateKeyPairSync("ml-dsa-65", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
   const gcpKms = createHostedGcpKmsClientFromEnv({ HOSTED_CRYPTO_ENV: "test", HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: JSON.stringify(key.privateKey), HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"), NODE_ENV: "test" });
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: key.privateKey, HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"), NODE_ENV: "test" });
   return { getHostedWebCryptoConfig: () => ({ authoritySignKeyVersionName, authoritySignPublicKeyPem: key.publicKey,
     authorityVerifyKeyring: createHostedAuthorityVerifyKeyring({ activeKeyVersionName: authoritySignKeyVersionName, activePublicKeyPem: key.publicKey }),
     env: "test", gcpKms, webWrapKmsKeyName: "projects/example/locations/global/keyRings/hosted/cryptoKeys/missed-proof" }) };
@@ -179,9 +180,9 @@ async function assertAndDispatch(authority: NonNullable<Awaited<ReturnType<typeo
     deliveryIdempotencyKey: authority.policy.eventId, groupMissedPolicy: authority.policy, now: at });
   return recordHostedLinqRuntimeProviderDispatchFenceTx({ prisma: tx, idempotencyKey: authority.policy.eventId, linqChatId: authority.policy.roomId, targetKind: "thread", attemptedAt: at });
 }
-async function conversation(f: Awaited<ReturnType<typeof fixture>>, text: string) {
+async function conversation(f: Awaited<ReturnType<typeof fixture>>, text: string, at = now) {
   const eventId = randomUUID(), person = f.people[0]!;
-  const envelope = parseHostedExecutionWake({ eventId, kind: "conversation.message", userId: f.roomId, occurredAt: now.toISOString(),
+  const envelope = parseHostedExecutionWake({ eventId, kind: "conversation.message", userId: f.roomId, occurredAt: at.toISOString(),
       message: { channel: "linq", contactKind: "email", contactLookupKey: createHostedEmailLookupKey(person.email),
         routeAuthority: { channel: "linq", containerMemberId: f.roomId, threadId: f.roomId },
         linqMessage: { chatId: f.roomId, from: person.email, isFromMe: false, threadIsDirect: false, messageId: eventId, parts: [{ type: "text", value: text }] } } });
@@ -213,7 +214,411 @@ afterEach(async () => {
   members.length = 0; games.length = 0; events.length = 0; proof.rooms.clear();
 });
 
+async function roomCoversEveningGame(gameId: string, at: Date) {
+  const [game] = await loadGameMissedCheckInGames(db, [gameId]);
+  return privateRoomCheck(db, at, new Map(), true)(game!);
+}
+
 describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
+  it("invalidates a prepared evening when room-wide admission moves cohorts", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const room = await fixture(4);
+    const people = room.people.map(person => person.id);
+    const [other, original] = [await room.addGame(), await room.addGame()].sort();
+    await db.gamePlayer.updateMany({ where: { gameId: other, memberId: { in: people.slice(0, 2) } }, data: { leftAt: eveningAt } });
+    await db.gamePlayer.updateMany({ where: { gameId: original, memberId: { in: people.slice(2) } }, data: { leftAt: eveningAt } });
+    const move = (memberId: string) => db.gameProfile.update({ where: { memberId }, data: { timeZone: "Asia/Tokyo" } });
+    await move(people[3]!);
+    const prepared = await prepareGameEveningCheckIn(room.roomId, date, eveningAt);
+    expect(prepared?.policy.batch.map(slot => slot.gameId)).toEqual([original]);
+    expect(await roomCoversEveningGame(original!, eveningAt)).toBe(true);
+    await move(people[2]!);
+    expect(await roomCoversEveningGame(original!, eveningAt)).toBe(false);
+    expect(await roomCoversEveningGame(other!, eveningAt)).toBe(true);
+    expect(await db.$transaction(tx => isEveningBatchCurrentTx(prepared!.policy, prepared!.memberIds, prepared!.audience, tx, eveningAt))).toBe(false);
+  });
+
+  it("describes the private reminder for the cohort excluded from the room", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const room = await fixture(4);
+    const ids = room.people.map(person => person.id);
+    await db.gameProfile.updateMany({ where: { memberId: { in: ids.slice(2) } }, data: { timeZone: "Asia/Tokyo" } });
+    const first = await room.addGame(10, [], 2);
+    const second = await room.addGame(10, ["UTC", "UTC", "Asia/Tokyo", "Asia/Tokyo"], 4);
+    await db.gamePlayer.updateMany({ where: { gameId: second, memberId: { in: ids.slice(0, 2) } }, data: { leftAt: now } });
+    const { readPrivatelyTextedGameIds } = await import("@/src/lib/game/evening-check-in");
+    const { gameReminderReach } = await import("@/src/lib/game/reminders");
+    const coverage = await Promise.all([first, second].map(id => roomCoversEveningGame(id, eveningAt)));
+    expect(coverage.filter(Boolean)).toHaveLength(1);
+    const excluded = [first, second][coverage.indexOf(false)];
+    const described = await readPrivatelyTextedGameIds([excluded], eveningAt);
+    expect(described.has(excluded)).toBe(true);
+    expect(gameReminderReach({ push: false, text: true, canText: true }, { on: true, textedPrivately: described.size > 0 }, false)).toBe("text");
+  });
+
+  it("keeps the room result ahead of newer results in another room", async () => {
+    const local = await fixture(2), foreign = await fixture(2, undefined, local.people);
+    const actors = local.people.map(person => person.id);
+    const result = { v: 1, maxPlayers: 10, termsVersion: 1,
+      scores: actors.map((memberId, seat) => ({ memberId, seat, score: 2, misses: 5, eligible: true })) };
+    const finish = async (room: typeof local, offset: number) => {
+      const id = await room.addGame();
+      await db.game.update({ where: { id }, data: { status: "settled", settledAt: new Date(eveningAt.getTime() + offset), result } });
+      return id;
+    };
+    const own = await finish(local, 0);
+    const visible = async () => (await readGameChatState(local.roomId, actors)).games.map(game => game.id);
+    for (let i = 1; i <= 4; i++) await finish(foreign, i);
+    expect(await visible()).toEqual([own]);
+    await finish(foreign, 5);
+    expect(await visible()).toEqual([own]);
+  });
+
+  it("keeps the room game ahead of unrelated unlinked games", async () => {
+    const three = await fixture(3);
+    const ownRoom = await fixture(2, undefined, three.people.slice(0, 2));
+    const own = await ownRoom.addGame();
+    const ids = ownRoom.people.map(person => person.id);
+    const visible = async () => (await readGameChatState(ownRoom.roomId, ids)).games.map(game => game.id);
+    const createUnlinked = async () => {
+      const gameId = await three.addGame(10, [], 2);
+      await db.game.update({ where: { id: gameId }, data: { chatContainerMemberId: null } });
+    };
+    for (let i = 0; i < 9; i++) await createUnlinked();
+    expect(await visible()).toEqual([own]);
+    await createUnlinked();
+    expect(await visible()).toEqual([own]);
+  });
+
+  it("waits for Pacific morning through the full drain while an Eastern room notice reads the due pair", async () => {
+    const clock = new Date();
+    const [roomId] = await shardRooms(1, Math.floor(clock.getTime() / 60_000) % 60);
+    const f = await fixture(2, roomId);
+    const phones = f.people.map(() => `+1555${String(parseInt(randomUUID().slice(0, 8), 16) % 10_000_000).padStart(7, "0")}`);
+    for (const [seat, person] of f.people.entries()) await db.$transaction(tx => upsertHostedMemberIdentity({
+      ...buildHostedMemberPhoneIdentityFields(phones[seat]), memberId: person.id, prisma: tx,
+      phoneNumberVerifiedAt: clock,
+      signupPhoneNumber: null,
+    }));
+    proof.rooms.set(f.roomId, phones);
+    const ending = await f.addGame(2, ["America/New_York", "America/Los_Angeles"]);
+    const continuing = await f.addGame(2);
+    await db.game.updateMany({ where: { id: { in: [ending, continuing] } }, data: { startedAt: new Date(clock.getTime() - 86_400_000) } });
+    const move = async (effective: string) => db.game.update({ where: { id: ending }, data: {
+      lengthDays: 1, devClockOffsetMs: BigInt(Date.parse(effective) - clock.getTime()),
+    } });
+    // March 5 is still standard time: 09:00 Eastern is 06:00 Pacific.
+    await move("2030-03-05T14:00:00Z");
+    await db.$transaction(tx => reserveGameChatLifecycleTx({ gameId: continuing, kind: "started", now: clock, tx }));
+    expect(await drainGameChatLifecycle({ now: clock })).toMatchObject({ queued: 1 });
+    expect((await receipt(gameChatLifecycleEventId(continuing, "started"))).status).toBe("generation_queued");
+    expect((await db.game.findUniqueOrThrow({ where: { id: ending } })).status).toBe("live");
+    expect((await readGameChatState(f.roomId, f.people.map(person => person.id))).games.find(game => game.id === ending)?.status).toBe("live");
+    expect(await db.hostedLinqDelivery.count({ where: { sourceRef: { startsWith: ending } } })).toBe(0);
+    await db.hostedLinqDelivery.update({ where: { id: (await receipt(gameChatLifecycleEventId(continuing, "started"))).id }, data: { status: "sent", acceptedAt: clock } });
+    await move("2030-03-05T16:59:59Z");
+    await drainGameChatLifecycle({ now: clock });
+    expect((await db.game.findUniqueOrThrow({ where: { id: ending } })).status).toBe("live");
+    await move("2030-03-05T17:00:00Z");
+    expect(await drainGameChatLifecycle({ now: clock })).toMatchObject({ queued: 1 });
+    expect((await db.game.findUniqueOrThrow({ where: { id: ending } })).status).toBe("settled");
+    const recapId = gameChatLifecycleEventId(ending, "recap");
+    expect((await receipt(recapId)).status).toBe("generation_queued");
+    expect(await readHostedMailboxWakeByDedupeKey({ userId: f.roomId, dedupeKey: recapId })).toBeTruthy();
+    await drainGameChatLifecycle({ now: clock });
+    expect(await db.gameEvent.count({ where: { gameId: ending, type: "settled" } })).toBe(1);
+    expect(await db.hostedLinqDelivery.count({ where: { sourceRef: ending, template: "game_recap" } })).toBe(1);
+    expect(await db.hostedLinqDelivery.count({ where: { sourceRef: { startsWith: ending }, template: "game_missed" } })).toBe(0);
+  });
+
+  it("settles a due count-schedule pair before the mixed-room group collector", async () => {
+    const [roomId] = await shardRooms(1);
+    const f = await fixture(2, roomId);
+    const group = await f.addGame(10), pair = await f.addGame(2);
+    await db.game.update({ where: { id: pair }, data: { lengthDays: 1,
+      terms: { v: 1, versions: [{ n: 1, fromDay: 0, schedule: { count: 1 }, stakes: [] }] } } });
+    expect(await reserveDueGameMissedDayCheckIns(now)).toBe(1);
+    expect((await db.game.findUniqueOrThrow({ where: { id: pair } })).status).toBe("settled");
+    expect((await db.game.findUniqueOrThrow({ where: { id: group } })).status).toBe("live");
+    expect(await db.hostedLinqDelivery.count({ where: { sourceRef: pair, template: "game_recap" } })).toBe(1);
+    expect(await db.hostedLinqDelivery.count({ where: { sourceRef: { startsWith: pair }, template: "game_missed" } })).toBe(0);
+    const prepared = await prepareGroupMissedDay(f.roomId, date, now);
+    expect(prepared?.policy.batch.map(game => game.gameId)).toEqual([group]);
+  });
+
+  const eveningAt = new Date("2030-03-04T20:05:00Z");
+  it("uses the speaker's own game-day boundary for the evening transcript", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(), id = await f.addGame(10, ["UTC", "Europe/Paris", "UTC"]);
+    const at = new Date("2030-03-04T02:30:00Z");
+    await conversation(f, "Earlier chapter finished", at);
+    await conversation({ ...f, people: f.people.slice(1) }, "Morning chapter finished", at);
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+    await drainGameChatLifecycle({ now: eveningAt });
+    const wake = await readHostedMailboxWakeByDedupeKey({ userId: f.roomId, dedupeKey: eventId });
+    if (wake?.kind !== "assistant.notification.requested") throw new Error("Missing evening check-in");
+    expect(wake.notification.instructions).toContain("Morning chapter finished");
+    expect(wake.notification.instructions).not.toContain("Earlier chapter finished");
+  });
+
+  it("reserves one evening per room and date, and freezes the addressed batch", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), id = await f.addGame();
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(0);
+    const row = await receipt(eventId);
+    expect(row).toMatchObject({ template: "game_evening", sourceRef: `${f.roomId}:${date}`, payloadOwnerMemberId: f.roomId });
+    const prepared = await prepareGameEveningCheckIn(f.roomId, date, eveningAt);
+    expect(prepared?.policy.batch).toEqual([{ gameId: id, termsVersion: 1, memberIds: f.people.map(person => person.id).sort(), dayIndex: 0 }]);
+    expect(prepared?.policy.expiresAt).toBe("2030-03-04T20:30:00.000Z");
+  });
+
+  it("still asks when a fully posted game in the room sets a later horizon", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), open = await f.addGame(), posted = await f.addGame(10, f.people.map(() => "Atlantic/Azores"));
+    for (const person of f.people) await db.gameEntry.create({ data: { id: randomUUID(), gameId: posted, memberId: person.id, dayIndex: 0, attempt: 1, kind: "words", receivedAt: eveningAt } });
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    const at = new Date("2030-03-04T21:05:00Z");
+    expect(await reserveGameEveningCheckIn(f.roomId, [open, posted], at)).toBe(1);
+    expect((await prepareGameEveningCheckIn(f.roomId, date, at))?.policy.batch.map(game => game.gameId)).toEqual([open]);
+  });
+
+  it("keeps the pair evening check-in when only another game spans distant zones", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const room = await fixture(), pair = await room.addGame(2, [], 2), group = await room.addGame();
+    await db.gameProfile.update({ where: { memberId: room.people[2]!.id }, data: { timeZone: "Asia/Tokyo" } });
+    events.push(gameEveningEventId(room.roomId, date));
+    expect(await reserveGameEveningCheckIn(room.roomId, [pair, group], eveningAt)).toBe(1);
+    expect((await prepareGameEveningCheckIn(room.roomId, date, eveningAt))?.policy.batch.map(item => item.gameId)).toEqual([pair]);
+  });
+
+  it("covers only one of two distant cohorts in a shared room and leaves the other its private reminders", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const room = await fixture(4), [ava, leo, sam, maya] = room.people.map(person => person.id) as [string, string, string, string];
+    await db.gameProfile.updateMany({ where: { memberId: { in: [sam, maya] } }, data: { timeZone: "Asia/Tokyo" } });
+    const near = await room.addGame(10, [], 2);
+    const far = await room.addGame(10, ["UTC", "UTC", "Asia/Tokyo", "Asia/Tokyo"], 4);
+    await db.gamePlayer.updateMany({ where: { gameId: far, memberId: { in: [ava, leo] } }, data: { leftAt: now } });
+    const covered = await Promise.all([near, far].map(id => roomCoversEveningGame(id, eveningAt)));
+    // One room evening can't address both cohorts: one stays on private reminders.
+    expect(covered.filter(Boolean)).toHaveLength(1);
+    const batch = (await prepareGameEveningCheckIn(room.roomId, date, eveningAt))?.policy.batch.map(item => item.gameId) ?? [];
+    expect(batch).not.toContain([near, far][covered.indexOf(false)]);
+  });
+
+  it("keeps a bound pair visible alongside ten group games", async () => {
+    const room = await fixture(), pair = await room.addGame(2, [], 2);
+    const ids = [pair];
+    for (let i = 0; i < 10; i++) ids.push(await room.addGame());
+    const players = room.people.map(person => person.id);
+    const read = () => readGameChatState(room.roomId, players);
+    const shown = (await read()).games.map(game => game.id);
+    expect(shown).toHaveLength(10);
+    expect(shown).toContain(pair);
+  });
+
+  it("keeps a group's own game visible behind ten games in another room", async () => {
+    const room = await fixture(), own = await room.addGame();
+    const elsewhere = await fixture(3, undefined, room.people);
+    for (let i = 0; i < 10; i++) await elsewhere.addGame();
+    const result = await readGameChatState(room.roomId, room.people.map(person => person.id));
+    expect(result.games.map(game => game.id)).toEqual([own]);
+  });
+
+  it("leaves an excused date out of the morning group prompt", async () => {
+    const room = await fixture(), gameId = await room.addGame(), actor = room.people[0]!.id;
+    const saved = await runGameCommand({ actorMemberId: actor, multiplayer: true, now,
+      command: { type: "post", gameId, entryId: randomUUID(), kind: "excuse", text: "Rest day", mediaKeys: [] } });
+    expect(saved.ok).toBe(true);
+    const prepared = await prepareGroupMissedDay(room.roomId, date, now);
+    expect(prepared?.policy.batch[0]?.misses.map(miss => miss.memberId).sort()).toEqual(room.people.slice(1).map(person => person.id).sort());
+  });
+
+  it("ignores unjoined bystanders, suppresses far-apart players, and excludes a switched-off player", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const unjoined = await fixture(3), unjoinedId = await unjoined.addGame(10, [], 2);
+    events.push(gameEveningEventId(unjoined.roomId, date));
+    expect(await reserveGameEveningCheckIn(unjoined.roomId, [unjoinedId], eveningAt)).toBe(1);
+    const far = await fixture(3), farId = await far.addGame();
+    await db.gameProfile.update({ where: { memberId: far.people[2]!.id }, data: { timeZone: "America/Los_Angeles" } });
+    expect(await reserveGameEveningCheckIn(far.roomId, [farId], eveningAt)).toBe(0);
+    const close = await fixture(3), closeId = await close.addGame();
+    await db.gamePlayer.update({ where: { gameId_seat: { gameId: closeId, seat: 2 } }, data: { reminderOff: true } });
+    const eventId = gameEveningEventId(close.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(close.roomId, [closeId], eveningAt)).toBe(1);
+    expect((await prepareGameEveningCheckIn(close.roomId, date, eveningAt))?.policy.batch[0]?.memberIds).toEqual(close.people.slice(0, 2).map(person => person.id).sort());
+  });
+
+  it("reserves the same evening family for a pair with verified email contacts", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(2), id = await f.addGame(2);
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+    expect((await prepareGameEveningCheckIn(f.roomId, date, eveningAt))?.policy.batch[0]?.memberIds).toEqual(f.people.map(person => person.id).sort());
+  });
+
+  it("ignores an unresolved bystander when reserving the players evening", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), id = await f.addGame();
+    const unknown = `${randomUUID()}@example.test`;
+    await db.gameInvitee.create({ data: { gameId: id, seat: 3, memberId: null, recipientLookupKey: createHostedEmailLookupKey(unknown) } });
+    proof.rooms.set(f.roomId, [...f.people.map(person => person.email), unknown]);
+    events.push(gameEveningEventId(f.roomId, date));
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+  });
+
+  // A pair game goes live before its chat exists, and creating that chat can wait a day for line capacity.
+  it("skips the evening check-in for a bound live room with no route row yet", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(), id = await f.addGame();
+    proof.realRoutes.add(f.roomId);
+    await db.hostedThreadRoute.deleteMany({ where: { containerMemberId: f.roomId } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(0);
+    expect(await db.hostedLinqDelivery.count({ where: { payloadOwnerMemberId: f.roomId } })).toBe(0);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.any(String), { warning: "game.evening.room-skipped", reason: "route_removed" });
+  });
+
+  it("combines pair and group games in one mixed-room evening witness", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(2), pair = await f.addGame(2), group = await f.addGame(10);
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(f.roomId, [pair, group], eveningAt)).toBe(1);
+    expect((await prepareGameEveningCheckIn(f.roomId, date, eveningAt))?.policy.batch.map(game => game.gameId).sort()).toEqual([pair, group].sort());
+  });
+
+  it("combines independently eligible pair and group evenings without addressing bystanders", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), pair = await f.addGame(2, [], 2), group = await f.addGame();
+    proof.rooms.get(f.roomId)!.push("bystander@example.test");
+    events.push(gameEveningEventId(f.roomId, date));
+    expect(await reserveGameEveningCheckIn(f.roomId, [pair, group], eveningAt)).toBe(1);
+    const prepared = await prepareGameEveningCheckIn(f.roomId, date, eveningAt);
+    expect(prepared?.policy.batch).toEqual(expect.arrayContaining([
+      expect.objectContaining({ gameId: pair, memberIds: f.people.slice(0, 2).map(person => person.id).sort() }),
+      expect.objectContaining({ gameId: group, memberIds: f.people.map(person => person.id).sort() }),
+    ]));
+    expect(prepared?.policy.batch).toHaveLength(2);
+    expect(await db.$transaction(tx => isEveningBatchCurrentTx(prepared!.policy, prepared!.memberIds, prepared!.audience, tx, eveningAt))).toBe(true);
+  });
+
+  it.each([false, true])("a prior pair receipt suppresses the larger room after settlement: %s", async settled => {
+    const f = await fixture(2), pair = await f.addGame(2);
+    events.push(gameMissedDayEventId(pair, f.people[0]!.id, date));
+    expect(await db.$transaction(tx => reserveGameMissedDayTx({ tx, gameId: pair, memberId: f.people[0]!.id,
+      playerMemberIds: f.people.map(person => person.id), firstMissedDate: date, dueAt: now, now }))).toBe(true);
+    if (settled) await db.game.update({ where: { id: pair }, data: { status: "settled", settledAt: now } });
+    const group = await f.addGame();
+    proof.rooms.get(f.roomId)!.push("bystander@example.test");
+    expect(await reserveGroupGameMissedDay(f.roomId, settled ? [group] : [pair, group], now)).toBe(0);
+  });
+
+  it("keeps the flag off and rejects expiry", async () => {
+    const f = await fixture(2), id = await f.addGame();
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "false");
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(0);
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], new Date("2030-03-04T20:30:00Z"))).toBe(0);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+    const prepared = await prepareGameEveningCheckIn(f.roomId, date, eveningAt);
+    expect(prepared).not.toBeNull();
+    expect(await db.$transaction(tx => isEveningBatchCurrentTx(prepared!.policy, prepared!.memberIds, prepared!.audience, tx, new Date("2030-03-04T20:30:00Z")))).toBe(false);
+    expect(await drainGameChatLifecycle({ now: new Date("2030-03-04T20:31:00Z") })).toMatchObject({ queued: 0 });
+    expect(await receipt(eventId)).toMatchObject({ status: "skipped", skipReason: "game_evening_expired" });
+  });
+
+  it.each(["post", "leave", "opt-out", "terms"] as const)("makes a frozen evening stale after %s", async mutation => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), id = await f.addGame();
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+    const prepared = await prepareGameEveningCheckIn(f.roomId, date, eveningAt);
+    expect(prepared).not.toBeNull();
+    if (mutation === "post") await db.gameEntry.create({ data: { id: randomUUID(), gameId: id, memberId: f.people[0]!.id, dayIndex: 0,
+      attempt: 1, kind: "words", receivedAt: eveningAt } });
+    if (mutation === "leave") await db.gamePlayer.update({ where: { gameId_seat: { gameId: id, seat: 2 } }, data: { leftAt: eveningAt } });
+    if (mutation === "opt-out") await db.gamePlayer.update({ where: { gameId_seat: { gameId: id, seat: 1 } }, data: { reminderOff: true } });
+    if (mutation === "terms") await db.game.update({ where: { id }, data: { terms: { v: 1, versions: [{ n: 2, fromDay: 0,
+      schedule: { days: [0, 1, 2, 3, 4, 5, 6] }, stakes: [] }] } } });
+    expect(await db.$transaction(tx => isEveningBatchCurrentTx(prepared!.policy, prepared!.memberIds, prepared!.audience, tx, eveningAt))).toBe(false);
+  });
+
+  it("publishes an evening witness, reads it from the mailbox for final authority, and stays sendable through recovery and egress after room chatter", async () => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), id = await f.addGame();
+    const eventId = gameEveningEventId(f.roomId, date); events.push(eventId);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], eveningAt)).toBe(1);
+    expect(await drainGameChatLifecycle({ now: eveningAt })).toMatchObject({ queued: 1 });
+    const authority = await readGameEveningDeliveryAuthority(eventId, f.roomId);
+    expect(authority?.policy.batch[0]?.gameId).toBe(id);
+    expect(await db.$transaction(tx => isEveningBatchCurrentTx(authority!.policy, authority!.memberIds, authority!.audience, tx, eveningAt))).toBe(true);
+    await conversation(f, "Anyone reading something good?");
+    await db.hostedLinqDelivery.update({ where: { id: (await receipt(eventId)).id }, data: { retryAfterAt: eveningAt } });
+    await drainGameChatLifecycle({ now: eveningAt });
+    expect((await receipt(eventId)).status).toBe("generation_queued");
+    const send = () => db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, deliveryIdempotencyKey: eventId,
+      containerMemberId: f.roomId, playerMemberIds: authority!.memberIds, audience: authority!.audience,
+      eveningPolicy: authority!.policy, now: eveningAt }));
+    await expect(send()).resolves.toBe(true);
+    await db.gameEntry.create({ data: { id: randomUUID(), gameId: id, memberId: f.people[0]!.id, dayIndex: 0, attempt: 1, kind: "words", receivedAt: eveningAt } });
+    await expect(send()).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
+  });
+
+  it.each(["text", "post"] as const)("pauses after three accepted scheduled evenings even when delivery metadata was rewritten, until a %s answers", async answer => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), id = await f.addGame();
+    const fourth = "2030-03-07", at = new Date("2030-03-07T20:05:00Z");
+    for (const day of ["2030-03-04", "2030-03-05", "2030-03-06"]) {
+      const eventId = gameEveningEventId(f.roomId, day); events.push(eventId);
+      await db.hostedLinqDelivery.create({ data: { id: randomUUID(), idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(eventId),
+        source: "hosted_runtime_linq_delivery", sourceRef: "rewritten", template: "other", status: "accepted",
+        targetKind: "thread", attemptedAt: new Date(`${day}T20:00:00Z`), acceptedAt: new Date(`${day}T20:01:00Z`) } });
+    }
+    const fourthEvent = gameEveningEventId(f.roomId, fourth); events.push(fourthEvent);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], at)).toBe(0);
+    // A paused evening sends nothing, and that must not end the pause.
+    const fifthEvent = gameEveningEventId(f.roomId, "2030-03-08"); events.push(fifthEvent);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], new Date("2030-03-08T20:05:00Z"))).toBe(0);
+    // A post in the app answers the check-in as surely as a text in the room.
+    if (answer === "text") await conversation(f, "I'm here.");
+    else await db.gameEntry.create({ data: { id: randomUUID(), gameId: id, memberId: f.people[0]!.id, dayIndex: 0, attempt: 1, kind: "words", receivedAt: new Date("2030-03-07T12:00:00Z") } });
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], at)).toBe(1);
+  });
+
+  it.each(["skipped", "failed"] as const)("does not count a %s evening toward the three-send pause", async status => {
+    vi.stubEnv("MURPH_GAME_EVENING_CHECK_IN_ENABLED", "true");
+    const f = await fixture(3), id = await f.addGame();
+    for (const day of ["2030-03-04", "2030-03-05", "2030-03-06"]) {
+      const eventId = gameEveningEventId(f.roomId, day); events.push(eventId);
+      await db.hostedLinqDelivery.create({ data: { id: randomUUID(), idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(eventId),
+        source: "hosted_runtime_linq_delivery", sourceRef: "rewritten", template: "other", status: day === "2030-03-05" ? status : "accepted",
+        targetKind: "thread", attemptedAt: new Date(`${day}T20:00:00Z`),
+        acceptedAt: day === "2030-03-05" ? null : new Date(`${day}T20:01:00Z`) } });
+    }
+    const fourth = gameEveningEventId(f.roomId, "2030-03-07"); events.push(fourth);
+    expect(await reserveGameEveningCheckIn(f.roomId, [id], new Date("2030-03-07T20:05:00Z"))).toBe(1);
+  });
+
+  it("gives ten evening rooms ten drain slots while keeping one room ordered", async () => {
+    const roomIds = Array.from({ length: 10 }, () => `evening_room_${randomUUID()}`);
+    for (const roomId of roomIds) {
+      members.push(roomId);
+      await db.hostedMember.create({ data: { id: roomId } });
+      for (const [index, day] of ["2030-03-04", ...(roomId === roomIds[0] ? ["2030-03-05"] : [])].entries()) {
+        const eventId = gameEveningEventId(roomId, day); events.push(eventId);
+        await db.hostedLinqDelivery.create({ data: { id: randomUUID(), idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(eventId),
+          source: "game_lifecycle", sourceRef: `${roomId}:${day}`, template: "game_evening", status: "awaiting_generation",
+          targetKind: "thread", payloadOwnerMemberId: roomId, attemptedAt: new Date(index * 1_000), retryAfterAt: new Date(0) } });
+      }
+    }
+    const selected = await readOldestReceiptPerChat(db, new Date("2030-03-06T20:00:00Z"));
+    expect(selected).toHaveLength(10);
+    expect(new Set(selected.map(row => row.payloadOwnerMemberId)).size).toBe(10);
+    expect(selected.find(row => row.payloadOwnerMemberId === roomIds[0])?.sourceRef).toBe(`${roomIds[0]}:2030-03-04`);
+  });
   it("concurrent sweeps publish one encrypted room/date envelope and recover only its pointer", async () => {
     const f = await fixture(4), id = await f.addGame(10, [], 3);
     const claims = await Promise.all([1, 2, 3].map(() => reserveGroupGameMissedDay(f.roomId, [id], now)));
@@ -282,8 +687,8 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     expect((await readGroupMissedDayDeliveryAuthority(gameGroupMissedDayEventId(f.roomId, date), f.roomId))?.policy.batch).toHaveLength(2);
   });
 
-  it("skips a room with one person left in the text, and its next shard visit retries", async () => {
-    const bad = await drainPastBrokenRoom("participants_changed", f => { proof.rooms.set(f.roomId, [f.people[0]!.email]); });
+  it("skips duplicate provider handles, and its next shard visit retries", async () => {
+    const bad = await drainPastBrokenRoom("participants_changed", f => { proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]); });
     // Nothing was recorded, so the room's next shard visit inside the window claims normally.
     proof.rooms.set(bad.roomId, bad.people.map(person => person.email));
     await reserveDueGameMissedDayCheckIns(new Date(now.getTime() + 60 * 60_000));
@@ -309,7 +714,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
   it("skips a room whose phone handle resolves to two members", async () => {
     const phone = "+12025550172";
     const claimPhone = (memberId: string) => db.$transaction(tx => upsertHostedMemberIdentity({ ...buildHostedMemberPhoneIdentityFields(phone), memberId, prisma: tx,
-      phoneNumberVerifiedAt: now, signupPhoneCodeSendAttemptId: null, signupPhoneCodeSendAttemptStartedAt: null, signupPhoneCodeSentAt: null, signupPhoneNumber: null }));
+      phoneNumberVerifiedAt: now, signupPhoneNumber: null }));
     await drainPastBrokenRoom("identity_ambiguous", async f => {
       await claimPhone(f.people[0]!.id); await secondMemberBehind(claimPhone);
       proof.rooms.set(f.roomId, [phone, ...f.people.map(person => person.email)]);
@@ -324,11 +729,12 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     expect(open).toHaveBeenCalledOnce();
   });
 
-  it("stops the pass on a bound room with no route row, which deletion never leaves behind", async () => {
-    const [roomId] = await shardRooms(1), f = await fixture(3, roomId);
-    await f.addGame(); proof.realRoutes.add(f.roomId);
-    await db.hostedThreadRoute.deleteMany({ where: { containerMemberId: f.roomId } });
-    await expectPassStopped(f, "Game chat route is unavailable.");
+  // The removed-line repair detaches a live group's route, so the room is skipped and later rooms still get theirs.
+  it("skips a bound room with no route row and keeps draining", async () => {
+    await drainPastBrokenRoom("route_removed", async f => {
+      proof.realRoutes.add(f.roomId);
+      await db.hostedThreadRoute.deleteMany({ where: { containerMemberId: f.roomId } });
+    });
   });
 
   it.each([
@@ -381,7 +787,6 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
   });
 
   it.each([
-    ["a pair game in a three-person room", 3, (f: Fixture) => f.addGame(2, ["America/Los_Angeles", "America/Los_Angeles"], 2)],
     ["a group game with a player outside the text", 4, (f: Fixture) => f.addGame(10, f.people.map(() => "America/Los_Angeles"))],
   ] as const)("claims at the kept game's time when %s has a later horizon", async (_excluded, count, addExcluded) => {
     const f = await fixture(count), kept = await f.addGame(10, [], 3), excluded = await addExcluded(f);
@@ -389,6 +794,15 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     expect(await reserveGroupGameMissedDay(f.roomId, [kept, excluded], now)).toBe(1);
     expect((await receipt(gameGroupMissedDayEventId(f.roomId, date))).retryAfterAt).toEqual(now);
     expect((await prepareGroupMissedDay(f.roomId, date, now))?.policy.batch.map(game => game.gameId)).toEqual([kept]);
+  });
+
+  it("includes a bound pair in a larger room and waits for its later morning horizon", async () => {
+    const f = await fixture(3), group = await f.addGame(), pair = await f.addGame(2, ["America/Los_Angeles", "America/Los_Angeles"], 2);
+    proof.rooms.get(f.roomId)!.push("bystander@example.test");
+    expect(await reserveGroupGameMissedDay(f.roomId, [group, pair], now)).toBe(0);
+    const later = new Date("2030-03-05T17:00:00Z");
+    expect(await reserveGroupGameMissedDay(f.roomId, [group, pair], later)).toBe(1);
+    expect((await prepareGroupMissedDay(f.roomId, date, later))?.policy.batch.map(game => game.gameId).sort()).toEqual([group, pair].sort());
   });
 
   it("claims at a horizon set by a game with no miss of its own", async () => {
@@ -404,7 +818,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
 
   it("skips a due room with an unsendable audience and warns", async () => {
     const f = await fixture(), id = await f.addGame();
-    proof.rooms.set(f.roomId, [f.people[0]!.email]);
+    proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await reserveGroupGameMissedDay(f.roomId, [id], now)).toBe(0);
     expect(proof.audienceReads).toEqual([`route:${f.roomId}`, `chat:${f.roomId}`]);
@@ -413,7 +827,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
 
   it("reads nothing and logs nothing for a not-due room with an unsendable audience", async () => {
     const f = await fixture(), id = await f.addGame();
-    proof.rooms.set(f.roomId, [f.people[0]!.email]);
+    proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await reserveGroupGameMissedDay(f.roomId, [id], new Date(now.getTime() - 1_000))).toBe(0);
     expect(proof.audienceReads).toEqual([]);
@@ -424,7 +838,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
   const deadline = hours(2), justLate = new Date(deadline.getTime() + 1);
   const outage = () => hostedOnboardingError({ code: "LINQ_SEND_FAILED", httpStatus: 502, message: "Linq chat read timed out.", retryable: true });
   const heldUp = [
-    ["an unsendable room", (f: Fixture) => { proof.rooms.set(f.roomId, [f.people[0]!.email]); }],
+    ["an unsendable room", (f: Fixture) => { proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]); }],
     ["a provider outage", (f: Fixture) => { proof.chatFailures.set(f.roomId, outage()); }],
   ] as const;
   const recover = (f: Fixture) => { proof.chatFailures.clear(); proof.rooms.set(f.roomId, f.people.map(person => person.email)); };
@@ -486,7 +900,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
 
   it.each([["exactly at", deadline, "awaiting_generation"], ["just past", justLate, "skipped"]] as const)("treats a receipt %s its deadline correctly", async (_side, at, status) => {
     const { f, eventId } = await reservedRoom();
-    proof.rooms.set(f.roomId, [f.people[0]!.email]);
+    proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]);
     await turn(eventId, at);
     expect((await receipt(eventId)).status).toBe(status);
   });
@@ -509,7 +923,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
       const item = await db.hostedMailboxItem.findFirstOrThrow({ where: { userId: f.roomId, lane: "system" } });
       await advanceHostedMailboxConsumedSeqByLane({ userId: f.roomId, prisma: db, lanes: [{ lane: "system", consumedSeq: item.laneSeq }] });
     }
-    proof.rooms.set(f.roomId, [f.people[0]!.email]); proof.audienceReads.length = 0; proof.signal.mockClear();
+    proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]); proof.audienceReads.length = 0; proof.signal.mockClear();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await turn(eventId, justLate)).toMatchObject({ attempted: 1, queued: 0 });
     expect(await receipt(eventId)).toMatchObject({ status: "generation_queued", retryAfterAt: null, skippedAt: null });
@@ -558,7 +972,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
 
   it("clears a receipt that was already stuck, with no migration", async () => {
     const { f, eventId } = await reservedRoom();
-    proof.rooms.set(f.roomId, [f.people[0]!.email]);
+    proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]);
     // A row from before this change: a database-default createdAt and a months-old retry history.
     await db.hostedLinqDelivery.update({ where: { id: (await receipt(eventId)).id }, data: { createdAt: hours(-24 * 90), retryAfterAt: hours(-1) } });
     await turn(eventId, now);
@@ -570,6 +984,7 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     events.push(eventId);
     expect(await db.$transaction(tx => reserveGameMissedDayTx({ tx, gameId: id, memberId: f.people[0]!.id, playerMemberIds: f.people.map(person => person.id), firstMissedDate: date, dueAt: now, now }))).toBe(true);
     if (settled) await db.game.update({ where: { id }, data: { status: "settled", settledAt: now } });
+    proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]);
     expect(await turn(eventId, hours(.5))).toMatchObject({ attempted: 1, queued: 0 });
     expect((await receipt(eventId)).status).toBe("awaiting_generation");
     proof.audienceReads.length = 0;
@@ -578,13 +993,14 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     await expectEnded(f, eventId, warn);
   });
 
-  it("serializes pair and group contenders under the verified two-contact pair lock", async () => {
+  it("serializes pair and group contenders with a bystander under the game pair lock", async () => {
     const f = await fixture(2), pair = await f.addGame(2), group = await f.addGame();
+    proof.rooms.get(f.roomId)!.push("bystander@example.test");
     const prepared = await prepareGroupMissedDay(f.roomId, date, now);
     if (!prepared) throw new Error("Expected authorized mixed room");
     const locked = barrier(), release = barrier();
     const groupClaim = db.$transaction(tx => reserveGameMissedDayTx({ tx, roomId: f.roomId, firstMissedDate: date, dueAt: now, now,
-      pairMemberIds: prepared.audience.memberIds, beforeClaim: async tx => {
+      beforeClaim: async tx => {
         const current = await isGroupMissedDayBatchCurrentTx(prepared.policy, prepared.audience, tx, now);
         locked.release(); await release.promise; return current;
       } }));
@@ -638,27 +1054,26 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     expect((await receipt(authority.policy.eventId)).status).toBe("generation_queued");
   });
 
-  it.each(["I missed my post because my train was cancelled.", "Anyone reading something good?"])("suppresses delayed replay after committed room conversation: %s", async text => {
+  it.each(["I missed my post because my train was cancelled.", "Anyone reading something good?"])("stays sendable through recovery and dispatch after room conversation: %s", async text => {
     const f = await fixture(), id = await f.addGame(), authority = await publish(f.roomId, [id]);
     const appended = await conversation(f, text);
     await db.hostedMailboxItem.update({ where: { id: appended.mailboxItemId }, data: { consumedAt: now } });
     expect(await readGameChatTranscript({ containerMemberId: f.roomId, playerNamesByMemberId: [{ memberId: f.people[0]!.id, name: "Alex (1)" }], since: new Date(`${date}T00:00:00Z`) })).toEqual([{ playerName: "Alex (1)", text }]);
-    expect(await readGameChatTranscript({ containerMemberId: f.roomId, playerNamesByMemberId: [{ memberId: f.people[0]!.id, name: "Alex (1)" }], since: new Date(`${date}T00:00:00Z`), throughConversationLaneSeq: authority.policy.conversationLaneSeq })).toEqual([]);
-    await expect(db.$transaction(tx => assertAndDispatch(authority, tx))).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
     await db.hostedLinqDelivery.update({ where: { id: (await receipt(authority.policy.eventId)).id }, data: { retryAfterAt: now } });
-    expect(await drainGameChatLifecycle({ now })).toMatchObject({ queued: 0 });
-    expect((await receipt(authority.policy.eventId)).status).toBe("skipped");
+    await drainGameChatLifecycle({ now });
+    expect((await receipt(authority.policy.eventId)).status).toBe("generation_queued");
+    expect((await db.$transaction(tx => assertAndDispatch(authority, tx))).claimed).toBe(true);
     expect(await reserveGroupGameMissedDay(f.roomId, [id], now)).toBe(0);
     expect(await db.hostedMailboxItem.count({ where: { userId: f.roomId, kind: "assistant.notification.requested" } })).toBe(1);
   });
 
-  it("suppresses an explanation received between transcript capture and publication", async () => {
+  it("publishes when the room writes between transcript capture and publication", async () => {
     const f = await fixture(), id = await f.addGame();
     expect(await reserveGroupGameMissedDay(f.roomId, [id], now)).toBe(1);
-    proof.afterPrepare = async () => { await conversation(f, "I already explained my missing post."); };
-    expect(await drainGameChatLifecycle({ now })).toMatchObject({ queued: 0 });
-    expect(await db.hostedMailboxItem.count({ where: { userId: f.roomId, kind: "assistant.notification.requested" } })).toBe(0);
-    expect((await receipt(gameGroupMissedDayEventId(f.roomId, date))).status).toBe("skipped");
+    proof.afterPrepare = async () => { await conversation(f, "Anyone reading something good?"); };
+    expect(await drainGameChatLifecycle({ now })).toMatchObject({ queued: 1 });
+    expect(await db.hostedMailboxItem.count({ where: { userId: f.roomId, kind: "assistant.notification.requested" } })).toBe(1);
+    expect((await receipt(gameGroupMissedDayEventId(f.roomId, date))).status).toBe("generation_queued");
   });
 
   it("serializes overlapping batches supplied in opposite orders without deadlock", async () => {
@@ -678,19 +1093,6 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     await db.hostedLinqDelivery.update({ where: { id: claimed.id }, data: { status: "awaiting_generation", retryAfterAt: now } });
     expect(await drainGameChatLifecycle({ now })).toMatchObject({ queued: 1 });
     expect(await db.hostedMailboxItem.count({ where: { userId: f.roomId } })).toBe(1);
-  });
-
-  it.each(["conversation", "system"])("rechecks only the conversation watermark after a %s write", async lane => {
-    const f = await fixture(), id = await f.addGame(), authority = await publish(f.roomId, [id]);
-    await db.$transaction(async tx => {
-      await acquireHostedMailboxCausalAppendLockTx({ tx, userId: f.roomId });
-      await tx.hostedMailboxItem.create({ data: { id: randomUUID(), userId: f.roomId, lane, laneSeq: 999n,
-        dedupeKey: randomUUID(), kind: lane === "conversation" ? "conversation.message" : "assistant.notification.requested", occurredAt: now, payloadSchema: "synthetic-unused" } });
-    });
-    if (lane === "conversation") {
-      await expect(db.$transaction(tx => assertAndDispatch(authority, tx))).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
-      expect(await reserveGroupGameMissedDay(f.roomId, [id], now)).toBe(0);
-    } else expect((await db.$transaction(tx => assertAndDispatch(authority, tx))).claimed).toBe(true);
   });
 
   it("holds game locks until dispatch claims, even with reverse batch ordering", async () => {
@@ -724,12 +1126,12 @@ describe.skipIf(!enabled)("group missed-day PostgreSQL", () => {
     await expect(db.$transaction(tx => assertAndDispatch(authority, tx))).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
   });
 
-  it("requires exact encrypted mailbox authority and rejects added outsiders at egress", async () => {
+  it("keeps bystanders at egress and still requires exact encrypted mailbox authority", async () => {
     const f = await fixture(), id = await f.addGame(), authority = await publish(f.roomId, [id]);
     expect(await readGameProposalDeliveryPlayers(authority.policy.eventId, f.roomId, f.roomId)).toMatchObject({ policy: authority.policy });
     await expect(readGameProposalDeliveryPlayers(authority.policy.eventId, f.roomId, "other-room")).rejects.toThrow();
     proof.rooms.get(f.roomId)!.push("outsider@example.test");
-    await expect(readGameProposalDeliveryPlayers(authority.policy.eventId, f.roomId, f.roomId)).rejects.toThrow();
+    expect(await readGameProposalDeliveryPlayers(authority.policy.eventId, f.roomId, f.roomId)).toMatchObject({ policy: authority.policy });
     await expect(assertGameProposalDeliveryCurrentTx({ tx: db, deliveryIdempotencyKey: authority.policy.eventId, containerMemberId: f.roomId })).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
   });
 });
@@ -933,7 +1335,7 @@ describe.skipIf(!enabled)("lifecycle batch", () => {
 
   it("retries a failing receipt when its lease ends, not sooner", async () => {
     const [room] = await dueRooms(1);
-    proof.rooms.set(room!.f.roomId, [room!.f.people[0]!.email]);
+    proof.rooms.set(room!.f.roomId, [room!.f.people[0]!.email, room!.f.people[0]!.email]);
     let clock = now.getTime();
     vi.spyOn(Date, "now").mockImplementation(() => clock);
     await drainGameChatLifecycle({ now });
@@ -949,7 +1351,7 @@ describe.skipIf(!enabled)("lifecycle batch", () => {
   it.each([
     ["an unexpected defect", "TypeError", (f: Fixture) => { proof.chatFailures.set(f.roomId, new TypeError(`Synthetic detail about ${f.roomId}.`)); }],
     ["a provider failure", "LINQ_SEND_FAILED", (f: Fixture) => { proof.chatFailures.set(f.roomId, hostedOnboardingError({ code: "LINQ_SEND_FAILED", httpStatus: 502, message: `Synthetic detail about ${f.roomId}.`, retryable: true })); }],
-    ["an unsendable room", "participants_changed", (f: Fixture) => { proof.rooms.set(f.roomId, [f.people[0]!.email]); }],
+    ["an unsendable room", "participants_changed", (f: Fixture) => { proof.rooms.set(f.roomId, [f.people[0]!.email, f.people[0]!.email]); }],
   ] as const)("logs one fixed-code diagnostic for %s and keeps its siblings going", async (_cause, reason, breakRoom) => {
     const rooms = await dueRooms(3), failed = rooms[1]!;
     breakRoom(failed.f);

@@ -5,6 +5,7 @@ import {
 import {
   HOSTED_CLINICAL_RECORDS_MAX_PAGE_BODY_CHARS,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH,
@@ -12,7 +13,10 @@ import {
 } from "@murphai/hosted-execution/clinical-records";
 import {
   HOSTED_CLINICAL_RECORDS_FETCH_PAGE_RESPONSE_MAX_BYTES,
+  ORACLE_LIFETIME_PAGE_CALLBACK_MS,
+  ORACLE_LIFETIME_PAGE_HEADER,
 } from "@murphai/hosted-execution/clinical-records-boundary";
+import { HOSTED_EXECUTION_RUNNER_COMMIT_RESPONSE_MARGIN_MS } from "@murphai/hosted-execution/contracts";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -108,6 +112,7 @@ describe("hosted clinical records runtime port", () => {
         });
       }
       if (path === HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH) {
+        expect(request.headers.get(ORACLE_LIFETIME_PAGE_HEADER)).toBe("1");
         return Response.json({
           body: "{\"resourceType\":\"Bundle\",\"entry\":[]}",
           nextCursor: null,
@@ -127,17 +132,24 @@ describe("hosted clinical records runtime port", () => {
     });
 
     const requestKey = `scheduled_${"a".repeat(64)}`;
+    const deadlines = vi.spyOn(AbortSignal, "timeout");
     await expect(port.createConnectLink?.({ requestKey }))
       .resolves.toMatchObject({ ok: true });
     await expect(port.readRun({ generation: 1, runId: "run_1" }))
       .resolves.toMatchObject({ status: "ready" });
+    expect(deadlines).toHaveBeenNthCalledWith(1, 5_000);
+    deadlines.mockClear();
     await expect(port.fetchPage({ retrievalProtocol: "query-slices-v2", queryScopeId: "observation", sliceId: "whole", queryFingerprint: HASH,
       cursor: null,
       generation: 1,
       requestId: "request_1",
       resourceType: "Observation",
       runId: "run_1",
-    })).resolves.toMatchObject({ nextCursor: null, status: "page" });
+    }, { oracleLifetimeSearch: true })).resolves.toMatchObject({ nextCursor: null, status: "page" });
+    // The Worker waits up to the lifetime callback; the runner keeps the commit margin beyond it.
+    expect(deadlines).toHaveBeenNthCalledWith(1, ORACLE_LIFETIME_PAGE_CALLBACK_MS + HOSTED_EXECUTION_RUNNER_COMMIT_RESPONSE_MARGIN_MS);
+    expect(ORACLE_LIFETIME_PAGE_CALLBACK_MS + HOSTED_EXECUTION_RUNNER_COMMIT_RESPONSE_MARGIN_MS).toBe(105_000);
+    deadlines.mockRestore();
     await expect(port.recordOutcome({ retrievalProtocol: "query-slices-v2", retrievalSlices: [{ queryScopeId: "observation", sliceId: "whole" }],
       counts: {
         createdCount: 0,
@@ -184,6 +196,22 @@ describe("hosted clinical records runtime port", () => {
       },
     ]);
     expect(JSON.stringify(received)).not.toContain("member_1");
+  });
+
+  it("forwards only opaque notification pointers and strict signed decisions", async () => {
+    const pointer = { runId: "synthetic-origin", generation: 2 };
+    const decision = { mode: "detail", threadId: "synthetic-thread" };
+    const bodies: unknown[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      bodies.push(await req.json());
+      return Response.json(bodies.length === 1 ? decision : { ...decision, directoryLabel: "Synthetic source" });
+    });
+    const port = createHostedWebClinicalRecordsPort({ boundUserId: "member_1", fetchImpl,
+      timeoutMs: 5_000, transport: { mode: "proxy" } });
+    expect(await port.readNotification!(pointer)).toEqual(decision);
+    await expect(port.readNotification!(pointer)).rejects.toThrow();
+    expect(bodies).toEqual(Array(2).fill({ purpose: "notification", ...pointer }));
   });
 
   it("replays only deterministic scheduled connect-link requests after a retryable failure", async () => {
@@ -400,10 +428,17 @@ describe("hosted clinical records runtime port", () => {
     const controller = new AbortController();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
+      // Listen on the caller's signal directly: undici's Request.signal is a
+      // dependent AbortSignal held weakly and can be GC'd while this promise awaits.
+      const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
       return await new Promise<Response>((_resolve, reject) => {
-        request.signal.addEventListener(
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener(
           "abort",
-          () => reject(request.signal.reason),
+          () => reject(signal.reason),
           { once: true },
         );
       });
@@ -516,11 +551,16 @@ describe("hosted clinical records runtime port", () => {
     const observed: { signal: AbortSignal | null } = { signal: null };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
-      observed.signal = request.signal;
+      const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
+      observed.signal = signal;
       return await new Promise<Response>((_resolve, reject) => {
-        request.signal.addEventListener(
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener(
           "abort",
-          () => reject(request.signal.reason),
+          () => reject(signal.reason),
           { once: true },
         );
       });
@@ -674,6 +714,37 @@ describe("hosted clinical records runtime port", () => {
       .toBe("clinical_records_fetch_document");
     expect(readHostedRunnerWebControlOperation({ method: "GET", path: HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH }))
       .toBe("web_control_blocked");
+  });
+
+  it("searches the records directory once more after a retryable failure and accepts only Find links", async () => {
+    const matches = [{ kind: "hospital", name: "Harbor Valley Health", place: "Cove, ME",
+      connectUrl: "https://www.withmurph.ai/connect/medical-records?provider=epic-harbor-valley" }];
+    const bodies: unknown[] = [];
+    const responses = [new Response(null, { status: 503 }), Response.json({ matches, ok: true })];
+    const port = createHostedWebClinicalRecordsPort({
+      boundUserId: "member_1",
+      fetchImpl: async (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        expect(new URL(request.url).pathname).toBe(HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH);
+        bodies.push(await request.json());
+        return responses.shift()!;
+      },
+      timeoutMs: 5_000,
+      transport: { mode: "proxy" },
+    });
+    await expect(port.searchDirectory?.({ query: "Harbor Valley" })).resolves.toEqual({ matches, ok: true });
+    expect(bodies).toEqual([{ query: "Harbor Valley" }, { query: "Harbor Valley" }]);
+
+    const forged = createHostedWebClinicalRecordsPort({
+      boundUserId: "member_1",
+      fetchImpl: async () => Response.json({ ok: true,
+        matches: [{ ...matches[0], connectUrl: "https://elsewhere.example.test/connect/medical-records?provider=epic-harbor-valley" }] }),
+      timeoutMs: 5_000,
+      transport: { mode: "proxy" },
+    });
+    await expect(forged.searchDirectory?.({ query: "Harbor Valley" })).rejects.toThrow();
+    expect(readHostedRunnerWebControlOperation({ method: "POST", path: HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH }))
+      .toBe("clinical_records_directory_search");
   });
 
   it("classifies each clinical records route as an explicit POST-only operation", () => {

@@ -54,20 +54,20 @@ describe.skipIf(!enabled)("Postgres Family allowance read", () => {
     return { memberId, groupId };
   }
 
-  it("reads sponsorship and its billing period in one SQL statement", async () => {
+  it("reads sponsorship and its billing period inside the member projection without a separate family query", async () => {
     const { memberId } = await seed();
     queries.length = 0;
     await expect(readHostedAiUsageGate({ memberId, now, prisma })).resolves.toMatchObject({
       allowed: true, billingPlanCode: "launch_edge_monthly", limitUsdMicros: 15_200_000n,
       periodStart, periodEnd,
     });
-    // The member projection also joins access rows. Count the separate
-    // sponsorship/period lookup, excluding that unchanged member projection.
-    const familyQueries = queries.filter(sql => sql.includes("hosted_account_group")
+    const standaloneFamilyQueries = queries.filter(sql => sql.includes("hosted_account_group")
       && !sql.includes('FROM "public"."hosted_member"'));
-    expect(familyQueries).toHaveLength(1);
-    expect(familyQueries[0]).toContain("hosted_account_group_membership");
-    expect(familyQueries[0]).toContain("hosted_account_group_billing_ref");
+    expect(standaloneFamilyQueries).toHaveLength(0);
+    const memberQueries = queries.filter(sql => sql.includes('FROM "public"."hosted_member"'));
+    expect(memberQueries).toHaveLength(1);
+    expect(memberQueries[0]).toContain("hosted_account_group_membership");
+    expect(memberQueries[0]).toContain("hosted_account_group_billing_ref");
   });
 
   it("retains calendar fallback when a sponsored group's billing reference is missing", async () => {
@@ -87,7 +87,7 @@ describe.skipIf(!enabled)("Postgres Family allowance read", () => {
       expect(await resolveHostedRuntimeAiUsageGate({ mode: "read_first", prisma, userId: memberId, now }))
         .toEqual({ status: "allowed" });
       expect(transaction).not.toHaveBeenCalled();
-      expect(queries).toHaveLength(3);
+      expect(queries).toHaveLength(2);
       expect(queries.every(query => !/\b(INSERT|UPDATE|DELETE|BEGIN|COMMIT)\b|FOR (UPDATE|SHARE)/iu.test(query))).toBe(true);
     } finally { transaction.mockRestore(); }
     expect(await prisma.hostedAiUsagePeriod.count({ where: { memberId } })).toBe(0);

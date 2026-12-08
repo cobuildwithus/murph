@@ -1,9 +1,11 @@
 import "server-only";
 
 import { reconcileHostedConnectedAppsDiscovery } from "./discovery";
+import { getHostedConnectedAppsReadPolicy, wrapHostedConnectedAppsReadResult } from "./read-policy";
 
 import { createHash, randomBytes } from "node:crypto";
 
+import type { DeviceSyncAppConnectReturn } from "@murphai/device-syncd/types";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
   compactHostedConnectedAppsResult,
@@ -15,6 +17,7 @@ import {
 import {
   ComposioConnectedAppsRequestError,
   createComposioConnectedAppsClient,
+  isNonBlockingComposioRevokeError,
   type ComposioConnectedAccount,
 } from "./composio";
 import { hostedConnectedAppStartedIntentOwnerCutoff } from "./connect-intent-ownership";
@@ -42,12 +45,15 @@ import {
   HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
   lockHostedMemberRow,
 } from "@/src/lib/hosted-onboarding/shared";
+import { presentCompanionConnectedApps } from "./companion-catalog";
 import { getPrisma } from "@/src/lib/prisma";
 
 const CONNECTED_APPS_RESULT_TOO_LARGE_MESSAGE =
   "That request returned more than Murph can read at once. Ask for fewer results, a narrower time range, or one item at a time.";
 const CONNECTED_APP_INTENT_PREFIX = "cai_";
 const CONNECTED_APP_INTENT_BYTES = 24;
+const COMPANION_START_LIMIT = 15;
+const COMPANION_START_WINDOW_MS = 45 * 60 * 1000;
 const CONNECTED_APP_INTENT_TTL_MS = 15 * 60 * 1000;
 
 export interface HostedConnectedAppIntent {
@@ -146,6 +152,8 @@ async function runHostedConnectedAppsRequest(input: {
 
   try {
     switch (input.request.operation) {
+      case "read":
+        return await executeConnectedAppsRead({ client, config, memberId: input.memberId, input: input.request.input });
       case "manage":
         return await executeConnectedAppsManagement({
           client,
@@ -154,22 +162,8 @@ async function runHostedConnectedAppsRequest(input: {
           memberId: input.memberId,
           prisma,
         });
-      case "search": {
-        const toolkits = input.request.input.toolkits?.map((toolkit) =>
-          assertHostedConnectedAppsSearchToolkit(config, toolkit)
-        );
-        const sessionId = await ensureHostedConnectedAppsSession({
-          client,
-          config,
-          memberId: input.memberId,
-          prisma,
-        });
-        return reconcileHostedConnectedAppsDiscovery(await client.search({
-          query: input.request.input.query,
-          sessionId,
-          ...(toolkits ? { toolkits } : {}),
-        }));
-      }
+      case "search":
+        return await searchConnectedApps({ client, config, prisma, memberId: input.memberId, input: input.request.input });
       case "execute": {
         const {
           account: selector,
@@ -344,33 +338,51 @@ function isMissingConnectedAppsWriteArgument(
     || (Array.isArray(value) && value.length === 0);
 }
 
+export async function startCompanionConnectedApp(input: {
+  appReturn: DeviceSyncAppConnectReturn;
+  memberId: string;
+  toolkit: string;
+}) {
+  const toolkit = assertHostedConnectedAppToolkit(readHostedConnectedAppsConfig(), input.toolkit);
+  const prisma = getPrisma();
+  const { claim, intent } = await createHostedConnectedAppIntent({
+    alias: null, memberId: input.memberId, prisma, source: "companion", toolkit,
+  });
+  const { redirectUrl } = await startClaimedConnection({
+    appReturn: input.appReturn, claim, intent, memberId: input.memberId, prisma,
+  });
+  return { authorizationUrl: redirectUrl };
+}
+
 export async function startHostedConnectedAppConnection(input: {
+  appReturn?: DeviceSyncAppConnectReturn;
   claim: string;
   fetchImpl?: typeof fetch;
   memberId: string;
   prisma?: PrismaClient;
 }): Promise<{ redirectUrl: string }> {
-  const config = readHostedConnectedAppsConfig();
-  const client = createComposioConnectedAppsClient({
-    config,
-    fetchImpl: input.fetchImpl,
-  });
   const prisma = input.prisma ?? getPrisma();
-  const intent = await claimHostedConnectedAppIntent({
-    claim: input.claim,
-    memberId: input.memberId,
-    prisma,
-  });
+  const intent = await claimHostedConnectedAppIntent({ claim: input.claim, memberId: input.memberId, prisma });
+  return startClaimedConnection({ ...input, prisma, intent });
+}
+
+async function startClaimedConnection(input: {
+  appReturn?: DeviceSyncAppConnectReturn; claim: string; memberId: string; prisma: PrismaClient;
+  fetchImpl?: typeof fetch; intent: HostedConnectedAppIntent;
+}): Promise<{ redirectUrl: string }> {
+  const { intent, prisma } = input;
   let providerLinkAttempted = false;
 
   try {
+    const config = readHostedConnectedAppsConfig();
+    const client = createComposioConnectedAppsClient({ config, fetchImpl: input.fetchImpl });
     const sessionId = await ensureHostedConnectedAppsSession({
       client,
       config,
       memberId: input.memberId,
       prisma,
     });
-    const callbackUrl = buildHostedConnectedAppCallbackUrl(input.claim);
+    const callbackUrl = buildHostedConnectedAppCallbackUrl(input.claim, input.appReturn);
     providerLinkAttempted = true;
     const link = await client.createLink({
       ...(intent.alias ? { alias: intent.alias } : {}),
@@ -384,12 +396,8 @@ export async function startHostedConnectedAppConnection(input: {
     });
     return { redirectUrl: link.redirectUrl };
   } catch (error) {
-    if (!providerLinkAttempted) {
-      await releaseHostedConnectedAppIntent({
-        claimHash: intent.claimHash,
-        prisma,
-      });
-    }
+    if (providerLinkAttempted) throw invalidConnectedAppIntent();
+    await releaseHostedConnectedAppIntent({ claimHash: intent.claimHash, prisma });
     throw mapConnectedAppsError(error);
   }
 }
@@ -521,20 +529,11 @@ async function executeConnectedAppsManagement(input: {
       const toolkit = input.input.toolkit
         ? assertHostedConnectedAppToolkit(input.config, input.input.toolkit)
         : undefined;
-      const accounts = await input.client.listAccounts({
-        ...(toolkit ? { toolkit } : {}),
-        ...(toolkit ? {} : { toolkits: null }),
-        userId: input.memberId,
-      });
-      const completionTimes = await readConnectedAppCompletionTimes({
-        accountIds: accounts.map((account) => account.id),
-        memberId: input.memberId,
-        prisma: input.prisma,
-      });
+      const accounts = await listOwnedConnectedAccounts(input, toolkit);
       return {
-        accounts: accounts.map((account) => ({
+        accounts: accounts.map(({ account, connectedAt }) => ({
           ...presentConnectedAccount(account, input.config),
-          connectedAt: completionTimes.get(account.id) ?? null,
+          connectedAt,
         })),
         toolkits: input.config.toolkits.map((slug) => ({
           label: formatHostedConnectedAppToolkitLabel(slug),
@@ -546,6 +545,7 @@ async function executeConnectedAppsManagement(input: {
       const toolkit = assertHostedConnectedAppToolkit(input.config, input.input.toolkit);
       const link = await createHostedConnectedAppIntent({
         alias: input.input.alias ?? null,
+        source: "assistant",
         memberId: input.memberId,
         prisma: input.prisma,
         toolkit,
@@ -590,6 +590,54 @@ async function executeConnectedAppsManagement(input: {
   }
 }
 
+async function listOwnedConnectedAccounts(input: {
+  client: ReturnType<typeof createComposioConnectedAppsClient>;
+  memberId: string;
+  prisma: PrismaClient;
+}, toolkit?: string) {
+  const accounts = await input.client.listAccounts({
+    ...(toolkit ? { toolkit } : { toolkits: null }),
+    userId: input.memberId,
+  });
+  const completionTimes = await readConnectedAppCompletionTimes({
+    accountIds: accounts.map((account) => account.id),
+    memberId: input.memberId,
+    prisma: input.prisma,
+  });
+  return accounts.map(account => ({ account, connectedAt: completionTimes.get(account.id) ?? null }));
+}
+
+export async function listCompanionConnectedApps(memberId: string) {
+  const config = readHostedConnectedAppsConfig();
+  const client = createComposioConnectedAppsClient({ config });
+  try {
+    const accounts = await listOwnedConnectedAccounts({ client, memberId, prisma: getPrisma() });
+    return presentCompanionConnectedApps(config, accounts);
+  } catch (error) {
+    throw mapConnectedAppsError(error);
+  }
+}
+
+export async function disconnectCompanionConnectedApp(memberId: string, accountId: string) {
+  const client = createComposioConnectedAppsClient({ config: readHostedConnectedAppsConfig() });
+  try {
+    const accounts = await client.listAccounts({ accountIds: [accountId], statuses: null, toolkits: null, userId: memberId });
+    const account = accounts.find(candidate => candidate.id === accountId);
+    if (!account) throw connectedAppAccountNotFound();
+    if (account.status === "ACTIVE") {
+      await client.disconnectAccount(account.id).catch(error => {
+        if (!isNonBlockingComposioRevokeError(error)) throw error;
+        return client.deleteAccount(account.id);
+      });
+    } else {
+      await client.deleteAccount(account.id);
+    }
+  } catch (error) {
+    throw mapConnectedAppsError(error);
+  }
+  return listCompanionConnectedApps(memberId);
+}
+
 async function readConnectedAppCompletionTimes(input: {
   accountIds: readonly string[];
   memberId: string;
@@ -598,29 +646,17 @@ async function readConnectedAppCompletionTimes(input: {
   if (input.accountIds.length === 0) {
     return new Map();
   }
-  const completions = await input.prisma.hostedConnectedAppConnectIntent.findMany({
-    orderBy: { completedAt: "desc" },
-    select: { completedAt: true, connectedAccountId: true },
+  const completions = await input.prisma.hostedConnectedAppConnectIntent.groupBy({
+    by: ["connectedAccountId"],
+    _max: { completedAt: true },
     where: {
       completedAt: { not: null },
       connectedAccountId: { in: [...input.accountIds] },
       memberId: input.memberId,
     },
   });
-  const byAccount = new Map<string, string>();
-  for (const completion of completions) {
-    if (
-      completion.connectedAccountId &&
-      completion.completedAt &&
-      !byAccount.has(completion.connectedAccountId)
-    ) {
-      byAccount.set(
-        completion.connectedAccountId,
-        completion.completedAt.toISOString(),
-      );
-    }
-  }
-  return byAccount;
+  return new Map(completions.flatMap(row => row.connectedAccountId && row._max.completedAt
+    ? [[row.connectedAccountId, row._max.completedAt.toISOString()] as const] : []));
 }
 
 async function ensureHostedConnectedAppsSession(input: {
@@ -656,13 +692,12 @@ async function ensureHostedConnectedAppsSession(input: {
 }
 
 async function createHostedConnectedAppIntent(input: {
+  source: "assistant" | "companion";
   alias: string | null;
   memberId: string;
   prisma: PrismaClient;
   toolkit: string;
-}): Promise<{ connectUrl: string; expiresAt: string }> {
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + CONNECTED_APP_INTENT_TTL_MS);
+}) {
   const claim = `${CONNECTED_APP_INTENT_PREFIX}${randomBytes(CONNECTED_APP_INTENT_BYTES).toString("base64url")}`;
   const claimHash = hashConnectedAppClaim(claim);
   const baseUrl = resolveHostedPublicBaseUrl();
@@ -675,16 +710,32 @@ async function createHostedConnectedAppIntent(input: {
     });
   }
 
-  await input.prisma.$transaction(async (tx) => {
+  const intent = await input.prisma.$transaction(async (tx) => {
     await assertHostedConnectedAppsMemberActiveTx({
       memberId: input.memberId,
       prisma: tx,
     });
-    await tx.hostedConnectedAppConnectIntent.create({
+    if (input.source === "companion") {
+      const recent = await tx.hostedConnectedAppConnectIntent.count({
+        where: { memberId: input.memberId, createdAt: { gte: new Date(Date.now() - COMPANION_START_WINDOW_MS) } },
+        take: COMPANION_START_LIMIT,
+      });
+      if (recent >= COMPANION_START_LIMIT) {
+        throw hostedOnboardingError({
+          code: "CONNECTED_APPS_START_LIMIT_REACHED",
+          httpStatus: 429,
+          retryable: true,
+          message: "Too many sign-ins started. Try again in a little while.",
+        });
+      }
+    }
+    const now = new Date();
+    return tx.hostedConnectedAppConnectIntent.create({
       data: {
         alias: input.alias,
+        ...(input.source === "companion" && { startedAt: now }),
         claimHash,
-        expiresAt,
+        expiresAt: new Date(now.getTime() + CONNECTED_APP_INTENT_TTL_MS),
         memberId: input.memberId,
         toolkit: input.toolkit,
       },
@@ -692,11 +743,12 @@ async function createHostedConnectedAppIntent(input: {
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
 
   return {
+    claim, intent,
     connectUrl: new URL(
       `/integrations/connect/${encodeURIComponent(claim)}`,
       `${baseUrl}/`,
     ).toString(),
-    expiresAt: expiresAt.toISOString(),
+    expiresAt: intent.expiresAt.toISOString(),
   };
 }
 
@@ -797,7 +849,11 @@ async function resolveOwnedConnectedAccount(input: {
       message: "More than one connected account matches that name. List accounts and choose an exact account id.",
     });
   }
-  throw hostedOnboardingError({
+  throw connectedAppAccountNotFound();
+}
+
+function connectedAppAccountNotFound() {
+  return hostedOnboardingError({
     code: "CONNECTED_APPS_ACCOUNT_NOT_FOUND",
     httpStatus: 404,
     message: "That connected account was not found for this Murph member.",
@@ -870,7 +926,7 @@ function presentConnectedAccount(
   };
 }
 
-function buildHostedConnectedAppCallbackUrl(claim: string): string {
+function buildHostedConnectedAppCallbackUrl(claim: string, appReturn?: DeviceSyncAppConnectReturn): string {
   const baseUrl = resolveHostedPublicBaseUrl();
   if (!baseUrl) {
     throw hostedOnboardingError({
@@ -882,6 +938,7 @@ function buildHostedConnectedAppCallbackUrl(claim: string): string {
   }
   const url = new URL("/integrations/connect/complete", `${baseUrl}/`);
   url.searchParams.set("claim", claim);
+  if (appReturn) url.searchParams.set("appReturn", appReturn);
   return url.toString();
 }
 
@@ -928,7 +985,7 @@ function mapConnectedAppsError(error: unknown): unknown {
         ...(error.status === null ? {} : { statusCode: error.status }),
         type: error.type,
       },
-      httpStatus: error.retryable ? 503 : 400,
+      httpStatus: connectedAppsProviderHttpStatus(error, error.retryable),
       message: error.retryable
         ? "Connected apps are temporarily unavailable."
         : "The connected-app request could not be completed.",
@@ -952,12 +1009,25 @@ function mapConnectedAppsError(error: unknown): unknown {
     cause: error,
     code: "CONNECTED_APPS_PROVIDER_UNAVAILABLE",
     details: buildConnectedAppsProviderErrorDetails(error),
-    httpStatus: retryable ? 503 : 400,
+    httpStatus: connectedAppsProviderHttpStatus(error, retryable),
     message: retryable
       ? "Connected apps are temporarily unavailable."
       : "The connected-app request could not be completed.",
     retryable,
   });
+}
+
+function connectedAppsProviderHttpStatus(
+  error: OpenWeatherAlertsRequestError | ComposioConnectedAppsRequestError,
+  retryable: boolean,
+): number {
+  if (error instanceof ComposioConnectedAppsRequestError) {
+    if (retryable) return 503;
+    // A provider 4xx rejects the request, except 401, which rejects our key.
+    const status = error.status ?? 0;
+    return status >= 400 && status < 500 && status !== 401 ? 400 : 502;
+  }
+  return error.type === "openweather_invalid_arguments" ? 400 : retryable ? 503 : 502;
 }
 
 function isRetryableComposioFailure(
@@ -986,4 +1056,51 @@ function buildConnectedAppsProviderErrorDetails(
     details.type = error.type;
   }
   return Object.keys(details).length > 0 ? details : undefined;
+}
+
+async function executeConnectedAppsRead(input: {
+  client: ReturnType<typeof createComposioConnectedAppsClient>;
+  config: ReturnType<typeof readHostedConnectedAppsConfig>;
+  memberId: string;
+  input: Extract<HostedConnectedAppsRequest, { operation: "read" }>["input"];
+}): Promise<unknown> {
+  const { client, config } = input;
+  const { account: selector, toolSlug, arguments: args } = input.input;
+  const policy = getHostedConnectedAppsReadPolicy(toolSlug);
+  if (!policy) {
+    throw hostedOnboardingError({ code: "CONNECTED_APPS_READ_NOT_ALLOWED", httpStatus: 400, message: "That engine read is not supported." });
+  }
+  assertHostedConnectedAppToolkit(config, policy.toolkit);
+  const account = await resolveOwnedConnectedAccount({ client, memberId: input.memberId, selector, scope: "configured", toolkit: policy.toolkit });
+  if (account.toolkit.slug.trim().toLowerCase() !== policy.toolkit) {
+    throw hostedOnboardingError({ code: "CONNECTED_APPS_TOOLKIT_MISMATCH", httpStatus: 400, message: "Choose an account that matches the read." });
+  }
+  return wrapHostedConnectedAppsReadResult(await client.executeDirect({
+    account: account.id, arguments: { ...args, ...policy.forcedArguments },
+    toolSlug, userId: input.memberId, version: policy.version,
+  }), policy.result, input.input.calendarMemberAddress);
+}
+
+async function searchConnectedApps(input: {
+  client: ReturnType<typeof createComposioConnectedAppsClient>;
+  config: ReturnType<typeof readHostedConnectedAppsConfig>;
+  memberId: string;
+  prisma: PrismaClient;
+  input: Extract<HostedConnectedAppsRequest, { operation: "search" }>["input"];
+}): Promise<unknown> {
+  const { client, config, prisma } = input;
+  const toolkits = input.input.toolkits?.map((toolkit) =>
+    assertHostedConnectedAppsSearchToolkit(config, toolkit)
+  );
+  const sessionId = await ensureHostedConnectedAppsSession({
+    client,
+    config,
+    memberId: input.memberId,
+    prisma,
+  });
+  return reconcileHostedConnectedAppsDiscovery(await client.search({
+    query: input.input.query,
+    sessionId,
+    ...(toolkits ? { toolkits } : {}),
+  }));
 }

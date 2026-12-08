@@ -1,3 +1,8 @@
+import { HomeOnboardingStepsStudy } from "./home-onboarding-steps-study";
+import { HomeLoadStateStudy } from "./home-load-state-study";
+import { WinLinkView } from "@/app/wins/[ref]/win-link-view";
+import { LinkPageSurface } from "@/src/components/link-page/link-page-shell";
+
 import { ModelSettingsHoverPreview } from "./model-settings-hover-preview";
 
 import { AsksGridSection } from "@/src/components/homepage/asks-section";
@@ -30,13 +35,13 @@ import { AccountDeletionRecoveryStudy } from "./account-deletion-recovery-study"
 import { AccountExitReasonStudy } from "./account-exit-reason-study";
 import { ActionApprovalLifecycleStudy } from "./action-approval-lifecycle-study";
 import { ShareLinkPreviewsStudy } from "./share-link-previews-study";
-import { ChangelogArchiveStudy } from "./changelog-archive-study";
 import { CalendarLinkStudy } from "./calendar-link-study";
 import { ClinicalRecordsConnectLauncherStudy } from "./clinical-records-connect-launcher-study";
 import { ClubsPageStudy } from "./clubs-page-study";
 import { WearableConnectLinkStudy } from "./wearable-connect-link-study";
 import { ComputerHandoffStudy } from "./computer-handoff-study";
 import { ConnectedAppAuthorizationStudy } from "./connected-app-authorization-study";
+import { CustomConnectionConfirmStudy, CustomConnectionsStudy } from "./custom-connections-study";
 import {
   AppleHealthRelaySetupStudy,
   ConnectSourceCardStudy,
@@ -44,22 +49,23 @@ import {
 } from "./connect-source-card-study";
 import { DataExportFlowStudy } from "./data-export-study";
 import { FamilyInviteJoinStudy } from "./family-invite-join-study";
+import { ConnectLinkStudy } from "./connect-link-study";
+import { MedicalRecordsLinkStudy } from "./medical-records-link-study";
 import { GameInviteStudy } from "./game-invite-study";
 import { GroupJoinStudy } from "./group-join-study";
 import { GroupStartStudy } from "./group-start-study";
 import { GroupMemberPlanStudy } from "./group-member-plan-study";
 import { GrowthScorecardStudy } from "./growth-scorecard-study";
 import { HealthDataConsentWithdrawalFlowStudy } from "./health-data-consent-study";
-import { HomeLoadStateStudy } from "./home-load-state-study";
-import { HomeOnboardingStepsStudy } from "./home-onboarding-steps-study";
 import { JoinInviteStudy } from "./join-invite-study";
+import { OpsBlockedNumbersStudy } from "./ops-blocked-numbers-study";
 import { OpsUsageStudy } from "./ops-usage-study";
 import { OpsGameReportsStudy } from "./ops-game-reports-study";
 import { OpsOperatorTaskStudy } from "./ops-operator-task-study";
 import { JunctionRecoveryStudy, RuntimeMaintenanceStudy } from "./runtime-maintenance-study";
 import { SettingsAuthRequiredStudy } from "./settings-auth-required-study";
+import { NotFoundContent } from "@/src/components/public/not-found-content";
 import { SignupReferralFlowStudy } from "./signup-referral-study";
-import { TrainingDashboardStudy } from "./training-dashboard-study";
 import {
   GroupUsageFundingStudy,
   PersonalUsageCreditOwnerStudy,
@@ -108,6 +114,27 @@ export function SectionsContent({
       </h1>
 
       <Separator />
+
+      {category === "home" ? (
+        <>
+          <StudySection title="Home onboarding and completed setup">
+            <HomeOnboardingStepsStudy />
+          </StudySection>
+          <StudySection title="Home unavailable details and retry">
+            <HomeLoadStateStudy />
+          </StudySection>
+          <StudySection id="page-not-found" title="Page not found: signed out, then signed in">
+            <div className="flex flex-col gap-6" inert>
+              <div className="flex justify-center rounded-2xl border px-6 py-16">
+                <NotFoundContent authenticated={false} />
+              </div>
+              <div className="flex justify-center rounded-2xl border px-6 py-16">
+                <NotFoundContent authenticated />
+              </div>
+            </div>
+          </StudySection>
+        </>
+      ) : null}
 
       {category === "home" ? (
         <>
@@ -180,7 +207,7 @@ export function SectionsContent({
             >
               <ModelSettingsHoverPreview>
                 <HostedAssistantModelSettings
-                  availableModels={["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna", "gpt-6-astra"]}
+                  availableModels={["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]}
                   canUpgradeToEdge={false}
                   configurationAvailable
                   initialDormantSolPreference={false}
@@ -243,28 +270,24 @@ export function SectionsContent({
         <>
           <Separator />
 
+          <StudySection title="MCP servers Murph can use: add, sign in, choose, manage">
+            <CustomConnectionsStudy />
+          </StudySection>
+
+          <Separator />
+
+          <StudySection title="Murph asks first: confirm a change in an MCP server">
+            <CustomConnectionConfirmStudy />
+          </StudySection>
+
+          <Separator />
+
           <StudySection title="Settings retained export while newer data is processing">
             <DataExportFlowStudy />
           </StudySection>
         </>
       ) : null}
 
-      {category === "health" ? (
-        <>
-          <Separator />
-
-
-          <StudySection title="Private training dashboard">
-            <div
-              id="private-training-dashboard"
-              data-design-section="private-training-dashboard"
-              inert
-            >
-              <TrainingDashboardStudy />
-            </div>
-          </StudySection>
-        </>
-      ) : null}
 
       {category === "home" ? (
         <>
@@ -506,7 +529,7 @@ export function SectionsContent({
 
           <Separator />
 
-          <StudySection title="Homepage footer with vitals, iOS app, and split link columns">
+          <StudySection id="homepage-footer" title="Homepage footer with vitals, iOS app, and split link columns">
             <div
               data-design-section="homepage-footer"
               className="-mx-5 sm:-mx-8 lg:-mx-12"
@@ -532,18 +555,6 @@ export function SectionsContent({
         </>
       ) : null}
 
-      {category === "ops" ? (
-        <>
-          <Separator />
-
-          <StudySection title="Changelog archive with explanatory visuals">
-            <div data-design-section="changelog-archive">
-              <ChangelogArchiveStudy />
-            </div>
-          </StudySection>
-        </>
-      ) : null}
-
       {category === "account" ? (
         <>
           <Separator />
@@ -564,6 +575,16 @@ export function SectionsContent({
         <>
           <Separator />
 
+          <StudySection title="Health win link">
+            <div className="flex min-h-[42rem] max-w-[26rem] flex-col overflow-hidden rounded-3xl" id="win-link" inert>
+              <LinkPageSurface>
+                <WinLinkView appUrl={`ai.withmurph.app://wins/${"w".repeat(43)}`} />
+              </LinkPageSurface>
+            </div>
+          </StudySection>
+
+          <Separator />
+
           <StudySection title="Connect source availability, actions, and disconnect lifecycle">
             <ConnectSourceCardStudy
               androidAppAvailable={isMurphAndroidAppEnabled(process.env)}
@@ -572,8 +593,20 @@ export function SectionsContent({
 
           <Separator />
 
+          <StudySection title="Connect in the app link: an iPhone, a computer, and the link preview">
+            <ConnectLinkStudy />
+          </StudySection>
+
+          <Separator />
+
           <StudySection title="Connect a wearable link">
             <WearableConnectLinkStudy />
+          </StudySection>
+
+          <Separator />
+
+          <StudySection title="Medical records link: a place, no place, and the link previews">
+            <MedicalRecordsLinkStudy />
           </StudySection>
 
           <Separator />
@@ -636,21 +669,6 @@ export function SectionsContent({
         </>
       ) : null}
 
-      {category === "home" ? (
-        <>
-          <Separator />
-
-          <StudySection title="Home partial-load and vault-unavailable recovery">
-            <HomeLoadStateStudy />
-          </StudySection>
-
-          <Separator />
-
-          <StudySection title="Home onboarding steps">
-            <HomeOnboardingStepsStudy />
-          </StudySection>
-        </>
-      ) : null}
 
       {category === "groups" ? (
         <>
@@ -679,7 +697,7 @@ export function SectionsContent({
           <Separator />
 
           <StudySection title="Weekly game challenge invite link">
-            {/* Prize, dare, variable-duration, free daily artifact and legacy invite states. */}
+            {/* Prize, dare, variable-duration, free daily artifact, legacy and on-a-computer invite states. */}
             <GameInviteStudy />
           </StudySection>
         </>
@@ -689,7 +707,10 @@ export function SectionsContent({
         <>
           <Separator />
 
-          <StudySection title="Friend’s invite link: the ticket, shared authentication, recipient claim, and signed-in recovery states">
+          <StudySection
+            id="friend-invite-link"
+            title="Friend’s invite link: the ticket, shared authentication, recipient claim, and signed-in recovery states"
+          >
             <SignupReferralFlowStudy />
           </StudySection>
 
@@ -726,8 +747,14 @@ export function SectionsContent({
 
           <Separator />
 
-          <StudySection title="Ops usage search and recovery">
+          <StudySection title="Ops usage, free idle members, and recovery">
             <OpsUsageStudy />
+          </StudySection>
+
+          <Separator />
+
+          <StudySection id="ops-blocked-numbers" title="Blocked numbers">
+            <OpsBlockedNumbersStudy />
           </StudySection>
 
           <Separator />

@@ -41,16 +41,27 @@ describe('hosted domain dynamic tools', () => {
     expect(JSON.stringify(automationTool.request.mock.calls)).not.toContain('ain_model_forged')
   })
 
+  it('asks for a future time after a rejected one-shot save', async () => {
+    const request = readToolRequest('automation', {
+      action: 'save', title: 'Practice', instructions: 'Leave for practice.',
+      schedule: { kind: 'at', localAt: { date: '2027-01-05', time: '16:00', timeZone: 'UTC' } },
+    })
+    if (!request || request.kind !== 'automation') throw new Error('Expected a one-shot save.')
+    expect(request.request).toMatchObject({ requestedAt: expect.any(String) })
+    const result = await executeMurphDynamicToolRequest({
+      env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null, request,
+      hostedToolContext: createHostedToolContext({ automationTool: {
+        request: vi.fn().mockRejectedValue({ code: 'VAULT_AUTOMATION_TIME_PAST' }),
+      } }),
+    })
+    expect(result.rpcResult.success).toBe(false)
+    expect(result.rpcResult.contentItems[0]?.text).toMatch(/future time/iu)
+  })
+
   it('keeps device and automation default-off', () => {
     expect(resolveMurphDynamicTools({})).not.toContain(MURPH_DEVICE_TOOL)
     expect(resolveMurphDynamicTools({})).not.toContain(MURPH_AUTOMATION_TOOL)
     expect(MURPH_AUTOMATION_TOOL.deferLoading).toBe(true)
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'During a voice call, save and explicit retarget use the member\'s connected messaging destination',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Confirm the returned deliveryChannel without calling it this conversation or promising delivery in the call',
-    )
 
     const enabled = resolveMurphDynamicTools({
       automationAvailable: true,
@@ -58,135 +69,6 @@ describe('hosted domain dynamic tools', () => {
     })
     expect(enabled).toContain(MURPH_DEVICE_TOOL)
     expect(enabled).toContain(MURPH_AUTOMATION_TOOL)
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'For an active deviceActivity schedule, confirm the persisted event trigger directly',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'occurrenceProjection.status=resolved with a null nextOccurrenceAt means no clock occurrence is knowable until a matching activity arrives, not that future delivery is exhausted',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'For time-based schedules, confirm an exact next occurrence only when occurrenceProjection.status=resolved',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'A save or patch result already includes one host-owned occurrence projection.',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Do not inspect again, retry the write, create a fallback automation',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'confirm that the write succeeded and report the returned stored schedule and status',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'occurrenceProjection.status=pending',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'a wording-only edit needs only its saved wording',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Its exact next delivery time is not yet available; do not promise one',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'do not expose scheduler, projection, or occurrence terminology',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).not.toContain(
-      'explain briefly that the scheduler is finishing current work',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).not.toContain(
-      'will project the next occurrence automatically',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'For an active one-shot at schedule, say the saved edit may not affect the reminder already in progress',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'do not promise that occurrence will deliver or that another occurrence will be scheduled automatically',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'treat the returned schedule and status as current instead of claiming the requested mutation still holds',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'stale_recurring_occurrence as an overdue recurrence whose scheduler projection has not advanced',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'do not describe the occurrence as current scheduler work, promise automatic recovery, or say that no member action is needed',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'pass schedule.kind=at with schedule.localAt.time, schedule.localAt.timeZone, and exactly one of schedule.localAt.date or schedule.localAt.relativeDay',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'preserve that wording as relativeDay (today for tonight) so the host resolves it against the named timezone',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'state the explicit host-resolved date returned by the tool while asking for another time',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'echo the exact returned localAtRecoveryKey',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'omitting it leaves that clarification pending and treats the call as an independent reminder',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'action=dismiss_local_at_recovery',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'unknown or wrong-date keys are rejected before mutation',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'raw exact ISO schedule.at is not accepted on generic save or patch',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'An ordinary save is create-only: omit slug',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Only when the current loaded skill defines an exact stable recipe key',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'never derive a slug from a title or invent one',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'For inspect, lookup is one scalar string containing either an exact automationId or an exact stable recipe key supplied by the currently loaded skill',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'for patch, lookup is only the concrete automationId returned by the immediately preceding inspect',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'lookup is never a title, natural-language phrase, object, or record',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'when the turn has only a title or natural-language phrase, resolve exactly one automationId from current read-only automation inventory before inspect and ask if zero or multiple matches remain',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'patch never changes the recipe key',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Inspect is read-only and returns the authoritative stored version plus scheduler timing projection',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      "For a later question about an existing automation's timing, inspect it without mutation and answer from the current stored schedule and occurrence projection. If inspection fails, make no timing claim.",
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'merely to verify this returned save or patch result',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'pass expectedUpdatedAt from that readback',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'For an active one-shot with that resolved null result, say its requested time is no longer deliverable and offer to reschedule it',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'a replacement recurring wall-clock schedule that omits schedule.timeZone preserves the stored explicit timezone',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Pass contextReferences as an array shaped exactly [{"entityKind":"<canonical-kind>","entityId":"<exact-id>"}]',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'both camel-case keys are required on every entry',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'pass an object such as {"model":"gpt-6-luna"}',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Never pass a bare string or Luna or Sol.',
-    )
   })
 
   it('admits the documented group newsletter stable recipe through the parser', () => {
@@ -207,6 +89,57 @@ describe('hosted domain dynamic tools', () => {
         action: 'save',
         slug: 'group-health-newsletter',
       },
+    })
+  })
+
+  it('resolves a reminder break from the accepted local day or an explicit date', () => {
+    const patch = { action: 'patch', lookup: 'seedling-reminder', expectedUpdatedAt: '2030-01-14T12:00:00.000Z' }
+    const clock = { time: '00:00', timeZone: 'Pacific/Honolulu' }
+    const reference = referenceWindow('2030-01-15T09:59:00.000Z')
+    expect(readToolRequest('automation', {
+      ...patch, resumeLocalAt: { ...clock, relativeDay: 'tomorrow' },
+    }, reference)).toEqual({
+      kind: 'automation',
+      request: { ...patch, resumeAt: new Date('2030-01-15T10:00:00.000Z') },
+    })
+    expect(readToolRequest('automation', {
+      ...patch, resumeLocalAt: { ...clock, date: '2030-01-21' },
+    }, null)).toEqual({
+      kind: 'automation',
+      request: { ...patch, resumeAt: new Date('2030-01-21T10:00:00.000Z') },
+    })
+    expect(readToolRequest('automation', {
+      ...patch, resumeLocalAt: { ...clock, date: '2030-01-21', relativeDay: 'tomorrow' },
+    })).toMatchObject({ kind: 'invalid-automation-arguments' })
+  })
+
+  it('reuses fold recovery for resumeLocalAt', async () => {
+    const patch = { action: 'patch', lookup: 'seedling-reminder', expectedUpdatedAt: '2030-11-02T12:00:00.000Z' }
+    const clock = { time: '01:30', timeZone: 'America/New_York' }
+    const request = readToolRequest('automation', {
+      ...patch, resumeLocalAt: { ...clock, relativeDay: 'tomorrow' },
+    }, referenceWindow('2030-11-02T23:00:00.000Z'))
+    if (request?.kind !== 'invalid-automation-arguments') throw new Error('Expected a fold failure.')
+    expect(request).toMatchObject({
+      localAtTargetKey: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      localAtTargetLabel: patch.lookup,
+      resolvedLocalDate: '2030-11-03',
+      safeFailureCode: 'local_at_fold',
+    })
+    const feedback = await executeMurphDynamicToolRequest({
+      env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null, request,
+    })
+    expect(feedback.rpcResult.contentItems[0]).toMatchObject({
+      text: expect.stringContaining('resumeLocalAt.date=2030-11-03, resumeLocalAt.fold'),
+    })
+    expect(readToolRequest('automation', {
+      ...patch,
+      localAtRecoveryKey: request.localAtTargetKey,
+      resumeLocalAt: { ...clock, date: '2030-11-03', fold: 'later' },
+    })).toEqual({
+      kind: 'automation',
+      localAtRecovery: { recoveryKey: request.localAtTargetKey, resolvedLocalDate: '2030-11-03' },
+      request: { ...patch, resumeAt: new Date('2030-11-03T06:30:00.000Z') },
     })
   })
 
@@ -231,6 +164,7 @@ describe('hosted domain dynamic tools', () => {
         request: {
           action: 'save',
           instructions: 'Send the reminder tonight.',
+          requestedAt: '2031-02-15T09:59:59.900Z',
           schedule: {
             at: '2031-02-15T09:20:00.000Z',
             kind: 'at',
@@ -850,26 +784,6 @@ describe('hosted domain dynamic tools', () => {
   })
 
   it('documents canonical automation calls without weakening strict validation', () => {
-    for (const scheduleExample of [
-      '`{"kind":"every","everyMs":3600000}`',
-      '`{"kind":"cron","expression":"0 9 * * 1-5","timeZone":"America/Chicago"}`',
-      '`{"kind":"dailyLocal","localTime":"09:00","timeZone":"America/Chicago"}`',
-    ]) {
-      expect(MURPH_AUTOMATION_TOOL.description).toContain(scheduleExample)
-    }
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Changes to an existing automation use `action: patch`, never `action: update`, and every patch requires `lookup` and the inspected `updatedAt` copied into `expectedUpdatedAt`.',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'Never invent schedule, update, timezone, route, group, or member fields outside the schema.',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'The exact camel-case field `schedule.timeZone` is valid only for recurring `cron` and `dailyLocal` wall-clock schedules',
-    )
-    expect(MURPH_AUTOMATION_TOOL.description).toContain(
-      'never use `timezone`, `schedule.timezone`, top-level `timeZone`, or any other invented timezone field',
-    )
-
     for (const schedule of [
       { kind: 'every', everyMs: 3_600_000 },
       {
@@ -1114,7 +1028,6 @@ describe('hosted domain dynamic tools', () => {
       occurrenceProjection: {
         status: 'resolved',
       },
-      routeBinding: 'current_conversation',
       schedule: {
         kind: 'cron',
         expression: '0 19 * * 0',
@@ -1122,6 +1035,8 @@ describe('hosted domain dynamic tools', () => {
       },
       status: 'active',
     })
+    // Binding a save to this conversation is the default and is not repeated.
+    expect(readResultPayload(result)).not.toHaveProperty('routeBinding')
   })
 
   it('keeps privileged and generic execution fields out of both schemas', () => {
@@ -1464,22 +1379,9 @@ describe('hosted domain dynamic tools', () => {
   })
 
   it('uses accountId for bounded device actions and rejects credentials', () => {
-    expect(MURPH_DEVICE_TOOL.description).toContain('Apple Health (sourceProvider apple_health_kit)')
-    expect(MURPH_DEVICE_TOOL.description).toContain('WHOOP (sourceProvider whoop_v2)')
-    expect(MURPH_DEVICE_TOOL.description).toContain('A saved result confirms the check-in preference')
-    expect(MURPH_DEVICE_TOOL.description).toContain('Off stops only these check-ins; connection and syncing stay unchanged')
     expect(readToolRequest('device', {
       action: 'configure_no_data_outreach', mode: 'off', sourceProvider: 'apple_health_kit',
     })).toMatchObject({ kind: 'device' })
-    expect(MURPH_DEVICE_TOOL.description).toMatch(
-      /current private member message/u,
-    )
-    expect(MURPH_DEVICE_TOOL.description).toMatch(
-      /Never call it from a group or scheduled turn or for another provider/u,
-    )
-    expect(MURPH_DEVICE_TOOL.description).toMatch(
-      /at most once for that message; after any result, do not retry/u,
-    )
     expect(readToolRequest('device', {
       accountId: 'device-account-1',
       action: 'reconcile',
@@ -1625,7 +1527,6 @@ describe('hosted domain dynamic tools', () => {
         nextOccurrenceAt: null,
         status: 'resolved' as const,
       },
-      routeBinding: 'current_conversation',
       schedule: {
         kind: 'dailyLocal',
         localTime: '22:30',
@@ -1728,7 +1629,6 @@ describe('hosted domain dynamic tools', () => {
         nextOccurrenceAt: '2026-08-11T03:30:00.000Z',
         status: 'resolved' as const,
       },
-      routeBinding: 'preserved',
       schedule: {
         kind: 'dailyLocal',
         localTime: '22:30',
@@ -1743,7 +1643,7 @@ describe('hosted domain dynamic tools', () => {
     const response = {
       action: 'inspect' as const, view: 'model_review' as const,
       automationId: 'automation_synthetic', lookupId: 'synthetic', managed,
-      assistantTargetOverride: { model: 'gpt-6.1-sol' as const, reasoningEffort: 'medium' as const },
+      assistantTargetOverride: { model: 'gpt-6.2-sol' as const, reasoningEffort: 'medium' as const },
       contextReferences: [], title: 'Synthetic review', routeBinding: 'preserved' as const,
       schedule: { kind: 'dailyLocal' as const, localTime: '09:00', timeZone: 'UTC' },
       status: 'active' as const, updatedAt: '2026-10-01T00:00:00.000Z',
@@ -1762,8 +1662,11 @@ describe('hosted domain dynamic tools', () => {
     expect(automationTool.request).toHaveBeenCalledWith({
       action: 'inspect', lookup: 'automation_synthetic', view: 'model_review',
     }, { signal: null })
-    const { lookupId: _lookupId, ...expected } = response
+    // The weekly usage optimizer needs managed, the override and references
+    // even when false or empty; only the always-preserved binding is omitted.
+    const { lookupId: _lookupId, routeBinding: _routeBinding, ...expected } = response
     expect(readResultPayload(result)).toEqual(expected)
+    expect(readResultPayload(result)).toMatchObject({ managed, contextReferences: [] })
   })
 
   it('batches model reviews once per id with whole-record byte bounds and explicit omissions', async () => {
@@ -1793,8 +1696,13 @@ describe('hosted domain dynamic tools', () => {
       { action: 'inspect', view: 'model_review', lookup: 'missing' },
     ])
     const payload = readResultPayload(result)
-    expect(payload).toMatchObject({ action: 'inspect_models', requiresIndividualInspection: ['large'],
-      results: [{ lookup: 'small', instructions: 'Keep this complete cue.' }, { lookup: 'missing', found: false }] })
+    expect(payload).toEqual({ action: 'inspect_models', requiresIndividualInspection: ['large'],
+      results: [{
+        automationId: 'small', assistantTargetOverride: null, managed: false, contextReferences: [],
+        instructions: 'Keep this complete cue.', title: 'Synthetic review',
+        schedule: { kind: 'dailyLocal', localTime: '09:00', timeZone: 'UTC' },
+        status: 'active', updatedAt: '2026-10-01T00:00:00.000Z',
+      }, { lookup: 'missing', found: false }] })
     expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(24_000)
     expect(JSON.stringify(payload)).not.toContain('漢')
   })
@@ -2074,10 +1982,10 @@ describe('hosted domain dynamic tools', () => {
       action: 'connect',
       provider: 'whoop',
     }, { signal: abortController.signal })
+    // The Web route sends the same URL as authorizationUrl; only connectUrl is read.
     expect(readResultPayload(result)).toEqual({
       action: 'connect',
       link: {
-        authorizationUrl: 'https://connect.example.test/authorize',
         connectUrl: 'https://connect.example.test/start',
         expiresAt: '2026-07-16T12:05:00.000Z',
         provider: 'whoop',

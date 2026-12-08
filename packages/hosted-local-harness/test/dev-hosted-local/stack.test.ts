@@ -3,7 +3,9 @@ import { constants, existsSync } from "node:fs";
 import { access, copyFile, cp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 
+import { HOSTED_STRIPE_WEBHOOK_EVENT_TYPES } from "@murphai/hosted-execution/provider-webhook-events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -396,7 +398,7 @@ vi.mock("../../src/dev-hosted-local/environment.ts", () => ({
         /^(?:HOSTED_)?TEMPORAL_/u.test(name)
       ),
     ),
-    HOSTED_ASSISTANT_MODEL: input.overrides?.HOSTED_ASSISTANT_MODEL ?? "gpt-6.1-sol",
+    HOSTED_ASSISTANT_MODEL: input.overrides?.HOSTED_ASSISTANT_MODEL ?? "gpt-6.2-sol",
     HOSTED_ASSISTANT_PROVIDER:
       input.overrides?.HOSTED_ASSISTANT_PROVIDER ?? "openai",
     OPENAI_API_KEY: input.overrides?.OPENAI_API_KEY,
@@ -787,7 +789,7 @@ describe("hosted local dev stack", () => {
         HOSTED_EXECUTION_RUNNER_HOST_ALIAS: "host.docker.internal",
         HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK:
           expect.stringContaining("automation-d"),
-        HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+        HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
         HOSTED_ASSISTANT_PROVIDER: "openai",
         MURPH_DEV_SKIP_RUNNER_BUNDLE: "1",
         NODE_ENV: "development",
@@ -962,7 +964,7 @@ describe("hosted local dev stack", () => {
     );
     expect(vi.mocked(environmentModule.buildWranglerLocalDevConfig)).toHaveBeenCalledWith(
       expect.objectContaining({
-        HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+        HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
         MURPH_HOSTED_LOCAL_DEPLOY_SMOKE_USE_BUILD_ID: "1",
       }),
       {
@@ -1246,14 +1248,24 @@ describe("hosted local dev stack", () => {
 
     const { startHostedLocalDevStack } = await import("../../src/dev-hosted-local/stack.ts");
 
+    const stderrTarget = new CapturingWritable();
+    const workerHealth = Promise.withResolvers<void>();
+    waitForHealthyHttpEndpoint.mockImplementationOnce(() => workerHealth.promise);
     const stack = await startHostedLocalDevStack({
+      reportReadinessTimings: true,
+      stderrTarget,
       env: {
         ...process.env,
         MURPH_DEV_TEMPORAL_WORKER_PACKAGE_DIR:
           "../murph-cloud/packages/hosted-orchestrator-temporal",
       },
     });
+    expect(stderrTarget.text()).toMatch(/\[setup\] Temporal worker launched after \d+ms\./u);
+    await vi.waitFor(() => expect(stderrTarget.text()).toMatch(/\[setup\] Web health check passed after \d+ms\./u));
+    expect(stderrTarget.text()).not.toContain("Worker health check passed");
+    workerHealth.resolve();
     await stack.ready;
+    expect(stderrTarget.text()).toMatch(/\[setup\] Worker health check passed after \d+ms\./u);
     await stack.stop();
 
     expect(startHostedLocalTemporalRuntime).toHaveBeenCalledWith(expect.objectContaining({
@@ -1549,13 +1561,16 @@ describe("hosted local dev stack", () => {
         "apps/web",
         "exec",
         "tsc",
+        "--ignoreConfig",
         "test/support/hosted-local-temporal-mailbox-signal-fault-preload.ts",
         "--target",
         "ES2022",
         "--module",
-        "CommonJS",
+        "Node16",
         "--moduleResolution",
-        "Node",
+        "Node16",
+        "--types",
+        "node",
         "--skipLibCheck",
         "--noEmitOnError",
         "--outDir",
@@ -2943,7 +2958,7 @@ describe("hosted local dev stack", () => {
   });
 
   it("starts a managed Linq cloudflared tunnel and registers the local webhook target", async () => {
-    const tunnelConfigPath = path.join(process.cwd(), ".tmp", "cloudflared-linq-webhook.yml");
+    const tunnelConfigPath = fileURLToPath(new URL("../../.tmp/cloudflared-linq-webhook.yml", import.meta.url));
     resolveHostedLocalLinqWebhookSetup.mockResolvedValueOnce({
       phoneNumbers: ["+15550000001"],
       publicBaseUrl: "https://tunnel.example.test",
@@ -3835,7 +3850,7 @@ describe("hosted local dev stack", () => {
       .mockReturnValueOnce(createBufferedChild({ exitCode: null, name: "web", pid: 302 }));
 
     vi.stubEnv("HOSTED_ASSISTANT_PROVIDER", "openai");
-    vi.stubEnv("HOSTED_ASSISTANT_MODEL", "gpt-6.1-sol");
+    vi.stubEnv("HOSTED_ASSISTANT_MODEL", "gpt-6.2-sol");
 
     const environmentModule = await import("../../src/dev-hosted-local/environment.ts");
 
@@ -3857,7 +3872,7 @@ describe("hosted local dev stack", () => {
       "pnpm",
       expect.any(Array),
       expect.objectContaining({
-        HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+        HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
         HOSTED_ASSISTANT_PROVIDER: "openai",
       }),
       expect.any(Object),
@@ -4109,6 +4124,8 @@ describe("hosted local dev stack", () => {
           expect.objectContaining({
             args: [
               "listen",
+              "--events",
+              HOSTED_STRIPE_WEBHOOK_EVENT_TYPES.join(","),
               "--forward-to",
               "http://localhost:3000/api/hosted-onboarding/stripe/webhook",
             ],

@@ -1,18 +1,57 @@
 # Security
 
-Last verified: 2026-08-31
+Last verified: 2026-12-03
+
+## Browser vault session key transport
+
+Server readers generate ephemeral native ML-KEM-768 recipients. The Worker binds the v2 wrapped replica key to the member, replica key ID, session creation time, purpose and KEM ciphertext using HKDF-SHA256 and AES-256-GCM.
+
+The Worker requires v2 for server reads. Only the passkey-confirmed Settings export handler may request v1 by setting `settingsExportP256Fallback: true` on its authenticated Worker request. This applies to monolithic and sharded exports.
+
+Settings export prefers ML-KEM-768 and falls back to an ephemeral P-256 recipient when the browser lacks native support. Review this export exception by 2027-03-03. Remove v1 export negotiation and Worker acceptance once the minimum supported Chrome, Edge, Firefox and Safari releases can generate an AKP key pair, export its public JWK and decapsulate a Worker-produced session in the export interoperability test. Continued use beyond the review date requires a renewed security review.
+
+## Hosted crypto cutover
+
+Complete the production rotations on the dual-accept releases **before merging or deploying PR 9**. Verify the following across Web, Cloudflare, Temporal and operational callers.
+
+1. Switch callback signers and verifier keyrings to ML-DSA-65 AKP keys. Confirm callbacks succeed under the new key IDs and the last ES256 callbacks have expired.
+2. Activate the GCP KMS ML-DSA-65 authority version. Re-sign every active and decrypt-only domain-root envelope, across all domains. Repeat the cursor-based backfill until a fresh sweep finds zero old signatures.
+3. Activate ML-KEM-768 for Cloudflare automation on Web and Worker and for every configured attested TEE and offline recovery recipient. Only then run fresh active-root rotation for ingress and runtime. Each successor uses the configured recipients and leaves the prior generation `decrypt_only`.
+4. Inspect every recipient wrap on every `active` and `decrypt_only` root in control, device, ingress and runtime. Rewrap historical roots that still have classical recipient wraps, or migrate their dependent data and retire those roots. Repeat the sweep until zero readable roots have any classical recipient wrap. Confirm device-webhook producers and the Worker persistence writer use the new automation recipient. Drain classical messages from the Queue and its DLQ, including pending retries and redrives.
+
+Remove obsolete classical entries from active, standby and verify-only configuration before starting the strict readers. Confirm the PR #5604 Web release is deployed and older server readers have drained. Deploy PR 9 Web before its Worker so every Settings server that needs the v1 exception sends the explicit export flag. Retired audit rows may retain a classical authority signature.
+
+For rollback, restore a dual-accept Worker configured with the post-quantum keys **before** reverting Web below the Settings export-flag release. A strict Worker returns HTTP 400 for legitimate Settings v1 exports from older Web instances that omit the flag.
+
+If `VALIDATE CONSTRAINT` fails in `20261204000000_hosted_domain_root_authority_ml_dsa_65_only`, Prisma records a failed migration and blocks subsequent deploys. The committed `NOT VALID` constraint still enforces ML-DSA-65 on new writes to readable rows. On the dual-accept release, re-sign all remaining readable non-ML-DSA-65 envelopes. Then run `prisma migrate resolve --rolled-back 20261204000000_hosted_domain_root_authority_ml_dsa_65_only` and redeploy.
+
+Apple push provider JWTs continue to use APNs ES256 with KMS SHA-256 digest signing. External OIDC issuers continue using RS256 until those providers migrate. Browser export has the separate compatibility deadline above.
+
+## Private You reads
+
+Native You routes require game authentication and current browser-vault authority before and after serving a view, including cached reads. A sealed cache binds the entire derived view set to its member and revision. Lab responses use catalog names and normalized numeric observations. Route errors omit replica contents. The public profile has a separate audience boundary. Habit evidence reads only credited, photo-backed posts from the member’s own joined games. The scorer receives the matched habit and dates. Task text, other players’ entries and media stay outside its inputs.
 
 ## Private weekly game images
 
-Weekly game media is the explicitly approved exception to application-encrypted
-private content: Cloudflare Images can read and transform these image bytes.
-Web must authorize each viewer before issuing a five-minute signed URL; possession
-of that URL grants access until expiry. Already downloaded private device caches
-cannot be remotely revoked. Native caches are bounded, account/server scoped,
+Cloudflare Images stores and resizes weekly game images, health post photos, run paintings,
+the member’s medal photo and the medal pictures made from it. Cloudflare can read these images under the approved exception
+to application-level encryption. Murph checks each viewer’s access before
+issuing a signed link. Anyone with that link can use it for up to five minutes.
+Already downloaded private device caches cannot be remotely revoked. Native caches are bounded, account/server scoped,
 protected on disk and cleared on sign-out. No Murph token reaches the CDN and no
 signed URL is persisted or logged. Other private/health data keeps its encryption
 contract. See `ARCHITECTURE.md` § Weekly Game and `apps/cloudflare/DEPLOY.md`
 § Private weekly game images for variant isolation and deletion requirements.
+
+Place posters and base maps are shared, non-personal imagery. Web draws the
+member's route overlay separately for each request. Place art uses the same
+private Images routes with a reserved storage owner. Hosted member IDs start
+with `hbm_`, so none can take that value, and account deletion sweeps only its
+target members' creators.
+Web OIDC authenticates the deployment. The Worker requires the bound-user header
+to match the route owner. The place-art module supplies that owner after Web
+authenticates the art request or authorizes the Ops migration. A shared upload
+left without an elected key requires operator reconciliation.
 
 Game summary payloads use per-poster secure-box encryption bound to the entry
 row and payload field. Seal before opening a database transaction; decrypt only
@@ -25,6 +64,204 @@ On the viewer's today only, a locked picture's stable link and a short-lived
 signed delivery reach the other player's app (`authorizeLockedPreviewReads`:
 the media rules minus post-to-unlock), which keeps it hidden until its own post
 is in; the media route itself stays post-to-unlock.
+
+## Time earned
+
+Time amounts and week pins are health-derived. Web seals standard, reference and personal valuations, occurrence details and versioned pricing state before taking the member lock. Owner totals use standard seconds. Reference and personal values stay private. The pricing reader opens every kind strictly within the week and rechecks processing authority before returning. The balance reader skips pins and rechecks authority before disclosure. During contact-privacy key rotation, fence old writers before enabling the new current key. Reindex and reseal each kind against the new lookup before retiring the prior key.
+
+## Recorded Health wins
+
+Raw heart-rate samples (1 Hz) and GPS fixes stay on the phone. The recording API
+accepts up to 360 per-minute heart-rate averages and, on a route-enabled run or
+walk, trimmed route paths for stateless preview and explicit card publication.
+Only a selected, sealed health post card may persist those paths or that series.
+The private activity row and its Settings export hold the summary alone. Keep
+request bodies, map coordinates, paintings and decrypted data out of logs and telemetry.
+
+The phone owns route privacy. It trims both ends and enforces any private zone
+on every final segment after simplification, rounding and point capping. Web
+checks the shape, grid, size and plausibility of the submitted route.
+**Hide my numbers** removes measurements and keeps the map. **Hide the map**
+omits the entire route card, including its paths and frame, and the post gets no painting.
+
+Only the sealed post card stores the map frame. A post that keeps the map gets
+one painting. Mapbox receives the frame, and the image provider receives its
+satellite picture with the shared paths drawn on it: the same trimmed paths the
+card shows partners, never the raw track, the member, the post or the time.
+Before the satellite request, each provider call and storing, Web checks that
+the author still has access, consent and route recording, and the post still
+holds the map. The published painting attachment binds the author's private Images key to the post.
+The image GET and inline delivery both require a visible post with its route card and a viewer with active access and launch consent.
+Web rechecks visibility after signing and serves the result with `private, no-store`. Removing the map or deleting the post retires the attachment in the same update.
+Legacy paintings in `health_post.painting_encrypted` use the authenticated image GET.
+
+## Accepted challenge tasks and Time
+
+Credited-day lookup reads accepted game words from their existing sealed terms, resolves exact titles and consults the pinned catalogue's shared cache. Only the full resolver for publication reconciliation can send normalized words for a single decision on a miss. The request disables SDK logging and prompt caching. Web stores the catalogue revision, policy-scoped keyed lookup, class, optional dose and unit. Task text and member identifiers stay out of the cache.
+
+## Typed-word game ideas
+
+`POST /api/game/v1/ideas` is an optional authenticated native game action.
+OpenAI receives only words, step, category, relationship kind, apart, direction
+labels, the chosen task, skipped idea texts and optional closed `notForMe` activity
+keys. The app and server never attach
+names, phone numbers, private relationship labels or member identifiers.
+Typed words can contain anything a member writes, including personal details;
+the same is true of their task text. This is not an anonymity guarantee.
+Requests and suggestions are not persisted or logged by this route. Responses
+writing uses `store: false`; the check uses the same OpenAI provider boundary.
+The caller's member id is used only by the existing blinded, encrypted auth
+rate limiter: `game-ideas`, 30 attempts per 600 seconds across steps.
+
+`HOSTED_GAME_IDEAS=off` skips provider work; unset means on. It reuses
+`OPENAI_API_KEY` and adds no required configuration or production setting.
+The existing global game switch and game auth still apply. All provider work
+shares one eight-second deadline, with no SDK retries and at most one new write
+when fewer than four ideas survive. Provider errors, malformed results and
+timeouts return an empty list, so native clients can keep their bank ideas.
+Manual game text acceptance is unchanged; generated suggestions add stricter
+alcohol, money, gambling, name, brand and stake rules.
+
+Game Home's optional `me.areaCode` is derived from only the authenticated
+caller's verified `+1` phone in `HostedMemberIdentityState`. It exposes three
+NANP digits, never the full phone or an opponent's identity, and is omitted for
+unknown, unverified or non-NANP phones. No phone is sent to the ideas provider.
+
+## Custom remote MCP connections
+
+Custom connections are open to every active personal member; synthetic thread
+containers (group chats) never get them. Settings uses the existing browser
+session and mutation-origin checks; the manifest and MCP gateway require the
+signed Worker callback and a present, current runtime write fence. Synthetic
+thread containers, inactive members, foreign connections, off connections and
+stale generation/catalog URLs are refused. Only tools the member turned on are
+served; changed approved definitions are suspended until reviewed. A tool with
+`readOnlyHint: true` runs when Murph calls it; every other tool runs only after
+the member confirms that exact call (below). The annotation is the service's
+claim, not a guarantee about its behavior, so confirmation protects every tool
+not marked read-only. Tool content remains untrusted. Eligibility is derived
+from the stored definition each time, never stored as a reason: a definition
+over 24 KiB stays `not_allowed`, and a write that older Web locked as
+`not_allowed` reads as off, never on. Older Web never approves or serves a write
+and relocks one on refresh, so deploy skew fails closed.
+
+Murph asks first. The gateway never sends a write upstream. For an approved
+write it records the exact request (arguments at most 16 KiB, secure-box
+encrypted and bound to the request id and field) and returns a normal tool
+result with `https://www.withmurph.ai/settings/connections/confirm/<id>`
+(128 random bits); the link grants nothing without the member's session. One
+identity covers lookup and insert: member, connection id, generation, tool,
+approved definition digest and canonical arguments (sorted keys, array order
+and JSON types kept), stored only as a keyed lookup value under its own purpose
+in the contact-privacy owner, with every read candidate checked. Admission runs
+in one short transaction under the member-row lock: reuse a waiting, unexpired
+request (same link) or one decided within the last hour (done, declined or
+unknown, each answered as such), else admit a new one while fewer than 20
+unexpired requests wait. Failed and expired requests are never reused; a new
+call needs a new confirmation. Sealing runs before the lock. Before anything is
+stored, the arguments are checked against the tool's declared input schema,
+reduced to its declared names, types and required inputs (no patterns or
+references, through the MCP SDK's non-compiling validator): an undeclared
+top-level input, a type mismatch or a missing required input is refused with an
+error naming it, and nothing is requested. The model-facing declaration of an
+approved write keeps its name and input schema, leads with Murph's line about
+confirmation, labels the server's own text as `Description from <server>:`, and
+drops the remote output schema and annotations; the stored remote definition and
+its digest still govern approval, and the catalog token is the digest of exactly
+what the gateway serves.
+
+Confirm and decline use the full Settings mutation contract: browser session,
+mutation origin, and `assertHostedAppSessionCurrentTx` in the transaction that
+consumes the request. A session alone never confirms, since a model that can
+read the member's mail could sign in with an emailed code: confirming also needs
+the member's approval passkey, the same step-up action approvals use. A
+`custom-connection.action.confirm` challenge, issued under the same contract and
+never outliving the request, binds the member, browser session, request id,
+connection, generation, tool, approved digest and lookup key; the assertion is
+verified before the transaction, and the challenge is consumed (single use, with
+the passkey counter write) in the transaction that claims the request. The
+passkey prompt accepts that challenge only for one of the member's waiting
+requests in that session. Members without a passkey get the action approval
+card's enrollment path. A first approval passkey, for this page and every other
+approval-passkey consumer including action approvals, needs a sign-in by phone
+or Telegram within five minutes; the initial-enrollment owner enforces it at
+both options and registration, so an email-code session (which a model reading
+the inbox could complete) cannot add a key and its confirmation fails before
+any `tools/call`. An email-only member can still add a first phone or Telegram
+from a fresh email session and then enroll, so a passkey alone doesn't take the
+inbox out of the chain. MCP writes therefore also need an account established by
+phone or Telegram: `hosted_member.first_sign_in_method` is written once by the
+sign-in that claims the member (existing accounts were classified from user,
+Telegram account and phone verification timestamps; anything else stays null)
+and no sign-in method change touches it. Email or null refuses the challenge and
+confirmation before the passkey is checked (the request keeps waiting), the
+gateway answers a write call without storing a request, and Settings shows those
+writes off and won't turn one on. For action approvals an email-only member's
+inbox stays the root of trust. Declining needs no passkey. The POST
+carries only the decision and, to confirm, the signature; another member's id is
+not found, and Web reads the tool and arguments from the stored row. The page
+renders the stored inputs completely, in the tool's declared order, before Do it
+and Don't: text as text, yes/no, numbers and empty values each marked, runs of
+blank lines folded into a visible line, and bidi, zero-width and other invisible
+characters shown as escaped code points. When the same change was confirmed
+before (done or unknown), the page says it may already have happened. A
+confirmation commits `waiting → unknown` with its decision time before any
+outbound work, and dispatch requires that acknowledged claim. Write mode then lets sign-in, refresh and setup run, rechecks that the
+connection is on with the same generation and approved digest immediately before
+the call, and lets exactly one `tools/call` POST leave; a second is refused before
+it is sent, and a 401 to the call is its answer, never a cue to refresh and
+resend. Anything after that POST leaves (401, 403, connection loss, a broken
+stream, an invalid or oversized result, a token echo, or a valid result with
+`isError: true`) stays `unknown`; only a failure proven before the call becomes
+`failed`, and a lost process leaves the request `unknown`. Nothing returns a
+consumed request to waiting or sends it again, and there is no stored running or
+expired state (expiry is `expiresAt`). Results are capped and encrypted like
+arguments. `lastUsedAt` is best effort. Retention deletes requests after 30
+days; they cascade with the connection and the member.
+
+Web alone owns resource URLs, discovery, OAuth registration and credentials.
+Every remote request uses HTTPS, one validated DNS resolution pinned into the
+TLS connection, redirect refusal, a cumulative one-MiB response cap and a
+15-second deadline. One SDK operation, token refresh included, has a 24-second
+deadline (under the relay's 30 seconds) and at most 24 requests; listings have at
+most ten pages and 100 tools. Connections are capped
+at ten per member under member-row admission. Runtime manifests select only
+nonsecret mount coordinates and stored catalogs; listing never calls upstream.
+Tool results have an additional 256-KiB limit, and a result containing the
+member's access token is refused. The gateway refuses JSON-RPC batches, so one
+relay request is one call. A tool definition over 24 KiB is locked, and the
+approved snapshot is capped at 64 KiB. A pasted link with a query is refused,
+since it usually carries a key that would sit unencrypted.
+
+OAuth requires protected-resource metadata, issuer equality, explicit PKCE
+S256 support and RFC 9207 response issuer identification
+(`authorization_response_iss_parameter_supported: true`). The last one is the
+mix-up defence: each connection's public client and metadata document can be
+replayed at any authorization server that accepts metadata documents or open
+registration, so per-connection redirect URIs alone don't stop a hostile server
+from relaying the member to an honest one and receiving its code. Servers that
+don't send `iss` are refused. Each connection has its own redirect URI and
+metadata document.
+Single-use pending state binds the member, browser session, generation, frozen
+issuer/endpoints and encrypted verifier for ten minutes, with bounded hourly
+retirement. Callback never rediscovers endpoints. The response issuer is
+mandatory and must match. Discovery
+receives no saved credentials; access tokens go only to the exact resource;
+code/refresh credentials go only to the frozen token endpoint. Provider error
+bodies are discarded before SDK parsing or public error handling.
+
+Secure-box encryption uses the hosted private-field lane with connection and
+generation scope, row identity, field and purpose AAD. Refresh claims generation
+and token version before external I/O, then conditionally commits the encrypted
+successor under the same live claim, generation and token version, so Settings
+edits during a refresh never discard a rotated token. A refused grant is sent
+once, never retried with the same code or refresh token. Concurrent callers retry;
+expired claims and ambiguous rotations require sign-in. Failed persistence
+aborts execution. Disable/removal is locally authoritative before best-effort
+issuer-bound revocation. Member deletion asks each service to revoke Murph's token (best effort, ten
+seconds), then cascades connection and pending rows;
+suspension is rechecked at admission and conditional publication. No provider
+or crypto I/O runs inside the short database transactions.
 
 ## Non-Negotiable Rules
 
@@ -138,6 +375,8 @@ Existing product admission, delivery and runtime safety rules still apply.
   existing members receive neutral replacement notes without rewriting or
   deleting the legacy event spines.
 - Composio connected-app authority is web-owned. Keep `COMPOSIO_API_KEY`, `OPENWEATHER_API_KEY`, remote Tool Router session ids, OAuth state, provider tokens, and full authorization URLs out of runner env, Codex prompts, diagnostics, logs, fixtures, and persisted workspace artifacts. The runner may call only the single signed connected-app control route; web must bind every operation to the callback-authenticated member, enforce approved toolkits plus read-only/non-destructive session tags, require explicit account selection for connected-account execution, and allow accountless execution only for server-owned built-in service tool slugs. Web may inject server-held OpenWeather custom auth only for the allowlisted Composio weather reads. The exact official-alert slug may instead call the fixed OpenWeather One Call origin and path with only validated latitude and longitude, a fixed section exclusion, a short timeout, no cache, a response byte limit, and a bounded normalized projection. The runner never receives the OpenWeather key and cannot choose the provider URL or add query arguments. Connected-app writes remain limited to the exact server-owned fixed-write allowlist: primary-calendar event creation plus bounded Gmail and Microsoft Outlook sends. Every fixed write requires agent approval, an active owned account from the matching toolkit, a pinned provider version, local missing, blank, unsupported, and server-owned argument rejection, and server-forced provider fields. Email sends additionally require current accepted user input in a private direct turn; scheduled, group, maintenance, system-notification, and output-only turns fail closed before provider egress. Failed or ambiguous writes are non-retryable, and an ambiguous email outcome may be reconciled only against a narrow recent Sent-mail window matching the primary recipient, subject, and substantive body; uncertain results remain unknown. Web must verify callback account ownership against Composio before showing success. Email, calendar, attachment, weather-alert, and other provider payloads are high-sensitivity untrusted data: full or raw payloads and free-form provider error messages must not be written to operational logs; Web may retain only bounded documented provider error codes or strict category slugs from a bounded failure body.
+- Companion connected-app inventory and sign-in require an admitted native bearer session. All three routes refuse group containers. Web scopes private provider accounts and recorded completion times to the authenticated member and drops listed accounts whose returned owner differs. Removal uses the exact provider account ID across toolkits and remains available to an authenticated lapsed member, including its refreshed inventory read. Companion removal revokes active accounts and deletes the provider connection on revoke HTTP 400 or 409. Non-active accounts go straight to deletion. Other revoke failures stop removal. The native start consumes the same member-bound intent as the browser flow. Under the member lock, native creation requires fewer than 15 intents created for that member in the preceding 45 minutes. After the existing callback verifies the claim and provider account, Web can return a status hint to either fixed iOS scheme. Only a successful return includes the verified toolkit. The app refreshes its inventory to establish the result.
+- Engine-owned connected-app `read` uses a fixed, pinned Web allowlist with the same member and toolkit ownership checks. It is absent from model tool schemas. Morning Journal preparation removes generic connected-app tools and exposes only exact calendar reads from eligible calendars and full reads of mail matched in that run. Recheck current opt-outs for each exact read. Non-owned calendar events require the authenticated member's participation, not calendar-owner flags. Keep provider content in the transient untrusted digest or exact tool result; runtime issues carry code-owned reasons, stages, toolkits and failed checks, strict-token upstream codes with their HTTP status, and schema-owned structural keys only. Decode direct JSON-string data before result compaction, and preserve the existing response byte limit.
 - Member memory consolidation retains its isolated one-shot model turn. Only the immutable built-in automation id receives the `murph.member_memory` state tool, and the trusted host remains the sole owner of canonical memory reads and audited writes. Existing non-health memory can justify only faithful in-place shortening; new facts and factual corrections still require conversation evidence. Failed evidence collection forbids mutation. The turn uses the shared restricted maintenance configuration instead of a separate permission profile; provider-advertised native controls are not treated as a second authorization boundary, and the host suppresses their effects in this lane. Reminder availability has no model turn, model-facing tool, or separate permission profile: the hosted background automation pass deterministically selects only active non-exact-time direct automations with exact current `skip-when-busy`, `calendar-only`, and Google Calendar or Outlook account-binding lines. Host code derives the stored account, fixed provider tool, current seven-day window, arguments, and 256-item cap; rejects incomplete pagination and unsupported timestamps; reduces the response to merged busy instants; then rereads the exact automation and requires its version and source/account binding to remain unchanged before atomically replacing the engine-owned suffix. Complete empty reads persist only their bounded timestamps so refresh cadence needs no second state owner. Raw event titles, bodies, attendees, locations, URLs, and provider identifiers must not enter a model, memory, automation instructions, or logs. Ordinary saves and instruction patches strip the owned suffix; changing to an exact-time schedule also converts the policy to fixed and removes its source and account binding. Scheduled execution requires a non-exact-time schedule, current exact policy/source/account authorization, and a canonical snapshot covering an occurrence scheduled within 24 hours of generation. The timestamp-only suffix is removed before every provider prompt. Its host-only snapshot remains a bounded derived-data lease: disconnect or provider revocation blocks future reads but can leave the current lease usable for up to one day. Policy removal or account replacement invalidates it immediately; malformed or older evidence, failed first activation, and concurrent edits fail open to normal reminder delivery without a live account-status request on every occurrence.
 - Habitat location is city-or-approximate-region data, never precise-address data. Reject a precise address at the ordinary Habitat write boundary. Shared weather integrations keep their own validated provider-egress boundary.
 - Labs discovery is a web-owned, read-only Junction egress boundary. Keep `JUNCTION_API_KEY`, authorization headers, raw provider bodies, and raw provider errors out of browsers, runner env, prompts, diagnostics, logs, analytics, fixtures, and persisted product/runtime state. Catalog queries and ZIP codes enter Murph only through authenticated or signed POST bodies and must stay out of Murph diagnostics, logs, analytics, fixtures, and persisted state. Junction's official catalog, area, and PSC read endpoints require GET query parameters, so Web may place the bounded query or ZIP in a provider request URL only on the fixed production US origin and allowlisted paths. Never log or retain that full outbound URL; Murph-controlled HTTP telemetry may retain only method, origin, path, status, timing, and size. Junction receives the query parameter over TLS, and any provider-side URL retention is governed by the Junction account and contract rather than Murph's no-persistence claim. Web must use strict request and response parsing, explicit input/result/byte/time/location-fanout bounds, and sanitized failure codes. The authenticated browser API binds the current app session; the assistant API binds the member through the signed callback and is exposed only to verified private direct turns. Group and unverified audiences fail closed. Cloudflare may carry only the normalized semantic request/response and must not receive the credential or choose a member. Provider catalog facts are untrusted external data: display only the normalized projection, never render provider HTML, and do not infer medical necessity, eligibility, booking, or a final price.
@@ -167,25 +406,21 @@ Existing product admission, delivery and runtime safety rules still apply.
 
 ## Runtime Security Posture
 
-- Website voice reservation and connection require the authenticated member,
-  same-origin mutation policy, active access, consent, and managed AI allowance.
-  Close remains available to that authenticated member after policy revocation.
-  Web derives member identity; the OIDC-bound Worker route and active container
-  invocation enforce the exact runtime attempt/generation and opaque call id.
-  Control commands cannot allocate or start a container. SDP is bounded in transit
-  and absent from job state, errors, and logs. Browser media carries no provider
-  key or runtime credential. Native normalized input still requires the signed
-  durable mailbox admission before ordinary backing work can run.
-- Public Live creation requires the platform-resolved native container and
-  its current registered invocation/spend authority. The bounded request permits only native client
-  delegation; browser events cannot append instructions, commentary, or start
-  another session. Attachment requires a signed resource reference bound to the
-  authenticated member and current attempt/generation, resolved through its exact
-  physical container. Raw provider ids and replaced owners are rejected. An existing
-  resource may attach during that exact owner's retirement or after allowance
-  revocation so native cancellation can close it; this cannot create a session.
-  Worker-owned credentials stay upstream, redirects are not followed, and neither
-  resource references nor private media payloads enter diagnostics.
+- Credentialed provider requests and uploads of private member data use the
+  destination authorized for that request. The hosted Worker refuses provider
+  redirects before returning a response to the runner. The Worker disables
+  automatic traces because platform spans can capture URL credentials and
+  email addresses before application redaction.
+- Web image optimization accepts shipped public assets only. Private preview
+  routes retain control of their authorization, expiry and cache headers.
+- Device callback warnings and operator alerts use known provider, source
+  and failure classifications. Alerts deduplicate on an opaque digest.
+  Malformed JSON bodies and database error details stay out of those diagnostics.
+
+- Browser live voice is retired: Web and Worker call admission and native media
+  attachment are removed. Public Live creation and attachment are denied by the
+  OpenAI egress policy. Historical voice data remains private under its existing
+  owners; no provider credentials or active call authority survive in a browser.
 - The database-health cron is a platform operation, not runner provider egress.
   Its PlanetScale service-token id/token, Linq token, and two operator chat ids
   are required Worker-only secrets and must never enter runner env, URLs, logs,
@@ -215,10 +450,10 @@ Existing product admission, delivery and runtime safety rules still apply.
   an unresolved secondary may still allow the healthy primary operation.
   Primary chat or line health does not erase an otherwise unambiguous identity,
   so a healthy distinct secondary may still enter while the primary is
-  suppressed. It otherwise uses Linq's no-`from` auto-selection endpoint
-  separately for each direct chat so a line that becomes flagged after
-  preflight can fail over; no model, runner, request, or stored state can select
-  another recipient.
+  suppressed. Each page is sent into its configured direct chat, so it leaves
+  from the line preflight just checked. Linq's recipient-only route picks its
+  own chat and line, which can differ from the one preflight approved. No
+  model, runner, request, or stored state can select another recipient.
 - Runtime trust boundaries exist for local loopback daemons, hosted web, Cloudflare-hosted execution, provider ingress, billing, device sync, and assistant runtime state. `ARCHITECTURE.md`, this file, and the relevant app/package docs must change together when those boundaries change.
 - Hosted core assistant inference uses OpenAI. Cloudflare owns the real API key
   and gives the runner only SDK credential placeholders. Platform container
@@ -384,7 +619,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   match the participant; group conversations do not compare uploader and
   requester. Missing conversation identity and future messages grant no historical
   authority. Retired text grants no authority; unexpired attachment identity may
-  remain available after the separate 14-day text-retirement deadline. Live steering freezes new accepted
+  remain available after the separate 30-day text-retirement deadline. Live steering freezes new accepted
   input before forwarding it. Never refresh existing frozen attachment keys
   from model-writable files. Historical image/video references grant only bounded attachment discovery and
   selected media access, never current-input authority for other tools or delivery.
@@ -411,7 +646,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   inbox-retention owner expires unprotected bytes; explicit canonical event raw
   references keep their separately authorized lifecycle. Media-bearing input
   records survive residue pruning through their image/video window, while message
-  text, transcripts, derived evidence, and quoted content retain 14-day cleanup.
+  text, transcripts, derived evidence, and quoted content retain 30-day cleanup.
   Late projection updates cannot restore retired text. Discovery returns only
   dated media identity, at most 20 entries per page; selected image reads verify
   frozen size and SHA-256 through the existing image resolver. Metadata listing
@@ -681,6 +916,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   completing the event.
 - Automatic meal-photo capture must remain explicit opt-in. The iOS companion is the only client that classifies photos locally and may upload only locally re-encoded JPEGs selected after opt-in; it must not send historical-library contents or original photo metadata. Enrollment uses a foreground first-party native session and requires both historical launch grants, so absent or partial consent remains fail-closed while a later document revision cannot strand an existing member on the iOS surface with no current-document consent UI. The extension may persist only the dedicated renewable meal-photo bearer and idempotency secret in its shared keychain. The foreground iOS app keeps only the schema-v2 authority revision and pending-mutation marker in app-private durable `UserDefaults`. Neither value contains account, photo, or health data, and no extension owns them. Before every schema-v2 identity enrollment or revocation request, iOS durably allocates a larger positive signed-32-bit revision. Web stores that high-water mark on the sole member-and-installation enrollment row; revocation upserts a credential-free tombstone, lower or same conflicting revisions fail closed, and only an exact replay of the current disabled revision is idempotent. Schema-v1 identity mutations remain compatible only at revision zero and cannot cross a positive fence. Every completed revision-zero revocation advances the same row's ID as its generation, so pre-revocation crypto preparation cannot be retried into restored authority. A schema-v2 enrollment response remains credential-only but its bearer is prepared, not upload authority: the foreground iOS app must save it durably before bodyless scoped activation and may enable capture only after activation succeeds. Prepared uploads fail authorization, and a lost response cannot leave usable authority. Scoped activation and self-revocation both reread the exact token under the member lock; activation also locks any active sponsorship membership/group rows before consent and access checks. Family billing locks its owner and active roster members in stable order before changing those access rows, so deleting or access loss first blocks activation, while activating first still permits the following deletion or access loss to become authoritative without a cross-owner deadlock. Web stores the bearer and installation UUID only as SHA-256 hashes, encrypts the idempotency secret with member- and row-bound AAD, requires complete credential state for prepared and active rows, accepts the scoped bearer only for activation, upload, or self-revocation, rejects every JPEG application/comment segment, and rechecks each upload before commit. That final check uses the same hosted-member then active-sponsorship lock order before rereading the active enrollment, active access, and historical launch consent. Each staging attempt owns a distinct per-user object; cleanup must reconcile the mailbox claim before deleting after an ambiguous append and must derive the object path without depending on an access-controlled encryption-context lookup. The server association with an installation UUID is not hardware attestation; without App Attest or proof-of-possession, the upload token remains a bearer credential and must not be described as hardware-bound. Raw JPEGs must never enter Postgres, Temporal payloads, hosted mailbox payloads, logs, fixtures, or diagnostics. Cloudflare may hold them only as ingress-encrypted, per-user private R2 objects until post-checkpoint deletion or the lifecycle backstop makes them eligible for asynchronous deletion at 31 days, one day beyond mailbox recovery retention; that age is not a guaranteed physical-deletion deadline.
 - Explicit foreground submission is independent of automatic-capture authority. It uses only Apple's system camera or picker, accepts at most ten selections, sanitizes each image on the phone, retains unsent bytes only in memory, and sends nothing until the member taps Send to Murph. The identity-authenticated manual route accepts one strict JPEG with a UUID retry key, derives a member-bound capture digest, and before mailbox commit locks the hosted member plus active sponsorship rows and rechecks the authenticated first-party session snapshot and canonical member binding, active access, historical launch consent, and exact raw direct-routing state used to build the private envelope. Route and verified-email projection and provider-capable mailbox crypto preparation stay outside the database transaction. Preparation also reads an exact existing dedupe wake into the same request-scoped root cache, so a duplicate encrypted under a decrypt-only retained root is locally readable after the mailbox lock; ambiguous cleanup prewarms its exact claim before the same provider-disabled reconciliation. Only raw owner records, crypto-root identity, local encryption or decryption, and metadata append remain inside either short transaction. It never creates an enrollment, persists a manual queue, enumerates the library, or accepts original metadata. Manual and automatic uploads share one private staging, mailbox, wake, ambiguous-cleanup, and object-lifecycle owner. Raw JPEGs must never enter Postgres, Temporal payloads, hosted mailbox payloads, logs, fixtures, or diagnostics. Cloudflare may hold them only as ingress-encrypted, per-user private R2 objects until post-checkpoint deletion or the lifecycle backstop makes them eligible for asynchronous deletion at 31 days, one day beyond mailbox recovery retention; that age is not a guaranteed physical-deletion deadline.
+- A lab file sent from Medical Records shares the manual meal photo foreground authority, UUID retry key, encrypted per-user staging and locked mailbox owner. Web types the bytes itself (PDF, JPEG or PNG, at most 4 MiB) and appends only metadata to a `conversation.message` wake on the member's direct route: staging key, SHA-256, size, type, route and, on a Linq route, the member's contact lookup key that keys their texted conversation. The runner verifies size, hash and type before copying the bytes into the member's inbox capture as an ordinary attachment; a mismatch leaves the attachment unavailable. Staging is not deleted after import and becomes eligible for deletion through the 31-day lifecycle backstop. File bytes must never enter Postgres, Temporal payloads, hosted mailbox payloads, logs, fixtures, or diagnostics.
 - Full Photos-library permission remains the automatic-capture opt-in boundary; manual use of Apple's system picker is an explicit per-selection boundary and must not request that permission. A successful capture automatically ensures the private 9pm closeout without another consent flag. Enrollment and either upload path require an existing active private iMessage or Telegram thread or a verified email target; this is a deliverability precondition, not another automation opt-in. Web resolves the member-bound, access-checked direct route, reads the verified email only as a chat-route fallback, and carries the private target only in the encrypted mailbox envelope and member vault where ordinary automation delivery requires it. Before a direct email occurrence reaches the provider, the runner must use its existing signed, write-fenced Web-control boundary to replace the saved target with the bound member's current access-checked verified address; a missing or revoked address fails closed. The closeout may remove only a canonical meal whose external reference proves meal-photo capture, and only after the agent has inspected the photo and persisted any supported structure. The canonical mutation verifies current image and manifest receipts before replacing the JPEG with a non-image privacy tombstone.
 - Weekly game photos are user content shared only between a game's players. Web seals each upload (JPEG or HEIC, at most 4 MiB, content-addressed under the uploader) under the uploader's control-domain root with the `hosted-member-private-field` lane, scope `weekly-game`, and AAD bound to its media key, before any network call and outside database transactions. The Worker's member-bound, Vercel-OIDC `game-media` routes store only that secure-box envelope in R2 under `hosted-game-media/objects/{storageNamespaceId}/`, refuse any body that is not a weekly-game envelope, and never see plaintext or a key; players need no hosted workspace. Reads authorize by the game's unlock rule in Web before fetching, open the envelope there, and respond `private, no-store`. Photos have no lifecycle expiry; account deletion clears the uploader's prefix. Photo bytes never enter Postgres, logs, Temporal or mailbox payloads, fixtures, or diagnostics.
 - Prefer least-privilege defaults and explicit validation at system boundaries.
@@ -695,10 +931,10 @@ Existing product admission, delivery and runtime safety rules still apply.
 - Better Auth is private behind explicit browser/native routes; do not expose its catch-all handler or default account-linking/deletion endpoints. The closed encrypted adapter authenticates all fields before reads, count, mutation or one-use consumption, including transaction callbacks and bulk operations. Canonical member/contact writes and OTP consumption/session issuance share one short transaction; known wrong-code failures commit attempt budgets and failures after proof roll back all writes.  SMS reserves at most three checks in the encrypted challenge before calling Twilio Verify outside locks. Provider approval persists only as a keyed code/generation digest; final completion revalidates exact generation and expiry, and consumes the challenge atomically. The approved digest permits a same-code retry after canonical rollback, but never after expiry, resend or successful consumption. Ambiguous provider approval fails closed. Delivery and KMS calls occur outside locks. Browser and native transports reject mixed ambient/bearer authority. Invalid replacement credentials never fall back; old browser cookies are anonymous and old native JWTs receive an upgrade response. Issuance can pause without disabling current session read, renewal or logout. The hourly owner drains expired auth rows in bounded indexed batches, and member deletion cascades member-bound auth records. Retirement deployment requires all continuity and protected-account gates in `docs/hosted-auth-migration.md`.
 - The only fixed sign-in code is the app-store review account: exactly `HOSTED_AUTH_REVIEW_EMAIL` accepts the six-digit `HOSTED_AUTH_REVIEW_CODE` from production secrets and is sent no email. It goes through the ordinary hashed OTP store, expiry, attempt and rate limits, and unset or malformed configuration disables it. While it is enabled, the companion's initial-onboarding projection also exempts only the member whose verified email matches from messaging setup, since reviewers have no phone or Telegram to link. Keep that account free of real member data.
 - Credential changes require a current first-party session, proof of the new contact, and approval of the exact member/session/method/old identity/new identity/operation. Consume contact proof, approval, canonical contact/routing updates, encrypted login projection changes and any session revocation in one database-only transaction. Adding a method preserves sessions; replacement/removal revokes other first-party sessions. Never remove the last usable sign-in or transfer another member's verified or pending contact. Browser Telegram uses verified numeric identity and a session-bound, one-use nonce purpose distinct from login. The explicitly approved unmodified native SDK path instead requires a five-minute member/session-bound pending start, verified issuer/audience/signature/expiry, a two-minute issued-at window, and an atomic globally unique consumed-token hash. Registered HTTPS app callbacks and SDK PKCE own delivery; this does not claim signed nonce equivalence. No raw provider token is retained. See `docs/hosted-auth-migration.md` for the native boundary. Canonical channel changes enqueue the existing durable mailbox wake atomically, with signaling outside the transaction.
-- Approval passkeys are scoped to sensitive actions, not primary sign-in. Store at most eight credential IDs, COSE public keys and signature counters in the encrypted member-bound approval aggregate; never persist private keys or browser assertion payloads. Require WebAuthn user verification, the canonical RP/origin and the complete action challenge. Enrollment requires the existing approved factor at both options and registration, with a five-minute member/session/action-bound challenge; an authenticated primary session alone cannot replace established protection. A first-party account with no established approval protection may enroll its first factor within five minutes of primary authentication; silent exchange and renewal do not satisfy this exception. Initial enrollment rechecks absent credential state and current session at commit. Prepare provider verification and encryption outside transactions, then recheck the original session authenticator and exact credential ciphertext under member-before-session locks. Commit credential changes, counter advancement and one-use action acceptance together. Member suspension or deletion fails closed and canonical deletion cascades credentials. Failed or corrupt passkey verification never falls back to another factor. Previously protected accounts must have usable first-party approval or recovery before retirement removes the legacy verifier. The enrollment switch remains disabled until all reachable readers enforce that ownership; see `docs/hosted-auth-migration.md` for activation and rollback floors.
-- Approval recovery requires a previously saved random 32-byte key and first-party primary proof within five minutes. A current Murph passkey must authorize key generation; store only its SHA-256 digest in a separately member/field-bound encrypted column on the existing approval aggregate. Return plaintext once and never place it in URLs, browser persistence, logs or notifications. Redeem through a five-minute member/session/key-generation-bound challenge and new user-verified WebAuthn registration. Atomically replace all previous credentials, consume the key/challenge, revoke other first-party sessions. Keep the authorizing browser. Rotation and recovery must compare current credential state under locks, and provider/KMS calls remain outside transactions. An existing primary session, OTP alone, or lost approval factor cannot provision independent recovery. Unresolved protected accounts block vendor retirement; there is no support override based only on a contact channel.
+- Approval passkeys are scoped to sensitive actions, not primary sign-in. Store at most eight credential IDs, COSE public keys and signature counters in the encrypted member-bound approval aggregate; never persist private keys or browser assertion payloads. Require WebAuthn user verification, the canonical RP/origin and the complete action challenge. Adding another passkey requires the existing approved factor at both options and registration, with a five-minute member/session/action-bound challenge. A first-party account with no established approval protection may enroll its first factor within five minutes of primary authentication by phone or Telegram; an email code, silent exchange and renewal do not satisfy this exception. Initial enrollment rechecks the eligible credential state and current session at commit, including the RSA-only exception below. Prepare provider verification and encryption outside transactions, then recheck the original session authenticator and exact credential ciphertext under member-before-session locks. Commit credential changes, counter advancement and one-use action acceptance together. Member suspension or deletion fails closed and canonical deletion cascades credentials. Failed or corrupt passkey verification never falls back to another factor. Previously protected accounts must have usable first-party approval or recovery before retirement removes the legacy verifier. The enrollment switch remains disabled until all reachable readers enforce that ownership; see `docs/hosted-auth-migration.md` for activation and rollback floors.
+- Approval recovery requires a previously saved random 32-byte key and a first-party phone or Telegram sign-in within five minutes. A current Murph passkey must authorize key generation; store only its SHA-256 digest in a separately member/field-bound encrypted column on the existing approval aggregate. Return plaintext once and never place it in URLs, browser persistence, logs or notifications. Redeem through a five-minute member/session/key-generation-bound challenge and new user-verified WebAuthn registration. Atomically replace all previous credentials, consume the key/challenge, revoke other first-party sessions. Keep the authorizing browser. Rotation and recovery must compare current credential state under locks, and provider/KMS calls remain outside transactions. An existing primary session, OTP alone, or lost approval factor cannot provision independent recovery. Unresolved protected accounts block vendor retirement; there is no support override based only on a contact channel.
 
-- Initial approval enrollment is an explicit security tradeoff: an already-bound canonical verified first-party sign-in, proved within five minutes, may establish the first Murph passkey without a previously established approval factor. Require a current first-party session with non-future primary proof, an already-adopted encrypted login projection matching canonical verified methods, and strictly absent approval aggregate. Any approval aggregate (including corrupt/empty state) excludes this policy; no failed assertion or client report may enable it. Bound reauthentication selects only the current member's existing verified method, rechecks the original session and canonical projection under locks, and cannot import, link, create, merge, or mint login authority from registration. The registration challenge binds member, session, primary proof and canonical generation; require canonical RP/origin and WebAuthn user verification. Prepare the bounded twenty-session set and crypto outside locks, then atomically recheck eligibility/freshness/exact state, consume the challenge with absent-state CAS, revoke other sessions and stamp the existing credential-change fence. Preserve the authorizing browser. Both existing issuance/enrollment switches gate options and commit. Registration never approves an action: obtain a new exact-action/session challenge and native assertion through the existing decision owner. This consciously accepts compromise risk of the bound email, phone or Telegram account rather than preserving old-factor equivalence. No saved key, routing contact, link possession, old cookie, silent exchange or session renewal supplies enrollment authority. See `docs/hosted-auth-migration.md` for the required pre-retirement canonical-login inventory and rollback floor.
+- Initial approval enrollment is an explicit security tradeoff: an already-bound canonical verified first-party phone or Telegram sign-in, proved within five minutes, may establish the first Murph passkey without a previously established approval factor. An email-code sign-in never qualifies, because the assistant can read a connected inbox; saved-key recovery has the same rule. Each session issuer (OTP commit for email and phone, the verified-session issuer for Telegram, including bound reauthentication) records the proving factor in the issuing transaction as a reserved encrypted verification record keyed to the session id and expiring ten minutes after the proof. It is not a session field because older Web parses session records with a closed schema and opens every session of a member at sign-in, so a new field would lock members out after a revert. A missing, expired or unrecognized record (older sessions, older builds) is ineligible; there is no backfill. Require a current first-party session with non-future primary proof, an already-adopted encrypted login projection matching canonical verified methods, and either an absent approval row or a nonempty row containing only valid retired RSA keys with no saved recovery key. An RSA-only account with a saved key must use independent recovery. An empty or unreadable row, or any corrupt or unrecognized credential, blocks both paths. Before RSA retirement, confirm that no RSA-only account depends solely on email for sign-in. A failed assertion or client report cannot establish replacement eligibility. Bound reauthentication selects only the current member's existing verified method, rechecks the original session and canonical projection under locks, and cannot import, link, create, merge, or mint login authority from registration. The registration challenge binds member, session, primary proof and canonical generation; require canonical RP/origin and WebAuthn user verification. Prepare the bounded twenty-session set and crypto outside locks, then atomically recheck eligibility/freshness/exact state, consume the challenge against the original ciphertext or row absence and recheck absence of a saved recovery key, revoke other sessions and stamp the existing credential-change fence. Preserve the authorizing browser. Both existing issuance/enrollment switches gate options and commit. Registration never approves an action: obtain a new exact-action/session challenge and native assertion through the existing decision owner. This consciously accepts compromise risk of the bound phone or Telegram account rather than preserving old-factor equivalence. No saved key, routing contact, link possession, old cookie, silent exchange or session renewal supplies enrollment authority. See `docs/hosted-auth-migration.md` for the required pre-retirement canonical-login inventory and rollback floor.
 - A Vercel `Ready` status and the aliases reported on a deployment are candidate
   evidence, not production-routing authority. The protected postdeploy gate must
   resolve the event's exact HTTPS deployment, require its configured project,
@@ -714,9 +950,21 @@ Existing product admission, delivery and runtime safety rules still apply.
   an older workflow that lacks the complete-domain proof.
 - The Linq production-canary reset is an internal fixed-target mutation, not a
   general test-account API. Vercel alone configures the one normalized Photon
-  sender and a dedicated reset bearer; the request accepts no path, query, or
-  body selector. Authentication uses constant-time comparison before input
-  inspection. The admission owner takes its existing version-independent
+  sender; the request accepts no path, query, or body selector. The shared
+  reset/outcome verifier authenticates before input inspection with GitHub
+  Actions RS256 OIDC and cached issuer JWKS. It pins issuer
+  `https://token.actions.githubusercontent.com`, audience
+  `https://www.withmurph.ai/linq-production-canary`, owner `cobuildwithus`,
+  repository `cobuildwithus/murph`, workflow
+  `cobuildwithus/murph/.github/workflows/linq-production-canary.yml@refs/heads/main`,
+  ref `refs/heads/main`, and events `schedule` or `workflow_dispatch`.
+  It requires `iat`, `nbf`, `exp`, and a nonempty `jti`; clock tolerance is five
+  seconds, but expiry is strict. Only reset POST consumes an issuer-namespaced
+  SHA-256 hash of `jti` through `PrismaHostedWebInternalRequestNonceStore`,
+  expiring at token `exp`. The fixed service identity keeps that replay record
+  independent of canary-account deletion. Status GET never consumes a nonce.
+  There is no static bearer path; the rollout secret was removed 2026-11-17.
+  The admission owner takes its existing version-independent
   contact lock, derives event ids only from that contact's key-rotation-aware
   budget rows, and asks the delivery-ledger owner to remove only compare-and-
   delete-proven `attempted` instant-first-turn claims with no provider,
@@ -726,7 +974,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   response contains booleans and counts only, and no production log or CI
   artifact may contain either phone number, credentials, message text, chat or
   message ids, or provider responses.
-- The companion Linq canary outcome GET reuses that same bearer and fixed
+- The companion Linq canary outcome GET reuses that same verifier and fixed
   server-configured identity, authenticates before inspecting input, and accepts
   no query or body selectors. Before and after the read it requires active member
   access and the existing iMessage runtime access decision, including denial of
@@ -771,7 +1019,36 @@ Existing product admission, delivery and runtime safety rules still apply.
 - First-party login resolves canonical contact ownership before member creation and compares that exact snapshot under contact/member locks before committing. A contact claimed by another member or a disagreement among phone, verified email, Linq handle or Telegram owners fails closed; there is no automatic member transfer or scaffold deletion. Retryable product completion cannot rebind credentials. App Review operations may activate an existing, verified first-party account through canonical product owners; they may not create credentials, return fixed codes or bypass contact proof.
 
 - Rebuildable inbox-derived artifacts can still contain sensitive health data and must be treated as high-sensitivity runtime material. Never persist provider secrets alongside those artifacts.
-- Hosted clinical-record retrieval is a web-owned credential and provider-egress boundary. Web alone stores encrypted FHIR access tokens, resolves the provider base URL, follows same-base pagination, and returns bounded FHIR pages and ticket-authorized document bytes through signed, active-write-fenced runtime callbacks. The system mailbox and Temporal signal contain only `{runId, generation}`; runtime descriptors contain only opaque ids and hashes. Never put tokens, raw patient ids, raw FHIR base/page URLs, authorization headers, raw page bodies, or clinical values in Postgres, Temporal state, assistant session state, model prompts, diagnostics, or logs. `@murphai/vault-usecases/clinical-records` may atomically stage only the already-bounded sanitized pages in private `.runtime/operations/clinical-records/**` state so the encrypted hosted workspace can resume after foreground preemption; that non-canonical checkpoint is portable, schema- and run-bound, and removed on terminal completion or rejection. Full semantic validation still precedes final raw-page/manifest persistence. Web current-run authority is rechecked immediately before the raw batch and again before canonical mutation. Repeat authorization keeps the same member/provider source and encrypted patient binding, with at most eight authorization runs per source and twenty sources per member. Temporary patient context and access tokens are erased at terminal completion or disconnect; the binding remains encrypted with existing member/connection/epoch AAD. Acquisition and callback persistence recheck live consent under the shared member lock, and callback persistence rechecks suspension. Withdrawal schedules clinical cleanup before the runtime stop barrier; cleanup skips a renewed grant. A terminal `authorization-required` response clears access and keeps `needs_reauth`; a same-generation runtime may finalize saved counts without reactivating it.
+- Daily clinical change proof crosses the signed, active-write-fenced callback
+  as a run pointer and a policy result. Receipt entries and review generation
+  belong to the private runtime. The notification reader checks the originating run, credential
+  epoch, product access, health consent, named approvals, preference revision,
+  and the verified participant, assigned line and direct thread frozen at
+  admission. The route fingerprint includes the named approval notice versions.
+  The production sweep authenticates to the configured Worker using Vercel OIDC
+  over HTTPS and verifies the fresh nonce, promoted image evidence and port
+  revision. The member lock fences admission. The private outbox requires explicit
+  clinical authorization for its key and frozen private thread at preflight
+  and provider entry. The manually deployed port must forward this decision.
+  Linq may select iMessage, RCS or SMS. The member setting defaults to detail.
+  The private turn reads the run’s receipt and each outgoing bubble requires
+  current authority for that same verified thread.
+  A detail turn has the same shell and network reach as any scheduled turn,
+  bounded by the Worker’s existing messaging-operation check. The clinical
+  per-bubble checks cover the reply path only.
+  Admission attests the promoted release at that moment, and dispatch accepts that the instance serving a later bubble has no separate revision check.
+  Signed provider receipts can echo sent text, including clinical replies, through
+  Web memory. Web verifies and reduces each receipt to operational metadata
+  before persistence, logging, tracing or handoff. Ordinary diagnostics retain
+  sanitized provider wording. The clinical template suppresses both receipt
+  reasons before the event, line, delivery or alert is written. Web accepts receipts
+  with an unknown owner and clears both reasons when a pending clinical dispatch
+  could own the receipt (same chat, or any chat if the chat ID is absent). Web terminal retry excludes
+  the clinical delivery template before fetching provider content. A definite
+  terminal failure consumes an attempted occurrence. Private staging alone
+  leaves coverage open.
+
+- Hosted clinical-record retrieval is a web-owned credential and provider-egress boundary. Web alone stores encrypted FHIR access tokens, resolves the provider base URL, follows same-base pagination, and returns bounded FHIR pages and ticket-authorized document bytes through signed, active-write-fenced runtime callbacks. The system mailbox and Temporal signal contain only `{runId, generation}`; runtime descriptors contain only opaque ids and hashes. Never put tokens, raw patient ids, raw FHIR base/page URLs, authorization headers, raw page bodies, or clinical values in Postgres, Temporal state, assistant session state, model prompts, diagnostics, or logs. `@murphai/vault-usecases/clinical-records` may atomically stage only the already-bounded sanitized pages in private `.runtime/operations/clinical-records/**` state so the encrypted hosted workspace can resume after foreground preemption; that non-canonical checkpoint is portable, schema- and run-bound, and removed on terminal completion or rejection. Full semantic validation still precedes final raw-page/manifest persistence. Web current-run authority is rechecked immediately before the raw batch and again before canonical mutation. Repeat authorization keeps the same member/provider source and encrypted patient binding, with at most twenty counted sources per member. Replacement checks the same patient binding and credential epoch under the member lock. Descriptor reads require active clinical transport access, and a signed, fenced read for an inactive member can only close its current run. Temporary patient context and access tokens are erased at terminal completion or disconnect; the binding remains encrypted with existing member/connection/epoch AAD. Acquisition and callback persistence recheck live consent under the shared member lock, and callback persistence rechecks suspension. Withdrawal schedules clinical cleanup before the runtime stop barrier; cleanup skips a renewed grant. A terminal `authorization-required` response clears access and keeps `needs_reauth`; a same-generation runtime may finalize saved counts without reactivating it.
 - Clinical document reads accept an encrypted, run/generation-bound ticket,
   never a caller URL. Web derives it from an exact patient-bound source page and
   parent revision/attachment slot, and rechecks the frozen query, current grant,
@@ -794,6 +1071,22 @@ Existing product admission, delivery and runtime safety rules still apply.
   query fingerprint; a cursor or claim from another scope or slice fails before
   provider egress.
 - `vault-cli route estimate` is an env-gated external egress surface backed by `MAPBOX_ACCESS_TOKEN`. Keep the token in env only, treat any Mapbox geocoding or Search Box lookup as temporary/non-persistent, do not persist route inputs or outputs in Murph state, and only return route geometry when the caller explicitly asks for it. Hosted execution may expose that same CLI path only when the Worker secret is intentionally configured for Cloudflare's runner egress intercept; the raw token must not be copied into the hosted runtime env.
+- Clinical processor grants use one app-only consent scope per named processor. The notice version must match the registry exactly. Keep these scopes outside generic legal acceptance and launch consent. Web checks replacement-profile starts and locked persistence, and reads the persisted profile during daily admission and page/document transport. Every named company must have a current grant before the next protected read. OpenAI alone requires individual approval. The approval screen lists xAI for X search, Google for video questions, ElevenLabs for voice messages and Mapbox for places and directions together as member-directed services. Hosting and delivery are service providers. Scheduled detail turns retain the ordinary helper permissions. Each outbound message requires separate authority for the frozen private recipient. The runner regression test checks fixed hosts and model selection against that table. Previously imported data remains available to vault-capable turns after withdrawal.
+- Native Clinical Records binds the member, native session and SMART state in the app completion proof. The callback reads only the stored return target. The stateless bridge forwards the validated state and bounded code or error. Both approval and denial verify the proof before consuming state. Native persistence rechecks the credential, session, product admission, consent and consumed authorization under the member lock. Search text stays in POST bodies.
+- Clinical record text preferences belong to the member. Web rechecks the native
+  session under the member lock. Enabling daily reviews requires product access
+  and current launch consent. A lapsed member can opt out. The revisioned mode
+  owns text authorization. OpenAI approval remains an independent grant.
+  Withdrawing health consent
+  resets that setting and advances its revision in the grant transaction, even
+  from an older Web writer. Reconsent does not enable texts.
+- Web authenticates each Epic token request with the registration bound to the
+  stored client ID and environment. A signed registration requires a matching
+  RSA private key in the Web secret store and public key in its environment’s
+  published set. It sends a fresh RS384 assertion scoped to the pinned token
+  endpoint. Unknown or ambiguous registrations and unavailable signers fail
+  closed. Keep sandbox and production material separate. Only public RSA
+  verification fields may be served at `/.well-known/epic/*.jwks.json`.
 - Hosted Clinical Records keeps Epic SMART client configuration, OAuth state,
   PKCE verifiers, encrypted patient binding/context and access tokens in `apps/web`.
   Patient/token/verifier/cursor ciphertext uses purpose-specific hosted crypto
@@ -804,7 +1097,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   lease-generation, and workspace-version fence.
 - Web may retain a bounded exception to request-lifetime plaintext root keys:
   the crypto owner caches only successfully unwrapped ingress roots, at most
-  128 entries for a fixed, non-sliding five minutes from admission. This trades up
+  128 entries for a fixed, non-sliding 30 minutes from admission. This trades up
   to 4 KiB of longer-lived process-owned root material for fewer KMS round trips;
   compromise of that Web process can expose those retained keys even after the
   originating request ends. Entries contain independent key copies, an exact
@@ -820,7 +1113,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   This cache is local to a Web process, not the separate hosted runtime, and
   does not change durable message encryption. KMS IAM/policy changes or key
   disablement do **not** instantly invalidate already-unwrapped cached bytes:
-  an otherwise valid entry can avoid KMS for the remaining five-minute lifetime.
+  an otherwise valid entry can avoid KMS for the remaining 30-minute lifetime.
   Urgent response must also stop/recycle affected Web processes and apply current
   database authority
   changes; it must not assume a provider-only change erases resident keys.
@@ -843,17 +1136,15 @@ Existing product admission, delivery and runtime safety rules still apply.
   complete-preload validation must require all three authority/public/private
   payloads, reject required-active-ID collisions, require the intended
   `verify_only` / `disabled` / `decrypt_only` statuses under explicit proposed
-  IDs, reject duplicate normalized IDs, and match the Cloudflare public/private
-  P-256 coordinates by key id. Web public entries and public JWKs must use
-  closed raw schemas so sibling private material or another ignored field cannot
+  IDs, reject duplicate normalized IDs, and match Cloudflare recipients by
+  key ID, algorithm and public material (ML-KEM-768 public bytes). Web public entries and public JWKs must use closed raw schemas so sibling private material or another ignored field cannot
   enter Vercel. All three ring strings must reject duplicate JSON object members
   before the first ordinary parse, so discarded earlier members cannot remain
   in provider-bound text. Before provider mutation, the complete-only command
-  must import the exact proposed authority PEM as a P-256 ECDSA verification
-  key and prove the exact Cloudflare public/private JWKs by wrapping and
-  unwrapping an ephemeral challenge;
-  errors may name fields but must never reproduce values. Proposed IDs are
-  non-secret one-shot operator validation metadata, not provider runtime
+  must import the exact proposed authority verification key and prove the
+  Cloudflare public/private JWKs by wrapping and unwrapping an ephemeral
+  challenge with each pair. Validation errors may name fields but must never
+  reproduce values. Proposed IDs are non-secret one-shot operator validation metadata, not provider runtime
   configuration. Record the current
   ready Web deployment, deploy Web first, and prove the unchanged active Web
   crypto context before changing the Worker; a build success is not runtime
@@ -891,8 +1182,9 @@ Existing product admission, delivery and runtime safety rules still apply.
   server-rendered join flow instead of granting Starter. A client-supplied
   invite code or authentication proof is never independent enrollment
   authority.
-- Cloudflare-hosted reply aliases are private signed routing capabilities, not SMTP sender-identity proof. Hosted email ingress may accept the current per-user signed reply alias after the web-owned callback resolves its alias key to an active member, and it must do that before persisting the raw `.eml` or dispatching hosted execution; leaked aliases must not route to another member or be described as verified email ownership. Web is allowed to derive and display the same deterministic per-member alias as Cloudflare because web owns member routing state; verified-email sync should persist the alias lookup key before settings presents the alias as reachable. Treat hosted email signing-secret rotation as a compatibility event because deterministic displayed aliases and stored lookup keys are derived from that secret. Direct mail to the fixed public sender address must remain fail-closed unless a trusted runtime seam supplies a provider-authenticated sender verdict with aligned SPF, DKIM, or DMARC proof, then resolves only through a synced verified-owner index that stores secret-derived sender hashes instead of raw verified emails. The direct-public path must require matching envelope and `From` sender values plus authenticated sender proof before lookup, public-sender misses or failed owner authorization should be accepted-and-dropped instead of bounced so the mailbox leaks less account state, new outbound mail should reuse one stable per-user reply alias instead of minting fresh per-thread route state, and any accepted reply-alias message must remain scoped to the alias owner. A same-member direct hosted email notification may use its frozen explicit target only as conversation-binding evidence; it is never final recipient authority. Every direct hosted email egress, including a serialized thread reply, must resolve that owner's current verified email immediately before provider entry and replace the target's entire `To`/`Cc` audience with only that address; group targets continue through group authority and fanout unchanged. The hosted worker must never treat envelope/header `From` fields or raw `Authentication-Results` / `ARC-*` headers as authentication proof.
+- Cloudflare-hosted reply aliases are private signed routing capabilities, not SMTP sender-identity proof. Hosted email ingress requires a passing DMARC result from Cloudflare’s first platform event `Authentication-Results` header, with authentication service id `mx.cloudflare.net`. The signed callback must carry that trusted verdict and matching single envelope/header sender. Sender admission accepts only one bare dot-atom mailbox or one display-name mailbox; comments, obsolete routes, address lists and ambiguous syntax fail closed rather than contributing candidate addresses. The production verifier and Web callback use the same parser for exact mailbox equality. For personal aliases, Web resolves both the current alias owner and the current verified sender owner and requires the same active member before persisting the raw `.eml` or dispatching hosted execution. Group aliases require the same sender proof before their existing verified membership and grant checks; leaked aliases must not route to another member or be described as verified email ownership. Web is allowed to derive and display the same deterministic per-member alias as Cloudflare because web owns member routing state; verified-email sync should persist the alias lookup key before settings presents the alias as reachable. Treat hosted email signing-secret rotation as a compatibility event because deterministic displayed aliases and stored lookup keys are derived from that secret. Direct mail to the fixed public sender address must remain fail-closed unless a trusted runtime seam supplies a provider-authenticated sender verdict with aligned SPF, DKIM, or DMARC proof, then resolves only through a synced verified-owner index that stores secret-derived sender hashes instead of raw verified emails. The direct-public path must require matching envelope and `From` sender values plus authenticated sender proof before lookup, public-sender misses or failed owner authorization should be accepted-and-dropped instead of bounced so the mailbox leaks less account state, new outbound mail should reuse one stable per-user reply alias instead of minting fresh per-thread route state, and any accepted reply-alias message must remain scoped to the alias owner. A same-member direct hosted email notification may use its frozen explicit target only as conversation-binding evidence; it is never final recipient authority. Every direct hosted email egress, including a serialized thread reply, must resolve that owner's current verified email immediately before provider entry and replace the target's entire `To`/`Cc` audience with only that address; group targets continue through group authority and fanout unchanged. The hosted worker must never treat envelope/header `From` fields, raw MIME `Authentication-Results`, later combined results, or `ARC-*` headers as authentication proof. The trusted first event header follows [Cloudflare’s documented authentication boundary](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/#authentication-results); missing, failed or malformed proof fails closed. Deploy Web enforcement before the Worker producer; older alias-only callbacks are denied during skew.
 - The canonical `mail@mail.withmurph.ai` address is an unauthenticated bootstrap hint, never a private assistant-input route. Cloudflare may read only a bounded header prefix to require one matching envelope/Header `From`, then must discard the original subject, body, attachments, threading metadata, and raw message before storage, mailbox append, model or tool execution, or runtime wake. Web may use that sender only as a blinded lookup candidate, take the global admission advisory lock without waiting, recheck current verified-email and active-member authority under the member lock, and send a fixed private continuation to the current verified inbox with the current signed personal alias in `Reply-To`. A global-lock collision is silently dropped so unauthenticated bursts cannot fill the shared database pool with lock waiters. Verified-email authentication must prepare the reply capability from the verified contact proof and current canonical owner, and atomically rotate it with the authoritative email update. Unknown, inactive, mismatched, limited, lock-colliding, or provider-failed outcomes remain non-diagnostic to the SMTP sender. The member's reply to that private continuation is the first assistant input; the original public message is never retroactively authorized.
+- Hosted onboarding invite status is a public continuation surface, not contact or account authority. Pending email targets and messaging/Telegram setup indicators are visible only to the matching authenticated member. Anonymous email invite holders enter their own email through existing first-party verification. Expired invites expose no invite contact hints or setup state and stop before private identity/routing projection.
 - An authenticated Web action that already resolves the member's current signed personal alias may put its prepared request directly into a `mailto:` for that alias. It must not route an intent-bearing body through the unauthenticated public bootstrap; only the signed-alias message may become the first assistant input.
 - `POST /api/device-sync/companion/admission` is the admission-only native
   account boundary. Its first-party bearer resolves the existing canonical hosted
@@ -936,6 +1228,12 @@ Existing product admission, delivery and runtime safety rules still apply.
   internal hosted lifecycle codes through this route or let a client retry the
   terminal support outcome in a loop.
 - Native iOS and Android device-sync routes under `/api/device-sync/companion/**` normally authenticate with a prefixed first-party session token in `Authorization: Bearer` (no cookie fallback, so no browser ambient authority or CSRF surface). The sign-in contract accepts only `platform: "ios" | "android"` when supplied. The Messages enrollment route follows the bearer rule, then mints a renewable Messages-only lifecycle credential and a 24-hour action bearer; only its revoke, renewal, and closed member-action routes accept those derived scopes. The one pre-login exception, `POST /api/device-sync/companion/auth-diagnostics`, accepts only an allowlisted, size-bounded failure envelope containing app-owned categories, an optional closed platform value that defaults to iOS for legacy clients, and an optional Murph-recognized auth machine code; unsupported provider codes become `null`. It accepts additional closed session-restore, session-refresh, backend-auth-rejection, and explicit-sign-out diagnostics with strictly formatted app/build/OS versions and an optional UUIDv4 generated once per client process. This UUID is not persisted or associated with a member or installation. It writes one structured hosted log (`eventCode: companion_auth_diagnostic`), using info for successful restoration and ordinary sign-out state and warning for failures, has no database or object-storage sink, and must never retain or log raw provider prose, email, phone, OTP, tokens, authorization headers, member/user ids, or health data. Treat its telemetry as spoofable rather than audit evidence; a bundled mobile secret is not an attestation boundary because it can be extracted and replayed. Production keeps this route hidden unless `MURPH_COMPANION_AUTH_DIAGNOSTICS_ENABLED=1`, and the production build must use explicit Vercel API credentials to prove the enabled WAF rule is the first active custom rule, matches only this exact path, and caps requests at 30 per minute per IP with a fixed window. The Junction SDK sign-in token authenticated routes mint is short-lived, returned exactly once, and must never be logged or persisted. Only a visible Android Connect Health Connect action or explicit hosted reconnect may send `connect` and run the account-ensure step, which must reuse the shared device-sync `upsertConnection` external-account identity discipline so SDK and Junction Link flows always share one `device_connection`; passive `resume`, omitted-intent reconciliation, foreground return, and data ingress may not ensure or reactivate a row. Source-scoped status accepts only a normalized Junction provider slug and filters both connected-source availability and durable receipt signals. A webhook receipt may store `sourceProviderSlug` only when the provider-owned parser identifies an actual data-bearing source; data-less historical completions, lifecycle events, and legacy rows keep it null and cannot satisfy a source-scoped read. A later canonical-import receipt may use the normalized source and resource bound to an exact encrypted dirty payload, but only when that same source/resource identity appears in the committed canonical importer result, the bounded exact receipt set is atomically persisted with machine-local job success, its checkpoint commits, and Web atomically records the receipt while deleting that same payload row. Zero-record, source-fenced, unrelated-resource, scheduled-child, and otherwise successful no-op jobs acknowledge work without creating freshness evidence. The junction client's API-key-prefix/environment validation is the sandbox/production separation authority, and the response surfaces the active environment.
+- `GET /api/device-sync/companion/contact-methods` is a bearer-only account
+  read available before billing or messaging setup. It projects only the
+  authenticated member's linked settings values and corresponding destinations.
+  Text exposes the member's masked number. Email exposes a contact link only
+  when the verified member has a personal reply address. Account identifiers
+  and verification timestamps stay server-side.
 - Initial onboarding follows the same bearer-only native boundary and accepts no
   member id from the client. The browser completion route instead requires the
   normal hosted app session plus same-origin/CSRF enforcement. Both routes
@@ -945,6 +1243,12 @@ Existing product admission, delivery and runtime safety rules still apply.
   contact-card download uses a five-minute signed handoff whose member and
   avatar are server-derived. Never log identity tokens, signed handoffs, or the
   resulting contact-card URL.
+- Native private You check-ins under `/api/game/v1/health` require games to be enabled. The Web reader checks active bearer and vault authority on
+  both sides of the replica read. Submission rechecks current authority under
+  the member lock. Only an owner-readable generation 21 or later replica admits
+  new writes. Bounded values enter the encrypted mailbox and canonical private
+  vault. Assessment projection admits only the versioned check-in fields.
+
 - The companion address-book route accepts only a 192 KiB closed projection of 1-1,000 canonical international phones with either one safe first-name token plus an optional last initial or two to four distinct safe labels joined by the explicit ` / ` alternative separator; sentence-shaped labels, more than four alternatives, and empty enabled projections fail closed. The iOS producer case-folds and sorts eligible labels, then keeps the first four and omits later labels from the advisory prefix. The alternative form preserves disagreement without inventing one full name or choosing a winner; its bounded prefix may be non-exhaustive. An empty contact list is valid only as an exact replay probe for an already-committed replacement and can never create or replace a projection. Replacement requires active access and both launch grants (`launch.legal` and `launch.health-data`) meeting the minimum accepted versions; authenticated status and self-deletion remain available without active billing so cleanup is not trapped. Web must immediately replace each phone with a member-scoped HMAC token derived through the dedicated non-exportable KMS MAC keyring, and Postgres must store only token/version plus a member-bound encrypted label. Do not reuse the web wrap key, app-session HMAC, existing global contact blind index, or any content-encryption key for these tokens. A database or ordinary-content-key compromise must not be enough to test phone candidates. This is not zero knowledge: live Web MAC authority and live group processing remain sensitive boundaries. Only an authorized live group route may consult the human group owner's enabled projection, through either `read_chat_participants` for a canonical current phone participant or an exact provider-authenticated Linq participant add/remove event for that routed group. The event consumer must first prove that the matching hosted identity lacks active Murph activation evidence, may retain the label only in the existing bounded encrypted one-shot route context, and must present it as weak context rather than participant-authored text. Participant label staging and projection replacement/deletion must share the owner-member lock; every non-replay replacement or deletion clears pending encrypted group-event buffers for that owner's routes before commit, so an unconsumed revoked label cannot reach the model without adding an ordinary-message lookup. The participant event transaction must also reject any changed-handle lookup key that belongs to the routed Linq account, even when the provider omits `is_me`. Before KMS or token lookup, each advisory read must confirm that the owner still exists, is unsuspended, and holds both launch grants meeting the minimum accepted versions. The read must not reapply personal or sponsored billing access to an already-enabled projection; the authorized live group route is its access boundary. The participant's durable activation result remains independent; a label for a registered participant must never replace or modify their Murph identity. Labels must never grant identity, membership, consent, route, delivery, invite, signup, or profile authority, and optional lookup failure must leave the truthful roster and ordinary message path unchanged. Provider-event ledger rows must retain no participant handle or label. Replacement/deletion must remain CAS/replay safe; the projection remains active until explicit stop, account deletion, or the companion's next foreground reconciliation after Contacts permission loss removes it, and account deletion must remove both owner tables. No-expiry projections may pin the prior readable MAC version indefinitely; routine retirement must wait for the indexed row count to reach zero. Emergency retirement must deploy both gates Off, retire and drain every old Web writer for at least the route's explicit maximum duration, disable the affected key, reset each complete affected projection through the locked delete-shaped lifecycle so status is truthfully Off and revision/CAS history remains, prove zero affected rows, deploy the new keyring before reopening replacement, require explicit re-sharing, and reopen advisory reads last.
 - The automatic authenticated Linq speaker-label read is a third presentation-only consumer of that same route-authorized address-book projection. Web must first resolve exact current room membership: one unsuspended member's authorized `profile-name.v0` snapshot wins; ambiguous or suspended matches stay unnamed; and only a canonical phone with zero matches or one unsuspended match without a profile name may reach the existing set-based owner-contact reader. The response may contain only the sender handle, bounded display name, explicit profile or unverified-contact provenance, and exact handles proven to have no name after every applicable authorized source was checked—never a member id or participant id. The runner keeps only an operation memo plus the bounded private 14-day-positive/six-hour-proven-negative file cache under `.runtime/operations/assistant/state/group-participant-display-names.json`; cache keys are opaque and route-scoped, and the cache is portable, rebuildable state inside the encrypted hosted workspace snapshot. A renamed or newly unauthorized presentation label may remain until its fixed TTL expires; corrupt, expired, or unreadable state is a miss. Neither the response nor either cache supplies identity, membership, consent, routing, matching, delivery, or effect authority. Only an exact accepted message reference plus trusted server derivation may authorize a participant-scoped effect.
 - A speaker-label result is cacheable only after its source is complete at the existing authority boundary. An active `profile-name.v0` grant with a null pending snapshot is unavailable, never evidence of profile absence or permission to fall through to an owner contact. The address-book reader checks at most 16 exact phones; only those submitted handles may receive contact labels or negative evidence, and batch overflow remains operation-local. This uses the existing next-operation recovery path and adds no invalidation or readiness state.
@@ -1123,24 +1427,36 @@ Existing product admission, delivery and runtime safety rules still apply.
   revocation, and every new handshake revalidates runtime authority. Normal
   Pulse or eligible Group signup
   owns personal recovery; existing paid and Family allowances remain authoritative.
-  Group image access additionally requires an active sponsorship authorization
-  or remaining credit on a fulfilled, paid purchase for that exact container.
+  Group image access additionally requires that the container owner has their
+  own paid plan or active Family sponsorship, an active sponsorship
+  authorization, or remaining credit on a fulfilled, paid purchase for that
+  exact container.
   House allowance and ops-granted credit alone never establish paid image access.
   See the [Starter usage owner](product-specs/starter-usage.md#text-entry-and-image-access)
   for billing authority, abuse email signals, and deployment ordering.
 - Hosted Linq first-contact admission is a web-owned OpenAI egress path for unknown first-contact candidates. Keep `HOSTED_ONBOARDING_LINQ_FIRST_CONTACT_ADMISSION_OPENAI_API_KEY` or the fallback `OPENAI_API_KEY` in web environment configuration only. The approved classifier input is bounded first-contact text plus sparse contact-kind/part-type metadata and a fixed `imessage`/`sms`/`rcs`/`unknown` service enum; do not add member ids, raw provider payloads, routing secrets, invite codes, mailbox bodies, transcripts, contact lookup keys, attachments, or prior conversation context. Do not persist classifier prompts, raw responses, model rationales, provider response bodies, or raw first-contact message text. The legacy nullable rejected-message-text column is retained only as an ignored deploy-skew compatibility column during the expand/contract rollout, and the migration scrubs existing values rather than dropping the column under old app code. Persist only the event-id keyed terminal allow/block decision with confidence/source so replay and concurrency observe the same admission result, and keep that decision write duplicate-safe by event id without relying on caught unique-constraint errors inside open transactions. An instant-start invite may retain that event id as single-owner provenance for the exact original inbound. Only the transaction whose unique phone-identity insert creates a genuinely new member may mint that authority; a loser retries before invite or accounting work, and an existing member without the exact token remains on the signup path. Activation requires the referenced decision to remain a model-source allow and revalidates the exact invite and event under the member and usage-credit beneficiary lock before appending the semantic-keyed starter grant. A different inbound cannot reuse that authority. Logs may include only sanitized confidence/source/failure metadata, safe bounded provider error code/type/message/request-id-presence, and event id suffixes. When admission enforcement is enabled, textless deterministic blocks, explicit classifier blocks, OpenAI refusal, content-filter outcomes, and first-contact budget exhaustion must be acknowledged as blocked without member creation, invite creation, reply send, read receipt, wake, or mailbox side effects. When enforcement is off, a genuinely unknown member on a provider-authenticated direct iMessage, SMS, or RCS from a configured E.164 phone prefix may use the classifier solely to qualify for instant start: only a persisted `allow` with `source=model` and exact same-line routing may enter the starter-usage path. That path creates no Stripe Customer or Subscription and cannot charge a saved payment method. Model blocks, deterministic fail-open decisions, classifier unavailability, budget exhaustion, groups, non-iMessage email handles, unsupported prefixes, unrelated existing members, conflicting billing history, and cross-line routing must retain the existing signup-link or ignored behavior and must never mint instant-start entitlement. Calling-code or phone-prefix filtering is abuse friction, not nationality, residence, carrier, or fraud attestation. The default is an explicitly reviewed launch-market list, and operators may replace it through `HOSTED_ONBOARDING_LINQ_INSTANT_START_PHONE_PREFIXES`; `+1` still includes the full NANP.
 - The Linq "on it" tapback is a second web-owned OpenAI egress path. After an
-  active member's direct iMessage wake has been handed off, Web may send that
-  one inbound's text (bounded to 1,000 characters) and up to two of its
-  provider-signed `https` image URLs to the OpenAI Decisions API, with no member
-  ids, routing data, prior conversation, or vault content. It runs only from the
-  after-response scheduler, never delays the webhook, wake, or reply, and fails
-  quiet on any error or the 3 second timeout. Persist only the per-chat burst
-  timestamps in `hosted_linq_ack_reaction` keyed by the chat lookup key; never
-  the message, the classifier answer, or the emoji. Diagnostics carry only the
-  outcome, kind, heavy flag, error name, and timings. It stays off unless
-  `HOSTED_LINQ_ACK_REACTIONS=on`; the key is `HOSTED_LINQ_ACK_REACTION_OPENAI_API_KEY` with the
-  `OPENAI_API_KEY` fallback, in web configuration only.
+  active member's direct iMessage wake has been handed off, or an accepted group
+  iMessage names Murph as a case-insensitive whole word, Web may send that one
+  inbound's text (bounded to 1,000 characters) and up to two of its provider-signed
+  `https` image URLs to the OpenAI Decisions API, with no member ids, routing
+  data, prior conversation, or vault content. Unnamed groups schedule no work.
+  Named groups first read the existing runtime access/usage owner in a bounded
+  after-response transaction; denial or error prevents classification and send.
+  This advisory check does not reserve usage or guarantee a reply. Durable input
+  admission and runtime usage authority remain unchanged.
+  Classification and send run only after response and never delay webhook, wake,
+  or reply. The existing four-second task budget includes the group read;
+  classification has a three-second timeout. Any failure stays quiet.
+  Persist only per-chat burst timestamps, the blinded target-message key, and
+  reaction in `hosted_linq_ack_reaction`; never persist message content or raw
+  classifier output. Diagnostics carry only outcome, kind, heavy flag, error
+  name, and timings. Direct and group chats share ordinary burst suppression
+  and the five-minute live-conversation rule for quick requests. Typing coverage,
+  progress suppression, and runtime reaction lookup remain direct-only.
+  It stays off unless `HOSTED_LINQ_ACK_REACTIONS=on`; the key is
+  `HOSTED_LINQ_ACK_REACTION_OPENAI_API_KEY` with the `OPENAI_API_KEY` fallback,
+  in Web configuration only.
 - For an eligible direct iMessage containing exactly one non-empty text part,
   Web first claims the exact chat/event in the existing Linq delivery ledger
   under the chat ownership lock. It may then run one separate tool-free
@@ -1208,7 +1524,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   Legacy skipped payloads, uncertified empty
   failures, and incomplete tuples hold only their exact input. This template-specific
   rule does not change signup or notice retries.
-- Inbound message content written by the retention-capable owners has one receipt-anchored 14-day maximum across hosted mailbox ciphertext, vault capture text/raw fields, out-of-line text, parser bundles, SQLite/FTS projections, assistant input events, and user transcript entries. The deadline is inclusive and active or retryable work cannot extend it. Every new user transcript entry carries `contentReceivedAt`; retention must never infer a missing legacy receipt from transcript `createdAt`, an accepted-turn journal, or an input event because normal settled-snapshot cleanup may already have discarded that join. The phase-one rollout therefore preserves unstamped legacy transcript entries while re-arming existing snapshots once to queue cleanup of every carrier with trustworthy receipt evidence; the rollout remains incomplete until that queue drains. Only after both 14 complete days from verified stamping-capable runner convergence and phase-one drain completion may a separate phase-two migration re-arm those snapshots again and retire every remaining unstamped user entry. Postgres cleanup deletes sidecar payload ciphertext, clears inline payload fields, and retains only structural mailbox metadata. If a conversation message reaches the deadline without terminal handling, the existing mailbox row becomes a durable `policy_non_reply.content_expired` tombstone and the runtime records its existing suppression evidence before local content retirement; neither owner may silently delete accepted work or later resurrect it as replyable. Promoted canonical health facts, explicit user saves/pins, Murph replies, delivery evidence, and content-free structural/audit metadata are outside this inbound-message-content policy and retain their owning lifecycle.
+- Inbound message content written by the retention-capable owners has one receipt-anchored 30-day maximum across hosted mailbox ciphertext, vault capture text/raw fields, out-of-line text, parser bundles, SQLite/FTS projections, assistant input events, and user transcript entries. The deadline is inclusive and active or retryable work cannot extend it. Every new user transcript entry carries `contentReceivedAt`; retention must never infer a missing legacy receipt from transcript `createdAt`, an accepted-turn journal, or an input event because normal settled-snapshot cleanup may already have discarded that join. The phase-one rollout therefore preserves unstamped legacy transcript entries while re-arming existing snapshots once to queue cleanup of every carrier with trustworthy receipt evidence; the rollout remains incomplete until that queue drains. Only after both 30 complete days from verified stamping-capable runner convergence and phase-one drain completion may a separate phase-two migration re-arm those snapshots again and retire every remaining unstamped user entry. Postgres cleanup deletes sidecar payload ciphertext, clears inline payload fields, and retains only structural mailbox metadata. If a conversation message reaches the deadline without terminal handling, the existing mailbox row becomes a durable `policy_non_reply.content_expired` tombstone and the runtime records its existing suppression evidence before local content retirement; neither owner may silently delete accepted work or later resurrect it as replyable. Promoted canonical health facts, explicit user saves/pins, Murph replies, delivery evidence, and content-free structural/audit metadata are outside this inbound-message-content policy and retain their owning lifecycle.
 - The Cloudflare `runtime/ensure-processing` route accepts exactly two credentials: the Temporal orchestrator's web-callback signature and web's Vercel OIDC identity (the same identity already used by the browser-vault/status/deletion control routes). Authorization dispatches on the credential the caller presented and never falls through a failed signature to OIDC or vice versa. The web direct wake is an ephemeral latency hint for eligible Linq and Assistant Ask request/completion mailbox appends. Linq may overlap Temporal acknowledgement only after the signal owner validates current member/participant access, exact mailbox ownership, and the live request deadline, then starts the pointer-only Temporal request. Webhook success still requires Temporal acknowledgement; failure remains retryable even if the hint has started. Assistant Ask keeps its post-acknowledgement hint. The hint carries no message payload, mints diagnostics-only `web-ingress-` attempt ids, and grants Web no authority beyond the validated signal; the `triggeredByWebDirect` diagnostic is derived from the authorizing credential, never from caller-supplied fields. Hosted R2 reads, writes, restores, presigns, and account deletion use one environment-selected ENAM bucket; authenticated callers cannot select a bucket, region, or presign target. The Assistant Ask child receives only the server-bound requester membership `participantId` as immutable identity context: first-person references require an exact `read_shared` participant match, while display names, handles, member order, and the opaque id itself are forbidden output authority.
 - Web is the sole relationship and result-destination authority for one-time current-sender
   Assistant Ask. The `ask_current_sender` action accepts only an opaque
@@ -1276,7 +1592,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   A current-sender `assistant.ask.requested` keeps its encrypted wake after the
   ten-minute request expiry only while its system sequence remains ahead of the
   durable consumed watermark, so Web can still persist that terminal result.
-  The mailbox's 14-day privacy deadline remains absolute. If that deadline
+  The mailbox's 30-day privacy deadline remains absolute. If that deadline
   retires the wake first, Web returns the explicit `content_expired` terminal
   reason and the runtime may retire only that unrecoverable request; ordinary
   `expired` or `unavailable` responses still cannot substitute for the required
@@ -1331,13 +1647,13 @@ Existing product admission, delivery and runtime safety rules still apply.
   policy, and managed spending enforcement remain mandatory. See
   `agent-docs/references/hosted-postgres-runtime.md` for the runtime contract.
 - Cloudflare hosted provider credentials for intercepted OpenAI, ElevenLabs, xAI, Mapbox, Linq, Telegram, hosted data API, and Workers AI transcription egress must remain Worker-owned. Provider egress resolves Cloudflare's platform-supplied container ID and class to the exact controller; immutable member binding, a registered invocation receipt, and native settlement state grant access. SDK credential slots contain only a known placeholder. Legacy bearer tokens and headers do not grant provider access. The Worker applies provider operation policy and injects real secrets only upstream. Completion and native retirement deny new provider calls. Postgres owns admission, canonical writes, and accounting; its existing retirement path must reach the native controller to revoke provider access. This authenticates the admitted container, not separate processes inside it: recipient binding and idempotency remain with the ordinary outbound-intent journal. Codex-native managed OpenAI search remains restricted to exact `POST /v1/alpha/search` with upstream-header stripping. The reviewed Codex route inventory is a test-only upgrade gate, not a production policy owner: required CI resolves the version-derived upstream tag and verifies its exact commit, which pins the `codex-rs/codex-api/src` tree, before accepting the source-reviewed manifest, native binary scans provide cross-platform corroboration and fail on unclassified candidates, and neither surface may auto-admit provider egress. ElevenLabs egress is restricted to bounded MP3 text-to-speech requests; xAI egress is restricted to bounded `POST /v1/responses` requests carrying exactly one `x_search` server-side tool entry with handle/date filters, documented boolean image/video-understanding flags, and storage disabled; successful responses start best-effort post-hoc recording of the provider-reported exact cost (`usage.cost_in_usd_ticks`) off the foreground reply path, failed provider calls are never billed, a Murph-side accounting outage can leave a completed call unbilled, and the trusted per-turn call ceiling bounds spend; Exa egress is restricted to `POST /search` with the exact bounded `research scout` request shape, `research paper` category, a caller-supplied publication window (the Worker enforces well-formedness only: `since < until` and `until` not in the future beyond a small clock skew), and a focused or legacy-batch query whose profile values all belong to the finite server-owned concept set before canonical reconstruction and credential injection; Linq egress is restricted to the runtime read/send/voice/reaction/typing/read-receipt/message-cleanup route matrix documented in `apps/cloudflare/README.md`; Mapbox remains restricted to read-only GET allowlisted path families. While hosted-agent arbitrary internet egress remains enabled, unclassified outbound requests are an explicit open-internet passthrough mode: they must strip runtime authority headers and must not receive Worker-owned provider credentials.
-- The hosted `murph.submit_product_feedback` dynamic tool is a model-controlled intake surface for product feedback only. Expose it only for hosted provider requests with accepted user-authored assistant input or the exact private weekly usage optimizer occurrence described below. Outside that bounded audit, use it only after explicit product frustration, a feature request, product interest including shipped changelog items, clear inferred workflow friction, or repeated Murph-observed product/tool friction. The payload must stay to allowlisted feedback kind, a concise bounded de-identified product-only summary, plus optional server-validated changelog ids. The summary must abstract private context to the least-specific product concept needed for triage and must not store health data, health values, diagnoses, medications, raw user wording, raw conversation or voice-memo content, names, handles, user or account identifiers, contact details, locations, relationships, secrets, provider payloads, tags, topics, or unrelated context. Shared parsing and web persistence must apply the shared deterministic redaction pass for high-confidence contact, identifier, network, secret-shaped, and common exact-health-value patterns before recording. That pass is best-effort defense-in-depth over recognizable shapes, not a semantic guarantee: a summary written in violation of the model-facing contract can retain a sensitive value the patterns do not recognize, and the repository owner has explicitly accepted that residual risk for anonymous free-text rows instead of requiring a fail-closed semantic boundary that would drop or truncate feedback. The primary privacy boundary for summary content is the model-facing contract above; the scrub is never permission to send raw sensitive text, and new patterns should be added only for recurring high-confidence shapes rather than chasing every natural-language spelling. Cloudflare may reach the web recording route only through the signed web-control callback allowlist. The callback-bound member authenticates and authorizes the write while Web owns linkage: ordinary rows retain the authenticated private member or synthetic group-container member. The reserved weekly usage-audit prefix instead selects anonymous storage with no member linkage and a domain-separated, member-bound HMAC row id using the existing Web app-session key; a publicly enumerable occurrence hash is never the persisted id. Missing key configuration fails before persistence. The payload cannot supply an arbitrary linkage target. Group linkage identifies the container, never an individual speaker; linked rows follow the existing member deletion cascade. `member_id` remains nullable and server-controlled, and new deterministic feedback ids must not encode member identity. Response surfaces should return only opaque feedback ids plus recorded/dedup status.
-- Tool authority for the reserved support-escalation shape exists only for an explicit Murph human-support request in a verified private direct conversation. That request authorizes one account-linked call whose summary begins with the exact reserved prefix and continues with Murph's concise, bounded, de-identified product-only explanation in its own words. The model-facing contract forbids copied or quoted conversation text and every private category forbidden for ordinary feedback; shared parsing and Web persistence apply the same deterministic sanitizer before recording. The linked marker remains fixed server-authored metadata while the explanation is stored in a separate anonymous detail row. The explicit human-support request also authorizes the paired Web owner to disclose that sanitized explanation beside the internal member id to the dedicated support recipient. This intentionally accepts the same residual semantic-redaction risk described above for the explanation while never treating raw conversation text as disclosure authority. The anonymous explanation also enters the configured general product-feedback digest without the linked marker or member id and follows ordinary anonymous-feedback retention after account deletion; the linked marker is deleted with the account. Those existing audience and retention owners preserve de-identified product triage without adding another state or lifecycle path. Every value under the exact reserved prefix must enter the support owner; empty, wrong-kind, changelog-linked, group, and unverified shapes fail closed before persistence. A generic bug handoff does not authorize the reserved shape. The support address remains opt-in and appears only when explicitly requested.
+- The hosted `murph.submit_product_feedback` dynamic tool is a model-controlled intake surface for product feedback and one fixed private-chat moderation review marker. Expose it only for hosted provider requests with accepted user-authored assistant input or the exact private weekly usage optimizer occurrence described below. For a direct request that Murph participate in explicit sexual roleplay, the moderation_review kind accepts only the fixed category summary. The current private action scope and a callback-bound person account are required. An operator reviews the marker before deciding on any suspension. Outside that marker and the bounded audit, use it only after explicit product frustration, a feature request, product interest, clear inferred workflow friction, or repeated Murph-observed product/tool friction. The payload must stay to allowlisted feedback kind, and a concise bounded de-identified product-only summary. The summary must abstract private context to the least-specific product concept needed for triage and must not store health data, health values, diagnoses, medications, raw user wording, raw conversation or voice-memo content, names, handles, user or account identifiers, contact details, locations, relationships, secrets, provider payloads, tags, topics, or unrelated context. Shared parsing and web persistence must apply the shared deterministic redaction pass for high-confidence contact, identifier, network, secret-shaped, and common exact-health-value patterns before recording. That pass is best-effort defense-in-depth over recognizable shapes, not a semantic guarantee: a summary written in violation of the model-facing contract can retain a sensitive value the patterns do not recognize, and the repository owner has explicitly accepted that residual risk for anonymous free-text rows instead of requiring a fail-closed semantic boundary that would drop or truncate feedback. The primary privacy boundary for summary content is the model-facing contract above; the scrub is never permission to send raw sensitive text, and new patterns should be added only for recurring high-confidence shapes rather than chasing every natural-language spelling. Cloudflare may reach the web recording route only through the signed web-control callback allowlist. The callback-bound member authenticates and authorizes the write while Web owns linkage: ordinary rows retain the authenticated private member or synthetic group-container member. The reserved weekly usage-audit prefix instead selects anonymous storage with no member linkage and a domain-separated, member-bound HMAC row id using the existing Web app-session key; a publicly enumerable occurrence hash is never the persisted id. Missing key configuration fails before persistence. The payload cannot supply an arbitrary linkage target. Group linkage identifies the container, never an individual speaker; linked rows follow the existing member deletion cascade. `member_id` remains nullable and server-controlled, and new deterministic feedback ids must not encode member identity. Response surfaces should return only opaque feedback ids plus recorded/dedup status.
+- Tool authority for the reserved support-escalation shape exists only for an explicit Murph human-support request in a verified private direct conversation. That request authorizes one account-linked call whose summary begins with the exact reserved prefix and continues with Murph's concise, bounded, de-identified product-only explanation in its own words. The model-facing contract forbids copied or quoted conversation text and every private category forbidden for ordinary feedback; shared parsing and Web persistence apply the same deterministic sanitizer before recording. The linked marker remains fixed server-authored metadata while the explanation is stored in a separate anonymous detail row. The explicit human-support request also authorizes the paired Web owner to disclose that sanitized explanation beside the internal member id to the dedicated support recipient. This intentionally accepts the same residual semantic-redaction risk described above for the explanation while never treating raw conversation text as disclosure authority. The anonymous explanation also enters the configured general product-feedback digest without the linked marker or member id and follows ordinary anonymous-feedback retention after account deletion; the linked marker is deleted with the account. Those existing audience and retention owners preserve de-identified product triage without adding another state or lifecycle path. Every value under the exact reserved prefix must enter the support owner; empty, wrong-kind, group, and unverified shapes fail closed before persistence. A generic bug handoff does not authorize the reserved shape. The support address remains opt-in and appears only when explicitly requested.
 - The reserved verified-private support-escalation shape is the narrow internal-email exception to ordinary feedback disclosure. Web persists one fixed server-authored member-linked marker and one anonymous row containing only the prefix-stripped sanitized explanation, then may pair that read-back explanation with the callback-bound member id and internal feedback id in the immediate support alert. Both rows must validate before provider entry. Replay treats the first stored anonymous explanation as authority and reproduces the same body and provider idempotency key even if a later callback rewords the issue; missing, member-linked, empty, unsanitized, overlong, or still-prefixed stored detail fails before Resend. The alert remains plain text, fixed-recipient, daily-capped, and forbidden from including raw or quoted member text or any private category prohibited by the model-facing contract. The explicit request authorizes only Murph's sanitized de-identified product explanation beside identity, with the same documented residual semantic-redaction risk; it never authorizes transcript disclosure.
 - The internal product-feedback digest may disclose only the fixed
   server-owned kind and neutral ordinal member/group-section labels, truthful grouped
   per-kind counts, and the
-  capture-scrubbed de-identified product-feedback summaries of the three
+  capture-scrubbed de-identified product-feedback summaries of the four
   allowlisted kinds to the dedicated configured operator recipient list
   through the existing Resend transport. The row read may use Web's existing
   server-controlled member id only as an in-memory grouping key; that id must
@@ -1350,7 +1666,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   shared deterministic redaction pass, so the digest renders stored summaries
   verbatim. Its bounded, deterministically ordered row query must select only
   kind, member id, and summary; its count aggregate groups only by kind; and
-  neither may read an internal feedback id, changelog metadata, or any other
+  neither may read an internal feedback id or any other
   private row content. The cron route must retain the shared
   timing-safe Vercel bearer check before any database read, missing
   configuration must fail before that read, and recipient addresses must
@@ -1402,7 +1718,7 @@ Existing product admission, delivery and runtime safety rules still apply.
 - Kernel browser automation is an `apps/web`-owned hosted control surface. `KERNEL_API_KEY` must stay in web environment configuration only and must not be forwarded into Cloudflare runner env, Codex prompts, dynamic tool payloads, logs, fixtures, or user-facing output. Cloudflare may proxy only the narrow signed `/api/internal/computer/**` routes through `web-control.worker`; it must not receive raw Kernel API credentials or raw live-view URLs.
 - The persistent Kernel profile requires `HOSTED_COMPUTER_PROFILE_NAMESPACE` in `apps/web`; set it to a stable value per trust boundary so production, previews, and other deployments do not share saved cookies or authenticated browser state. Keep production's namespace stable, and use branch/deployment-specific preview namespaces or disable the persistent computer-use profile outside production.
 - Kernel Managed Auth is an `apps/web`-owned credential boundary. The model may select `managed_login`, but it receives only Murph's short-lived member-bound handoff URL; raw Kernel Hosted UI URLs, auth connection ids, handoff codes, Managed Auth live-view URLs, discovered fields, MFA targets, credential references, website errors, and provider error bodies must stay out of prompts, tool results, logs, analytics, fixtures, and workspace state. Managed Auth Hosted UI redirects must fail closed to Kernel's exact hosted-auth origin before Murph appends callback URLs. Managed Auth connections are durable per member profile and domain with credential saving, health checks, and automatic reauthentication enabled and session recording disabled. When Managed Auth startup fails after the task browser can be restored, web atomically converts the same short-lived member-bound handoff to the existing `login` Live View purpose instead of releasing and replacing the checkpoint or keeping the member in a managed retry loop. That conversion must serialize against the member's conversation-mailbox ordering row, then persist the current mailbox lane sequence in the run's explicit nullable resume-boundary field in the same transaction. The reconciling `computer_open` request must remain awaiting, so the mailbox item that discovered the provider failure cannot also consume the new Live View checkpoint; only a conversation item with a higher lane sequence may resume it, regardless of transaction timestamp order. Timestamps remain audit metadata and must not classify fallback ownership. Unmarked direct-login and pre-migration rows retain the existing timestamp reply proof during the bounded active-run drain; do not infer or write a sequence marker from mutable handoff timestamps. Dispatching provider startup is effect-ambiguous even when the first current-flow lookup is empty; keep the handoff checkpointing until provider ownership is proved terminal instead of publishing a fallback writer. Browser publication and handoff conversion or completion must commit in one transaction. If both idempotent terminal-write attempts return an error, treat the outcome as unknown and keep the handoff checkpointing; do not provision or delete another task browser until durable state is reread or the stale claim is safely reclaimed. Every nonterminal `managed_login` row remains owned by the provider-aware controller even when its inter-request claim is yielded to `open`; generic completion and open/resume paths must not replace, terminally expire, release, or resume it, and read-only failures or nonterminal observations after reclaiming a request-local claim must yield that claim. `computer_open` must invoke provider reconciliation before any generic resume authority and must stay awaiting while the provider is in progress or unknown. Client-link expiry revokes the capability without terminally expiring provider-owned work; repeated pause may rotate only an idle/open or stale-recovery row's token hash and link expiry, invalidating the earlier token while preserving its id, immutable creation boundary, and mutable claim-lease timestamp. A fresh controller claim keeps its token stable so concurrent recovery cannot invalidate the callback URL being returned. Only provider-aware reconciliation or run-terminal cleanup may dispose of the Managed Auth browser and close the row. Before run-terminal cleanup reads or deletes the connection's shared current browser, it must acquire an exact-CAS `cleanup_pending` run fence under an identity-only member lock. Cleanup must remain available when the member is suspended without granting foreground computer use; foreground admission keeps the suspension-aware entitlement lock. The cleanup fence blocks replacement-run admission regardless of run expiry; only a stale exact-CAS cleanup lease may reclaim it, and unrelated finish requests must not clear it. Provider-flow correlation must use the handoff's immutable creation boundary, never the mutable claim-lease timestamp. Reconcile a partial detach before trusting a stored browser capability. If provider reconciliation cannot prove that no Managed Auth browser owns the profile, do not publish another profile writer. A final failure page rendered while the claim is fresh must not call the Managed Auth controller again; it may offer only a safe return to Murph. Final failure diagnostics may persist only fixed-vocabulary stage and internal error-code metadata plus URL-validation booleans; they must not persist handoff tokens, domains, connection ids, provider payloads, or browser capability URLs, and their writes must stay off the user-visible retry path. The existing `login` purpose remains direct Live View takeover. Only one profile-writing browser may be active during either transition, and account deletion must delete every Managed Auth connection before deleting its Kernel profile.
-- Hosted computer-use run rows may persist Kernel browser/session ids plus encrypted live-view URLs. Live-view URLs are optional secret browser capabilities, not automation authority: an unexpected origin must not block Web-owned use of the authenticated Kernel browser session. Store live-view URLs only through the hosted secure-box lane and never log or return them through Codex dynamic tools. One code-owned host-suffix list must derive the HTTPS iframe, HTTPS/WebSocket CSP, and URL-validation policies for Kernel's documented `*.kernel.sh:8443` and `*.onkernel.com:8443` families; do not replace it with arbitrary HTTPS admission or operator-managed allowlists. Direct handoff must validate before publishing a member link, and Managed Auth must validate before converting to its Live View fallback. Both fail closed unless the viewer can be served through the short-lived handoff page guarded by the member's first-party hosted app session and a stored token hash. Handoff tokens must be high-entropy, stored only by hash, expire quickly, and never grant access across members.
+- Hosted computer-use run rows may persist Kernel browser/session ids plus encrypted live-view URLs. Live-view URLs are optional secret browser capabilities, not automation authority: an unexpected origin must not block Web-owned use of the authenticated Kernel browser session. Store live-view URLs only through the hosted secure-box lane and never log or return them through Codex dynamic tools. The HTTPS iframe, HTTPS/WebSocket CSP, and URL validator must share code-owned lists allowing `*.kernel.sh` and `*.onkernel.com` on ports 443 and 8443; do not replace it with arbitrary HTTPS admission or operator-managed allowlists. Direct handoff must validate before publishing a member link, and Managed Auth must validate before converting to its Live View fallback. Both fail closed unless the viewer can be served through the short-lived handoff page guarded by the member's first-party hosted app session and a stored token hash. Handoff tokens must be high-entropy, stored only by hash, expire quickly, and never grant access across members.
 - `computer_open` is the single hosted browser entry primitive. It creates, reuses, resumes, or safely reclaims the member's active Kernel-backed run through signed computer-use callbacks, then returns sanitized current page URL/title plus visible page text to the trusted model without heuristic text redaction so the browser primitive remains usable. Reclaiming an `awaiting_user` run is server-owned: the web service selects the active member run, uses hidden hosted mailbox/delivery-context proof when present, may resume a completed handoff or stale checkpointing recovery, and must not accept model-provided run ids, confirmation text, or resume evidence as authority. Open or expired handoffs, fresh checkpointing handoffs, and browserless Managed Auth transitions remain locked until the web-owned handoff flow finishes, expires through the normal recovery path, or matching hidden reply proof is supplied. `computer_act` is a bounded raw Playwright execution primitive that runs inside the same web-owned Kernel browser session. The service keeps member/run/session authorization, request signing, timeout caps, URL/title/result capture, display-cache sanitization, and redacted Kernel failure diagnostics, but it does not pretend to sandbox individual Playwright APIs or enforce a browser network policy. Because `page`, `context`, and `browser` are available to the trusted model, any hard private-network or protocol enforcement would need to live below Playwright. `computer_os_control` is a bounded fallback that maps one validated mouse or keyboard action to Kernel computer controls through the same signed callback path; it must not expose screenshot capture, clipboard read/write, cursor introspection, raw Kernel handles, raw Kernel API credentials, browser cookies, storage state, live-view URLs, or typed text in tool results or runtime logs. Policy and skill instructions must tell the model not to query or return cookies, storage state, local storage, hidden browser credentials, raw Kernel capabilities, live-view URLs, passwords, payment details, one-time codes, raw tokens, or similar secrets. Sensitive user input should pause for handoff instead of being serialized into Playwright source or OS-control text. `computer_pause_for_user` remains the durable human checkpoint primitive for missing user input or direct takeover. It must not send a separate user-visible message; it must mark the run `awaiting_user` with the reason, pending handoff, hidden delivery context, and last known URL/title before returning structured pause details to the model. A returned member-gated `handoffUrl` remains available in the normal tool result so the model can include one natural link when the user needs it; the runtime must not append a second handoff block, and `finish_without_reply` remains unavailable after a successful pause. Raw Kernel live-view URLs must remain hidden. Legacy pause request `message` fields may be accepted during deploy skew only and must be ignored, not persisted or sent. Same-turn computer tools must stay locked after a pause request.
 - Hosted audio transcription is a Worker-owned Workers AI effect. The hosted runtime may send only audio attachment bytes to the fixed `murph-transcribe.worker/v1/transcribe` host: either ffmpeg-prepared audio (16 kHz WAV for local whisper compatibility, or remote-only 64 kbps MP3 after `-vn` sanitization with metadata/chapter stripping), or — when remote transcription is the only transcription lane — the original audio attachment in a conservative remote-verified audio format with matching MIME, container signature, and byte cap. Passthrough originals may carry container metadata such as device tags, and their duration is bounded only by the byte cap; known video-capable or container-ambiguous MIME/container signals like `.m4a`, `.mp4`, `audio/m4a`, `audio/mp4`, `audio/ogg`, `audio/opus`, and `video/*` stay on the ffmpeg `-vn` path rather than passthrough. The Worker reads the platform-resolved native invocation and spending authority before calling the `AI` binding, returns only bounded transcript JSON, and must never log or persist transcript text, audio bytes, or Workers AI account context in structured logs or runtime env. Keep account-level Workers AI request/response logging and AI Gateway capture disabled for this Worker; voice audio is health-adjacent data and must not be persisted by dashboard-side inference logging.
 - Previously staged Environment recordings remain private encrypted legacy objects. Keep the existing member-prefix deletion sweep and 24-hour R2 lifecycle backstop until those objects have expired or been deleted; no retired recording ingress or runtime processing remains.
@@ -1496,10 +1812,33 @@ The separately authorized checkpoint recovery assessment entrypoint is
 private repository's protected production job. It reads one member's artifact
 namespace after checking the expected canonical workspace version, obtains
 signed runtime root envelopes through the existing Web callback boundary, and
-returns only bounded aggregate counts. The member selector is sealed to the
-automation public key and expires within one hour. Production private keys stay
-inside the hosted process and plaintext stays in the protected hosted environment; no recovery files or raw errors are
-uploaded. The census performs no restoration, checkpoint publication, mailbox
+returns only bounded aggregate counts. Operators seal selectors on demand to
+the dedicated ML-KEM-768 recovery public key. Requests expire within one hour.
+The protected Node 24 job receives
+`HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY` as a standard PKCS#8 PEM.
+Generate the pair with `generateKeyPairSync("ml-kem-768")`. Export the private
+key with `{ type: "pkcs8", format: "pem" }` for the compact seed encoding.
+The job's `describe-key` mode returns the public SPKI and its SHA-256
+fingerprint (`recipientKeyId`), both in base64url, with the v2 descriptor schema
+and suite. Callers pass that descriptor to `sealRecoveryAssessmentRequest`
+and supply the resulting string as `RECOVERY_SEALED_REQUEST`. Both ends cap
+the complete v2 string at 10,240 characters, including its `v2.` prefix.
+
+The protected recovery workflow checks out `main` directly and explicitly maps
+each step's environment variables. Before merging the v2 reader into `main`,
+add the `HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY` secret to the protected
+environment and land its mapping to the recovery step's environment variable
+of the same name in the private deployment workflow. The existing `main`
+safely ignores the extra variable. Merging the reader first makes
+`describe-key` and all recovery modes fail closed without the dedicated key.
+After the merge, run `describe-key` and use the v2 descriptor to re-seal any
+pending v1 request before dispatch.
+
+The dedicated ML-KEM-768 PKCS#8 recovery key opens the sealed request, while
+the ML-KEM-768 Cloudflare automation private JWK opens the runtime root. Production
+private keys and plaintext stay inside the protected hosted environment.
+The job never uploads recovery files or raw errors.
+The census performs no restoration, checkpoint publication, mailbox
 mutation, or retention extension. Authenticated uploaded receipts are candidates
 until accepted history, deletion ordering, and content expiry are separately
 proven. A complete scan does not prove complete recovery.
@@ -1784,7 +2123,7 @@ never adopt them or bypass a replay conflict.
   background-work waiting remain outside the lock. No launch key, container
   identity, late initialization response, or merely resident process may
   substitute for current turn or signed provider authority.
-- Model-backed detached system-mailbox notifications without a valid scheduled occurrence must remain isolated output-only provider work. Except for the exact private-to-group context-handoff profile and canonical direct channel-connection greetings, they receive no conversation history or private context. A channel-connection greeting must bind the hosted member, channel, and destination identity exactly, carry no operator, group, ask, or external-thread authority, and use only bounded committed direct-private conversation excerpts as untrusted data. It grants no tool, full-memory, or native-resume access. That handoff may read only the canonical target group's committed transcript plus its bounded, delimiter-safe handoff context and trusted consented `profile-name.v0` attribution. Every such turn receives no native resume, dynamic or hosted tool context, shell, browser, apps, plugins, web search, provider fetch, public fetch, artifact materializer, image-generation launcher, progress delivery, or delegated-agent surface. Treat embedded provider, callee, webhook, Family, and handoff context text only as untrusted data; only the final delivery adapter may send the formatted result. Run them as fresh isolated threads under the native capability deny set without layering a legacy sandbox override onto that policy. A handoff commits its standalone message to the canonical conversation session and clears stale native resume state so ordinary follow-up reconstructs from durable history; no notification persists a resumable provider thread.
+- Model-backed detached system-mailbox notifications without a valid scheduled occurrence must remain isolated output-only provider work. They receive no ambient conversation history or private context. Skippable ordinary notifications may receive engine-supplied accepted outbound text from the already-authorized exact destination, channel and direct/group scope: at most 20 whole messages and 8,000 text characters from the existing bounded outbox route index. Exclude reactions, vault-file deliveries and unaccepted output; treat this evidence as untrusted data with no tool or completion authority. The exact private-to-group context-handoff profile and canonical direct channel-connection greetings retain their separate bounded context contracts. A channel-connection greeting must bind the hosted member, channel, and destination identity exactly, carry no operator, group, ask, or external-thread authority, and use only bounded committed direct-private conversation excerpts as untrusted data. It grants no tool, full-memory, or native-resume access. That handoff may read only the canonical target group's committed transcript plus its bounded, delimiter-safe handoff context and trusted consented `profile-name.v0` attribution. Every such turn receives no native resume, dynamic or hosted tool context, shell, browser, apps, plugins, web search, provider fetch, public fetch, artifact materializer, image-generation launcher, progress delivery, or delegated-agent surface. Treat embedded provider, callee, webhook, Family, and handoff context text only as untrusted data; only the final delivery adapter may send the formatted result. Run them as fresh isolated threads under the native capability deny set without layering a legacy sandbox override onto that policy. A handoff commits its standalone message to the canonical conversation session and clears stale native resume state so ordinary follow-up reconstructs from durable history; no notification persists a resumable provider thread.
 - `assistant.ask.requested` and `assistant.ask.completed` may carry bounded question and answer content only in the existing encrypted mailbox and transient process state. A private current member's `list_memberships` read may expose one page of their current opaque membership generations, existing safe titles, real human chat participant counts, and requester-authorized Contacts names; unmatched phones are reduced to NANP area code plus last four or international last four, while email participants use a generic marker. Full provider handles never enter model-visible output or new persistence, another member's or the group owner's Contacts cannot substitute, and every membership owns its own roster availability status. These fields are presentation evidence only: the model may choose only an exact `membershipId` returned in the current conversation and must never expose, invent, edit, derive, or accept it from the member. Web remains the authority owner: under its admission lock it proves the membership belongs to the signed requester, remains active, points to the expected runtime, and retains valid route authority. Ask and handoff replay compare the exact membership generation; leaving and rejoining makes an old clarification stale. Only the trusted target adapter may pass an authorized workspace root and committed conversation evidence to `executeReadOnlyAssistantAsk`. Web rechecks membership before target context is read and before completion is appended, and the private runtime treats the answer as untrusted data. Expiry, an unsafe route, or a stale runtime fence suppresses completion rather than widening access. Failed Ask diagnostics may expose only a validated opaque request id, an allowlisted Prisma `P####` code when present, and HTTP status; they must never expose raw exceptions, response bodies, mailbox content, questions, answers, membership ids, runtime ids, or return routes. Diagnostic values are correlation metadata only and are never caller-supplied authority.
 - Except for that explicitly confined Assistant Ask child, Codex running inside the local Murph runtime or hosted execution container is assumed to have full access to that local/container filesystem. Passing repo-relative, vault-relative, or container-local paths to Codex so it can inspect or modify files is not a privacy leak by itself. Those paths still must not escape into user-facing messaging copy, public API responses, persisted logs/diagnostics, fixtures, generated docs, screenshots, provider requests, external review bundles, or other third-party outputs unless the surface has an explicit safe path policy.
 - Assistant turns may execute the same canonical local assistant/vault tool catalog shape through the active vault's per-turn Murph runtime context. Message-triggered assistant auto-reply now has the same full Murph autonomy as other assistant turns, including assistant runtime control plus canonical `memory` / `automation` and canonical vault write surfaces, so any accepted inbound channel message is effectively an operator-authorized action for that bound user and vault. The hard-cut assistant command surface is Codex App Server only: it may run with normal local CLI/filesystem/env authority through Codex-specific launch/config options, while legacy OpenAI-compatible endpoint flags are not part of the command surface. That privileged Codex App Server posture still does not grant hosted-control-plane authority outside the local runtime boundary.
@@ -1823,7 +2162,7 @@ Ordinary feedback and verified-private
 support escalation both require accepted-message authority. The exact built-in
 weekly usage optimizer is the sole scheduled feedback exception: an engine-bound
 private member occurrence may submit one bounded feature-request audit with the
-reserved `Usage optimization audit:` prefix and no changelog references. It gets
+reserved `Usage optimization audit:` prefix. It gets
 no support-email capability. A dedicated signed usage-feedback callback persists this report
 without member linkage, after ordinary feedback sanitization. Producers never
 fall back to the ordinary feedback path when older Web returns 404. Its instructions
@@ -1834,7 +2173,33 @@ usage diagnostics bind the member at signed transport, reject group workspaces,
 and expose only bounded ledger aggregates and sanitized tool byte counters;
 model arguments never choose a member or database.
 
+## Hosted Ops crypto migration
+
+The hosted crypto migration route requires an active, allowlisted Ops session.
+Mutations also require an allowed origin and a closed, bounded batch request.
+Vercel owns database and KMS access. Status exposes configured key identifiers,
+algorithm names and SQL aggregates. Mutation responses carry counts and an
+envelope pagination cursor. The local CLI uses the existing Ops browser profile.
+
+A KMS-readable rewrap verifies the original signer and environment-bound wrap,
+retains the root and generation, and verifies the replacement signature before
+opening a transaction. The member lock precedes the domain lock. The envelope
+and audit writes commit together only if the original status and signed JSON
+still match.
+See the [hosted Web migration commands](../apps/web/README.md#hosted-ops-post-quantum-migration).
+
 ## Hosted operator tasks
+
+Linq `leave_group` uses the existing Ops authentication and same-origin boundary,
+with one full opaque route reference as its selector. The silent departure
+marker is independent of container retention and stores only a blind identity,
+purpose-separated encrypted chat identity, timestamp and bounded reason. The
+assistant tool additionally requires callback runtime identity and a persisted
+non-self Linq group input scoped to that container. It derives the route rather
+than accepting a room selector; any actual participant may ask. It refuses all
+bound game history and active moves. The departure authority and key-retirement
+contract live in `ARCHITECTURE.md` and
+`docs/hosted-contact-privacy-rotation.md`.
 
 Operator-task admission is restricted to the existing hosted Ops allowlist and
 same-origin mutation boundary. Every task is bound to one active target runtime
@@ -1867,21 +2232,28 @@ existing accounting and provider access checks.
 
 ## Weekly game chat authority
 
-Group room authority belongs to `readGroupGameChatAuthority`: complete provider
-handles with exactly one active Murph handle and current Linq routing must match
-the original keyed audience or prove a subset of at least two people. Remaining
-players must have identities in addressed seats 0–9 and resolve in the current
-text on both exact and subset paths. Exact rooms may retain tombstoned departed
-contacts; original handle equality cannot substitute for remaining-player
-identity evidence. Each subset contact must resolve to an addressed player
-(left or not) or bound invitee, or match its own unbound invitation's lookup read
-candidates, even if registered. Bound invitation keys grant nothing; null
-identities never match. Adding anyone outside the original audience or losing
-a remaining player from the text detaches the game.
+Prepared game-room authority belongs to `readGameChatAuthority` for both pairs
+and groups. Complete provider handles, exactly one active Murph handle,
+normalizable distinct contacts, unambiguous identities, a usable line and a
+current Linq route prove the room. A bound game needs every current player in
+that room; other people and player seat numbers do not change this authority.
+An unbound group needs the original keyed audience and no other binding. An
+unbound pair, or one bound elsewhere, stays visible only in its exact pair room.
+Pair rematches include the invited opponent before their seat exists.
 Deleting the room owner removes its binding. Resolve verified accounts where
 they exist and check restrictions over their union with all extant player IDs,
-including leavers. Unresolved handles are valid audience evidence and do not
-acquire account rights.
+including leavers. Unresolved bystanders are room evidence and acquire no
+account rights. Invitation keys remain limited to two through ten contacts;
+room evidence itself does not borrow the game roster limit.
+
+During a reserved/adopted Linq line move, the existing game audience boundary
+collapses only that container's persisted, provider-inventory-verified pair of
+service numbers to the current route's sending self. Unknown handles receive
+no exemption. Complete provider evidence, human audience/consent checks and
+the game's binding or exact first-claim audience remain authoritative. Multiple unresolved
+overlaps fail closed. An adopted/left source alias is egress-only and bound to
+the calling container; it cannot authorize ingress or translate a native reply
+or reaction. `ARCHITECTURE.md` owns the retained tombstone and rollback floor.
 
 Composer association is best-effort and accepts exactly one configured-origin
 invite token from a verified starter or seated sender. It binds only; ordinary
@@ -1908,7 +2280,15 @@ individual agreement; private task review stays in the addressed app invitation.
 Final lifecycle egress repeats the authority check and verifies the provider target. Lifecycle notices and recap links contain text only. Any group
 report withholds the shared recap, including media and quotes. Recaps may read
 only the authorized room-audience game lore, never private memory or contact
-labels. Group lore keys derive from the stored original audience, not the room
+label words. Pair show identity references may include the contact photo saved
+by one current player for the other, with only the pictured subject exposed.
+This does not expose its owner, name or relationship, or grant direct media
+access; replacement, removal, departure and blocks invalidate the reference.
+They may also include each player's newest photo posts from the pair's other
+settled games (exactly these two people, neither departed), which both already
+saw: faces only, never prints. Withdrawal, reports, removal, departure and blocks
+invalidate those the same way.
+Group lore keys derive from the stored original audience, not the room
 ID or current seats; a changed audience cannot inherit its notebook. Live lore
 contains only room conversation and shared game state, never app-only captions
 or photo details. Person notes retain memberIds beside names, but messages omit
@@ -1918,7 +2298,7 @@ code records only the accepted canonical bare room chat line, once, within the
 existing 64 KiB limit; that line must use room-visible evidence only. A separate
 group missed-day batch may grant writable lore only for authorized room-visible
 evidence, never app captions or media. Its producer and final egress must use
-`readGroupGameChatAuthority` for every included game and current eligible person;
+`readGameChatAuthority` for every included game and current eligible person;
 a room identifier alone grants no authority. Group missed-day production uses
 the guarded batch policy described below.
 
@@ -1933,24 +2313,23 @@ replacement writes, because their evidence contains only room conversation and
 shared structural state. A mixed room never merges pair lore or different group
 notebooks. Public names are disambiguated once across the room; private labels,
 unjoined task overrides, captions and media never enter the instructions.
-`readGroupGameChatAuthority` remains the sole group authority at collection,
+`readGameChatAuthority` remains the shared pair/group authority at collection,
 publication, recovery and final egress, including two-person turnout.
 
 The strict `game_group_missed_check_in` policy in the encrypted mailbox binds
 the exact room/event/date, original-audience digest, bounded twenty-game batch,
-terms versions, full remaining-player sets, canonical misses and conversation
-watermark. Final egress reads this exact envelope outside its transaction;
+terms versions, full remaining-player sets and canonical misses. Final egress reads this exact envelope outside its transaction;
 caller-supplied batch facts cannot authorize sending. Publication and dispatch
 lock all contributing game rows in ID order through their atomic claims, then
 recheck the canonical batch, binding, rollout/restriction rules and audience.
 Any new departure invalidates, including a nonaffected player; earlier historical
 departures do not. Provider lookup and decryption stay outside these locks.
-The mailbox causal-append lock protects the conversation-lane watermark through
-publication/dispatch. New conversation suppresses even unrelated chatter, while
-notification appends do not. Suppression, quiet, settlement and uncertain sends
-retain the immutable room/date claim. Authorized mixed two-contact rooms share
-the existing pair-before-game reservation lock and consult both receipt families
-by delivery hash even after receipt metadata is rewritten.
+New conversation never suppresses a check-in; the room's own same-day words
+reach the model as transcript evidence and it may stay quiet. Suppression,
+quiet, settlement and uncertain sends retain the immutable room/date claim. Mixed rooms derive pair-before-game
+reservation locks from bound live and recently settled pair-game rosters, in
+stable order, and consult both receipt families by delivery hash even after
+receipt metadata is rewritten. Bystanders do not alter those pair identities.
 
 Deploy the compatible policy readers and runner before the Web producer. Older
 runners reject the unknown policy before generation and older Web rejects the
@@ -1964,7 +2343,7 @@ membership, profile, current verified addressed invitation and bound room presen
 One accepted event per author and seat is the quota, even if its content is later
 redacted. Exact compound receipt identity and event type/author govern recovery;
 pair game-only references remain readable. Publication and dispatch share the
-same locked currentness validator and `readGroupGameChatAuthority`. Preparation
+same locked currentness validator and `readGameChatAuthority`. Preparation
 of provider evidence, contact keys, names and sealed mailbox content happens
 outside transactions. Stale notes/cases are terminally skipped; provider failures
 retain their receipt for recovery. Deletion scrubs author-bound note fields before
@@ -2016,3 +2395,11 @@ booleans, terminal-kind enums and counts; identifiers, content and raw errors st
 private. Scratch and keys are discarded on every exit. This mode does not call a
 model, wake a runtime, replay work, publish a checkpoint, acknowledge mailboxes,
 write billing state or send messages. Historical repair needs separate authority.
+
+## Native Health notifications
+
+The list, unread count and seen write use the authenticated member and game switch. Reads check the native session and vault authority around private reads. Post and comment events inherit the feed audience, including private replies and game-scoped posts. Actor identities are batch-opened, then current social visibility is checked again. Invitations require an addressed seat. The read mark advances atomically and cannot move into the future. Age changes come from the owner’s current You cache. Friends’ private Prizes ledgers are outside the notification audience.
+
+## Native Health profiles
+
+Profile extras require current session, health consent and profile audience. Cover uploads use game media ownership checks. Milestone picks bind to the offered set and display option through commit. Live selectors disclose only the chosen public card. Friend streaks require mutual active seats except for a deliberately published streak card, which omits partner identity. Shared progress reads the existing pair-board grants and the separate sleep-times scope. Selection writes never grant access. Settings approval authorizes export of retained profile choices and the member’s outgoing cheers.

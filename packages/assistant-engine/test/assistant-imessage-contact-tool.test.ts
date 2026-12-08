@@ -84,7 +84,7 @@ describe("assistant iMessage contact tool", () => {
         namespace: "murph",
         tool: "imessage_contact",
       },
-    })?.kind).toBe("invalid-imessage-contact-arguments");
+    })?.kind).toBe("invalid-tool-arguments");
   });
 
   it("gives safe recovery guidance when no number is assigned", async () => {
@@ -147,7 +147,7 @@ describe("assistant iMessage contact tool", () => {
 
     expect(result.rpcResult.success).toBe(true);
     expect(result.rpcResult.contentItems[0]?.text).toBe(
-      "No Murph iMessage number was assigned because this account does not have a verified phone number that can identify the same member in iMessage. Tell the member to connect and verify their iMessage phone number at https://withmurph.ai/settings, then ask again here. They can continue using Telegram. Never guess or invent a number.",
+      "No Murph iMessage number was assigned because this account does not have a verified phone number that can identify the same member in iMessage. Tell the member to connect and verify their iMessage phone number at https://www.withmurph.ai/settings, then ask again here. They can continue using Telegram. Never guess or invent a number.",
     );
   });
 

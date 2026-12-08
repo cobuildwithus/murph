@@ -1,7 +1,9 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 import { createHash } from "node:crypto";
-import { HOSTED_GROUP_BOARD_SCOPES } from "./board-scopes";
+import { boardSharingRevision, HOSTED_GROUP_BOARD_SCOPES } from "./board-scopes";
 import { readSharedCompanionContact } from "./shared-companion-presence";
+import { requiresConnectionSourceReconnect } from "../device-sync/browser-connection-source";
 
 import {
   evaluatePushPrimarySourceStaleness,
@@ -37,6 +39,7 @@ import {
   parseHostedVaultShareProjectionScope,
   type HostedVaultShareDeviceSyncSource,
   type HostedVaultShareDeviceSyncSourceStatus,
+  type HostedVaultShareAgeGroup,
   type HostedVaultShareProjectionKind,
   type HostedVaultShareProjectionScope,
   type HostedVaultShareSelectableProjectionScope,
@@ -86,6 +89,7 @@ import {
 } from "../hosted-vault-share/projection-maintenance";
 import {
   decryptHostedVaultShareProjectionSnapshots,
+  decryptHostedVaultShareProjectionSnapshotsWithAgeGroups,
   type HostedVaultShareProjectionSnapshotEntry,
 } from "../hosted-vault-share/projection-snapshot";
 import { parseHostedVaultShareRowProjectionScope } from "../hosted-vault-share/row-projection-scope";
@@ -465,6 +469,7 @@ interface HostedGroupSharedDeviceConnectionSnapshot {
   sources: Array<{
     firstSeenAt: Date;
     lastDataAt: Date | null;
+    lastErrorCode: string | null;
     sourceProviderSlug: string;
     status: string;
     updatedAt: Date;
@@ -970,6 +975,7 @@ export async function readHostedGroupSharedDataByRuntimeMemberId(input: HostedGr
                 select: {
                   firstSeenAt: true,
                   lastDataAt: true,
+                  lastErrorCode: true,
                   sourceProviderSlug: true,
                   status: true,
                   updatedAt: true,
@@ -1124,6 +1130,9 @@ export async function readHostedGroupSharedDataByRuntimeMemberId(input: HostedGr
       ...(options.history ? { dateCoverage: dateCoverage
         ?? pageHostedGroupSharedHistory([], options.history).dateCoverage } : {}),
     };
+    if (!await sharedSnapshotAuthorityCurrent(prisma, input.runtimeMemberId, capture, readableGrantIds)) {
+      return { status: "unavailable", unavailableReason: "shared_data_unavailable" };
+    }
     return new TextEncoder().encode(JSON.stringify(result)).byteLength
       > HOSTED_GROUP_SHARED_READ_RESPONSE_MAX_BYTES - 1024
       ? sharedReadCapacityUnavailable() : result;
@@ -1135,9 +1144,58 @@ export async function readHostedGroupSharedDataByRuntimeMemberId(input: HostedGr
   }
 }
 
+async function sharedSnapshotAuthorityCurrent(
+  prisma: PrismaClient, runtimeMemberId: string,
+  capture: Extract<HostedGroupSharedReadCapture, { status: "ok" }>,
+  readableGrantIds: ReadonlySet<string>,
+): Promise<boolean> {
+  if (!readableGrantIds.size) return true;
+  const participantIds = capture.members.map(member => member.participantId);
+  const generations = new Map(capture.shares.map(share => [share.id, share.grantedAt.getTime()]));
+  return prisma.$transaction(async tx => {
+    if (!await hasHostedRuntimeActiveAccess(runtimeMemberId, { prisma: tx })) return false;
+    const group = await tx.hostedGroup.findUnique({
+      where: { runtimeMemberId }, select: { members: {
+        where: { id: { in: participantIds } }, take: participantIds.length, select: { id: true },
+      } },
+    });
+    if (group?.members.length !== participantIds.length) return false;
+    const grants = await tx.hostedVaultShare.findMany({
+      where: {
+        id: { in: [...readableGrantIds] }, destinationMemberId: runtimeMemberId, status: "granted",
+        grantor: { AND: [activeHostedMemberAccessWhere(), hostedHealthDataConsentNotRevokedWhere()] },
+      },
+      select: { id: true, grantedAt: true }, take: readableGrantIds.size,
+    });
+    return grants.length === readableGrantIds.size && grants.every(grant => generations.get(grant.id) === grant.grantedAt.getTime());
+  }, { ...HOSTED_ONBOARDING_TRANSACTION_OPTIONS, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+}
+
 export interface HostedGroupBoardProjection {
-  state: "hidden" | "not_granted" | "pending" | "missing" | "available";
+  state: "not_granted" | "pending" | "missing" | "available";
   records: HostedRuntimeGroupSharedRecord[];
+}
+
+async function readBoardSharingState(tx: Prisma.TransactionClient, memberId: string, runtimeMemberId: string) {
+  const rows = await tx.hostedVaultShare.findMany({
+    where: { grantorMemberId: memberId, destinationMemberId: runtimeMemberId,
+      projectionScopeKey: { in: HOSTED_GROUP_BOARD_SCOPES.map(buildHostedVaultShareProjectionScopeKey) } },
+    orderBy: { id: "asc" }, take: HOSTED_GROUP_BOARD_SCOPES.length,
+    select: { id: true, status: true, projectionScopeKey: true },
+  });
+  return { revision: boardSharingRevision(memberId, runtimeMemberId, rows), revoked: rows.filter(row => row.status === "revoked").map(row => row.projectionScopeKey) };
+}
+
+async function assertBoardSharingCurrent(tx: Prisma.TransactionClient, memberId: string, runtimeMemberId: string,
+  expected: string | undefined, selected: readonly HostedVaultShareProjectionScope[]) {
+  await lockHostedMemberRow(tx, memberId);
+  const current = await readBoardSharingState(tx, memberId, runtimeMemberId);
+  // Older forms can still withdraw and make first grants. Restoring a revoked scope needs a fresh read.
+  const restores = selected.some(scope => current.revoked.includes(buildHostedVaultShareProjectionScopeKey(scope)));
+  if (expected === undefined ? restores : current.revision !== expected) {
+    throw hostedOnboardingError({ code: "BOARD_SHARING_CHANGED", httpStatus: 409,
+      message: "Your sharing choices changed. Open the person’s board to review them." });
+  }
 }
 
 /** At most two members and eight snapshots. No names, contacts or roster disclosure. */
@@ -1146,13 +1204,19 @@ export async function readHostedGroupBoardData(input: {
   runtimeMemberId: string;
   viewerId: string;
   otherId: string;
+  otherMetric?: "steps" | "sleep";
+  includeSleepTimes?: boolean;
   now: Date;
   prisma?: PrismaClient;
 }) {
   const prisma = input.prisma ?? getPrisma();
   const scopeKeys = HOSTED_GROUP_BOARD_SCOPES.map(buildHostedVaultShareProjectionScopeKey);
+  const requestedScope = input.otherMetric && scopeKeys[input.otherMetric === "steps" ? 2 : 1];
+  const timingScope = buildHostedVaultShareProjectionScopeKey(hostedVaultShareProjectionKindToScope("sleep-times.v0"));
+  const scopeFilter = { projectionScopeKey: { in: requestedScope ? [requestedScope] : scopeKeys } };
+  const grantLimit = input.includeSleepTimes ? 9 : 8;
   const ids = [input.viewerId, input.otherId];
-  const captureAuthority = () => prisma.$transaction(async tx => {
+  const readAuthority = async (tx: Prisma.TransactionClient, includeSharingRevision = false) => {
     const group = await tx.hostedGroup.findUnique({ where: { id: input.groupId },
       select: { runtimeMemberId: true, members: { where: { memberId: { in: ids } },
         take: 2, select: { id: true, memberId: true } } } });
@@ -1160,20 +1224,24 @@ export async function readHostedGroupBoardData(input: {
     const runtimeActive = await hasHostedRuntimeActiveAccess(input.runtimeMemberId, { prisma: tx });
     const grants = await tx.hostedVaultShare.findMany({
       where: { destinationMemberId: input.runtimeMemberId, status: "granted",
-        grantorMemberId: { in: group.members.map(member => member.memberId) },
-        projectionScopeKey: { in: scopeKeys },
+        grantorMemberId: { in: group.members.map(member => member.memberId).filter(id => !requestedScope || id === input.otherId) },
+        ...(input.includeSleepTimes ? { OR: [scopeFilter, { grantorMemberId: input.otherId, projectionScopeKey: timingScope }] } : scopeFilter),
         grantor: { AND: [{ suspendedAt: null }, hostedHealthDataConsentNotRevokedWhere()] } },
-      take: 8, orderBy: { id: "asc" },
+      take: grantLimit, orderBy: { id: "asc" },
       select: { id: true, destinationMemberId: true, grantorMemberId: true,
         grantedAt: true, projectionKind: true, projectionScopeKey: true, projectionScopeJson: true },
     });
     const readable = runtimeActive ? await tx.hostedVaultShare.findMany({
       where: { id: { in: grants.map(grant => grant.id) }, grantor: { AND: [
         activeHostedMemberAccessWhere(), hostedHealthDataConsentNotRevokedWhere(),
-      ] } }, take: 8, select: { id: true },
+      ] } }, take: grantLimit, select: { id: true },
     }) : [];
-    return { members: group.members, grants, readableIds: new Set(readable.map(grant => grant.id)) };
-  }, { ...HOSTED_ONBOARDING_TRANSACTION_OPTIONS, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    const sharingRevision = includeSharingRevision
+      ? (await readBoardSharingState(tx, input.viewerId, input.runtimeMemberId)).revision : undefined;
+    return { members: group.members, grants, sharingRevision, readableIds: new Set(readable.map(grant => grant.id)) };
+  };
+  const captureAuthority = (includeSharingRevision = false) => prisma.$transaction(tx => readAuthority(tx, includeSharingRevision),
+    { ...HOSTED_ONBOARDING_TRANSACTION_OPTIONS, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
   const captured = await captureAuthority();
   if (!captured) return null;
@@ -1186,38 +1254,87 @@ export async function readHostedGroupBoardData(input: {
   const capture: Extract<HostedGroupSharedReadCapture, { status: "ok" }> = {
     status: "ok", connections: [], grants,
     members: captured.members.map(member => ({ memberId: member.memberId, participantId: member.id, currentTurnHandles: [] })),
-    shares: grants.filter(grant => captured.readableIds.has(grant.id)
-      && (viewerMembership !== null || grant.grantorMemberId === input.viewerId))
+    shares: grants.filter(grant => captured.readableIds.has(grant.id))
       .map(grant => ({ ...grant, ciphertext: undefined })),
   };
   // Key access and decryption stay outside both authority transactions.
   const snapshots = await readHostedGroupSharedSnapshots({ capture, prisma, now: input.now,
-    options: {}, retainedHistory: true, runtimeMemberId: input.runtimeMemberId }).catch(() => null);
-  const current = await captureAuthority();
-  if (!current) return null;
-  const membershipId = current.members.find(member => member.memberId === input.viewerId)?.id ?? null;
-  const viewerCurrent = viewerMembership !== null && viewerMembership === membershipId;
-  return {
-    membershipId,
-    myScopes: current.grants.filter(grant => grant.grantorMemberId === input.viewerId).map(grant => grant.projectionScopeKey),
-    people: ids.map(memberId => {
-      const membership = current.members.find(member => member.memberId === memberId);
-      const sameMembership = membership && captured.members.some(member => member.id === membership.id);
-      return { memberId, member: Boolean(membership), projections: scopeKeys.map(projectionScopeKey => {
-        let projection: HostedGroupBoardProjection;
-        const grant = current.grants.find(grant => grant.grantorMemberId === memberId && grant.projectionScopeKey === projectionScopeKey);
-        if (memberId !== input.viewerId && !viewerCurrent) projection = { state: "hidden", records: [] };
-        else if (!grant) projection = { state: "not_granted", records: [] };
-        else {
-          const exact = grants.some(previous => previous.id === grant.id && previous.grantedAt.getTime() === grant.grantedAt.getTime());
-          const records = exact && sameMembership && current.readableIds.has(grant.id)
-            ? snapshots?.recordsByMemberAndScope.get(memberId)?.get(projectionScopeKey) : null;
-          projection = { state: records == null ? "pending" : records.length ? "available" : "missing", records: records ?? [] };
-        }
-        return { projectionScopeKey, ...projection };
-      }) };
-    }),
-  };
+    options: {}, retainedHistory: true, boardAgeGroups: true, runtimeMemberId: input.runtimeMemberId }).catch(() => {
+    throw hostedOnboardingError({ code: "BOARD_PROJECTION_UNAVAILABLE", httpStatus: 503, retryable: true,
+      message: "Shared numbers are temporarily unavailable." });
+  });
+  const projectCurrent = (current: Awaited<ReturnType<typeof readAuthority>>) => {
+    if (!current) return null;
+    const membershipId = current.members.find(member => member.memberId === input.viewerId)?.id ?? null;
+    if (viewerMembership !== membershipId) return null;
+    return {
+      membershipId,
+      sharingRevision: current.sharingRevision,
+      myScopes: current.grants.filter(grant => grant.grantorMemberId === input.viewerId).map(grant => grant.projectionScopeKey),
+      people: ids.map(memberId => {
+        const membership = current.members.find(member => member.memberId === memberId);
+        const sameMembership = membership && captured.members.some(member => member.id === membership.id);
+        const ageGroups: HostedVaultShareAgeGroup[] = [];
+        const projectionFor = (projectionScopeKey: string) => {
+          let projection: HostedGroupBoardProjection;
+          const grant = current.grants.find(grant => grant.grantorMemberId === memberId && grant.projectionScopeKey === projectionScopeKey);
+          if (!grant) projection = { state: "not_granted", records: [] };
+          else {
+            const exact = grants.some(previous => previous.id === grant.id && previous.grantedAt.getTime() === grant.grantedAt.getTime());
+            const records = exact && sameMembership && current.readableIds.has(grant.id)
+              ? snapshots?.recordsByMemberAndScope.get(memberId)?.get(projectionScopeKey) : null;
+            if (projectionScopeKey !== timingScope) ageGroups.push(...readableBoardAgeGroup(records,
+              snapshots?.ageGroupsByMemberAndScope, memberId, projectionScopeKey));
+            projection = { state: records == null ? "pending" : records.length ? "available" : "missing", records: records ?? [] };
+          }
+          return { projectionScopeKey, ...projection };
+        };
+        const projections = scopeKeys.map(projectionFor);
+        const demographics = consistentBoardAgeGroup(ageGroups);
+        return { memberId, member: Boolean(membership), projections,
+          ...(input.includeSleepTimes && memberId === input.otherId && { sleepTimes: projectionFor(timingScope) }),
+          ...(demographics ? { demographics } : {}) };
+      }),
+    };
+  }
+  const current = projectCurrent(await captureAuthority(!requestedScope));
+  return current && { ...current, atDisclosure: async (tx: Prisma.TransactionClient) => projectCurrent(await readAuthority(tx)) };
+}
+
+function readableBoardAgeGroup(
+  records: HostedRuntimeGroupSharedRecord[] | null | undefined,
+  ageGroups: Map<string, Map<string, HostedVaultShareAgeGroup>> | undefined,
+  memberId: string,
+  scopeKey: string,
+): HostedVaultShareAgeGroup[] {
+  const group = records == null ? undefined : ageGroups?.get(memberId)?.get(scopeKey);
+  return group ? [group] : [];
+}
+
+function consistentBoardAgeGroup(groups: readonly HostedVaultShareAgeGroup[]): HostedVaultShareAgeGroup | undefined {
+  const first = groups[0];
+  return first && groups.every(group => group.biologicalSex === first.biologicalSex && group.ageFrom === first.ageFrom)
+    ? first : undefined;
+}
+
+async function decryptSharedSnapshotBatch(
+  input: Parameters<typeof decryptHostedVaultShareProjectionSnapshots>[0],
+  boardAgeGroups: boolean | undefined,
+) {
+  if (boardAgeGroups) return decryptHostedVaultShareProjectionSnapshotsWithAgeGroups(input);
+  return (await decryptHostedVaultShareProjectionSnapshots(input))
+    .map(records => records === null ? null : { records, memberAgeGroup: undefined });
+}
+
+function rememberSnapshotAgeGroup(
+  groups: Map<string, Map<string, HostedVaultShareAgeGroup>> | undefined,
+  share: { grantorMemberId: string; projectionScopeKey: string },
+  snapshot: { memberAgeGroup?: HostedVaultShareAgeGroup } | null,
+): void {
+  if (!snapshot?.memberAgeGroup || !groups) return;
+  const memberGroups = groups.get(share.grantorMemberId) ?? new Map();
+  memberGroups.set(share.projectionScopeKey, snapshot.memberAgeGroup);
+  groups.set(share.grantorMemberId, memberGroups);
 }
 
 async function readHostedGroupSharedSnapshots(input: {
@@ -1226,6 +1343,7 @@ async function readHostedGroupSharedSnapshots(input: {
   now: Date;
   options: HostedGroupSharedReadOptions;
   retainedHistory?: boolean;
+  boardAgeGroups?: boolean;
   runtimeMemberId: string;
 }) {
   const { capture, prisma, now, options } = input;
@@ -1242,6 +1360,8 @@ async function readHostedGroupSharedSnapshots(input: {
   const recordsByMemberAndScope = new Map<
     string, Map<string, HostedRuntimeGroupSharedRecord[] | null>
   >();
+  const ageGroupsByMemberAndScope = input.boardAgeGroups
+    ? new Map<string, Map<string, HostedVaultShareAgeGroup>>() : undefined;
   let recordsBytes = 0;
   let dateCoverage: HostedGroupSharedDateCoverage | undefined;
   for (let offset = 0; offset < candidates.length; offset += 4) {
@@ -1265,17 +1385,18 @@ async function readHostedGroupSharedSnapshots(input: {
     const shares = batch.filter((share) => byId.has(share.id)).map((share) => ({
       ...share, ciphertext: byId.get(share.id),
     }));
-    const snapshots = await decryptHostedVaultShareProjectionSnapshots({
+    const snapshots = await decryptSharedSnapshotBatch({
       entries: shares, prisma, nowMs: now.getTime(),
       requestedHistoryDays: input.retainedHistory ? HOSTED_VAULT_SHARE_BOARD_HISTORY_DAYS : options.history ? 90 : 7,
-    });
+    }, input.boardAgeGroups);
     for (const [index, share] of shares.entries()) {
       readableGrantIds.add(share.id);
       const snapshot = snapshots[index];
       if (snapshot === undefined) throw new Error("Shared snapshot result is missing.");
-      let records = snapshot?.map(({ data, occurredAt, recordKey, source }) => ({
+      let records = snapshot?.records.map(({ data, occurredAt, recordKey, source }) => ({
         data, occurredAt, recordKey, ...(source ? { source } : {}),
       })) ?? null;
+      rememberSnapshotAgeGroup(ageGroupsByMemberAndScope, share, snapshot);
       if (options.history && isHostedVaultShareRecentDateProjectionKind(share.projectionScope.projectionKind)) {
         const page = pageHostedGroupSharedHistory(records ?? [], options.history);
         dateCoverage = page.dateCoverage;
@@ -1291,7 +1412,7 @@ async function readHostedGroupSharedSnapshots(input: {
     }
   }
 
-  return { recordsByMemberAndScope, readableGrantIds, dateCoverage };
+  return { recordsByMemberAndScope, readableGrantIds, dateCoverage, ageGroupsByMemberAndScope };
 }
 
 function sharedReadCapacityUnavailable(): HostedRuntimeGroupSharedReadResult {
@@ -1328,7 +1449,7 @@ function parseHostedGroupSharedReadProjectionScopes(
   projectionScopes: readonly HostedVaultShareSelectableProjectionScope[],
 ): HostedVaultShareSelectableProjectionScope[] {
   if (projectionScopes.length > 3) {
-    throw new TypeError("Hosted group shared read projection scope count is invalid.");
+    throw new ContractValidationError("Hosted group shared read projection scope count is invalid.");
   }
   const seen = new Set<string>();
   return projectionScopes.map((value) => {
@@ -1338,7 +1459,7 @@ function parseHostedGroupSharedReadProjectionScopes(
     );
     const key = buildHostedVaultShareProjectionScopeKey(scope);
     if (!HOSTED_GROUP_SHARED_READ_SELECTABLE_SCOPE_KEYS.has(key) || seen.has(key)) {
-      throw new TypeError("Hosted group shared read projection scope is invalid.");
+      throw new ContractValidationError("Hosted group shared read projection scope is invalid.");
     }
     seen.add(key);
     return scope;
@@ -1358,7 +1479,7 @@ function projectHostedGroupSourceAwareSleepRecordsToLegacy(
       || !("unit" in record.data)
       || !("value" in record.data)
     ) {
-      throw new TypeError("Source-aware sleep fallback record is invalid.");
+      throw new ContractValidationError("Source-aware sleep fallback record is invalid.");
     }
     const parsed = parseHostedVaultShareDeliveryRecord({
       data: {
@@ -1449,7 +1570,7 @@ function buildHostedGroupSharedDeviceSyncSources(
     for (const source of sourceRows) {
       const label = source.label.trim();
       if (!label || label.toLocaleLowerCase("en-US") === "junction") {
-        throw new TypeError("Hosted group shared device source label is invalid.");
+        throw new ContractValidationError("Hosted group shared device source label is invalid.");
       }
       const key = label.toLocaleLowerCase("en-US");
       const candidate: HostedVaultShareDeviceSyncSource = {
@@ -1473,7 +1594,7 @@ function buildHostedGroupSharedDeviceSyncSources(
     left.label.localeCompare(right.label, "en-US")
   );
   if (sources.length > HOSTED_VAULT_SHARE_DEVICE_SYNC_STATUS_MAX_SOURCES) {
-    throw new TypeError("Hosted group shared device source count exceeds the limit.");
+    throw new ContractValidationError("Hosted group shared device source count exceeds the limit.");
   }
   return sources;
 }
@@ -1513,6 +1634,8 @@ function resolveHostedGroupSharedSourceStatus(
   if (connectionStatus !== "connected") return connectionStatus;
   if (source.status === "disconnected") return "disconnected";
   if (source.status === "reauthorization_required") return "needs-reconnect";
+  // Only the coarse status is shared; the provider error stays private.
+  if (requiresConnectionSourceReconnect(source)) return "needs-reconnect";
   if (source.status !== "connected") return "needs-attention";
   const evidence = {
     firstSeenAt: source.firstSeenAt.toISOString(),
@@ -2409,6 +2532,7 @@ export async function saveHostedGroupBoardSharingTx(input: {
   runtimeMemberId: string;
   memberId: string;
   expectedMembershipId: string | null;
+  expectedSharingRevision?: string;
   selectedVaultShareProjectionScopes: readonly HostedVaultShareProjectionScope[];
   now: Date;
   tx: Prisma.TransactionClient;
@@ -2420,9 +2544,46 @@ export async function saveHostedGroupBoardSharingTx(input: {
   if (group?.runtimeMemberId !== input.runtimeMemberId) {
     throw hostedOnboardingError({ code: "HOSTED_GROUP_NOT_ACTIVE", httpStatus: 404, message: "This group is no longer available." });
   }
+  await assertBoardSharingCurrent(input.tx, input.memberId, input.runtimeMemberId,
+    input.expectedSharingRevision, input.selectedVaultShareProjectionScopes);
   return acceptHostedGroupJoinTx({
     ...input, additiveOnly: false, confirmationPublicBaseUrl: null,
     joinOrigin: "web", policyProjectionScopes: HOSTED_GROUP_BOARD_SCOPES,
+  });
+}
+
+/** Add only the Progress metrics after the caller proves the current provider audience. */
+export async function addHostedGroupPairBoardSharingTx(input: {
+  groupId: string;
+  runtimeMemberId: string;
+  memberId: string;
+  otherMemberId: string;
+  expectedMembershipId: string | null;
+  expectedSharingRevision?: string;
+  metrics: readonly ("steps" | "sleep")[];
+  now: Date;
+  tx: Prisma.TransactionClient;
+}): Promise<HostedGroupJoinAcceptanceTxResult> {
+  await lockHostedGroupRow(input.tx, input.groupId);
+  await input.tx.$queryRaw`SELECT member_id FROM hosted_thread_container
+    WHERE member_id = ${input.runtimeMemberId} FOR UPDATE`;
+  const group = await input.tx.hostedGroup.findUnique({ where: { id: input.groupId },
+    select: { runtimeMemberId: true, members: { take: 3, select: { memberId: true } } } });
+  const container = await input.tx.hostedThreadContainer.findUnique({ where: { memberId: input.runtimeMemberId },
+    select: { participants: { where: { removedAt: null }, take: 3, select: { participantMemberId: true } } } });
+  const pair = [input.memberId, input.otherMemberId];
+  const participants = container?.participants.map(person => person.participantMemberId) ?? [];
+  if (group?.runtimeMemberId !== input.runtimeMemberId || participants.length !== 2
+    || !pair.every(id => participants.includes(id)) || group.members.some(person => !pair.includes(person.memberId))) {
+    throw hostedOnboardingError({ code: "PROGRESS_SHARING_AUDIENCE_CHANGED", httpStatus: 409,
+      message: "The people in this room changed. Reload before sharing." });
+  }
+  const selectedVaultShareProjectionScopes = HOSTED_GROUP_BOARD_SCOPES.filter((_, index) =>
+    index === 1 && input.metrics.includes("sleep") || index === 2 && input.metrics.includes("steps"));
+  await assertBoardSharingCurrent(input.tx, input.memberId, input.runtimeMemberId, input.expectedSharingRevision, selectedVaultShareProjectionScopes);
+  return acceptHostedGroupJoinTx({
+    ...input, additiveOnly: true, confirmationPublicBaseUrl: null, joinOrigin: "web",
+    policyProjectionScopes: HOSTED_GROUP_BOARD_SCOPES, selectedVaultShareProjectionScopes,
   });
 }
 
@@ -2706,6 +2867,36 @@ async function acceptHostedGroupJoinTx(input: {
     revokedVaultShareProjectionKinds,
     revokedVaultShareProjectionScopes,
   };
+}
+
+/** Reuse the sharing editor's scoped revocation without resaving other shares. */
+export async function revokeHostedGroupMemberHealthSharesTx(input: {
+  memberId: string;
+  membershipId: string;
+  now: Date;
+  projectionScopes: readonly HostedVaultShareProjectionScope[];
+  tx: Prisma.TransactionClient;
+}): Promise<number | null> {
+  const { memberId, membershipId, now, projectionScopes, tx } = input;
+  const where = { id: membershipId, memberId };
+  const target = await tx.hostedGroupMember.findUnique({ where, select: { groupId: true } });
+  if (!target) return null;
+
+  await lockHostedGroupRow(tx, target.groupId);
+  await lockHostedMemberRow(tx, memberId);
+  const membership = await tx.hostedGroupMember.findUnique({
+    where,
+    select: { group: { select: { runtimeMemberId: true } }, member: { select: { suspendedAt: true } } },
+  });
+  if (!membership?.group.runtimeMemberId) return null;
+  assertHostedMemberNotSuspended(membership.member);
+  return revokeHostedVaultSharesTx({
+    destinationMemberId: membership.group.runtimeMemberId,
+    grantorMemberId: memberId,
+    now,
+    projectionScopes: includeLegacyHostedGroupSleepProjectionScopes(projectionScopes),
+    tx,
+  });
 }
 
 export async function revokeHostedGroupMemberEmailShareTx(input: {

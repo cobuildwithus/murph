@@ -132,7 +132,7 @@ export async function retrieveAndExpireHostedUsageCreditStripeSession(input: {
   return session;
 }
 
-async function retrieveHostedUsageCreditStripeSession(input: {
+export async function retrieveHostedUsageCreditStripeSession(input: {
   purchase: HostedUsageCreditPurchase;
   sessionId: string;
   stripe: Stripe;
@@ -166,6 +166,24 @@ export function projectHostedUsageCreditStripeSessionState(
     return "checkout_open";
   }
   throw buildHostedUsageCreditInvariantError("stripe_session_state_invalid");
+}
+
+/**
+ * Stripe's two final no-payment answers for one Checkout Session, as the
+ * released purchase records them: an expired unpaid Session, or a complete
+ * unpaid Session whose delayed payment failed. A released purchase must keep
+ * matching its live Session.
+ */
+export function isHostedUsageCreditCheckoutFinalNoPayment(input: {
+  session: Pick<Stripe.Checkout.Session, "payment_status" | "status">;
+  status: HostedUsageCreditPurchase["status"];
+}): boolean {
+  if (input.session.payment_status !== "unpaid") {
+    return false;
+  }
+  return input.status === "expired"
+    ? input.session.status === "expired"
+    : input.status === "payment_failed" && input.session.status === "complete";
 }
 
 export async function reconstructHostedUsageCreditStripeCheckoutRequest(input: {

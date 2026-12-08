@@ -1,6 +1,13 @@
+import { HOSTED_DEVICE_SYNC_CALLBACK_PROOF_MAX_AGE_SECONDS } from "../device-sync/browser-callback-proof";
+import { expireHostedLinqGroupRiskBatch } from "../hosted-routing/linq-group-risk-ledger";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type { Prisma, PrismaClient } from "@prisma/client";
 
 import { hostedConnectedAppStartedIntentOwnerCutoff } from "../connected-apps/connect-intent-ownership";
+import {
+  HOSTED_SOURCE_DELIVERY_STALL_MAILBOX_DEDUPE_PREFIX,
+  HOSTED_SOURCE_DELIVERY_STALL_MAILBOX_KIND,
+} from "../device-sync/source-delivery-stall-episode";
 import { hostedRuntimeMemberEligibleSql } from "../hosted-onboarding/member-access";
 import { getPrisma } from "../prisma";
 import { HOSTED_OPERATOR_TASK_RESULT_RETENTION_MS } from "../hosted-ops/operator-task-retention";
@@ -23,6 +30,8 @@ export const HOSTED_MAILBOX_STRUCTURAL_RETENTION_MS = 30 * DAY_MS;
 export const HOSTED_INGRESS_LATENCY_TRACE_RETENTION_MS = 7 * DAY_MS;
 export const HOSTED_TYPING_ALERT_RETENTION_MS = 30 * DAY_MS;
 export const HOSTED_DEVICE_WEBHOOK_TRACE_RETENTION_MS = 30 * DAY_MS;
+// Requests expire after an hour and answer repeat calls for an hour after their decision; the rest is record.
+export const HOSTED_CUSTOM_CONNECTION_ACTION_RETENTION_MS = 30 * DAY_MS;
 export const HOSTED_LINQ_PROVIDER_EVENT_DIAGNOSTIC_RETENTION_MS = 7 * DAY_MS;
 export const HOSTED_RUNTIME_LEDGER_RETENTION_MS = 30 * DAY_MS;
 // Every batched retention category uses ordered work with an explicit per-run
@@ -35,8 +44,8 @@ export const HOSTED_RETENTION_MAX_BATCHES = 4;
 export const HOSTED_CALLBACK_REQUEST_NONCE_RETENTION_MAX_BATCHES =
   HOSTED_RETENTION_MAX_BATCHES * 100;
 // Short-lived control artifacts are normally tiny and should never inherit the
-// high-volume diagnostic drain budget. Across the ten categories below this caps
-// one hourly pass at 20 statements and 5,000 deleted or compacted rows.
+// high-volume diagnostic drain budget. Across the eleven categories below this caps
+// one hourly pass at 22 statements and 5,500 deleted or compacted rows.
 export const HOSTED_CONTROL_ARTIFACT_RETENTION_BATCH_SIZE = 250;
 export const HOSTED_CONTROL_ARTIFACT_RETENTION_MAX_BATCHES = 2;
 // Clinical Records started intents remain the completion owner after their
@@ -55,14 +64,18 @@ type HostedRuntimeRecheckSignal = (input: {
 
 export interface HostedControlPlaneRetentionCleanupResult {
   compactedLinqProviderEventDiagnostics: number;
+  expiredLinqGroupRisk: { handles: number; sightings: number };
   expiredAssistantRuntimeIssuesDeleted: number;
   expiredAuthRecordsDeleted: number;
+  expiredAppleClinicalBatches: number;
   expiredClinicalRecordConnectIntentsDeleted: number;
   expiredClinicalRecordOauthSessionsDeleted: number;
   expiredConnectedAppConnectIntentsDeleted: number;
   expiredConversationPolicyNonRepliesRecorded: number;
   expiredDeviceConnectIntentsDeleted: number;
   expiredDeviceOauthSessionsDeleted: number;
+  expiredCustomConnectionAuthorizationsDeleted: number;
+  expiredCustomConnectionActionRequestsDeleted: number;
   expiredDeviceWebhookTracesDeleted: number;
   expiredEmailPublicBootstrapAttemptsDeleted: number;
   expiredGroupParticipantObservationsDeleted: number;
@@ -134,13 +147,19 @@ export async function runHostedControlPlaneRetentionCleanup(input: {
     now,
     prisma,
   });
+  const expiredLinqGroupRisk = await expireHostedLinqGroupRiskBatch({ now, prisma });
   const compactedLinqProviderEventDiagnostics = await compactOldLinqProviderEventDiagnostics({
     now,
     prisma,
   });
   const expiredRuntimePutDrainsDeleted = await deleteExpiredRuntimePutDrains({ now, prisma });
 
+  const expiredCustomConnectionAuthorizationsDeleted = await deleteExpiredCustomConnectionAuthorizations({ now, prisma });
+  const expiredCustomConnectionActionRequestsDeleted = await deleteExpiredCustomConnectionActionRequests({ now, prisma });
+  const expiredAppleClinicalBatches = await expireAppleClinicalBatches({ now, prisma });
   return {
+    expiredAppleClinicalBatches,
+    expiredLinqGroupRisk,
     compactedLinqProviderEventDiagnostics,
     expiredAssistantRuntimeIssuesDeleted,
     expiredAuthRecordsDeleted,
@@ -151,6 +170,8 @@ export async function runHostedControlPlaneRetentionCleanup(input: {
       expiredMailboxItems.policyNonReplies,
     expiredDeviceConnectIntentsDeleted,
     expiredDeviceOauthSessionsDeleted,
+    expiredCustomConnectionAuthorizationsDeleted,
+    expiredCustomConnectionActionRequestsDeleted,
     expiredDeviceWebhookTracesDeleted,
     expiredEmailPublicBootstrapAttemptsDeleted,
     expiredGroupParticipantObservationsDeleted,
@@ -422,7 +443,10 @@ export async function retireExpiredMailboxContent(input: {
   // constraint was installed, so retention deletes that already-handled legacy
   // tombstone directly instead of inventing a causal sequence. Both content
   // retirement and later structural pruning are bounded so an hourly cleanup
-  // cannot monopolize the production pool while a backlog drains.
+  // cannot monopolize the production pool while a backlog drains. A wearable
+  // no-data check-in keeps its retired row: that row's dedupe key is the only
+  // record that its silence episode was already asked about, and pruning it
+  // let the same months-old episode be asked about again every 30 days.
   return await runMailboxRetentionBatches(async () => {
     const rows = await input.prisma.$queryRaw<
       Array<{
@@ -583,6 +607,10 @@ export async function retireExpiredMailboxContent(input: {
         WHERE item."content_retired_at" IS NOT NULL
           AND item."retention_disposition" IS NULL
           AND item."created_at" < ${structuralCutoff}
+          AND NOT (
+            item."kind" = ${HOSTED_SOURCE_DELIVERY_STALL_MAILBOX_KIND}
+            AND starts_with(item."dedupe_key", ${HOSTED_SOURCE_DELIVERY_STALL_MAILBOX_DEDUPE_PREFIX})
+          )
           AND NOT EXISTS (
             SELECT 1
             FROM "hosted_member" AS member
@@ -796,6 +824,28 @@ export async function deleteExpiredDeviceOauthSessions(input: {
   `);
 }
 
+export async function expireAppleClinicalBatches({ now, prisma }: { now: Date; prisma: PrismaClient }) {
+  const count = await runControlArtifactRetentionBatches(() => prisma.$executeRaw`
+    WITH due AS MATERIALIZED (
+      SELECT member_id, batch_id, status FROM apple_clinical_batch WHERE expires_at <= ${now}
+      ORDER BY expires_at, member_id, batch_id LIMIT ${HOSTED_CONTROL_ARTIFACT_RETENTION_BATCH_SIZE}
+      FOR UPDATE SKIP LOCKED
+    ), expired AS (
+      UPDATE apple_clinical_batch b SET status = 'expired', expires_at = ${new Date(now.getTime() + 30 * DAY_MS)}
+      FROM due WHERE (b.member_id, b.batch_id) = (due.member_id, due.batch_id) AND due.status = 'queued'
+    )
+    DELETE FROM apple_clinical_batch b USING due
+    WHERE (b.member_id, b.batch_id) = (due.member_id, due.batch_id) AND due.status <> 'queued'
+  `);
+  const cleanup = await prisma.appleClinicalBatch.findMany({ where: { status: { not: "queued" }, stageId: { not: null } },
+    select: { memberId: true, batchId: true, stageId: true }, orderBy: { expiresAt: "asc" }, take: 16 });
+  if (cleanup.length) {
+    const { clearOwnedAppleStage } = await import("../clinical-records/apple-batches");
+    for (const row of cleanup) await clearOwnedAppleStage(row, prisma);
+  }
+  return count;
+}
+
 async function deleteExpiredClinicalRecordConnectIntents(input: {
   now: Date;
   prisma: Pick<PrismaClient, "$executeRaw">;
@@ -826,11 +876,14 @@ export async function deleteExpiredClinicalRecordOauthSessions(input: {
   now: Date;
   prisma: Pick<PrismaClient, "$executeRaw">;
 }): Promise<number> {
+  // Keep native callback routing and replay evidence through the proof's lifetime.
+  const proofCutoff = new Date(input.now.getTime() - HOSTED_DEVICE_SYNC_CALLBACK_PROOF_MAX_AGE_SECONDS * 1000);
   return await runControlArtifactRetentionBatches(() => input.prisma.$executeRaw`
     WITH doomed AS MATERIALIZED (
       SELECT oauth_session."state_hash"
       FROM "clinical_record_oauth_session" AS oauth_session
       WHERE oauth_session."expires_at" <= ${input.now}
+        AND (oauth_session."app_return" IS NULL OR oauth_session."created_at" <= ${proofCutoff})
         AND (
           oauth_session."consumed_at" IS NULL
           OR NOT EXISTS (
@@ -974,7 +1027,7 @@ export async function deleteExpiredRuntimePutDrains(input: {
       SELECT drain."user_id", drain."write_id"
       FROM "hosted_runtime_put_drain" AS drain
       WHERE drain."completed_at" < ${cutoff}
-        AND drain."kind" IN ('replica', 'snapshot')
+        AND drain."kind" IN ('replica', 'snapshot', 'apple_clinical')
         AND NOT EXISTS (
           SELECT 1
           FROM "hosted_runtime_owner" AS owner
@@ -1104,8 +1157,46 @@ export function normalizeHostedRetentionDate(value: Date | string): Date {
   const date = value instanceof Date ? value : new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    throw new TypeError("Hosted retention cleanup date must be valid.");
+    throw new ContractValidationError("Hosted retention cleanup date must be valid.");
   }
 
   return date;
+}
+
+export async function deleteExpiredCustomConnectionAuthorizations(input: {
+  now: Date;
+  prisma: Pick<PrismaClient, "$executeRaw">;
+}): Promise<number> {
+  return runControlArtifactRetentionBatches(() => input.prisma.$executeRaw`
+    WITH doomed AS MATERIALIZED (
+      SELECT pending."connection_id"
+      FROM "hosted_mcp_pending_authorization" AS pending
+      WHERE pending."expires_at" <= ${input.now}
+      ORDER BY pending."expires_at", pending."connection_id"
+      LIMIT ${HOSTED_CONTROL_ARTIFACT_RETENTION_BATCH_SIZE}
+      FOR UPDATE OF pending SKIP LOCKED
+    )
+    DELETE FROM "hosted_mcp_pending_authorization" AS pending
+    USING doomed WHERE pending."connection_id" = doomed."connection_id"
+  `);
+}
+
+/** A request older than 30 days can no longer be confirmed or reused. A confirmation holding its row is skipped. */
+export async function deleteExpiredCustomConnectionActionRequests(input: {
+  now: Date;
+  prisma: Pick<PrismaClient, "$executeRaw">;
+}): Promise<number> {
+  const cutoff = new Date(input.now.getTime() - HOSTED_CUSTOM_CONNECTION_ACTION_RETENTION_MS);
+  return runRetentionBatches(() => input.prisma.$executeRaw`
+    WITH doomed AS MATERIALIZED (
+      SELECT request."id"
+      FROM "hosted_mcp_action_request" AS request
+      WHERE request."created_at" < ${cutoff}
+      ORDER BY request."created_at", request."id"
+      LIMIT ${HOSTED_RETENTION_BATCH_SIZE}
+      FOR UPDATE OF request SKIP LOCKED
+    )
+    DELETE FROM "hosted_mcp_action_request" AS request
+    USING doomed WHERE request."id" = doomed."id"
+  `);
 }

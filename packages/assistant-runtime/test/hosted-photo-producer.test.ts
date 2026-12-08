@@ -6,7 +6,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { addBodyMeasurement, addMeasurement, addMeal, buildBodyMeasurementEventDraft, deleteEvent, initializeVault, runMealPhotoMaintenance } from "@murphai/core";
 import { publishHostedWorkspaceMediaReferences, publishHostedWorkspaceMediaReferencesForSnapshot, readHostedMediaReferenceCatalogue, writeHostedMediaReferenceCatalogue, releaseHostedPhotoIntents } from "../src/hosted-runtime/media-references.ts";
 import { HOSTED_MEDIA_REFS_SCHEMA } from "@murphai/runtime-state/node";
-import { createHostedMealMediaBudget, runHostedMealMediaMaintenance } from "../src/hosted-runtime/meal-media-maintenance.ts";
+import { HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS, createHostedMealMediaBudget, runHostedMealMediaMaintenance } from "../src/hosted-runtime/meal-media-maintenance.ts";
 import { createMealMediaStore, mediaFailure } from "./hosted-meal-media.harness.ts";
 
 const roots: string[] = [];
@@ -127,7 +127,7 @@ test("a stalled full-photo head yields at deadline and the committed cursor adva
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   let started!: () => void; const reached = new Promise<void>(resolve => { started = resolve; });
   f.store.hooks.before = async operation => { if (operation === "record") { started(); await new Promise(() => {}); } };
-  const running = f.pass(); await reached; await vi.advanceTimersByTimeAsync(2_000);
+  const running = f.pass(); await reached; await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
   expect(await running).toMatchObject({ pending: 2 });
   const first = f.store.calls[0]!.mediaId;
   await f.accept(); await f.cold(); f.store.hooks.before = undefined;

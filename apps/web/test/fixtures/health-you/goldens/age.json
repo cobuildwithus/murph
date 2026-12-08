@@ -1,0 +1,159 @@
+{
+  "value": 46.4,
+  "real": 51.2,
+  "gap": -4.8,
+  "low": 36.1,
+  "high": 56.7,
+  "history": [
+    {
+      "date": "2024-12-28",
+      "age": 48.5,
+      "real": 50.9
+    },
+    {
+      "date": "2025-01-04",
+      "age": 48.6,
+      "real": 50.9
+    },
+    {
+      "date": "2025-01-11",
+      "age": 48.6,
+      "real": 50.9
+    },
+    {
+      "date": "2025-01-18",
+      "age": 48.6,
+      "real": 51
+    },
+    {
+      "date": "2025-01-25",
+      "age": 45.9,
+      "real": 51
+    },
+    {
+      "date": "2025-02-01",
+      "age": 45.9,
+      "real": 51
+    },
+    {
+      "date": "2025-02-08",
+      "age": 45.9,
+      "real": 51
+    },
+    {
+      "date": "2025-02-15",
+      "age": 45.8,
+      "real": 51
+    },
+    {
+      "date": "2025-02-22",
+      "age": 45.8,
+      "real": 51.1
+    },
+    {
+      "date": "2025-03-01",
+      "age": 46.1,
+      "real": 51.1
+    },
+    {
+      "date": "2025-03-08",
+      "age": 46.2,
+      "real": 51.1
+    },
+    {
+      "date": "2025-03-15",
+      "age": 46.2,
+      "real": 51.1
+    },
+    {
+      "date": "2025-03-22",
+      "age": 46.2,
+      "real": 51.1
+    },
+    {
+      "date": "2025-03-29",
+      "age": 46.4,
+      "real": 51.2
+    }
+  ],
+  "historyLabel": "Reconstructed using the current model and available dated measurements.",
+  "weeks": [
+    {
+      "weekStart": "2025-01-05",
+      "daysAged": 7,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-01-12",
+      "daysAged": 7,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-01-19",
+      "daysAged": 7,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-01-26",
+      "daysAged": 7,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-02-02",
+      "daysAged": 6.15,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-02-09",
+      "daysAged": 5.46,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-02-16",
+      "daysAged": 6.79,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-02-23",
+      "daysAged": 8.45,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-03-02",
+      "daysAged": 7.92,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-03-09",
+      "daysAged": 6.15,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-03-16",
+      "daysAged": 7.28,
+      "basis": "observed"
+    },
+    {
+      "weekStart": "2025-03-23",
+      "daysAged": 7.92,
+      "basis": "observed"
+    }
+  ],
+  "events": [
+    {
+      "date": "2025-01-22",
+      "kind": "bloodWork",
+      "label": "Blood work"
+    },
+    {
+      "date": "2025-01-22",
+      "kind": "foodWeek",
+      "label": "Food week"
+    },
+    {
+      "date": "2025-03-05",
+      "kind": "foodWeek",
+      "label": "Food week"
+    }
+  ]
+}

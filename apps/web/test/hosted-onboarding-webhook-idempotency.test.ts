@@ -1,3 +1,6 @@
+// This lane exercises unblocked planning; real risk ingress has separate PostgreSQL proof.
+vi.mock("@/src/lib/hosted-onboarding/linq-sender-block", () => ({ readHostedLinqSenderBlockWebhookResponse: vi.fn(async () => null) }));
+vi.mock("@/src/lib/hosted-onboarding/linq-group-risk-webhook", () => ({ observeHostedLinqGroupRiskWebhook: vi.fn(async () => undefined), recordHostedLinqGroupRosterEvidenceAfterCommit: vi.fn(async () => undefined) }));
 import { linqRoster } from "./support/linq-roster";
 import { HostedBillingStatus } from "@prisma/client";
 import {
@@ -33,7 +36,6 @@ const mocks = vi.hoisted(() => ({
   countHostedMemberHomeLinqBindingsByRecipientPhone: vi.fn(),
   appendHostedMailboxEnvelopeTx: vi.fn(),
   readHostedMailboxItemByDedupeKey: vi.fn(),
-  readHostedMailboxItemOwnerById: vi.fn(),
   readHostedMemberHomeLinqRoute: vi.fn(),
   readHostedMemberRoutingRecord: vi.fn(),
   readHostedMemberRoutingState: vi.fn(),
@@ -143,7 +145,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", () => ({
       tx: input.tx,
     }),
   readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-  readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
 }));
 
 vi.mock("@/src/lib/hosted-groups/group-join-confirmation", () => ({
@@ -202,6 +203,18 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-routing-store", async () => {
       mocks.countHostedMemberHomeLinqBindingsByRecipientPhone,
     lookupHostedMemberRoutingByHomeLinqChatId:
       mocks.lookupHostedMemberRoutingByHomeLinqChatId,
+    readHostedLinqDirectRoutingTx: async (input: Parameters<typeof actual.readHostedLinqDirectRoutingTx>[0]) => {
+      const home = await mocks.lookupHostedMemberRoutingByHomeLinqChatId({
+        linqChatId: input.chatId, prisma: input.prisma, projection: "core",
+      });
+      return {
+        home: home ? { core: home.core, memberId: home.core.id } : null,
+        routingRecord: input.lockedMember
+          ? await mocks.readHostedMemberRoutingRecord({ memberId: input.lockedMember.memberId, prisma: input.prisma })
+          : null,
+        hasForeignPendingOwner: false,
+      };
+    },
     lookupHostedMemberCoreByPendingLinqParticipantContact:
       mocks.lookupHostedMemberCoreByPendingLinqParticipantContact,
     projectHostedMemberRoutingState: mocks.projectHostedMemberRoutingState,
@@ -338,7 +351,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
     }) => {
       const envelope: HostedDomainRootKeyEnvelopeV1 = {
         authoritySignature: {
-          alg: "GCP-KMS-EC-P256-SHA256",
+          alg: "GCP-KMS-ML-DSA-65",
           keyVersionName: "test-authority-key",
           signature: "test-signature",
           signedAt: "2026-03-26T00:00:00.000Z",
@@ -381,10 +394,6 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       item: {
         id: "mailbox_evt_123",
       },
-    });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValue({
-      id: "mailbox_evt_123",
-      userId: "member_123",
     });
     mocks.sendHostedLinqChatMessage.mockResolvedValue({
       chatId: "chat_123",
@@ -1409,6 +1418,11 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
     prisma.hostedLinqDelivery.findMany.mockImplementation(async (query: {
       where?: { template?: string };
     }) => query.where?.template === "group_join_outreach" ? [outreach] : []);
+    prisma.$queryRaw.mockImplementation(async (query) => {
+      return readRawQuerySql(query).toLowerCase().includes("hosted_group_join_outreach")
+        ? [{ joinCode: "join_active_member", outreachId: "hgrpjoa_active_member" }]
+        : [{ id: "member_123" }];
+    });
     prisma.hostedGroupJoinOutreach.findFirst.mockResolvedValue({
       offer: outreach.groupJoinOutreach.offer,
     });
@@ -1835,7 +1849,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
     const refreshedAccessReadOrder =
       prisma.hostedMember.findUnique.mock.invocationCallOrder[3]!;
     const selectedMemberLockIndex = prisma.$queryRaw.mock.calls.findIndex(([sql]) =>
-      sql.join(" ").toLowerCase().includes('from "hosted_member"'),
+      readRawQuerySql(sql).toLowerCase().includes('from "hosted_member"'),
     );
     expect(selectedMemberLockIndex).toBeGreaterThanOrEqual(0);
     const selectedMemberLockOrder =
@@ -2204,10 +2218,21 @@ function buildLinqProviderWebhookBody(input: {
   });
 }
 
+function readRawQuerySql(query: TemplateStringsArray | { sql?: string }): string {
+  return Array.isArray(query)
+    ? query.join(" ")
+    : ("sql" in query && typeof query.sql === "string" ? query.sql : "");
+}
+
 function createPrismaStub() {
   const prisma = {
+    hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
     $executeRaw: vi.fn().mockResolvedValue([]),
-    $queryRaw: vi.fn().mockResolvedValue([{ id: "member_123" }]),
+    $queryRaw: vi.fn(async (query: TemplateStringsArray | { sql?: string }): Promise<Array<Record<string, unknown>>> => {
+      return readRawQuerySql(query).toLowerCase().includes("hosted_group_join_outreach")
+        ? []
+        : [{ id: "member_123" }];
+    }),
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma)),
     // Inbound planning consults pending pre-member group-join outreach to
     // recover the originating group. This fixture has no outreach rows.

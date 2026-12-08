@@ -1,4 +1,15 @@
+import { webcrypto } from "node:crypto";
+import { ORACLE_LIFETIME_PAGE_CALLBACK_MS, ORACLE_LIFETIME_PAGE_HEADER } from "@murphai/hosted-execution/clinical-records-boundary";
+import { createPlatform as createSnapshotPlatform, createHostedWorkspaceRuntimeBridgeJobOptions, createWorkspaceReadResponse } from "./hosted-checkpoint-platform-fixture.ts";
+import { createCloudflareWorkspaceSnapshotPort } from "../src/runtime-platform/workspace-snapshot-port.ts";
+import { createAssistantOutboxIntent } from "@murphai/assistant-engine/assistant-outbox";
+import { initializeVault } from "@murphai/core";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import { expectedManagedSnapshotEtag } from "../src/managed-snapshot-upload.ts";
+import { createHostedRuntimeGroupToolPort } from "../src/runtime-platform/group-tool-port.ts";
 import { createOutboundMultipartTestBucket } from "./multipart-bucket-fixtures.ts";
 import { createLegacyHostedBundleFixtureStore } from "./legacy-bundle-fixtures.js";
 import assert from "node:assert/strict";
@@ -35,7 +46,7 @@ import {
   sealHostedSecureBox,
   serializeHostedEmailThreadTarget,
   serializeHostedSecureBoxEnvelope,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -46,6 +57,7 @@ import {
   buildHostedMailboxPayloadScope,
   buildHostedMailboxPayloadSecureBoxAad,
   HOSTED_MAILBOX_PAYLOAD_SCHEMA,
+  HOSTED_WEB_REQUEST_MAX_BYTES,
   isHostedRuntimePrivateImageDeliveryUrl,
   type HostedWorkspaceCheckpointRequest,
   type HostedWorkspaceReadResponse,
@@ -159,7 +171,7 @@ import {
 import {
   HOSTED_EXECUTION_DEVICE_SYNC_NO_DATA_OUTREACH_PATH,
   HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_SNAPSHOT_PATH,
-  isAllowedHostedRunnerWebControlRequest,
+  readHostedRunnerWebControlPolicy,
   readHostedRunnerWebControlRoute,
 } from "../src/runner-outbound/shared-web-control-policy.ts";
 import {
@@ -205,6 +217,7 @@ import type {
   ResourceTestBackends,
 } from "./runtime-resource-fixture-contracts.ts";
 import {
+  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
   TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
@@ -229,7 +242,6 @@ vi.mock("../src/hosted-email/routes.ts", async () => {
 const RUNNER_PROXY_TOKEN = "proxy-token";
 const RUNNER_PROXY_TOKEN_HEADER = "x-hosted-execution-runner-proxy-token";
 const MISSING_ARTIFACT_URL = `http://artifacts.worker/objects/${"a".repeat(64)}`;
-const HEARTBEAT_URL = "http://runner-control.worker/internal/active-invocation/heartbeat";
 const PRIVATE_MEDIA_PUBLISH_EXPIRES_AT = "2033-05-18T03:33:20.000Z";
 const PRIVATE_MEDIA_PUBLISH_URL =
   `https://murph-hosted.cobuildwithus.workers.dev/private-media/v1/v1.${"a".repeat(16)}.${"b".repeat(32)}/group-avatar.png?exp=2000000000`;
@@ -241,12 +253,17 @@ type HostedSystemProgressProjection = Required<Pick<
 >>;
 const ALLOWLISTED_WEB_CONTROL_CASES = [
   {
+    body: { action: "read_current" },
+    name: "hosted group tool",
+    path: HOSTED_RUNTIME_GROUP_TOOL_PATH,
+  },
+  {
     body: { days: 7, limit: 10 },
     name: "hosted usage diagnostics",
     path: HOSTED_RUNTIME_USAGE_DIAGNOSTICS_PATH,
   },
   {
-    body: { feedback: { idempotencyKey: "a".repeat(64), kind: "feature_request", relatedChangelogItemIds: [],
+    body: { feedback: { idempotencyKey: "a".repeat(64), kind: "feature_request",
       summary: "Usage optimization audit: Reduce repeated large output." } },
     name: "hosted anonymous usage feedback",
     path: HOSTED_RUNTIME_USAGE_FEEDBACK_RECORD_PATH,
@@ -382,7 +399,6 @@ const ALLOWLISTED_WEB_CONTROL_CASES = [
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_interest",
-        relatedChangelogItemIds: ["native-message-formatting"],
         summary: "Interested in native message formatting.",
       },
     },
@@ -711,10 +727,6 @@ describe("handleRunnerOutboundRequest", () => {
       path: HOSTED_RUNTIME_CRYPTO_ROOT_PATH,
     },
   ])("rejects unavailable web-control proxy path: $name", async ({ body, path }) => {
-    expect(isAllowedHostedRunnerWebControlRequest({
-      method: "POST",
-      path,
-    })).toBe(false);
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -766,27 +778,81 @@ describe("handleRunnerOutboundRequest", () => {
   });
 
   it("allowlists hosted action approval request, read, and consume routes", () => {
-    expect(isAllowedHostedRunnerWebControlRequest({
+    expect(readHostedRunnerWebControlPolicy({
       method: "POST",
       path: HOSTED_RUNTIME_ACTION_APPROVAL_REQUEST_PATH,
-    })).toBe(true);
-    expect(isAllowedHostedRunnerWebControlRequest({
+    }).allowed).toBe(true);
+    expect(readHostedRunnerWebControlPolicy({
       method: "POST",
       path: HOSTED_RUNTIME_ACTION_APPROVAL_READ_PATH,
-    })).toBe(true);
-    expect(isAllowedHostedRunnerWebControlRequest({
+    }).allowed).toBe(true);
+    expect(readHostedRunnerWebControlPolicy({
       method: "POST",
       path: HOSTED_RUNTIME_ACTION_APPROVAL_CONSUME_PATH,
-    })).toBe(true);
+    }).allowed).toBe(true);
   });
 
   it.each(ALLOWLISTED_WEB_CONTROL_CASES)(
-    "proxies allowlisted hosted web-control path: $name",
+    "rejects missing runtime authority before proxying: $name",
     async ({ body, path }) => {
-      expect(isAllowedHostedRunnerWebControlRequest({
-        method: "POST",
-        path,
-      })).toBe(true);
+      const validateRuntimeWriteFence = vi.fn(async () => true);
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+
+      const response = await handleRunnerOutboundRequest(
+        new Request(`http://web-control.worker${path}`, {
+          body: JSON.stringify(body),
+          headers: createRunnerProxyHeaders({ "content-type": "application/json; charset=utf-8" }),
+          method: "POST",
+        }),
+        createRunnerOutboundEnv({
+          runtimeControl: { getByName: () => ({ validateRuntimeWriteFence }) },
+        }),
+        "member_123",
+      );
+
+      expect(response.status).toBe(401);
+      expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(ALLOWLISTED_WEB_CONTROL_CASES)(
+    "preserves Web authority rejection without a legacy RPC: $name",
+    async ({ body, path }) => {
+      const validateRuntimeWriteFence = vi.fn(async () => false);
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response("unauthorized", { status: 401 }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const response = await handleRunnerOutboundRequest(
+        new Request(`http://web-control.worker${path}`, {
+          body: JSON.stringify(body),
+          headers: createRunnerWriteFenceProxyHeaders({ "content-type": "application/json; charset=utf-8" }),
+          method: "POST",
+        }),
+        createRunnerOutboundEnv({
+          runtimeControl: { getByName: () => ({ validateRuntimeWriteFence }) },
+        }),
+        "member_123",
+      );
+
+      expect(response.status).toBe(401);
+      expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const headers = new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
+      expect(headers.get("x-hosted-runtime-attempt-id")).toBe("attempt_1");
+      expect(headers.get("x-hosted-runtime-lease-generation")).toBe("9");
+    },
+  );
+
+  it.each([
+    ...ALLOWLISTED_WEB_CONTROL_CASES.map(entry => ({ ...entry, lifetimeHint: false })),
+    ...ALLOWLISTED_WEB_CONTROL_CASES.filter(entry => [HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
+      HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH].some(path => path === entry.path))
+      .map(entry => ({ ...entry, lifetimeHint: true })),
+  ])(
+    "proxies allowlisted hosted web-control path: $name (lifetime hint $lifetimeHint)",
+    async ({ body, path, lifetimeHint }) => {
 
       const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
       const responseBody = path === "/api/internal/hosted-workspace/checkpoint"
@@ -819,6 +885,7 @@ describe("handleRunnerOutboundRequest", () => {
         new Request(`http://web-control.worker${path}`, {
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           headers: createRunnerWriteFenceProxyHeaders({
+            ...(lifetimeHint && { [ORACLE_LIFETIME_PAGE_HEADER]: "1" }),
             ...(body === undefined
               ? {}
               : {
@@ -877,6 +944,9 @@ describe("handleRunnerOutboundRequest", () => {
       expect(headers.get("x-hosted-execution-user-id")).toBe("member_123");
       expect(headers.get("authorization")).toBeNull();
       expect(headers.get("x-api-key")).toBeNull();
+      expect(headers.get("x-hosted-runtime-attempt-id")).toBe("attempt_1");
+      expect(headers.get("x-hosted-runtime-lease-generation")).toBe("9");
+      expect(runtimeOwnerClient.commandHostedRuntimeOwner).not.toHaveBeenCalled();
       expect(headers.get("x-hosted-execution-signature")).toBeTruthy();
       expect(headers.get("x-hosted-execution-signature")).not.toBe("child-signature");
       expect(headers.get("x-hosted-runner-bound-user-id")).toBeNull();
@@ -888,31 +958,11 @@ describe("handleRunnerOutboundRequest", () => {
         expect(headers.get("x-hosted-runtime-attempt-id")).toBe("attempt_1");
         expect(headers.get("x-hosted-runtime-lease-generation")).toBe("9");
       }
-      expect(timeoutSpy).toHaveBeenCalledWith(45_000);
+      const extended = lifetimeHint && path === HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH;
+      expect(headers.get(ORACLE_LIFETIME_PAGE_HEADER)).toBe(extended ? "1" : null);
+      expect(timeoutSpy).toHaveBeenCalledWith(extended ? ORACLE_LIFETIME_PAGE_CALLBACK_MS : 45_000);
     },
   );
-
-  it("rejects assistant personalization without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      createAssistantPersonalizationRunnerRequest(),
-      createRunnerOutboundEnv({
-        runtimeControl: {
-          getByName() {
-            return { validateRuntimeWriteFence };
-          },
-        },
-      }),
-      "member_personalization_target",
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
 
   it.each([
     {
@@ -1017,7 +1067,7 @@ describe("handleRunnerOutboundRequest", () => {
     ): Promise<Response> => new Response(JSON.stringify({
       action: "read",
       result: {
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         solAvailable: false,
         tone: "formal",
         voice: "warm",
@@ -1169,295 +1219,6 @@ describe("handleRunnerOutboundRequest", () => {
     expect(cloneSpy).not.toHaveBeenCalled();
     expect(JSON.stringify(hostedExecutionMocks.emitHostedExecutionStructuredLog.mock.calls))
       .not.toContain(sensitiveDetail);
-  });
-
-  it("rejects device-sync runtime snapshots without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_SNAPSHOT_PATH}`, {
-        body: JSON.stringify({
-          connectionId: "conn_123",
-          includeCredentialMaterial: true,
-          userId: "member_123",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects runtime latency traces without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_LATENCY_TRACE_PATH}`, {
-        body: JSON.stringify({
-          event: {
-            assistantInputId: "input_1",
-            at: "2026-04-26T00:00:03.000Z",
-            mailboxItemId: "mailbox_item_1",
-            runtimeAttemptId: "attempt_1",
-            source: "linq",
-            type: "assistant_input_staged",
-          },
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects Linq egress authority assertions without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_LINQ_EGRESS_ENGAGEMENT_PATH}`, {
-        body: JSON.stringify({
-          target: "chat_123",
-          targetKind: "thread",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects Linq delivery outcomes without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_LINQ_EGRESS_DELIVERY_PATH}`, {
-        body: JSON.stringify({
-          acceptedAt: "2026-04-26T00:00:04.000Z",
-          attemptedAt: "2026-04-26T00:00:03.000Z",
-          idempotencyKey: "assistant-outbox:intent_123",
-          providerMessageId: "linq_message_sent",
-          providerThreadId: "linq_chat_123",
-          target: "linq_chat_123",
-          targetKind: "thread",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects hosted computer-use requests without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_COMPUTER_RUNS_PATH}`, {
-        body: JSON.stringify({
-          goal: "Book a dentist appointment.",
-          startUrl: "https://example.test",
-          taskKind: "appointment",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("forwards hosted computer-use requests with signed runtime authority", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn(async (
-      ..._args: Parameters<typeof fetch>
-    ): Promise<Response> =>
-      new Response(JSON.stringify({
-        result: { clicked: true },
-      }), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        status: 200,
-      })
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const path = buildHostedComputerRunOperationPath({
-      operation: "act",
-      runId: "run_123",
-    });
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${path}`, {
-        body: JSON.stringify({
-          action: "click",
-          locator: {
-            by: "role",
-            exact: false,
-            name: "Submit",
-            role: "button",
-          },
-          timeoutMs: 25000,
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-          "x-hosted-runtime-attempt-id": "attempt_1",
-          "x-hosted-runtime-lease-generation": "9",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(200);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const requestInit = fetchMock.mock.calls[0]?.[1];
-    const headers = new Headers(requestInit?.headers);
-    expect(headers.get("x-hosted-runtime-attempt-id")).toBe("attempt_1");
-    expect(headers.get("x-hosted-runtime-lease-generation")).toBe("9");
-    expect(headers.get("authorization")).toBeNull();
-    expect(headers.get("x-api-key")).toBeNull();
-  });
-
-  it("preserves Web rejection: hosted computer-use requests when the runtime fence is stale", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => false);
-    const fetchMock = vi.fn<typeof fetch>(async () => new Response("unauthorized", { status: 401 }));
-    vi.stubGlobal("fetch", fetchMock);
-    const path = buildHostedComputerRunOperationPath({
-      operation: "pause-for-user",
-      runId: "run_123",
-    });
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${path}`, {
-        body: JSON.stringify({
-          reason: "final_confirmation",
-          suggestedReply: "yes",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-          "x-hosted-runtime-attempt-id": "attempt_1",
-          "x-hosted-runtime-lease-generation": "9",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledOnce();
-    const forwardedHeaders = new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
-    expect(forwardedHeaders.get("x-hosted-runtime-attempt-id")).toBeTruthy();
-    expect(forwardedHeaders.get("x-hosted-runtime-lease-generation")).toBeTruthy();
   });
 
   it("rejects vault-share deliveries without the active runtime fence", async () => {
@@ -1618,39 +1379,6 @@ describe("handleRunnerOutboundRequest", () => {
     expect(forwardedHeaders.get("x-hosted-runtime-lease-generation")).toBeTruthy();
   });
 
-  it("rejects hosted group tool requests without the active runtime fence", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_GROUP_TOOL_PATH}`, {
-        body: JSON.stringify({
-          action: "read_current",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("preserves Web rejection: hosted plan usage reads when the caller fence does not belong to the target member", async () => {
     const validateRuntimeWriteFence = vi.fn(async () => false);
     const fetchMock = vi.fn<typeof fetch>(async () => new Response("unauthorized", { status: 401 }));
@@ -1678,97 +1406,6 @@ describe("handleRunnerOutboundRequest", () => {
         },
       }),
       "member_target",
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledOnce();
-    const forwardedHeaders = new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
-    expect(forwardedHeaders.get("x-hosted-runtime-attempt-id")).toBeTruthy();
-    expect(forwardedHeaders.get("x-hosted-runtime-lease-generation")).toBeTruthy();
-  });
-
-  it("forwards hosted group tool requests with signed runtime authority", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => true);
-    const fetchMock = vi.fn(async (
-      ..._args: Parameters<typeof fetch>
-    ): Promise<Response> =>
-      new Response(JSON.stringify({
-        action: "read_current",
-        result: { status: "ok" },
-      }), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        status: 200,
-      })
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_GROUP_TOOL_PATH}`, {
-        body: JSON.stringify({
-          action: "read_current",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-          "x-hosted-runtime-attempt-id": "attempt_1",
-          "x-hosted-runtime-lease-generation": "9",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(200);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const requestInit = fetchMock.mock.calls[0]?.[1];
-    const headers = new Headers(requestInit?.headers);
-    expect(headers.get("x-hosted-runtime-attempt-id")).toBe("attempt_1");
-    expect(headers.get("x-hosted-runtime-lease-generation")).toBe("9");
-    expect(headers.get("authorization")).toBeNull();
-    expect(headers.get("x-api-key")).toBeNull();
-  });
-
-  it("preserves Web rejection: hosted group tool requests when the runtime fence is stale", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => false);
-    const fetchMock = vi.fn<typeof fetch>(async () => new Response("unauthorized", { status: 401 }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_GROUP_TOOL_PATH}`, {
-        body: JSON.stringify({
-          action: "read_current",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-          "x-hosted-runtime-attempt-id": "attempt_1",
-          "x-hosted-runtime-lease-generation": "9",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
     );
 
     expect(response.status).toBe(401);
@@ -1935,46 +1572,6 @@ describe("handleRunnerOutboundRequest", () => {
     expect(hostedExecutionMocks.emitHostedExecutionStructuredLog).toHaveBeenCalledTimes(2);
   });
 
-  it("preserves Web rejection: device-sync runtime snapshots when the runtime fence is stale", async () => {
-    const validateRuntimeWriteFence = vi.fn(async () => false);
-    const fetchMock = vi.fn<typeof fetch>(async () => new Response("unauthorized", { status: 401 }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_SNAPSHOT_PATH}`, {
-        body: JSON.stringify({
-          connectionId: "conn_123",
-          includeCredentialMaterial: false,
-          userId: "member_123",
-        }),
-        headers: createRunnerProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-          "x-hosted-runtime-attempt-id": "attempt_1",
-          "x-hosted-runtime-lease-generation": "9",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-        runtimeControl: {
-          getByName() {
-            return {
-              validateRuntimeWriteFence,
-            };
-          },
-        },
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(401);
-    expect(validateRuntimeWriteFence).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledOnce();
-    const forwardedHeaders = new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
-    expect(forwardedHeaders.get("x-hosted-runtime-attempt-id")).toBeTruthy();
-    expect(forwardedHeaders.get("x-hosted-runtime-lease-generation")).toBeTruthy();
-  });
-
   it.each([
     ["near limit", 16_370, true, null, "commands", false, 1, 200],
     ["forged attribution", 16_370, true, "forged", "commands", false, 1, 200],
@@ -2063,7 +1660,7 @@ describe("handleRunnerOutboundRequest", () => {
       })).toBe(true);
       if (status === 413) {
         expect(Buffer.byteLength(finalBody)).toBe(16_385);
-        await expect(readHostedUsageRecordRequestForTest(request)).rejects.toThrow(RangeError);
+        await expect(readHostedUsageRecordRequestForTest(request)).rejects.toThrow(RequestBodyTooLargeError);
         return Response.json({ error: { message: "Request body exceeded 16384 bytes" } }, { status: 413 });
       }
       expect(Buffer.byteLength(finalBody)).toBeLessThanOrEqual(16_384);
@@ -2205,34 +1802,53 @@ describe("handleRunnerOutboundRequest", () => {
     }));
   });
 
-  it("rejects oversized allowlisted hosted web-control bodies before proxying", async () => {
-    const fetchMock = vi.fn();
+  it("forwards a maximum-size recap image upload through the signed groups/tool proxy", async () => {
+    const payload = { action: "read_game" as const,
+      origin: { kind: "game_recap" as const, gameId: "synthetic-game", eventId: "game-recap:synthetic-game" },
+      recapRead: { kind: "upload" as const, slot: "scene-0", mediaType: "image/jpeg" as const,
+        referenceIds: Array.from({ length: 16 }, (_, i) => i.toString(16).repeat(64)),
+        bytes: Buffer.alloc(2 * 1024 * 1024).toString("base64") },
+    };
+    const body = JSON.stringify(payload);
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ action: "read_game", result: { status: "ok", recapGame: {} } }));
     vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      new Request(`http://web-control.worker${HOSTED_RUNTIME_USAGE_RECORD_PATH}`, {
-        body: JSON.stringify({
-          usage: {
-            payload: "x".repeat((256 * 1024) + 1),
-          },
-        }),
-        headers: createRunnerWriteFenceProxyHeaders({
-          "content-type": "application/json; charset=utf-8",
-        }),
-        method: "POST",
-      }),
-      createRunnerOutboundEnv({
-        HOSTED_WEB_BASE_URL: "https://web.example.test",
-      }),
-      "member_123" ,
-    );
-
-    expect(response.status).toBe(413);
-    await expect(response.json()).resolves.toEqual({
-      error: "Request body too large.",
+    const port = createHostedRuntimeGroupToolPort({ boundUserId: "member_123", timeoutMs: 10_000, transport: { mode: "proxy" },
+      fetchImpl: async (url, init) => handleRunnerOutboundRequest(
+        new Request(url, { ...init, headers: createRunnerWriteFenceProxyHeaders(Object.fromEntries(new Headers(init?.headers))) }),
+        createRunnerOutboundEnv({ HOSTED_WEB_BASE_URL: "https://web.example.test" }), "member_123",
+      ),
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await port.request(payload)).toEqual({ action: "read_game", result: { status: "ok", recapGame: {} } });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(new URL(String(url)).searchParams.has("recapMedia")).toBe(false);
+    expect(init?.body).toBe(body);
+    expect(new Headers(init?.headers).get("x-hosted-execution-signature")).toBeTruthy();
   });
+
+  it.each([HOSTED_RUNTIME_GROUP_TOOL_PATH, HOSTED_RUNTIME_LATENCY_TRACE_PATH])(
+    "uses the platform cap for %s",
+    async path => {
+      const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+      for (const extraByte of [0, 1]) {
+        fetchMock.mockClear();
+        const body = "{}".padEnd(HOSTED_WEB_REQUEST_MAX_BYTES + extraByte, " ");
+        const response = await handleRunnerOutboundRequest(
+          new Request(`http://web-control.worker${path}`, {
+            method: "POST",
+            headers: createRunnerWriteFenceProxyHeaders({ "content-type": "application/json" }),
+            body,
+          }),
+          createRunnerOutboundEnv({ HOSTED_WEB_BASE_URL: "https://web.example.test" }),
+          "member_123",
+        );
+        expect(response.status).toBe(extraByte ? 413 : 200);
+        expect(fetchMock).toHaveBeenCalledTimes(extraByte ? 0 : 1);
+        if (!extraByte) expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(body);
+      }
+    },
+  );
 
   it("proxies workspace checkpoints with signed runtime authority", async () => {
     const bindUser = vi.fn(async (userId: string) => ({ userId }));
@@ -3459,6 +3075,7 @@ describe("handleRunnerOutboundRequest", () => {
       bytes: pngBytes,
       contentType: "image/png",
       generation: "9",
+      signal: expect.any(AbortSignal),
       userId: "member_123",
     });
     const payload = await response.json() as {
@@ -3506,9 +3123,11 @@ describe("handleRunnerOutboundRequest", () => {
     expect(first.status).toBe(200);
     expect(retry.status).toBe(200);
     expect(publishHostedPrivateMedia).toHaveBeenCalledTimes(2);
-    expect(publishHostedPrivateMedia.mock.calls[0]?.[0]).toEqual(
-      publishHostedPrivateMedia.mock.calls[1]?.[0],
-    );
+    const { signal: firstSignal, ...firstPayload } = publishHostedPrivateMedia.mock.calls[0]![0];
+    const { signal: retrySignal, ...retryPayload } = publishHostedPrivateMedia.mock.calls[1]![0];
+    expect(firstSignal).toBeInstanceOf(AbortSignal);
+    expect(retrySignal).toBeInstanceOf(AbortSignal);
+    expect(firstPayload).toEqual(retryPayload);
   });
 
   it("rejects email sends when the live invocation lease is stale", async () => {
@@ -3692,9 +3311,10 @@ describe("handleRunnerOutboundRequest", () => {
     });
     expect(fetchMock).toHaveBeenCalledOnce();
     const telegramRequest = fetchMock.mock.calls[0]?.[0];
-    expect(String(telegramRequest)).toBe(
-      "https://api.telegram.org/bottelegram-token/getFile?file_id=telegram_file_123",
-    );
+    expect(telegramRequest).toMatchObject({
+      redirect: "manual",
+      url: "https://api.telegram.org/bottelegram-token/getFile?file_id=telegram_file_123",
+    });
   });
 
   it("downloads Telegram files as bounded normalized file responses", async () => {
@@ -3921,8 +3541,8 @@ describe("handleRunnerOutboundRequest", () => {
   });
 
   it("selects ingress or runtime roots from the signed hosted crypto context", async () => {
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const env = createRunnerOutboundEnv({
       HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
       HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: signer.publicKeyPem.replace(/\n/g, "\\n"),
@@ -4254,7 +3874,7 @@ describe("handleRunnerOutboundRequest", () => {
     "does not renew the recovery window after slow %s", async (stage) => {
       const test = await createArtifactPutRecoveryFixture();
       const first = new Error("put: Synthetic service failure (10001)");
-      const expire = () => test.clock.mockReturnValue(test.now + 1_000);
+      const expire = () => test.clock.mockReturnValue(test.now + 10_000);
       if (stage === "fence") test.validate.mockImplementationOnce(async () => { expire(); return true; });
       if (stage === "crypto") {
         const encrypt = hostedCrypto.encryptHostedStorageEnvelope;
@@ -4290,6 +3910,21 @@ describe("handleRunnerOutboundRequest", () => {
     },
   );
 
+  it("retries a slow (~2.2s) R2 10001 failure within the 10s local recovery window", async () => {
+    const test = await createArtifactPutRecoveryFixture();
+    test.request.headers.set(HOSTED_RUNTIME_ARTIFACT_UPLOAD_DEADLINE_HEADER, String(test.now + 30_000));
+    test.put
+      .mockImplementationOnce(async () => {
+        test.clock.mockReturnValue(test.now + 2_200);
+        throw new Error("put: We encountered an internal error. Please try again. (10001)");
+      })
+      .mockResolvedValueOnce(undefined);
+    await expect(handleRunnerOutboundRequest(test.request, test.env, "member_123"))
+      .resolves.toMatchObject({ status: 200 });
+    expect(test.put).toHaveBeenCalledTimes(2);
+    expect(test.validate).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["expired", "too short", "malformed", "non-finite"])(
     "does not retry with an %s caller upload deadline", async (kind) => {
       const test = await createArtifactPutRecoveryFixture();
@@ -4311,7 +3946,7 @@ describe("handleRunnerOutboundRequest", () => {
     test.request.headers.set(HOSTED_RUNTIME_ARTIFACT_UPLOAD_DEADLINE_HEADER, String(test.now + 60_000));
     const first = new Error("put: Synthetic service failure (10001)");
     test.put.mockImplementationOnce(async () => {
-      test.clock.mockReturnValue(test.now + 1_000);
+      test.clock.mockReturnValue(test.now + 10_000);
       throw first;
     });
     await expect(handleRunnerOutboundRequest(test.request, test.env, "member_123"))
@@ -5281,7 +4916,7 @@ describe("handleRunnerOutboundRequest", () => {
         "member_123",
       );
       if (kind === "malformed") {
-        expect((await response).status).toBe(500);
+        expect((await response).status).toBe(400);
       } else {
         expect((await response).status).toBe(kind === "stale_version" ? 409 : 403);
       }
@@ -6204,18 +5839,7 @@ describe("handleRunnerOutboundRequest", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-20T00:00:00.000Z"));
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_presign_near_expiry";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_presign_near_expiry");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(
       snapshotRef,
       { expiresAt: "2026-05-20T00:01:00.000Z" },
@@ -6248,18 +5872,7 @@ describe("handleRunnerOutboundRequest", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-20T00:00:00.000Z"));
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_presign_too_late";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_presign_too_late");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(
       snapshotRef,
       { expiresAt: "2026-05-20T00:00:20.000Z" },
@@ -6645,18 +6258,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("presigns direct-R2 workspace snapshot GET URLs instead of streaming bodies through the Worker", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_read_stream";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_read_stream");
     const bucket = createRunnerOutboundEnv().BUNDLES;
     const env = createRunnerOutboundEnv({
       BUNDLES: bucket,
@@ -6732,18 +6334,7 @@ describe("handleRunnerOutboundRequest", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-20T12:34:56.000Z"));
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_read_local_s3";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_read_local_s3");
     const bindingHead = vi.fn(async () => {
       throw new Error("hosted-local restore should use local S3 HEAD");
     });
@@ -7270,6 +6861,74 @@ describe("handleRunnerOutboundRequest", () => {
     expect(runner.workspaceSnapshotUploadSessions.has(snapshotId)).toBe(true);
     expect(runtimeResourceClient.recordHostedRuntimeOrphan).not.toHaveBeenCalled();
     expect(head).toHaveBeenCalledWith(objectKey);
+  });
+
+  it("publishes the saved clinical reply through the signed checkpoint port", async () => {
+    const port = Number(process.env.MURPH_TEST_CLINICAL_CHECKPOINT_PORT ?? 0);
+    const userId = process.env.MURPH_TEST_CLINICAL_CHECKPOINT_MEMBER ?? "member_123";
+    const runId = process.env.MURPH_TEST_CLINICAL_CHECKPOINT_RUN ?? "crr_" + "a".repeat(32);
+    const turnId = "turn_" + "e".repeat(32);
+    const identity = { userId, attemptId: process.env.MURPH_TEST_CLINICAL_CHECKPOINT_ATTEMPT ?? "attempt_1",
+      leaseGeneration: process.env.MURPH_TEST_CLINICAL_CHECKPOINT_GENERATION ?? "1",
+      workspaceVersion: process.env.MURPH_TEST_CLINICAL_CHECKPOINT_VERSION ?? "0" };
+    const runner = createWorkspaceVersionAwareUserRunner(identity);
+    const vault = await mkdtemp(join(tmpdir(), "clinical-archive-"));
+    try {
+      await initializeVault({ vaultRoot: vault, timezone: "UTC" });
+      const deliveryKey = "clinical-change:v1:" + runId + ":detail:" + turnId;
+      await createAssistantOutboxIntent({ vault, turnId, sessionId: "synthetic-session", channel: "linq",
+        threadId: "synthetic-private", threadIsDirect: true, message: "Synthetic reply for checkpoint verification.",
+        deliveryIdempotencyKey: deliveryKey, dedupeToken: deliveryKey });
+      const objects = new Map<string, Uint8Array>();
+      const platform = createSnapshotPlatform({ userId, putArtifact: async () => {}, uploadedObjects: objects,
+        readWorkspace: async () => createWorkspaceReadResponse({ version: identity.workspaceVersion }),
+        writeBrowserVaultReplica: async () => { throw new Error("Unexpected replica"); } });
+      const http = globalThis.fetch;
+      vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+          if (isHostedWorkspaceReadFetch(args)) {
+            const read = createHostedWorkspaceReadResponse(null, identity.workspaceVersion);
+            return Response.json({ ...read, workspace: { ...read.workspace, userId } });
+          }
+          const signed = new Request(...args);
+          const body = await signed.text();
+          const parsed = JSON.parse(body);
+          expect(parsed.clinicalReplies).toEqual([{ runId, turnId }]);
+          expect(body).not.toContain("Synthetic reply for checkpoint verification.");
+          const url = new URL(signed.url);
+          if (port) return http("http://127.0.0.1:" + port + url.pathname + url.search, { method: "POST", headers: signed.headers, body });
+          const accepted = createHostedWorkspaceCheckpointResponseWithSnapshotRef("1", parsed.snapshotRef);
+          return Response.json({ ...accepted, workspace: { ...accepted.workspace, userId } });
+        });
+      const options = createHostedWorkspaceRuntimeBridgeJobOptions({ vaultRoot: vault, request: identity,
+        readCurrentLease: () => identity, runtime: {}, waitForBackgroundAssistantWork: async () => {},
+        platform: { ...platform, workspaceSnapshotPort: { ...platform.workspaceSnapshotPort,
+          async completeSnapshotSession(request) {
+            const ref = request.ref;
+            runner.workspaceSnapshotUploadSessions.set(ref.snapshotId, { ...createWorkspaceSnapshotUploadSession(ref),
+              ...identity, expectedWorkspaceVersion: identity.workspaceVersion });
+            const size = objects.get(ref.objectKey)!.byteLength;
+            const env = createRunnerOutboundEnv({ runtimeControl: { getByName: runner.getByName },
+              ...(port ? { HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: process.env.MURPH_TEST_CHECKPOINT_SIGNER } : {}),
+              BUNDLES: createWorkspaceSnapshotBucket(async key => ({ key, size }), async key => ({
+                checksums: createWorkspaceSnapshotHeadChecksums(ref), customMetadata: createWorkspaceSnapshotHeadMetadata(ref), key, size,
+              }), async () => {}),
+            });
+            const portOwner = createCloudflareWorkspaceSnapshotPort({ boundUserId: userId, timeoutMs: 10_000,
+              workspaceCheckpointBridge: { readCurrentLease: async () => identity },
+              fetchImpl: async (url, init) => {
+                const req = new Request(url, init);
+                req.headers.set(RUNNER_PROXY_TOKEN_HEADER, RUNNER_PROXY_TOKEN);
+                const response = await handleRunnerOutboundRequest(req, env, userId);
+                if (!response.ok) throw new Error("Synthetic checkpoint rejected with HTTP " + response.status);
+                return response;
+              } });
+            return portOwner.completeSnapshotSession(request);
+          },
+        } } });
+      const saved = await options.createCheckpointSnapshot({ nextWakeAt: null, nextWakeReason: null,
+        reason: "idle_shutdown", redactedStatus: null });
+      expect(saved.checkpoint?.checkpointed).toBe(true);
+    } finally { await rm(vault, { recursive: true, force: true }); }
   });
 
   it("retains the replaced successful workspace snapshot for delayed cleanup after checkpoint CAS", async () => {
@@ -8476,18 +8135,7 @@ describe("handleRunnerOutboundRequest", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-20T12:34:56.000Z"));
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_local_s3_bad_length";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_local_s3_bad_length");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const env = createRunnerOutboundEnv({
       BUNDLES: createWorkspaceSnapshotBucket(
@@ -8575,18 +8223,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("retires snapshot sessions through canonical control without deleting ciphertext", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_abort";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_abort");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
@@ -8620,23 +8257,13 @@ describe("handleRunnerOutboundRequest", () => {
     });
     expect(runner.deleteHostedWorkspaceSnapshotUploadSession).toHaveBeenCalledOnce();
     expect(runner.workspaceSnapshotUploadSessions.has(snapshotId)).toBe(false);
-    expect(deleteObject).not.toHaveBeenCalledWith(objectKey);
+    expect(deleteObject).not.toHaveBeenCalled();
+    expect(runtimeResourceClient.recordHostedRuntimeOrphan).not.toHaveBeenCalled();
   });
 
   it("does not abort a snapshot after its active fence changes during the session read", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_abort_stale_session_read";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_abort_stale_session_read");
     const staleSession = createWorkspaceSnapshotUploadSession(snapshotRef);
     await runner.createHostedWorkspaceSnapshotUploadSession(staleSession);
     const activeSnapshotId = "snapshot_abort_active_replacement";
@@ -8702,72 +8329,11 @@ describe("handleRunnerOutboundRequest", () => {
     expect(runtimeResourceClient.recordHostedRuntimeOrphan).not.toHaveBeenCalled();
   });
 
-  it("delegates aborted snapshot cleanup to canonical retention", async () => {
-    const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_abort_delete_failure";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
-    runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
-    const deleteObject = vi.fn(async () => {
-      throw new Error("R2 delete failed");
-    });
-    const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({ key, size: 4 }),
-        deleteObject,
-      ),
-      runtimeControl: {
-        getByName: runner.getByName,
-      },
-    });
-
-    const response = await handleRunnerOutboundRequest(
-      createWorkspaceSnapshotAbortRequest({
-        objectKey,
-        snapshotId,
-        workspaceVersion: "4",
-      }),
-      env,
-      "member_123",
-    );
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({
-      aborted: true,
-      ok: true,
-    });
-    expect(deleteObject).not.toHaveBeenCalledWith(objectKey);
-    expect(runtimeResourceClient.recordHostedRuntimeOrphan).not.toHaveBeenCalled();
-    expect(runner.deleteHostedWorkspaceSnapshotUploadSession).toHaveBeenCalledOnce();
-    expect(runner.workspaceSnapshotUploadSessions.has(snapshotId)).toBe(false);
-  });
-
   it("rejects a stale abort without touching the current session or object", async () => {
     const runner = createWorkspaceVersionAwareUserRunner({
       leaseGeneration: "10",
     });
-    const snapshotId = "snapshot_abort_after_lease_change";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_abort_after_lease_change");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
@@ -8809,18 +8375,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("rejects aborts when the request workspace version differs from the active upload session", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_abort_stale_headers";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_abort_stale_headers");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, {
       ...createWorkspaceSnapshotUploadSession(snapshotRef),
       workspaceVersion: "8",
@@ -8863,18 +8418,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("rejects stale abort headers without deleting an expired different upload session", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_abort_expired_stale_headers";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_abort_expired_stale_headers");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, {
       ...createWorkspaceSnapshotUploadSession(snapshotRef, {
         expiresAt: "2000-01-01T00:00:00.000Z",
@@ -8919,24 +8463,11 @@ describe("handleRunnerOutboundRequest", () => {
   });
 
   it("delegates hosted-local snapshot abort cleanup to canonical retention", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-05-20T12:34:56.000Z"));
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_abort_local_s3";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_abort_local_s3");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const bindingDelete = vi.fn(async () => {
-      throw new Error("hosted-local abort should use local S3 DELETE");
+      throw new Error("Abort cleanup belongs to canonical retention.");
     });
     const env = createRunnerOutboundEnv({
       BUNDLES: createWorkspaceSnapshotBucket(
@@ -8952,28 +8483,7 @@ describe("handleRunnerOutboundRequest", () => {
         getByName: runner.getByName,
       },
     });
-    const fetchMock = vi.fn(async (
-      request: RequestInfo | URL,
-      init?: RequestInit,
-    ): Promise<Response> => {
-      const url = new URL(request instanceof Request ? request.url : String(request));
-      const method = init?.method ?? (request instanceof Request ? request.method : "GET");
-      if (url.origin === "http://127.0.0.1:39000" && method === "DELETE") {
-        verifyLocalS3SigV4QueryUrl({
-          accessKeyId: "r2_access_fixture_test",
-          amzDate: "20260520T123456Z",
-          bucketName: "bundles-test",
-          endpoint: "http://127.0.0.1:39000",
-          expiresSeconds: 60,
-          key: objectKey,
-          method: "DELETE",
-          secretAccessKey: "r2_signing_fixture_test",
-          url,
-        });
-        return new Response(null, { status: 404 });
-      }
-      throw new Error(`Unexpected hosted-local abort fetch ${method} ${url.href}`);
-    });
+    const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await handleRunnerOutboundRequest(
@@ -8987,6 +8497,8 @@ describe("handleRunnerOutboundRequest", () => {
     );
 
     expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ aborted: true, ok: true });
+    expect(runtimeResourceClient.recordHostedRuntimeOrphan).not.toHaveBeenCalled();
     expect(bindingDelete).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(runner.deleteHostedWorkspaceSnapshotUploadSession).toHaveBeenCalledOnce();
@@ -8995,18 +8507,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("rejects stale complete headers without deleting a different active upload session", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_stale_session";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_stale_session");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, {
       ...createWorkspaceSnapshotUploadSession(snapshotRef),
       leaseGeneration: "8",
@@ -9047,17 +8548,8 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("does not retire an oversized completion after its active fence changes during the session read", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_stale_session_read";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_stale_session_read", {
       encryptedByteSize: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
     });
     const staleSession = createWorkspaceSnapshotUploadSession(snapshotRef);
     await runner.createHostedWorkspaceSnapshotUploadSession(staleSession);
@@ -9156,18 +8648,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("rejects stale complete headers without deleting an expired different active upload session", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_expired_stale_headers";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_stale_headers");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, {
       ...createWorkspaceSnapshotUploadSession(snapshotRef, {
         expiresAt: "2000-01-01T00:00:00.000Z",
@@ -9211,18 +8692,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("retains expired non-current completion object cleanup instead of deleting inline", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_expired_non_current_cleanup";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_non_current_cleanup");
     runner.workspaceSnapshotUploadSessions.set(
       snapshotId,
       createWorkspaceSnapshotUploadSession(snapshotRef, {
@@ -9231,16 +8701,7 @@ describe("handleRunnerOutboundRequest", () => {
     );
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -9284,18 +8745,7 @@ describe("handleRunnerOutboundRequest", () => {
       nextDefaultProcessingWakeReason: "assistant",
       systemMailboxProgressGeneration: "7",
     };
-    const snapshotId = "snapshot_complete_expired_current_retry";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_current_retry");
     const replacedSnapshotId = "snapshot_complete_expired_current_replaced";
     const replacedObjectKey = await hostedWorkspaceSnapshotObjectKey({
       snapshotId: replacedSnapshotId,
@@ -9396,18 +8846,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("keeps an expired current snapshot session when system progress state differs", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_expired_progress_mismatch";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_progress_mismatch");
     const requestedProgressProjection: HostedSystemProgressProjection = {
       nextDefaultProcessingWakeAt: null,
       nextDefaultProcessingWakeReason: null,
@@ -9421,16 +8860,7 @@ describe("handleRunnerOutboundRequest", () => {
     );
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -9474,18 +8904,7 @@ describe("handleRunnerOutboundRequest", () => {
     const runner = createWorkspaceVersionAwareUserRunner({
       leaseGeneration: "10",
     });
-    const snapshotId = "snapshot_complete_expired_current_moved_fence";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_current_moved_fence");
     runner.workspaceSnapshotUploadSessions.set(
       snapshotId,
       createWorkspaceSnapshotUploadSession(snapshotRef, {
@@ -9494,16 +8913,7 @@ describe("handleRunnerOutboundRequest", () => {
     );
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -9546,18 +8956,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("keeps an expired current workspace snapshot retry when web has not advanced past the session version", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_expired_current_pre_checkpoint";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_current_pre_checkpoint");
     runner.workspaceSnapshotUploadSessions.set(
       snapshotId,
       createWorkspaceSnapshotUploadSession(snapshotRef, {
@@ -9566,16 +8965,7 @@ describe("handleRunnerOutboundRequest", () => {
     );
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -9613,18 +9003,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("keeps an expired current workspace snapshot retry when replaced cleanup still fails", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_expired_current_retry_cleanup_fails";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_expired_current_retry_cleanup_fails");
     const replacedSnapshotId = "snapshot_complete_expired_current_replaced_cleanup_fails";
     const replacedObjectKey = await hostedWorkspaceSnapshotObjectKey({
       snapshotId: replacedSnapshotId,
@@ -9651,16 +9030,7 @@ describe("handleRunnerOutboundRequest", () => {
       throw new Error("R2 delete failed");
     });
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -9702,18 +9072,7 @@ describe("handleRunnerOutboundRequest", () => {
     const runner = createWorkspaceVersionAwareUserRunner({
       leaseGeneration: "10",
     });
-    const snapshotId = "snapshot_complete_replaced_write_fence";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_replaced_write_fence");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const headObject = vi.fn(async (key: string) => ({
@@ -9766,18 +9125,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("preserves the replacement owner when the active fence changes during object metadata read", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_replaced_write_fence";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_replaced_write_fence");
     await runner.createHostedWorkspaceSnapshotUploadSession(
       createWorkspaceSnapshotUploadSession(snapshotRef),
     );
@@ -9859,18 +9207,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("keeps a replacement owner's upload session when the fence changes during the web read", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_stale_during_web_read";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_stale_during_web_read");
     const activeSnapshotId = "snapshot_complete_active_replacement";
     const activeObjectKey = await hostedWorkspaceSnapshotObjectKey({
       snapshotId: activeSnapshotId,
@@ -9970,31 +9307,11 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("retires workspace snapshot upload sessions when the checkpoint request fails", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_cas_failed";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_cas_failed");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10038,31 +9355,11 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("retires workspace snapshot upload sessions without deleting the object when checkpoint fetch is ambiguous", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_checkpoint_ambiguous";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_checkpoint_ambiguous");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10097,18 +9394,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("records the replaced snapshot before retiring an ambiguous checkpoint upload session", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_checkpoint_ambiguous_replaced";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_checkpoint_ambiguous_replaced");
     const replacedSnapshotId = "snapshot_ambiguous_replaced_previous";
     const replacedObjectKey = await hostedWorkspaceSnapshotObjectKey({
       snapshotId: replacedSnapshotId,
@@ -10129,16 +9415,7 @@ describe("handleRunnerOutboundRequest", () => {
     );
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10177,18 +9454,7 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("keeps an ambiguous checkpoint upload session when replaced snapshot recording fails", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_checkpoint_ambiguous_recording_fails";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_checkpoint_ambiguous_recording_fails");
     const replacedSnapshotId = "snapshot_ambiguous_previous_recording_fails";
     const replacedObjectKey = await hostedWorkspaceSnapshotObjectKey({
       snapshotId: replacedSnapshotId,
@@ -10212,16 +9478,7 @@ describe("handleRunnerOutboundRequest", () => {
     );
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10260,31 +9517,11 @@ describe("handleRunnerOutboundRequest", () => {
 
   it("fails complete and retires the upload session when checkpoint CAS returns false", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_checkpoint_false";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_checkpoint_false");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10461,16 +9698,7 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10527,31 +9755,11 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
 
   it("rejects workspace snapshot completion when checkpoint returns a mutated v2 ref", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_checkpoint_ref_mutated";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_checkpoint_ref_mutated");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10604,18 +9812,7 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
 
   it("rejects workspace snapshot completion when object size mismatches", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_mismatch";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_mismatch");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
@@ -10760,144 +9957,57 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
     expect(runner.workspaceSnapshotUploadSessions.get(snapshotId)).toEqual(session);
   });
 
-  it("rejects workspace snapshot completion when R2 HEAD metadata mismatches", async () => {
-    const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_metadata_mismatch";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
-    runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
-    const deleteObject = vi.fn(async () => {});
-    const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: {
-            ...createWorkspaceSnapshotHeadMetadata(snapshotRef),
-            encryptedsha256: "b".repeat(64),
-          },
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
-      runtimeControl: {
-        getByName: runner.getByName,
-      },
-    });
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+  it.each(["metadata", "checksum"] as const)(
+    "rejects workspace snapshot completion when R2 HEAD %s mismatches",
+    async (mismatch) => {
+      const runner = createWorkspaceVersionAwareUserRunner();
+      const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture(
+        `snapshot_complete_${mismatch}_mismatch`,
+      );
+      runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
+      const deleteObject = vi.fn(async () => {});
+      const checksums = createWorkspaceSnapshotHeadChecksums(snapshotRef);
+      const customMetadata = createWorkspaceSnapshotHeadMetadata(snapshotRef);
+      if (mismatch === "metadata") {
+        customMetadata.encryptedsha256 = "b".repeat(64);
+      } else {
+        checksums.sha256 = hexToBytes("b".repeat(64));
+      }
+      const env = createRunnerOutboundEnv({
+        BUNDLES: createWorkspaceSnapshotBucket(
+          async (key) => ({ key, size: 4 }),
+          async (key) => ({ checksums, customMetadata, key, size: 4 }),
+          deleteObject,
+        ),
+        runtimeControl: { getByName: runner.getByName },
+      });
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
 
-    const response = await handleRunnerOutboundRequest(
-      createWorkspaceSnapshotCompleteRequest({
-        snapshotId,
-        snapshotRef,
-        workspaceVersion: "4",
-      }),
-      env,
-      "member_123",
-    );
+      const response = await handleRunnerOutboundRequest(
+        createWorkspaceSnapshotCompleteRequest({ snapshotId, snapshotRef, workspaceVersion: "4" }),
+        env,
+        "member_123",
+      );
 
-    expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({
-      error: "Hosted workspace snapshot object metadata does not match its ref.",
-    });
-    expect(runner.deleteHostedWorkspaceSnapshotUploadSession).toHaveBeenCalledOnce();
-    expect(runner.workspaceSnapshotUploadSessions.has(snapshotId)).toBe(false);
-    expect(deleteObject).not.toHaveBeenCalledWith(objectKey);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects workspace snapshot completion when R2 HEAD checksum mismatches", async () => {
-    const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_checksum_mismatch";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
-    runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
-    const deleteObject = vi.fn(async () => {});
-    const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: { sha256: hexToBytes("b".repeat(64)) },
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
-      runtimeControl: {
-        getByName: runner.getByName,
-      },
-    });
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await handleRunnerOutboundRequest(
-      createWorkspaceSnapshotCompleteRequest({
-        snapshotId,
-        snapshotRef,
-        workspaceVersion: "4",
-      }),
-      env,
-      "member_123",
-    );
-
-    expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({
-      error: "Hosted workspace snapshot object metadata does not match its ref.",
-    });
-    expect(runner.deleteHostedWorkspaceSnapshotUploadSession).toHaveBeenCalledOnce();
-    expect(runner.workspaceSnapshotUploadSessions.has(snapshotId)).toBe(false);
-    expect(deleteObject).not.toHaveBeenCalledWith(objectKey);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toEqual({
+        error: "Hosted workspace snapshot object metadata does not match its ref.",
+      });
+      expect(runner.deleteHostedWorkspaceSnapshotUploadSession).toHaveBeenCalledOnce();
+      expect(runner.workspaceSnapshotUploadSessions.has(snapshotId)).toBe(false);
+      expect(deleteObject).not.toHaveBeenCalledWith(objectKey);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("rejects canonical runtime commit workspace snapshot completion", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_non_idle";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_non_idle");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
     const env = createRunnerOutboundEnv({
-      BUNDLES: createWorkspaceSnapshotBucket(
-        async (key) => ({ key, size: 4 }),
-        async (key) => ({
-          checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
-          customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
-          key,
-          size: 4,
-        }),
-        deleteObject,
-      ),
+      BUNDLES: createStoredFourByteSnapshotBucket(snapshotRef, deleteObject),
       runtimeControl: {
         getByName: runner.getByName,
       },
@@ -10928,17 +10038,8 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
 
   it("rejects oversized workspace snapshot refs before checkpoint publication", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_oversized";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_oversized", {
       encryptedByteSize: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
     });
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
@@ -10980,18 +10081,9 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
 
   it("rejects oversized plain workspace snapshot refs before checkpoint publication", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_plain_oversized";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_plain_oversized", {
       encryptedByteSize: 128,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
       totalPlainBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_TOTAL_PLAIN_BYTES,
-      userId: "member_123",
     });
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const deleteObject = vi.fn(async () => {});
@@ -11030,18 +10122,7 @@ it("returns foreground-pending checkpoint responses from snapshot completion wit
 
   it("rejects workspace snapshot completion when R2 HEAD omits object size", async () => {
     const runner = createWorkspaceVersionAwareUserRunner();
-    const snapshotId = "snapshot_complete_missing_size";
-    const objectKey = await hostedWorkspaceSnapshotObjectKey({
-      snapshotId,
-      userId: "member_123",
-    });
-    const snapshotRef = createWorkspaceSnapshotV2Ref({
-      encryptedByteSize: 4,
-      encryptedObjectSha256: "a".repeat(64),
-      objectKey,
-      snapshotId,
-      userId: "member_123",
-    });
+    const { snapshotId, objectKey, snapshotRef } = await createWorkspaceSnapshotFixture("snapshot_complete_missing_size");
     runner.workspaceSnapshotUploadSessions.set(snapshotId, createWorkspaceSnapshotUploadSession(snapshotRef));
     const env = createRunnerOutboundEnv({
       BUNDLES: createWorkspaceSnapshotBucket(
@@ -12273,6 +11354,22 @@ function createWorkspaceSnapshotAbortRequest(input: {
   );
 }
 
+async function createWorkspaceSnapshotFixture(
+  snapshotId: string,
+  input: { encryptedByteSize?: number; totalPlainBytes?: number } = {},
+) {
+  const objectKey = await hostedWorkspaceSnapshotObjectKey({ snapshotId, userId: "member_123" });
+  const snapshotRef = createWorkspaceSnapshotV2Ref({
+    encryptedByteSize: input.encryptedByteSize ?? 4,
+    encryptedObjectSha256: "a".repeat(64),
+    objectKey,
+    snapshotId,
+    totalPlainBytes: input.totalPlainBytes,
+    userId: "member_123",
+  });
+  return { snapshotId, objectKey, snapshotRef };
+}
+
 function createWorkspaceSnapshotV2Ref(input: {
   encryptedByteSize: number;
   encryptedObjectSha256: string;
@@ -12445,6 +11542,22 @@ function createArtifactOnlyWorkspaceBundleForTest(
         schema: "murph.hosted-bundle.v1",
       })),
     ),
+  );
+}
+
+function createStoredFourByteSnapshotBucket(
+  snapshotRef: HostedWorkspaceSnapshotV2Ref,
+  deleteObject?: (key: string) => Promise<void>,
+): RunnerOutboundEnvironmentSource["BUNDLES"] {
+  return createWorkspaceSnapshotBucket(
+    async (key) => ({ key, size: 4 }),
+    async (key) => ({
+      checksums: createWorkspaceSnapshotHeadChecksums(snapshotRef),
+      customMetadata: createWorkspaceSnapshotHeadMetadata(snapshotRef),
+      key,
+      size: 4,
+    }),
+    deleteObject,
   );
 }
 
@@ -13072,8 +12185,7 @@ function createRunnerOutboundEnv(
     HOSTED_R2_PRESIGN_BUCKET_NAME: "bundles-test",
     HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "r2_signing_fixture_test",
     HOSTED_WEB_BASE_URL: "https://web.example.test",
-    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK:
-      "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"xSelVJv6r6LPUS8GCNgj1T_7z5GXOrhgY1cCdzGb5ao\",\"y\":\"8HhciS1cAPKs_fPfgZnb1USdRtBX-4Nvp8XiBHuMcmY\",\"d\":\"HAPljluiFVW3g-UEmrJ9NVYTlclAhaC8N5LT0h7vitQ\",\"ext\":true,\"key_ops\":[\"sign\"]}",
+    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
     ...overrides,
   } satisfies Omit<RunnerOutboundEnvironmentSource, "USER_RUNNER">;
 
@@ -13272,8 +12384,8 @@ async function createHostedRuntimeCryptoContextFixture(input: {
   const cryptoContextVersion = input.cryptoContextVersion ?? "ctx-v1";
   const cryptoEnv = input.cryptoEnv ?? "test";
   const fetchedAt = input.fetchedAt ?? new Date().toISOString();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const context = {
     cacheMaxAgeMs,
     cryptoContextVersion,
@@ -13353,7 +12465,7 @@ async function createSignedWorkerEnvelope(input: {
   const recipientKeyId = input.recipientKeyId ?? "cf-key-v1";
   const rootKeyId = input.rootKeyId ?? `udrk:${input.domain}:test-root`;
   const now = "2026-05-01T00:00:00.000Z";
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: input.domain,
       env: cryptoEnv,
@@ -13377,11 +12489,12 @@ async function createSignedWorkerEnvelope(input: {
     wraps: [wrap],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: authoritySignKeyVersion,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -13389,30 +12502,28 @@ async function createSignedWorkerEnvelope(input: {
   });
 }
 
-async function generateP256EcdhKeyPair(): Promise<{
+async function generateKemKeyPair(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keyPair.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
   };
 }
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateAuthoritySigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
     privateKey: keyPair.privateKey,
     publicKeyPem: toSpkiPem(await crypto.subtle.exportKey("spki", keyPair.publicKey)),

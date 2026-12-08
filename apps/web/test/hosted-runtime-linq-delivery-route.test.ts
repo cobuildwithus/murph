@@ -37,6 +37,10 @@ vi.mock("next/server", async (importOriginal) => ({
 }));
 
 vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({
+  requireHostedCloudflareCallbackJsonRequest: async (request: Request, options: { maxBodyBytes: number }) => ({
+    userId: await mocks.requireHostedCloudflareCallbackRequest(request, options),
+    payload: await request.json(),
+  }),
   requireHostedCloudflareCallbackRequest: mocks.requireHostedCloudflareCallbackRequest,
 }));
 

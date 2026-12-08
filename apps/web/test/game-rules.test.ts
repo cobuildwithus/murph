@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { gameReminderReach, gameReminderWindow, reminderOpenDay } from "@/src/lib/game/reminders";
 import { gameChatProgress } from "@/src/lib/game/chat-progress";
 import type { GameEntryKind, GameSchedule } from "@/src/lib/game/contract";
-import { areGameDevToolsAllowed, gameOnSql, gameOnWhere, isGameEnabled, isGameEnabledFor, isGameOn, mediaKeyOwner, mediaKeyPrefixFor } from "@/src/lib/game/access";
+import { areGameDevToolsAllowed, gameOnSql, gameOnWhere, isGameEnabled, mediaKeyOwner, mediaKeyPrefixFor } from "@/src/lib/game/access";
 import {
   assertGroupTermsOpen,
   decideCancelInvite,
@@ -19,7 +20,15 @@ import {
   decideWithdraw,
   dayIndexAt,
   GameRuleError,
+  hasFinishedGame,
   isGameDue,
+  isGameDecided,
+  isSettledGameCorrectable,
+  settledGameEnd,
+  GAME_SETTLED_OPEN_MS,
+  canChallengeGame,
+  decideChallenge,
+  gameChallengeStatus,
   isScheduledDay,
   outcomeFor,
   parseStoredTerms,
@@ -29,6 +38,7 @@ import {
   type Schedule,
   type StoredStake,
 } from "@/src/lib/game/rules";
+import { gameMissedCheckInRuns, morningAfterLastDay } from "@/src/lib/game/missed-check-in";
 import { addDays, dayStartInstant, weekdayOf } from "@/src/lib/game/time";
 
 const LEO = "hbm_leo";
@@ -670,65 +680,18 @@ describe("weekly game: dev time travel and start now", () => {
 });
 
 describe("weekly game: access", () => {
-  it("ships dark: on outside production, off in production unless enabled, allowlist narrows", () => {
-    expect(isGameEnabledFor(LEO, { NODE_ENV: "development" })).toBe(true);
-    expect(isGameEnabledFor(LEO, { NODE_ENV: "production" })).toBe(false);
-    expect(isGameEnabledFor(LEO, { MURPH_GAME_ENABLED: "true", NODE_ENV: "production" })).toBe(true);
-    expect(isGameEnabledFor(LEO, { MURPH_GAME_ENABLED: "false", NODE_ENV: "development" })).toBe(false);
-    const allowlisted = { MURPH_GAME_ENABLED: "true", MURPH_GAME_MEMBER_ALLOWLIST: `${AVA}, hbm_other`, NODE_ENV: "production" };
-    expect(isGameEnabledFor(AVA, allowlisted)).toBe(true);
-    expect(isGameEnabledFor(LEO, allowlisted)).toBe(false);
-    expect(isGameEnabled(allowlisted)).toBe(true);
+  it("ships dark: on outside production, off in production unless enabled", () => {
+    expect(isGameEnabled({ NODE_ENV: "development" })).toBe(true);
+    expect(isGameEnabled({ NODE_ENV: "production" })).toBe(false);
+    expect(isGameEnabled({ MURPH_GAME_ENABLED: "true", NODE_ENV: "production" })).toBe(true);
     expect(isGameEnabled({ MURPH_GAME_ENABLED: "false", NODE_ENV: "development" })).toBe(false);
   });
 
-  describe("invite-only: a game is on when one of its people is listed", () => {
-    const SAM = "hbm_sam";
-    const listedAva = { MURPH_GAME_ENABLED: "true", MURPH_GAME_MEMBER_ALLOWLIST: AVA, NODE_ENV: "production" };
-    const seats = (...memberIds: string[]) => memberIds.map((memberId) => ({ memberId }));
-
-    it("turns on a listed creator's game, invite and all, for the unlisted invitee", () => {
-      expect(isGameOn({ players: seats(AVA) }, listedAva)).toBe(true);
-      expect(isGameOn({ players: seats(AVA, LEO) }, listedAva)).toBe(true);
-      expect(isGameOn({ players: seats(LEO, AVA) }, listedAva)).toBe(true);
-    });
-
-    it("keeps a game between two unlisted members off", () => {
-      expect(isGameOn({ players: seats(LEO, SAM) }, listedAva)).toBe(false);
-      expect(isGameOn({ players: seats(LEO), invitees: [{ memberId: SAM }] }, listedAva)).toBe(false);
-      expect(isGameOn({ players: [] }, listedAva)).toBe(false);
-    });
-
-    it("refuses an unlisted member's fresh game, which has no one else in it", () => {
-      expect(isGameOn({ players: seats(LEO), invitees: [{ memberId: null }] }, listedAva)).toBe(false);
-      expect(isGameOn({ players: seats(LEO) }, listedAva)).toBe(false);
-    });
-
-    it("lets an unlisted member rematch the listed player, who is that invite's addressee", () => {
-      expect(isGameOn({ players: seats(LEO), invitees: [{ memberId: AVA }] }, listedAva)).toBe(true);
-    });
-
-    it("is off for everyone when the global switch is off, and on for every game with an empty list", () => {
-      const off = { MURPH_GAME_ENABLED: "false", MURPH_GAME_MEMBER_ALLOWLIST: AVA, NODE_ENV: "production" };
-      expect(isGameOn({ players: seats(AVA, LEO) }, off)).toBe(false);
-      expect(isGameOn({ players: seats(AVA), invitees: [{ memberId: AVA }] }, off)).toBe(false);
-      expect(gameOnWhere(off)).toEqual({ id: { in: [] } });
-      expect(gameOnSql("game", off).sql).toBe("FALSE");
-      const everyone = { MURPH_GAME_ENABLED: "true", NODE_ENV: "production" };
-      expect(isGameOn({ players: seats(LEO, SAM) }, everyone)).toBe(true);
-      expect(gameOnWhere(everyone)).toEqual({});
-      expect(gameOnSql("game", everyone).sql).toBe("TRUE");
-    });
-
-    it("states the same rule for database reads: a listed player or a listed addressee", () => {
-      expect(gameOnWhere(listedAva)).toEqual({ OR: [
-        { players: { some: { memberId: { in: [AVA] } } } },
-        { invitees: { some: { memberId: { in: [AVA] } } } },
-      ] });
-      const sql = gameOnSql("game", listedAva);
-      expect(sql.sql.replace(/\s+/gu, " ")).toBe("(EXISTS (SELECT 1 FROM game_invitee invited WHERE invited.game_id = game.id AND invited.member_id IN (?)) OR EXISTS (SELECT 1 FROM game_player listed WHERE listed.game_id = game.id AND listed.member_id IN (?)))");
-      expect(sql.values).toEqual([AVA, AVA]);
-    });
+  it.each([true, false])("keeps database filters in step with the switch (%s)", (enabled) => {
+    const env = { MURPH_GAME_ENABLED: String(enabled), NODE_ENV: "production" };
+    expect(gameOnWhere(env)).toEqual(enabled ? {} : { id: { in: [] } });
+    expect(gameOnSql(env).sql).toBe(enabled ? "TRUE" : "FALSE");
+    expect(gameOnSql(env).values).toEqual([]);
   });
 
   it("allows time travel everywhere except real production", () => {
@@ -848,6 +811,164 @@ describe("self-reported incomplete days", () => {
   });
 });
 
+describe("a missed day counted on the player's word", () => {
+  const count = (state: RuleState, dayIndex: number, now: Date, incomplete = false, hasWords = true) => decideDayCompletion(state, {
+    memberId: LEO, date: addDays(playerFor(state, LEO)!.dayOne!, dayIndex), incomplete, credit: true, hasWords, now });
+
+  it("counts a scheduled day that never had a post, today included, and nothing else", () => {
+    const state = live(invited(), NYC);
+    // The second game day becomes the one day off (Monday is 0).
+    const offDay = (new Date(`${addDays(playerFor(state, LEO)!.dayOne!, 1)}T12:00:00Z`).getUTCDay() + 6) % 7;
+    state.game.terms.versions[0] = { ...state.game.terms.versions[0], checkInKind: "any", schedule: { days: ([0, 1, 2, 3, 4, 5, 6] as const).filter((day) => day !== offDay) } };
+    const now = at(state, LEO, 3, 12);
+    expect(count(state, 0, now)).toEqual({ dayIndex: 0, changed: true, outcome: { date: playerFor(state, LEO)!.dayOne, status: "credited" } });
+    // Without the player's own words the day is only known to be countable; nothing is written.
+    expect(count(state, 0, now, false, false)).toEqual({ dayIndex: 0, changed: false, outcome: { date: playerFor(state, LEO)!.dayOne, status: "words_needed" } });
+    // Today counts the same way: it is the words post they could write in the app.
+    expect(count(state, 3, now)).toMatchObject({ dayIndex: 3, changed: true, outcome: { status: "credited" } });
+    expect(count(state, 3, now, false, false)).toMatchObject({ dayIndex: 3, changed: false, outcome: { status: "words_needed" } });
+    // A day that can't be counted is refused before anyone is asked for words.
+    expect(() => count(state, 1, now, false, false)).toThrow("day off");
+    // Marking not done, and the older restore, still find nothing to change.
+    expect(count(state, 0, now, true).outcome.status).toBe("no_artifact");
+    expect(decideDayCompletion(state, { memberId: LEO, date: playerFor(state, LEO)!.dayOne!, incomplete: false, now }).outcome.status).toBe("no_artifact");
+    expect(() => count(state, 1, now)).toThrow("day off");
+    expect(() => count(state, 4, now)).toThrow("already started");
+    state.game.terms.versions[0].checkInKind = "photo";
+    expect(() => count(state, 0, now)).toThrow("requires a photo check-in");
+    state.game.terms.versions[0].checkInKind = "heart_rate";
+    expect(() => count(state, 0, now)).toThrow("requires a heart-rate check-in");
+  });
+
+  it("clears the player's own flag when the day has a post, and never replaces a post that was taken down", () => {
+    let state = live(invited(), NYC);
+    state.game.terms.versions[0].checkInKind = "any";
+    state = post(state, LEO, at(state, LEO, 0, 12));
+    const now = at(state, LEO, 2, 12);
+    const posted = state.entries.find((entry) => entry.memberId === LEO)!;
+    expect(count(state, 0, now).outcome.status).toBe("already_complete");
+    posted.incomplete = true;
+    expect(count(state, 0, now)).toMatchObject({ changed: true, outcome: { status: "restored" } });
+    posted.incomplete = false;
+    posted.withdrawnAt = now;
+    expect(() => count(state, 0, now)).toThrow("taken down");
+  });
+
+  it("scores the counted day like any other post", () => {
+    let state = live(invited(), NYC);
+    state.game.terms.versions[0].checkInKind = "any";
+    for (const day of [0, 1, 2]) state = post(state, AVA, at(state, AVA, day, 12));
+    for (const day of [0, 2]) state = post(state, LEO, at(state, LEO, day, 12));
+    const player = playerFor(state, LEO)!;
+    const now = at(state, LEO, 3, 12);
+    expect(scorePlayer(state, player, 2)).toMatchObject({ score: 2, misses: 1 });
+    const { dayIndex } = count(state, 1, now);
+    state.entries.push({ id: "entry_counted", memberId: LEO, dayIndex, attempt: 1, kind: "words", mediaKeys: [], receivedAt: now, blurHash: null, withdrawnAt: null });
+    expect(scorePlayer(state, player, 2)).toMatchObject({ score: 3, misses: 0 });
+    expect(playerStreak(state, player, now)).toBe(3);
+    expect(count(state, 1, now).outcome.status).toBe("already_complete");
+  });
+});
+
+describe("a finished pair game's days can still be corrected for 7 days", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const entry = (memberId: string, dayIndex: number): RuleState["entries"][number] => ({ attempt: 1, dayIndex, id: `entry_${memberId}_${dayIndex}`, kind: "words",
+    mediaKeys: [], memberId, receivedAt: new Date("2026-10-20T12:00:00Z"), blurHash: null, withdrawnAt: null });
+  /** Every day through `lastDay` is posted except the listed misses; the game then ended at `endedAt`. */
+  function settled(options: { schedule?: GameSchedule; lastDay?: number; missed?: [number[], number[]]; endedAt?: (state: RuleState) => Date } = {}): RuleState {
+    const state = live(invited(options.schedule), NYC);
+    state.game.terms.versions[0] = { ...state.game.terms.versions[0], checkInKind: "any" };
+    const [leo, ava] = options.missed ?? [[2], []];
+    for (let day = 0; day <= (options.lastDay ?? 6); day += 1) {
+      if (!leo.includes(day)) state.entries.push(entry(LEO, day));
+      if (!ava.includes(day)) state.entries.push(entry(AVA, day));
+    }
+    // By default it settled on the morning after its last day.
+    return { ...state, game: { ...state.game, status: "settled", settledAt: (options.endedAt ?? ((game) => at(game, LEO, 7, 9)))(state) } };
+  }
+  const correct = (state: RuleState, dayIndex: number, after: number, input: { memberId?: string; incomplete?: boolean; hasWords?: boolean } = {}) => {
+    const now = new Date(state.game.settledAt!.getTime() + after);
+    return decideDayCompletion(state, { memberId: input.memberId ?? LEO, date: addDays(playerFor(state, LEO)!.dayOne!, dayIndex),
+      incomplete: input.incomplete ?? false, credit: input.incomplete ? undefined : true, hasWords: input.hasWords ?? true, now, clock: now });
+  };
+
+  it("counts or uncounts the speaker's own day exactly as a live game would", () => {
+    const state = settled();
+    expect(correct(state, 2, DAY)).toMatchObject({ dayIndex: 2, changed: true, outcome: { status: "credited" } });
+    expect(correct(state, 2, DAY, { hasWords: false })).toMatchObject({ changed: false, outcome: { status: "words_needed" } });
+    expect(correct(state, 3, DAY, { incomplete: true })).toMatchObject({ dayIndex: 3, changed: true, outcome: { status: "marked_incomplete" } });
+    expect(correct(state, 3, DAY)).toMatchObject({ changed: false, outcome: { status: "already_complete" } });
+    // The last day is closed too: a finished game has no open day left to post on.
+    expect(correct(settled({ missed: [[6], []] }), 6, 60_000)).toMatchObject({ changed: true, outcome: { status: "credited" } });
+    // The live refusals still apply.
+    expect(() => correct(state, 7, DAY)).toThrow("already started");
+    expect(() => correct(state, -1, DAY)).toThrow("already started");
+    state.game.terms.versions[0].checkInKind = "photo";
+    expect(() => correct(state, 2, DAY)).toThrow("requires a photo check-in");
+    expect(codeOf(() => correct(state, 2, DAY, { memberId: "hbm_stranger" }))).toBe("NOT_A_PLAYER");
+  });
+
+  it("is final once 7 days have passed since it ended", () => {
+    const state = settled();
+    expect(isSettledGameCorrectable(state, new Date(state.game.settledAt!.getTime() + GAME_SETTLED_OPEN_MS - 1))).toBe(true);
+    expect(correct(state, 2, GAME_SETTLED_OPEN_MS - 1).outcome.status).toBe("credited");
+    for (const incomplete of [false, true]) {
+      expect(codeOf(() => correct(state, incomplete ? 3 : 2, GAME_SETTLED_OPEN_MS, { incomplete }))).toBe("GAME_NOT_LIVE");
+      expect(() => correct(state, incomplete ? 3 : 2, GAME_SETTLED_OPEN_MS, { incomplete })).toThrow("This game ended more than 7 days ago, so its result is final.");
+    }
+    expect(isSettledGameCorrectable(state, new Date(state.game.settledAt!.getTime() + GAME_SETTLED_OPEN_MS))).toBe(false);
+  });
+
+  it("stays closed for a group game, a changed roster and a game that is not settled", () => {
+    const group = settled();
+    group.game.seats = 10;
+    expect(codeOf(() => correct(group, 2, DAY))).toBe("GAME_NOT_LIVE");
+    expect(isSettledGameCorrectable(group, group.game.settledAt!)).toBe(false);
+    const departed = settled();
+    departed.players[1].leftAt = departed.game.settledAt;
+    expect(() => correct(departed, 2, DAY)).toThrow("This game has ended.");
+    expect(isSettledGameCorrectable(departed, departed.game.settledAt!)).toBe(false);
+    expect(codeOf(() => correct(departed, 2, DAY, { memberId: AVA }))).toBe("NOT_A_PLAYER");
+    const liveGame = settled();
+    liveGame.game.status = "live";
+    expect(isSettledGameCorrectable(liveGame, liveGame.game.settledAt!)).toBe(false);
+    const voided = settled();
+    voided.game.status = "void";
+    expect(codeOf(() => correct(voided, 2, DAY))).toBe("GAME_NOT_LIVE");
+  });
+
+  it("treats only the days that had started when the game ended as its days", () => {
+    // Any 3 of 7 days: Leo reached 3 on the third day, Ava on the fourth, and the game ended that evening.
+    const early = settled({ schedule: { count: 3 }, lastDay: 3, missed: [[3], [0]], endedAt: (state) => at(state, LEO, 3, 20) });
+    expect(isGameDecided({ ...early, game: { ...early.game, status: "live" } }, early.game.settledAt!)).toBe(true);
+    // Days before the end are closed, and so is the day it ended on.
+    expect(correct(early, 0, 3 * DAY, { memberId: AVA }).outcome.status).toBe("credited");
+    expect(correct(early, 3, 3 * DAY).outcome.status).toBe("credited");
+    // The calendar ran on for three more days; none of them is a day of this game.
+    for (const day of [4, 5, 6]) expect(() => correct(early, day, 6 * DAY)).toThrow("already started");
+  });
+
+  it("lists a finished game's days for Murph as they stood when it ended", () => {
+    const early = settled({ schedule: { count: 3 }, lastDay: 3, missed: [[3], [0]], endedAt: (state) => at(state, LEO, 3, 20) });
+    const read = new Date(early.game.settledAt!.getTime() + 3 * DAY);
+    const statuses = (asOf?: Date) => gameChatProgress(early, read, asOf).players[0].days.map(day => day.status);
+    // Read three days later, the calendar days after the end are not days anyone missed.
+    expect(statuses(settledGameEnd(early, read, read))).toEqual(["posted", "posted", "posted", "not_posted", "upcoming", "upcoming", "upcoming"]);
+    expect(statuses()).toEqual(["posted", "posted", "posted", "not_posted", "not_posted", "not_posted", "not_posted"]);
+    expect(gameChatProgress(early, read, settledGameEnd(early, read, read)).checkedAt).toBe(read.toISOString());
+  });
+
+  it("follows the game's own clock when it differs from the database clock", () => {
+    // Dev time travel: the game's clock runs 30 days ahead, so its week is over while the real clock is still on day 2.
+    const state = settled({ endedAt: (game) => at(game, LEO, 1, 9) });
+    const clock = new Date(state.game.settledAt!.getTime() + DAY);
+    const input = { memberId: LEO, date: addDays(playerFor(state, LEO)!.dayOne!, 2), incomplete: false, credit: true as const, hasWords: true };
+    expect(decideDayCompletion(state, { ...input, clock, now: new Date(clock.getTime() + 30 * DAY) }).outcome.status).toBe("credited");
+    // Without the shift the same game ended on its second day, so day 3 never started.
+    expect(() => decideDayCompletion(state, { ...input, clock, now: clock })).toThrow("already started");
+  });
+});
+
 describe("weekly game: self-play round 1 regressions", () => {
   // Monday 2026-10-12 through Sunday 2026-10-18, accepted at 10am in the accepter's zone.
   const WEEK = ["2026-10-12", "2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16", "2026-10-17", "2026-10-18"];
@@ -943,10 +1064,10 @@ describe("weekly game: self-play round 1 regressions", () => {
       // Nobody posted the last day: grace keeps it open an hour.
       expect(isGameDue(state, new Date(deadline + 59 * 60 * 1000))).toBe(false);
       expect(isGameDue(state, new Date(deadline + 60 * 60 * 1000))).toBe(true);
-      // Both posted their last day: due at the deadline itself.
+      // Both posted their last day: now due immediately.
       let posted = state;
       for (const memberId of [LEO, AVA]) posted = post(posted, memberId, at(posted, memberId, 2, 9));
-      expect(isGameDue(posted, new Date(deadline - 1))).toBe(false);
+      expect(isGameDue(posted, new Date(deadline - 1))).toBe(true);
       expect(isGameDue(posted, new Date(deadline))).toBe(true);
       // Only the player who finishes first left their last day open: their grace hour may already be over.
       const firstToEnd = lastToEnd === LEO ? AVA : LEO;
@@ -1002,5 +1123,185 @@ describe("scheduled posting admission", () => {
     expect(() => decide(state, at(state, LEO, 5, 12))).toThrow("Saturday's a day off. Back Sunday.");
     state.game.lengthDays = 6;
     expect(() => decide(state, at(state, LEO, 5, 12))).toThrow("Saturday's a day off. No game days left.");
+  });
+});
+
+
+describe("decided pair endings", () => {
+  const at = new Date("2026-10-23T16:00:00Z");
+  function finished(schedule: GameSchedule = EVERY_DAY) {
+    let state = live(invited(schedule), NYC);
+    for (const player of state.players) player.dayOne = "2026-10-17";
+    for (const member of [LEO, AVA]) state = post(state, member, at);
+    return state;
+  }
+  it("ends at both last posts and closes score edits, retakes, withdrawal and Prove it", () => {
+    const state = finished();
+    expect(isGameDecided(state, at)).toBe(true);
+    expect(isGameDue(state, at)).toBe(true);
+    expect(codeOf(() => decideWithdraw(state, { memberId: LEO, entryId: state.entries[0].id, now: at }))).toBe("GAME_NOT_LIVE");
+    expect(codeOf(() => post(state, LEO, at))).toBe("GAME_NOT_LIVE");
+    expect(codeOf(() => decideDayCompletion(state, { memberId: LEO, date: "2026-10-23", incomplete: true, now: at }))).toBe("GAME_NOT_LIVE");
+    state.game.chatContainerMemberId = "synthetic-room";
+    expect(canChallengeGame(state, [], AVA, at)).toBe(false);
+    expect(codeOf(() => decideChallenge(state, [], { memberId: AVA, entryId: state.entries[0].id, visibleEntryIds: new Set([state.entries[0].id]), now: at }))).toBe("GAME_NOT_LIVE");
+    expect(gameChallengeStatus(state, { id: 1n, actor: AVA, entryId: state.entries[0].id, concessionEventId: null }, at)).toBe("stood");
+  });
+  it("requires both remaining players and complete credit; groups keep their natural end", () => {
+    const state = finished();
+    state.entries[0].incomplete = true;
+    expect(isGameDecided(state, at)).toBe(false);
+    expect(() => post(state, LEO, at)).not.toThrow();
+    state.entries[0].incomplete = false;
+    state.players[0].leftAt = at;
+    expect(isGameDecided(state, at)).toBe(false);
+    state.players[0].leftAt = null;
+    state.players[0].dayOne = null;
+    expect(isGameDecided(state, at)).toBe(false);
+    state.players[0].dayOne = state.players[1].dayOne;
+    state.game.seats = 10;
+    expect(isGameDecided(state, at)).toBe(false);
+    expect(isGameDue(state, at)).toBe(false);
+  });
+  it("keeps a pair game open for an eligible previous-day photo", () => {
+    const now = new Date("2026-10-23T07:20:00Z");
+    let state = live(invited(EVERY_DAY), NYC);
+    for (const player of state.players) player.dayOne = "2026-10-17";
+    state = post(state, LEO, new Date("2026-10-22T16:00:00Z"));
+    for (const member of [LEO, AVA]) state = post(state, member, now);
+    expect(isGameDue(state, now)).toBe(false);
+    expect(isGameDue(state, new Date("2026-10-23T08:00:00Z"))).toBe(true);
+    state = post(state, AVA, now, { captureAgeMs: 25 * 60_000 });
+    expect(state.entries.at(-1)?.dayIndex).toBe(5);
+    expect(isGameDue(state, now)).toBe(true);
+    expect(state.players.map(player => scorePlayer(state, player).score)).toEqual([2, 2]);
+  });
+
+  it("ends after the last scheduled weekday despite trailing days off", () => {
+    let state = live(invited({ days: [0, 1, 2, 3, 4] }), NYC);
+    for (const player of state.players) player.dayOne = "2026-10-19";
+    // Monday Day 1, Friday Day 5, with the weekend still in the seven-day span.
+    const friday = new Date("2026-10-23T16:00:00Z");
+    for (const member of [LEO, AVA]) state = post(state, member, friday);
+    expect(isGameDecided(state, friday)).toBe(true);
+  });
+  it("ends a weekday week when Friday closes, not after the weekend, even with a Friday missed", () => {
+    let state = live(invited({ days: [0, 1, 2, 3, 4] }), NYC);
+    for (const player of state.players) player.dayOne = "2026-10-19";
+    // Leo posts on Friday, Ava doesn't, so the game isn't decided early.
+    state = post(state, LEO, new Date("2026-10-23T16:00:00Z"));
+    expect(isGameDecided(state, new Date("2026-10-24T07:59:59Z"))).toBe(false);
+    // Friday's game day ends at 3am Saturday in New York (07:00Z); Ava's late-post hour runs to 08:00Z.
+    expect(isGameDue(state, new Date("2026-10-24T07:59:59Z"))).toBe(false);
+    expect(isGameDue(state, new Date("2026-10-24T08:00:00Z"))).toBe(true);
+    expect(hasFinishedGame(state, playerFor(state, LEO)!, new Date("2026-10-24T06:59:59Z"))).toBe(false);
+    expect(hasFinishedGame(state, playerFor(state, LEO)!, new Date("2026-10-24T07:00:00Z"))).toBe(true);
+    // The morning sweep settles at 9am Saturday; no missed-Friday message goes out first.
+    expect(morningAfterLastDay(state)).toEqual(new Date("2026-10-24T13:00:00Z"));
+    expect(gameMissedCheckInRuns(state, new Date("2026-10-24T13:00:00Z"))).toEqual([]);
+  });
+  it("keeps playing to the last day of an any-days week or onto a weekend day added later", () => {
+    const any = live(invited({ count: 3 }), NYC);
+    for (const player of any.players) player.dayOne = "2026-10-19";
+    expect(isGameDue(any, new Date("2026-10-26T07:59:59Z"))).toBe(false);
+    expect(isGameDue(any, new Date("2026-10-26T08:00:00Z"))).toBe(true);
+    const weekdays = live(invited({ days: [0, 1, 2, 3, 4] }), NYC);
+    for (const player of weekdays.players) player.dayOne = "2026-10-19";
+    weekdays.game.terms.versions.push({ ...weekdays.game.terms.versions[0], n: 2, fromDay: 5, schedule: { days: [5] } });
+    expect(isGameDue(weekdays, new Date("2026-10-24T08:00:00Z"))).toBe(false);
+    expect(isGameDue(weekdays, new Date("2026-10-25T07:59:59Z"))).toBe(false);
+    expect(isGameDue(weekdays, new Date("2026-10-25T08:00:00Z"))).toBe(true);
+  });
+  it("ends any-3-of-7 only after both reach three, excluding incomplete posts", () => {
+    let state = live(invited({ count: 3 }), NYC);
+    for (let day = 0; day < 3; day++) {
+      const now = new Date(`2026-10-${17 + day}T16:00:00Z`);
+      state = post(state, LEO, now);
+      expect(isGameDecided(state, at)).toBe(false);
+      state = post(state, AVA, now);
+    }
+    expect(isGameDecided(state, at)).toBe(true);
+    state.entries[0].incomplete = true;
+    expect(isGameDecided(state, at)).toBe(false);
+  });
+  it.each(["invited", "negotiating"] as const)("preserves %s expiry", status => {
+    const state = invited(); state.game.status = status;
+    expect(isGameDue(state, new Date("2026-10-22T23:59:59Z"))).toBe(false);
+    expect(isGameDue(state, new Date("2026-10-23T00:00:00Z"))).toBe(true);
+  });
+});
+
+describe("game reminder eligibility", () => {
+  it("reports whether a selected saved reminder can actually reach its member", () => {
+    const settings = { push: true, text: true, canText: true };
+    const texted = { on: true, textedPrivately: true };
+    expect(gameReminderReach(settings, texted, true)).toBe("text");
+    expect(gameReminderReach({ ...settings, canText: false }, texted, true)).toBe("push");
+    expect(gameReminderReach({ ...settings, canText: false }, texted, false)).toBe("none");
+    // Switched off is not the same as unreachable: nothing asks them to turn on notifications.
+    expect(gameReminderReach(settings, { ...texted, on: false }, true)).toBeUndefined();
+    expect(gameReminderReach({ ...settings, push: false, text: false }, texted, true)).toBeUndefined();
+    expect(gameReminderReach({ ...settings, push: false }, { on: true, textedPrivately: false }, false)).toBeUndefined();
+    // A game whose group chat carries the evening check-in gets no private text, so only the push reaches them.
+    expect(gameReminderReach(settings, { on: true, textedPrivately: false }, true)).toBe("push");
+    expect(gameReminderReach(settings, { on: true, textedPrivately: false }, false)).toBe("none");
+  });
+  it("uses the frozen game day, schedule and remaining seat", () => {
+    const state = live();
+    const player = state.players[0]!;
+    expect(reminderOpenDay(state, player, at(state, LEO, 0, 19))).toBe(0);
+    for (const day of [-1, 7]) expect(reminderOpenDay(state, player, at(state, LEO, day, 19))).toBeNull();
+    player.leftAt = at(state, LEO, 0, 18);
+    expect(reminderOpenDay(state, player, at(state, LEO, 0, 19))).toBeNull();
+    player.leftAt = null;
+    state.game.status = "settled";
+    expect(reminderOpenDay(state, player, at(state, LEO, 0, 19))).toBeNull();
+  });
+  it("skips an off day and pre-admission group days", () => {
+    const state = live(invited({ days: [0] }));
+    expect(reminderOpenDay(state, state.players[0]!, at(state, LEO, 1, 19))).toBeNull();
+    state.game.seats = 10;
+    state.players[0]!.joinedAt = at(state, LEO, 2, 12);
+    expect(reminderOpenDay(state, state.players[0]!, at(state, LEO, 0, 19))).toBeNull();
+  });
+  it("skips live posts, excuses and a day with both attempts withdrawn", () => {
+    let state = live();
+    const now = at(state, LEO, 0, 19);
+    state = post(state, LEO, now);
+    expect(reminderOpenDay(state, state.players[0]!, now)).toBeNull();
+    state.entries[0]!.incomplete = true;
+    expect(reminderOpenDay(state, state.players[0]!, now)).toBeNull();
+    state.entries[0]!.withdrawnAt = now;
+    expect(reminderOpenDay(state, state.players[0]!, now)).toBe(0);
+    state = post(state, LEO, now);
+    state.entries[1]!.withdrawnAt = now;
+    expect(reminderOpenDay(state, state.players[0]!, now)).toBeNull();
+    state.entries = [{ ...state.entries[0]!, attempt: 0, kind: "excuse" }];
+    expect(reminderOpenDay(state, state.players[0]!, now)).toBeNull();
+  });
+  it("adds count urgency, continues after a missed must-post day and stops at the goal", () => {
+    let state = live(invited({ count: 3 }));
+    const player = state.players[0]!;
+    expect(reminderOpenDay(state, player, at(state, LEO, 3, 19))).toBeNull();
+    expect(reminderOpenDay(state, player, at(state, LEO, 4, 19))).toBe(4);
+    expect(reminderOpenDay(state, player, at(state, LEO, 5, 19))).toBe(5);
+    for (let day = 0; day < 3; day += 1) state = post(state, LEO, at(state, LEO, day, 19));
+    expect(reminderOpenDay(state, player, at(state, LEO, 6, 19))).toBeNull();
+    state.entries[0]!.incomplete = true;
+    expect(reminderOpenDay(state, player, at(state, LEO, 6, 19))).toBe(6);
+  });
+  it("counts a late joiner's available goal", () => {
+    const state = live(invited({ count: 7 }));
+    state.game.seats = 10;
+    state.players[0]!.joinedAt = at(state, LEO, 4, 12);
+    expect(reminderOpenDay(state, state.players[0]!, at(state, LEO, 4, 19))).toBe(4);
+  });
+  it("uses profile wall time for a half-open window, including midnight and invalid zones", () => {
+    expect(gameReminderWindow(new Date("2026-11-06T23:59:59Z"), NYC, 1140)).toBeNull();
+    expect(gameReminderWindow(new Date("2026-11-07T00:00:00Z"), NYC, 1140)).toEqual({ day: "2026-11-06", expiresAt: new Date("2026-11-07T00:30:00Z") });
+    expect(gameReminderWindow(new Date("2026-11-07T00:29:59Z"), NYC, 1140)?.expiresAt).toEqual(new Date("2026-11-07T00:30:00Z"));
+    expect(gameReminderWindow(new Date("2026-11-07T00:30:00Z"), NYC, 1140)).toBeNull();
+    expect(gameReminderWindow(new Date("2026-11-07T00:05:00Z"), "UTC", 1430)).toEqual({ day: "2026-11-06", expiresAt: new Date("2026-11-07T00:20:00Z") });
+    expect(gameReminderWindow(new Date("2026-11-07T00:05:00Z"), "invalid/zone", 1140)).toBeNull();
   });
 });

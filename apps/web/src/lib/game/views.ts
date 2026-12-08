@@ -7,6 +7,7 @@
  */
 
 import type {
+  GameProfileCoverView,
   GameDayOtherStatus,
   GameDayView,
   GameEntryView,
@@ -43,7 +44,6 @@ import {
   hasFinishedGame,
   hasUnlockedDay,
   isScheduledDay,
-  isTicketExpired,
   liveEntry,
   outcomeFor,
   attemptsUsed,
@@ -52,7 +52,6 @@ import {
   scorePlayer,
   playerStreak,
   settleDueAt,
-  ticketUseBy,
   type RuleEntry,
   type GameEntryIndex,
   type RulePlayer,
@@ -64,9 +63,21 @@ import {
 import { addDays, gameLocalDate } from "./time";
 import { pendingGameChangeView, gameChangeControls } from "./changes";
 import { firstOpenSeat, isPairRoster } from "./roster";
+import type { Prisma } from "@prisma/client";
+
+/** The creator's sealed label is the name Home shows until an invitee joins. */
+export function pendingInviteeLabel(value: Prisma.JsonValue | null) {
+  return value as { nameEncrypted: string | null; relationshipEncrypted: string | null; photoKey: string | null } | null
+    ?? { nameEncrypted: null, relationshipEncrypted: null, photoKey: null };
+}
 
 const GAME_MEDIA_PATH = "/api/game/v1/media/";
 export const GAME_HISTORY_PREVIEW_LIMIT = 6;
+
+export function gameProfileCover(profile: { coverKind: string; coverArt: string | null; coverPhotoKey: string | null } | null): GameProfileCoverView | null {
+  if (profile?.coverKind === "photo" && profile.coverPhotoKey) return { kind: "photo", url: gameMediaUrl(profile.coverPhotoKey) };
+  return profile?.coverKind === "art" && profile.coverArt ? { kind: "art", key: profile.coverArt } : null;
+}
 
 export function gameMediaUrl(key: string): string {
   return `${GAME_MEDIA_PATH}${encodeURIComponent(key)}`;
@@ -95,6 +106,9 @@ export interface GameTicketRow {
 }
 
 export interface GameViewInput {
+  completedDays?: Map<string, Set<number>>;
+  /** Request-local verified phones, loaded only for eligible ticket counterparties. */
+  verifiedPhones?: ReadonlyMap<string, string>;
   entryReplies?: ReadonlyMap<string, import("./contract").GameReplyView>;
   replyEligibleEntryIds?: ReadonlySet<string>;
   challenges?: readonly RuleChallenge[];
@@ -105,6 +119,7 @@ export interface GameViewInput {
   pendingChange?: GamePendingChange | null;
   talkDelivery?: GameView["talkDelivery"];
   recapWatched?: boolean;
+  recapPending?: boolean;
   state: RuleState;
   viewerId: string;
   now: Date;
@@ -116,6 +131,7 @@ export interface GameViewInput {
   names: ReadonlyMap<string, string>;
   /** Per member: the photo the viewer attached when they invited them, if any. */
   avatarKeys: ReadonlyMap<string, string | null>;
+  profileNotForMe?: ReadonlyMap<string, string[]>;
   /** Canonical photos, separate from viewer-private overrides for shared exports. */
   profileAvatarKeys?: ReadonlyMap<string, string | null>;
   /** Per member: the relationship the viewer typed for them, if any. */
@@ -181,7 +197,7 @@ export function termsView(state: RuleState, words: TermWords, multiplayer = fals
     fromDay: version.fromDay,
     n: version.n,
     schedule: version.schedule,
-    stakes: version.stakes.map((stake) => ({ item: stakeItem(words, stake.key), key: stake.key, kind: stake.kind })),
+    stakes: [...version.stakes].sort((a, b) => Number(a.kind === "both_get") - Number(b.kind === "both_get")).map((stake) => ({ item: stakeItem(words, stake.key), key: stake.key, kind: stake.kind })),
     tasks: state.game.seats === 10 && versionWords.defaultTask !== undefined ? groupTasksView(state, versionWords)
       : versionWords.tasks.map((task) => ({ seat: task.seat, text: task.text })),
   };
@@ -199,8 +215,7 @@ function groupTasksView(state: RuleState, words: TermWords["versions"][number]) 
   ];
 }
 
-/** `now` is the ticket's game clock: it decides whether an open ticket has expired. */
-export function ticketView(row: GameTicketRow, words: TermWords | null, viewerId: string, now: Date, terms?: StoredTerms, hiddenMembers: ReadonlySet<string> = NO_HIDDEN, input?: GameViewInput): GameTicketView {
+export function ticketView(row: GameTicketRow, words: TermWords | null, viewerId: string, terms?: StoredTerms, hiddenMembers: ReadonlySet<string> = NO_HIDDEN, input?: GameViewInput): GameTicketView {
   // Legacy scalar parties, including the pair block/departure presentation.
   const party = (seats: readonly number[]) => {
     const member = seats.length === 1 ? row.players.find(player => player.seat === seats[0])?.memberId : null;
@@ -214,7 +229,7 @@ export function ticketView(row: GameTicketRow, words: TermWords | null, viewerId
     const hidden = memberId !== null && hiddenMembers.has(memberId);
     return { seat, memberId: hidden ? null : memberId,
       firstName: hidden ? "" : memberId ? input?.names.get(memberId) ?? "" : input?.departed?.find(player => player.seat === seat)?.name ?? "",
-      avatarUrl: memberId && input && !hidden ? playerAvatars(input, memberId).avatarUrl : null };
+      avatarUrl: memberId && input && !hidden ? playerProfile(input, memberId).avatarUrl : null };
   });
   return {
     ...(input?.multiplayer ? { parties: { owedBy: parties(row.owedBySeats), owedTo: parties(row.owedToSeats) },
@@ -224,17 +239,35 @@ export function ticketView(row: GameTicketRow, words: TermWords | null, viewerId
     kind: terms?.versions.flatMap((version) => version.stakes).find((stake) => stake.key === row.stakeKey)?.kind,
     ...(!group && (owedBy === null || owedTo === null) ? { left: true as const } : {}),
     owedByMemberId: group ? "" : owedBy ?? "",
+    ...ticketPhoneView(row, viewerId, hiddenMembers, input),
     owedToMemberId: group ? "" : owedTo ?? "",
     redeemedAt: row.redeemedAt?.toISOString() ?? null,
-    status: isTicketExpired(row, now) ? "expired" : row.status,
-    useBy: ticketUseBy(row.createdAt).toISOString(),
+    status: row.status,
     what: words ? stakeItem(words, row.stakeKey) : "",
     youHold: group ? row.players.some(player => player.memberId === viewerId && row.owedToSeats.includes(player.seat)) : owedTo === viewerId,
   };
 }
 
+function ticketPhoneView(row: GameTicketRow, viewerId: string, hiddenMemberIds: ReadonlySet<string>, input?: GameViewInput): Pick<GameTicketView, "owedByPhone"> {
+  if (!input) return {};
+  const recipient = ticketMessageRecipient(row, { state: input.state, viewerId, hiddenMemberIds });
+  const owedByPhone = recipient ? input.verifiedPhones?.get(recipient) : undefined;
+  return owedByPhone ? { owedByPhone } : {};
+}
+
+/** Shared admission for the identity read and the final phone projection. */
+export function ticketMessageRecipient(row: GameTicketRow, input: Pick<GameViewInput, "state" | "viewerId" | "hiddenMemberIds">): string | null {
+  if (input.state.game.seats !== 2 || row.status !== "open"
+    || row.owedBySeats.length !== 1 || row.owedToSeats.length !== 1) return null;
+  const owedBy = row.players.find(player => player.seat === row.owedBySeats[0])?.memberId;
+  const owedTo = row.players.find(player => player.seat === row.owedToSeats[0])?.memberId;
+  if (!owedBy || owedBy === input.viewerId || owedTo !== input.viewerId
+    || input.hiddenMemberIds?.has(owedBy) || input.hiddenMemberIds?.has(owedTo)) return null;
+  return remainingPlayers(input.state).some(player => player.memberId === owedBy) ? owedBy : null;
+}
+
 function canRedeemTicketView(row: GameTicketRow, input: GameViewInput, owedBy: string | null, owedTo: string | null): boolean {
-  if (row.status !== "open" || isTicketExpired(row, input.now)) return false;
+  if (row.status !== "open") return false;
   return input.state.game.seats === 10 ? canRedeemGroupTicket(row, row.players, input.result, input.viewerId) : owedTo === input.viewerId && owedBy !== null;
 }
 
@@ -256,7 +289,7 @@ function entryView(entry: RuleEntry, input: GameViewInput): GameEntryView {
 
 export type BuiltGameHistoryView = {
   game: GameHistoryGameView;
-  person: Pick<GameHistoryPersonView, "memberId" | "firstName" | "avatarUrl" | "profileAvatarUrl">;
+  person: Pick<GameHistoryPersonView, "memberId" | "firstName" | "avatarUrl" | "profileAvatarUrl" | "notForMe">;
 } | { game: GameHistoryGroupGameView; group: Pick<GameHistoryGroupView, "id" | "word" | "task" | "prize"> };
 
 /** The bounded history projection, built from the same viewer-scoped inputs as a recap. */
@@ -320,6 +353,7 @@ export function buildGameHistoryView(input: GameViewInput): BuiltGameHistoryView
     person: {
       ...(theirs!.avatarUrl ? { avatarUrl: theirs!.avatarUrl } : {}),
       ...(theirs!.profileAvatarUrl ? { profileAvatarUrl: theirs!.profileAvatarUrl } : {}),
+      ...(theirs!.notForMe ? { notForMe: theirs!.notForMe } : {}),
       firstName: theirs!.firstName,
       memberId: other!.memberId,
     },
@@ -328,6 +362,16 @@ export function buildGameHistoryView(input: GameViewInput): BuiltGameHistoryView
 
 function canShowHistoryRoster(input: GameViewInput, other: RulePlayer | undefined): boolean {
   return input.state.game.seats === 10 ? input.multiplayer === true : !!other && isPairRoster(input.state.players) && !input.hiddenMemberIds?.has(other.memberId);
+}
+
+function viewerChangeControls(input: GameViewInput) {
+  const { state, viewerId } = input;
+  const controls = gameChangeControls(state, input.now, input.pendingChange ?? null, viewerId);
+  const player = playerFor(state, viewerId);
+  if (state.game.seats === 10 && state.game.status === "live" && !state.game.chatContainerMemberId && player && !player.leftAt) {
+    return { ...controls, requiresGroupChat: true };
+  }
+  return controls;
 }
 
 export function buildGameView(input: GameViewInput): GameView {
@@ -340,10 +384,10 @@ export function buildGameView(input: GameViewInput): GameView {
     ...(input.multiplayer ? { maxPlayers: game.seats === 10 ? 10 as const : 2 as const, invitedCount: game.invitees?.length ?? 1,
       permissions: permissions(input), ...(game.seats === 10 ? { group: groupView(input) } : {}) } : {}),
     // Live groups share pending asks across app and chat; controls belong to the viewer.
-    changeControls: gameChangeControls(state, input.now, input.pendingChange ?? null, input.viewerId),
+    changeControls: viewerChangeControls(input),
     pendingChange: pendingGameChangeView(state, input.pendingChange ?? null, input.now),
     ...(input.talkDelivery ? { talkDelivery: input.talkDelivery } : {}),
-    ...(input.recapWatched ? { recapWatched: true as const } : {}),
+    ...recapView(input),
     days: game.status === "negotiating" ? [] : dayViews(input, players, entries),
     id: game.id,
     inviteExpiresAt: game.status === "invited" ? input.inviteExpiresAt?.toISOString() ?? null : null,
@@ -351,7 +395,6 @@ export function buildGameView(input: GameViewInput): GameView {
     lengthDays: game.lengthDays,
     players: playerViews,
     result: resultView(input.result, viewerId, input.multiplayer),
-    recap: input.recap,
     canChallenge: !state.players.some(player => input.hiddenMemberIds?.has(player.memberId))
       && canChallengeGame(state, input.challenges ?? [], viewerId, input.now),
     retakeAvailable: retakeAvailable(state, viewerId, input.now, entries),
@@ -365,8 +408,14 @@ export function buildGameView(input: GameViewInput): GameView {
     tickets: input.tickets
       .filter((ticket) => ticket.players.some(player => player.memberId === viewerId
         && [...ticket.owedBySeats, ...ticket.owedToSeats].includes(player.seat)))
-      .map((ticket) => ticketView(ticket, input.words, viewerId, input.now, state.game.terms, input.hiddenMemberIds, input)),
+      .map((ticket) => ticketView(ticket, input.words, viewerId, state.game.terms, input.hiddenMemberIds, input)),
   };
+}
+
+function recapView(input: GameViewInput): Pick<GameView, "recap" | "recapWatched" | "recapPending"> {
+  return { recap: input.recap,
+    ...(input.recapWatched ? { recapWatched: true } : {}),
+    ...(input.state.game.status === "settled" && input.recap === null && input.recapPending ? { recapPending: true } : {}) };
 }
 
 function rosterViews(input: GameViewInput, entries: GameEntryIndex): GamePlayerView[] {
@@ -433,7 +482,7 @@ function playerView(input: GameViewInput, player: RulePlayer, entries: GameEntry
   const isMe = player.memberId === input.viewerId;
   return {
     ...(input.multiplayer ? { participation: participationView(input, player) } : {}),
-    ...playerAvatars(input, player.memberId),
+    ...playerProfile(input, player.memberId, player.leftAt),
     ...(player.leftAt ? { left: true as const } : {}),
     dayIndex: !player.leftAt && started && today < game.lengthDays ? today : null,
     firstName: input.names.get(player.memberId) ?? "",
@@ -442,7 +491,7 @@ function playerView(input: GameViewInput, player: RulePlayer, entries: GameEntry
     relationship: isMe ? null : input.relationships.get(player.memberId) ?? null,
     score: resultScore ?? (started ? scorePlayer(input.state, player, today, entries).score : 0),
     seat: player.seat,
-    streak: playerStreak(input.state, player, now),
+    streak: playerStreak(input.state, player, now, input.completedDays?.get(player.memberId)),
   };
 }
 
@@ -453,12 +502,14 @@ function participationView(input: GameViewInput, player: RulePlayer): NonNullabl
     canWin: input.result ? input.result.scores.some(score => score.seat === player.seat && score.eligible !== false) : !player.leftAt && input.state.game.status !== "void" };
 }
 
-/** Resolve private/canonical photos only after the symmetric member mask. */
-function playerAvatars(input: GameViewInput, memberId: string): Pick<GamePlayerView, "avatarUrl" | "profileAvatarUrl"> {
+/** Resolve profile details only after the symmetric member mask. */
+function playerProfile(input: GameViewInput, memberId: string, leftAt?: Date | null): Pick<GamePlayerView, "avatarUrl" | "profileAvatarUrl" | "notForMe"> {
   if (input.hiddenMemberIds?.has(memberId)) return { avatarUrl: null, profileAvatarUrl: null };
   const profileKey = input.profileAvatarKeys?.get(memberId) ?? null;
   const avatarKey = profileKey ?? input.avatarKeys.get(memberId);
-  return { avatarUrl: avatarKey ? gameMediaUrl(avatarKey) : null, profileAvatarUrl: profileKey ? gameMediaUrl(profileKey) : null };
+  const notForMe = input.profileNotForMe?.get(memberId);
+  return { avatarUrl: avatarKey ? gameMediaUrl(avatarKey) : null, profileAvatarUrl: profileKey ? gameMediaUrl(profileKey) : null,
+    ...(!leftAt && notForMe?.length ? { notForMe } : {}) };
 }
 
 /** A player who deleted their account: only their seat, final score and the viewer's name for them remain. */
@@ -485,6 +536,8 @@ function inviteeView(input: GameViewInput, invitee: NonNullable<GameViewInput["i
   const profileKey = invitee.memberId ? input.profileAvatarKeys?.get(invitee.memberId) ?? null : null;
   const avatarKey = profileKey ?? invitee.photoKey ?? (invitee.memberId ? input.avatarKeys.get(invitee.memberId) : null);
   return {
+    ...(invitee.memberId && !input.hiddenMemberIds?.has(invitee.memberId) && input.profileNotForMe?.get(invitee.memberId)?.length
+      ? { notForMe: input.profileNotForMe.get(invitee.memberId) } : {}),
     avatarUrl: avatarKey ? gameMediaUrl(avatarKey) : null,
     profileAvatarUrl: profileKey ? gameMediaUrl(profileKey) : null,
     dayIndex: null,

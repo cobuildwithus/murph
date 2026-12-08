@@ -11,10 +11,23 @@ without splitting the ledger or introducing another reader. See
 [the assembled CLI experiment](bench/README.md#cold-cli-event-read-import-experiment)
 for the measured-work acceptance boundary.
 
-Device imports reuse their prepared persistence plan under the canonical lock
-when delivery history inspection is unchanged. Expanding a bounded
-inspection to full history still rebuilds the plan before publication, preserving
-exact-delivery replay and evidence-repair checks.
+`@murphai/core/clinical-event-read` exposes the receipt-backed alias reader
+used by exact display lookups. Physical event reads and mutations use the
+canonical event-read entry directly.
+
+Reads by exact event id, and by meal or document owner id, parse a closed-month
+archive only where a row's text holds the id. Archives are parsed in full before
+they are written, so rows that cannot match are skipped unparsed. The plain
+current-month shard is always parsed in full. An id outside `[0-9A-Za-z_-]`, or
+an archive that holds a `\u` escape, falls back to the full parse, and a
+malformed row that holds the id still fails the read with its line number.
+
+Device imports cache ID/evidence byte offsets for one resident plain ingest month.
+The canonical lock, vault identity and shard inode/size/mtime/ctime fence reuse.
+Committed appends advance it; other changes, restore, failed publication, month/archive changes or capacity overflow invalidate it.
+Duplicate IDs, malformed/archived histories and invalid selected rows use the slow path; offset reads validate candidates.
+`ingestInspectionElapsedMs` measures inspection plus evidence and late-ID lookups.
+`ingestInventoryCacheHit` reports complete inventory reuse through importer, sync and hosted diagnostics.
 
 Core retains one event-identity index across drains in the same process, under
 the existing canonical write lock. Vault identity and shard metadata fence reuse;
@@ -30,6 +43,10 @@ over 70,000 valid synthetic rows.
 
 See [the Docker CPU benchmark](bench/README.md) for synthetic import profiling
 and one-/two-vCPU comparisons without production credentials.
+
+Scheduled meals inherit a saved food's title when it satisfies the meal-name
+contract. Older food titles that do not satisfy that contract retain the default
+meal name and the full food title in the note, so existing schedules still run.
 
 ## Device publication receipts
 
@@ -104,3 +121,15 @@ Recovery still needs their action state, staged payloads, append baselines and
 backups; terminal operations are explicitly excluded by inbox recovery. A missing
 checkpoint leaves pruning inert. New successful local writes retire immediately
 even without hosted checkpoints.
+
+## Saved experiment outcomes
+
+The exact `outcomeRef` and its immutable artifact own saved-result identity.
+Readers verify the artifact path, experiment identity, timestamp and protocol
+lineage; duplicated `outcome.latestOutcomeId` and `finalAnalysisStatus` are not
+read authority. Missing or stale tracking does not invalidate a valid artifact.
+
+Writers still publish those tracking fields for older supported readers. Remove
+them only after every supported runner and rollback target accepts reference-only
+documents. This reader-first change preserves old snapshots and does not rewrite
+existing vaults or relax missing-artifact, revision or lineage checks.

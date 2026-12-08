@@ -14,6 +14,7 @@ import { listMetricPoints, rebuildQueryProjection } from "@murphai/query";
 import * as assistantEngine from "@murphai/assistant-engine";
 import { runHostedAssistantAutomationLane } from "../src/hosted-runtime/maintenance.ts";
 import { createHostedWorkspaceSystemWork } from "../src/hosted-runtime/workspace-system-work.ts";
+import { HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS } from "../src/hosted-runtime/clinical-enrichment-controller.ts";
 import type { HostedWorkspaceRunnerInput, HostedWorkspaceDurableCheckpointEffect } from "../src/hosted-runtime/workspace-runner.ts";
 import { enqueueHostedSystemMailboxItem } from "../src/hosted-runtime/system-mailbox.ts";
 import * as systemMailbox from "../src/hosted-runtime/system-mailbox.ts";
@@ -57,7 +58,6 @@ import type {
   HostedMailboxPayloadFetchResponse,
   HostedRuntimeLatencyTraceStagedMilestones,
   HostedRuntimeLogRequest,
-  HostedRuntimeRedactedJson,
   HostedWorkspaceCheckpointRequest,
   HostedWorkspaceCheckpointResponse,
   HostedWorkspaceState,
@@ -83,18 +83,20 @@ import {
 } from "@murphai/hosted-execution/assistant-usage";
 import {
   applyCanonicalWriteBatch,
+  HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
   initializeVault,
   isActiveCanonicalWriteLockError,
+  readHostedCanonicalWritePort,
   readIntegrationIngestEntries,
   withIntegrationIngestMaterializer,
   buildIntegrationIngestRecord,
   readEvent,
+  type HostedCanonicalWriteReceipt,
 } from "@murphai/core";
 import { describe, expect, test, vi } from "vitest";
 import { persistCanonicalInboxCapture } from "@murphai/inboxd";
 
 import {
-  HostedMailboxImportCheckpointConflictError,
   createCoalescingRuntimeWakeSignal,
   createHostedWorkspaceCheckpointRequestBuilder,
   createHostedWorkspaceSnapshotCheckpointRequestBuilder,
@@ -129,6 +131,7 @@ import {
   readHostedMailboxImportState,
   writeHostedMailboxImportState,
 } from "../src/hosted-runtime/mailbox-state.ts";
+import { updateHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
 import { drainHostedRuntimeLogWritesBestEffort } from "../src/hosted-runtime/runtime-logs.ts";
 import {
   drainHostedProviderCleanupAfterCommit,
@@ -172,6 +175,20 @@ const TEST_PENDING_INDEX_MAINTENANCE_WAKE_AT = "2026-04-26T00:00:30.000Z";
 const TEST_USER_ID = "member_synthetic_workspace_runner";
 const TERMINAL_EVIDENCE_SCHEMA =
   "murph.assistant-auto-reply-terminal-evidence.v1";
+
+function createRunnerCheckpointBuilder(
+  overrides: Partial<Parameters<typeof createHostedWorkspaceCheckpointRequestBuilder>[0]>,
+) {
+  return createHostedWorkspaceCheckpointRequestBuilder({
+    attemptId: "attempt_synthetic_runner",
+    expectedWorkspaceVersion: "0",
+    leaseGeneration: "1",
+    nextWakeAt: null,
+    nextWakeReason: null,
+    snapshotRef: null,
+    ...overrides,
+  });
+}
 
 function createInboxProjectionEffectResult(
   overrides: Partial<HostedMailboxPostCheckpointEffectResult> = {},
@@ -537,13 +554,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
             barrier.foregroundConversationWorkObserved(),
           );
         },
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: options.attemptId,
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -688,13 +700,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         initialAssistantInputBatch?: HostedWorkspaceRunnerAssistantInputBatch;
         initialMailboxImport?: HostedMailboxImportCheckpointResult;
       }) => await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: options.attemptId,
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -829,13 +836,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_pre_reply_input_tail",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -923,13 +925,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_sole_pre_reply_input",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -1016,13 +1013,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_all_pending_selection",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -1191,13 +1183,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
 
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_stale_runtime_wake",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -1255,13 +1242,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
       const runnerPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_initial_import_track",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -1333,13 +1315,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
       const runnerPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_aborted_follow_on_import",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -1357,8 +1334,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
             items: [
               createMailboxItem({
                 id: "mailbox_item_runner_aborted_follow_on_conversation",
-                lane: "conversation",
-                laneSeq: "1",
               }),
               createMailboxItem({
                 id: "mailbox_item_runner_aborted_follow_on_system",
@@ -1423,13 +1398,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       abortController.abort(hostAbortReason);
 
       runnerPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_aborted_foreground_loop",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -1609,13 +1579,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await initializeVault({ createdAt: TEST_NOW, vaultRoot });
 
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_coalesced_runtime_wake",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -1873,8 +1838,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       checkpointed: true,
       workspace: createWorkspaceState({
         inboxMediaRetentionWakeAt: null,
-        nextWakeAt: null,
-        nextWakeReason: null,
         version: "2",
       }),
     });
@@ -2087,9 +2050,11 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       try {
         await started.promise;
         builder.recordCheckpoint({ checkpointed: true, workspace: createWorkspaceState({
-          version: "3", snapshotRef: createWorkspaceSnapshotV2Ref("newer-status-snapshot"),
-          nextWakeAt: null, nextWakeReason: null, inboxMediaRetentionWakeAt: null,
-          nextDefaultProcessingWakeAt: null, nextDefaultProcessingWakeReason: null,
+          version: "3",
+          snapshotRef: createWorkspaceSnapshotV2Ref("newer-status-snapshot"),
+          inboxMediaRetentionWakeAt: null,
+          nextDefaultProcessingWakeAt: null,
+          nextDefaultProcessingWakeReason: null,
           systemMailboxProgressGeneration: "5",
         }) });
       } finally {
@@ -2118,10 +2083,7 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     });
     const events: string[] = [];
     const items = [
-      createMailboxItem({
-        id: "mailbox_item_runner_001",
-        laneSeq: "1",
-      }),
+      createMailboxItem({}),
     ];
     const fetchRequests: HostedMailboxFetchRequest[] = [];
     const { mailboxPort } = createMailboxPort({ fetchRequests, items });
@@ -2143,14 +2105,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_001",
           browserVaultReplicaRef: TEST_BROWSER_VAULT_REPLICA_REF,
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         trackDeferredUsageCapture(capture) {
@@ -2294,13 +2251,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_system_fallback",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2375,13 +2327,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       }));
 
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_stale_prefetch",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2463,13 +2410,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       }));
 
       const firstResult = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_established_prefetch",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2504,13 +2446,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       assert.equal(firstResult.latestMailboxImport.state.watermarks.system, "1");
 
       const secondResult = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_established_prefetch_followup",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2588,13 +2525,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       }));
 
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_established_system_prefetch",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2670,13 +2602,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_preferences_barrier",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2753,13 +2680,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_background_preferences_barrier",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2838,13 +2760,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_pre_auto_reply_system",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -2933,13 +2850,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_pre_auto_reply_late_wake",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3080,13 +2992,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_empty_system_high_water",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3166,13 +3073,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_pre_auto_reply_system_budget",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         foregroundImportItem: async (item) => {
@@ -3252,13 +3154,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_pre_auto_reply_system_cap",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3337,13 +3234,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_system_after_replay_only",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3449,13 +3341,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       });
 
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_replay_continuation",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -3518,13 +3405,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_late_yield_system",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3620,13 +3502,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           barrierWaitStarted.resolve();
           await barrierRelease.promise;
         },
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_exact_barrier",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3736,12 +3613,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       assert.deepEqual(artifactGetCalls, [baseHash]);
 
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_live_state",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
           snapshotRef,
         }),
         expectedUserId: TEST_USER_ID,
@@ -3807,13 +3680,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await withTestTimeout(
         runHostedWorkspaceUntilIdleOrBudget({
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: "attempt_synthetic_runner_prompt_preparation_effect",
-            expectedWorkspaceVersion: "0",
-            leaseGeneration: "1",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem(item) {
@@ -3825,8 +3693,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
                 events.push("mailbox:afterCheckpoint:done");
                 return createInboxProjectionEffectResult({
                   attachmentEvidenceUpdated: true,
-                  projectionUpdated: true,
-                  status: "succeeded",
                 });
               },
               status: "imported",
@@ -3889,13 +3755,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_stop_loop_before_import_effect",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -3914,8 +3775,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
                 const result = await new Promise<HostedMailboxPostCheckpointEffectResult>((resolve) => {
                   effectRelease.current = () => resolve(createInboxProjectionEffectResult({
                     attachmentEvidenceUpdated: true,
-                    projectionUpdated: true,
-                    status: "succeeded",
                   }));
                   effectStartedResolve?.();
                 });
@@ -4006,13 +3865,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_import_effect_background",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -4024,8 +3878,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               return await new Promise<HostedMailboxPostCheckpointEffectResult>((resolve) => {
                 effectRelease.current = () => resolve(createInboxProjectionEffectResult({
                   attachmentEvidenceUpdated: true,
-                  projectionUpdated: true,
-                  status: "succeeded",
                 }));
               });
             },
@@ -4110,13 +3962,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_no_usage_drain",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -4160,13 +4007,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_projection_checkpoint",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -4210,13 +4052,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await assert.rejects(
         () =>
           runHostedWorkspaceUntilIdleOrBudget({
-            checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+            checkpointRequestBuilder: createRunnerCheckpointBuilder({
               attemptId: "attempt_synthetic_runner_missing_checkpoint_reason",
-              expectedWorkspaceVersion: "0",
-              leaseGeneration: "1",
-              nextWakeAt: null,
-              nextWakeReason: null,
-              snapshotRef: null,
             }),
             expectedUserId: TEST_USER_ID,
             async importItem() {
@@ -4260,13 +4097,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_deferred_import_covered",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -4476,13 +4308,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               });
               return { checkpointed: true, workspace };
             },
-            checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+            checkpointRequestBuilder: createRunnerCheckpointBuilder({
               attemptId: `attempt_deferred_canonical_write_${writeIndex}`,
               expectedWorkspaceVersion: workspace.version,
-              leaseGeneration: "1",
-              nextWakeAt: null,
-              nextWakeReason: null,
-              snapshotRef: null,
             }),
             expectedUserId: TEST_USER_ID,
             async importItem() {
@@ -4576,13 +4404,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           });
           return { checkpointed: true, workspace };
         },
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: `attempt_threshold_rollback_${writeIndex}`,
           expectedWorkspaceVersion: workspace.version,
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -4709,13 +4533,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               expectedWorkspaceVersion: "1",
               leaseGeneration: "1",
             }),
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: "attempt_delayed_canonical_write",
             expectedWorkspaceVersion: "1",
-            leaseGeneration: "1",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem() {
@@ -4820,13 +4640,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               }),
             };
           },
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: "attempt_synthetic_runner_saturated_receipt_log",
-            expectedWorkspaceVersion: "0",
-            leaseGeneration: "1",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem() {
@@ -4917,13 +4732,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
             checkpointAttempted = true;
             throw new Error("Artifact upload failure must prevent checkpointing.");
           },
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: "attempt_synthetic_runner_failed_artifact_upload",
-            expectedWorkspaceVersion: "0",
-            leaseGeneration: "1",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem() {
@@ -5004,13 +4814,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           checkpointRequests,
           leaseGeneration: "1",
         }),
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_mailbox_receipt",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -5072,21 +4877,83 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     }
   });
 
-  test("checkpoints mailbox progress when its canonical receipt is already durable", async () => {
+  test("skips pre-provider mailbox progress checkpoint for non-canonical imports even when an earlier canonical receipt is durable", async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
-    const checkpointStarted = createDeferred<void>();
-    const releaseCheckpoint = createDeferred<void>();
     const events: string[] = [];
-    let running: ReturnType<typeof runHostedWorkspaceUntilIdleOrBudget> | null = null;
     const mailboxItem = createMailboxItem({
-      id: "mailbox_item_runner_durable_canonical_receipt",
+      id: "mailbox_item_runner_non_canonical_skip",
       laneSeq: "1",
     });
     const workspace = createWorkspaceState({
       redactedStatus: {
         hostedCanonicalWriteReceiptLogByteSize: 1,
         hostedCanonicalWriteReceiptLogSha256: "a".repeat(64),
+      },
+      version: "0",
+    });
+
+    try {
+      const checkpointRuntimeRedactedStatus = createRuntimeRedactedStatusCheckpoint({
+        attemptId: "attempt_synthetic_runner_non_canonical_skip",
+        checkpointRequests,
+        leaseGeneration: "1",
+      });
+      await runHostedWorkspaceUntilIdleOrBudget({
+        async checkpointRuntimeRedactedStatus(request) {
+          events.push("checkpoint:start");
+          return await checkpointRuntimeRedactedStatus(request);
+        },
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
+          attemptId: "attempt_synthetic_runner_non_canonical_skip",
+        }),
+        expectedUserId: TEST_USER_ID,
+        async importItem() {
+          events.push("mailbox:imported");
+          return { status: "imported" };
+        },
+        limitPerLane: 10,
+        platform: createPlatform({
+          mailboxPort: createMailboxPort({ items: [mailboxItem] }).mailboxPort,
+          workspacePort: createWorkspacePort({ checkpointRequests }),
+        }),
+        requestId: "request_synthetic_runner_non_canonical_skip",
+        async runAssistantPhase() {
+          events.push("assistant:admitted");
+          return { progressed: false };
+        },
+        vaultRoot,
+        workspace,
+        now: () => TEST_NOW,
+      });
+
+      assert.deepEqual(events, ["mailbox:imported", "assistant:admitted"]);
+      assert.deepEqual(checkpointRequests, []);
+    } finally {
+      await rm(vaultRoot, {
+        force: true,
+        recursive: true,
+      });
+    }
+  });
+
+  test("checkpoints mailbox progress before assistant admission when the import reuses an already-durable canonical receipt", async () => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
+    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+    const artifactPutCalls: string[] = [];
+    const checkpointStarted = createDeferred<void>();
+    const releaseCheckpoint = createDeferred<void>();
+    const events: string[] = [];
+    let running: ReturnType<typeof runHostedWorkspaceUntilIdleOrBudget> | null = null;
+    const durableReceipt = createDurableCanonicalReceiptFixture();
+    const mailboxItem = createMailboxItem({
+      id: "mailbox_item_runner_durable_canonical_receipt",
+      laneSeq: "1",
+    });
+    const workspace = createWorkspaceState({
+      redactedStatus: {
+        hostedCanonicalWriteReceiptLogByteSize: durableReceipt.receiptLogByteSize,
+        hostedCanonicalWriteReceiptLogSha256: durableReceipt.receiptLogSha256,
       },
       version: "0",
     });
@@ -5106,21 +4973,24 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           events.push("checkpoint:done");
           return result;
         },
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_durable_mailbox_receipt",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
+          const writePort = readHostedCanonicalWritePort();
+          assert.ok(writePort);
+          await writePort.persistCanonicalWrite({
+            payloads: [],
+            receipt: durableReceipt.receipt,
+          });
           events.push("mailbox:imported");
           return { status: "imported" };
         },
         limitPerLane: 10,
         platform: createPlatform({
+          artifactBytesByHash: durableReceipt.artifactBytesByHash,
+          artifactPutCalls,
           mailboxPort: createMailboxPort({ items: [mailboxItem] }).mailboxPort,
           workspacePort: createWorkspacePort({ checkpointRequests }),
         }),
@@ -5156,8 +5026,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       assert.equal(
         checkpointRequests[0]?.redactedStatus
           ?.hostedCanonicalWriteReceiptLogSha256,
-        "a".repeat(64),
+        durableReceipt.receiptLogSha256,
       );
+      assert.deepEqual(artifactPutCalls, []);
     } finally {
       releaseCheckpoint.resolve();
       await running?.catch(() => undefined);
@@ -5186,13 +5057,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           checkpointAttempted = true;
           throw new Error("Synthetic canonical receipt checkpoint failure.");
         },
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_failed_receipt_checkpoint",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -5282,13 +5148,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           runtimeCheckpointInputs.push(checkpointInput);
           return await checkpointRuntimeRedactedStatus(checkpointInput);
         },
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_snapshot_dirty",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -5367,13 +5228,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_snapshot_pending",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -5432,13 +5288,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           checkpointRequests,
           leaseGeneration: "1",
         }),
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_snapshot_audit_only",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -5609,13 +5460,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_deferred_import_idle",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -5694,13 +5540,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         },
       };
       const operation = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_attachment_start",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         checkpointRuntimeRedactedStatus: createRuntimeRedactedStatusCheckpoint({
           attemptId: "attempt_synthetic_attachment_start",
@@ -5925,13 +5766,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       vaultRoot,
     });
     const run = (ordinal: 1 | 2) => runHostedWorkspaceUntilIdleOrBudget({
-      checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+      checkpointRequestBuilder: createRunnerCheckpointBuilder({
         attemptId: `attempt_synthetic_contention_${ordinal}`,
-        expectedWorkspaceVersion: "0",
-        leaseGeneration: "1",
-        nextWakeAt: null,
-        nextWakeReason: null,
-        snapshotRef: null,
       }),
       checkpointRuntimeRedactedStatus: createRuntimeRedactedStatusCheckpoint({
         attemptId: `attempt_synthetic_contention_${ordinal}`,
@@ -6050,13 +5886,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_active_turn_projection",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -6145,13 +5976,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_before_assistant_error",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -6206,14 +6032,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_liveness_optional_degraded",
           browserVaultReplicaRef: null,
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -6301,13 +6122,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await assert.rejects(
         () =>
           runHostedWorkspaceUntilIdleOrBudget({
-            checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+            checkpointRequestBuilder: createRunnerCheckpointBuilder({
               attemptId: "attempt_synthetic_runner_after_checkpoint_error",
-              expectedWorkspaceVersion: "0",
-              leaseGeneration: "1",
-              nextWakeAt: null,
-              nextWakeReason: null,
-              snapshotRef: null,
             }),
             expectedUserId: TEST_USER_ID,
             async importItem(item) {
@@ -6371,13 +6187,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await assert.rejects(
         () =>
           runHostedWorkspaceUntilIdleOrBudget({
-            checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+            checkpointRequestBuilder: createRunnerCheckpointBuilder({
               attemptId: "attempt_synthetic_runner_reset_before_assistant",
-              expectedWorkspaceVersion: "0",
-              leaseGeneration: "1",
-              nextWakeAt: null,
-              nextWakeReason: null,
-              snapshotRef: null,
             }),
             expectedUserId: TEST_USER_ID,
             async importItem(item) {
@@ -6411,13 +6222,10 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       );
 
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_reset_replay",
           expectedWorkspaceVersion: "1",
           leaseGeneration: "2",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -6488,13 +6296,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_blocked",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "2",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -6650,13 +6454,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_active_turn",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -6920,13 +6720,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_wake_timing",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item, context) {
@@ -6959,7 +6755,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               activeWakeAccepted: true,
               activeWakeFinishedAtEpochMs: 1_777_000_001_005,
               activeWakeStartedAtEpochMs: 1_777_000_001_000,
-              userRunnerEnsureStartedAtEpochMs: 1_777_000_000_995,
             },
           });
           await waitForCondition(() => importedSeqs.includes("2"));
@@ -6979,7 +6774,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         activeWakeAccepted: true,
         activeWakeFinishedAtEpochMs: 1_777_000_001_005,
         activeWakeStartedAtEpochMs: 1_777_000_001_000,
-        userRunnerEnsureStartedAtEpochMs: 1_777_000_000_995,
       });
       assert.ok(wake);
       const runtimeWakeNotifiedAtEpochMs = wake.runtimeWakeNotifiedAtEpochMs;
@@ -7040,13 +6834,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_active_turn_yield",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -7194,13 +6984,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_staging_yield",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         foregroundImportItem: async (item, context) => {
@@ -7336,13 +7122,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_stop_aborts_projection",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         foregroundImportItem: async (item, context) => {
@@ -7429,13 +7211,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_system_wake_no_yield",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -7495,6 +7273,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
     const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
     const yieldStates: boolean[] = [];
+    const yieldAfterImport: boolean[] = [];
+    let readYieldState = () => false;
 
     try {
       await saveAssistantAutomationState(vaultRoot, {
@@ -7507,16 +7287,12 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_after_checkpoint_yield",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
-        async importItem(item) {
+        async importItem(item, context) {
           importedSeqs.push(item.item.laneSeq);
           if (item.item.laneSeq === "1") {
             return { status: "imported" };
@@ -7532,9 +7308,20 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
             inputId: staged.inputId,
             vaultRoot,
           });
+          context?.onConversationInputStaged?.("linq");
           return {
             assistantInputId: staged.inputId,
             status: "imported",
+            async afterCheckpoint() {
+              yieldAfterImport.push(readYieldState());
+              return {
+                kind: "inbox_projection",
+                projectionUpdated: false,
+                attachmentEvidenceUpdated: false,
+                status: "succeeded",
+                reasonCode: null,
+              };
+            },
           };
         },
         limitPerLane: 10,
@@ -7545,6 +7332,7 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         requestId: "request_synthetic_runner_after_checkpoint_yield",
         runtimeWakeSignal,
         async runAssistantPhase(input) {
+          readYieldState = () => input.shouldYieldBackgroundMaintenance?.() ?? false;
           yieldStates.push(input.shouldYieldBackgroundMaintenance?.() ?? false);
           assert.equal(input.backgroundMaintenanceSignal?.aborted, false);
           return {
@@ -7557,12 +7345,13 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               });
               const deleteStarted = createDeferred<void>();
               const providerFetch = vi.fn<typeof fetch>(async (resource, init) => {
-                const request = new Request(resource, init);
+                const request = resource instanceof Request ? resource : new Request(resource, init);
+                const signal = resource instanceof Request ? resource.signal : (init?.signal ?? request.signal);
                 assert.equal(request.method, "DELETE");
                 return await new Promise<Response>((_resolve, reject) => {
-                  const abort = () => reject(request.signal.reason);
-                  if (request.signal.aborted) abort();
-                  else request.signal.addEventListener("abort", abort, { once: true });
+                  const abort = () => reject(signal.reason);
+                  if (signal.aborted) abort();
+                  else signal.addEventListener("abort", abort, { once: true });
                   deleteStarted.resolve();
                 });
               });
@@ -7624,6 +7413,7 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
       assert.deepEqual(importedSeqs, ["1", "2"]);
       assert.deepEqual(yieldStates, [false, true]);
+      assert.deepEqual(yieldAfterImport, [true]);
       assert.equal(result.latestMailboxImport.state.watermarks.conversation, "2");
       assert.equal(result.runtimeStateDirty, true);
       assert.equal(result.assistantPhaseResult?.nextWakeAt, TEST_NOW);
@@ -7675,13 +7465,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_generic_runtime_wake",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -7782,13 +7568,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const runner = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_active_turn_yield_during_import",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item, context) {
@@ -7942,13 +7724,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_unstaged_wake",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -8037,13 +7815,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       });
       const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_no_active_turn_late_input",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -8492,13 +8266,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         vaultRoot,
       });
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_usage_flush_delivery_order",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -8608,13 +8377,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_no_progress_usage",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -8711,13 +8475,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_late_usage",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -8812,13 +8571,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_parallel_usage_flush",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -8921,13 +8675,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await assert.rejects(
         runHostedWorkspaceUntilIdleOrBudget({
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: "attempt_synthetic_runner_usage_flush_pending_input_failure",
-            expectedWorkspaceVersion: "0",
-            leaseGeneration: "1",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem(item) {
@@ -9049,13 +8798,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       });
 
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_inbox_retry_backoff",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -9126,13 +8871,11 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       });
 
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_initial_fresh_incomplete_pending",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
           nextWakeAt: reminderWakeAt,
           nextWakeReason: "assistant",
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -9208,13 +8951,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_active_turn_blocked_yield",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -9302,13 +9041,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_active_turn_blocked_later",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "4",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -9456,13 +9191,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     try {
       await assert.rejects(
         runHostedWorkspaceUntilIdleOrBudget({
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: "attempt_synthetic_runner_rejected_admission",
-            expectedWorkspaceVersion: "0",
             leaseGeneration: "5",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem() {
@@ -9503,13 +9234,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_idle",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -9527,66 +9253,6 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
       assert.equal(result.assistantPhaseResult, null);
       assert.equal(result.initialMailboxImport.stateChanged, false);
-      assert.deepEqual(checkpointRequests, []);
-    } finally {
-      await rm(vaultRoot, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  test("runs mailbox post-checkpoint effects without foreground checkpointing when no assistant phase runs", async () => {
-    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
-    const events: string[] = [];
-    const { mailboxPort } = createMailboxPort({
-      items: [
-        createMailboxItem({
-          id: "mailbox_item_runner_projection_no_assistant",
-          laneSeq: "1",
-        }),
-      ],
-    });
-    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
-
-    try {
-      const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
-          attemptId: "attempt_synthetic_runner_projection_no_assistant",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
-        }),
-        expectedUserId: TEST_USER_ID,
-        async importItem(item) {
-          events.push(`import:${item.item.laneSeq}`);
-          return {
-            afterCheckpoint: async () => {
-              events.push("mailbox:afterCheckpoint");
-              return createInboxProjectionEffectResult();
-            },
-            status: "imported",
-          };
-        },
-        limitPerLane: 10,
-        platform: createPlatform({
-          mailboxPort,
-          workspacePort: createWorkspacePort({ checkpointRequests }),
-        }),
-        requestId: "request_synthetic_runner_projection_no_assistant",
-        vaultRoot,
-        workspace: null,
-        now: () => TEST_NOW,
-      });
-
-      assert.deepEqual(events, [
-        "import:1",
-        "mailbox:afterCheckpoint",
-      ]);
-      assert.equal(result.assistantPhaseResult, null);
-      assert.equal(result.latestWorkspace, null);
       assert.deepEqual(checkpointRequests, []);
     } finally {
       await rm(vaultRoot, {
@@ -9618,13 +9284,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_projection_no_assistant_blocking",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "0",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -9739,13 +9401,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const resultPromise = runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_projection_import_timeout",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -9832,13 +9489,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_projection_failed_log",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -9914,13 +9566,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_projection_partial_log",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10033,13 +9680,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_attachment_update_failed_log",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -10110,13 +9752,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_projection_reason_log",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "1",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10161,13 +9798,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_checkpoint",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10244,13 +9877,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_checkpoint_replace_wake",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10307,20 +9936,32 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     }
   });
 
-  test("preserves an invocation-local retry before a later post-checkpoint assistant wake", async () => {
+  test.each([
+    {
+      name: "preserves an invocation-local retry before a later post-checkpoint assistant wake",
+      suffix: "local_retry",
+      initial: {},
+      completed: {
+        nextWakeAt: "2026-04-26T07:00:00.000Z",
+        nextWakeReason: "assistant" as const,
+      },
+    },
+    {
+      name: "preserves an invocation-local retry when post-checkpoint work has no wake",
+      suffix: "local_retry_null",
+      initial: { nextWakeReason: "assistant" as const },
+      completed: { nextWakeAt: null, nextWakeReason: null },
+    },
+  ])("$name", async ({ suffix, initial, completed }) => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
     const { mailboxPort } = createMailboxPort({ items: [] });
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
-          attemptId: "attempt_synthetic_runner_post_checkpoint_local_retry",
-          expectedWorkspaceVersion: "0",
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
+          attemptId: `attempt_synthetic_runner_post_checkpoint_${suffix}`,
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10331,79 +9972,18 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
           mailboxPort,
           workspacePort: createWorkspacePort({ checkpointRequests }),
         }),
-        requestId: "request_synthetic_runner_post_checkpoint_local_retry",
+        requestId: `request_synthetic_runner_post_checkpoint_${suffix}`,
         async runAssistantPhase() {
           const invocationLocalAssistantWakeAt = "2026-04-26T00:00:30.000Z";
           return {
             afterCheckpoint: async () => ({
               checkpointReason: "assistant_runtime_commit",
-              nextWakeAt: "2026-04-26T07:00:00.000Z",
-              nextWakeReason: "assistant",
+              ...completed,
             }),
             checkpointReason: "canonical_runtime_commit",
             invocationLocalAssistantWakeAt,
+            ...initial,
             nextWakeAt: invocationLocalAssistantWakeAt,
-            progressed: true,
-          };
-        },
-        vaultRoot,
-        workspace: createWorkspaceState({ version: "0" }),
-      });
-
-      assert.equal(
-        result.assistantPhaseResult?.nextWakeAt,
-        "2026-04-26T00:00:30.000Z",
-      );
-      assert.equal(result.assistantPhaseResult?.nextWakeReason, "assistant");
-      assert.equal(
-        result.assistantPhaseResult?.invocationLocalAssistantWakeAt,
-        "2026-04-26T00:00:30.000Z",
-      );
-    } finally {
-      await rm(vaultRoot, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  test("preserves an invocation-local retry when post-checkpoint work has no wake", async () => {
-    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
-    const { mailboxPort } = createMailboxPort({ items: [] });
-    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
-
-    try {
-      const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
-          attemptId: "attempt_synthetic_runner_post_checkpoint_local_retry_null",
-          expectedWorkspaceVersion: "0",
-          leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
-        }),
-        expectedUserId: TEST_USER_ID,
-        async importItem() {
-          throw new Error("Import should not run without mailbox items.");
-        },
-        limitPerLane: 10,
-        platform: createPlatform({
-          mailboxPort,
-          workspacePort: createWorkspacePort({ checkpointRequests }),
-        }),
-        requestId: "request_synthetic_runner_post_checkpoint_local_retry_null",
-        async runAssistantPhase() {
-          const invocationLocalAssistantWakeAt = "2026-04-26T00:00:30.000Z";
-          return {
-            afterCheckpoint: async () => ({
-              checkpointReason: "assistant_runtime_commit",
-              nextWakeAt: null,
-              nextWakeReason: null,
-            }),
-            checkpointReason: "canonical_runtime_commit",
-            invocationLocalAssistantWakeAt,
-            nextWakeAt: invocationLocalAssistantWakeAt,
-            nextWakeReason: "assistant",
             progressed: true,
           };
         },
@@ -10448,13 +10028,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_checkpoint_late_input",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -10547,13 +10123,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_checkpoint_stop_late_input",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -10642,13 +10214,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         version: 1,
       });
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_checkpoint_stop_null_late_input",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem(item) {
@@ -10734,13 +10302,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_checkpoint_cleared_wake",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10805,13 +10369,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
       try {
         const result = await runHostedWorkspaceUntilIdleOrBudget({
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
             attemptId: `attempt_synthetic_runner_${checkpointReason}`,
-            expectedWorkspaceVersion: "0",
             leaseGeneration: "3",
-            nextWakeAt: null,
-            nextWakeReason: null,
-            snapshotRef: null,
           }),
           expectedUserId: TEST_USER_ID,
           async importItem() {
@@ -10874,13 +10434,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       const result = await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_post_assistant_cleanup_failed",
-          expectedWorkspaceVersion: "0",
           leaseGeneration: "3",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -10974,13 +10530,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await assert.rejects(
         () =>
           runHostedWorkspaceUntilIdleOrBudget({
-            checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+            checkpointRequestBuilder: createRunnerCheckpointBuilder({
               attemptId: "attempt_synthetic_runner_mismatch",
-              expectedWorkspaceVersion: "0",
-              leaseGeneration: "1",
-              nextWakeAt: null,
-              nextWakeReason: null,
-              snapshotRef: null,
             }),
             expectedUserId: TEST_USER_ID,
             async importItem() {
@@ -11025,13 +10576,8 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       await assert.rejects(
         () =>
           runHostedWorkspaceUntilIdleOrBudget({
-            checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+            checkpointRequestBuilder: createRunnerCheckpointBuilder({
               attemptId: "attempt_synthetic_runner_workspace_mismatch",
-              expectedWorkspaceVersion: "0",
-              leaseGeneration: "1",
-              nextWakeAt: null,
-              nextWakeReason: null,
-              snapshotRef: null,
             }),
             expectedUserId: TEST_USER_ID,
             async importItem() {
@@ -11092,13 +10638,10 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
 
     try {
       await runHostedWorkspaceUntilIdleOrBudget({
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
           attemptId: "attempt_synthetic_runner_stale",
           expectedWorkspaceVersion: "7",
           leaseGeneration: "2",
-          nextWakeAt: null,
-          nextWakeReason: null,
-          snapshotRef: null,
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
@@ -11291,13 +10834,8 @@ async function runConversationHandledThroughScenario(input: {
     }
 
     return await runHostedWorkspaceUntilIdleOrBudget({
-      checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+      checkpointRequestBuilder: createRunnerCheckpointBuilder({
         attemptId: "attempt_synthetic_runner_handled_prefix",
-        expectedWorkspaceVersion: "0",
-        leaseGeneration: "1",
-        nextWakeAt: null,
-        nextWakeReason: null,
-        snapshotRef: null,
       }),
       expectedUserId: TEST_USER_ID,
       async importItem(item) {
@@ -11351,6 +10889,38 @@ async function runConversationHandledThroughScenario(input: {
   }
 }
 
+function createDurableCanonicalReceiptFixture() {
+  const receipt: HostedCanonicalWriteReceipt = {
+    actions: [],
+    committedAt: TEST_NOW,
+    createdAt: TEST_NOW,
+    occurredAt: TEST_NOW,
+    operationId: "op_synthetic_durable_receipt",
+    operationType: "hosted_canonical_write_test",
+    schema: HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
+    summary: "Synthetic already-durable canonical receipt.",
+    updatedAt: TEST_NOW,
+  };
+  const receiptBytes = Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`, "utf8");
+  const receiptSha256 = createHash("sha256").update(receiptBytes).digest("hex");
+  const receiptLogBytes = Buffer.from(`${JSON.stringify({
+    entries: [{ byteSize: receiptBytes.byteLength, sha256: receiptSha256 }],
+    entryCount: 1,
+    receiptSha256s: [receiptSha256],
+    schema: "murph.hosted-canonical-write-receipt-log.v1",
+  }, null, 2)}\n`, "utf8");
+  const receiptLogSha256 = createHash("sha256").update(receiptLogBytes).digest("hex");
+  return {
+    artifactBytesByHash: new Map<string, Uint8Array>([
+      [receiptSha256, receiptBytes],
+      [receiptLogSha256, receiptLogBytes],
+    ]),
+    receipt,
+    receiptLogByteSize: receiptLogBytes.byteLength,
+    receiptLogSha256,
+  };
+}
+
 async function runForegroundCheckpointDiagnosticTest(input: {
   attemptId: string;
   checkpoint: HostedRuntimeWorkspacePort["checkpoint"];
@@ -11363,8 +10933,10 @@ async function runForegroundCheckpointDiagnosticTest(input: {
   const logRequests: HostedRuntimeLogRequest[] = [];
   const items: HostedMailboxItem[] = [];
   const artifactPutCalls: string[] = [];
+  const durableReceipt = createDurableCanonicalReceiptFixture();
   const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
   const platform = createPlatform({
+    artifactBytesByHash: durableReceipt.artifactBytesByHash,
     artifactPutCalls,
     logRequests,
     mailboxPort: createMailboxPort({ items }).mailboxPort,
@@ -11392,7 +10964,15 @@ async function runForegroundCheckpointDiagnosticTest(input: {
       }),
       checkpointRuntimeRedactedStatus,
       expectedUserId: TEST_USER_ID,
-      importItem: async () => ({ status: "imported" }),
+      importItem: async () => {
+        const writePort = readHostedCanonicalWritePort();
+        assert.ok(writePort);
+        await writePort.persistCanonicalWrite({
+          payloads: [],
+          receipt: durableReceipt.receipt,
+        });
+        return { status: "imported" };
+      },
       limitPerLane: 10,
       now: () => TEST_NOW,
       platform,
@@ -11414,10 +10994,11 @@ async function runForegroundCheckpointDiagnosticTest(input: {
       },
       vaultRoot,
       workspace: createWorkspaceState({
-        // Existing receipt authority makes the late import checkpoint its progress.
+        // Reusing an already-durable canonical receipt makes the late import
+        // checkpoint its progress without uploading duplicate artifacts.
         redactedStatus: {
-          hostedCanonicalWriteReceiptLogByteSize: 1,
-          hostedCanonicalWriteReceiptLogSha256: "a".repeat(64),
+          hostedCanonicalWriteReceiptLogByteSize: durableReceipt.receiptLogByteSize,
+          hostedCanonicalWriteReceiptLogSha256: durableReceipt.receiptLogSha256,
         },
         version: input.requestVersion,
       }),
@@ -11684,13 +11265,8 @@ async function runFastDispatchCrashWindowAttempt(input: {
 }) {
   const { mailboxPort } = createMailboxPort({ items: [] });
   return await runHostedWorkspaceUntilIdleOrBudget({
-    checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
+    checkpointRequestBuilder: createRunnerCheckpointBuilder({
       attemptId: "attempt_synthetic_fast_dispatch_crash_window",
-      expectedWorkspaceVersion: "0",
-      leaseGeneration: "1",
-      nextWakeAt: null,
-      nextWakeReason: null,
-      snapshotRef: null,
     }),
     expectedUserId: TEST_USER_ID,
     async importItem() {
@@ -11874,10 +11450,10 @@ function createAssistantUsageRecord(
     rawUsageJsonHash: null,
     reasoningTokens: null,
     reportingUserId: null,
-    requestedModel: "gpt-6.1-sol",
+    requestedModel: "gpt-6.2-sol",
     routeId: "primary",
     schema: ASSISTANT_USAGE_SCHEMA,
-    servedModel: "gpt-6.1-sol",
+    servedModel: "gpt-6.2-sol",
     sessionId: "asst_runner_usage",
     surface: null,
     tokenPricingBasis: "standard",
@@ -12206,6 +11782,162 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 1_000): Pr
   throw new Error("Timed out waiting for hosted workspace runner condition.");
 }
 
+test("a checkpoint can observe clinical applies draining before the first apply starts", async () => {
+  const fixture = await createForegroundDeviceFixture();
+  const first = createDeferred<null>();
+  const second = createDeferred<null>();
+  const preparation = vi.spyOn(systemMailbox, "prepareHostedSystemMailboxItemForCheckpoint")
+    .mockResolvedValue(null)
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise);
+  const tracked: Promise<void>[] = [];
+  const owner = createHostedWorkspaceSystemWork({
+    preparation: fixture.ownerInput,
+    runnerInput: {
+      checkpointRequestBuilder: createRunnerCheckpointBuilder({ attemptId: "attempt_synthetic_apply_drain" }),
+      expectedUserId: TEST_USER_ID,
+      async importItem() { throw new Error("Unexpected mailbox import."); },
+      limitPerLane: 1,
+      platform: fixture.platform,
+      requestId: "request_synthetic_apply_drain",
+      trackLocalWorkspaceMutationCompletion(completion) { if (completion) tracked.push(completion); },
+      vaultRoot: fixture.vaultRoot,
+      workspace: fixture.workspace,
+    },
+    onCompleted() { throw new Error("Unexpected prepared item."); },
+    onFailure(error) { throw error; },
+    settleOwnedMutations: async () => { await Promise.all(tracked); },
+  });
+  try {
+    owner.resume();
+    const before = owner.readClinicalApplies();
+    assert.equal(before.pending, false);
+    owner.kick(["apply-clinical-enrichment"]);
+    owner.kick(["apply-clinical-enrichment"]);
+    first.resolve(null);
+    await tracked[0];
+    assert.equal(owner.readClinicalApplies().pending, true);
+    assert.equal(before.drained.aborted, false);
+    second.resolve(null);
+    await tracked[1];
+    assert.equal(before.drained.aborted, true);
+
+    const next = owner.readClinicalApplies();
+    assert.equal(next.pending, false);
+    assert.equal(next.drained.aborted, false);
+    owner.kick(["apply-clinical-enrichment"]);
+    await tracked[2];
+    assert.equal(next.drained.aborted, true);
+  } finally {
+    first.resolve(null);
+    second.resolve(null);
+    await Promise.allSettled(tracked);
+    preparation.mockRestore();
+    await fixture.cleanup();
+  }
+});
+
+test("readClinicalSync tracks bounded clinical retrieval only when a due sync item exists and never blocks on empty kicks or device sync", async () => {
+  const fixture = await createForegroundDeviceFixture();
+  const syncDeferred = createDeferred<null>();
+  const deviceDeferred = createDeferred<null>();
+  let syncCalls = 0;
+  const preparation = vi.spyOn(systemMailbox, "prepareHostedSystemMailboxItemForCheckpoint")
+    .mockImplementation(async (input) => {
+      if (input.allowedRouteActions?.includes("run-clinical-records-sync")) {
+        syncCalls += 1;
+        return syncCalls === 1 ? null : await syncDeferred.promise;
+      }
+      if (input.allowedRouteActions?.includes("run-device-sync-wake")) {
+        return await deviceDeferred.promise;
+      }
+      return null;
+    });
+  const tracked: Promise<void>[] = [];
+  const owner = createHostedWorkspaceSystemWork({
+    preparation: fixture.ownerInput,
+    runnerInput: {
+      checkpointRequestBuilder: createRunnerCheckpointBuilder({ attemptId: "attempt_synthetic_clinical_work_drain" }),
+      expectedUserId: TEST_USER_ID,
+      async importItem() { throw new Error("Unexpected mailbox import."); },
+      limitPerLane: 1,
+      platform: fixture.platform,
+      requestId: "request_synthetic_clinical_work_drain",
+      trackLocalWorkspaceMutationCompletion(completion) { if (completion) tracked.push(completion); },
+      vaultRoot: fixture.vaultRoot,
+      workspace: fixture.workspace,
+    },
+    onCompleted() { throw new Error("Unexpected prepared item."); },
+    onFailure(error) { throw error; },
+    settleOwnedMutations: async () => { await Promise.all(tracked); },
+  });
+  try {
+    owner.resume();
+    assert.equal(owner.readClinicalSync().pending, false);
+    assert.equal(owner.readClinicalSync().deadlineMs, null);
+
+    // Non-clinical device sync and empty clinical sync kicks must not acquire a clinical wait window.
+    owner.kick(["run-device-sync-wake"]);
+    owner.kick(["run-clinical-records-sync"]);
+    await owner.settleClinicalSyncProbe();
+    await tracked[1];
+    assert.equal(owner.readClinicalSync().pending, false);
+    assert.equal(owner.readClinicalSync().deadlineMs, null);
+
+    // Once a due clinical sync item exists, the lock-free probe claims the bounded clinical window.
+    await updateHostedSystemMailboxState(fixture.vaultRoot, () => ({
+      pending: [{
+        attemptCount: 0,
+        itemId: "clinical_sync_runner_1",
+        lastAttemptAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        mailboxDedupeKey: "clinical-records.sync-requested:run_runner_1:1",
+        mailboxItemId: "clinical_sync_runner_1",
+        mailboxLaneSeq: "1",
+        nextAttemptAt: null,
+        occurredAt: "2026-04-01T00:00:00.000Z",
+        postCheckpointRecord: null,
+        requestId: null,
+        routeAction: "run-clinical-records-sync",
+        status: "pending",
+        wake: {
+          eventId: "evt_clinical_sync_runner_1",
+          generation: 1,
+          kind: "clinical-records.sync-requested",
+          occurredAt: "2026-04-01T00:00:00.000Z",
+          runId: "run_runner_1",
+          userId: TEST_USER_ID,
+        },
+      }],
+    }));
+    const beforeSync = owner.readClinicalSync();
+    const startedMs = Date.now();
+    owner.kick(["run-clinical-records-sync"]);
+    await owner.settleClinicalSyncProbe();
+    const active = owner.readClinicalSync();
+    assert.equal(active.pending, true);
+    assert.equal(typeof active.deadlineMs, "number");
+    assert.ok((active.deadlineMs ?? 0) >= startedMs + HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS - 60_000);
+    assert.equal(beforeSync.drained.aborted, false);
+
+    syncDeferred.resolve(null);
+    await tracked[2];
+    assert.equal(owner.readClinicalSync().pending, false);
+    assert.equal(owner.readClinicalSync().deadlineMs, null);
+    assert.equal(beforeSync.drained.aborted, true);
+
+    deviceDeferred.resolve(null);
+    await tracked[0];
+  } finally {
+    syncDeferred.resolve(null);
+    deviceDeferred.resolve(null);
+    await Promise.allSettled(tracked);
+    preparation.mockRestore();
+    await fixture.cleanup();
+  }
+});
+
 // This composes the real workspace runner and automation lane, mailbox owner,
 // Junction provider with WHOOP-labelled data, importer, WriteBatch/receipt persistence, and query. The engine
 // pass is a held model stand-in and device HTTP is synthetic. Cross-process projection coherence is a separate query
@@ -12219,9 +11951,8 @@ describe("foreground device ingestion", () => {
     const owner = createHostedWorkspaceSystemWork({
       preparation: fixture.ownerInput,
       runnerInput: {
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
-          attemptId: "attempt_synthetic_completion_race", expectedWorkspaceVersion: "0",
-          leaseGeneration: "1", nextWakeAt: null, nextWakeReason: null, snapshotRef: null,
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
+          attemptId: "attempt_synthetic_completion_race",
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() { throw new Error("Completion race does not import mailbox items."); },
@@ -12274,9 +12005,8 @@ describe("foreground device ingestion", () => {
       const owner = createHostedWorkspaceSystemWork({
         preparation: fixture.ownerInput,
         runnerInput: {
-          checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
-            attemptId: "attempt_synthetic_system_capacity", expectedWorkspaceVersion: "0",
-            leaseGeneration: "1", nextWakeAt: null, nextWakeReason: null, snapshotRef: null,
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
+            attemptId: "attempt_synthetic_system_capacity",
           }),
           expectedUserId: TEST_USER_ID,
           async importItem() { throw new Error("No mailbox import in capacity proof."); },
@@ -12300,6 +12030,57 @@ describe("foreground device ingestion", () => {
       assert.deepEqual(yieldStates, [false, true, false]);
       receiptCapacityReached = true;
       owner.kick(["run-device-sync-wake"]);
+      await owner.waitForCompletion(null, async () => false);
+      assert.equal(preparation.mock.calls.length, 1);
+    } finally {
+      preparation.mockRestore();
+      await fixture.cleanup();
+    }
+  });
+
+  test("runs clinical retrieval past the shared receipt boundary until the clinical budget is spent", async () => {
+    const fixture = await createForegroundDeviceFixture();
+    let clinicalCapacitySpent = false;
+    const yieldStates: boolean[] = [];
+    const preparation = vi.spyOn(systemMailbox, "prepareHostedSystemMailboxItemForCheckpoint")
+      .mockImplementation(async (input) => {
+        yieldStates.push(input.shouldYieldBackgroundMaintenance?.() ?? false);
+        clinicalCapacitySpent = true;
+        yieldStates.push(input.shouldYieldBackgroundMaintenance?.() ?? false);
+        return null;
+      });
+    try {
+      const tracked: Promise<void>[] = [];
+      const owner = createHostedWorkspaceSystemWork({
+        preparation: fixture.ownerInput,
+        runnerInput: {
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
+            attemptId: "attempt_synthetic_clinical_capacity",
+          }),
+          expectedUserId: TEST_USER_ID,
+          async importItem() { throw new Error("No mailbox import in capacity proof."); },
+          limitPerLane: 1,
+          platform: fixture.platform,
+          requestId: "request_synthetic_clinical_capacity",
+          // Enrichment writes already passed the shared 63-receipt boundary.
+          shouldYieldBackgroundMaintenance: () => true,
+          shouldYieldClinicalApply: () => clinicalCapacitySpent,
+          trackLocalWorkspaceMutationCompletion: (completion) => {
+            if (completion) tracked.push(completion);
+          },
+          vaultRoot: fixture.vaultRoot,
+          workspace: fixture.workspace,
+        },
+        onCompleted() { throw new Error("No prepared item in capacity proof."); },
+        onFailure(error) { throw error; },
+        settleOwnedMutations: async () => { await Promise.all(tracked); },
+      });
+      owner.resume();
+      owner.kick(["run-device-sync-wake", "run-clinical-records-sync"]);
+      await owner.waitForCompletion(null, async () => false);
+      assert.deepEqual(preparation.mock.calls.map(([input]) => input.allowedRouteActions), [["run-clinical-records-sync"]]);
+      assert.deepEqual(yieldStates, [false, true]);
+      owner.kick(["run-clinical-records-sync"]);
       await owner.waitForCompletion(null, async () => false);
       assert.equal(preparation.mock.calls.length, 1);
     } finally {
@@ -12441,7 +12222,10 @@ describe("foreground device ingestion", () => {
         assert.ok((await listMetricPoints(fixture.vaultRoot, { limit: null })).some((point) => point.metricKey === "sleep-score"));
         for (const effect of fixture.effects.splice(0)) await effect();
         assert.deepEqual(fixture.acks[0]?.processedDirtyPayloadIds, ["payload_concurrent"]);
-        assert.notEqual(createHash("sha256").update(await readFile(path.join(fixture.vaultRoot, relativePath))).digest("hex"), cold.sha256);
+        // The thawed month is restored to plain before the historical append.
+        await assert.rejects(readFile(path.join(fixture.vaultRoot, relativePath)), { code: "ENOENT" });
+        assert.ok((await readFile(path.join(fixture.vaultRoot, relativePath.replace(/\.br$/u, "")), "utf8"))
+          .startsWith(`${JSON.stringify(prior)}\n`));
         assert.deepEqual(Buffer.from(objects.get(cold.mediaId)!), original, "older snapshots retain immutable ciphertext source");
         await fixture.owner?.quiesce();
         // A durable append receipt may replay onto the previous sparse snapshot.
@@ -12861,9 +12645,9 @@ async function createForegroundDeviceFixture(limitPerLane = 10, history?: { now:
     },
     run(runAssistantPhase: NonNullable<Parameters<typeof runHostedWorkspaceUntilIdleOrBudget>[0]["runAssistantPhase"]>) {
       const runnerInput: HostedWorkspaceRunnerInput = {
-        checkpointRequestBuilder: createHostedWorkspaceCheckpointRequestBuilder({
-          attemptId: "attempt_concurrent_device", expectedWorkspaceVersion: fixture.workspace.version,
-          leaseGeneration: "1", nextWakeAt: null, nextWakeReason: null, snapshotRef: null,
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
+          attemptId: "attempt_concurrent_device",
+          expectedWorkspaceVersion: fixture.workspace.version,
         }),
         async checkpointRuntimeRedactedStatus(input) {
           const log = await readHostedCanonicalWriteReceiptLog({

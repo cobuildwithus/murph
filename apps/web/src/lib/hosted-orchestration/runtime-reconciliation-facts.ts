@@ -33,6 +33,7 @@ import {
 } from "../hosted-mailbox/ai-usage-gate";
 import {
   decodeHostedMailboxStoredPayload,
+  readHostedMailboxFirstLiveMemberActionAfterSeq,
   readHostedMailboxFirstLiveSystemItemAfterSeq,
   readHostedMailboxLatestPendingConversationItem,
   readHostedMailboxMaxSeqByLane,
@@ -91,6 +92,7 @@ export async function readHostedRuntimeReconciliationFacts(
   const now = normalizeHostedRuntimeReconciliationDate(input.now);
   const [hasActiveAccess, workspace] = await Promise.all([
     readActiveHostedMemberAccess({
+      forRuntimeStart: true,
       memberId: input.userId,
       prisma,
     }),
@@ -167,6 +169,7 @@ export async function readHostedRuntimeReconciliationFacts(
   const modelFreeWakeAt = readHostedRuntimeSystemModelFreeWakeAt(workspace);
   const systemMailboxFrontierInput = {
     at: now,
+    defaultProcessingWakeAt: readHostedRuntimeDefaultProcessingWake(projectedWorkspace).at,
     handledThroughSeq: projectedWorkspace.hostedMailboxSystemHandledThroughSeq ?? "0",
     mailboxLag,
     modelFreeWakeAt,
@@ -278,7 +281,6 @@ export async function readHostedRuntimeReconciliationFacts(
         request: input,
         usageGateRequired: true,
         usageGateStatus: gate.status,
-        usageLimitExceeded: gate.decision.reason === "ai_usage_limit_exceeded",
       });
       return facts;
     }
@@ -325,7 +327,7 @@ async function buildHostedRuntimeInactiveFacts(input: {
   const retentionEligible = workspace?.inboxMediaRetentionWakeAt != null
     && await prisma.hostedMember.findUnique({
       select: { id: true },
-      where: { id: input.userId, AND: [hostedRuntimeMemberEligibleWhere()] },
+      where: { id: input.userId, runtimeDormantAt: null, AND: [hostedRuntimeMemberEligibleWhere()] },
     });
   const retentionWakeAt = retentionEligible ? workspace.inboxMediaRetentionWakeAt : null;
   return buildHostedRuntimeBlockedFacts({
@@ -627,7 +629,6 @@ function emitHostedRuntimeReconciliationFacts(event: {
   facts: HostedRuntimeReconciliationFacts;
   request: Parameters<typeof readHostedRuntimeReconciliationFacts>[0];
   usageGateRequired: boolean;
-  usageLimitExceeded?: boolean;
   usageGateStatus: HostedRuntimeReconciliationUsageGateStatus;
 }): void {
   const { blocked, mailboxLag, workspace } = event.facts;
@@ -673,28 +674,16 @@ function emitHostedRuntimeReconciliationFacts(event: {
   });
 }
 
+const LOGGABLE_WAKE_REASONS = new Set<string | null>([
+  null, "alarm", "assistant", "assistant_due", HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
+  "device-sync.reconcile", "mailbox",
+]);
+
 function describeHostedRuntimeWakeReasonForLog(reason: string | null): string | null {
-  switch (reason) {
-    case null:
-      return null;
-    case "alarm":
-    case "assistant":
-    case "assistant_due":
-    case HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON:
-    case "device-sync.reconcile":
-    case "mailbox":
-      return reason;
-    default:
-      return "other";
-  }
+  return LOGGABLE_WAKE_REASONS.has(reason) ? reason : "other";
 }
 
-function isHostedRuntimeModelCapableWorkspaceWakeReason(
-  reason: string | null,
-): boolean {
-  if (reason === HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON) {
-    return false;
-  }
+function isHostedRuntimeModelCapableWorkspaceWakeReason(reason: string | null): boolean {
   return reason === "assistant" || reason === "assistant_due";
 }
 
@@ -741,30 +730,20 @@ function readHostedRuntimeReconciliationTimestamp(value: string | null): number 
 function projectHostedRuntimeReconciliationWorkspace(
   workspace: HostedWorkspaceRecord | null,
 ): HostedRuntimeReconciliationFactsWorkspace | null {
-  const handledThroughSeq = workspace
-    ? readHostedRuntimeSystemHandledThroughSeq(workspace.redactedStatusJson)
-    : undefined;
-  return workspace
-    ? {
-        ...(handledThroughSeq === undefined
-          ? {}
-          : { hostedMailboxSystemHandledThroughSeq: handledThroughSeq }),
-        inboxMediaRetentionWakeAt: workspace.inboxMediaRetentionWakeAt,
-        ...(workspace.systemMailboxProgressGeneration === null
-          ? {}
-          : {
-              nextDefaultProcessingWakeAt:
-                workspace.nextDefaultProcessingWakeAt,
-              nextDefaultProcessingWakeReason:
-                workspace.nextDefaultProcessingWakeReason,
-              systemMailboxProgressGeneration:
-                workspace.systemMailboxProgressGeneration,
-            }),
-        nextWakeAt: workspace.nextWakeAt,
-        nextWakeReason: workspace.nextWakeReason,
-        version: workspace.version,
-      }
-    : null;
+  if (!workspace) return null;
+  const handledThroughSeq = readHostedRuntimeSystemHandledThroughSeq(workspace.redactedStatusJson);
+  return {
+    ...(handledThroughSeq === undefined ? {} : { hostedMailboxSystemHandledThroughSeq: handledThroughSeq }),
+    inboxMediaRetentionWakeAt: workspace.inboxMediaRetentionWakeAt,
+    ...(workspace.systemMailboxProgressGeneration === null ? {} : {
+      nextDefaultProcessingWakeAt: workspace.nextDefaultProcessingWakeAt,
+      nextDefaultProcessingWakeReason: workspace.nextDefaultProcessingWakeReason,
+      systemMailboxProgressGeneration: workspace.systemMailboxProgressGeneration,
+    }),
+    nextWakeAt: workspace.nextWakeAt,
+    nextWakeReason: workspace.nextWakeReason,
+    version: workspace.version,
+  };
 }
 
 function readHostedRuntimeDefaultProcessingWake(
@@ -784,17 +763,37 @@ function readHostedRuntimeDefaultProcessingWake(
 async function readHostedRuntimeSystemMailboxFrontier(input: {
   assistantExecutionBlocked?: boolean;
   at: Date;
+  defaultProcessingWakeAt: string | null;
   handledThroughSeq: string;
   mailboxLag: readonly HostedMailboxLaneLag[];
   modelFreeWakeAt: string | null | undefined;
   prisma: PrismaClient;
   userId: string;
 }): Promise<HostedRuntimeSystemMailboxFrontierClass | null> {
-  // Local continuations can outlive the Web handled prefix entirely.
-  if (isHostedRuntimeWakeDue(input.modelFreeWakeAt ?? null, input.at)) return "model_free";
   const systemLane = input.mailboxLag.find(({ lane }) => lane === "system");
   const systemMaxSeq = systemLane?.maxSeq ?? "0";
   const importedSeq = systemLane?.importedSeq ?? "0";
+  const legacyCheckpoint = input.modelFreeWakeAt === undefined;
+  const unimportedAfterSeq = !legacyCheckpoint && BigInt(importedSeq) > BigInt(input.handledThroughSeq)
+    ? importedSeq
+    : input.handledThroughSeq;
+
+  // Interactive member actions take priority over background model-free wakes
+  // when AI execution is allowed so Web wakes `default` directly on Run #1.
+  if (!input.assistantExecutionBlocked && BigInt(systemMaxSeq) > BigInt(unimportedAfterSeq)) {
+    const memberAction = await readHostedMailboxFirstLiveMemberActionAfterSeq({
+      afterSeq: unimportedAfterSeq,
+      at: input.at,
+      prisma: input.prisma,
+      userId: input.userId,
+    });
+    if (memberAction) {
+      return "default_owned";
+    }
+  }
+
+  // Local continuations can outlive the Web handled prefix entirely.
+  if (isHostedRuntimeWakeDue(input.modelFreeWakeAt ?? null, input.at)) return "model_free";
   if (BigInt(systemMaxSeq) <= BigInt(input.handledThroughSeq)) {
     return null;
   }
@@ -810,23 +809,49 @@ async function readHostedRuntimeSystemMailboxFrontier(input: {
   }
 
   const executionClass = classifyHostedFirstLiveSystemItemOwnership({ ...frontier, assistantExecutionBlocked: input.assistantExecutionBlocked });
-  const legacyCheckpoint = input.modelFreeWakeAt === undefined;
   if (legacyCheckpoint && executionClass === "model_free") return executionClass;
   // Only the runtime knows whether an imported independent row is still pending.
   // Old checkpoints retain the exact handled-prefix lookup until they publish it.
   const independent = await readHostedMailboxFirstLiveSystemItemAfterSeq({
-    afterSeq: !legacyCheckpoint && BigInt(importedSeq) > BigInt(input.handledThroughSeq)
-      ? importedSeq
-      : input.handledThroughSeq,
+    afterSeq: unimportedAfterSeq,
     at: input.at,
     modelFreeOnly: true,
     assistantExecutionBlocked: input.assistantExecutionBlocked,
     prisma: input.prisma,
     userId: input.userId,
   });
-  return independent
-    ? classifyHostedFirstLiveSystemItemOwnership({ ...independent, assistantExecutionBlocked: input.assistantExecutionBlocked })
-    : executionClass === "default_owned" ? executionClass : null;
+  if (independent) {
+    return classifyHostedFirstLiveSystemItemOwnership({ ...independent, assistantExecutionBlocked: input.assistantExecutionBlocked });
+  }
+  if (executionClass !== "default_owned") return null;
+  if (!isHostedDefaultHeadWaitingOnRuntimeRetry({ ...input, headSeq: frontier.laneSeq, importedSeq, legacyCheckpoint })) {
+    return executionClass;
+  }
+  // Only a later, unimported row can still be default work now.
+  const unimported = await readHostedMailboxFirstLiveSystemItemAfterSeq({
+    afterSeq: importedSeq,
+    at: input.at,
+    prisma: input.prisma,
+    userId: input.userId,
+  });
+  return unimported ? classifyHostedFirstLiveSystemItemOwnership(unimported) : null;
+}
+
+// An imported default head with a future runtime default wake is waiting on
+// the runtime's own retry. Temporal admits default_owned immediately, so
+// reporting it would rerun an idle container every few seconds until that wake.
+function isHostedDefaultHeadWaitingOnRuntimeRetry(input: {
+  assistantExecutionBlocked?: boolean;
+  at: Date;
+  defaultProcessingWakeAt: string | null;
+  headSeq: string;
+  importedSeq: string;
+  legacyCheckpoint: boolean;
+}): boolean {
+  return !input.legacyCheckpoint
+    && !input.assistantExecutionBlocked
+    && BigInt(input.headSeq) <= BigInt(input.importedSeq)
+    && readHostedRuntimeFutureTimestamp(input.defaultProcessingWakeAt, input.at) !== null;
 }
 
 function readHostedRuntimeSystemModelFreeWakeAt(

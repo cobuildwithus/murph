@@ -31,4 +31,7 @@ export type HostedOnboardingLinqDirectPlan =
     instantStartEnrollment?: HostedLinqInstantStartEnrollment;
     nextRequiredPendingGroupSetupCandidateId?: string | null;
     postCommitGroupRosterReconciles?: readonly HostedOnboardingLinqGroupRosterReconcile[];
+    postCommitGroupLineMoveId?: string;
+    postCommitLinqGroupLeave?: import("../hosted-routing/linq-group-leave").HostedLinqGroupLeaveTarget;
+  retryAfterGroupLineMoveAdoption?: boolean;
   };

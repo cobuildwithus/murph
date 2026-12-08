@@ -1,9 +1,11 @@
+import { createAskGrokTurnState } from '../assistant-codex/ask-grok-tool.js'
 import { AssistantWorkspaceArtifactMaterializationError } from './execution-context.js'
 import {
   assistantAskResultSchema,
   type AssistantAskResult,
   type AssistantResponseMedia,
   type AssistantSession,
+  type AssistantTranscriptEntry,
   type AssistantTurnTrigger,
 } from '@murphai/operator-config/assistant-cli-contracts'
 import {
@@ -72,8 +74,8 @@ import {
   type AssistantReplyDeliveryContext,
 } from './reply-delivery-context.js'
 import {
-  applyAssistantSessionCodexResumeStateAction,
   clearAssistantSessionCodexResumeState,
+  dropAssistantSessionStaleCodexThread,
   persistAssistantNoReplyTranscriptMarkers,
   persistAssistantTurnAndSession as finalizeAssistantTurnArtifacts,
   resolveAssistantProviderResumeStateAction,
@@ -230,9 +232,12 @@ function applyAssistantProviderTurnResumeInMemory(input: {
       input.providerResult.assistantContractFingerprint,
     codexRolloutRelativePath: input.providerResult.codexRolloutRelativePath,
     codexThreadId: input.providerResult.codexThreadId,
+    gameRuleDigests: input.providerResult.gameRuleDigestsInContext,
+    groupRoomModelDigest: input.providerResult.groupRoomModelDigestInContext,
     routeFingerprint: readCodexThreadRouteFingerprint(input.providerResult.route),
     threadCompatibilityFingerprint:
       readCodexThreadCompatibilityFingerprint(input.providerResult.route),
+    transcriptSeenThrough: input.providerResult.transcriptBoundary,
   })
   if (!resumeState) {
     throw new VaultCliError(
@@ -409,6 +414,7 @@ async function appendUserTranscriptEntryForTurn(input: {
   contentReceivedAt?: string | null
   createdAt?: string | null
   detail: string
+  ownTranscriptEntries?: AssistantTranscriptEntry[]
   sessionId: string
   text: string
   turnId: string
@@ -432,6 +438,7 @@ async function appendUserTranscriptEntryForTurn(input: {
       },
     ],
   )
+  input.ownTranscriptEntries?.push(...appended.entries)
   const persistedAt = appended.entries[0]?.createdAt ?? fallbackCreatedAt
   const transcriptRef =
     appended.refs[0] ??
@@ -535,6 +542,30 @@ function buildCompletedAssistantAskResult(input: {
       ? outcome.error
       : null,
   })
+}
+
+function buildHostedBestEffortDiagnosticOption(
+  executionContext: AssistantExecutionContext | null,
+): { scheduleBestEffortDiagnostic?: (task: Promise<void>) => void } {
+  const scheduler = executionContext?.hosted?.scheduleBestEffortDiagnostic
+  return scheduler ? { scheduleBestEffortDiagnostic: scheduler } : {}
+}
+
+async function teardownAssistantTurnTypingIndicator(input: {
+  deliverySupersededTypingIndicator: boolean
+  executionContext: AssistantExecutionContext | null
+  typingIndicator: Parameters<typeof stopAssistantChannelTypingIndicator>[0]
+}): Promise<void> {
+  const typingCleanup = stopAssistantChannelTypingIndicator(input.typingIndicator, {
+    providerStop: !input.deliverySupersededTypingIndicator,
+  })
+  if (input.deliverySupersededTypingIndicator) {
+    // Delivery never awaits typing teardown (RELIABILITY.md typing contract).
+    input.executionContext?.hosted?.scheduleBestEffortDiagnostic?.(typingCleanup)
+    void typingCleanup
+    return
+  }
+  await typingCleanup
 }
 
 async function completeUnverifiedExternalAudienceTurn(input: {
@@ -752,6 +783,7 @@ export async function sendAssistantMessageLocal(
           string,
           ConversationAttachmentAuthority
         >()
+        const askGrokTurnState = createAskGrokTurnState()
         const analyzeVideoTurnState = createAnalyzeVideoTurnState()
         const snapshottedAnalyzeVideoInputIds = new Set<string>()
         const snapshotAnalyzeVideoAuthorities = (
@@ -1172,6 +1204,9 @@ export async function sendAssistantMessageLocal(
           : null
         let providerResult: ExecutedAssistantProviderTurnResult | null = null
         let userPromptPersistedToTranscript = currentUserTurn.userPersisted
+        // Transcript entries this turn wrote while its provider thread ran.
+        // The finalizer advances the thread bookmark over them.
+        const turnOwnTranscriptEntries: AssistantTranscriptEntry[] = []
         let providerRequestDeliveryContextBaseOrdinal = 0
         let nextUsageRecordOrdinal = 0
         const heldGroupAcceptedTranscriptInputs: Array<{
@@ -1193,6 +1228,7 @@ export async function sendAssistantMessageLocal(
             contentReceivedAt: currentUserTurn.userContentReceivedAt,
             createdAt: currentUserTurn.turnCreatedAt,
             detail: persistInput.detail,
+            ownTranscriptEntries: turnOwnTranscriptEntries,
             sessionId: resolved.session.sessionId,
             text: persistInput.prompt,
             turnId: currentUserTurn.turnId,
@@ -1229,6 +1265,7 @@ export async function sendAssistantMessageLocal(
             await appendAcceptedActiveTurnInputTranscriptEntries({
               acceptedInput: persistInput.acceptedInput,
               acceptedInputItems: persistInput.acceptedInputItems,
+              ownTranscriptEntries: turnOwnTranscriptEntries,
               sessionId: resolved.session.sessionId,
               turnId: currentUserTurn.turnId,
               vault: currentInput.vault,
@@ -1660,17 +1697,16 @@ export async function sendAssistantMessageLocal(
           providerResult: Parameters<typeof recordAssistantUsageEvent>[0]['providerResult']
           additionalUsages: Parameters<typeof recordAdditionalAssistantUsageEvents>[0]['additionalUsages']
           providerRequestOutcome?: Parameters<typeof recordAssistantUsageEvent>[0]['providerRequestOutcome']
+          primaryUsageRecordOrdinal: number
         }): Promise<void> => {
           const usageRecordStartedAt = Date.now()
-          const primaryUsageRecordOrdinal = nextUsageRecordOrdinal
-          nextUsageRecordOrdinal += 1
           await recordAssistantUsageEvent({
             executionContext,
             ...(providerRequestStartedAtMs === null
               ? {}
               : { occurredAt: new Date(providerRequestStartedAtMs).toISOString() }),
             providerRequestAcceptedInputIds,
-            providerRequestOrdinal: primaryUsageRecordOrdinal,
+            providerRequestOrdinal: usageInput.primaryUsageRecordOrdinal,
             ...(usageInput.providerRequestOutcome === undefined
               ? {}
               : { providerRequestOutcome: usageInput.providerRequestOutcome }),
@@ -1711,9 +1747,16 @@ export async function sendAssistantMessageLocal(
               kind: 'provider-result'
               providerResult: ExecutedAssistantProviderTurnResult
             }
-        const runCurrentProviderRequest = async (requestInput: {
+        const runCurrentProviderRequest = async ({
+          allowFailedNoReplyRecovery,
+          providerInput,
+        }: {
           allowFailedNoReplyRecovery: boolean
+          providerInput: AssistantMessageInput
         }): Promise<CurrentProviderRequestResult> => {
+          // Reserve the primary before streamed children can settle. Every
+          // request and late child in this turn shares this ordinal owner.
+          const primaryUsageRecordOrdinal = nextUsageRecordOrdinal++
           providerRequestJournal = null
           providerRequestContinuation = null
           providerRequestAcceptedInputIds = acceptedInputIdsForProviderRequest
@@ -1730,6 +1773,7 @@ export async function sendAssistantMessageLocal(
             }
           }
           const activeTurnSteering = {
+            onFinalAnswerStarted: () => typingIndicator?.release?.(),
             onFirstAssistantResponseCompleted,
             registerLiveProviderTurn: (
               liveTurn: Parameters<
@@ -1738,11 +1782,13 @@ export async function sendAssistantMessageLocal(
             ) => turnInputController.registerLiveProviderTurn(liveTurn),
           }
           const providerOutcome = await executeCodexTurnWithRecovery({
+            allocateUsageRecordOrdinal: () => nextUsageRecordOrdinal++,
             acceptedInputItems: providerRequestAcceptedInputItems,
             activeTurnSteering,
+            askGrokTurnState,
             analyzeVideoTurnState,
             authorizeAcceptedMessageTarget,
-            input: currentInput,
+            input: providerInput,
             onFinishWithoutReplyAccepted: async (event) => {
               onFirstAssistantResponseCompleted()
               const deliveryContextOrdinal =
@@ -1902,7 +1948,6 @@ export async function sendAssistantMessageLocal(
           acceptedInputItemsForProviderRequest = providerRequestAcceptedInputItems
           if (providerOutcome.kind === 'failed_terminal') {
             const failedProviderResult = {
-              attemptCount: providerOutcome.attemptCount,
               provider: providerOutcome.route.provider,
               providerOptions: providerOutcome.route.providerOptions,
               route: providerOutcome.route,
@@ -1921,7 +1966,7 @@ export async function sendAssistantMessageLocal(
                 : null
             if (
               recoverableNoReplyDeliveryContextOrdinal === null ||
-              !requestInput.allowFailedNoReplyRecovery
+              !allowFailedNoReplyRecovery
             ) {
               await drainLiveSteeredActiveTurnInputs({
                 continuation: providerOutcome.codexContinuation,
@@ -1929,12 +1974,13 @@ export async function sendAssistantMessageLocal(
               })
             }
             await recordCurrentProviderUsage({
+              primaryUsageRecordOrdinal,
               providerResult: failedProviderResult,
               additionalUsages: providerOutcome.additionalUsages,
               providerRequestOutcome: providerOutcome.providerRequestOutcome,
             })
             if (
-              requestInput.allowFailedNoReplyRecovery &&
+              allowFailedNoReplyRecovery &&
               recoverableNoReplyDeliveryContextOrdinal !== null
             ) {
               await executionContext?.hosted?.assertTurnCommitAuthority?.({
@@ -1942,35 +1988,19 @@ export async function sendAssistantMessageLocal(
                 turnId: currentUserTurn.turnId,
               })
             }
-            const failedProviderResumeStateAction =
-              providerRequestOrdinal === 1
-                ? 'preserve-existing'
-                : resolveAssistantProviderResumeStateAction({
-                    codexThreadId: providerOutcome.codexThreadId ?? null,
-                    threadScope,
-                  })
             if (progressDeliveredSessionRef.value) {
               currentSession = applyAssistantProgressDeliveredSession({
                 progressDeliveredSession: progressDeliveredSessionRef.value,
                 session: providerOutcome.session,
               })
             }
-            currentSession = await applyAssistantSessionCodexResumeStateAction({
-              action: failedProviderResumeStateAction,
-              assistantContractFingerprint:
-                providerOutcome.assistantContractFingerprint,
-              codexRolloutRelativePath:
-                providerOutcome.codexRolloutRelativePath,
-              codexThreadId: providerOutcome.codexThreadId,
-              routeFingerprint:
-                readCodexThreadRouteFingerprint(providerOutcome.route),
-              threadCompatibilityFingerprint:
-                readCodexThreadCompatibilityFingerprint(providerOutcome.route),
+            currentSession = await dropAssistantSessionStaleCodexThread({
+              error: providerOutcome.error,
               session: currentSession,
               vault: input.vault,
             })
             if (
-              requestInput.allowFailedNoReplyRecovery &&
+              allowFailedNoReplyRecovery &&
               recoverableNoReplyDeliveryContextOrdinal !== null
             ) {
               turnInputController.close()
@@ -1987,7 +2017,6 @@ export async function sendAssistantMessageLocal(
                 acceptedNoReplyDeliveryContextOrdinals: acceptedNoReplyOrdinals,
                 assistantContractFingerprint:
                   providerOutcome.assistantContractFingerprint,
-                attemptCount: providerOutcome.attemptCount,
                 codexContinuation: providerOutcome.codexContinuation,
                 codexRolloutRelativePath:
                   providerOutcome.codexRolloutRelativePath,
@@ -2007,12 +2036,12 @@ export async function sendAssistantMessageLocal(
                 route: providerOutcome.route,
                 session: failedNoReplySession,
                 stderr: '',
-                stdout: '',
                 transcriptResponse: null,
                 usage: providerOutcome.usage,
                 usageAttribution: providerOutcome.usageAttribution,
                 workingDirectory: sharedPlan.requestedWorkingDirectory,
               }
+              void stopAssistantChannelTypingIndicator(typingIndicator)
               const turnArtifactsStartedAt = Date.now()
               const session = await finalizeAssistantTurnArtifacts({
                 assistantTranscriptText: null,
@@ -2020,7 +2049,8 @@ export async function sendAssistantMessageLocal(
                 plan: sharedPlan,
                 precedingAssistantTranscriptTexts: [],
                 providerResult: failedNoReplyProviderResult,
-                providerResumeStateAction: failedProviderResumeStateAction,
+                providerResumeStateAction: 'preserve-existing',
+                ownTranscriptEntries: turnOwnTranscriptEntries,
                 persistUserPromptToTranscript: !userPromptPersistedToTranscript,
                 session: failedNoReplySession,
                 turnCreatedAt: currentUserTurn.turnCreatedAt,
@@ -2119,6 +2149,7 @@ export async function sendAssistantMessageLocal(
             })
           }
           await recordCurrentProviderUsage({
+            primaryUsageRecordOrdinal,
             providerResult: currentProviderResult,
             additionalUsages: currentProviderResult.additionalUsages,
           })
@@ -2171,15 +2202,17 @@ export async function sendAssistantMessageLocal(
                 providerResult: heldProviderResult,
                 session: currentSession,
               })
-              currentInput = {
-                ...currentInput,
-                turnContext: appendAssistantTurnContext(
-                  currentInput.turnContext,
-                  ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
-                ),
-              }
+              const reconsiderationProviderInput =
+                buildGroupDraftReconsiderationProviderInput({
+                  acceptedInput: draftWindowOutcome.acceptedInput ?? null,
+                  currentInput,
+                  resumingHeldCodexThread: Boolean(
+                    currentSession.codexResume?.threadId,
+                  ),
+                })
               const reconsiderationRequest = await runCurrentProviderRequest({
                 allowFailedNoReplyRecovery: false,
+                providerInput: reconsiderationProviderInput,
               })
               if (reconsiderationRequest.kind === 'completed') {
                 throw new VaultCliError(
@@ -2192,7 +2225,11 @@ export async function sendAssistantMessageLocal(
                 await stopAssistantChannelTypingIndicator(typingIndicator)
                 typingIndicator = null
               }
-            } finally {
+            } catch (error) {
+              // The thread now holds a draft that was never sent and nothing
+              // in it says so. Drop it so the retry reads the conversation
+              // from the transcript. A completed reconsideration keeps the
+              // thread: its instruction tells the model the draft was unsent.
               currentSession = {
                 ...currentSession,
                 codexResume: null,
@@ -2204,6 +2241,7 @@ export async function sendAssistantMessageLocal(
                   vault: input.vault,
                 })
               })
+              throw error
             }
           }
           return selectAssistantGroupProviderResult(heldProviderResult)
@@ -2211,6 +2249,7 @@ export async function sendAssistantMessageLocal(
 
         const firstRequest = await runCurrentProviderRequest({
           allowFailedNoReplyRecovery: !holdGroupReplyDraft,
+          providerInput: currentInput,
         })
         if (firstRequest.kind === 'completed') {
           return firstRequest.result
@@ -2221,6 +2260,7 @@ export async function sendAssistantMessageLocal(
           providerResult = await finishHeldGroupReplyDraft(providerResult)
         }
 
+        closeQuietTypingIndicator(typingIndicator, providerResult)
         responseText = resolveAssistantPersistedReplyText({
           messageInput: currentInput,
           rawResponse: providerResult.response,
@@ -2321,17 +2361,12 @@ export async function sendAssistantMessageLocal(
           }) ?? response
         })
         const providerResumeStateAction =
-          providerRequestOrdinal === 1
-            ? 'clear'
-            : resolveAssistantProviderResumeStateAction({
-                codexThreadId: providerResult.codexThreadId ?? null,
-                providerThreadUnchanged: providerResult.providerThreadUnchanged,
-                threadScope,
-              })
-        if (
-          providerRequestOrdinal === 0 &&
-          providerResumeStateAction === 'clear'
-        ) {
+          resolveAssistantProviderResumeStateAction({
+            codexThreadId: providerResult.codexThreadId ?? null,
+            providerThreadUnchanged: providerResult.providerThreadUnchanged,
+            threadScope,
+          })
+        if (providerResumeStateAction === 'clear') {
           currentSession = await clearAssistantSessionCodexResumeState({
             session: currentSession,
             vault: input.vault,
@@ -2354,6 +2389,7 @@ export async function sendAssistantMessageLocal(
           precedingAssistantTranscriptTexts: precedingResponses,
           providerResult,
           providerResumeStateAction,
+          ownTranscriptEntries: turnOwnTranscriptEntries,
           persistUserPromptToTranscript: !userPromptPersistedToTranscript,
           session: currentSession,
           turnCreatedAt: currentUserTurn.turnCreatedAt,
@@ -2452,6 +2488,7 @@ export async function sendAssistantMessageLocal(
               kind: precedingOutcome.kind,
               typingIndicatorDeliveryFields,
             })
+          closeDeliveredTypingIndicator(typingIndicator, deliverySupersededTypingIndicator)
           if (precedingOutcome.kind !== 'failed') {
             continue
           }
@@ -2551,6 +2588,9 @@ export async function sendAssistantMessageLocal(
             kind: finalResponseText !== null ? deliveryOutcome.kind : null,
             typingIndicatorDeliveryFields,
           })
+        void stopAssistantChannelTypingIndicator(typingIndicator, {
+          providerStop: !deliverySupersededTypingIndicator,
+        })
         const reactionDeliveryResult = await deliverAssistantProviderReactions({
           acceptedInputIdsByDeliveryContextOrdinal,
           currentInput,
@@ -2631,6 +2671,7 @@ export async function sendAssistantMessageLocal(
           firstContactStateDocIds: sharedPlan.firstContactStateDocIds,
           outcome: finalDeliveryOutcome,
           response: finalResponse,
+          ...buildHostedBestEffortDiagnosticOption(executionContext),
           turnId: currentUserTurn.turnId,
           vault: input.vault,
         })
@@ -2671,11 +2712,16 @@ export async function sendAssistantMessageLocal(
         return result
       } catch (error) {
         activeTurnInputController?.fail(error)
+        void stopAssistantChannelTypingIndicator(typingIndicator)
         const normalizedError = normalizeAssistantDeliveryError(error)
         const failedAt = new Date().toISOString()
         const failedSession = applyAssistantProgressDeliveredSession({
           progressDeliveredSession: progressDeliveredSessionRef.value,
-          session: currentSession,
+          // A reconsidered turn that fails after request 1 completed leaves an
+          // unsent result in the thread, so it gives the thread up as well.
+          session: providerRequestOrdinal === 1
+            ? { ...currentSession, codexResume: null, resumeState: null }
+            : currentSession,
         })
 
         if (
@@ -2732,8 +2778,10 @@ export async function sendAssistantMessageLocal(
         throw error
       } finally {
         activeTurnInputController?.close()
-        await stopAssistantChannelTypingIndicator(typingIndicator, {
-          providerStop: !deliverySupersededTypingIndicator,
+        await teardownAssistantTurnTypingIndicator({
+          deliverySupersededTypingIndicator,
+          executionContext,
+          typingIndicator,
         })
       }
     },
@@ -2755,6 +2803,22 @@ export async function sendAssistantMessageLocal(
       )
     }
   }
+}
+
+function closeQuietTypingIndicator(
+  indicator: Parameters<typeof stopAssistantChannelTypingIndicator>[0],
+  result: Pick<ExecutedAssistantProviderTurnResult, 'finalAction' | 'precedingResponseSegments'>,
+): void {
+  if (result.finalAction?.kind === 'none' && !result.precedingResponseSegments?.length) {
+    void stopAssistantChannelTypingIndicator(indicator)
+  }
+}
+
+function closeDeliveredTypingIndicator(
+  indicator: Parameters<typeof stopAssistantChannelTypingIndicator>[0],
+  delivered: boolean,
+): void {
+  if (delivered) void stopAssistantChannelTypingIndicator(indicator, { providerStop: false })
 }
 
 function assistantDeliveryOutcomeSupersedesTypingIndicatorForTarget(input: {
@@ -2895,6 +2959,7 @@ async function appendAcceptedActiveTurnInputTranscriptEntries(input: {
     { kind: 'accepted' }
   >
   acceptedInputItems: readonly AssistantAcceptedTurnInputItemInput[]
+  ownTranscriptEntries: AssistantTranscriptEntry[]
   sessionId: string
   turnId: string
   vault: string
@@ -2914,6 +2979,7 @@ async function appendAcceptedActiveTurnInputTranscriptEntries(input: {
       contentReceivedAt,
       detail:
         'accepted active-turn input persisted for provider request',
+      ownTranscriptEntries: input.ownTranscriptEntries,
       sessionId: input.sessionId,
       text: plan.text,
       turnId: input.turnId,
@@ -3383,6 +3449,38 @@ function buildActiveTurnInput(input: {
       input.acceptedInput.userMessageContent === undefined
         ? input.input.userMessageContent
         : input.acceptedInput.userMessageContent,
+  }
+}
+
+function buildGroupDraftReconsiderationProviderInput(input: {
+  acceptedInput: Extract<
+    AssistantActiveTurnInputAdmissionResult,
+    { kind: 'accepted' }
+  > | null
+  currentInput: AssistantMessageInput
+  resumingHeldCodexThread: boolean
+}): AssistantMessageInput {
+  const turnContext = appendAssistantTurnContext(
+    input.currentInput.turnContext,
+    ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
+  )
+  if (!input.resumingHeldCodexThread) {
+    return {
+      ...input.currentInput,
+      turnContext,
+    }
+  }
+  // Request 1 resumes Request 0's Codex thread, which already holds Request 0's
+  // initial prompt, images, and any live-steered inputs. Send only the newly
+  // joined delta prompt/media (or a compact trigger if all inputs arrived via
+  // live steer) while keeping `currentInput` holding the full logical turn.
+  return {
+    ...input.currentInput,
+    prompt: input.acceptedInput
+      ? input.acceptedInput.prompt
+      : 'Reconsider the unsent draft across every accepted message already in this turn.',
+    turnContext,
+    userMessageContent: input.acceptedInput?.userMessageContent ?? [],
   }
 }
 

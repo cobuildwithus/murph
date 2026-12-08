@@ -1,37 +1,38 @@
 import { HOSTED_RUNTIME_REPLICA_POST_STOP_DRAIN_MS } from "@murphai/hosted-execution/runtime-resources";
+import { HOSTED_RUNTIME_START_BUDGET_BURST, HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS } from "@murphai/hosted-execution/runtime-owner";
 import { randomUUID } from "node:crypto";
 
-import { Prisma, type HostedRuntimeOwner as StoredHostedRuntimeOwner, type PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import type { HostedWorkspaceInvocationProcessingMode } from "@murphai/hosted-execution/runtime-control";
 
 import { activeHostedMemberAccessWithParticipantsWhere, hostedRuntimeMemberEligibleWhere, readGameChatAllowanceBeneficiary } from "../hosted-onboarding/member-access";
+import { markDormantRuntimeAfterStop } from "./runtime-dormancy";
+import {
+  COLD_RETIREMENT,
+  WARM_RETIREMENT,
+  identityWhere,
+  lockHostedRuntimeOwnerRowTx,
+  retireHostedRuntimeTx,
+  runtimeOwnerColumns,
+  type HostedRuntimeIdentity,
+  type HostedRuntimeOwner,
+} from "./runtime-owner-tx";
 import { isGameEnabled } from "../game/access";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
 
-// Migration columns remain in the schema only until contract cleanup.
-export type HostedRuntimeOwner = Omit<StoredHostedRuntimeOwner, "migrationPhase" | "migrationId">;
-
-export interface HostedRuntimeIdentity {
-  userId: string;
-  attemptId: string;
-  generation: string;
-}
+export {
+  lockHostedRuntimeOwnerRowTx,
+  retireHostedRuntimeTx,
+  type HostedRuntimeIdentity,
+  type HostedRuntimeOwner,
+};
 
 type OwnerTransaction = Prisma.TransactionClient;
 const OWNER_TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 5_000 };
 
-/** Retirement disposition for one exact attempt and generation. Retiring is warm
- * with completedAt and cold without it; read phase first because idle rows keep
- * a historical completedAt. Warm may become cold, which clears completedAt so a
- * delayed warm release loses. Cold never becomes warm: its stop may still be in
- * flight and would interrupt a successor reusing the slot. Warm cannot veto
- * destruction: a completed child with a lost outer response still needs a stop
- * to clear its native fence. */
-const COLD_RETIREMENT = { phase: "retiring", completedAt: null, platformAiUsageAllowed: false } as const;
-const WARM_RETIREMENT = { phase: "retiring", completedAt: { not: null } } as const;
 const IDLE_OWNER = {
-  phase: "idle", attemptId: null, processingMode: null, workspaceVersion: null,
+  phase: "idle", appleClinicalEnrollmentId: null, attemptId: null, processingMode: null, workspaceVersion: null,
   providerEgressTokenHash: null, platformAiUsageAllowed: false,
 } as const;
 const IDLE_OWNER_WITHOUT_ASSIGNMENT = { ...IDLE_OWNER, allocationId: null, runnerContainerName: null } as const;
@@ -44,6 +45,7 @@ export async function claimHostedRuntime(input: {
 }): Promise<
   | { cutover: "postgres"; status: "claimed" | "existing"; owner: HostedRuntimeOwner }
   | { cutover: "postgres"; status: "blocked"; reason: "admission" }
+  | { cutover: "postgres"; status: "blocked"; reason: "start_budget"; retryAt: string }
 > {
   return input.prisma.$transaction(async (tx) => {
     const cutover = "postgres" as const;
@@ -69,6 +71,11 @@ export async function claimHostedRuntime(input: {
       }
       return { cutover, status: "existing", owner: existing };
     }
+    const allowance = (HOSTED_RUNTIME_START_BUDGET_BURST - 1) * HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS;
+    const debtUntil = Math.max(existing?.startDebtUntil?.getTime() ?? now.getTime(), now.getTime());
+    if (debtUntil > now.getTime() + allowance) {
+      return { cutover, status: "blocked", reason: "start_budget", retryAt: new Date(debtUntil - allowance).toISOString() };
+    }
     // Attribution belongs to the admitted invocation, not later game/room state.
     // Existing owners above retain their frozen beneficiary on every retry.
     const attemptId = `rt_${randomUUID()}`;
@@ -77,10 +84,12 @@ export async function claimHostedRuntime(input: {
       attemptId,
       phase: "starting",
       processingMode: input.processingMode,
+      appleClinicalEnrollmentId: null,
       allocationId: existing?.runnerContainerName
         ? existing.allocationId
         : `standby-claim-${randomUUID()}`,
       startedAt: now,
+      startDebtUntil: new Date(debtUntil + HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS),
       completedAt: null,
       acceptedAt: null,
       lastErrorCode: null,
@@ -91,7 +100,7 @@ export async function claimHostedRuntime(input: {
     };
     const owner = existing
       ? await tx.hostedRuntimeOwner.update({ where: { userId: input.userId }, data })
-      : await tx.hostedRuntimeOwner.create({ data: { ...data, userId: input.userId, migrationPhase: "postgres" } });
+      : await tx.hostedRuntimeOwner.create({ data: { ...data, userId: input.userId } });
     return { cutover, status: "claimed", owner };
   }, OWNER_TRANSACTION_OPTIONS);
 }
@@ -229,9 +238,12 @@ export async function requireHostedRuntimeCallback(
   userId: string,
   identity: HostedRuntimeIdentity | null,
 ): Promise<void> {
-  if (identity && identity.userId !== userId) throw staleRuntimeError();
-  const owner = await readRuntimeEffectOwner(prisma, userId);
-  if (!identity || !owner
+  if (!identity || identity.userId !== userId) throw staleRuntimeError();
+  const [owner] = await prisma.$queryRaw<Pick<HostedRuntimeOwner, "attemptId" | "generation">[]>`
+    SELECT owner.attempt_id AS "attemptId", owner.generation
+    ${runtimeEffectOwnerFrom(userId)}
+  `;
+  if (!owner
     || owner.attemptId !== identity.attemptId
     || owner.generation.toString() !== identity.generation) throw staleRuntimeError();
 }
@@ -260,39 +272,22 @@ export async function retireHostedRuntime(input: {
   return input.prisma.$transaction(tx => retireHostedRuntimeTx(tx, input), OWNER_TRANSACTION_OPTIONS);
 }
 
-export async function retireHostedRuntimeTx(
-  tx: Prisma.TransactionClient,
-  input: { identity: HostedRuntimeIdentity; completed?: boolean },
-): Promise<boolean> {
-  const exact = identityWhere(input.identity);
-  if (!input.completed) {
-    const retired = await tx.hostedRuntimeOwner.updateMany({
-      where: { ...exact, phase: { in: ["starting", "active", "retiring"] } }, data: COLD_RETIREMENT,
-    });
-    return retired.count === 1;
-  }
-  const entered = await tx.hostedRuntimeOwner.updateMany({
-    where: { ...exact, phase: { in: ["starting", "active"] } },
-    data: { phase: "retiring", completedAt: new Date(), platformAiUsageAllowed: false },
-  });
-  return entered.count === 1
-    || await tx.hostedRuntimeOwner.count({ where: { ...exact, ...WARM_RETIREMENT } }) === 1;
-}
-
 /** Early completion, with a null target, leaves the attempt warm. A settled report
  * also releases it in this transaction; a wrong target changes nothing. */
 export async function completeHostedRuntime(input: {
   prisma: PrismaClient;
   identity: HostedRuntimeIdentity;
   settledRunnerContainerName: string | null;
-}): Promise<boolean> {
+}): Promise<{ applied: boolean; owner: HostedRuntimeOwner | null }> {
   return input.prisma.$transaction(async tx => {
     const owner = await lockHostedRuntimeOwnerRowTx(tx, input.identity.userId);
-    if (input.settledRunnerContainerName !== null && input.settledRunnerContainerName !== owner?.runnerContainerName) return false;
-    if (!await retireHostedRuntimeTx(tx, { identity: input.identity, completed: true })) return false;
-    return input.settledRunnerContainerName === null || releaseHostedRuntimeAfterCompletionTx(tx, {
+    if (input.settledRunnerContainerName !== null && input.settledRunnerContainerName !== owner?.runnerContainerName) return { applied: false, owner };
+    if (!await retireHostedRuntimeTx(tx, { identity: input.identity, completed: true })) return { applied: false, owner };
+    const applied = input.settledRunnerContainerName === null || await releaseHostedRuntimeAfterCompletionTx(tx, {
       identity: input.identity, runnerContainerName: input.settledRunnerContainerName,
     });
+    // The locked pre-mutation snapshot explains rejection without another read.
+    return { applied, owner: applied ? null : owner };
   }, OWNER_TRANSACTION_OPTIONS);
 }
 
@@ -304,9 +299,13 @@ export async function releaseHostedRuntimeAfterRetirement(input: {
   identity: HostedRuntimeIdentity;
   runnerContainerName: string | null;
 }): Promise<boolean> {
-  return input.prisma.$transaction(tx => releaseHostedRuntimeTx(tx, input.identity,
-    { phase: "retiring", runnerContainerName: input.runnerContainerName }, IDLE_OWNER_WITHOUT_ASSIGNMENT,
-  ), OWNER_TRANSACTION_OPTIONS);
+  return input.prisma.$transaction(async tx => {
+    await lockHostedMemberRow(tx, input.identity.userId, { noKeyUpdate: true });
+    const released = await releaseHostedRuntimeTx(tx, input.identity,
+      { phase: "retiring", runnerContainerName: input.runnerContainerName }, IDLE_OWNER_WITHOUT_ASSIGNMENT);
+    if (released && input.runnerContainerName !== null) await markDormantRuntimeAfterStop(tx, input.identity.userId);
+    return released;
+  }, OWNER_TRANSACTION_OPTIONS);
 }
 
 /** A terminal native invocation receipt permits reuse of the member-bound
@@ -367,7 +366,7 @@ async function readRuntimeAdmissionTx(
   const member = await tx.hostedMember.findUnique({
     select: { id: true },
     where: {
-      id: userId,
+      id: userId, runtimeDormantAt: null,
       AND: [
         hostedRuntimeMemberEligibleWhere(),
         ...(processingMode === "inbox_media_retention" ? [] : [activeHostedMemberAccessWithParticipantsWhere(now, false)]),
@@ -380,40 +379,26 @@ async function readRuntimeAdmissionTx(
   // Preserve the ordinary fast path and the source member's consent boundary.
   const eligibleMember = await tx.hostedMember.findUnique({
     select: { id: true },
-    where: { id: userId, threadContainer: { isNot: null }, AND: [hostedRuntimeMemberEligibleWhere()] },
+    where: { id: userId, runtimeDormantAt: null, threadContainer: { isNot: null }, AND: [hostedRuntimeMemberEligibleWhere()] },
   });
   if (!eligibleMember) return null;
   const allowanceBeneficiaryMemberId = await readGameChatAllowanceBeneficiary({ memberId: userId, now, prisma: tx });
   return allowanceBeneficiaryMemberId === null ? null : { allowanceBeneficiaryMemberId };
 }
 
-const runtimeOwnerColumns = Prisma.sql`
-  owner.user_id AS "userId", owner.generation, owner.attempt_id AS "attemptId", owner.phase,
-  owner.processing_mode AS "processingMode", owner.allocation_id AS "allocationId",
-  owner.runner_container_name AS "runnerContainerName", owner.workspace_version AS "workspaceVersion",
-  owner.provider_egress_token_hash AS "providerEgressTokenHash",
-  owner.platform_ai_usage_allowed AS "platformAiUsageAllowed", owner.started_at AS "startedAt",
-  owner.allowance_beneficiary_member_id AS "allowanceBeneficiaryMemberId",
-  owner.accepted_at AS "acceptedAt", owner.completed_at AS "completedAt",
-  owner.failure_count AS "failureCount", owner.last_error_code AS "lastErrorCode", owner.updated_at AS "updatedAt"
-`;
-
-export async function lockHostedRuntimeOwnerRowTx(tx: OwnerTransaction, userId: string): Promise<HostedRuntimeOwner | null> {
-  const owners = await tx.$queryRaw<HostedRuntimeOwner[]>`
-    SELECT ${runtimeOwnerColumns}
-    FROM hosted_runtime_owner AS owner WHERE owner.user_id = ${userId} FOR UPDATE
-  `;
-  return owners[0] ?? null;
-}
-
 /** External effects cannot hold a database lock through provider I/O. Read their
  * authority in one statement snapshot; canonical publications still lock it. */
-async function readRuntimeEffectOwner(prisma: PrismaClient, userId: string) {
-  const rows = await prisma.$queryRaw<HostedRuntimeOwner[]>`
-    SELECT ${runtimeOwnerColumns}
+function runtimeEffectOwnerFrom(userId: string) {
+  return Prisma.sql`
     FROM hosted_runtime_owner AS owner
     JOIN hosted_member AS member ON member.id = owner.user_id
     WHERE owner.user_id = ${userId} AND owner.phase IN ('starting', 'active')
+  `;
+}
+
+async function readRuntimeEffectOwner(prisma: PrismaClient, userId: string) {
+  const rows = await prisma.$queryRaw<HostedRuntimeOwner[]>`
+    SELECT ${runtimeOwnerColumns} ${runtimeEffectOwnerFrom(userId)}
   `;
   return rows[0] ?? null;
 }
@@ -428,10 +413,6 @@ export async function authorizeHostedRuntimeEffect(input: {
   return { cutover: "postgres", owner: owner && (input.runnerContainerName === null
     || owner.runnerContainerName === input.runnerContainerName)
     && (!input.managedAi || owner.platformAiUsageAllowed) ? owner : null };
-}
-
-function identityWhere(identity: HostedRuntimeIdentity) {
-  return { userId: identity.userId, attemptId: identity.attemptId, generation: BigInt(identity.generation) };
 }
 
 function staleRuntimeError() {
@@ -456,9 +437,11 @@ export async function authorizeHostedRuntimeProvider(input: {
  * matching makes delayed notifications harmless to a replacement assignment. */
 export async function recordHostedRuntimeTargetRetired(input: { prisma: PrismaClient; userId: string; runnerContainerName: string }): Promise<boolean> {
   return input.prisma.$transaction(async tx => {
+    await lockHostedMemberRow(tx, input.userId, { noKeyUpdate: true });
     const current = await lockHostedRuntimeOwnerRowTx(tx, input.userId);
     if (!current || current.runnerContainerName !== input.runnerContainerName) return false;
     await tx.hostedRuntimeOwner.update({ where: { userId: input.userId }, data: IDLE_OWNER_WITHOUT_ASSIGNMENT });
+    await markDormantRuntimeAfterStop(tx, input.userId);
     if (current.attemptId) await drainHostedRuntimeReplicaPutsTx(tx, {
       userId: input.userId, attemptId: current.attemptId, generation: current.generation.toString(),
     });

@@ -1,16 +1,12 @@
 import path from "node:path";
 
 import {
-  clearHostedBrowserVaultWarmSourceStateHash,
   createCoalescingRuntimeWakeSignal,
   type HostedAssistantRuntimeConfig,
   type HostedAssistantWorkspaceRuntimeJobResult,
 } from "@murphai/assistant-runtime";
 import {
   createHostedWorkspaceInvocationLease,
-  createHostedRuntimeVoice,
-  createHostedRuntimeVoiceCall,
-  type HostedRuntimeVoice,
   runHostedWorkspaceInvocation as runPackageHostedWorkspaceInvocation,
 } from "@murphai/assistant-runtime/hosted-invocation";
 import type {
@@ -83,7 +79,6 @@ type HostedWorkspaceInvocationRuntimeWakeInput =
     };
 
 export interface HostedWorkspaceInvocationOptions {
-  onVoiceReady?: (voice: Pick<HostedRuntimeVoice, "connect" | "closeCall">) => void;
   dispatch?: {
     invokeReceivedAtEpochMs?: number;
     containerEnsureReadyStartedAtEpochMs?: number;
@@ -156,9 +151,6 @@ export async function runHostedWorkspaceInvocation(
 
   const vaultRoot = options.preparedWorkspaceRestore?.vaultRoot
     ?? await prepareHostedRunnerWarmWorkspaceVaultRoot(input.request.userId);
-  await clearHostedBrowserVaultWarmSourceStateHash({
-    vaultRoot,
-  });
 
   assertNoHostedRunnerDeprecatedCodexAppServerProxyEnv(input.runtime?.forwardedEnv ?? {});
   assertNoHostedRunnerDeprecatedCodexAppServerProxyEnv(input.runtime?.userEnv ?? {});
@@ -173,7 +165,6 @@ export async function runHostedWorkspaceInvocation(
   };
   const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
   let acceptingRuntimeWakes = true;
-  let voice: HostedRuntimeVoice | null = null;
 
   try {
     emitHostedExecutionStructuredLog({
@@ -205,6 +196,7 @@ export async function runHostedWorkspaceInvocation(
           .toLowerCase() === "true",
       privateMediaDeliveryOrigin:
         job.runtime?.platformEnv?.CF_PUBLIC_BASE_URL ?? null,
+      preloadedCustomConnections: job.customConnections,
       preparedSnapshotRestore: job.preparedSnapshotRestore ?? null,
       providerFetchBaseUrlSource,
       providerFetchBaseUrls,
@@ -219,39 +211,8 @@ export async function runHostedWorkspaceInvocation(
         },
       },
     });
-    voice = createHostedRuntimeVoice({
-      notifyRuntime: () => runtimeWakeSignal.notify(),
-      createCall(callId) {
-        const usagePort = platform.usageRecordPort;
-        const admitVoiceInput = platform.mailboxPort?.admitVoiceInput;
-        if (!usagePort || !admitVoiceInput) throw new Error("Hosted voice ports are unavailable.");
-        return createHostedRuntimeVoiceCall({
-          callId,
-          memberId: boundUserId,
-          signal: AbortSignal.any([
-            ...(options.signal ? [options.signal] : []),
-            ...(options.shutdownSignal ? [options.shutdownSignal] : []),
-          ]),
-          usagePort,
-          admitInput: (value) => admitVoiceInput({ ...value, occurredAt: new Date().toISOString() }),
-          notifyRuntime: () => runtimeWakeSignal.notify(),
-          onError: () => emitHostedExecutionStructuredLog({
-            component: "container",
-            level: "error",
-            message: "Hosted voice closure or settlement failed.",
-            phase: "failed",
-            userId: boundUserId,
-          }),
-        });
-      },
-    });
-    const invocationVoice = voice;
-    if (job.request.voiceCallId) invocationVoice.reserve(job.request.voiceCallId);
-    options.onVoiceReady?.(invocationVoice);
     options.onRuntimeWakeReady?.((wakeInput?: HostedWorkspaceInvocationRuntimeWakeInput) => {
       if (!acceptingRuntimeWakes) return false;
-      const callId = typeof wakeInput === "object" ? wakeInput.voiceCallId : undefined;
-      if (callId && !invocationVoice.reserve(callId)) return false;
       runtimeWakeSignal.notify(wakeInput);
       return true;
     });
@@ -297,7 +258,6 @@ export async function runHostedWorkspaceInvocation(
       mailboxPayloadDecoder: decodeMailboxPayload,
       onConversationActivityObserved: options.onConversationActivityObserved,
       platform,
-      voice: invocationVoice,
       preparedWorkspaceRestore: options.preparedWorkspaceRestore ?? null,
       readCurrentLease: () => currentLease,
       fetchTransportDiagnostics: options.fetchTransportDiagnostics,
@@ -324,7 +284,6 @@ export async function runHostedWorkspaceInvocation(
     );
   } finally {
     acceptingRuntimeWakes = false;
-    await voice?.close();
   }
 }
 

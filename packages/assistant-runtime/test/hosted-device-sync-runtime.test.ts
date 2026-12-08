@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -60,6 +61,7 @@ import {
   type DeviceConnectionSourceResourceAvailabilitySummary,
   type DeviceSyncAccount,
   type DeviceSyncJobRecord,
+  type DeviceSyncImporterPort,
   type DeviceSyncProvider,
   type ProviderAuthTokens,
   type StoredDeviceSyncAccount,
@@ -208,6 +210,65 @@ function getStore(service: DeviceSyncService) {
   return requireHostedRuntimeDeviceSyncStore(service);
 }
 
+// These scenarios exercise worker hydration/checkpointing; Web owns OAuth admission.
+async function seedDeviceConnection(service: DeviceSyncService, input: { provider: string; code: string }) {
+  const provider = service.registry.get(input.provider);
+  assert.ok(provider?.connectionHandler);
+  const now = new Date().toISOString();
+  const connection = await provider.connectionHandler.completeConnection({
+    callbackUrl: `https://sync.example.test/device-sync/oauth/${input.provider}/callback`,
+    state: "synthetic-hosted-worker-setup",
+    query: new URLSearchParams({ code: input.code }),
+    grantedScopes: [],
+    now,
+  });
+  const codec = createSecretCodec(DEVICE_SYNC_SECRET);
+  const credential = connection.credential
+    ?? (connection.tokens ? { kind: "oauth_tokens" as const, tokens: connection.tokens } : { kind: "none" as const });
+  const encryptedCredential = credential.kind !== "oauth_tokens" ? credential : {
+    kind: "oauth_tokens" as const,
+    tokens: {
+      ...credential.tokens,
+      accessTokenEncrypted: codec.encrypt(credential.tokens.accessToken, buildDeviceSyncTokenCipherOptions({
+        externalAccountId: connection.externalAccountId, provider: input.provider, purpose: "device-sync-access-token",
+      })),
+      refreshTokenEncrypted: credential.tokens.refreshToken ? codec.encrypt(credential.tokens.refreshToken, buildDeviceSyncTokenCipherOptions({
+        externalAccountId: connection.externalAccountId, provider: input.provider, purpose: "device-sync-refresh-token",
+      })) : null,
+    },
+  };
+  const store = getStore(service);
+  const stored = store.hydrateHostedAccount({
+    connection: {
+      provider: input.provider,
+      externalAccountId: connection.externalAccountId,
+      connectedAt: now,
+      displayName: connection.displayName ?? null,
+      scopes: connection.scopes ?? [],
+      metadata: connection.metadata ?? {},
+      status: "active",
+      setupPhase: connection.setupPhase ?? null,
+      setupExpiresAt: connection.setupExpiresAt ?? null,
+      updatedAt: now,
+    },
+    credential: encryptedCredential,
+    hostedObservedUpdatedAt: null,
+    hostedObservedTokenVersion: null,
+    localState: {
+      lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+      lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+      nextReconcileAt: connection.nextReconcileAt ?? null,
+    },
+  });
+  assert.ok(stored);
+  for (const job of connection.initialJobs ?? []) {
+    store.enqueueJob({ ...job, accountId: stored.id, provider: input.provider });
+  }
+  const account = service.getAccount(stored.id);
+  assert.ok(account);
+  return { account };
+}
+
 function createFakeProvider(overrides: Partial<DeviceSyncProvider> = {}): DeviceSyncProvider {
   const baseProvider: DeviceSyncProvider = {
     provider: "demo",
@@ -294,6 +355,100 @@ function readTestUrl(input: RequestInfo | URL): string {
   return typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 }
 
+test.each(["completed", "yielded", "unscoped"] as const)(
+  "hosted import pass scope survives the real service drain: %s",
+  async (mode) => {
+    const { cleanup, vaultRoot } = await createHostedRuntimeWorkspace("hosted-import-pass-");
+    await initializeVault({ vaultRoot, createdAt: "2026-04-01T00:00:00.000Z" });
+    const scope = new AsyncLocalStorage<number>();
+    const observedScopes: (number | undefined)[] = [];
+    let scopesStarted = 0;
+    let scopesFinished = 0;
+    let yieldRequested = false;
+    const importer: DeviceSyncImporterPort = {
+      async importDeviceProviderSnapshot() {
+        await Promise.resolve();
+        observedScopes.push(scope.getStore());
+        return { applied: false, events: [] };
+      },
+      ...(mode === "unscoped" ? {} : {
+        async withDeviceImportPass<T>(work: () => Promise<T>): Promise<T> {
+          assert.equal(this, importer);
+          return scope.run(++scopesStarted, async () => {
+            try { return await work(); }
+            finally { scopesFinished += 1; }
+          });
+        },
+      }),
+    };
+    const service = createHostedRuntimeDeviceSyncService({
+      secret: DEVICE_SYNC_SECRET,
+      config: {
+        vaultRoot,
+        shouldYieldJobExecution: () => yieldRequested,
+      },
+      importer,
+      providers: [createFakeProvider({
+        jobExecutor: {
+          async executeJob(context) {
+            await context.importSnapshot({ kind: "synthetic-pass" });
+            return {};
+          },
+        },
+      })],
+    });
+    try {
+      const store = requireHostedRuntimeDeviceSyncStore(service);
+      const account = store.hydrateHostedAccount({
+        connection: {
+          provider: "demo",
+          externalAccountId: "synthetic-pass-account",
+          connectedAt: "2026-04-01T00:00:00.000Z",
+          displayName: null,
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-04-01T00:00:00.000Z",
+        },
+        credential: { kind: "none", credentialMetadata: {} },
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
+      });
+      assert.ok(account);
+      const jobs = [0, 1].map((index) => store.enqueueJob({
+        accountId: account.id,
+        provider: "demo",
+        kind: "resource",
+        payload: { resource: `synthetic-${index}` },
+        availableAt: "2026-04-01T00:00:00.000Z",
+      }));
+      assert.equal(await service.drainWorker(2, account.id, {
+        onProcessedJobRows() { yieldRequested = mode === "yielded"; },
+      }), mode === "yielded" ? 1 : 2);
+      assert.deepEqual(observedScopes, mode === "unscoped"
+        ? [undefined, undefined] : mode === "yielded" ? [1] : [1, 1]);
+      assert.equal(scopesStarted, mode === "unscoped" ? 0 : 1);
+      assert.equal(scopesFinished, scopesStarted);
+      assert.equal(scope.getStore(), undefined);
+      if (mode === "yielded") {
+        assert.equal(jobs.filter((job) => store.getJobById(job.id)?.status === "queued").length, 1);
+        yieldRequested = false;
+        assert.equal(await service.drainWorker(2, account.id), 1);
+        assert.deepEqual(observedScopes, [1, 2]);
+        assert.equal(scopesFinished, 2);
+      }
+    } finally {
+      closeHostedRuntimeDeviceSyncService(service);
+      await cleanup();
+    }
+  },
+);
+
 function createDeviceSyncServiceForVault(
   vaultRoot: string,
   providers: readonly DeviceSyncProvider[] = [createFakeProvider()],
@@ -301,7 +456,6 @@ function createDeviceSyncServiceForVault(
   return createHostedRuntimeDeviceSyncService({
     secret: DEVICE_SYNC_SECRET,
     config: {
-      publicBaseUrl: "https://sync.example.test/device-sync",
       stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
       vaultRoot,
     },
@@ -549,7 +703,8 @@ function createNoDirtyStateDeviceSyncPortMethods(): Pick<
 }
 
 function createSnapshotOnlyDeviceSyncPort(
-  snapshot: HostedExecutionDeviceSyncRuntimeSnapshotResponse,
+  snapshot: HostedExecutionDeviceSyncRuntimeSnapshotResponse
+    | (() => HostedExecutionDeviceSyncRuntimeSnapshotResponse),
 ): HostedRuntimeDeviceSyncPort {
   return {
     ...createNoDirtyStateDeviceSyncPortMethods(),
@@ -560,7 +715,7 @@ function createSnapshotOnlyDeviceSyncPort(
       throw new Error("createConnectLink should not be called during sync");
     },
     async fetchSnapshot() {
-      return snapshot;
+      return typeof snapshot === "function" ? snapshot() : snapshot;
     },
   };
 }
@@ -986,18 +1141,30 @@ describe("hosted device-sync runtime", () => {
       const observedTokenVersions = new Map<string, number | null>();
 
       for (let index = 0; index < updateCount; index += 1) {
-        const account = store.upsertAccount({
-          connectedAt: "2026-04-06T09:00:00.000Z",
+        const account = store.hydrateHostedAccount({
+          connection: {
+            provider: "demo",
+            externalAccountId: `external_${index}`,
+            connectedAt: "2026-04-06T09:00:00.000Z",
+            displayName: `Device ${index}`,
+            scopes: [],
+            metadata: {},
+            status: "active",
+            updatedAt: "2026-04-06T09:00:00.000Z",
+          },
           credential: {
             credentialMetadata: {},
             kind: "none",
           },
-          displayName: `Device ${index}`,
-          externalAccountId: `external_${index}`,
-          provider: "demo",
-          scopes: [],
-          status: "active",
+          hostedObservedUpdatedAt: null,
+          hostedObservedTokenVersion: null,
+          localState: {
+            lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+            lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+            nextReconcileAt: null,
+          },
         });
+        assert.ok(account);
         const hostedConnectionId = `hosted_conn_${index}`;
         localToHostedAccountIds.set(account.id, hostedConnectionId);
         hostedToLocalAccountIds.set(hostedConnectionId, account.id);
@@ -1175,11 +1342,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "source-arrival",
         provider: "demo",
-        state: begin.state,
       });
       const buildSnapshotWith = (lastDataAt: string | null, lastSeenAt: string) =>
         buildRuntimeSnapshot({
@@ -1202,18 +1368,7 @@ describe("hosted device-sync runtime", () => {
           ],
         });
       let snapshot = buildSnapshotWith("2026-04-05T09:00:00.000Z", "2026-04-05T09:00:00.000Z");
-      const deviceSyncPort: HostedRuntimeDeviceSyncPort = {
-        ...createNoDirtyStateDeviceSyncPortMethods(),
-        async applyUpdates() {
-          throw new Error("applyUpdates should not be called during sync");
-        },
-        async createConnectLink() {
-          throw new Error("createConnectLink should not be called during sync");
-        },
-        async fetchSnapshot() {
-          return snapshot;
-        },
-      };
+      const deviceSyncPort = createSnapshotOnlyDeviceSyncPort(() => snapshot);
       const readArrival = () =>
         getStore(service).listConnectionSources({
           connectionId: connected.account.id,
@@ -1387,11 +1542,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "source-hydration",
         provider: "demo",
-        state: begin.state,
       });
       let snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_source_hydration",
@@ -1426,18 +1580,7 @@ describe("hosted device-sync runtime", () => {
           },
         ],
       });
-      const deviceSyncPort: HostedRuntimeDeviceSyncPort = {
-        ...createNoDirtyStateDeviceSyncPortMethods(),
-        async applyUpdates() {
-          throw new Error("applyUpdates should not be called during sync");
-        },
-        async createConnectLink() {
-          throw new Error("createConnectLink should not be called during sync");
-        },
-        async fetchSnapshot() {
-          return snapshot;
-        },
-      };
+      const deviceSyncPort = createSnapshotOnlyDeviceSyncPort(() => snapshot);
 
       await syncHostedDeviceSyncControlPlaneState({
         deviceSyncPort,
@@ -1629,7 +1772,7 @@ describe("hosted device-sync runtime", () => {
       junctionHistoricalBackfillEmptyAttempts: 1,
       junctionHistoricalBackfillEvidence: `e2|${windowStart}|${windowEnd}|garmin:1`,
       junctionHistoricalBackfillLastEmptyAt: "2026-04-04T00:00:00.000Z",
-      junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+      junctionHistoricalBackfillStatus: "coverage_v4_retrying",
       junctionHistoricalBackfillWindowEnd: windowEnd,
       junctionHistoricalBackfillWindowStart: windowStart,
     };
@@ -1876,7 +2019,7 @@ describe("hosted device-sync runtime", () => {
       assert.equal(
         getStore(service).getAccountById(localAccountId)?.metadata
           .junctionHistoricalBackfillStatus,
-        "coverage_v3_retrying",
+        "coverage_v4_retrying",
       );
       const reconnectedMetadata = getStore(service).getAccountById(localAccountId)?.metadata ?? {};
       assert.equal(
@@ -2067,7 +2210,7 @@ describe("hosted device-sync runtime", () => {
       junctionHistoricalBackfillEmptyAttempts: 1,
       junctionHistoricalBackfillEvidence: `e2|${windowStart}|${windowEnd}|apple-health:1`,
       junctionHistoricalBackfillLastEmptyAt: "2026-04-04T00:00:00.000Z",
-      junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+      junctionHistoricalBackfillStatus: "coverage_v4_retrying",
       junctionHistoricalBackfillWindowEnd: windowEnd,
       junctionHistoricalBackfillWindowStart: windowStart,
     };
@@ -2491,7 +2634,6 @@ describe("hosted device-sync runtime", () => {
     const deviceSyncPort = createSnapshotOnlyDeviceSyncPort(hostedSnapshot);
     const service = createHostedRuntimeDeviceSyncService({
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -2678,7 +2820,6 @@ describe("hosted device-sync runtime", () => {
     };
     const service = createHostedRuntimeDeviceSyncService({
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -2949,7 +3090,6 @@ describe("hosted device-sync runtime", () => {
     };
     const service = createHostedRuntimeDeviceSyncService({
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -3503,7 +3643,6 @@ describe("hosted device-sync runtime", () => {
       assert.ok(provider);
       const service = createHostedRuntimeDeviceSyncService({
         config: {
-          publicBaseUrl: "https://sync.example.test/device-sync",
           stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
           vaultRoot,
         },
@@ -3689,7 +3828,6 @@ describe("hosted device-sync runtime", () => {
     });
     const service = createHostedRuntimeDeviceSyncService({
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -3766,7 +3904,6 @@ describe("hosted device-sync runtime", () => {
     });
     const service = createHostedRuntimeDeviceSyncService({
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -3784,11 +3921,10 @@ describe("hosted device-sync runtime", () => {
     });
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "artifact-write-classification",
         provider: "demo",
-        state: begin.state,
       });
       const job = getStore(service).enqueueJob({
         accountId: connected.account.id,
@@ -3844,11 +3980,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "source-disconnect-hydration",
         provider: "demo",
-        state: begin.state,
       });
       getStore(service).upsertConnectionSource({
         connectionId: connected.account.id,
@@ -3972,11 +4107,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "source-arrival-projection",
         provider: "demo",
-        state: begin.state,
       });
       const baselineSource = {
         displayName: null,
@@ -4029,10 +4163,10 @@ describe("hosted device-sync runtime", () => {
       // Only the arrival advances; everything else matches the baseline. If the
       // outbound comparator ignored lastDataAt this would be dropped as a no-op
       // and the hosted row would keep a stale arrival.
-      getStore(service).markConnectionSourceDataReceived({
+      getStore(service).upsertConnectionSource({
+        ...baselineSource,
         connectionId: connected.account.id,
-        now: "2026-04-06T10:08:00.000Z",
-        sourceProviderSlug: "garmin",
+        lastDataAt: "2026-04-06T10:08:00.000Z",
       });
 
       await reconcileHostedDeviceSyncControlPlaneState({
@@ -4160,9 +4294,10 @@ describe("hosted device-sync runtime", () => {
       );
       assert.equal(hydratedSource?.lifecycleEpoch, hostedLifecycleEpoch ?? 1);
 
-      getStore(service).markConnectionSourceDataReceived({
-        connectionId: localAccountId,
-        now: "2026-04-06T10:08:00.000Z",
+      assert.ok(hydratedSource);
+      getStore(service).upsertConnectionSource({
+        ...hydratedSource,
+        lastDataAt: "2026-04-06T10:08:00.000Z",
         sourceProviderSlug: "apple_health_kit",
       });
       await reconcileHostedDeviceSyncControlPlaneState({
@@ -4201,13 +4336,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "source-projection",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         capabilities: {
@@ -4297,13 +4429,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "seed",
         provider: "demo",
-        state: begin.state,
       });
       const pendingJob = getStore(service).enqueueJob({
         accountId: connected.account.id,
@@ -4419,13 +4548,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "reconnect-after-clear",
         provider: "demo",
-        state: begin.state,
       });
 
       let currentSnapshot = buildRuntimeSnapshot({
@@ -4737,13 +4863,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "provider-config",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_provider_config",
@@ -4842,13 +4965,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "redacted-oauth",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_redacted_oauth",
@@ -4936,7 +5056,6 @@ describe("hosted device-sync runtime", () => {
     const service = createHostedRuntimeDeviceSyncService({
       secret: DEVICE_SYNC_SECRET,
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -4964,13 +5083,10 @@ describe("hosted device-sync runtime", () => {
     });
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "failure-diagnostic",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_failure_diagnostic",
@@ -5055,13 +5171,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "wake",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_wake",
@@ -5194,13 +5307,10 @@ describe("hosted device-sync runtime", () => {
     }> = [];
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-wake",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_wake",
@@ -5447,13 +5557,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "provider-key",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_provider_key",
@@ -5583,11 +5690,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "deduped-timing",
         provider: "demo",
-        state: begin.state,
       });
       const store = getStore(service);
       const enqueue = () => store.enqueueJob({
@@ -5685,11 +5791,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "mixed-source-timing",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_mixed_source_timing",
@@ -5782,21 +5887,15 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const firstBegin = await service.startConnection({
-        provider: "demo",
-      });
-      const firstConnected = await service.handleOAuthCallback({
+
+      const firstConnected = await seedDeviceConnection(service, {
         code: "dirty-batch-first",
         provider: "demo",
-        state: firstBegin.state,
       });
-      const secondBegin = await service.startConnection({
-        provider: "demo",
-      });
-      const secondConnected = await service.handleOAuthCallback({
+
+      const secondConnected = await seedDeviceConnection(service, {
         code: "dirty-batch-second",
         provider: "demo",
-        state: secondBegin.state,
       });
       const firstSnapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_batch_1",
@@ -6011,7 +6110,9 @@ describe("hosted device-sync runtime", () => {
         assert.equal(iteratePendingJobsForAccount.mock.calls.length, 1);
 
         assert.equal(await service.drainWorker(100, localAccountId), 100);
+        const readAccount = vi.spyOn(store, "getAccountById");
         promoteHostedCompletedDirtyPayloadAcks({ service, state });
+        assert.deepEqual(readAccount.mock.calls, [[localAccountId]]);
         assert.equal(state.pendingDirtyPayloadJobs.length, 0);
         assert.equal(iteratePendingJobsForAccount.mock.calls.length, 1);
         const [ack] = state.pendingDirtyAcks;
@@ -6577,7 +6678,8 @@ describe("hosted device-sync runtime", () => {
       assert.equal(recovery.retryAt, retryAt);
       assert.deepEqual(
         [...(recovery.wake.hint?.jobs ?? [])].sort((a, b) => a.dedupeKey!.localeCompare(b.dedupeKey!)),
-        [...jobs.slice(1), ...children].sort((a, b) => a.dedupeKey.localeCompare(b.dedupeKey)),
+        [...jobs.slice(1), ...children].map((job) => ({ ...job, attempts: 0 }))
+          .sort((a, b) => a.dedupeKey.localeCompare(b.dedupeKey)),
       );
       assert.deepEqual(parseHostedExecutionWake(JSON.parse(JSON.stringify(recovery.wake))), recovery.wake);
       const item: HostedSystemMailboxPendingItem = {
@@ -7131,8 +7233,8 @@ describe("hosted device-sync runtime", () => {
       assert.equal(await restoredService.drainWorker(1, restoredAccountId), 0);
       const terminal = restoredStore.getJobById(retainedJob.id);
       assert.equal(terminal?.status, "dead");
-      assert.equal(terminal?.attempts, 1);
-      assert.equal(terminal?.maxAttempts, 1);
+      assert.equal(terminal?.attempts, 2);
+      assert.equal(terminal?.maxAttempts, 2);
       assert.equal(executeJob.mock.calls.length, 0);
       promoteHostedCompletedDirtyPayloadAcks({
         service: restoredService,
@@ -7201,11 +7303,10 @@ describe("hosted device-sync runtime", () => {
     let firstClosed = false;
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "demo-retry",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId,
@@ -7441,19 +7542,31 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [junctionProvider]);
 
     try {
-      const account = getStore(service).upsertAccount({
-        connectedAt: "2026-04-04T09:00:00.000Z",
+      const account = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "junction-retryable-companion-payload",
+          connectedAt: "2026-04-04T09:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-04-04T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "provider_config",
           providerConfigKey: "junction",
         },
-        displayName: "Junction",
-        externalAccountId: "junction-retryable-companion-payload",
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const companionObservationJson = serializeCompanionHrvRmssdObservation({
         schema: COMPANION_HRV_RMSSD_SCHEMA,
         methodVersion: COMPANION_HRV_RMSSD_METHOD_VERSION,
@@ -7528,18 +7641,30 @@ describe("hosted device-sync runtime", () => {
 
     try {
       const store = getStore(service);
-      const account = store.upsertAccount({
-        connectedAt: "2026-08-20T09:00:00.000Z",
+      const account = store.hydrateHostedAccount({
+        connection: {
+          provider: "demo",
+          externalAccountId: "demo-canonical-import-boundary",
+          connectedAt: "2026-08-20T09:00:00.000Z",
+          displayName: "Demo",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-08-20T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "none",
         },
-        displayName: "Demo",
-        externalAccountId: "demo-canonical-import-boundary",
-        provider: "demo",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const job = store.enqueueJob({
         accountId: account.id,
         availableAt: "2026-08-20T09:00:00.000Z",
@@ -7602,7 +7727,11 @@ describe("hosted device-sync runtime", () => {
         snapshot: null,
       } satisfies HostedDeviceSyncRuntimeSyncState;
 
+      const readJob = vi.spyOn(store, "getJobById");
+      const readAccount = vi.spyOn(store, "getAccountById");
       promoteHostedCompletedDirtyPayloadAcks({ service, state });
+      assert.deepEqual(readJob.mock.calls, [[job.id]]);
+      assert.deepEqual(readAccount.mock.calls, [[account.id]]);
 
       assert.deepEqual(state.pendingDirtyAcks, [{
         completedImports: [{
@@ -7635,18 +7764,30 @@ describe("hosted device-sync runtime", () => {
 
     try {
       const store = getStore(service);
-      const account = store.upsertAccount({
-        connectedAt: "2026-08-20T09:00:00.000Z",
+      const account = store.hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "junction-unrelated-child",
+          connectedAt: "2026-08-20T09:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-08-20T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "none",
         },
-        displayName: "Junction",
-        externalAccountId: "junction-unrelated-child",
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const parent = store.enqueueJob({
         accountId: account.id,
         availableAt: "2026-08-20T09:00:00.000Z",
@@ -7747,19 +7888,31 @@ describe("hosted device-sync runtime", () => {
     const store = getStore(service);
 
     try {
-      const account = getStore(service).upsertAccount({
-        connectedAt: "2026-04-04T09:00:00.000Z",
+      const account = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "junction-invalid-companion-payload",
+          connectedAt: "2026-04-04T09:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-04-04T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "provider_config",
           providerConfigKey: "junction",
         },
-        displayName: "Junction",
-        externalAccountId: "junction-invalid-companion-payload",
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const job = getStore(service).enqueueJob({
         accountId: account.id,
         kind: "resource",
@@ -7931,19 +8084,31 @@ describe("hosted device-sync runtime", () => {
     });
 
     const syncFreshRuntime = async (service: DeviceSyncService) => {
-      const account = getStore(service).upsertAccount({
-        connectedAt: "2026-04-04T09:00:00.000Z",
+      const account = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "junction-companion-cold-restore",
+          connectedAt: "2026-04-04T09:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-04-04T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "provider_config",
           providerConfigKey: "junction",
         },
-        displayName: "Junction",
-        externalAccountId: "junction-companion-cold-restore",
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const snapshot = buildRuntimeSnapshot({
         connectionId,
         credential: {
@@ -8041,18 +8206,30 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const account = getStore(service).upsertAccount({
-        connectedAt: "2026-04-04T09:00:00.000Z",
+      const account = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "demo",
+          externalAccountId: "demo-skipped-dirty-payload",
+          connectedAt: "2026-04-04T09:00:00.000Z",
+          displayName: "Demo",
+          scopes: [],
+          metadata: {},
+          status: "disconnected",
+          updatedAt: "2026-04-04T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "none",
         },
-        displayName: "Demo",
-        externalAccountId: "demo-skipped-dirty-payload",
-        provider: "demo",
-        scopes: [],
-        status: "disconnected",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const job = getStore(service).enqueueJob({
         accountId: account.id,
         kind: "resource",
@@ -8169,13 +8346,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-payload",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_payload",
@@ -8287,13 +8461,10 @@ describe("hosted device-sync runtime", () => {
       const service = createDeviceSyncServiceForVault(vaultRoot);
 
       try {
-        const begin = await service.startConnection({
-          provider: "demo",
-        });
-        const connected = await service.handleOAuthCallback({
+
+        const connected = await seedDeviceConnection(service, {
           code: `terminal-wake-${status}`,
           provider: "demo",
-          state: begin.state,
         });
         const snapshot = buildRuntimeSnapshot({
           connectionId: `hosted_conn_terminal_wake_${status}`,
@@ -8355,13 +8526,10 @@ describe("hosted device-sync runtime", () => {
       const service = createDeviceSyncServiceForVault(vaultRoot);
 
       try {
-        const begin = await service.startConnection({
-          provider: "demo",
-        });
-        const connected = await service.handleOAuthCallback({
+
+        const connected = await seedDeviceConnection(service, {
           code: `terminal-stale-wake-${scenario.snapshotStatus}`,
           provider: "demo",
-          state: begin.state,
         });
         const pendingJob = getStore(service).enqueueJob({
           accountId: connected.account.id,
@@ -8444,13 +8612,10 @@ describe("hosted device-sync runtime", () => {
     const pendingRequests: Array<{ limit?: number | null }> = [];
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-pending",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_pending",
@@ -8535,13 +8700,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-reconcile",
         provider: "demo",
-        state: begin.state,
       });
       const dirtyState = buildDirtyState({
         connectionId: "hosted_conn_dirty_reconcile",
@@ -8615,13 +8777,10 @@ describe("hosted device-sync runtime", () => {
     const pendingRequests: Array<{ limit?: number | null }> = [];
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-supported-after-missing",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_supported",
@@ -8884,13 +9043,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-provider-mismatch",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_provider_mismatch",
@@ -8972,13 +9128,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-reauth",
         provider: "demo",
-        state: begin.state,
       });
       getStore(service).markSyncFailed(
         connected.account.id,
@@ -9070,13 +9223,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "dirty-disconnected",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_dirty_disconnected",
@@ -9173,19 +9323,31 @@ describe("hosted device-sync runtime", () => {
       const service = createDeviceSyncServiceForVault(vaultRoot, [junctionProvider]);
 
       try {
-        const account = getStore(service).upsertAccount({
-          connectedAt: "2026-04-04T09:00:00.000Z",
+        const account = getStore(service).hydrateHostedAccount({
+          connection: {
+            provider: "junction",
+            externalAccountId: `junction-terminal-${status}`,
+            connectedAt: "2026-04-04T09:00:00.000Z",
+            displayName: "Junction",
+            scopes: [],
+            metadata: {},
+            status: status,
+            updatedAt: "2026-04-04T09:00:00.000Z",
+          },
           credential: {
             credentialMetadata: {},
             kind: "provider_config",
             providerConfigKey: "junction",
           },
-          displayName: "Junction",
-          externalAccountId: `junction-terminal-${status}`,
-          provider: "junction",
-          scopes: [],
-          status,
+          hostedObservedUpdatedAt: null,
+          hostedObservedTokenVersion: null,
+          localState: {
+            lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+            lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+            nextReconcileAt: null,
+          },
         });
+        assert.ok(account);
         const connectionId = `hosted_conn_companion_hrv_${status}`;
         const snapshot = buildRuntimeSnapshot({
           connectionId,
@@ -9483,19 +9645,31 @@ describe("hosted device-sync runtime", () => {
 
       try {
         const externalAccountId = `junction-reconnect-${activeFirst ? "active-first" : "terminal-first"}`;
-        const original = getStore(service).upsertAccount({
-          connectedAt: "2026-07-13T01:00:00.000Z",
+        const original = getStore(service).hydrateHostedAccount({
+          connection: {
+            provider: "junction",
+            externalAccountId: externalAccountId,
+            connectedAt: "2026-07-13T01:00:00.000Z",
+            displayName: "Original Junction",
+            scopes: [],
+            metadata: {},
+            status: "active",
+            updatedAt: "2026-07-13T01:00:00.000Z",
+          },
           credential: {
             credentialMetadata: {},
             kind: "provider_config",
             providerConfigKey: "junction",
           },
-          displayName: "Original Junction",
-          externalAccountId,
-          provider: "junction",
-          scopes: [],
-          status: "active",
+          hostedObservedUpdatedAt: null,
+          hostedObservedTokenVersion: null,
+          localState: {
+            lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+            lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+            nextReconcileAt: null,
+          },
         });
+        assert.ok(original);
         const originalConnectionId = `hosted-reconnect-a-${activeFirst}`;
         const reconnectedConnectionId = `hosted-reconnect-b-${activeFirst}`;
         const originalActiveSnapshot = buildRuntimeSnapshot({
@@ -9621,19 +9795,31 @@ describe("hosted device-sync runtime", () => {
 
     try {
       const externalAccountId = "junction-reconnect-without-terminal";
-      const original = getStore(service).upsertAccount({
-        connectedAt: "2026-07-13T01:00:00.000Z",
+      const original = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: externalAccountId,
+          connectedAt: "2026-07-13T01:00:00.000Z",
+          displayName: "Original Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-07-13T01:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "provider_config",
           providerConfigKey: "junction",
         },
-        displayName: "Original Junction",
-        externalAccountId,
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(original);
       const originalConnectionId = "hosted-reconnect-without-terminal-a";
       await syncHostedDeviceSyncControlPlaneState({
         deviceSyncPort: createSnapshotOnlyDeviceSyncPort(buildRuntimeSnapshot({
@@ -9719,32 +9905,56 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [junctionProvider]);
 
     try {
-      const account = getStore(service).upsertAccount({
-        connectedAt: "2026-07-13T01:00:00.000Z",
+      const account = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "junction-account-before-terminal-scrub",
+          connectedAt: "2026-07-13T01:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-07-13T01:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "provider_config",
           providerConfigKey: "junction",
         },
-        displayName: "Junction",
-        externalAccountId: "junction-account-before-terminal-scrub",
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const connectionId = "hosted-connection-terminal-scrub";
-      const fork = getStore(service).upsertAccount({
-        connectedAt: "2026-07-13T01:00:00.000Z",
+      const fork = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: `opaque:${connectionId}`,
+          connectedAt: "2026-07-13T01:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "disconnected",
+          updatedAt: "2026-07-13T01:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "none",
         },
-        displayName: "Junction",
-        externalAccountId: `opaque:${connectionId}`,
-        provider: "junction",
-        scopes: [],
-        status: "disconnected",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(fork);
       const activeSnapshot = buildRuntimeSnapshot({
         connectedAt: "2026-07-13T01:00:00.000Z",
         connectionId,
@@ -9850,13 +10060,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "double-wake",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_double_wake",
@@ -9947,13 +10154,10 @@ describe("hosted device-sync runtime", () => {
     let dirtyPendingFetches = 0;
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "legacy-dirty-pending",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_legacy_wake",
@@ -10013,13 +10217,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "same-next-reconcile",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_same_next_reconcile",
@@ -10074,19 +10275,31 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [junctionProvider]);
 
     try {
-      const account = getStore(service).upsertAccount({
-        connectedAt: "2026-04-04T09:00:00.000Z",
+      const account = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "junction",
+          externalAccountId: "manual-reconcile",
+          connectedAt: "2026-04-04T09:00:00.000Z",
+          displayName: "Junction",
+          scopes: [],
+          metadata: {},
+          status: "active",
+          updatedAt: "2026-04-04T09:00:00.000Z",
+        },
         credential: {
           credentialMetadata: {},
           kind: "provider_config",
           providerConfigKey: "junction",
         },
-        displayName: "Junction",
-        externalAccountId: "manual-reconcile",
-        provider: "junction",
-        scopes: [],
-        status: "active",
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(account);
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_manual_reconcile",
         credential: {
@@ -10137,7 +10350,7 @@ describe("hosted device-sync runtime", () => {
       if (retained) {
         const recovery = resolveHostedDeviceSyncWakeRecovery({ service, state, wake });
         assert.equal(recovery?.wake.hint?.reason, "manual_reconcile");
-        assert.deepEqual(recovery?.wake.hint?.jobs?.find((job) => job.dedupeKey === retainedJob.dedupeKey), retainedJob);
+        assert.deepEqual(recovery?.wake.hint?.jobs?.find((job) => job.dedupeKey === retainedJob.dedupeKey), { ...retainedJob, attempts: 0 });
         assert.equal(recovery?.wake.hint?.jobs?.filter((job) => job.kind === "reconcile").length, 1);
         assert.ok(recovery);
         const creationCount = createScheduledJobs.mock.calls.length;
@@ -10316,11 +10529,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [ouraProvider]);
 
     try {
-      const begin = await service.startConnection({ provider: "oura" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "tombstone-reconnect",
         provider: "oura",
-        state: begin.state,
       });
       const connectionId = "hosted_conn_tombstone_reconnect";
       const dirtyPayloadId = "dsp_tombstone_reconnect";
@@ -10467,11 +10679,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "disconnect-wake-replacement",
         provider: "demo",
-        state: begin.state,
       });
       const store = getStore(service);
       const runningJob = store.enqueueJob({
@@ -10647,11 +10858,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({ provider: "demo" });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "legacy-disconnect-wake",
         provider: "demo",
-        state: begin.state,
       });
       const pendingJob = getStore(service).enqueueJob({
         accountId: connected.account.id,
@@ -10723,13 +10933,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "disconnect-wake",
         provider: "demo",
-        state: begin.state,
       });
       const pendingJob = getStore(service).enqueueJob({
         accountId: connected.account.id,
@@ -10800,13 +11007,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "reauthorize",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_reauth",
@@ -10859,13 +11063,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "reauthorize",
         provider: "demo",
-        state: begin.state,
       });
       getStore(service).enqueueJob({
         accountId: connected.account.id,
@@ -10943,13 +11144,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "local-error",
         provider: "demo",
-        state: begin.state,
       });
       getStore(service).markSyncFailed(
         connected.account.id,
@@ -10973,18 +11171,7 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
-          },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return snapshot;
-          },
-        },
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => snapshot),
         wake: buildCronWake("2026-04-06T09:10:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11009,13 +11196,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "forward-next-reconcile",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_forward_next_reconcile",
@@ -11056,13 +11240,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "wake-without-hint",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_no_hint",
@@ -11101,13 +11282,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "clear-local-error",
         provider: "demo",
-        state: begin.state,
       });
       getStore(service).markSyncFailed(
         connected.account.id,
@@ -11118,30 +11296,19 @@ describe("hosted device-sync runtime", () => {
       );
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_clear_local_error",
+          externalAccountId: connected.account.externalAccountId,
+          localState: {
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            lastSyncCompletedAt: "2026-04-06T09:10:00.000Z",
+            lastSyncErrorAt: null,
+            lastSyncStartedAt: "2026-04-06T09:07:00.000Z",
+            lastWebhookAt: "2026-04-06T09:06:00.000Z",
+            nextReconcileAt: "2026-04-06T10:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_clear_local_error",
-              externalAccountId: connected.account.externalAccountId,
-              localState: {
-                lastErrorCode: null,
-                lastErrorMessage: null,
-                lastSyncCompletedAt: "2026-04-06T09:10:00.000Z",
-                lastSyncErrorAt: null,
-                lastSyncStartedAt: "2026-04-06T09:07:00.000Z",
-                lastWebhookAt: "2026-04-06T09:06:00.000Z",
-                nextReconcileAt: "2026-04-06T10:00:00.000Z",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:11:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11167,13 +11334,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "stale-hosted-state",
         provider: "demo",
-        state: begin.state,
       });
       const snapshot = buildRuntimeSnapshot({
         connectionId: "hosted_conn_stale_state",
@@ -11185,18 +11349,7 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
-          },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return snapshot;
-          },
-        },
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => snapshot),
         wake: buildCronWake("2026-04-06T09:06:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11207,25 +11360,14 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_stale_state",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T11:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_stale_state",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T11:00:00.000Z",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:07:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11249,45 +11391,31 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "stale-hosted-disconnect",
         provider: "demo",
-        state: begin.state,
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_stale_disconnect",
+          displayName: "Hosted Fresh",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:10:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T10:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
+          metadata: {
+            hosted: true,
           },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_stale_disconnect",
-              displayName: "Hosted Fresh",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:10:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T10:00:00.000Z",
-              },
-              metadata: {
-                hosted: true,
-              },
-              tokenBundle: {
-                accessToken: "hosted-access-v5",
-                accessTokenExpiresAt: "2026-04-07T00:00:00.000Z",
-                refreshToken: "hosted-refresh-v5",
-                tokenVersion: 5,
-              },
-            });
+          tokenBundle: {
+            accessToken: "hosted-access-v5",
+            accessTokenExpiresAt: "2026-04-07T00:00:00.000Z",
+            refreshToken: "hosted-refresh-v5",
+            tokenVersion: 5,
           },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:11:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11336,31 +11464,20 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_stale_disconnect",
+          displayName: "Hosted Stale Disconnect",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T11:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
+          metadata: {
+            stale: true,
           },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_stale_disconnect",
-              displayName: "Hosted Stale Disconnect",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T11:00:00.000Z",
-              },
-              metadata: {
-                stale: true,
-              },
-              status: "disconnected",
-              tokenBundle: null,
-            });
-          },
-        },
+          status: "disconnected",
+          tokenBundle: null,
+        })),
         wake: buildCronWake("2026-04-06T09:12:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11417,45 +11534,31 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "same-snapshot-hosted-disconnect",
         provider: "demo",
-        state: begin.state,
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_same_snapshot_disconnect",
+          displayName: "Hosted Fresh",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:10:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T10:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
+          metadata: {
+            hosted: true,
           },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_same_snapshot_disconnect",
-              displayName: "Hosted Fresh",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:10:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T10:00:00.000Z",
-              },
-              metadata: {
-                hosted: true,
-              },
-              tokenBundle: {
-                accessToken: "hosted-access-v5",
-                accessTokenExpiresAt: "2026-04-07T00:00:00.000Z",
-                refreshToken: "hosted-refresh-v5",
-                tokenVersion: 5,
-              },
-            });
+          tokenBundle: {
+            accessToken: "hosted-access-v5",
+            accessTokenExpiresAt: "2026-04-07T00:00:00.000Z",
+            refreshToken: "hosted-refresh-v5",
+            tokenVersion: 5,
           },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:11:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11506,37 +11609,26 @@ describe("hosted device-sync runtime", () => {
       setAccountUpdatedAtForTesting(service, connected.account.id, "2026-04-06T08:00:00.000Z");
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_same_snapshot_disconnect",
+          displayName: "Hosted Replayed Disconnect",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:10:00.000Z",
+          localState: {
+            lastErrorCode: "REPLAY_IGNORED",
+            lastErrorMessage: "same hosted snapshot",
+            lastSyncCompletedAt: "2026-04-06T09:45:00.000Z",
+            lastSyncErrorAt: "2026-04-06T09:40:00.000Z",
+            lastSyncStartedAt: "2026-04-06T09:35:00.000Z",
+            lastWebhookAt: "2026-04-06T09:30:00.000Z",
+            nextReconcileAt: "2026-04-06T11:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
+          metadata: {
+            replay: true,
           },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_same_snapshot_disconnect",
-              displayName: "Hosted Replayed Disconnect",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:10:00.000Z",
-              localState: {
-                lastErrorCode: "REPLAY_IGNORED",
-                lastErrorMessage: "same hosted snapshot",
-                lastSyncCompletedAt: "2026-04-06T09:45:00.000Z",
-                lastSyncErrorAt: "2026-04-06T09:40:00.000Z",
-                lastSyncStartedAt: "2026-04-06T09:35:00.000Z",
-                lastWebhookAt: "2026-04-06T09:30:00.000Z",
-                nextReconcileAt: "2026-04-06T11:00:00.000Z",
-              },
-              metadata: {
-                replay: true,
-              },
-              status: "disconnected",
-              tokenBundle: null,
-            });
-          },
-        },
+          status: "disconnected",
+          tokenBundle: null,
+        })),
         wake: buildCronWake("2026-04-06T09:12:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11594,13 +11686,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "same-wake-replay-baseline",
         provider: "demo",
-        state: begin.state,
       });
 
       let currentSnapshot = buildRuntimeSnapshot({
@@ -11745,35 +11834,21 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "keep-local-next-reconcile",
         provider: "demo",
-        state: begin.state,
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_keep_local_next",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T10:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_keep_local_next",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T10:00:00.000Z",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:06:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11784,25 +11859,14 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_keep_local_next",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: null,
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_keep_local_next",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: null,
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:07:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11825,35 +11889,21 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "invalid-local-next-reconcile",
         provider: "demo",
-        state: begin.state,
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_invalid_local_next",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T10:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_invalid_local_next",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T10:00:00.000Z",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:06:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11864,25 +11914,14 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_invalid_local_next",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T11:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_invalid_local_next",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T11:00:00.000Z",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:07:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11905,35 +11944,21 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "invalid-hosted-next-reconcile",
         provider: "demo",
-        state: begin.state,
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_invalid_hosted_next",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "2026-04-06T10:00:00.000Z",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_invalid_hosted_next",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "2026-04-06T10:00:00.000Z",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:06:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -11944,25 +11969,14 @@ describe("hosted device-sync runtime", () => {
       });
 
       await syncHostedDeviceSyncControlPlaneState({
-        deviceSyncPort: {
-          ...createNoDirtyStateDeviceSyncPortMethods(),
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called during sync");
+        deviceSyncPort: createSnapshotOnlyDeviceSyncPort(() => buildRuntimeSnapshot({
+          connectionId: "hosted_conn_invalid_hosted_next",
+          externalAccountId: connected.account.externalAccountId,
+          hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
+          localState: {
+            nextReconcileAt: "still-not-a-timestamp",
           },
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called during sync");
-          },
-          async fetchSnapshot() {
-            return buildRuntimeSnapshot({
-              connectionId: "hosted_conn_invalid_hosted_next",
-              externalAccountId: connected.account.externalAccountId,
-              hostedUpdatedAt: "2026-04-06T09:05:00.000Z",
-              localState: {
-                nextReconcileAt: "still-not-a-timestamp",
-              },
-            });
-          },
-        },
+        })),
         wake: buildCronWake("2026-04-06T09:07:00.000Z"),
         secret: DEVICE_SYNC_SECRET,
         service,
@@ -12050,7 +12064,7 @@ describe("hosted device-sync runtime", () => {
         },
         scopes: ["offline", "heartrate"],
       });
-      getStore(service).markWebhookReceived(localAccountId, "2026-04-02T13:05:00.000Z");
+
       getStore(service).markSyncStarted(localAccountId, "2026-04-02T13:06:00.000Z");
 
       const codec = createSecretCodec(DEVICE_SYNC_SECRET);
@@ -12117,7 +12131,6 @@ describe("hosted device-sync runtime", () => {
           lastSyncCompletedAt: "2026-04-02T13:07:00.000Z",
           lastSyncErrorAt: null,
           lastSyncStartedAt: "2026-04-02T13:06:00.000Z",
-          lastWebhookAt: "2026-04-02T13:05:00.000Z",
           nextReconcileAt: "2026-04-02T14:00:00.000Z",
         },
         observedTokenVersion: 7,
@@ -12948,13 +12961,10 @@ describe("hosted device-sync runtime", () => {
     let fakeTimersEnabled = false;
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "empty-backfill-retry",
         provider: "demo",
-        state: begin.state,
       });
       let hostedSnapshot = buildRuntimeSnapshot({
         connectionId,
@@ -13370,7 +13380,7 @@ describe("hosted device-sync runtime", () => {
     }
   });
 
-  test.each(["blood_oxygen", "electrocardiogram_voltage"])(
+  test.each(["blood_oxygen", "electrocardiogram_voltage", "caffeine", "water", "mindfulness_minutes"])(
     "retained Junction %s validation restores from a hosted continuation with its delay, payload, and transport budget",
     async (resource) => {
       const occurredAt = "2026-04-04T09:00:00.000Z";
@@ -13389,8 +13399,8 @@ describe("hosted device-sync runtime", () => {
             throw deviceSyncError({ code: "JUNCTION_API_REQUEST_FAILED",
               message: "Synthetic provider failure.", retryable: true, httpStatus: 500 });
           }
-          if (resource === "blood_oxygen") {
-            throw new JunctionSparseCalendarRepairNormalizationError({ reason: "daily.value_out_of_range" });
+          if (resource !== "electrocardiogram_voltage") {
+            throw new JunctionSparseCalendarRepairNormalizationError({ reason: resource === "blood_oxygen" ? "daily.value_out_of_range" : "sparse_interval.row_incomplete" });
           }
           throw deviceSyncError({ code: "JUNCTION_ECG_RECORDING_BINDING_INCOMPLETE",
             message: "Synthetic incomplete collection.", retryable: true,
@@ -13422,7 +13432,9 @@ describe("hosted device-sync runtime", () => {
         const job = getStore(firstService).enqueueJob({
           accountId, provider: "junction", kind: "resource", maxAttempts: 1,
           availableAt: occurredAt, dedupeKey: "synthetic-validation-day",
-          payload: { resource, resourceCategory: "timeseries", sourceProviderSlug: "withings",
+          payload: { resource, resourceCategory: "timeseries", sourceProviderSlug: "apple_health_kit",
+            ...(["caffeine", "water", "mindfulness_minutes"].includes(resource)
+              ? { calendarRefreshDay: "2026-04-03" } : {}),
             windowStart: "2026-04-03T00:00:00.000Z", windowEnd: "2026-04-04T00:00:00.000Z" },
         });
         assert.equal((await firstService.runWorkerOnce(accountId))?.id, job.id);
@@ -13430,22 +13442,64 @@ describe("hosted device-sync runtime", () => {
         assert.ok(recovery);
         const retry = recovery.wake.hint?.jobs?.[0];
         assert.ok(retry);
-        assert.equal(retry.maxAttempts, 5);
-        assert.equal(retry.availableAt, "2026-04-04T09:30:00.000Z");
+        assert.equal(recovery.retryAt, retry.availableAt);
+        assert.equal(firstService.getNextJobWakeAt(), retry.availableAt);
         assert.deepEqual(retry.payload, job.payload);
         assert.deepEqual(parseHostedExecutionWake(recovery.wake), recovery.wake);
+        const retainedItem: HostedSystemMailboxPendingItem = {
+          attemptCount: 1, itemId: "synthetic-validation-mailbox",
+          lastAttemptAt: occurredAt, lastErrorCode: null, lastErrorMessage: null,
+          mailboxDedupeKey: "synthetic-validation-mailbox", mailboxLaneSeq: "1",
+          nextAttemptAt: recovery.retryAt, occurredAt,
+          postCheckpointRecord: {
+            kind: "device-sync.dirty-processed-batch", records: [],
+            nextWakeAt: retry.availableAt, retainedWake: recovery.wake,
+            retainMailboxItemUntil: recovery.retryAt,
+          },
+          preferenceCausalSeq: null, requestId: null,
+          routeAction: "run-device-sync-wake", status: "recording", wake,
+        };
+        await updateHostedSystemMailboxState(first.vaultRoot, () => ({ pending: [retainedItem] }));
+        // Elapsed checkpoint work does not replace the absolute retry deadline.
+        vi.setSystemTime(new Date(Date.parse(occurredAt) + 10_000));
+        const recorded = await recordHostedSystemMailboxItemAfterCheckpoint({
+          item: retainedItem, runtime: createDeviceSyncPostCheckpointRuntime(port), vaultRoot: first.vaultRoot,
+        });
+        assert.equal(recorded.nextWakeAt, retry.availableAt);
+        const [pendingItem] = (await readHostedSystemMailboxState(first.vaultRoot)).pending;
+        assert.ok(pendingItem);
+        assert.equal(pendingItem.nextAttemptAt, retry.availableAt);
+        assert.deepEqual(pendingItem.wake, recovery.wake);
         const coldState = await syncHostedDeviceSyncControlPlaneState({
-          deviceSyncPort: port, secret: DEVICE_SYNC_SECRET, service: coldService, wake: recovery.wake,
+          deviceSyncPort: port, secret: DEVICE_SYNC_SECRET, service: coldService, wake: pendingItem.wake,
         });
         const coldAccountId = coldState.hostedToLocalAccountIds.get(connectionId);
         assert.ok(coldAccountId);
         const [restored] = getStore(coldService).listPendingJobsForAccount(coldAccountId, 10);
         assert.ok(restored);
+        assert.equal(restored.attempts, 1);
         assert.deepEqual(restored.payload, job.payload);
         assert.equal(restored.availableAt, retry.availableAt);
-        assert.equal(restored.maxAttempts - restored.attempts, 5);
         assert.equal(await coldService.runWorkerOnce(coldAccountId), null);
+        // On base this is only 5 seconds: the first 15-second backoff survives,
+        // but 10 seconds of checkpoint work have already elapsed.
+        assert.equal(Date.parse(coldService.getNextJobWakeAt()!) - Date.now(), 30 * 60_000 - 10_000);
+        assert.equal(retry.availableAt, "2026-04-04T09:30:00.000Z");
+        assert.equal(retry.maxAttempts, 5);
+        assert.equal(restored.maxAttempts - restored.attempts, 5);
+        // The fixed validation cadence is independent of restored retry history.
         vi.setSystemTime(new Date(retry.availableAt));
+        assert.equal((await coldService.runWorkerOnce(coldAccountId))?.id, restored.id);
+        const repeated = getStore(coldService).getJobById(restored.id)!;
+        assert.equal(repeated.attempts, 2);
+        assert.equal(repeated.availableAt, "2026-04-04T10:00:00.000Z");
+        assert.equal(coldService.getNextJobWakeAt(), repeated.availableAt);
+        assert.equal(resolveHostedDeviceSyncWakeRecovery({
+          service: coldService, state: coldState, wake: recovery.wake,
+        })?.retryAt, repeated.availableAt);
+        vi.setSystemTime(new Date(Date.parse(repeated.availableAt) - 1));
+        assert.equal(await coldService.runWorkerOnce(coldAccountId), null);
+        vi.setSystemTime(new Date(repeated.availableAt));
         outcome = "transport";
         assert.equal((await coldService.runWorkerOnce(coldAccountId))?.id, restored.id);
         const pending = getStore(coldService).getJobById(restored.id);
@@ -13527,7 +13581,7 @@ describe("hosted device-sync runtime", () => {
           connectionId,
           externalAccountId: "junction-exact-recovery",
           hostedUpdatedAt: occurredAt,
-          metadata: { junctionHistoricalBackfillStatus: "coverage_v3_complete", junctionHistoricalBackfillWindowStart: "2026-04-03T00:00:00.000Z", junctionHistoricalBackfillWindowEnd: "2026-04-04T00:00:00.000Z" },
+          metadata: { junctionHistoricalBackfillStatus: "coverage_v4_complete", junctionHistoricalBackfillWindowStart: "2026-04-03T00:00:00.000Z", junctionHistoricalBackfillWindowEnd: "2026-04-04T00:00:00.000Z" },
           localState: {
             nextReconcileAt: occurredAt,
           },
@@ -13663,7 +13717,8 @@ describe("hosted device-sync runtime", () => {
       assert.equal(restoredJob.availableAt, retryAt);
       assert.equal(restoredJob.dedupeKey, scheduled.dedupeKey);
       assert.equal(restoredJob.kind, "reconcile");
-      assert.equal(restoredJob.maxAttempts, 4);
+      assert.equal(restoredJob.maxAttempts, 5);
+      assert.equal(getStore(restoredService).getJobById(restoredJob.id)?.attempts, 1);
       assert.deepEqual(JSON.parse(restoredJob.payloadJson), {
         windowEnd: "2026-04-04T00:00:00.000Z",
         windowStart: "2026-03-28T00:00:00.000Z",
@@ -13765,7 +13820,7 @@ describe("hosted device-sync runtime", () => {
           const port: HostedRuntimeDeviceSyncPort = {
             ...createNoDirtyStateDeviceSyncPortMethods(),
             async fetchSnapshot() {
-              return buildRuntimeSnapshot({ connectionId, provider: "junction", credential: { kind: "provider_config", providerConfigKey: "junction", credentialMetadata: {} }, externalAccountId: "retained-cadence", metadata: { junctionHistoricalBackfillStatus: "coverage_v3_complete", junctionHistoricalBackfillWindowStart: "2026-04-03T00:00:00.000Z", junctionHistoricalBackfillWindowEnd: "2026-04-04T00:00:00.000Z" }, localState: { nextReconcileAt: publishedCadence } });
+              return buildRuntimeSnapshot({ connectionId, provider: "junction", credential: { kind: "provider_config", providerConfigKey: "junction", credentialMetadata: {} }, externalAccountId: "retained-cadence", metadata: { junctionHistoricalBackfillStatus: "coverage_v4_complete", junctionHistoricalBackfillWindowStart: "2026-04-03T00:00:00.000Z", junctionHistoricalBackfillWindowEnd: "2026-04-04T00:00:00.000Z" }, localState: { nextReconcileAt: publishedCadence } });
             },
             async applyUpdates(input) {
               for (const update of input.updates) {
@@ -13797,6 +13852,7 @@ describe("hosted device-sync runtime", () => {
             assert.ok(recovery);
             assert.equal(recovery.retryAt, new Date(Date.parse(now) + 21_600_000).toISOString());
             assert.deepEqual(recovery.wake.hint?.jobs, [{
+              attempts: 0,
               availableAt: historyRetryAt, dedupeKey: "history-waiting", kind: "backfill",
               maxAttempts: 3, payload: { windowStart: "2026-01-01T00:00:00.000Z" }, priority: 30,
             }]);
@@ -13852,7 +13908,7 @@ describe("hosted device-sync runtime", () => {
             const snapshot = buildRuntimeSnapshot({ connectionId, externalAccountId: "synthetic-junction-user", provider: "junction",
               credential: { kind: "provider_config", providerConfigKey: "junction", credentialMetadata: {} },
               metadata: { [JUNCTION_RECONCILE_PROOF_METADATA_KEY]: contentProof,
-                junctionHistoricalBackfillStatus: "coverage_v3_complete",
+                junctionHistoricalBackfillStatus: "coverage_v4_complete",
                 junctionHistoricalBackfillWindowStart: "2026-04-02T00:00:00.000Z",
                 junctionHistoricalBackfillWindowEnd: "2026-04-04T00:00:00.000Z" },
               localState: { nextReconcileAt: cadence, lastSyncCompletedAt: now },
@@ -14060,7 +14116,7 @@ describe("hosted device-sync runtime", () => {
           localState: { nextReconcileAt: "2026-04-04T15:00:00.000Z" },
           metadata: {
             hosted: true,
-            junctionHistoricalBackfillStatus: "coverage_v3_complete",
+            junctionHistoricalBackfillStatus: "coverage_v4_complete",
             junctionHistoricalBackfillWindowEnd: "2026-04-04T00:00:00.000Z",
             junctionHistoricalBackfillWindowStart: "2026-04-04T00:00:00.000Z",
           },
@@ -14145,6 +14201,7 @@ describe("hosted device-sync runtime", () => {
       assert.equal(recovery.retryAt, failedRetryAt);
       assert.equal(recovery.wake.hint?.reason, "manual_reconcile");
       assert.deepEqual(recovery.wake.hint?.jobs, [{
+        attempts: 1,
         availableAt: failedRetryAt,
         dedupeKey: "junction-child-window-cursor",
         kind: "reconcile",
@@ -14221,7 +14278,8 @@ describe("hosted device-sync runtime", () => {
       const [restoredChild] = restoredJobs;
       assert.equal(restoredChild?.dedupeKey, "junction-child-window-cursor");
       assert.equal(restoredChild?.availableAt, failedRetryAt);
-      assert.equal(restoredChild?.maxAttempts, 4);
+      assert.equal(restoredChild?.maxAttempts, 5);
+      assert.equal(getStore(restoredService).getJobById(restoredChild!.id)?.attempts, 1);
       assert.equal(restoredChild?.priority, 50);
       assert.deepEqual(JSON.parse(restoredChild?.payloadJson ?? "{}"), {
         sourceProviderSlug: "garmin",
@@ -14413,7 +14471,7 @@ describe("hosted device-sync runtime", () => {
         {
           junctionHistoricalBackfillEmptyAttempts: 1,
           junctionHistoricalBackfillLastEmptyAt: executedAt,
-          junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+          junctionHistoricalBackfillStatus: "coverage_v4_retrying",
           junctionHistoricalBackfillWindowEnd: "2026-04-03T00:00:00.000Z",
           junctionHistoricalBackfillWindowStart: "2026-04-01T00:00:00.000Z",
         },
@@ -14454,7 +14512,7 @@ describe("hosted device-sync runtime", () => {
         hosted: true,
         junctionHistoricalBackfillEmptyAttempts: 1,
         junctionHistoricalBackfillLastEmptyAt: executedAt,
-        junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+        junctionHistoricalBackfillStatus: "coverage_v4_retrying",
         junctionHistoricalBackfillWindowEnd: "2026-04-03T00:00:00.000Z",
         junctionHistoricalBackfillWindowStart: "2026-04-01T00:00:00.000Z",
       });
@@ -14473,7 +14531,7 @@ describe("hosted device-sync runtime", () => {
         hosted: true,
         junctionHistoricalBackfillEmptyAttempts: 1,
         junctionHistoricalBackfillLastEmptyAt: executedAt,
-        junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+        junctionHistoricalBackfillStatus: "coverage_v4_retrying",
         junctionHistoricalBackfillWindowEnd: "2026-04-03T00:00:00.000Z",
         junctionHistoricalBackfillWindowStart: "2026-04-01T00:00:00.000Z",
       });
@@ -14573,7 +14631,7 @@ describe("hosted device-sync runtime", () => {
           junctionHistoricalBackfillEvidence:
             `e2|${originalWindowStart}|${originalWindowEnd}|garmin:1`,
           junctionHistoricalBackfillLastEmptyAt: "2026-04-04T00:00:00.000Z",
-          junctionHistoricalBackfillStatus: "coverage_v3_exhausted",
+          junctionHistoricalBackfillStatus: "coverage_v4_exhausted",
           junctionHistoricalBackfillWindowEnd: originalWindowEnd,
           junctionHistoricalBackfillWindowStart: originalWindowStart,
         },
@@ -14602,6 +14660,20 @@ describe("hosted device-sync runtime", () => {
           hostedConnectionEpoch: "fresh",
         },
         provider: "junction",
+        // Connect-window history is owed only while a wearable is linked.
+        sources: [{
+          displayName: "Garmin",
+          firstSeenAt: reconnectedAt,
+          lastDataAt: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastSeenAt: reconnectedAt,
+          resourceCount: 1,
+          resourceAvailabilitySummary: { activity: true },
+          sourceInstanceKey: "hosted_garmin_source",
+          sourceProviderSlug: "garmin",
+          status: "connected",
+        }],
       });
 
       await syncHostedDeviceSyncControlPlaneState({
@@ -14663,13 +14735,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [provider]);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "full-metadata-backfill-race",
         provider: "demo",
-        state: begin.state,
       });
       let hostedSnapshot = buildRuntimeSnapshot({
         connectionId,
@@ -14790,13 +14859,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [provider]);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "completed-backfill-race",
         provider: "demo",
-        state: begin.state,
       });
       let hostedSnapshot = buildRuntimeSnapshot({
         connectionId,
@@ -14915,13 +14981,10 @@ describe("hosted device-sync runtime", () => {
     const service = createDeviceSyncServiceForVault(vaultRoot, [provider]);
 
     try {
-      const begin = await service.startConnection({
-        provider: "demo",
-      });
-      const connected = await service.handleOAuthCallback({
+
+      const connected = await seedDeviceConnection(service, {
         code: "newer-backfill-progress",
         provider: "demo",
-        state: begin.state,
       });
       let hostedSnapshot = buildRuntimeSnapshot({
         connectionId,
@@ -15181,7 +15244,7 @@ describe("hosted device-sync runtime", () => {
       assert.ok(localAccountId);
 
       const store = getStore(service);
-      store.markWebhookReceived(localAccountId, "2026-04-06T09:36:00.000Z");
+
       store.markSyncStarted(localAccountId, "2026-04-06T09:37:00.000Z");
       assert.equal(store.markSyncSucceeded(localAccountId, "2026-04-06T09:38:00.000Z"), true);
       store.upsertConnectionSource({
@@ -15491,7 +15554,7 @@ describe("hosted device-sync runtime", () => {
     }
   });
 
-  test("reconciliation sends explicit null observed fences when the hosted baseline has no versioned state yet", async () => {
+  test("reconciliation keeps null connection fences without restoring cleared credentials", async () => {
     const { cleanup, vaultRoot } = await createHostedRuntimeWorkspace(
       "hosted-device-sync-runtime-",
     );
@@ -15554,16 +15617,19 @@ describe("hosted device-sync runtime", () => {
         },
       };
 
-      const seeded = getStore(service).upsertAccount({
-        connectedAt: "2026-04-04T09:00:00.000Z",
-        displayName: "Hosted Demo",
-        externalAccountId: "demo-null-fence",
-        metadata: {
-          hosted: true,
+      const seeded = getStore(service).hydrateHostedAccount({
+        connection: {
+          provider: "demo",
+          externalAccountId: "demo-null-fence",
+          connectedAt: "2026-04-04T09:00:00.000Z",
+          displayName: "Hosted Demo",
+          scopes: ["offline", "read:data"],
+          metadata: {
+            hosted: true,
+          },
+          status: "active",
+          updatedAt: "2026-04-04T09:00:00.000Z",
         },
-        provider: "demo",
-        scopes: ["offline", "read:data"],
-        status: "active",
         tokens: {
           accessToken: "seed-access-token",
           accessTokenEncrypted: "enc:seed-access-token",
@@ -15571,7 +15637,15 @@ describe("hosted device-sync runtime", () => {
           refreshToken: "seed-refresh-token",
           refreshTokenEncrypted: "enc:seed-refresh-token",
         },
+        hostedObservedUpdatedAt: null,
+        hostedObservedTokenVersion: null,
+        localState: {
+          lastErrorCode: null, lastErrorMessage: null, lastSyncCompletedAt: null,
+          lastSyncErrorAt: null, lastSyncStartedAt: null, lastWebhookAt: null,
+          nextReconcileAt: null,
+        },
       });
+      assert.ok(seeded);
 
       const state = await syncHostedDeviceSyncControlPlaneState({
         deviceSyncPort,
@@ -15590,15 +15664,7 @@ describe("hosted device-sync runtime", () => {
       const codec = createSecretCodec(DEVICE_SYNC_SECRET);
       const storedLocalAccount = getStore(service).getAccountById(localAccountId);
       assert.ok(storedLocalAccount);
-      const updated = getStore(service).upsertAccount({
-        connectedAt: storedLocalAccount.connectedAt,
-        displayName: "Local Null Fence",
-        externalAccountId: storedLocalAccount.externalAccountId,
-        metadata: storedLocalAccount.metadata,
-        provider: storedLocalAccount.provider,
-        scopes: storedLocalAccount.scopes,
-        status: storedLocalAccount.status,
-        tokens: {
+      const updated = getStore(service).updateAccountTokens(localAccountId, {
           accessToken: "local-first-access",
           accessTokenEncrypted: codec.encrypt(
             "local-first-access",
@@ -15618,9 +15684,8 @@ describe("hosted device-sync runtime", () => {
               purpose: "device-sync-refresh-token",
             }),
           ),
-        },
-      });
-      assert.ok(updated);
+        });
+      assert.equal(updated, null, "hosted credential removal must block a stale local token write");
 
       await reconcileHostedDeviceSyncControlPlaneState({
         deviceSyncPort,
@@ -15638,19 +15703,8 @@ describe("hosted device-sync runtime", () => {
         localState: {
           lastSyncStartedAt: "2026-04-06T09:40:00.000Z",
         },
-        observedTokenVersion: null,
         observedConnectedAt: "2026-04-04T09:00:00.000Z",
         observedUpdatedAt: null,
-        credential: {
-          kind: "oauth_tokens",
-          tokenBundle: {
-            accessToken: "local-first-access",
-            accessTokenExpiresAt: "2026-04-07T00:00:00.000Z",
-            keyVersion: "local-runtime",
-            refreshToken: "local-first-refresh",
-            tokenVersion: 1,
-          },
-        },
       });
     } finally {
       closeHostedRuntimeDeviceSyncService(service);
@@ -15922,7 +15976,7 @@ describe("hosted device-sync runtime", () => {
       hostedUpdatedAt: initialNow,
       localState: { nextReconcileAt: null },
       metadata: {
-        junctionHistoricalBackfillStatus: "coverage_v3_complete",
+        junctionHistoricalBackfillStatus: "coverage_v4_complete",
         junctionHistoricalBackfillEmptyAttempts: 0,
         junctionHistoricalBackfillLastEmptyAt: null,
         junctionHistoricalBackfillWindowStart: "2026-03-01T00:00:00.000Z",
@@ -16010,7 +16064,6 @@ describe("hosted device-sync runtime", () => {
     const service = createHostedRuntimeDeviceSyncService({
       clock: { now: () => new Date(currentNow) },
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -16288,6 +16341,123 @@ describe("hosted device-sync runtime", () => {
     assert.equal(applied.length, 1);
   });
 
+  test.each(["transport", "retained sparse", "in-flight lease", "legacy hint"])(
+    "preserves retry timing and budget across repeated cold restore: %s",
+    async (scenario) => {
+      const start = "2026-04-04T10:00:00.000Z";
+      const legacy = scenario === "legacy hint";
+      const retained = scenario === "retained sparse";
+      const leased = scenario === "in-flight lease";
+      const providerName = retained ? "junction" : "demo";
+      const connectionId = "hosted_retry_history";
+      const provider = createFakeProvider({ provider: providerName, jobExecutor: {
+        async executeJob() {
+          throw deviceSyncError({ code: "SYNTHETIC_TRANSPORT_FAILURE", httpStatus: 503,
+            message: "Synthetic transport failure.", retryable: true });
+        },
+      } });
+      const port = createSnapshotOnlyDeviceSyncPort(buildRuntimeSnapshot({
+        connectionId, provider: providerName, externalAccountId: "synthetic-retry-history",
+      }));
+      let wake: HostedExecutionDeviceSyncWake = buildDeviceSyncWake({ connectionId, provider: providerName, occurredAt: start,
+        reason: "reconcile_due", hint: { jobs: [{ kind: "resource", dedupeKey: "retry-history",
+          maxAttempts: retained ? 1 : leased ? 8 : 7,
+          payload: retained ? { resource: "caffeine", calendarRefreshDay: "2026-04-03",
+            sourceProviderSlug: "apple_health_kit", resourceCategory: "timeseries",
+            windowStart: "2026-04-03T00:00:00.000Z", windowEnd: start } : {},
+        }] } });
+      const warmWorkspace = await createHostedRuntimeWorkspace("hosted-retry-warm-");
+      const warm = createDeviceSyncServiceForVault(warmWorkspace.vaultRoot, [provider]);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(start));
+      let leaseHandedOff = false;
+      try {
+        const warmState = await syncHostedDeviceSyncControlPlaneState({
+          deviceSyncPort: port, secret: DEVICE_SYNC_SECRET, service: warm, wake,
+        });
+        const warmAccount = warmState.hostedToLocalAccountIds.get(connectionId)!;
+        const warmJob = getStore(warm).listPendingJobsForAccount(warmAccount, 10)[0]!;
+        for (let failure = 1; failure <= 7; failure += 1) {
+          const coldWorkspace = await createHostedRuntimeWorkspace("hosted-retry-cold-");
+          const cold = createDeviceSyncServiceForVault(coldWorkspace.vaultRoot, [provider]);
+          try {
+            const coldState = await syncHostedDeviceSyncControlPlaneState({
+              deviceSyncPort: port, secret: DEVICE_SYNC_SECRET, service: cold, wake,
+            });
+            const coldAccount = coldState.hostedToLocalAccountIds.get(connectionId)!;
+            const coldJob = getStore(cold).listPendingJobsForAccount(coldAccount, 10)[0]!;
+            if (leased && !leaseHandedOff) {
+              // Handoff includes a consumed claim whose lease has not expired.
+              assert.ok(getStore(warm).claimDueJob("synthetic-worker", start, 60_000));
+              assert.ok(getStore(cold).claimDueJob("synthetic-worker", start, 60_000));
+              const recovery = resolveHostedDeviceSyncWakeRecovery({ service: cold, state: coldState, wake });
+              assert.ok(recovery);
+              assert.equal(recovery.retryAt, "2026-04-04T10:01:00.000Z");
+              wake = recovery.wake;
+              leaseHandedOff = true;
+              // Repeat this iteration in a fresh process after the lease expires.
+              vi.setSystemTime(new Date(recovery.retryAt));
+              failure -= 1;
+              continue;
+            }
+            const dueAt = Date.parse(coldJob.availableAt);
+            if (failure > 1) {
+              vi.setSystemTime(new Date(dueAt - 1));
+              assert.equal(await cold.runWorkerOnce(coldAccount), null);
+              assert.equal(await warm.runWorkerOnce(warmAccount), null);
+            }
+            vi.setSystemTime(new Date(Math.max(Date.now(), dueAt,
+              legacy ? Date.parse(getStore(warm).getJobById(warmJob.id)!.availableAt) : 0)));
+            const failedAt = Date.now();
+            assert.ok(await warm.runWorkerOnce(warmAccount));
+            assert.ok(await cold.runWorkerOnce(coldAccount));
+            const warmFailed = getStore(warm).getJobById(warmJob.id)!;
+            const coldFailed = getStore(cold).getJobById(coldJob.id)!;
+            assert.equal(coldFailed.attempts, legacy ? 1 : warmFailed.attempts);
+            assert.equal(coldFailed.maxAttempts - coldFailed.attempts,
+              warmFailed.maxAttempts - warmFailed.attempts);
+            assert.equal(coldFailed.status, warmFailed.status);
+            if (failure === 7 && !retained) {
+              assert.equal(coldFailed.status, "dead");
+              assert.equal(resolveHostedDeviceSyncWakeRecovery({ service: cold, state: coldState, wake }), null);
+              break;
+            }
+            assert.equal(coldFailed.status, "queued");
+            if (!legacy) assert.equal(coldFailed.availableAt, warmFailed.availableAt);
+            const delays = [15_000, 60_000, 300_000, 1_800_000, 7_200_000, 7_200_000, 7_200_000];
+            assert.equal(Date.parse(coldFailed.availableAt) - failedAt,
+              delays[legacy ? 0 : Math.min(failure - 1 + (leased ? 1 : 0), delays.length - 1)]);
+            const recovery = resolveHostedDeviceSyncWakeRecovery({ service: cold, state: coldState, wake });
+            assert.ok(recovery);
+            // Persist and parse the actual journal, including its retained-wake reader.
+            await updateHostedSystemMailboxState(coldWorkspace.vaultRoot, () => ({ pending: [{
+              attemptCount: failure, itemId: "synthetic-retry-mailbox", lastAttemptAt: start,
+              lastErrorCode: null, lastErrorMessage: null, mailboxDedupeKey: "synthetic-retry-mailbox",
+              mailboxLaneSeq: "1", nextAttemptAt: recovery.retryAt, occurredAt: start,
+              postCheckpointRecord: null, preferenceCausalSeq: null, requestId: null,
+              routeAction: "run-device-sync-wake", status: "pending", wake: recovery.wake,
+            }] }));
+            const pending = (await readHostedSystemMailboxState(coldWorkspace.vaultRoot)).pending[0]!;
+            assert.equal(pending.wake.kind, "device-sync.wake");
+            if (pending.wake.kind !== "device-sync.wake") throw new Error("Expected device wake.");
+            wake = pending.wake;
+            if (legacy) {
+              // A pre-change reader rebuilds known fields, dropping attempts only.
+              wake = { ...wake, hint: { ...wake.hint, jobs: wake.hint?.jobs?.map(({ attempts: _attempts, ...job }) => job) } };
+            }
+          } finally {
+            closeHostedRuntimeDeviceSyncService(cold);
+            await coldWorkspace.cleanup();
+          }
+        }
+      } finally {
+        closeHostedRuntimeDeviceSyncService(warm);
+        await warmWorkspace.cleanup();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   test("job lineage joins one failed logical job to its retry after hosted cold handoff", async () => {
     const connectionId = "hosted_conn_lineage";
     const occurredAt = "2026-04-04T10:00:00.000Z";
@@ -16402,8 +16572,8 @@ describe("hosted device-sync runtime", () => {
       const restoredAccountId = secondState.hostedToLocalAccountIds.get(connectionId);
       assert.ok(restoredAccountId);
       assert.equal(await second.drainWorker(10, restoredAccountId), 2);
-      // Restored rows restart their local counter, so attempts cannot prove a retry.
-      assert.deepEqual(second.listJobTimingDiagnostics().map((timing) => timing.attempts), [1, 1]);
+      // Consumed attempts survive the cold handoff as well as logical lineage.
+      assert.deepEqual(second.listJobTimingDiagnostics().map((timing) => timing.attempts), [2, 2]);
       const secondPass = buildHostedDeviceSyncPassLineageDiagnostics({
         hostedConnectionIds: secondState.localToHostedAccountIds,
         jobTimingDiagnostics: second.listJobTimingDiagnostics(),
@@ -16484,7 +16654,7 @@ describe("hosted device-sync runtime", () => {
     const [first, replay, retained, hourly] = workspaces;
     assert.ok(first && replay && retained && hourly);
     let metadata: Record<string, unknown> = {
-      junctionHistoricalBackfillStatus: "coverage_v3_complete",
+      junctionHistoricalBackfillStatus: "coverage_v4_complete",
       junctionHistoricalBackfillWindowStart: "2026-03-01T00:00:00.000Z",
       junctionHistoricalBackfillWindowEnd: connectedAt,
     };
@@ -16701,7 +16871,7 @@ describe("hosted device-sync runtime", () => {
       hostedUpdatedAt: now,
       localState: { nextReconcileAt: null },
       metadata: {
-        junctionHistoricalBackfillStatus: "coverage_v3_complete",
+        junctionHistoricalBackfillStatus: "coverage_v4_complete",
         junctionHistoricalBackfillEmptyAttempts: 0,
         junctionHistoricalBackfillLastEmptyAt: null,
         junctionHistoricalBackfillWindowStart: "2026-03-01T00:00:00.000Z",
@@ -16772,7 +16942,6 @@ describe("hosted device-sync runtime", () => {
     const buildService = (vaultRoot: string) => createHostedRuntimeDeviceSyncService({
       clock: { now: () => new Date(now) },
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -16930,7 +17099,6 @@ describe("hosted device-sync runtime", () => {
     const importerInputs: unknown[] = [];
     const service = createHostedRuntimeDeviceSyncService({
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
       },
@@ -16995,7 +17163,7 @@ describe("hosted device-sync runtime", () => {
     });
     assert.ok(sourceInstanceKey);
     const metadata = {
-      junctionHistoricalBackfillStatus: "coverage_v3_complete",
+      junctionHistoricalBackfillStatus: "coverage_v4_complete",
       junctionHistoricalBackfillEmptyAttempts: 0,
       junctionHistoricalBackfillLastEmptyAt: null,
       junctionHistoricalBackfillWindowStart: "2026-03-31T00:00:00.000Z",
@@ -17152,7 +17320,6 @@ describe("hosted device-sync runtime", () => {
       deviceSyncPort: createSnapshotOnlyDeviceSyncPort(snapshot),
       secret: DEVICE_SYNC_SECRET,
       config: {
-        publicBaseUrl: "https://sync.example.test/device-sync",
         shouldYieldJobExecution: () => shouldYield,
         stateDatabasePath: path.join(vaultRoot, ".runtime", "device-syncd.sqlite"),
         vaultRoot,
@@ -17182,7 +17349,7 @@ describe("hosted device-sync runtime", () => {
       assert.equal(stressRequestCount, 0);
       // Reach the ordinary stress resource through the queued day cursors.
       for (let step = 0; step < 10; step += 1) {
-        const queued = readJobsForAccount(service, localAccountId).find((job) =>
+        const queued: (typeof scheduledJobs)[number] | undefined = readJobsForAccount(service, localAccountId).find((job) =>
           job.kind === "reconcile" && job.status === "queued"
         );
         assert.ok(queued);

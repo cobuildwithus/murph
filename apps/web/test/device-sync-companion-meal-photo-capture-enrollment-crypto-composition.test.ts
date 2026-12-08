@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -181,17 +182,15 @@ async function createCompositionHarness(): Promise<{
   state: CompositionState;
 }> {
   const signer = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
-  const automation = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  if (!("privateKey" in signer)) throw new Error("Expected a key pair.");
+  const automation = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in automation)) throw new Error("Expected a key pair.");
   configureHostedCryptoEnv({
-    automationPublicJwk: await crypto.subtle.exportKey(
+    automationPublicJwk: await webcrypto.subtle.exportKey(
       "jwk",
       automation.publicKey,
     ),
@@ -409,12 +408,13 @@ async function createSignedControlRoot(input: {
   };
   const signingPayload = buildHostedDomainRootEnvelopeSigningPayload(body);
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(signingPayload),
   );
   signingPayload.fill(0);
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

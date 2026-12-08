@@ -32,23 +32,45 @@ function job(attemptId = "attempt-a", generation = "1"): HostedExecutionWorkspac
   }, runtime: buildHostedRunnerJobRuntimeConfig({ forwardedEnv: {}, runnerSecrets: {} }) };
 }
 
-describe.each([false, true])("native supervised invocation with launch preparation %s", (prepareAtLaunch) => {
+describe("native supervised invocation", () => {
   function payload(attemptId = "attempt-a", generation = "1") {
-    return { userId, job: job(attemptId, generation), ...(prepareAtLaunch ? {
-      launch: { providerEgressTokenHash: "a".repeat(64), platformAiUsageAllowed: true },
-    } : {}) };
+    return { userId, job: job(attemptId, generation),
+      launch: { providerEgressTokenHash: "a".repeat(64), platformAiUsageAllowed: true } };
   }
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(commandHostedRuntimeOwner).mockResolvedValue({ cutover: "postgres", status: prepareAtLaunch ? "updated" : "authorized", owner: {
+    vi.mocked(commandHostedRuntimeOwner).mockResolvedValue({ cutover: "postgres", status: "updated", owner: {
       userId, attemptId: "attempt-a", generation: "1", phase: "active", workspaceVersion: "0", processingMode: "default",
       allocationId: "standby-claim-11111111-1111-4111-8111-111111111111", runnerContainerName: target,
       platformAiUsageAllowed: true, startedAt: null, acceptedAt: null, completedAt: null,
       failureCount: 0, lastErrorCode: null,
     } });
-    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValue(false);
+    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValue({ completed: false });
   });
 
+  it('counts seven media forwards in memory and scopes the allowance to the current invocation', async () => {
+    const { create, sql } = harness();
+    const receipts = new RunnerInvocationReceiptStore(sql);
+    receipts.register({ attemptId: 'attempt-a', generation: '1' });
+    receipts.restoreProviderContext({ attemptId: 'attempt-a', generation: '1' }, { workspaceVersion: '0', platformAiUsageAllowed: false });
+    const container = create();
+    const identity = { userId, attemptId: 'attempt-a', generation: '1' };
+    expect(await container.consumeRecapMediaRequest(identity)).toBe(false);
+    await container.setRecapMediaScope({ ...identity, attemptId: 'stale', eventId: 'game-recap:synthetic' });
+    expect((await container.readProviderAuthority())?.recapMediaScoped).toBe(false);
+    await container.setRecapMediaScope({ ...identity, eventId: 'game-recap:synthetic' });
+    expect((await container.readProviderAuthority())?.recapMediaScoped).toBe(true);
+    const results = await Promise.all(Array.from({ length: 9 }, () => container.consumeRecapMediaRequest(identity)));
+    // Four scenes and three takes of the song.
+    expect(results.filter(Boolean)).toHaveLength(7);
+    await container.setRecapMediaScope({ ...identity, eventId: 'game-recap:synthetic' });
+    expect(await container.consumeRecapMediaRequest(identity)).toBe(false);
+    await container.setRecapMediaScope({ ...identity, eventId: null });
+    expect((await container.readProviderAuthority())?.recapMediaScoped).toBe(false);
+    await container.setRecapMediaScope({ ...identity, eventId: 'game-recap:next-synthetic' });
+    expect(await container.consumeRecapMediaRequest(identity)).toBe(true);
+    expect((await create().readProviderAuthority())?.recapMediaScoped).toBe(false);
+  });
   it("reads admitted provider authority after restart without Web and revokes it at native retirement/completion", async () => {
     const { create, pending, binding } = harness();
     const container = create();
@@ -103,7 +125,7 @@ describe.each([false, true])("native supervised invocation with launch preparati
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(commandHostedRuntimeOwner).toHaveBeenCalledTimes(1);
     expect(commandHostedRuntimeOwner).toHaveBeenCalledWith(expect.objectContaining({
-      command: expect.objectContaining({ operation: prepareAtLaunch ? "prepare_launch" : "authorize_effect",
+      command: expect.objectContaining({ operation: "prepare_launch",
         attemptId: "attempt-a", generation: "1", runnerContainerName: target }),
     }));
     const recovered = create();

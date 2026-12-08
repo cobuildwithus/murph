@@ -16,15 +16,11 @@ import {
   buildCloudflareHostedControlTelegramUsageLimitNoticePath,
   buildCloudflareHostedControlUserDataDeletionPath,
   buildCloudflareHostedControlUserStatusPath,
-  buildCloudflareHostedControlVoiceControlPath,
   matchCloudflareHostedControlUserRoutePath,
 } from "../src/routes.ts";
 
 describe("cloudflare hosted control routes", () => {
   it("builds the narrowed internal routes with encoded identifiers", () => {
-    expect(buildCloudflareHostedControlVoiceControlPath("user/a b")).toBe("/internal/users/user%2Fa%20b/runtime/voice");
-    expect(matchCloudflareHostedControlUserRoutePath("voiceControl",
-      buildCloudflareHostedControlVoiceControlPath("user/a b"))).toEqual({ userId: "user%2Fa%20b" });
     expect(buildCloudflareHostedControlBrowserVaultSessionPath("user/a b")).toBe(
       "/internal/users/user%2Fa%20b/browser-vault/session",
     );
@@ -54,9 +50,14 @@ describe("cloudflare hosted control routes", () => {
       ["gameImageStage", "game-images/stage"],
       ["gameImageDelivery", "game-images/delivery"],
       ["gameImageStat", "game-images/stat"],
+      ["gameImagePurge", "game-images/purge"],
       ["gameMediaRead", "game-media/read"],
       ["gameMediaStage", "game-media/stage"],
       ["gameMediaStat", "game-media/stat"],
+      ["recapMediaStage", "recap-media/stage"],
+      ["recapMediaRead", "recap-media/read"],
+      ["progressPicStage", "progress-pics/stage"],
+      ["progressPicRead", "progress-pics/read"],
     ] as const) {
       const built = buildCloudflareHostedControlGameMediaPath(routeName, "user/a b");
       expect(built).toBe(`/internal/users/user%2Fa%20b/${suffix}`);
@@ -144,11 +145,20 @@ describe("cloudflare hosted control routes", () => {
       matchCloudflareHostedControlUserRoutePath("status", "/internal/users//status"),
     ).toBeNull();
     expect(CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS).toEqual({
+      progressPicStage: { method: "POST", suffix: "progress-pics/stage" },
+      progressPicRead: { method: "GET", suffix: "progress-pics/read" },
+      recapMediaStage: { method: "POST", suffix: "recap-media/stage" },
+      recapMediaRead: { method: "GET", suffix: "recap-media/read" },
       browserVaultSession: { method: "POST", suffix: "browser-vault/session" },
+      clinicalBatchBegin: { method: "POST", suffix: "clinical-batches/begin" },
+      clinicalBatchDelete: { method: "DELETE", suffix: "clinical-batches/delete" },
+      clinicalBatchRead: { method: "GET", suffix: "clinical-batches/read" },
+      clinicalBatchStage: { method: "POST", suffix: "clinical-batches/stage" },
       gameMediaDelete: { method: "DELETE", suffix: "game-media/delete" },
       gameImageStage: { method: "POST", suffix: "game-images/stage" },
       gameImageDelivery: { method: "GET", suffix: "game-images/delivery" },
       gameImageStat: { method: "GET", suffix: "game-images/stat" },
+      gameImagePurge: { method: "DELETE", suffix: "game-images/purge" },
       gameMediaRead: { method: "GET", suffix: "game-media/read" },
       gameMediaStage: { method: "POST", suffix: "game-media/stage" },
       gameMediaStat: { method: "GET", suffix: "game-media/stat" },
@@ -156,7 +166,6 @@ describe("cloudflare hosted control routes", () => {
       mealThumbnailDelivery: { method: "POST", suffix: "meal-photos/thumbnails" },
       mealPhotoStage: { method: "POST", suffix: "meal-photos/stage" },
       runtimeEnsureProcessing: { method: "POST", suffix: "runtime/ensure-processing" },
-      voiceControl: { method: "POST", suffix: "runtime/voice" },
       runtimeResourcePurge: { method: "POST", suffix: "runtime/resource-purge" },
       runtimeHealthDataConsentReconcile: {
         method: "POST",
@@ -205,14 +214,17 @@ describe("cloudflare hosted control routes", () => {
     ).rejects.toThrow();
     await expect(import("@murphai/cloudflare-hosted-control/client")).resolves.toMatchObject({
       createCloudflareHostedControlClient: expect.any(Function),
+      CloudflareHostedControlMalformedResponseError: expect.any(Function),
     });
     expect(Object.keys(routesModule).sort()).toEqual([
       "CLOUDFLARE_HOSTED_CONTROL_BROWSER_VAULT_REPLICA_NOT_FOUND_CODE",
       "CLOUDFLARE_HOSTED_CONTROL_GAME_MEDIA_ID_HEADER",
+      "CLOUDFLARE_HOSTED_CONTROL_IMAGE_SHA256_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_CAPTURE_ID_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_KEY_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_SHA256_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS",
+      "buildCloudflareClinicalBatchPath",
       "buildCloudflareHostedControlBrowserVaultSessionPath",
       "buildCloudflareHostedControlGameMediaPath",
       "buildCloudflareHostedControlMealPhotoDeletePath",
@@ -224,7 +236,7 @@ describe("cloudflare hosted control routes", () => {
       "buildCloudflareHostedControlTelegramUsageLimitNoticePath",
       "buildCloudflareHostedControlUserDataDeletionPath",
       "buildCloudflareHostedControlUserStatusPath",
-      "buildCloudflareHostedControlVoiceControlPath",
+      "isExclusiveImageId",
       "matchCloudflareHostedControlUserRoutePath",
     ]);
     expect(routesModule).toMatchObject({

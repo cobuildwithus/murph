@@ -22,8 +22,12 @@ export async function commandHostedRuntimeOwner(input: {
     timeoutMs: input.timeoutMs ?? environment.webControlTimeoutMs,
   });
   if (!response.ok) throw new Error(`Hosted runtime owner returned HTTP ${response.status}.`);
+  const maxBytes = input.command.operation === "claim"
+    && (input.command.includeWorkspace === true || input.command.includeRuntimeCryptoContext === true)
+    ? 1024 * 1024
+    : 64 * 1024;
   const result = parseHostedRuntimeOwnerResponse(JSON.parse(await readHostedWebControlPlaneResponseText({
-    response, description: "Hosted runtime owner", maxBytes: 64 * 1024,
+    response, description: "Hosted runtime owner", maxBytes,
     signal: null, timeoutMs: input.timeoutMs ?? environment.webControlTimeoutMs,
   })));
   if (result.owner && result.owner.userId !== input.userId) {

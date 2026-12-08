@@ -41,7 +41,6 @@ import {
   prepareHostedMemberStripeBillingWrite,
   suspendHostedMemberForBillingReversalTx,
   terminalizeHostedFamilySponsoredDirectBillingTx,
-  writeHostedMemberStripeBillingRefIfFreshTx,
   writeHostedMemberStripeBillingTx,
 } from "@/src/lib/hosted-onboarding/stripe-billing-policy";
 
@@ -1273,56 +1272,6 @@ describe("hosted onboarding stripe billing policy", () => {
       tx: {},
     });
   });
-
-  it("persists Stripe freshness markers for ref-only checkout bindings", async () => {
-    const tx = {
-      __tag: "tx",
-    };
-
-    mocks.readHostedMemberBillingSnapshot.mockResolvedValueOnce(makeMemberSnapshot({
-      billingRef: {
-        memberId: "member_123",
-        stripeCustomerId: "cus_existing",
-        stripeSubscriptionId: "sub_existing",
-      },
-    })).mockResolvedValueOnce(makeMemberSnapshot({
-      billingRef: {
-        lastStripeEventCreatedAt: new Date("2026-04-12T00:00:00.000Z"),
-        memberId: "member_123",
-        stripeCustomerId: "cus_checkout",
-        stripeSubscriptionId: "sub_checkout",
-      },
-    }));
-
-    await expect(
-      writeHostedMemberStripeBillingRefIfFreshTx({
-        dispatchContext: {
-          eventCreatedAt: new Date("2026-04-12T00:00:00.000Z"),
-          sourceEventId: "evt_checkout",
-        },
-        memberId: "member_123",
-        stripeCustomerId: "cus_checkout",
-        stripeSubscriptionId: "sub_checkout",
-        tx: tx as never,
-      }),
-    ).resolves.toEqual(makeMemberSnapshot({
-      billingRef: {
-        lastStripeEventCreatedAt: new Date("2026-04-12T00:00:00.000Z"),
-        memberId: "member_123",
-        stripeCustomerId: "cus_checkout",
-        stripeSubscriptionId: "sub_checkout",
-      },
-    }));
-
-    expect(mocks.writeHostedMemberStripeBillingRef).toHaveBeenCalledWith({
-      memberId: "member_123",
-      stripeCustomerId: "cus_checkout",
-      stripeEventCreatedAt: new Date("2026-04-12T00:00:00.000Z"),
-      stripeSubscriptionId: "sub_checkout",
-      tx,
-    });
-  });
-
 });
 
 function makeMemberSnapshot(overrides?: {

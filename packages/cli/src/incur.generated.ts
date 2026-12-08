@@ -25,8 +25,8 @@ declare module 'incur' {
       'automation save': { args: { title: string }; options: { requestId?: string; id?: string; activeUntil?: string | string; clearActiveUntil?: boolean; slug?: string; status?: "active" | "paused" | "archived"; summary?: string; tag?: string[]; tags?: string[]; supportSeriesId?: string; supportKind?: "reminder" | "check_in" | "review" | "weekly_digest"; plannedOccurrenceOffsetMs?: number; contextReference?: string[]; continuityPolicy?: "fresh" | "preserve"; triggerKind?: "at" | "every" | "cron" | "dailyLocal" | "deviceActivity"; triggerAt?: string; triggerEveryMs?: number; triggerCron?: string; triggerLocalTime?: string; triggerTimeZone?: string; deviceSource?: "whoop" | "whoop_v2" | "garmin" | "oura" | "fitbit"; activityKind?: string; scheduleKind?: "at" | "every" | "cron" | "dailyLocal"; scheduleAt?: string; scheduleEveryMs?: number; scheduleCron?: string; scheduleLocalTime?: string; scheduleTimeZone?: string; channel?: string; deliveryTarget?: string; identityId?: string; participantId?: string; threadId?: string; assistantTargetOverrideModel?: string; assistantTargetOverrideModelProvider?: string; assistantTargetOverrideReasoningEffort?: "low" | "medium" | "high" | "xhigh"; instructions: string } }
       'automation scaffold': { args: {}; options: { requestId?: string } }
       'automation set-status': { args: { lookup: string }; options: { requestId?: string; status: "active" | "paused" | "archived" } }
-      'automation show': { args: { lookup: string }; options: { requestId?: string } }
-      'batch': { args: {}; options: { requestId?: string; command: string[]; compact: boolean; stopOnError: boolean } }
+      'automation show': { args: { lookup: string }; options: { requestId?: string; raw?: boolean } }
+      'batch': { args: {}; options: { requestId?: string; command: string[]; compact: boolean; includeStdout: boolean; stopOnError: boolean } }
       'blood-test import-json': { args: {}; options: { requestId?: string; input: string } }
       'blood-test list': { args: {}; options: { requestId?: string; status?: string; from?: string; to?: string; text?: string; limit: number } }
       'blood-test payload-schema': { args: {}; options: {} }
@@ -58,9 +58,11 @@ declare module 'incur' {
       'device connect': { args: { provider: string }; options: { requestId?: string; baseUrl?: string; returnTo?: string; open?: boolean } }
       'device provider list': { args: {}; options: { requestId?: string; baseUrl?: string } }
       'diagnostic-test import-json': { args: {}; options: { requestId?: string; input: string } }
+      'diagnostic-test list': { args: {}; options: { requestId?: string; from?: string; to?: string; text?: string; limit: number } }
       'diagnostic-test payload-schema': { args: {}; options: {} }
       'diagnostic-test save': { args: { testName: string }; options: { requestId?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; timeZone?: string; resultStatus?: "pending" | "normal" | "abnormal" | "mixed" | "unknown"; summary?: string; testCategory?: string; specimenType?: string; labName?: string; reportedAt?: string | string } }
       'diagnostic-test scaffold': { args: {}; options: { requestId?: string } }
+      'diagnostic-test show': { args: { id: string }; options: { requestId?: string } }
       'document delete': { args: { id: string }; options: { requestId?: string } }
       'document edit': { args: { id: string }; options: { requestId?: string; title?: string; note?: string; occurredAt?: string | string | string; timeZone?: string; dayKey?: string; tag?: string[]; clearTitle?: boolean; clearNote?: boolean; clearTimeZone?: boolean; clearDayKey?: boolean; clearTags?: boolean; dayKeyPolicy?: "keep" | "recompute" } }
       'document import': { args: { file: string }; options: { requestId?: string; title?: string; occurredAt?: string | string | string; note?: string; source?: "manual" | "import" | "device" | "derived"; reuseExact: boolean } }
@@ -80,15 +82,15 @@ declare module 'incur' {
       'event import-json': { args: {}; options: { requestId?: string; input: string } }
       'event import-jsonl': { args: {}; options: { requestId?: string; input: string; apply: boolean; sourceRawRefOnce?: string } }
       'event list': { args: {}; options: { requestId?: string; kind?: "adverse_effect" | "body_measurement" | "clinical_assertion" | "document" | "encounter" | "exposure" | "meal" | "measurement" | "symptom" | "note" | "observation" | "experiment_event" | "experiment_context" | "immunization" | "medication_intake" | "procedure" | "supplement_intake" | "test" | "activity_session" | "sleep_session" | "intervention_session"; from?: string; to?: string; tag?: string[]; experiment?: string; limit: number } }
-      'event medication-intake add': { args: {}; options: { requestId?: string; medicationName: string; dose: number; unit: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
+      'event medication-intake add': { args: {}; options: { requestId?: string; medicationName: string; dose?: number; unit?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
       'event note add': { args: {}; options: { requestId?: string; icon?: "note" | "bath" | "shower" | "headache" | "fatigue" | "muscle-soreness" | "abdominal-pain" | "nausea" | "congestion" | "activity" | "walking" | "running" | "cycling" | "swimming" | "rowing" | "strength" | "mobility" | "mind-body" | "racket-sports" | "ball-sports" | "combat-sports" | "winter-sports" | "water-sports" | "outdoor-sports" | "golf" | "dance" | "housework" | "yardwork" | "parenting" | "dog-walking" | "travel" | "commute" | "meal" | "medication" | "alcohol" | "recovery" | "wellness" | "sleep" | "caffeine" | "hydration" | "sauna" | "cold-plunge" | "sunlight" | "red-light" | "smoking" | "temperature" | "work" | "screens" | "noise"; timing?: "timed" | "all_day" | "morning" | "afternoon" | "evening" | "night" | "unknown"; note: string; noteType?: string; timeZone?: string; planEndsAt?: string | string; planStatus?: "planned" | "tentative" | "canceled"; planVerifiedAt?: string | string; planCategory?: string; planAccountId?: string; planSourceId?: string; relatedId?: string[]; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; tag?: string[] } }
       'event observation add': { args: {}; options: { requestId?: string; metric: string; value: number; unit: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
       'event payload-schema': { args: {}; options: { for: "import-jsonl"; kind: "symptom" | "note" | "observation" | "clinical_assertion" | "exposure" | "measurement" | "test" | "medication_intake" | "supplement_intake" | "activity_session" | "body_measurement" | "sleep_session" | "intervention_session" | "experiment_context" } }
       'event procedure add': { args: {}; options: { requestId?: string; procedure: string; status?: "ordered" | "planned" | "completed" | "cancelled"; occurredAt: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
       'event scaffold': { args: {}; options: { requestId?: string; kind: "symptom" | "note" | "observation" | "measurement" | "medication_intake" | "supplement_intake" | "activity_session" | "body_measurement" | "sleep_session" | "intervention_session" | "experiment_context" } }
       'event show': { args: { id: string }; options: { requestId?: string } }
-      'event supplement-intake add': { args: {}; options: { requestId?: string; supplementName: string; dose: number; unit: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
-      'event symptom add': { args: {}; options: { requestId?: string; symptom: string; severity: number; bodyRegion?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
+      'event supplement-intake add': { args: {}; options: { requestId?: string; supplementName: string; dose?: number; unit?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
+      'event symptom add': { args: {}; options: { requestId?: string; symptom: string; severity?: number; bodyRegion?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; tag?: string[] } }
       'exercise facets': { args: {}; options: {} }
       'exercise list': { args: {}; options: { query?: string; kind?: ("exercise" | "stretch" | "mobility" | "breathing")[]; environment?: ("at_home" | "gym")[]; category?: string[]; target?: string[]; level?: ("beginner" | "intermediate" | "advanced")[]; equipment?: string[]; position?: string[]; modality?: string[]; commonness?: ("very_common" | "common" | "variant")[]; limit: number } }
       'exercise show': { args: { lookup: string }; options: {} }
@@ -107,6 +109,7 @@ declare module 'incur' {
       'experiment show': { args: { id: string }; options: { requestId?: string } }
       'experiment start': { args: { slug: string }; options: { requestId?: string; title?: string; hypothesis?: string; startedOn?: string; status?: "planned" | "active" | "paused" | "completed" | "abandoned"; body?: string; baselineStart?: string; baselineEnd?: string; baselineDays?: number; interventionStart?: string; interventionEnd?: string; interventionDays?: number; modality?: string; scheduleKind?: "dailyLocal" | "cron"; scheduleCron?: string; scheduleLocalTime?: string; scheduleTimeZone?: string; dose?: string; sessionsPerWeek?: number; targetSessions?: number; minimumUsefulSessions?: number; sessionField?: string[]; confounderField?: string[]; stopCondition?: string[]; primaryBiomarkerKey?: string; primaryOutcomeKey?: string; primaryOutcomeKind?: "metric" | "structured_review"; primaryOutcomeLabel?: string; primaryOutcomeSessionField?: string; primaryOutcomeUnit?: string; primaryOutcomeSourceMetricKey?: string; comparisonStatistic?: "latest" | "count" | "mean" | "median" | "min" | "max" | "sum"; secondaryBiomarkerKey?: string[]; desiredDirection?: "increase" | "decrease" | "stabilize"; expectedDirection?: string[]; analysisAnchor?: string[]; plannedMeasurement?: string[]; analysisNote?: string[]; onboardingCompletedAt?: string | string; setupAnswer?: string[]; safetyCautionLevel?: "low" | "moderate" | "high" | "unknown"; safetyDisposition?: "continue_with_caution" | "clinician_guidance_before_unsupervised_start" | "do_not_start_unsupervised" | "do_not_start_unsupervised_explicit_clinician_clearance_required"; positiveQuestionId?: string[]; safetyNote?: string[]; contextNote?: string[]; reminderPolicy?: string; reminderOptionId?: string; remindersEnabled?: boolean; checkInCadence?: "none" | "daily" | "every_3_days" | "weekly"; notificationStyle?: "skip_by_default" | "send_scheduled_summary"; missedLogFollowup?: "never" | "opt_in_only" | "default_on"; weeklyDigestEnabled?: boolean; dryRun?: boolean } }
       'experiment stop': { args: { id: string }; options: { requestId?: string; occurredAt?: string; note?: string } }
+      'export medical-summary': { args: {}; options: { requestId?: string } }
       'export pack create': { args: {}; options: { requestId?: string; from: string; to: string; experiment?: string; out?: string } }
       'export pack list': { args: {}; options: { requestId?: string; from?: string; to?: string; experiment?: string; limit: number } }
       'export pack materialize': { args: { id: string }; options: { requestId?: string; out?: string } }
@@ -182,7 +185,7 @@ declare module 'incur' {
       'meal import-json': { args: {}; options: { requestId?: string; input: string; name?: string; withDailyTotals?: boolean; photo?: string; audio?: string; note?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; ingredient?: string[]; nutritionCalories?: number; nutritionProteinGrams?: number; nutritionCarbsGrams?: number; nutritionFatGrams?: number; nutritionFiberGrams?: number; nutritionSource?: "user" | "label" | "database" | "inherited" | "estimated"; nutritionConfidence?: "low" | "medium" | "high"; nutritionSourceDetail?: string } }
       'meal list': { args: {}; options: { requestId?: string; from?: string; to?: string; limit: number } }
       'meal manifest': { args: { id: string }; options: { requestId?: string } }
-      'meal nutrients': { args: {}; options: { requestId?: string; from?: string; to?: string } }
+      'meal nutrients': { args: {}; options: { requestId?: string; from?: string; to?: string; includeEmpty: boolean } }
       'meal remove-photo': { args: { id: string }; options: { requestId?: string } }
       'meal show': { args: { id: string }; options: { requestId?: string } }
       'meal totals': { args: {}; options: { requestId?: string; resolveGoals?: boolean; from?: string; to?: string } }
@@ -193,12 +196,12 @@ declare module 'incur' {
       'measurement manifest': { args: { id: string }; options: { requestId?: string } }
       'measurement show': { args: { id: string }; options: { requestId?: string } }
       'medication history add': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; stoppedOn?: string; schedule?: string; substance?: string; dose?: number; unit?: string; group?: string; note?: string; relatedGoalId?: string[]; relatedConditionId?: string[]; relatedRegimenId?: string[]; startedOn: string } }
-      'memory forget': { args: { memoryId: string }; options: { compact?: boolean } }
+      'memory forget': { args: { memoryId: string }; options: { compact?: boolean; full?: boolean } }
       'memory set-demographics': { args: {}; options: { compact?: boolean; birthYear?: number; age?: number; asOf?: string; biologicalSex?: "female" | "male"; clearBirth?: boolean; clearSex?: boolean } }
-      'memory set-name': { args: { displayName: string }; options: { compact?: boolean } }
-      'memory show': { args: { memoryId?: string }; options: { recordOnly?: boolean; compact?: boolean } }
-      'memory update': { args: { memoryId: string; text: string }; options: { compact?: boolean; section?: "Identity" | "Preferences" | "Instructions" | "Context" } }
-      'memory upsert': { args: { text: string }; options: { compact?: boolean; section: "Identity" | "Preferences" | "Instructions" | "Context" } }
+      'memory set-name': { args: { displayName: string }; options: { compact?: boolean; full?: boolean } }
+      'memory show': { args: { memoryId?: string }; options: { recordOnly?: boolean; compact?: boolean; full?: boolean } }
+      'memory update': { args: { memoryId: string; text: string }; options: { compact?: boolean; full?: boolean; section?: "Identity" | "Preferences" | "Instructions" | "Context" } }
+      'memory upsert': { args: { text: string }; options: { compact?: boolean; full?: boolean; section: "Identity" | "Preferences" | "Instructions" | "Context" } }
       'profile set': { args: {}; options: { requestId?: string; bloodType: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; note?: string; rawRef?: string[] } }
       'profile show': { args: {}; options: { requestId?: string } }
       'protocol import-json': { args: {}; options: { requestId?: string; input: string } }
@@ -220,8 +223,9 @@ declare module 'incur' {
       'recipe save': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; status?: "draft" | "saved" | "archived"; summary?: string; cuisine?: string; dishType?: string; source?: string; servings?: number; prepTimeMinutes?: number; cookTimeMinutes?: number; totalTimeMinutes?: number; tag?: string[]; ingredient?: string[]; step?: string[]; relatedGoalId?: string[]; relatedConditionId?: string[]; link?: string[] } }
       'recipe scaffold': { args: {}; options: { requestId?: string } }
       'recipe show': { args: { id: string }; options: { requestId?: string } }
+      'regimen delete': { args: { regimenId: string }; options: { requestId?: string } }
       'regimen import-json': { args: {}; options: { requestId?: string; input: string } }
-      'regimen list': { args: {}; options: { requestId?: string; status?: "active" | "paused" | "completed" | "stopped"; limit: number } }
+      'regimen list': { args: {}; options: { requestId?: string; kind?: "medication" | "supplement" | "therapy" | "habit"; status?: "active" | "paused" | "completed" | "stopped"; limit: number } }
       'regimen save': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; kind: "medication" | "supplement" | "therapy" | "habit"; status?: "active" | "paused" | "completed" | "stopped"; startedOn?: string; stoppedOn?: string; schedule?: string; brand?: string; manufacturer?: string; servingSize?: string; note?: string; substance?: string; dose?: number; unit?: string; ingredientCompound?: string; ingredientLabel?: string; ingredientAmount?: number; ingredientUnit?: string; ingredientNote?: string; ingredientActive?: boolean; group?: string; relatedGoalId?: string[]; relatedConditionId?: string[]; relatedRegimenId?: string[] } }
       'regimen scaffold': { args: {}; options: { requestId?: string } }
       'regimen show': { args: { id: string }; options: { requestId?: string } }
@@ -231,9 +235,9 @@ declare module 'incur' {
       'samples add': { args: {}; options: { requestId?: string; stream: "heart_rate" | "spo2" | "hrv" | "steps" | "sleep_stage" | "respiratory_rate" | "temperature" | "glucose"; unit: string; recordedAt: string | string; value?: number; source?: "device" | "import" | "manual" | "derived"; quality?: "raw" | "normalized" | "derived"; sourcePath?: string; batchSourceFileName?: string; batchPresetId?: string; batchDelimiter?: string; batchTimestampColumn?: string; batchValueColumn?: string; batchMetadataColumns?: string[]; stage?: "awake" | "light" | "deep" | "rem"; startAt?: string | string; endAt?: string | string; durationMinutes?: number } }
       'samples batch list': { args: {}; options: { requestId?: string; stream?: "heart_rate" | "spo2" | "hrv" | "steps" | "sleep_stage" | "respiratory_rate" | "temperature" | "glucose"; from?: string; to?: string; limit: number } }
       'samples batch show': { args: { id: string }; options: { requestId?: string } }
-      'samples csv import': { args: { file: string }; options: { requestId?: string; preset?: string; stream?: string; tsColumn?: string; valueColumn?: string; unit?: string; delimiter?: string; metadataColumns?: string[]; source?: string } }
-      'samples csv profile': { args: { file: string }; options: { requestId?: string; preset?: string; stream?: string; tsColumn?: string; valueColumn?: string; unit?: string; delimiter?: string; metadataColumns?: string[]; source?: string; includeSummary?: boolean; summaryProfile?: "oxygen-night"; thresholdBelow?: number[]; gapSeconds?: number } }
-      'samples import-csv': { args: { file: string }; options: { requestId?: string; preset?: string; stream?: string; tsColumn?: string; valueColumn?: string; unit?: string; delimiter?: string; metadataColumns?: string[]; source?: string } }
+      'samples csv import': { args: { file: string }; options: { requestId?: string; stream?: string; tsColumn?: string; valueColumn?: string; unit?: string; delimiter?: string; metadataColumns?: string[]; source?: string } }
+      'samples csv profile': { args: { file: string }; options: { requestId?: string; stream?: string; tsColumn?: string; valueColumn?: string; unit?: string; delimiter?: string; metadataColumns?: string[]; source?: string; includeSummary?: boolean; summaryProfile?: "oxygen-night"; thresholdBelow?: number[]; gapSeconds?: number } }
+      'samples import-csv': { args: { file: string }; options: { requestId?: string; stream?: string; tsColumn?: string; valueColumn?: string; unit?: string; delimiter?: string; metadataColumns?: string[]; source?: string } }
       'samples import-json': { args: {}; options: { requestId?: string; input: string } }
       'samples list': { args: {}; options: { requestId?: string; stream?: "heart_rate" | "spo2" | "hrv" | "steps" | "sleep_stage" | "respiratory_rate" | "temperature" | "glucose"; from?: string; to?: string; quality?: string; limit: number } }
       'samples show': { args: { id: string }; options: { requestId?: string } }
@@ -245,7 +249,7 @@ declare module 'incur' {
       'scheduled-log resume': { args: { lookup: string }; options: { requestId?: string } }
       'scheduled-log save': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; status?: "active" | "paused" | "archived"; scheduleKind: "at" | "every" | "cron" | "dailyLocal"; scheduleAt?: string; scheduleEveryMs?: number; scheduleCron?: string; scheduleLocalTime?: string; actionKind: "meal.add" | "activity_session.add" | "intervention_session.add" | "measurement.add"; actionTitle?: string; actionNote?: string; actionTag?: string[]; foodId?: string; ingredient?: string[]; nutritionCalories?: number; nutritionProteinGrams?: number; nutritionCarbsGrams?: number; nutritionFatGrams?: number; nutritionFiberGrams?: number; nutritionSource?: "user" | "label" | "database" | "inherited" | "estimated"; nutritionConfidence?: "low" | "medium" | "high"; nutritionSourceDetail?: string; activityType?: string; interventionType?: string; durationMinutes?: number; distanceKm?: number; protocolId?: string; workoutSourceApp?: string; workoutSourceWorkoutId?: string; workoutStartedAt?: string | string; workoutEndedAt?: string | string; workoutRoutineId?: string; workoutRoutineName?: string; workoutSessionNote?: string; workoutMedia?: string[]; workoutExercise?: string[]; workoutSet?: string[]; measurementMetric?: string[]; measurementValue?: number[]; measurementUnit?: string[]; measurementQualifier?: string[]; measurementNote?: string[]; summary?: string; tag?: string[]; body?: string } }
       'scheduled-log scaffold': { args: {}; options: { requestId?: string } }
-      'scheduled-log show': { args: { lookup: string }; options: { requestId?: string } }
+      'scheduled-log show': { args: { lookup: string }; options: { requestId?: string; raw?: boolean } }
       'search query': { args: { query?: string }; options: { requestId?: string; text?: string; recordType?: string[]; kind?: string[]; stream?: string[]; experiment?: string; from?: string; to?: string; tag?: string[]; limit: number } }
       'show': { args: { id: string }; options: { requestId?: string } }
       'social-history import-json': { args: {}; options: { requestId?: string; input: string } }
@@ -253,10 +257,10 @@ declare module 'incur' {
       'social-history scaffold': { args: {}; options: { requestId?: string } }
       'supplement compound list': { args: {}; options: { requestId?: string; limit: number; status?: "active" | "paused" | "completed" | "stopped" } }
       'supplement compound show': { args: { compound: string }; options: { requestId?: string; status?: "active" | "paused" | "completed" | "stopped" } }
-      'supplement list': { args: {}; options: { requestId?: string; limit: number; status?: "active" | "paused" | "completed" | "stopped" } }
+      'supplement list': { args: {}; options: { requestId?: string; limit: number; status?: "active" | "paused" | "completed" | "stopped"; includeDetails: boolean } }
       'supplement save': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; status?: "active" | "paused" | "completed" | "stopped"; startedOn?: string; stoppedOn?: string; schedule?: string; group?: string; substance?: string; dose?: number; doseUnit?: string; brand?: string; manufacturer?: string; servingSize?: string; ingredient?: string[]; relatedGoalId?: string[]; relatedConditionId?: string[]; relatedRegimenId?: string[] } }
-      'supplement search-labels': { args: { query: string }; options: { limit?: number; includeOffMarket?: boolean } }
-      'supplement search-labels-batch': { args: {}; options: { query: string[]; limit?: number; includeOffMarket?: boolean } }
+      'supplement search-labels': { args: { query: string }; options: { limit?: number; fullLabel?: boolean; includeOffMarket?: boolean } }
+      'supplement search-labels-batch': { args: {}; options: { query: string[]; limit?: number; fullLabel?: boolean; includeOffMarket?: boolean } }
       'supplement show': { args: { id: string }; options: { requestId?: string } }
       'supplement stop': { args: { id: string }; options: { requestId?: string; stoppedOn?: string } }
       'timeline': { args: {}; options: { requestId?: string; from?: string; to?: string; experiment?: string; kind?: string[]; stream?: string[]; entryType?: string[]; limit: number } }
@@ -275,17 +279,17 @@ declare module 'incur' {
       'vitals payload-schema': { args: {}; options: {} }
       'vitals save': { args: {}; options: { requestId?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; title?: string; note?: string; timeZone?: string; systolic?: number; diastolic?: number; heartRate?: number; respiratoryRate?: number; temperatureF?: number; temperatureC?: number; spo2?: number; weightLb?: number; heightIn?: number } }
       'vitals scaffold': { args: {}; options: { requestId?: string } }
-      'wearables activity list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit: number; includeWorkoutSummaries: boolean; includeWorkoutDetails: boolean } }
-      'wearables body list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit: number } }
+      'wearables activity list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit?: number; includeWorkoutSummaries: boolean; includeWorkoutDetails: boolean } }
+      'wearables body list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit?: number } }
       'wearables day': { args: { date: string }; options: { requestId?: string; provider?: string[] } }
       'wearables drift': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; windowDays: number } }
       'wearables latest': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[] } }
       'wearables metric latest': { args: { metric: string }; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; windowDays: number } }
       'wearables metric trend': { args: { metric: string }; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; windowDays: number } }
-      'wearables recovery list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit: number } }
-      'wearables sleep list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit: number } }
+      'wearables recovery list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit?: number } }
+      'wearables sleep list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit?: number } }
       'wearables sleep pattern': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; timeZone?: string; windowDays: number } }
-      'wearables sources list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit: number } }
+      'wearables sources list': { args: {}; options: { requestId?: string; date?: string; from?: string; to?: string; provider?: string[]; limit?: number } }
       'workout add': { args: { text?: string }; options: { requestId?: string; note?: string; title?: string; duration?: number; type?: string; distanceKm?: number; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; media?: string[]; workoutSourceApp?: string; workoutSourceWorkoutId?: string; workoutStartedAt?: string | string; workoutEndedAt?: string | string; workoutRoutineId?: string; workoutRoutineName?: string; workoutSessionNote?: string; workoutMedia?: string[]; workoutExercise?: string[]; workoutSet?: string[] } }
       'workout defaults set': { args: {}; options: { requestId?: string; duration?: number; clearDuration?: boolean; recordedAt?: string | string } }
       'workout defaults show': { args: {}; options: { requestId?: string } }

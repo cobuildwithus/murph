@@ -27,16 +27,20 @@ import {
   resolveRelativeOrAllowedOriginUrl,
   sanitizeStoredDeviceSyncMetadata,
   scopeWebhookTraceId,
-  sha256Text,
   splitScopeList,
   toIsoTimestamp,
 } from "./shared.ts";
 
+import {
+  DEVICE_SYNC_APP_CONNECT_RETURN_PATHS,
+  isDeviceSyncAppConnectReturn,
+} from "./types.ts";
 import type {
   BeginConnectionResult,
   CompleteConnectionResult,
   DeviceAccountCredential,
   DeviceConnectionHandler,
+  DeviceSyncAppConnectReturn,
   DeviceSyncAccountSetupPhase,
   DeviceSyncAccount,
   DeviceSyncIngressWebhook,
@@ -574,6 +578,30 @@ export class DeviceSyncPublicIngress {
     };
   }
 
+  /**
+   * The provider's return URL is the provider's own callback path, or one of
+   * the app's fixed return bridges chosen by name. No caller-supplied URL
+   * reaches the provider. Only link flows may return to the app: their
+   * completion never replays the return URL to the provider.
+   */
+  private resolveConnectionStartCallbackUrl(
+    descriptor: PublicProviderDescriptor,
+    appReturn: DeviceSyncAppConnectReturn | null,
+  ): string {
+    if (appReturn === null) {
+      return descriptor.callbackUrl ?? "";
+    }
+    if (descriptor.connectionKind !== "external_link" || !isDeviceSyncAppConnectReturn(appReturn)) {
+      throw deviceSyncError({
+        code: "CONNECTION_APP_RETURN_NOT_SUPPORTED",
+        message: `Device sync provider ${descriptor.provider} cannot return a connection to the app.`,
+        retryable: false,
+        httpStatus: 400,
+      });
+    }
+    return joinUrl(this.publicBaseUrl, DEVICE_SYNC_APP_CONNECT_RETURN_PATHS[appReturn]);
+  }
+
   async startConnection(input: StartConnectionInput): Promise<BeginConnectionResult> {
     const provider = this.requireProvider(input.provider);
     return await this.runConnectionMutation(provider.provider, () =>
@@ -612,7 +640,7 @@ export class DeviceSyncPublicIngress {
     await this.store.deleteExpiredOAuthStates(now);
     const started = await beginProviderConnection(provider, {
       state,
-      callbackUrl: descriptor.callbackUrl ?? "",
+      callbackUrl: this.resolveConnectionStartCallbackUrl(descriptor, input.appReturn ?? null),
       publicBaseUrl: this.publicBaseUrl,
       scopes: descriptor.defaultScopes,
       now,
@@ -966,7 +994,6 @@ export class DeviceSyncPublicIngress {
         await this.cleanupPersistedOAuthConnection(
           provider,
           account,
-          connection,
           now,
           error,
         );
@@ -1125,11 +1152,9 @@ export class DeviceSyncPublicIngress {
     }
 
     if (stateResult.status === "discarded") {
-      const callbackError = normalizeString(callbackQuery.get("error"));
-      if (callbackError) {
+      if (normalizeString(callbackQuery.get("error"))) {
         this.logger.warn?.("OAuth callback was rejected by the provider.", {
           provider: provider.provider,
-          callbackError,
         });
       }
       throw attachOAuthCallbackContext(
@@ -1391,7 +1416,6 @@ export class DeviceSyncPublicIngress {
           await this.cleanupPersistedOAuthConnection(
             provider,
             account,
-            connection,
             now,
             error,
           );
@@ -1520,11 +1544,11 @@ export class DeviceSyncPublicIngress {
       });
     }
 
-    // Queue delay can outlive a provider registration. The prepared meaning is
-    // already authenticated, so a removed provider is a terminal authority
-    // loss rather than a reason to retain encrypted work forever.
+    // Empty authenticated deliveries need only a terminal trace, regardless of
+    // account or source readiness. Queue delay can also outlive a provider
+    // registration; neither case should retain encrypted work for retry.
     const provider = this.registry.get(prepared.provider);
-    if (!provider) {
+    if (!provider || webhook.jobs.length === 0) {
       await completeClaimedWebhookTrace(this.store, prepared.provider, traceId, claimToken);
       return {
         accepted: true,
@@ -1549,17 +1573,10 @@ export class DeviceSyncPublicIngress {
     if (!webhookConnection) {
       const unknownWebhookLogContext: Record<string, unknown> = {
         provider: provider.provider,
-        externalAccountIdHash: hashExternalAccountIdForLogs(prepared.externalAccountId),
-        eventType: webhook.eventType,
-        traceId,
         acceptanceMode: webhook.acceptanceMode,
         unknownAccountAction: prepared.unknownAccountAction ?? "retry",
         unknownWebhookHookConfigured: Boolean(this.hooks.onUnknownWebhook),
       };
-      if (prepared.externalAccountDiagnostic) {
-        unknownWebhookLogContext.externalAccountDiagnostic = prepared.externalAccountDiagnostic;
-      }
-
       const shouldAcceptUnknownWebhook =
         prepared.unknownAccountAction === "accept"
         && webhook.acceptanceMode === "level_dirty_hint";
@@ -1621,9 +1638,7 @@ export class DeviceSyncPublicIngress {
     ) {
       this.logger.warn?.("Ignoring webhook side effects for expired incomplete device sync setup.", {
         provider: provider.provider,
-        accountId: account.id,
-        eventType: webhook.eventType,
-        traceId,
+        acceptanceMode: webhook.acceptanceMode,
       });
       await completeClaimedWebhookTrace(this.store, provider.provider, traceId, claimToken);
       return {
@@ -1743,9 +1758,6 @@ export class DeviceSyncPublicIngress {
     ) {
       this.logger.warn?.("Delaying webhook side effects until device sync setup is confirmed.", {
         provider: provider.provider,
-        accountId: account.id,
-        eventType: webhook.eventType,
-        traceId,
       });
       await this.store.releaseWebhookTrace(provider.provider, traceId, claimToken);
       throw deviceSyncError({
@@ -1762,10 +1774,7 @@ export class DeviceSyncPublicIngress {
       case "reauthorization_required":
         this.logger.warn?.("Delaying webhook side effects for device sync account awaiting reauthorization.", {
           provider: provider.provider,
-          accountId: account.id,
           status: account.status,
-          eventType: webhook.eventType,
-          traceId,
         });
         await this.store.releaseWebhookTrace(provider.provider, traceId, claimToken);
         throw deviceSyncError({
@@ -1777,10 +1786,7 @@ export class DeviceSyncPublicIngress {
       case "disconnected":
         this.logger.warn?.("Ignoring webhook side effects for disconnected device sync account.", {
           provider: provider.provider,
-          accountId: account.id,
           status: account.status,
-          eventType: webhook.eventType,
-          traceId,
         });
         await completeClaimedWebhookTrace(this.store, provider.provider, traceId, claimToken);
 
@@ -1829,14 +1835,10 @@ export class DeviceSyncPublicIngress {
       if (!receiptStateOwned) {
         await this.store.markWebhookReceived(account.id, now);
       }
-    } catch (error) {
+    } catch {
       this.logger.warn?.("Failed to record last webhook receipt time after durable acceptance.", {
         provider: provider.provider,
-        accountId: account.id,
-        eventType: webhook.eventType,
-        traceId,
         failureCode: "DEVICE_SYNC_WEBHOOK_RECEIPT_TIMESTAMP_RECORD_FAILED",
-        error: summarizePublicIngressError(error),
       });
     }
 
@@ -1852,14 +1854,10 @@ export class DeviceSyncPublicIngress {
           now,
           sourceProviderSlug: dataSourceProviderSlug,
         });
-      } catch (error) {
+      } catch {
         this.logger.warn?.("Failed to record source data arrival after durable acceptance.", {
           provider: provider.provider,
-          accountId: account.id,
-          eventType: webhook.eventType,
-          traceId,
           failureCode: "DEVICE_SYNC_SOURCE_DATA_ARRIVAL_RECORD_FAILED",
-          error: summarizePublicIngressError(error),
         });
       }
     }
@@ -1970,12 +1968,10 @@ export class DeviceSyncPublicIngress {
     try {
       await revokeAccess(account);
       return true;
-    } catch (error) {
+    } catch {
       this.logger.warn?.("Failed to revoke provider access after OAuth callback setup failed.", {
         provider: provider.provider,
-        externalAccountIdHash: hashExternalAccountIdForLogs(account.externalAccountId),
         failureCode: "DEVICE_SYNC_OAUTH_SETUP_FAILURE_REVOKE_FAILED",
-        error: summarizePublicIngressError(error),
       });
       return false;
     }
@@ -1984,7 +1980,6 @@ export class DeviceSyncPublicIngress {
   private async cleanupPersistedOAuthConnection(
     provider: DeviceSyncProvider,
     account: PublicDeviceSyncAccount,
-    connection: ProviderConnectionResult,
     now: string,
     error: unknown,
   ): Promise<void> {
@@ -2001,10 +1996,7 @@ export class DeviceSyncPublicIngress {
     } catch (markError) {
       this.logger.warn?.("Failed to mark OAuth connection setup failure after persistence.", {
         provider: provider.provider,
-        accountId: account.id,
-        externalAccountIdHash: hashExternalAccountIdForLogs(connection.externalAccountId),
         failureCode: "DEVICE_SYNC_OAUTH_SETUP_FAILURE_RECORD_FAILED",
-        error: summarizePublicIngressError(markError),
       });
       const durableAccount = await this.store.getConnectionById(account.id);
       if (durableAccount) {
@@ -2120,9 +2112,7 @@ export class DeviceSyncPublicIngress {
     } catch (markError) {
       this.logger.warn?.("Failed to mark seeded device sync connection setup failure.", {
         provider: provider.provider,
-        accountId,
         failureCode: "DEVICE_SYNC_SEEDED_CONNECTION_SETUP_FAILURE_RECORD_FAILED",
-        error: summarizePublicIngressError(markError),
       });
       throw deviceSyncError({
         code: "CONNECTION_SETUP_CLEANUP_FAILED",
@@ -2254,12 +2244,10 @@ export class DeviceSyncPublicIngress {
         oauthClaim,
       });
       return { account };
-    } catch (error) {
+    } catch {
       this.logger.warn?.("Failed to persist provider cleanup ownership after OAuth setup failure.", {
         provider: provider.provider,
-        externalAccountIdHash: hashExternalAccountIdForLogs(connection.externalAccountId),
         failureCode: "DEVICE_SYNC_OAUTH_CLEANUP_OWNER_PERSIST_FAILED",
-        error: summarizePublicIngressError(error),
       });
       return null;
     }
@@ -2289,42 +2277,6 @@ async function completeClaimedWebhookTrace(
 
 export function createDeviceSyncPublicIngress(input: CreateDeviceSyncPublicIngressInput): DeviceSyncPublicIngress {
   return new DeviceSyncPublicIngress(input);
-}
-
-function hashExternalAccountIdForLogs(value: string): string {
-  return sha256Text(value);
-}
-
-function summarizePublicIngressError(error: unknown): Record<string, unknown> {
-  if (error instanceof Error) {
-    const cause = toPlainRecord(error.cause);
-    return {
-      category: isDeviceSyncError(error) ? "device_sync_error" : "unexpected_error",
-      ...(isDeviceSyncError(error) ? { code: error.code } : {}),
-      name: error.name,
-      message: sanitizeHostedRuntimeErrorText(error.message) ?? "[redacted]",
-      ...(cause?.message
-        ? { cause: sanitizeHostedRuntimeErrorText(String(cause.message)) ?? "[redacted]" }
-        : {}),
-      ...(cause?.code
-        ? { causeCode: sanitizeHostedRuntimeErrorText(String(cause.code))?.replace(/\s+/gu, "_") ?? "[redacted]" }
-        : {}),
-      ...(cause?.name
-        ? { causeName: sanitizeHostedRuntimeErrorText(String(cause.name))?.replace(/\s+/gu, "_") ?? "[redacted]" }
-        : {}),
-    };
-  }
-
-  return {
-    category: "non_error_throw",
-    value: sanitizeHostedRuntimeErrorText(String(error)) ?? "[redacted]",
-  };
-}
-
-function toPlainRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function summarizeOAuthSetupFailure(error: unknown): { code: string; message: string } {

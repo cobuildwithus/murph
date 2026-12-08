@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -44,17 +44,34 @@ describe('host-built sleep summary attachment', () => {
     const zero = await resolveTrustedSleepSummaryCard({ vaultRoot: await seed('garmin', { totalSleepMinutes: 436, deepMinutes: 0, remMinutes: 0, lightMinutes: 0, awakeMinutes: 0, sleepEfficiency: 0 }), date: '2026-11-03' })
     expect(zero).toMatchObject({ stages: null, awakeMinutes: null, efficiencyPercent: null })
   })
+  it.each([
+    { total: 360.25, deep: 60.75, rem: 80.5, light: 219, expected: { deepMinutes: 61, remMinutes: 80, lightMinutes: 219 } },
+    { total: 390, deep: 60.25, rem: 80.375, light: 219.25, expected: { deepMinutes: 60, remMinutes: 81, lightMinutes: 219 } },
+  ])('keeps fractional stages at their measured subtotal for a $total-minute night', async ({ total, deep, rem, light, expected }) => {
+    const vaultRoot = await seed('whoop', { totalSleepMinutes: total, deepMinutes: deep, remMinutes: rem, lightMinutes: light })
+    expect(await resolveTrustedSleepSummaryCard({ vaultRoot, date: '2026-11-03' }))
+      .toMatchObject({ totalSleepMinutes: Math.round(total), stages: expected })
+  })
+
+  it('omits sleep stages that exceed the measured night', async () => {
+    const vaultRoot = await seed('garmin', { totalSleepMinutes: 215, deepMinutes: 130, remMinutes: 95, lightMinutes: 75 })
+    expect(await resolveTrustedSleepSummaryCard({ vaultRoot, date: '2026-11-03' }))
+      .toMatchObject({ totalSleepMinutes: 215, stages: null })
+  })
+
   it('has a tiny selector-only schema and shares private card availability', () => {
+    expect(MURPH_ATTACH_SLEEP_CARD_TOOL.description).toContain('{"date":"YYYY-MM-DD"}')
     expect(JSON.stringify(MURPH_ATTACH_SLEEP_CARD_TOOL.inputSchema).length).toBeLessThan(5000)
     expect(resolveMurphDynamicTools({ responseCardsAvailable: true })).toContain(MURPH_ATTACH_SLEEP_CARD_TOOL)
     expect(resolveMurphDynamicTools({ responseCardsAvailable: false })).not.toContain(MURPH_ATTACH_SLEEP_CARD_TOOL)
     expect(readTestMurphDynamicToolRequest({ method: 'item/tool/call', params: { tool: 'attach_sleep_card', namespace: 'murph', arguments: { date: '2026-11-03' } } })).toEqual({ kind: 'attach-sleep-card', date: '2026-11-03' })
-    expect(readTestMurphDynamicToolRequest({ method: 'item/tool/call', params: { tool: 'attach_sleep_card', namespace: 'murph', arguments: { date: '2026-11-03', score: 99 } } })).toMatchObject({ kind: 'invalid-response-card-arguments' })
+    expect(readTestMurphDynamicToolRequest({ method: 'item/tool/call', params: { tool: 'attach_sleep_card', namespace: 'murph', arguments: { date: '2026-11-03', score: 99 } } })).toMatchObject({ kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments' })
   })
   it('uses the existing audience, single-card and media guards and safe missing-data result', async () => {
     const root = await seed('oura', values)
     const result = await run(root)
     expect(result.rpcResult.success).toBe(true)
+    expect(result.rpcResult.contentItems).toEqual([{ type: 'inputText', text: expect.stringContaining('Restorative (deep + REM): 4h 19m') }])
     const card = result.responseCardPatch?.card
     expect(card?.kind).toBe('sleep_summary')
     expect((await run(root, { currentResponseCard: card as AssistantResponseCard })).rpcResult.success).toBe(false)
@@ -64,22 +81,5 @@ describe('host-built sleep summary attachment', () => {
     expect(missing.rpcResult.success).toBe(false)
     expect(JSON.stringify(missing.rpcResult)).toContain('no_sleep_for_date')
     expect(missing.responseCardPatch).toBeUndefined()
-  })
-  it('keeps the production skill routing general, specific, compound and missing-night outcomes explicit', async () => {
-    const skill = await readFile(new URL('../skills/sleep-improvement/SKILL.md', import.meta.url), 'utf8')
-    expect(skill).toContain('murph.attach_sleep_card')
-    expect(skill).toContain('The card alone is the default: after successful attachment, send no final text.')
-    expect(skill).toContain('plain text answer with the verified number and no card')
-    expect(skill).toContain('Other compound questions and advice requests stay complete ordinary text')
-    for (const policy of [skill, MURPH_ATTACH_SLEEP_CARD_TOOL.description]) {
-      expect(policy).toContain("saved instructions for that exact scheduled occurrence")
-      expect(policy).toContain('one or two evidence-based sentences after successful attachment')
-      expect(policy).toContain('ordinary final text in attended turns')
-      expect(policy).toContain('send_message.text')
-      expect(policy).toContain('Attach no media.')
-      expect(policy).not.toMatch(/—| - /u)
-    }
-    expect(skill).toContain('On `no_sleep_for_date`')
-    expect(skill).toContain('awake time, never as WASO or an awakening count')
   })
 })

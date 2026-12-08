@@ -1,13 +1,18 @@
+import type { HostedCustomConnectionsPort } from "@murphai/hosted-execution";
 import type { CompanionPresence } from "@murphai/hosted-execution/companion-presence";
 import type { ConversationPollTool } from "@murphai/hosted-execution/conversation-polls";
 import type {
   HostedClinicalRecordsConnectLinkRequest,
   HostedClinicalRecordsConnectLinkResponse,
+  HostedClinicalRecordsDirectorySearchRequest,
+  HostedClinicalRecordsDirectorySearchResponse,
   HostedClinicalRecordsFetchDocumentRequest,
   HostedClinicalRecordsFetchDocumentResponse,
   HostedClinicalRecordsFetchPageRequest,
   HostedClinicalRecordsFetchPageResponse,
   HostedClinicalRecordsRecordOutcomeRequest,
+  HostedClinicalChangeProof,
+  ClinicalNotificationDecision,
   HostedClinicalRecordsReadRunRequest,
   HostedClinicalRecordsReadRunResponse,
 } from "@murphai/hosted-execution/clinical-records";
@@ -56,7 +61,6 @@ import type {
 import type {
   AssistantUsageRecord,
 } from "@murphai/hosted-execution/assistant-usage";
-import type { AssistantChannelDependencies } from "@murphai/assistant-engine/assistant-runtime";
 import type {
   HostedRuntimeAssistantPersonalizationToolAuthority,
   HostedRuntimeAssistantPersonalizationToolRequest,
@@ -125,6 +129,7 @@ import type {
   HostedRuntimeLabsToolResponse,
 } from "@murphai/hosted-execution/labs";
 import type {
+  HostedDeviceDisconnectResponse,
   HostedExecutionDeviceSyncConnectLinkResponse,
   HostedExecutionDeviceSyncFitbitMigrationCutoverResponse,
   HostedExecutionDeviceSyncDirtyAckRequest,
@@ -305,6 +310,8 @@ export interface HostedRuntimeBrowserVaultReplicaPort {
   write(input: {
     replica: unknown;
     replacedReplicaRef?: HostedBrowserVaultReplicaRef | null;
+    /** `JSON.stringify(replica)` when the caller already has it; spares a full re-serialization. */
+    serializedReplicaJson?: string;
     signal?: AbortSignal | null;
   }): Promise<HostedBrowserVaultReplicaRef>;
 }
@@ -380,6 +387,8 @@ export interface HostedRuntimeLinqSendRequest {
   media?: readonly AssistantResponseMedia[] | null;
   message: string;
   nativeReplyRequested?: true;
+  /** Attachments already uploaded to Linq for this message (a recap's video). */
+  preparedAttachmentIds?: readonly string[] | null;
   replyToMessageId?: string | null;
   target: string;
   targetKind?: HostedRuntimeProviderTargetKind | null;
@@ -405,19 +414,24 @@ export interface HostedRuntimeLinqRecentInboundEngagementRequest {
    * `progress_update`: skip a progress note the burst tapback already covers.
    * `reaction`: report Web's tapback on `replyToMessageId` as `ackReaction`.
    */
-  deliveryPurpose?: "progress_update" | "reaction" | null;
+  deliveryPurpose?: "progress_update" | "reaction" | "typing" | null;
   directRecipientPhoneNumber?: string | null;
   fromPhoneNumber?: string | null;
   homeRouteFallbackAllowed?: boolean | null;
   idempotencyKey?: string | null;
   intentId?: string | null;
   expectedResolvedRoute?: HostedExecutionResolvedLinqDeliveryRoute | null;
+  /** A recap message's accepted video: Web answers whether it may still be sent (`recapVideoCurrent`). */
+  recapVideo?: { generationId: string; hash: string } | null;
   replyToMessageId?: string | null;
   target: string | null;
   targetKind?: HostedRuntimeProviderTargetKind | null;
+  /** Explicit direct-iMessage turn-commit probe; preserves first-turn fence without send-only policy. */
+  turnCommitProbe?: boolean | null;
 }
 
 export interface HostedRuntimeLinqRecentInboundEngagementResult {
+  clinicalReplyAuthorized?: boolean;
   gameRematchAuthorityChecked?: boolean;
   assistantAskFallbackRequired?: boolean | null;
   deliveryBlockCode?: HostedRuntimeLinqDeliveryBlockCode | null;
@@ -426,7 +440,11 @@ export interface HostedRuntimeLinqRecentInboundEngagementResult {
   progressUpdateSuppressed?: boolean | null;
   /** The emoji Linq accepted as Web's tapback on `replyToMessageId`. */
   ackReaction?: string | null;
+  /** Advisory confirmed coverage; never delivery authority. */
+  ackCovered?: boolean;
   providerDispatchClaimed?: boolean | null;
+  /** True only when Web checked the request's recap video and it may still be sent. */
+  recapVideoCurrent?: boolean;
   resolvedRoute?: HostedExecutionResolvedLinqDeliveryRoute | null;
 }
 
@@ -493,6 +511,12 @@ export interface HostedRuntimeLinqDeleteMessagesRequest {
 }
 
 type HostedRuntimeEffectsPortBase = {
+  resolveMemberDirectThreadNotificationRoute?(
+    context?: { signal?: AbortSignal | null },
+  ): Promise<HostedExecutionAssistantNotificationRoute | null>;
+  resolveMemberDirectThreadNotificationRoutes?(
+    context?: { signal?: AbortSignal | null },
+  ): Promise<HostedExecutionAssistantNotificationRoute[]>;
   resolveMemberNotificationRoute?(
     context?: { signal?: AbortSignal | null },
   ): Promise<HostedExecutionAssistantNotificationRoute | null>;
@@ -579,6 +603,10 @@ export interface HostedRuntimeDeviceSyncPort {
     connectionId: string;
     signal?: AbortSignal | null;
   }): Promise<HostedExecutionDeviceSyncReconcileResponse>;
+  disconnectAccount?(input: {
+    connectionId: string;
+    signal?: AbortSignal | null;
+  }): Promise<HostedDeviceDisconnectResponse>;
   fetchSnapshot(input?: {
     connectionId?: string | null;
     cursor?: HostedExecutionDeviceSyncRuntimeSnapshotCursor | null;
@@ -599,25 +627,34 @@ export interface HostedRuntimeDeviceSyncPort {
 }
 
 export interface HostedRuntimeClinicalRecordsPort {
+  readAppleBatch?(request: import("@murphai/hosted-execution/clinical-records").AppleClinicalRead,
+    options?: { signal?: AbortSignal | null }): Promise<import("@murphai/hosted-execution/clinical-records").AppleClinicalReadResponse>;
+  ackAppleBatch?(request: import("@murphai/hosted-execution/clinical-records").AppleClinicalAck,
+    options?: { signal?: AbortSignal | null }): Promise<void>;
+  readNotification?(request: HostedClinicalRecordsReadRunRequest & { savedReplyResult?: { turnId: string; status: "missing" | "drained" } }, options?: { signal?: AbortSignal | null }): Promise<ClinicalNotificationDecision>;
   createConnectLink?(
     options?: HostedClinicalRecordsConnectLinkRequest & {
       signal?: AbortSignal | null
     },
   ): Promise<HostedClinicalRecordsConnectLinkResponse>;
+  searchDirectory(
+    request: HostedClinicalRecordsDirectorySearchRequest,
+    options?: { signal?: AbortSignal | null },
+  ): Promise<HostedClinicalRecordsDirectorySearchResponse>;
   fetchDocument?(
     request: HostedClinicalRecordsFetchDocumentRequest,
     options?: { signal?: AbortSignal | null },
   ): Promise<HostedClinicalRecordsFetchDocumentResponse>;
   fetchPage(
     request: HostedClinicalRecordsFetchPageRequest,
-    options?: { signal?: AbortSignal | null },
+    options?: { oracleLifetimeSearch?: boolean; signal?: AbortSignal | null },
   ): Promise<HostedClinicalRecordsFetchPageResponse>;
   readRun(
     request: HostedClinicalRecordsReadRunRequest,
     options?: { signal?: AbortSignal | null },
   ): Promise<HostedClinicalRecordsReadRunResponse>;
   recordOutcome(
-    request: HostedClinicalRecordsRecordOutcomeRequest,
+    request: HostedClinicalRecordsRecordOutcomeRequest | HostedClinicalChangeProof,
     options?: { signal?: AbortSignal | null },
   ): Promise<void>;
 }
@@ -736,9 +773,6 @@ export type HostedRuntimeMailboxFetchResponse = HostedMailboxFetchResponse & {
 };
 
 export interface HostedRuntimeMailboxPort {
-  admitVoiceInput?(
-    request: import("@murphai/hosted-execution").HostedVoiceInputRequest,
-  ): Promise<{ mailboxItemId: string }>;
   fetch(
     request: HostedMailboxFetchRequest,
     context?: { signal?: AbortSignal | null },
@@ -803,6 +837,8 @@ export interface HostedRuntimeWorkspaceSnapshotRestoreTimingDetails {
   encryptedBytes?: number;
   plainBytes?: number;
   replaySafeReadMaxAttempt?: number;
+  /** True when the exact committed local checkpoint archive replaced the R2 read. */
+  localCheckpointArchive?: boolean;
 }
 
 export interface HostedRuntimeWorkspaceSnapshotPort {
@@ -815,6 +851,7 @@ export interface HostedRuntimeWorkspaceSnapshotPort {
     ref: HostedWorkspaceSnapshotV2Ref;
   }): Promise<HostedRuntimeWorkspaceSnapshotSessionCompleteResult>;
   putSnapshotObjectDirect(input: {
+    encryptedMd5: string;
     encryptedByteSize: number;
     encryptedObjectSha256: string;
     objectKey: string;
@@ -822,13 +859,32 @@ export interface HostedRuntimeWorkspaceSnapshotPort {
     sourceFilePath: string;
     snapshotId: string;
   }): Promise<HostedRuntimeWorkspaceSnapshotDirectUploadTimingDetails | void>;
+  /** Releases the retained committed archive; the invocation owner calls this on exit. */
+  releaseCommittedSnapshotArchive?(): Promise<void>;
   restoreWorkspaceSnapshot(input: {
     durableRoot: string;
+    /** Archive members to extract, for example `./vault`; omitted extracts everything. */
+    extractPaths?: readonly string[];
     ref: HostedWorkspaceSnapshotV2Ref;
     signal?: AbortSignal | null;
-    /** Later checkpoint readers obtain fresh authorization instead of launch preparation. */
+    /**
+     * Later checkpoint readers obtain fresh authorization instead of launch
+     * preparation, or read the retained committed archive for the same ref.
+     */
     usePreparedRestore?: boolean;
   }): Promise<HostedRuntimeWorkspaceSnapshotRestoreTimingDetails | void>;
+  /**
+   * Takes ownership of the encrypted archive that `ref` committed, replacing
+   * (and deleting) any earlier one, so a later reader of that exact ref can
+   * skip the R2 read. The port deletes `temporaryDirectoryPath`. Never
+   * rejects: the checkpoint has already committed.
+   */
+  retainCommittedSnapshotArchive?(input: {
+    dataKey: string;
+    encryptedFilePath: string;
+    ref: HostedWorkspaceSnapshotV2Ref;
+    temporaryDirectoryPath: string;
+  }): Promise<void>;
   startSnapshotSession(input: {
     expectedWorkspaceVersion: string;
     replacedSnapshotRef?: HostedWorkspaceSnapshotV2Ref | null;
@@ -891,6 +947,7 @@ export interface HostedRuntimePlatform {
   mediaStore?: HostedRuntimeMediaStore | null;
   browserVaultReplicaPort?: HostedRuntimeBrowserVaultReplicaPort | null;
   clinicalRecordsPort?: HostedRuntimeClinicalRecordsPort | null;
+  customConnections?: HostedCustomConnectionsPort | null
   connectedApps?: AssistantConnectedAppsPort | null;
   deviceSyncPort?: HostedRuntimeDeviceSyncPort | null;
   effectsPort: HostedRuntimeEffectsPort;
@@ -913,8 +970,6 @@ export interface HostedRuntimePlatform {
   phoneCalls?: HostedRuntimePhoneCallPort | null;
   productFeedbackPort?: HostedRuntimeProductFeedbackPort | null;
   usageRecordPort?: HostedRuntimeUsageRecordPort | null;
-  /** Ephemeral, invocation-bound speech; never an independently retried effect. */
-  voicePort?: { speak: NonNullable<AssistantChannelDependencies["sendVoice"]> } | null;
   vaultSharePort?: HostedRuntimeVaultSharePort | null;
   workspacePort?: HostedRuntimeWorkspacePort | null;
   workspaceSnapshotPort?: HostedRuntimeWorkspaceSnapshotPort | null;

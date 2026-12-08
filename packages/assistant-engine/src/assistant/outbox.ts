@@ -1,3 +1,4 @@
+import { assertClinicalTextTransportAvailable } from './channels/runtime.js'
 import {
   reportHostedAssistantPersistenceTiming,
   type HostedAssistantPersistenceTiming,
@@ -48,7 +49,6 @@ import {
 import { maybeThrowInjectedAssistantFault } from './fault-injection.js'
 import { recordAssistantDiagnosticEvent } from './diagnostics.js'
 import { withAssistantRuntimeWriteLock } from './runtime-write-lock.js'
-import { ensureAssistantState } from './store/persistence.js'
 import { getAssistantSession, resolveAssistantStatePaths, saveAssistantSession } from './store.js'
 import { appendAssistantTurnReceiptEvent } from './turns.js'
 import {
@@ -80,6 +80,7 @@ import {
   listAssistantOutboxIntentsForAutoReplyRoute as listAssistantOutboxIntentsForAutoReplyRouteStore,
   listAssistantOutboxIntentsForPrivateCompletionRoute as listAssistantOutboxIntentsForPrivateCompletionRouteStore,
   listAssistantOutboxIntentsLocal as listAssistantOutboxIntentsLocalStore,
+  ensureAssistantOutboxDirectories,
   persistAssistantOutboxIntentAtPath,
   readAssistantOutboxIntent as readAssistantOutboxIntentLocal,
   readAssistantOutboxIntentAtPath,
@@ -99,6 +100,7 @@ import {
   assistantOutboxIntentMatchesDispatchOwner,
   persistAssistantOutboxIntentDeliveryPendingConfirmation,
   persistAssistantOutboxIntentLinqAppCardTextFallback,
+  persistAssistantOutboxIntentRecapVideo,
   preserveAssistantOutboxAcceptedMediaDeliveryOrder,
   resetAssistantOutboxPreparedDispatch,
   rescheduleAssistantOutboxConfirmationRetry,
@@ -312,10 +314,13 @@ export type AssistantOutboxCreateIntentInput = {
   initialState?:
     | { status: 'pending' }
     | { nextAttemptAt: string; status: 'awaiting_approval' }
+    | { delivery: AssistantChannelDelivery; status: 'sent' }
   card?: AssistantResponseCard | null
   media?: readonly AssistantResponseMedia[] | null
   message: string
   nativeReplyRequested?: AssistantOutboxIntent['nativeReplyRequested']
+  /** The accepted recap video and its host-owned file, for a recap's line and link. */
+  recapVideo?: AssistantOutboxIntent['recapVideo'] | null
   groupEmailAuthorizationProof?: string | null
   operation?: AssistantOutboxOperation | null
   privateCompletionContinuitySessionId?: string | null
@@ -336,9 +341,8 @@ export async function createAssistantOutboxIntent(
   const lockRequestedAt = performance.now()
   const result = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
     timing.turnTimingOutboxLockWaitMs = performance.now() - lockRequestedAt
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const createdAt = input.createdAt ?? new Date().toISOString()
-    const initialState = input.initialState ?? { status: 'pending' as const }
     const media = stripAssistantResponseMediaPlacement(
       normalizeAssistantResponseMediaList(input.media ?? []),
     )
@@ -528,6 +532,9 @@ export async function createAssistantOutboxIntent(
       return upgradedExisting
     }
 
+    const { diagnostic, ...initialState } = buildAssistantOutboxInitialState(
+      input.initialState ?? { status: 'pending' }, createdAt, persistedTarget.channel,
+    )
     const intent = assistantOutboxIntentSchema.parse({
       schema: ASSISTANT_OUTBOX_INTENT_SCHEMA,
       intentId: `outbox_${randomUUID().replace(/-/gu, '')}`,
@@ -536,13 +543,8 @@ export async function createAssistantOutboxIntent(
       createdAt,
       updatedAt: createdAt,
       lastAttemptAt: null,
-      nextAttemptAt:
-        initialState.status === 'awaiting_approval'
-          ? initialState.nextAttemptAt
-          : createdAt,
-      sentAt: null,
+      ...initialState,
       attemptCount: 0,
-      status: initialState.status,
       message,
       emailHtml: input.emailHtml ?? null,
       media,
@@ -559,12 +561,12 @@ export async function createAssistantOutboxIntent(
       plannedOccurrenceAt: input.plannedOccurrenceAt ?? null,
       scheduledOccurrenceAt: input.scheduledOccurrenceAt ?? null,
       externalThreadRouteAuthority: input.externalThreadRouteAuthority ?? null,
-      delivery: null,
       deliveryConfirmationPending: false,
       deliveryIdempotencyKey,
       deliveryTransportIdempotent,
       groupEmailAuthorizationProof: input.groupEmailAuthorizationProof ?? null,
       answeredMailboxItemIds,
+      ...recapVideoIntentField({ channel: persistedTarget.channel, card, media, operation, recapVideo: input.recapVideo }),
       reviewedAssistantAskCompletionExpiresAt:
         input.reviewedAssistantAskCompletionExpiresAt ?? undefined,
       ...(input.privateCompletionContinuitySessionId === undefined
@@ -608,14 +610,10 @@ export async function createAssistantOutboxIntent(
     await recordAssistantDiagnosticEvent({
       vault: input.vault,
       component: 'outbox',
-      kind: 'delivery.queued',
-      message: `Queued outbound delivery for ${intent.channel ?? 'unknown'} channel.`,
+      ...diagnostic,
       sessionId: intent.sessionId,
       turnId: intent.turnId,
       intentId: intent.intentId,
-      counterDeltas: {
-        deliveriesQueued: 1,
-      },
     })
 
     timing.turnTimingOutboxDiagnosticMs = performance.now() - diagnosticStartedAt
@@ -623,6 +621,23 @@ export async function createAssistantOutboxIntent(
   })
   reportHostedAssistantPersistenceTiming(input.onPersistenceTiming, timing)
   return result
+}
+
+function buildAssistantOutboxInitialState(
+  state: NonNullable<AssistantOutboxCreateIntentInput['initialState']>,
+  createdAt: string,
+  channel: string | null,
+) {
+  const delivery = state.status === 'sent' ? state.delivery : null
+  return {
+    status: state.status,
+    delivery,
+    sentAt: delivery?.sentAt ?? null,
+    nextAttemptAt: state.status === 'awaiting_approval' ? state.nextAttemptAt : delivery ? null : createdAt,
+    diagnostic: delivery
+      ? { kind: 'delivery.sent' as const, message: 'Recorded an accepted outbound delivery.', counterDeltas: { deliveriesSent: 1 } }
+      : { kind: 'delivery.queued' as const, message: `Queued outbound delivery for ${channel ?? 'unknown'} channel.`, counterDeltas: { deliveriesQueued: 1 } },
+  }
 }
 
 export async function readAssistantOutboxIntent(
@@ -651,7 +666,7 @@ export async function readAssistantOutboxIntentMirrorState(input: {
   vault: string
 }) {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -686,7 +701,7 @@ export async function saveAssistantOutboxIntentIfUnchanged(input: {
   intent: AssistantOutboxIntent
 }> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(
       paths.outboxDirectory,
       input.intent.intentId,
@@ -759,6 +774,8 @@ export async function listAssistantOutboxIntentsLocal(
   return listAssistantOutboxIntentsLocalStore(vault, onScan)
 }
 
+export { listAssistantOutboxIntentsForTurns } from './outbox/store.js'
+
 export async function listAssistantOutboxIntentsForAutoReplyRoute(
   input: AssistantOutboxAutoReplyRouteQuery,
 ): Promise<AssistantOutboxIntent[]> {
@@ -806,7 +823,7 @@ async function dispatchAssistantOutboxIntentInternal(input: DispatchAssistantOut
 }): Promise<DispatchAssistantOutboxIntentResult> {
   const now = input.now ?? new Date()
   const prepared = await withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
     const intent = await readAssistantOutboxIntentAtPath(intentPath, {
       vault: input.vault,
@@ -1239,7 +1256,17 @@ async function dispatchAssistantOutboxIntentInternal(input: DispatchAssistantOut
     preparedDispatchReserved = input.dispatchHooks?.prepareDispatchIntent !== undefined
 
     const dispatchDependencies = withAssistantOutboxSignal(
-      input.dependencies,
+      withAssistantOutboxRecapVideo(input.dependencies, dispatchIntent.recapVideo, async (next) => {
+        const persisted = await persistAssistantOutboxIntentRecapVideo({
+          intentPath: dispatchIntentPath,
+          next,
+          persistedAt: new Date(),
+          sending: effectiveDispatchIntent,
+          vault: input.vault,
+        })
+        effectiveDispatchIntent = persisted
+        dispatchFailureOwnerIntent = persisted
+      }),
       input.signal,
     )
     const delivered = await sendAssistantOutboxDispatchIntent({
@@ -1429,6 +1456,25 @@ async function dispatchAssistantOutboxIntentInternal(input: DispatchAssistantOut
       session: null,
     }
   }
+}
+
+/** A recap video rides only a text-only Linq message: its first send is where the video goes. A replayed
+ * create reuses the stored intent and never adds or replaces its video. */
+function recapVideoIntentField(input: {
+  channel: string | null; card: AssistantResponseCard | null; media: readonly AssistantResponseMedia[]
+  operation: AssistantOutboxOperation | null; recapVideo: AssistantOutboxIntent['recapVideo'] | null | undefined
+}): { recapVideo?: NonNullable<AssistantOutboxIntent['recapVideo']> } {
+  const textOnlyLinq = input.channel === 'linq' && input.card === null && input.media.length === 0 && !input.operation
+  return input.recapVideo && textOnlyLinq ? { recapVideo: input.recapVideo } : {}
+}
+
+/** The Linq sender's view of an intent's recap video, and how it saves its one decision. */
+function withAssistantOutboxRecapVideo(
+  dependencies: AssistantChannelDependencies | undefined,
+  video: AssistantOutboxIntent['recapVideo'],
+  persist: NonNullable<AssistantChannelDependencies['linqRecapVideo']>['persist'],
+): AssistantChannelDependencies | undefined {
+  return video ? { ...(dependencies ?? {}), linqRecapVideo: { video, persist } } : dependencies
 }
 
 export function assistantOutboxIntentIntrinsicallyRequiresTerminalConfirmation(intent: AssistantOutboxIntent): boolean {
@@ -1707,6 +1753,7 @@ export async function deliverAssistantOutboxMessage(input: {
   message: string
   nativeReplyRequested?: AssistantOutboxIntent['nativeReplyRequested']
   privateCompletionContinuitySessionId?: string | null
+  recapVideo?: AssistantOutboxIntent['recapVideo'] | null
   subject?: string | null
   replyToMessageId?: string | null
   signal?: AbortSignal
@@ -1746,6 +1793,7 @@ export async function deliverAssistantOutboxMessage(input: {
     identityId: input.identityId,
     media: input.media,
     message: input.message,
+    recapVideo: input.recapVideo,
     ...(input.privateCompletionContinuitySessionId === undefined
       ? {}
       : {
@@ -2054,11 +2102,18 @@ async function sendAssistantOutboxDispatchIntent(input: AssistantOutboxDispatchM
   return sendAssistantOutboxDispatchMessage(input)
 }
 
+function assertClinicalReplyDispatchRoute(input: AssistantOutboxDispatchMessage & { dependencies?: AssistantChannelDependencies }) {
+  assertClinicalTextTransportAvailable(input.deliveryIdempotencyKey, input.channel === 'linq' && input.threadIsDirect === true
+    && Boolean(input.threadId && input.dependencies?.sendLinq) && !input.explicitTarget
+    && input.bindingDelivery?.kind === 'thread' && input.bindingDelivery.target === input.threadId)
+}
+
 export async function sendAssistantOutboxDispatchMessage(input: AssistantOutboxDispatchMessage & {
   dependencies?: AssistantChannelDependencies
   signal?: AbortSignal
   vault: string
 }): Promise<Awaited<ReturnType<typeof deliverAssistantMessageOverBinding>>> {
+  assertClinicalReplyDispatchRoute(input)
   const subject = normalizeAssistantOutboxDispatchSubject(input)
 
   return materializeAssistantOutboxDeliveredSession({
@@ -2127,6 +2182,7 @@ async function sendAssistantOutboxDispatchReaction(input: AssistantOutboxDispatc
   dependencies?: AssistantChannelDependencies
   vault: string
 }): Promise<Awaited<ReturnType<typeof deliverAssistantMessageOverBinding>>> {
+  assertClinicalTextTransportAvailable(input.deliveryIdempotencyKey)
   const channel = normalizeNullableString(input.channel)
   const adapter = getAssistantChannelAdapter(channel)
   if (!adapter?.setMessageReaction) {
@@ -2337,7 +2393,7 @@ export async function beginAssistantOutboxIntentMirrorDispatch(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2368,7 +2424,7 @@ export async function beginAssistantOutboxIntentMirrorPreparedDispatch(input: {
   vault: string
 }): Promise<AssistantOutboxPreparedMirrorDispatch | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2403,7 +2459,7 @@ export async function markAssistantOutboxIntentMirrorRetryableById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2432,7 +2488,7 @@ export async function resetAssistantOutboxPreparedDispatchById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2463,7 +2519,7 @@ export async function markAssistantOutboxIntentMirrorTerminalById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2494,7 +2550,7 @@ export async function markAssistantOutboxIntentSentById(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   const paths = resolveAssistantStatePaths(input.vault)
-  await ensureAssistantState(paths)
+  await ensureAssistantOutboxDirectories(paths)
   const intentPath = resolveAssistantOutboxIntentPath(paths.outboxDirectory, input.intentId)
   const intent = await readAssistantOutboxIntentAtPath(intentPath, {
     vault: input.vault,
@@ -2534,7 +2590,7 @@ export async function markAssistantOutboxMessageVolumeReceiptRecorded(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(
       paths.outboxDirectory,
       input.intentId,
@@ -2582,7 +2638,7 @@ export async function rescheduleAssistantOutboxMessageVolumeReceipt(input: {
   vault: string
 }): Promise<AssistantOutboxIntent | null> {
   return withAssistantRuntimeWriteLock(input.vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await ensureAssistantOutboxDirectories(paths)
     const intentPath = resolveAssistantOutboxIntentPath(
       paths.outboxDirectory,
       input.intentId,

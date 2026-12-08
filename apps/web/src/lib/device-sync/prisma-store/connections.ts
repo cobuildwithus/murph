@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { activeHostedPersonAccessSql } from "../../hosted-onboarding/member-access-projections";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { deviceSyncError } from "@murphai/device-syncd/errors";
@@ -57,10 +58,8 @@ import {
   sanitizeHostedConnectionLastErrorMessage,
   generateHostedRandomPrefixedId,
 } from "../shared";
-import type { HostedLocalHeartbeatStateUpdate } from "../local-heartbeat";
 import type {
   HostedDeviceSyncDueReconcileConnectionRecord,
-  HostedConnectionRefreshLeaseClaimResult,
   HostedPrismaTransactionClient,
 } from "./types";
 import {
@@ -789,40 +788,6 @@ export class PrismaHostedConnectionStore {
     });
   }
 
-  async syncDurableConnectionLocalHeartbeatState(
-    account: Pick<PublicDeviceSyncAccount, "externalAccountId" | "id">,
-    localState: HostedLocalHeartbeatStateUpdate,
-    tx?: HostedPrismaTransactionClient,
-  ): Promise<PublicDeviceSyncAccount | null> {
-    const prisma = tx ?? this.prisma;
-    const update = await prisma.deviceConnection.updateMany({
-      where: {
-        id: account.id,
-        status: { not: "reauthorization_required" },
-      },
-      data: buildHostedLocalHeartbeatUpdateData(localState),
-    });
-    if (update.count === 0) {
-      return null;
-    }
-
-    const record = await prisma.deviceConnection.findFirst({
-      where: { id: account.id },
-      ...hostedConnectionRecordArgs,
-    });
-    if (!record) {
-      return null;
-    }
-
-    return await this.buildDurableConnectionRecord(
-      record,
-      {
-        externalAccountId: account.externalAccountId,
-      },
-      prisma,
-    );
-  }
-
   async listConnectionsForUser(userId: string): Promise<PublicDeviceSyncAccount[]> {
     const records = await this.listConnectionRecordsForUser(userId);
     return Promise.all(records.map((record) => this.buildDurableConnectionRecord(record)));
@@ -839,7 +804,7 @@ export class PrismaHostedConnectionStore {
   }
 
   async listMemberConnectionStatuses(input: {
-    limit: number;
+    limit?: number;
     provider: string;
     status: "active" | "all" | "not_disconnected";
     userId: string;
@@ -847,10 +812,10 @@ export class PrismaHostedConnectionStore {
     const provider = normalizeNullableString(input.provider);
     const userId = normalizeNullableString(input.userId);
     if (!provider || !userId) {
-      throw new TypeError("Hosted device-sync member connection status query requires member and provider ids.");
+      throw new ContractValidationError("Hosted device-sync member connection status query requires member and provider ids.");
     }
-    if (!Number.isSafeInteger(input.limit) || input.limit < 1) {
-      throw new TypeError("Hosted device-sync member connection status query requires a positive safe limit.");
+    if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) {
+      throw new ContractValidationError("Hosted device-sync member connection status query requires a positive safe limit.");
     }
 
     const records = await this.prisma.deviceConnection.findMany({
@@ -866,7 +831,7 @@ export class PrismaHostedConnectionStore {
         userId,
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
-      take: input.limit + 1,
+      take: input.limit === undefined ? undefined : input.limit + 1,
       select: {
         id: true,
         setupPhase: true,
@@ -874,7 +839,7 @@ export class PrismaHostedConnectionStore {
       },
     });
 
-    if (records.length > input.limit) {
+    if (input.limit !== undefined && records.length > input.limit) {
       throw deviceSyncError({
         code: "MEMBER_CONNECTION_STATUS_SNAPSHOT_SATURATED",
         httpStatus: 503,
@@ -954,90 +919,6 @@ export class PrismaHostedConnectionStore {
       testCodec: this.testCodec,
       tokenConnectionIds: input.tokenConnectionIds,
     });
-  }
-
-  async claimConnectionRefreshLease(input: {
-    connectionId: string;
-    userId: string;
-    tokenVersion: number;
-    leaseOwner: string;
-    leaseExpiresAt: string;
-    now: string;
-    tx?: HostedPrismaTransactionClient;
-  }): Promise<HostedConnectionRefreshLeaseClaimResult> {
-    const prisma = input.tx ?? this.prisma;
-    const claim = await prisma.deviceConnection.updateMany({
-      where: {
-        id: input.connectionId,
-        userId: input.userId,
-        tokenVersion: input.tokenVersion,
-        status: "active",
-        refreshLeaseExpiresAt: null,
-        refreshLeaseOwner: null,
-        refreshLeaseTokenVersion: null,
-      },
-      data: {
-        refreshLeaseExpiresAt: new Date(input.leaseExpiresAt),
-        refreshLeaseOwner: input.leaseOwner,
-        refreshLeaseTokenVersion: input.tokenVersion,
-      },
-    });
-
-    if (claim.count > 0) {
-      return { status: "claimed" };
-    }
-
-    const record = await prisma.deviceConnection.findFirst({
-      where: {
-        id: input.connectionId,
-        userId: input.userId,
-      },
-      select: {
-        id: true,
-        refreshLeaseExpiresAt: true,
-        refreshLeaseOwner: true,
-        refreshLeaseTokenVersion: true,
-        tokenVersion: true,
-      },
-    });
-
-    if (!record || record.tokenVersion !== input.tokenVersion) {
-      return { status: "version_changed" };
-    }
-
-    if (record.refreshLeaseOwner && record.refreshLeaseExpiresAt) {
-      if (record.refreshLeaseExpiresAt.getTime() > Date.parse(input.now)) {
-        return {
-          status: "in_progress",
-          leaseExpiresAt: record.refreshLeaseExpiresAt.toISOString(),
-        };
-      }
-
-      return { status: "stale" };
-    }
-
-    return { status: "stale" };
-  }
-
-  async clearConnectionRefreshLease(input: {
-    connectionId: string;
-    leaseOwner: string;
-    tx?: HostedPrismaTransactionClient;
-  }): Promise<boolean> {
-    const prisma = input.tx ?? this.prisma;
-    const result = await prisma.deviceConnection.updateMany({
-      where: {
-        id: input.connectionId,
-        refreshLeaseOwner: input.leaseOwner,
-      },
-      data: {
-        refreshLeaseExpiresAt: null,
-        refreshLeaseOwner: null,
-        refreshLeaseTokenVersion: null,
-      },
-    });
-
-    return result.count > 0;
   }
 
   async clearStaleConnectionRefreshLease(input: {
@@ -1352,6 +1233,7 @@ export class PrismaHostedConnectionStore {
         and "connection"."next_reconcile_at" is not null
         and "connection"."next_reconcile_at" <= ${input.dueAt}
         and "member"."suspended_at" is null
+        and "member"."runtime_dormant_at" is null
         and ${activeHostedPersonAccessSql(Prisma.sql`"member"`)}
         -- A missing historical grant remains compatible with legacy members.
         -- Only an explicit withdrawal removes scheduled-sync authority.
@@ -1380,6 +1262,8 @@ export class PrismaHostedConnectionStore {
         case when
           counters.consumed_seq = counters.next_seq - 1
           and dirty.connection_id is not null
+          -- A deferred batch is owned by the deferred-wake sweeper, not orphaned.
+          and dirty.wake_deferred_until is null
           and workspace.redacted_status_json->>'hostedMailboxSystemHandledThroughSeq' = counters.consumed_seq::text
           and workspace.redacted_status_json->'hostedMailboxSystemDeviceSyncContinuationSeqs' = '[]'::jsonb
           and workspace.redacted_status_json->'hostedMailboxSystemFirstPendingSeq' = 'null'::jsonb
@@ -1881,34 +1765,6 @@ function buildHostedCredentialMetadata(
   }
 
   return sanitizeHostedDeviceSyncCredentialMetadata(subjectMetadata);
-}
-
-function buildHostedLocalHeartbeatUpdateData(
-  localState: HostedLocalHeartbeatStateUpdate,
-): {
-  lastErrorCode?: string | null;
-  lastErrorMessage?: string | null;
-  lastSyncCompletedAt?: Date | null;
-  lastSyncErrorAt?: Date | null;
-  lastSyncStartedAt?: Date | null;
-} {
-  return {
-    ...("lastSyncStartedAt" in localState
-      ? { lastSyncStartedAt: maybeDate(localState.lastSyncStartedAt ?? null) }
-      : {}),
-    ...("lastSyncCompletedAt" in localState
-      ? { lastSyncCompletedAt: maybeDate(localState.lastSyncCompletedAt ?? null) }
-      : {}),
-    ...("lastSyncErrorAt" in localState
-      ? { lastSyncErrorAt: maybeDate(localState.lastSyncErrorAt ?? null) }
-      : {}),
-    ...("lastErrorCode" in localState
-      ? { lastErrorCode: normalizeNullableString(localState.lastErrorCode ?? null) }
-      : {}),
-    ...("lastErrorMessage" in localState
-      ? { lastErrorMessage: sanitizeHostedConnectionLastErrorMessage(localState.lastErrorMessage ?? null) }
-      : {}),
-  };
 }
 
 // The preflight is advisory. Call again after the member lock before mutation.

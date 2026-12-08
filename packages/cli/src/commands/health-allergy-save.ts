@@ -3,14 +3,11 @@ import { ALLERGY_CRITICALITIES, ALLERGY_STATUSES } from "@murphai/contracts";
 import type { upsertAllergy } from "@murphai/core";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import { localDateSchema, pathSchema } from "@murphai/operator-config/vault-cli-contracts";
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
+import type { VaultServices } from "@murphai/vault-usecases";
 import {
   createHealthEntityCrudGroup,
 } from "./health-entity-command-registry.js";
-import { suggestedCommandsCta } from "./command-factory-primitives.js";
 
 const allergySlugSchema = z
   .string()
@@ -157,27 +154,7 @@ export function registerAllergyCommands(
       );
       const saved = toAllergySaveResult(context.options.vault, result);
 
-      return context.ok(saved, {
-        cta: suggestedCommandsCta([
-          {
-            command: "allergy show",
-            args: {
-              id: saved.allergyId,
-            },
-            description: "Show the saved allergy record.",
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: "allergy list",
-            description: "List allergies.",
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      });
+      return saved;
     },
   });
 

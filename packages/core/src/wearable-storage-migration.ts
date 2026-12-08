@@ -500,6 +500,17 @@ export async function pruneWearableDenseRawTimeseries({
   });
 }
 
+function emptyRawTombstoneRun(hasMore: boolean, skippedCount = 0): RawTombstoneRunResult {
+  return {
+    bytesAfter: 0,
+    bytesBefore: 0,
+    hasMore,
+    skippedCount,
+    tombstonedCount: 0,
+    touchedPaths: [],
+  };
+}
+
 async function tombstoneRawArtifactClass(input: {
   artifactClass: PreparedRawTombstone["artifactClass"];
   denseRetentionPolicy?: {
@@ -531,14 +542,7 @@ async function tombstoneRawArtifactClass(input: {
       if (!opportunistic || !(error instanceof VaultError) || error.code !== "CANONICAL_WRITE_LOCKED") {
         throw error;
       }
-      return {
-        bytesAfter: 0,
-        bytesBefore: 0,
-        hasMore: true,
-        skippedCount: 0,
-        tombstonedCount: 0,
-        touchedPaths: [],
-      };
+      return emptyRawTombstoneRun(true);
     }
 
     try {
@@ -571,29 +575,9 @@ async function tombstoneRawArtifactClassLocked(input: {
     shouldContinue,
   });
   if (manifestReadResult.interrupted) {
-    return {
-      bytesAfter: 0,
-      bytesBefore: 0,
-      hasMore: true,
-      skippedCount: 0,
-      tombstonedCount: 0,
-      touchedPaths: [],
-    };
+    return emptyRawTombstoneRun(true);
   }
   const manifestSnapshots = manifestReadResult.snapshots;
-  const ledgerRawReferences = await collectLedgerRawReferences(input.vaultRoot, {
-    shouldContinue,
-  });
-  if (ledgerRawReferences.kind === "interrupted") {
-    return {
-      bytesAfter: 0,
-      bytesBefore: 0,
-      hasMore: true,
-      skippedCount: 0,
-      tombstonedCount: 0,
-      touchedPaths: [],
-    };
-  }
   const groups = collectRawArtifactReferenceGroups(manifestSnapshots, input.predicate)
     .filter((references) => isRawTombstoneReferenceGroupInScope({
       artifactClass: input.artifactClass,
@@ -602,6 +586,15 @@ async function tombstoneRawArtifactClassLocked(input: {
       references,
     }))
     .sort((left, right) => largestReferenceByteSize(right) - largestReferenceByteSize(left));
+  if (groups.length === 0) {
+    return emptyRawTombstoneRun(!shouldContinue());
+  }
+  const ledgerRawReferences = await collectLedgerRawReferences(input.vaultRoot, {
+    shouldContinue,
+  });
+  if (ledgerRawReferences.kind === "interrupted") {
+    return emptyRawTombstoneRun(true);
+  }
   const prepared: PreparedRawTombstone[] = [];
   const touchedManifestPaths = new Set<string>();
   let skippedCount = 0;
@@ -628,7 +621,6 @@ async function tombstoneRawArtifactClassLocked(input: {
 
     const tombstone = await prepareRawArtifactTombstone({
       artifactClass: input.artifactClass,
-      denseRetentionPolicy: input.denseRetentionPolicy,
       invalidManifestDirectories: manifestReadResult.invalidDirectories,
       ledgerRawReferences,
       manifestSnapshots,
@@ -664,14 +656,7 @@ async function tombstoneRawArtifactClassLocked(input: {
   // foreground arrives; a commit already in progress must finish atomically.
   const yieldedBeforeCommit = input.shouldYield?.() === true;
   if (prepared.length === 0 || yieldedBeforeCommit) {
-    return {
-      bytesAfter: 0,
-      bytesBefore: 0,
-      hasMore: hasMore || yieldedBeforeCommit,
-      skippedCount,
-      tombstonedCount: 0,
-      touchedPaths: [],
-    };
+    return emptyRawTombstoneRun(hasMore || yieldedBeforeCommit, skippedCount);
   }
 
   const touchedPaths = [
@@ -737,9 +722,6 @@ async function tombstoneRawArtifactClassLocked(input: {
 
 async function prepareRawArtifactTombstone(input: {
   artifactClass: PreparedRawTombstone["artifactClass"];
-  denseRetentionPolicy?: {
-    includeRecent: boolean;
-  };
   invalidManifestDirectories: ReadonlySet<string>;
   ledgerRawReferences: LedgerRawReferenceScan;
   manifestSnapshots: readonly RawManifestSnapshot[];
@@ -759,13 +741,6 @@ async function prepareRawArtifactTombstone(input: {
     return null;
   }
   if (!artifactPathBelongsToRawDirectory(targetArtifact, firstReference.manifest.rawDirectory)) {
-    return null;
-  }
-  if (
-    input.artifactClass === "dense_provider_timeseries"
-    && input.denseRetentionPolicy?.includeRecent !== true
-    && !isDenseRawReferenceGroupOlderThanRetentionWindow(input.references, input.now)
-  ) {
     return null;
   }
   const hasRequiredEvidence = await manifestsHaveRequiredEvidenceFiles({

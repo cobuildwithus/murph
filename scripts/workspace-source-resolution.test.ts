@@ -15,10 +15,43 @@ import {
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 describe("workspace source resolution", () => {
+  it("keeps the complete Web typecheck independent of built workspace declarations", () => {
+    const output = execFileSync(process.execPath, [
+      path.join(repoRoot, "scripts/run-typescript.mjs"), "web", "-p", "apps/web/tsconfig.json",
+      "--listFilesOnly", "--pretty", "false",
+    ], { cwd: repoRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    const workspaceArtifacts = output.split(/\r?\n/u)
+      .map(file => path.relative(repoRoot, file))
+      .filter(file => /^packages[/\\][^/\\]+[/\\](?:dist|\.test-dist)[/\\]/u.test(file));
+    // Ordinary Web typecheck catches unresolved imports on a clean checkout;
+    // this companion check catches imports masked by an earlier package build.
+    expect(workspaceArtifacts).toEqual([]);
+  });
+
   it.each([
+    { packageName: "query", entry: "browser-replica.ts", specifier: "@murphai/query/browser-replica", symbol: "createBrowserVaultMetricSelectionRows" },
+    { packageName: "query", entry: "medical-summary-pdf.ts", specifier: "@murphai/query/medical-summary-pdf", symbol: "renderMedicalSummaryPdf" },
+    { packageName: "vault-usecases", entry: "health-cli-descriptors.ts", specifier: "@murphai/vault-usecases/health-cli-descriptors", symbol: "healthListResultSchema" },
+    { packageName: "vault-usecases", entry: "option-utils.ts", specifier: "@murphai/vault-usecases/option-utils", symbol: "normalizeRepeatableFlagOption" },
+    { packageName: "vault-usecases", entry: "json-input.ts", specifier: "@murphai/vault-usecases/json-input", symbol: "inputFileOptionSchema" },
+    { packageName: "contracts", entry: "health-entities.ts", specifier: "@murphai/contracts/health-entities", symbol: "healthEntityDefinitions" },
+    { packageName: "contracts", entry: "shares.ts", specifier: "@murphai/contracts/shares", symbol: "foodUpsertPayloadSchema" },
+    { packageName: "contracts", entry: "time.ts", specifier: "@murphai/contracts/time", symbol: "toLocalDayKey" },
+    { packageName: "contracts", entry: "zod.ts", specifier: "@murphai/contracts/zod", symbol: "jsonObjectSchema" },
+    { packageName: "contracts", entry: "constants.ts", specifier: "@murphai/contracts/constants", symbol: "CONDITION_CLINICAL_STATUSES" },
     { packageName: "core", entry: "event-read.ts", specifier: "@murphai/core/event-read", symbol: "readEvent" },
+    { packageName: "core", entry: "clinical-event-read.ts", specifier: "@murphai/core/clinical-event-read", symbol: "readClinicalPresentationAliases" },
+    { packageName: "contracts", entry: "recap-show.ts", specifier: "@murphai/contracts/recap-show", symbol: "gameRecapDraftSchema" },
+    { packageName: "contracts", entry: "recap-material.ts", specifier: "@murphai/contracts/recap-material", symbol: "recapMaterialSchema" },
+    { packageName: "contracts", entry: "recap-validation.ts", specifier: "@murphai/contracts/recap-validation", symbol: "withValidGameSuperlatives" },
+    { packageName: "contracts", entry: "supplement-label.ts", specifier: "@murphai/contracts/supplement-label", symbol: "projectCompactSupplementLabel" },
+    { packageName: "contracts", entry: "zod-runtime.ts", specifier: "@murphai/contracts/zod-runtime", symbol: "object" },
+    { packageName: "contracts", entry: "validation-error.ts", specifier: "@murphai/contracts/validation-error", symbol: "ContractValidationError" },
+    { packageName: "contracts", entry: "elevenlabs-music.ts", specifier: "@murphai/contracts/elevenlabs-music", symbol: "elevenLabsMusicModelIds" },
+    { packageName: "operator-config", entry: "generated-audio.ts", specifier: "@murphai/operator-config/generated-audio", symbol: "inspectGeneratedMp3Audio" },
     { packageName: "device-syncd", entry: "service.ts", specifier: "@murphai/device-syncd/service", symbol: "SqliteDeviceSyncStore" },
     { packageName: "hosted-execution", entry: "usage-diagnostics.ts", specifier: "@murphai/hosted-execution/usage-diagnostics", symbol: "parseHostedUsageDiagnosticsRequest" },
+    { packageName: "hosted-execution", entry: "request-input.ts", specifier: "@murphai/hosted-execution/request-input", symbol: "parseInput" },
     { packageName: "importers", entry: "clinical-records/index.ts", specifier: "@murphai/importers/clinical-records", symbol: "readClinicalAttachmentText" },
   ])("resolves $specifier through Web source when package dist is absent", ({ packageName, entry, specifier, symbol }) => {
     const fixtureRoot = fs.mkdtempSync(path.join(tmpdir(), "murph-web-source-"));
@@ -72,6 +105,12 @@ describe("workspace source resolution", () => {
 
     expect(resolveAliasReplacement(aliases, "@murphai/hosted-execution")).toBe(
       path.join(repoRoot, "packages/hosted-execution/src/index.ts"),
+    );
+    expect(resolveAliasReplacement(aliases, "@murphai/contracts/recap-show")).toBe(
+      path.join(repoRoot, "packages/contracts/src/recap-show.ts"),
+    );
+    expect(resolveAliasReplacement(aliases, "@murphai/operator-config/generated-audio")).toBe(
+      path.join(repoRoot, "packages/operator-config/src/generated-audio.ts"),
     );
     expect(resolveAliasReplacement(aliases, "@murphai/clinical-records")).toBe(
       path.join(repoRoot, "packages/clinical-records/src/index.ts"),
@@ -179,6 +218,9 @@ describe("workspace source resolution", () => {
     );
     expect(resolveAliasReplacement(aliases, "@murphai/hosted-execution/usage-diagnostics")).toBe(
       path.join(repoRoot, "packages/hosted-execution/src/usage-diagnostics.ts"),
+    );
+    expect(resolveAliasReplacement(aliases, "@murphai/operator-config/operator-config/storage")).toBe(
+      path.join(repoRoot, "packages/operator-config/src/operator-config/storage.ts"),
     );
     expect(resolveAliasReplacement(aliases, "@murphai/vault-usecases/testing")).toBe(
       path.join(repoRoot, "packages/vault-usecases/src/testing.ts"),

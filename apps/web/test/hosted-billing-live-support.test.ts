@@ -69,6 +69,7 @@ describe("hosted billing live browser support", () => {
 
   it("passes only the fixture contract and allowlisted process values to Stripe CLI", () => {
     expect(buildStripeFixtureChildEnvironmentForTest({
+      email: "starter.fixture@example.invalid",
       expectedAmount: 800,
       runId: "billing_pr_123_run_456",
       scenario: "starter-pulse-checkout",
@@ -83,6 +84,7 @@ describe("hosted billing live browser support", () => {
       },
     })).toEqual({
       HOME: "/tmp/opaque-home",
+      MURPH_HOSTED_STRIPE_FIXTURE_EMAIL: "starter.fixture@example.invalid",
       MURPH_HOSTED_STRIPE_FIXTURE_EXPECTED_AMOUNT: "800",
       MURPH_HOSTED_STRIPE_FIXTURE_RUN_ID: "billing_pr_123_run_456",
       MURPH_HOSTED_STRIPE_FIXTURE_SCENARIO: "starter-pulse-checkout",
@@ -109,6 +111,9 @@ describe("hosted billing live browser support", () => {
     );
     expect(fixtureSource).toContain(
       "${.env:MURPH_HOSTED_STRIPE_FIXTURE_RUN_ID}",
+    );
+    expect(fixtureSource).toContain(
+      '"email": "${.env:MURPH_HOSTED_STRIPE_FIXTURE_EMAIL}"',
     );
   });
 
@@ -193,24 +198,14 @@ describe("hosted billing live browser support", () => {
     const homeCommitted = new Promise<void>((resolve) => {
       releaseHomeCommit = resolve;
     });
-    const homeHeadingWaitFor = vi.fn(async () => undefined);
-    const homeHeaderGetByRole = vi.fn((role: string, options: unknown) => {
+    const homeHeadingWaitFor = vi.fn(() => homeCommitted);
+    const getByRole = vi.fn((role: string, options: unknown) => {
       expect(role).toBe("heading");
       expect(options).toEqual({ exact: true, name: "Welcome to Murph" });
       return { waitFor: homeHeadingWaitFor };
     });
-    const homeEyebrowLocator = vi.fn((selector: string) => {
-      expect(selector).toBe("xpath=parent::div");
-      return { getByRole: homeHeaderGetByRole };
-    });
-    const homeWaitFor = vi.fn(() => homeCommitted);
-    const getByText = vi.fn((text: string, options: unknown) => {
-      expect(text).toBe("Live Well");
-      expect(options).toEqual({ exact: true });
-      return { locator: homeEyebrowLocator, waitFor: homeWaitFor };
-    });
     const page = {
-      getByText,
+      getByRole,
       goto: vi.fn(async () => navigation),
       waitForResponse: vi.fn(async (
         predicate: (response: ReturnType<typeof createApiResponse>) => boolean,
@@ -236,9 +231,8 @@ describe("hosted billing live browser support", () => {
     });
 
     await vi.waitFor(() => {
-      expect(homeWaitFor).toHaveBeenCalledOnce();
+      expect(homeHeadingWaitFor).toHaveBeenCalledOnce();
     });
-    expect(homeHeadingWaitFor).not.toHaveBeenCalled();
     expect(activationSettled).toBe(false);
     releaseHomeCommit();
     await activation;
@@ -249,7 +243,7 @@ describe("hosted billing live browser support", () => {
     );
     expect(waitForURL).toHaveBeenCalledOnce();
     expect(homeHeadingWaitFor).toHaveBeenCalledOnce();
-    expect(homeWaitFor.mock.invocationCallOrder[0]).toBeGreaterThan(
+    expect(homeHeadingWaitFor.mock.invocationCallOrder[0]).toBeGreaterThan(
       waitForURL.mock.invocationCallOrder[0] ?? 0,
     );
   });
@@ -378,6 +372,8 @@ describe("official Stripe Checkout fixture diagnostics", () => {
     ["payment decline", 402, "card_error", "card_declined", "payment_method"],
     ["payment authentication", 402, "card_error", "authentication_required", "payment_method"],
     ["payment state", 400, "invalid_request_error", "payment_intent_unexpected_state", undefined],
+    ["payment method state", 400, "invalid_request_error", "payment_method_unexpected_state", "payment_method"],
+    ["payment method address", 400, "invalid_request_error", "payment_method_billing_details_address_missing", "payment_method"],
     ["API failure", 500, "api_error", undefined, undefined],
     ["idempotency mismatch", 400, "idempotency_error", undefined, undefined],
   ] as const)("distinguishes %s through the sanitizer", async (
@@ -499,6 +495,7 @@ describe("official Stripe Checkout fixture diagnostics", () => {
       ["fixtures", expect.stringMatching(/complete-checkout-session\.json$/u)],
       {
         env: buildStripeFixtureChildEnvironmentForTest({
+          email: "starter.fixture@example.invalid",
           expectedAmount: 800,
           runId: "billing_clock_fixture",
           scenario: "checkout",
@@ -634,6 +631,7 @@ describe("official Stripe Checkout fixture diagnostics", () => {
       id: "cs_test_fixture",
       amount_total: 800,
       customer: null,
+      customer_email: "starter.fixture@example.invalid",
       livemode: false,
       metadata,
       mode: "subscription",

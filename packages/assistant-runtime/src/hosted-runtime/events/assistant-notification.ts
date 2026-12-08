@@ -1,9 +1,10 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { isHostedRetiredAssistantNotificationProfile } from "@murphai/hosted-execution/contracts";
 import { GAME_RECAP_GENERATION_RETIRED, gameGroupMissedCheckInPolicySchema, parseGameRecapEventId } from "@murphai/hosted-execution/runtime-control";
 import { buildHostedGameChatBootstrapPolicy, isHostedGameBootstrapUnavailable } from "./game-chat-bootstrap.ts";
 import type { HostedRuntimeGroupToolPort } from "../platform.ts";
 import { resolveHostedOperatorModelProvider } from "../codex-runtime-env.ts";
-import { HOSTED_ASSISTANT_GPT_61_SOL_MODEL } from "@murphai/hosted-execution/assistant-model";
+import { HOSTED_ASSISTANT_SOL_MODEL } from "@murphai/hosted-execution/assistant-model";
 import { createHash } from "node:crypto";
 
 import { buildHostedNotificationAutomationRoute } from "../current-delivery-route.ts";
@@ -48,6 +49,8 @@ import {
 import {
   HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_EVENT_ID_PREFIX,
   HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_TTL_MS,
+  HOSTED_RUNTIME_GROUP_JOURNAL_EVENT_ID_PREFIX,
+  HOSTED_RUNTIME_GROUP_JOURNAL_QUESTION_TTL_MS,
 } from "@murphai/hosted-execution/runtime-control";
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
 import { emitHostedAssistantContextTraceLog } from "../context-diagnostics.ts";
@@ -67,6 +70,8 @@ const HOSTED_ASSISTANT_NOTIFICATION_EVENT_PREFIX =
   "assistant.notification.requested:";
 const HOSTED_GROUP_CONTEXT_HANDOFF_EXPIRED_ERROR_CODE =
   "HOSTED_GROUP_CONTEXT_HANDOFF_EXPIRED";
+const HOSTED_GROUP_JOURNAL_QUESTION_EXPIRED_ERROR_CODE =
+  "HOSTED_GROUP_JOURNAL_QUESTION_EXPIRED";
 const HOSTED_OPERATOR_TASK_ALREADY_COMPLETED_ERROR_CODE =
   "HOSTED_OPERATOR_TASK_ALREADY_COMPLETED";
 const HOSTED_OPERATOR_TASK_EXPIRED_ERROR_CODE = "HOSTED_OPERATOR_TASK_EXPIRED";
@@ -575,10 +580,7 @@ export async function executeHostedAssistantNotificationWake(input: {
   );
 
   return createNoopMailboxEffect({
-    conversationMetrics: null,
-    deliveryIntentIds,
-    mailboxLane: "assistant-notification",
-    redactedLogEntries,
+    conversationMetrics: null, deliveryIntentIds, mailboxLane: "assistant-notification", redactedLogEntries,
   });
 }
 
@@ -675,7 +677,7 @@ function emitHostedAssistantNotificationLifecycleLog(input: {
     ...input,
     details: {
       ...buildHostedAssistantNotificationLogDetails(input.wake),
-      ...(input.extraDetails ?? {}),
+      ...input.extraDetails,
     },
   });
 }
@@ -692,7 +694,7 @@ function emitHostedMemberActivationSignupWelcomeLifecycleLog(input: {
     ...input,
     details: {
       ...buildHostedMemberActivationSignupWelcomeLogDetails(input.wake),
-      ...(input.extraDetails ?? {}),
+      ...input.extraDetails,
     },
   });
 }
@@ -743,7 +745,7 @@ function emitHostedNotificationLifecycleLog(input: {
     phase: input.phase,
     redacted: {
       ...input.details,
-      ...(extractHostedAssistantNotificationRedactedDetails(input.error) ?? {}),
+      ...extractHostedAssistantNotificationRedactedDetails(input.error),
       ...(input.error === undefined ? {} : { errorCode: deriveHostedExecutionErrorCode(input.error) }),
     },
   };
@@ -835,7 +837,8 @@ function gameRecapHostedScope(
   }
   return {
     gameRecapScope: { gameId: policy.gameId, eventId: policy.eventId, pairFingerprint: policy.pairFingerprint,
-      ...(policy.loreAccess ? { loreAccess: policy.loreAccess } : {}) },
+      ...(policy.loreAccess ? { loreAccess: policy.loreAccess } : {}), ...(policy.show ? { show: true as const } : {}),
+      ...(policy.video ? { video: true as const } : {}) },
     groupTool: groupToolPort,
   };
 }
@@ -899,6 +902,8 @@ function buildAssistantNotificationInput(
         }
       }
     : null;
+  const beforeDelivery = authorizeOperatorTask
+    ?? createHostedGroupJournalQuestionExpiryCheck(wake);
   const scopedExecutionContext = scopeGameHostExecutionContext(wake, executionContext, groupToolPort);
   const notificationInput = buildAssistantNotificationInputFromRoute({
     assistantTurnOrdinal: "assistant-notification:1",
@@ -916,7 +921,7 @@ function buildAssistantNotificationInput(
             }
           },
         }),
-    ...(authorizeOperatorTask ? { beforeDelivery: authorizeOperatorTask } : {}),
+    ...(beforeDelivery ? { beforeDelivery } : {}),
     deliveryDedupeToken: wake.notification.deliveryDedupeToken ?? null,
     deliveryDispatchMode: forceQueueOnly
       ? "queue-only"
@@ -954,7 +959,17 @@ function buildAssistantNotificationInput(
     vault,
     wake,
   });
+  withPairShowTarget(notificationInput, wake, executionContext);
   return withOperatorTaskExecution(notificationInput, operatorTask, executionContext);
+}
+
+function withPairShowTarget(notificationInput: AssistantNotificationInput, wake: HostedExecutionAssistantNotificationRequestedWake, executionContext: AssistantExecutionContext): void {
+  if (wake.notification.responsePolicy?.kind === "require_game_recap" && wake.notification.responsePolicy.show) {
+    // A show is written once a game, off the reply path: medium reasoning finds more of the week's jokes than low.
+    notificationInput.serviceTier = "flex";
+    notificationInput.assistantTargetOverride = { model: HOSTED_ASSISTANT_SOL_MODEL, reasoningEffort: "medium",
+      modelProvider: resolveHostedOperatorModelProvider(executionContext.hosted?.defaultTarget?.modelProvider) };
+  }
 }
 
 function withOperatorTaskExecution(
@@ -964,7 +979,7 @@ function withOperatorTaskExecution(
 ): AssistantNotificationInput {
   if (operatorTask) {
     input.assistantTargetOverride = {
-      model: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+      model: HOSTED_ASSISTANT_SOL_MODEL,
       modelProvider: resolveHostedOperatorModelProvider(
         executionContext.hosted?.defaultTarget?.modelProvider,
       ),
@@ -1133,6 +1148,8 @@ function requireHostedGroupContextHandoffNotification(
     || wake.notification.deliveryIdempotencyKey !== wake.eventId
     || wake.notification.deliveryDispatchMode !== "queue-only"
     || wake.notification.firstContact != null
+    || wake.notification.operatorTask != null
+    || wake.notification.gameChatBootstrap != null
     || wake.notification.privateAssistantAskCompletion != null
     || wake.notification.responsePolicy?.kind !== "require_send"
     || authority == null
@@ -1142,17 +1159,40 @@ function requireHostedGroupContextHandoffNotification(
     || route.delivery.kind !== "thread"
     || route.threadIsDirect !== false
   ) {
-    throw new TypeError(
+    throw Object.assign(new ContractValidationError(
       "Hosted group context handoff notification proof is invalid.",
-    );
+    ), { retryable: false });
   }
   const occurredAtMs = Date.parse(wake.occurredAt);
   if (!Number.isFinite(occurredAtMs)) {
-    throw new TypeError(
+    throw Object.assign(new ContractValidationError(
       "Hosted group context handoff occurrence time is invalid.",
-    );
+    ), { retryable: false });
   }
   return occurredAtMs + HOSTED_RUNTIME_GROUP_CONTEXT_HANDOFF_TTL_MS;
+}
+
+// A private group Journal question refers to something said in the group, so
+// one that could not reach the member in time is dropped instead of sent late.
+function createHostedGroupJournalQuestionExpiryCheck(
+  wake: HostedExecutionAssistantNotificationRequestedWake,
+): (() => void) | null {
+  if (!wake.eventId.startsWith(HOSTED_RUNTIME_GROUP_JOURNAL_EVENT_ID_PREFIX)) {
+    return null;
+  }
+  const occurredAtMs = Date.parse(wake.occurredAt);
+  return () => {
+    if (
+      !Number.isFinite(occurredAtMs)
+      || Date.now() >= occurredAtMs + HOSTED_RUNTIME_GROUP_JOURNAL_QUESTION_TTL_MS
+    ) {
+      throw new VaultCliError(
+        HOSTED_GROUP_JOURNAL_QUESTION_EXPIRED_ERROR_CODE,
+        "Hosted group Journal question expired before delivery.",
+        { retryable: false },
+      );
+    }
+  };
 }
 
 function requireHostedOperatorMessageNotification(
@@ -1193,7 +1233,7 @@ function requireHostedOperatorMessageNotification(
     || !operatorTask.taskId.startsWith("opt_")
     || Date.parse(operatorTask.expiresAt) <= Date.parse(wake.occurredAt)
   ) {
-    throw new TypeError("Hosted operator message notification proof is invalid.");
+    throw new ContractValidationError("Hosted operator message notification proof is invalid.");
   }
   return operatorTask;
 }
@@ -1279,7 +1319,7 @@ function requireHostedPrivateAssistantAskCompletionNotification(
     )
     || wake.notification.responsePolicy?.kind !== "require_send_exact_text"
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted private Assistant Ask completion notification proof is invalid.",
     );
   }
@@ -1493,6 +1533,13 @@ function resolveHostedNotificationTerminalNoSend(error: unknown): {
   if (isHostedOperatorTaskTerminalNoSendError(error)) return {
     message: "Hosted operator message ended without a new delivery intent.",
     extraDetails: { eventCode: "assistant.notification.operator_task_terminal_no_send", terminalDisposition: deriveHostedExecutionErrorCode(error) },
+  };
+  if (
+    error instanceof VaultCliError
+    && error.code === HOSTED_GROUP_JOURNAL_QUESTION_EXPIRED_ERROR_CODE
+  ) return {
+    message: "Group Journal question ended without delivery after its window elapsed.",
+    extraDetails: { eventCode: "assistant.notification.group_journal_question_expired_terminal_no_send", terminalDisposition: "group_journal_question_expired" },
   };
   return null;
 }

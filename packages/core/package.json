@@ -18,6 +18,22 @@
     "./event-read": {
       "types": "./dist/event-read.d.ts",
       "default": "./dist/event-read.js"
+    },
+    "./clinical-event-read": {
+      "types": "./dist/clinical-event-read.d.ts",
+      "default": "./dist/clinical-event-read.js"
+    },
+    "./memory": {
+      "types": "./dist/memory.d.ts",
+      "default": "./dist/memory.js"
+    },
+    "./automation": {
+      "types": "./dist/automation.d.ts",
+      "default": "./dist/automation.js"
+    },
+    "./history/types": {
+      "types": "./dist/history/types.d.ts",
+      "default": "./dist/history/types.js"
     }
   },
   "files": [
@@ -35,6 +51,6 @@
     "@murphai/contracts": "workspace:*",
     "@murphai/health-metrics": "workspace:*",
     "@murphai/runtime-state": "workspace:*",
-    "sharp": "0.35.5"
+    "sharp": "0.35.6"
   }
 }

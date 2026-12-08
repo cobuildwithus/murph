@@ -1,3 +1,4 @@
+import { buildAssistantReplyBubbleDeliveryIdempotencyKey } from '@murphai/runtime-state/assistant-ids'
 import {
   reportHostedAssistantPersistenceTiming,
   type HostedAssistantPersistenceTiming,
@@ -250,7 +251,11 @@ export async function deliverAssistantReply(input: {
   }
 
   const splitReplyBubbles = splitAssistantReplyBubbles(input.response)
-  const replyBubbles = input.input.reviewedAssistantAskCompletionExpiresAt
+  const collapseBubbles = Boolean(
+    input.input.reviewedAssistantAskCompletionExpiresAt ||
+      hasDeferredTelegramMusicMedia(deliveryMedia),
+  )
+  const replyBubbles = collapseBubbles
     ? [splitReplyBubbles.join('\n\n')]
     : splitReplyBubbles
   const bubbleMedia = placeAssistantResponseMediaInReplyBubbles({
@@ -327,16 +332,6 @@ export async function deliverAssistantReply(input: {
     turnId: input.turnId,
   })
   return { ...finalOutcome, media: bubbleMedia.flat() }
-}
-
-export function buildAssistantReplyBubbleDeliveryIdempotencyKey(input: {
-  deliveryIdempotencyKey?: string | null
-  index: number
-  turnId: string
-}): string {
-  const explicitKey = normalizeNullableString(input.deliveryIdempotencyKey)
-  const prefix = explicitKey ?? `assistant-bubble:${input.turnId}`
-  return `${prefix}:bubble:${input.index}`
 }
 
 export async function deliverAssistantReaction(input: {
@@ -1085,6 +1080,7 @@ export async function finalizeAssistantTurnFromDeliveryOutcome(input: {
   firstContactStateDocIds?: readonly string[]
   outcome: AssistantDeliveryOutcome
   response: string
+  scheduleBestEffortDiagnostic?: ((task: Promise<void>) => void) | null
   turnId: string
   vault: string
 }): Promise<void> {
@@ -1121,12 +1117,20 @@ export async function finalizeAssistantTurnFromDeliveryOutcome(input: {
   // observability only and must never fail an already-accepted delivery (a
   // thrown error here would abandon a queued outbox intent upstream).
   const diagnosticStartedAt = performance.now()
-  await state.diagnostics.recordEvent(plan.diagnostic).catch((error) => {
-    warnAssistantBestEffortFailure({
-      error,
-      operation: 'turn delivery diagnostic',
-    })
-  })
+  const diagnosticTask = state.diagnostics.recordEvent(plan.diagnostic).then(
+    () => undefined,
+    (error) => {
+      warnAssistantBestEffortFailure({
+        error,
+        operation: 'turn delivery diagnostic',
+      })
+    },
+  )
+  if (input.outcome.kind === 'queued' && input.scheduleBestEffortDiagnostic) {
+    input.scheduleBestEffortDiagnostic(diagnosticTask)
+  } else {
+    await diagnosticTask
+  }
   timing.turnTimingTerminalDiagnosticMs = performance.now() - diagnosticStartedAt
   reportHostedAssistantPersistenceTiming(input.onPersistenceTiming, timing)
 }
@@ -1248,4 +1252,15 @@ export function buildAssistantTurnDeliveryFinalizationPlan(input: {
         },
       }
   }
+}
+
+function hasDeferredTelegramMusicMedia(
+  media: readonly AssistantResponseMedia[],
+): boolean {
+  return media.some(
+    (item) =>
+      item.kind === 'voice_memo' &&
+      item.transport.kind === 'telegram_generation' &&
+      item.transport.generation.kind === 'elevenlabs_music',
+  )
 }

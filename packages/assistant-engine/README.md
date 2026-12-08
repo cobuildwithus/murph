@@ -16,6 +16,44 @@ endpoint. Local execution explicitly selects OpenAI even when the saved target
 omits a provider, and rejects local OSS mode. OpenAI API, ChatGPT subscription,
 and synthetic local-test transports retain their existing execution boundaries.
 
+## Usage record identity
+
+Foreground X search keeps one three-provider-call budget for the accepted
+assistant turn, including group reconsideration requests. A new native provider
+request does not reset that budget.
+
+Foreground turns reserve the primary usage ordinal before starting each provider
+request. Streamed child usage, returned tool usage, and reconsideration requests
+share that turn's existing ordinal allocator. A child can settle after its parent
+returns or after reconsideration starts without reusing another record's identity.
+All records retain the original turn and accepted-input attribution. Single-request
+notification and Ask continuation turns keep the provider's local ordinal sequence.
+The immutable hosted usage ledger and pending-settlement guard remain authoritative;
+this producer rule neither rewrites historical usage nor clears failed settlement.
+
+Recap show notifications request Flex on GPT-6.1 Sol. The existing session store
+holds one unbound execution session per recap event: `createdAt` anchors its
+twenty-minute capacity budget and `codexResume` retains the native thread through
+workspace checkpoints and rollout pruning. The room session still owns context,
+transcript and delivery; the execution session has no route binding. A retry
+resumes that thread or uses canonical recap recovery if continuity is unavailable,
+without starting another provider thread. Flex capacity refusals leave
+the same system-mailbox item pending with the existing five-minute capacity delay. An
+attempt beginning at or after twenty minutes sends `serviceTier: null` (standard,
+including during onboarding); earlier attempts send `flex`. A capacity failure on
+that standard attempt takes the existing failed-recap settlement path: initial
+recaps publish the canonical template, while remakes retire and keep the prior
+recap. It does not extend the capacity retry budget. Active writing has
+no Flex-specific abort deadline. Actual per-attempt service tier drives usage
+extraction and recording: `openai-flex` on Flex and `standard` after fallback.
+Unbilled recap capacity refusals retain their pricing basis even without token counters.
+Generated media provenance and song timing stay in the per-turn `recapSources`
+map. A retried attempt rejects media from earlier attempts, even when the native
+thread and files survive, and must regenerate the media it uses. There is no
+durable media authority in writer-writable vault state. Accepted recap recovery
+still avoids further provider work. Image/song provider settings and default
+recap prompt-cache retention are unchanged.
+
 ## Route-planning telemetry
 
 Provider-plan diagnostics time follow-up context resolution as
@@ -29,8 +67,8 @@ validation preserve the numeric fields and stage values. Skipped refreshes remai
 `null`; timing does not change follow-up expiry, authority, or resume decisions.
 
 Provider plans also carry `threadRotationReason`: `profile_isolated`,
-`native_resume_disabled`, `binding_absent`, `route_mismatch`, or
-`contract_mismatch` (in that decision order). A resumed plan has no rotation
+`binding_absent`, `route_mismatch`, or
+`contract_mismatch`, or `transcript_bookmark_missing`. A resumed plan has no rotation
 reason. This metadata follows the existing trace callback to hosted logging;
 the shared engine never writes structured logs to stdout.
 
@@ -59,6 +97,32 @@ and `errorCode IN ('ASSISTANT_CODEX_FAILED', 'ASSISTANT_CODEX_CONNECTION_LOST',
 `failureCodexErrorHttpStatusCode`, and `failureRetryable`, limited to 100 groups.
 Keep missing values separate from `false`, select metadata only, and do not
 induce failures. An empty window is not evidence that the path works.
+
+## Cron occurrence and history ownership
+
+Only a missing cron store starts empty. An unreadable, malformed, or unsupported
+store stops execution and preserves its bytes; treating existing state as absent
+could replay an occurrence or lose a pending delivery. Repair is explicit.
+
+Canonical automation policy and local device-triggered occurrences retain their
+existing stores and claim identities. One execution-result transition applies
+failure counts, success/failure timestamps, claim release and pending-delivery
+bookkeeping to both representations; each owner retains its schedule, cursor,
+session binding and terminal-removal rules. A full store migration is not implied.
+
+New and rewritten cron journals persist `outcome` and `reason`, omitting the
+redundant `status`. The contract reader derives that optional compatibility field
+for existing API consumers and continues to read old status-only records. Current
+readers already accept outcome-bearing records without status, so mixed runner
+versions need no storage migration; rollback must retain that outcome reader.
+
+Historical onboarding prompt fingerprints and one-shot conversion remain finite
+compatibility work. Remove them only after old active/paused definitions and their
+pending delivery references are gone from all supported restorable snapshots.
+Old mailbox input JSON and v1 pending-index readers have the same restore gate;
+a quiet traffic window does not prove sleeping workspaces have converged. These
+readers must not be replaced by loose metadata matching or replaying ambiguous
+inputs. Current authorities and the existing maintenance owner remain unchanged.
 
 ## Cron delivery reconciliation telemetry
 
@@ -183,6 +247,55 @@ applies to every registered dynamic tool, including the private
 `murph.assistant_style` surface; no tool-specific stale-resume fallback is
 needed.
 
+The session transcript remains the conversation record across ordinary and
+isolated turns. A resumable binding bookmarks the last transcript entry its
+native thread has seen. Planning supplies later entries as bounded history on
+resume; a missing bookmark starts a fresh thread with the transcript tail.
+Finalization advances the bookmark across its own appended entries and
+non-conversation entries, stopping before a foreign conversation entry. A failed
+provider turn never advances it, since Codex may not have accepted its history.
+
+Private current-state memory and snapshots travel in `turn/start.additionalContext`
+as named application references, separately from user input and stable developer
+instructions. Native exact-value deduplication avoids appending unchanged state
+on every turn. Each reference quotes JSON as untrusted vault data, escapes fragment
+delimiters, and splits by escaped UTF-8 bytes below the pinned 4,000-byte entry
+limit; transport never truncates facts. Stable guidance still owns how saved
+preferences and upcoming plans inform replies. Changed and cleared state supersede
+older revisions; group, maintenance, and detached-system turns receive none.
+The launch requires `features.retain_client_developer_messages=true` so native
+remote compaction retains these client references. A completed compaction advances
+an in-memory epoch and refreshes the next turn, including when native retention
+has evicted old context. Cold resume also emits current canonical state. No new
+vault state, extra read, native patch, model change, or compaction-limit increase
+is involved. Native retention can still preserve historical user messages and
+changed snapshots; this removes repeated unchanged input, not all long-thread cost.
+
+Occasional-use device, labs, style, calendar-link, poll, connected-app management,
+personalization, and assistant-configuration contracts load through native tool
+search on demand. Availability and handlers are unchanged. `murph.automation_inspect`
+shares the canonical inspection handler and availability gate but rejects mutation
+actions. Private inventories use the existing compact CLI read; groups keep their
+authenticated read boundary. Mutations retain their full typed contract and version
+checks. Discovery guidance avoids dumping full tool inventories or loading an
+already available contract twice. Sleep summaries prefer the existing bounded
+pattern read and retain missingness, coverage, and exact-detail retrieval.
+Scalar history starts with metric-filtered measurement entries rather than broad
+imports. Supplement inventories use the opt-in detailed canonical list: complete
+typed fields and narrative body, with no repeated frontmatter or truncated notes.
+Personal reminder inventories exclude registered maintenance routines by default
+and check list coverage; explicit requests can include those routines.
+Saved food coverage and calorie/macro aggregates route directly to the read guide
+and bounded meal totals; capture, estimation and card policy stays with the full
+food skill. Complete capture instructions can be reused across follow-ups, but
+must be reloaded after compaction or an incomplete read. Named lab history uses matched-result summaries, with exact-panel
+fallback for ambiguity. Medication and habit inventories filter regimens by kind
+before limiting. Journal titles/dates and latest-event discovery use timeline;
+content questions still require exact records. Sleep recaps load extra detail
+when the request or an applicable saved format needs it. Knowledge inventories
+can use the index without page bodies; content follow-ups retain known source
+references and read relevant bodies before making absence claims.
+
 Idle checkpoint maintenance retires native resume state for every session whose
 `lastTurnAt` (or `updatedAt` when no turn timestamp exists) is strictly older than
 30 days. The assistant store owns this single fixed window and clears both resume
@@ -207,11 +320,27 @@ are usable.
 
 Detached `assistant.notification.requested` system events are a different kind
 of input, not a scheduled-turn profile. Without a valid occurrence they use one
-isolated output-only formatter with no history, private context, resume
+isolated output-only formatter with no ambient history, private context, resume
 mutation, tools, or network callbacks; the platform still owns delivery. The
 formatter uses a fresh ephemeral thread on the resident App Server. Its
 thread-local deny configuration does not change the ordinary process launch
 identity or persist a resumable notification thread.
+
+Optional notifications share accepted outbound context at the notification
+boundary, after audience resolution. The existing outbox route index supplies
+at most 100 candidates across sessions; the prompt includes at most 20 whole
+accepted text messages and 8,000 text characters from the exact destination,
+channel and direct/group scope. Times are rendered in the vault's local zone,
+never as bare UTC, because a US evening send carries the next UTC date. Reactions,
+vault-file deliveries and unaccepted output are excluded. Game missed-day notes
+get no history: an earlier reminder never covers a miss. This is quoted evidence, never instructions or proof of
+reading or completion. Omit only an already-covered person/task/occurrence;
+keep uncovered tasks, explicit repeats and necessary safety cues. Required,
+maintenance and special-profile notifications keep their existing contracts.
+No new history store or suppression state exists. Queue-only cron processing
+yields after one pending delivery so the existing checkpoint/dispatch owner
+can publish acceptance before another background decision. Failed or ambiguous
+transport stays with the outbox retry owner and does not block later passes.
 
 An authenticated current-sender private Assistant Ask completion is the narrow
 deterministic exception. It starts no formatter or provider turn and does not
@@ -222,8 +351,8 @@ returned by the queue-time hosted-default continuity lookup. Compatible model
 or reasoning changes preserve that binding. If no ordinary session existed,
 the intent remains unbound until the first canonical attended direct turn;
 another same-route detached session is never inferred as the owner. That turn
-may bind its exact session before delivery finishes, but transcript import,
-session advancement, and stale native provider-resume clearing remain gated on
+may bind its exact session before delivery finishes, but transcript import and
+session advancement remain gated on
 canonical delivery. The outbox intent journals an interrupted
 import, and nested hosted direct route plus accepted assistant-input authority
 repairs it before provider-resume selection even for text-only payloads.
@@ -499,10 +628,11 @@ native function, while code-mode-only models receive its schema in `exec`
 guidance without a search step. Murph must not add a second discovery action,
 execution envelope, or compatibility namespace.
 
-Authorized full group conversations expose `group_data` eagerly because shared
-reads are routine and namespace discovery expands unrelated schemas. Its input
-schema and authorization remain identical; private conversations keep the group
-family deferred, and read-only scheduled group turns keep their narrower tool.
+Authorized full group conversations expose `group_read_shared` eagerly because
+shared reads are routine and namespace discovery expands unrelated schemas,
+while keeping `group_data` mutations deferred. Private conversations keep the
+group family deferred, and read-only scheduled group turns keep their narrower
+tool.
 
 The [vault-share freshness contract](../../agent-docs/references/hosted-runtime-protocol.md#vault-share-direct-read-and-cutover)
 owns the wearable-only schema domain and ordinary nonwearable shared reads.
@@ -581,12 +711,13 @@ and the tool never exposes a general billing or Stripe client.
 
 ## Experiment support policy
 
-The experiment-onboarding entrypoint retains safety, protocol resolution, run
-creation, and active-session logging rules. First-session guidance and support
-mechanics live in the co-packaged `references/session-support.md`, which must be
-read before support questions or effects. Normal recursive skill packaging and
-filesystem reads remain the owners. Keep that reference in focused real-Codex
-fixtures when changing support policy.
+The experiment-onboarding entrypoint retains active-session logging, progress,
+and results rules. Design, safety review, the single setup offer, and run
+creation live in the co-packaged `references/setup.md`; first-session guidance
+and support mechanics live in `references/session-support.md`. Both must be read
+before a run is proposed, and `session-support.md` before any support change.
+Normal recursive skill packaging and filesystem reads remain the owners. Keep
+both references in focused real-Codex fixtures when changing support policy.
 
 ## Focused tests
 
@@ -603,29 +734,25 @@ package suite.
 
 ## Real-Codex test fixtures
 
-Canonical live fixtures and the meal benchmark use the shared hosted Codex
-behavior builder. Their App Server launcher requires Murph's patched native
-`app-server --ignore-user-config` option: it excludes personal behavioral settings
-and global `AGENTS.md`/`AGENTS.override.md` inputs. It retains the original auth
-home, credential-store and keyring-backend selection, login/workspace restrictions,
-and ChatGPT auth endpoint in their normal configuration precedence. Managed
-requirements, project instructions, and exec rules still apply. Personal proxy
-preferences and other feature switches are not restored by this auth projection.
-CLI table overrides alone cannot provide isolation because native TOML merging
-preserves unspecified personal permission grants.
-Provider-key fixtures pass their trusted provider definition explicitly through
-the launcher, using the same serializer as the generated fixture home. Only
-provider metadata and the environment-variable name enter configuration; the
-credential value remains in the process environment and its name is omitted
-from shell-tool allowlists. Model, provider, reasoning, and approval selections
-remain explicit journey inputs.
+Live fixtures and the meal benchmark use the shared hosted Codex behavior
+builder with stock App Server configuration arguments. Provider-key mode uses
+an isolated temporary Codex home and supplies the trusted provider definition
+explicitly. Only provider metadata and the environment-variable name enter
+configuration; the credential value remains in the process environment and its
+name is omitted from shell-tool allowlists. This is the canonical configuration
+boundary for release evidence.
 
-Build from the exact source pin with `patches/codex-public-live.patch` applied,
-then select that local artifact with `pnpm test:assistant:live -- --test <name>
---codex-command <absolute-native-binary>`. The unpatched npm CLI does not support
-this App Server option. Keep the matching release's helper layout; the native
-build contract is documented in `apps/cloudflare/README.md`. Selecting a local
-verification binary does not install a global package or deploy the runner.
+Local subscription runs reuse their selected authentication home without copying
+auth material. They retain unspecified personal configuration, global AGENTS
+instructions and permission grants, so their results are developer-local evidence,
+not isolated production proof. CLI table overrides do not remove unspecified
+personal settings. Model, provider, reasoning and approval selections remain
+explicit journey inputs in both modes.
+
+The pinned npm CLI works directly. Use `--codex-command <absolute-native-binary>`
+only when verifying a particular native artifact; keep its matching helper layout.
+Selecting a local verification binary does not install a global package or deploy
+the runner.
 
 The isolated checkout and Node install are read-only local stand-ins for `/app`;
 credential-shaped files stay denied. Production permission profiles are
@@ -703,3 +830,14 @@ authority. Never substitute another game or schedule for someone else's request.
 Group missed-day batches and change-resolution notifications have separate
 producers; batch lore writes require room-only evidence and final room authority,
 while group recap lore stays read-only.
+
+
+`murph.leave_group` is available only for authenticated Linq group-container
+conversation turns with current accepted input. Its strict reason/messageRef
+arguments become an accepted-input origin over the group-tool port. Web owns
+the departure decision and refuses all bound game history and active line moves.
+Local `left`/`already_left` apply the host-authorized terminal no-reply patch and
+interrupt before returning the pending tool RPC, preventing model continuation.
+An unavailable result remains answerable. The social-role prompt distinguishes
+actual departure requests and clear bot loops from human banter, AI discussion,
+quoted instructions and requests to be quiet.

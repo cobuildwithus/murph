@@ -15,7 +15,7 @@ import {
 } from '../commands/query-record-command-helpers.js'
 import {
   isExactEventLookup,
-  readExactEventRecord,
+  readPhysicalEventRecord,
   readOwnedEventRecord,
 } from './exact-event-record.js'
 import { loadTextInput } from '../json-input.js'
@@ -143,7 +143,6 @@ function eventRecordMatchesDirectLookup(
     (
       normalizedLookup === record.entityId ||
       normalizedLookup === record.primaryLookupId ||
-      (normalizedLookup.startsWith('evt_') && record.lookupIds.includes(normalizedLookup)) ||
       (attributeId.length > 0 && normalizedLookup === attributeId)
     )
 }
@@ -153,7 +152,7 @@ async function requireEventRecord(
 ): Promise<QueryCanonicalEntity> {
   const normalizedLookup = input.lookup.trim()
   if (isExactEventLookup(normalizedLookup)) {
-    return (await readExactEventRecord({
+    return (await readPhysicalEventRecord({
       vault: input.vault,
       lookup: normalizedLookup,
       entityLabel: input.entityLabel,

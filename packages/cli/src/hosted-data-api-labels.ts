@@ -252,21 +252,25 @@ const hostedDataApiLabelSearchResultItemSchema = z.object({
 export type HostedDataApiLabelSearchInput = z.infer<typeof hostedDataApiLabelSearchInputSchema>
 export type HostedDataApiLabelBatchSearchInput = z.infer<typeof hostedDataApiLabelBatchSearchInputSchema>
 export type HostedDataApiLabelGenericSearchInput = HostedDataApiLabelSearchInput & {
+  compact?: boolean
   genericOnly?: boolean
   nutritionOnly?: boolean
 }
 export type HostedDataApiLabelGenericBatchSearchInput = HostedDataApiLabelBatchSearchInput & {
+  compact?: boolean
   genericOnly?: boolean
   nutritionOnly?: boolean
 }
 
 const hostedDataApiLabelGenericSearchInputSchema = hostedDataApiLabelSearchInputSchema.extend({
+  compact: z.boolean().optional(),
   genericOnly: z.boolean().optional(),
   nutritionOnly: z.boolean().optional(),
 })
 
 const hostedDataApiLabelGenericBatchSearchInputSchema =
   hostedDataApiLabelBatchSearchInputSchema.extend({
+    compact: z.boolean().optional(),
     genericOnly: z.boolean().optional(),
     nutritionOnly: z.boolean().optional(),
   })
@@ -333,6 +337,7 @@ export function createHostedDataApiLabelsClient<TSource extends string>(
     const includeOffMarket = input.includeOffMarket ?? false
     const genericOnly = input.genericOnly ?? false
     const nutritionOnly = input.nutritionOnly ?? false
+    const compact = input.compact ?? false
     const url = new URL(config.apiPath, apiBaseUrl)
     url.searchParams.set('q', input.q)
     url.searchParams.set('limit', String(limit))
@@ -344,6 +349,9 @@ export function createHostedDataApiLabelsClient<TSource extends string>(
     }
     if (nutritionOnly) {
       url.searchParams.set('nutritionOnly', 'true')
+    }
+    if (compact) {
+      url.searchParams.set('compact', 'true')
     }
 
     const payload = await fetchLabelsApiPayload(
@@ -375,6 +383,7 @@ export function createHostedDataApiLabelsClient<TSource extends string>(
     const includeOffMarket = input.includeOffMarket ?? false
     const genericOnly = input.genericOnly ?? false
     const nutritionOnly = input.nutritionOnly ?? false
+    const compact = input.compact ?? false
     const url = new URL(config.apiPath, apiBaseUrl)
     const body = JSON.stringify({
       queries: input.queries,
@@ -382,6 +391,7 @@ export function createHostedDataApiLabelsClient<TSource extends string>(
       includeOffMarket,
       ...(genericOnly ? { genericOnly } : {}),
       ...(nutritionOnly ? { nutritionOnly } : {}),
+      ...(compact ? { compact } : {}),
     })
     const bodyBytes = Buffer.byteLength(body, 'utf8')
 

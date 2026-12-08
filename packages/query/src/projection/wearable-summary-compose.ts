@@ -50,13 +50,14 @@ import {
   projectPublicWearableSummaryBundle,
 } from "./wearable-summary-public-json.ts";
 import {
-  parseStoredWearableActivityRow,
-  parseStoredWearableSummary,
+  parseStoredWearableActivityRowValue,
+  parseStoredWearableSummaryValue,
   type StoredWearableMetricSummaryKind,
 } from "./wearable-summary-stored-codec.ts";
-import type {
-  QueryWearableSummaryRow,
-  QueryWearableSummaryRowSet,
+import {
+  readDecodedWearableSummaryValue,
+  type QueryWearableSummaryRow,
+  type QueryWearableSummaryRowSet,
 } from "./wearable-summary-store.ts";
 
 export function composePublicWearableSummaryBundleFromStoredRows(
@@ -68,23 +69,50 @@ export function composePublicWearableSummaryBundleFromStoredRows(
     sourceHealthOnly?: boolean;
   } = {},
 ): ProjectedWearableSummaryBundle {
-  if (stored.providerFilterWasProvided && stored.providers.length === 0) {
+  if ((stored.providerFilterWasProvided && stored.providers.length === 0) || stored.rows.length === 0) {
     return emptyProjectedWearableSummaryBundle();
   }
+
+  const hasDateFilters = Boolean(filters.date || filters.from || filters.to);
+  const useSingleProviderFastPath = stored.providers.length === 1
+    || (countDistinctProviderScopes(stored.rows) <= 1 && !hasDateFilters);
 
   const { activityEvidenceRows, bundle: providerBundle } =
     publicWearableSummaryBundleFromRows(
       stored.rows,
       filters,
-      options,
+      {
+        collectActivityEvidence: !useSingleProviderFastPath,
+        retainSourceHealthOutsideDateFilters: options.retainSourceHealthOutsideDateFilters,
+      },
     );
-  return stored.providers.length === 1
-    ? providerBundle
-    : composePublicWearableSummaryBundleFromProviderRows(
-        providerBundle,
-        activityEvidenceRows,
-        options.sourceHealthOnly ?? false,
-      );
+  if (useSingleProviderFastPath) {
+    return options.sourceHealthOnly && stored.providers.length !== 1
+      ? { ...emptyProjectedWearableSummaryBundle(), sourceHealth: providerBundle.sourceHealth }
+      : providerBundle;
+  }
+  return composePublicWearableSummaryBundleFromProviderRows(
+    providerBundle,
+    activityEvidenceRows,
+    options.sourceHealthOnly ?? false,
+  );
+}
+
+function countDistinctProviderScopes(rows: readonly QueryWearableSummaryRow[]): number {
+  let firstScope: string | undefined;
+  for (const row of rows) {
+    if (firstScope === undefined) {
+      firstScope = row.providerScopeKey;
+    } else if (row.providerScopeKey !== firstScope) {
+      return 2;
+    }
+  }
+  return firstScope === undefined ? 0 : 1;
+}
+
+function readStoredRowSummaryValue(row: QueryWearableSummaryRow): unknown {
+  const decoded = readDecodedWearableSummaryValue(row);
+  return decoded !== undefined ? decoded : parseJsonValue<unknown>(row.summaryJson, null);
 }
 
 function emptyProjectedWearableSummaryBundle(): ProjectedWearableSummaryBundle {
@@ -101,6 +129,7 @@ function publicWearableSummaryBundleFromRows(
   rows: readonly QueryWearableSummaryRow[],
   filters: WearableSummaryFilters | WearableMetricSummaryFilters,
   options: {
+    collectActivityEvidence: boolean;
     retainSourceHealthOutsideDateFilters?: boolean;
   },
 ): {
@@ -109,85 +138,107 @@ function publicWearableSummaryBundleFromRows(
 } {
   const activityEvidenceRows: StoredActivityEvidenceRow[] = [];
   const activityRowKeys = new Set<string>();
-  const bundle: ProjectedWearableSummaryBundle = {
-    activityDays: [],
-    bodyStateDays: [],
-    recoveryDays: [],
-    sleepNights: [],
-    sourceHealth: [],
-  };
+  const bundle: ProjectedWearableSummaryBundle = emptyProjectedWearableSummaryBundle();
 
   for (const row of rows) {
-    switch (row.summaryKind) {
-      case "source_health": {
-        const summary = parseJsonValue<ProjectedWearableSourceHealthSummary | null>(row.summaryJson, null);
-        if (
-          summary
-          && (
-            options.retainSourceHealthOutsideDateFilters
-            || wearableSourceHealthMatchesDateFilters(summary, filters)
-          )
-        ) {
-          bundle.sourceHealth.push(summary);
-        }
-        break;
+    if (row.summaryKind === "source_health") {
+      const value = readStoredRowSummaryValue(row);
+      const summary = isStoredSourceHealthSummary(value) ? value : null;
+      if (
+        summary
+        && (
+          options.retainSourceHealthOutsideDateFilters
+          || wearableSourceHealthMatchesDateFilters(summary, filters)
+        )
+      ) {
+        bundle.sourceHealth.push(structuredClone(summary));
       }
-      default: {
-        if (!wearableSummaryRowMatchesDateFilters(row.summaryDate, filters)) {
-          break;
-        }
-
-        switch (row.summaryKind) {
-          case "activity": {
-            const parsed =
-              parseStoredWearableActivityRow<ProjectedWearableActivitySummary>(
-                row.summaryJson,
-              );
-            const provider = storedRowProvider(row);
-            if (
-              !parsed
-              || !provider
-              || !row.summaryDate
-              || parsed.summary.date !== row.summaryDate
-            ) {
-              throw invalidStoredActivityEvidenceError();
-            }
-
-            const rowKey = `${provider}\u0000${row.summaryDate}`;
-            if (activityRowKeys.has(rowKey)) {
-              throw invalidStoredActivityEvidenceError();
-            }
-            assertActivityEvidenceScope(parsed, provider, row.summaryDate);
-
-            activityRowKeys.add(rowKey);
-            bundle.activityDays.push(parsed.summary);
-            activityEvidenceRows.push({
-              metricCandidates: parsed.metricCandidates,
-              sessions: parsed.sessions,
-            });
-            break;
-          }
-          case "body_state": {
-            const summary = parseStoredWearableSummary<ProjectedWearableBodyStateSummary>(row.summaryKind, row.summaryJson);
-            if (summary) bundle.bodyStateDays.push(summary);
-            break;
-          }
-          case "recovery": {
-            const summary = parseStoredWearableSummary<ProjectedWearableRecoverySummary>(row.summaryKind, row.summaryJson);
-            if (summary) bundle.recoveryDays.push(summary);
-            break;
-          }
-          case "sleep": {
-            const summary = parseStoredWearableSummary<ProjectedWearableSleepSummary>(row.summaryKind, row.summaryJson);
-            if (summary) bundle.sleepNights.push(summary);
-            break;
-          }
-        }
-      }
+      continue;
     }
+
+    if (!wearableSummaryRowMatchesDateFilters(row.summaryDate, filters)) {
+      continue;
+    }
+
+    appendMetricSummaryRow(row, bundle, activityRowKeys, activityEvidenceRows, options.collectActivityEvidence);
   }
 
   return { activityEvidenceRows, bundle };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStoredSourceHealthSummary(
+  value: unknown,
+): value is ProjectedWearableSourceHealthSummary {
+  return isPlainRecord(value)
+    && typeof value.provider === "string"
+    && Array.isArray(value.notes);
+}
+
+function appendMetricSummaryRow(
+  row: QueryWearableSummaryRow,
+  bundle: ProjectedWearableSummaryBundle,
+  activityRowKeys: Set<string>,
+  activityEvidenceRows: StoredActivityEvidenceRow[],
+  collectActivityEvidence: boolean,
+): void {
+  const rawValue = readStoredRowSummaryValue(row);
+  switch (row.summaryKind) {
+    case "activity": {
+      appendStoredActivityRow(row, rawValue, bundle, activityRowKeys, activityEvidenceRows, collectActivityEvidence);
+      return;
+    }
+    case "body_state": {
+      const summary = parseStoredWearableSummaryValue<ProjectedWearableBodyStateSummary>(row.summaryKind, rawValue);
+      if (summary) bundle.bodyStateDays.push(summary);
+      return;
+    }
+    case "recovery": {
+      const summary = parseStoredWearableSummaryValue<ProjectedWearableRecoverySummary>(row.summaryKind, rawValue);
+      if (summary) bundle.recoveryDays.push(summary);
+      return;
+    }
+    case "sleep": {
+      const summary = parseStoredWearableSummaryValue<ProjectedWearableSleepSummary>(row.summaryKind, rawValue);
+      if (summary) bundle.sleepNights.push(summary);
+      return;
+    }
+  }
+}
+
+function appendStoredActivityRow(
+  row: QueryWearableSummaryRow,
+  rawValue: unknown,
+  bundle: ProjectedWearableSummaryBundle,
+  activityRowKeys: Set<string>,
+  activityEvidenceRows: StoredActivityEvidenceRow[],
+  collectActivityEvidence: boolean,
+): void {
+  const provider = storedRowProvider(row);
+  if (!provider || !row.summaryDate) {
+    throw invalidStoredActivityEvidenceError();
+  }
+  const rowKey = `${provider}\u0000${row.summaryDate}`;
+  if (activityRowKeys.has(rowKey)) {
+    throw invalidStoredActivityEvidenceError();
+  }
+
+  const parsed = parseStoredWearableActivityRowValue<ProjectedWearableActivitySummary>(rawValue);
+  if (!parsed || parsed.summary.date !== row.summaryDate) {
+    throw invalidStoredActivityEvidenceError();
+  }
+  assertActivityEvidenceScope(parsed, provider, row.summaryDate);
+  activityRowKeys.add(rowKey);
+  bundle.activityDays.push(parsed.summary);
+  if (collectActivityEvidence) {
+    activityEvidenceRows.push({
+      metricCandidates: parsed.metricCandidates,
+      sessions: parsed.sessions,
+    });
+  }
 }
 
 function composePublicWearableSummaryBundleFromProviderRows(
@@ -226,18 +277,36 @@ function mergeStoredMetricConflictEvidence(
   bundle: WearableSummaryBundle,
   stored: WearableSummaryBundle,
 ): WearableSummaryBundle {
+  const storedBodyStateByDate = groupStoredSummariesByDate(stored.bodyStateDays);
+  const storedRecoveryByDate = groupStoredSummariesByDate(stored.recoveryDays);
+  const storedSleepByDate = groupStoredSummariesByDate(stored.sleepNights);
   return {
     ...bundle,
     bodyStateDays: bundle.bodyStateDays.map((summary) =>
-      mergeStoredSummaryMetricConflicts(summary, stored.bodyStateDays, BODY_METRIC_KEYS)
+      mergeStoredSummaryMetricConflicts(summary, storedBodyStateByDate.get(summary.date), BODY_METRIC_KEYS)
     ),
     recoveryDays: bundle.recoveryDays.map((summary) =>
-      mergeStoredSummaryMetricConflicts(summary, stored.recoveryDays, RECOVERY_METRIC_KEYS)
+      mergeStoredSummaryMetricConflicts(summary, storedRecoveryByDate.get(summary.date), RECOVERY_METRIC_KEYS)
     ),
     sleepNights: bundle.sleepNights.map((summary) =>
-      mergeStoredSummaryMetricConflicts(summary, stored.sleepNights, SLEEP_METRIC_KEYS)
+      mergeStoredSummaryMetricConflicts(summary, storedSleepByDate.get(summary.date), SLEEP_METRIC_KEYS)
     ),
   };
+}
+
+function groupStoredSummariesByDate(
+  storedSummaries: readonly WearableMetricSummary[],
+): Map<string, WearableMetricSummary[]> {
+  const grouped = new Map<string, WearableMetricSummary[]>();
+  for (const stored of storedSummaries) {
+    const existing = grouped.get(stored.date);
+    if (existing) {
+      existing.push(stored);
+    } else {
+      grouped.set(stored.date, [stored]);
+    }
+  }
+  return grouped;
 }
 
 type WearableMetricSummary =
@@ -250,11 +319,10 @@ type WearableMetricSummary =
 
 function mergeStoredSummaryMetricConflicts<TSummary extends WearableMetricSummary>(
   summary: TSummary,
-  storedSummaries: readonly WearableMetricSummary[],
+  storedForDate: readonly WearableMetricSummary[] | undefined,
   metricKeys: ReadonlySet<WearableMetricKey>,
 ): TSummary {
-  const storedForDate = storedSummaries.filter((stored) => stored.date === summary.date);
-  if (storedForDate.length === 0) {
+  if (!storedForDate || storedForDate.length === 0) {
     return summary;
   }
 
@@ -701,6 +769,7 @@ function projectedActivityMetricCandidates(
     },
     metric: candidate.metric,
     occurredAt: candidate.occurredAt,
+    ...(candidate.partialCountOfFinishedDay ? { partialCountOfFinishedDay: true } : {}),
     paths: [],
     provider: candidate.provider,
     recordedAt: candidate.recordedAt,

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, type Dirent } from "node:fs";
+import type { Dirent } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
@@ -164,6 +164,51 @@ function parseJsonlRecordOutcomes(
   return records;
 }
 
+export const DEFAULT_FILE_READ_CONCURRENCY = 16;
+
+export async function mapWithConcurrency<TItem, TResult>(
+  items: readonly TItem[],
+  concurrency: number,
+  worker: (item: TItem, index: number) => Promise<TResult>,
+  signal?: AbortSignal,
+): Promise<TResult[]> {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const normalizedConcurrency = Number.isFinite(concurrency) ? Math.floor(concurrency) : 1;
+  const limit = Math.max(1, Math.min(normalizedConcurrency, items.length));
+  const settled = new Array<PromiseSettledResult<TResult>>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        signal?.throwIfAborted();
+        const value = await worker(items[index]!, index);
+        settled[index] = { status: "fulfilled", value };
+      } catch (reason) {
+        settled[index] = { status: "rejected", reason };
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  signal?.throwIfAborted();
+
+  const results = new Array<TResult>(items.length);
+  for (let index = 0; index < settled.length; index += 1) {
+    const entry = settled[index]!;
+    if (entry.status === "rejected") {
+      throw entry.reason;
+    }
+    results[index] = entry.value;
+  }
+  return results;
+}
+
 export async function walkRelativeFiles(
   vaultRoot: string,
   relativeRoot: string,
@@ -196,50 +241,12 @@ export async function walkRelativeFiles(
 
     files.push(...matchingFiles);
 
-    for (const childDirectory of childDirectories) {
-      await walk(childDirectory);
+    if (childDirectories.length > 0) {
+      await Promise.all(childDirectories.map((childDirectory) => walk(childDirectory)));
     }
   }
 
   await walk(relativeRoot);
-  return sortRelativePaths(files);
-}
-
-export function walkRelativeFilesSync(
-  vaultRoot: string,
-  relativeRoot: string,
-  extension: string,
-): string[] {
-  const files: string[] = [];
-
-  function walk(currentRelativeRoot: string): void {
-    const basePath = path.join(vaultRoot, currentRelativeRoot);
-    let entries: Dirent[];
-
-    try {
-      entries = readdirSync(basePath, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return;
-      }
-
-      throw error;
-    }
-
-    const { childDirectories, matchingFiles } = collectRelativeFilePaths(
-      currentRelativeRoot,
-      extension,
-      entries,
-    );
-
-    files.push(...matchingFiles);
-
-    for (const childDirectory of childDirectories) {
-      walk(childDirectory);
-    }
-  }
-
-  walk(relativeRoot);
   return sortRelativePaths(files);
 }
 
@@ -256,6 +263,28 @@ export async function readMarkdownDocument(
   return outcome.document;
 }
 
+export async function readMarkdownDocumentIfContains(
+  vaultRoot: string,
+  relativePath: string,
+  requiredSubstring: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<MarkdownDocumentRecord | null> {
+  options.signal?.throwIfAborted();
+  const absolutePath = path.join(vaultRoot, relativePath);
+  const markdown = await readFile(absolutePath, {
+    encoding: "utf8",
+    signal: options.signal,
+  });
+  if (!markdown.includes(requiredSubstring)) {
+    return null;
+  }
+  const outcome = parseMarkdownDocumentOutcome(relativePath, markdown);
+  if (!outcome.ok) {
+    throw toStrictParseError(outcome);
+  }
+  return outcome.document;
+}
+
 export async function readOptionalMarkdownDocument(
   vaultRoot: string,
   relativePath: string,
@@ -266,18 +295,6 @@ export async function readOptionalMarkdownDocument(
     return null;
   }
 
-  if (!outcome.ok) {
-    throw toStrictParseError(outcome);
-  }
-
-  return outcome.document;
-}
-
-export function readMarkdownDocumentSync(
-  vaultRoot: string,
-  relativePath: string,
-): MarkdownDocumentRecord {
-  const outcome = readMarkdownDocumentOutcomeSync(vaultRoot, relativePath);
   if (!outcome.ok) {
     throw toStrictParseError(outcome);
   }
@@ -311,19 +328,6 @@ export async function readOptionalMarkdownDocumentOutcome(
   return parseMarkdownDocumentOutcome(relativePath, markdown);
 }
 
-export function readOptionalMarkdownDocumentOutcomeSync(
-  vaultRoot: string,
-  relativePath: string,
-): MarkdownDocumentOutcome | null {
-  const absolutePath = path.join(vaultRoot, relativePath);
-  if (!existsSync(absolutePath)) {
-    return null;
-  }
-
-  const markdown = readFileSync(absolutePath, "utf8");
-  return parseMarkdownDocumentOutcome(relativePath, markdown);
-}
-
 export async function readMarkdownDocumentOutcome(
   vaultRoot: string,
   relativePath: string,
@@ -337,45 +341,12 @@ export async function readMarkdownDocumentOutcome(
   return outcome;
 }
 
-export function readMarkdownDocumentOutcomeSync(
-  vaultRoot: string,
-  relativePath: string,
-): MarkdownDocumentOutcome {
-  const outcome = readOptionalMarkdownDocumentOutcomeSync(vaultRoot, relativePath);
-  if (!outcome) {
-    throw new Error(`Missing markdown document at ${relativePath}`);
-  }
-
-  return outcome;
-}
-
 export async function readJsonlRecords(
   vaultRoot: string,
   relativeRoot: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<Array<{ relativePath: string; value: unknown }>> {
   const outcomes = await readJsonlRecordOutcomes(vaultRoot, relativeRoot, options);
-  const records: Array<{ relativePath: string; value: unknown }> = [];
-
-  for (const outcome of outcomes) {
-    if (!outcome.ok) {
-      throw toStrictParseError(outcome);
-    }
-
-    records.push({
-      relativePath: outcome.relativePath,
-      value: outcome.value,
-    });
-  }
-
-  return records;
-}
-
-export function readJsonlRecordsSync(
-  vaultRoot: string,
-  relativeRoot: string,
-): Array<{ relativePath: string; value: unknown }> {
-  const outcomes = readJsonlRecordOutcomesSync(vaultRoot, relativeRoot);
   const records: Array<{ relativePath: string; value: unknown }> = [];
 
   for (const outcome of outcomes) {
@@ -449,22 +420,6 @@ async function parseJsonlRecordOutcomesCooperatively(
     } catch (error) {
       records.push(buildJsonParseFailure(relativePath, index + 1, error));
     }
-  }
-
-  return records;
-}
-
-export function readJsonlRecordOutcomesSync(
-  vaultRoot: string,
-  relativeRoot: string,
-): JsonlRecordOutcome[] {
-  const shardPaths = walkRelativeFilesSync(vaultRoot, relativeRoot, ".jsonl");
-  const records: JsonlRecordOutcome[] = [];
-
-  for (const relativePath of shardPaths) {
-    const absolutePath = path.join(vaultRoot, relativePath);
-    const raw = readFileSync(absolutePath, "utf8");
-    records.push(...parseJsonlRecordOutcomes(relativePath, raw));
   }
 
   return records;

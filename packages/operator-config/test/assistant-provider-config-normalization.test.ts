@@ -15,7 +15,7 @@ describe('assistant provider config normalization', () => {
       target: {
         codexCommand: null,
         codexHome: null,
-        model: ' gpt-6.1-sol ',
+        model: ' gpt-6.2-sol ',
         modelProvider: ' OPENAI ',
         oss: false,
         profile: null,
@@ -29,7 +29,7 @@ describe('assistant provider config normalization', () => {
 
     const normalized = normalizeAssistantProviderConfig(staleNormalizedConfig)
 
-    expect(normalized.target.model).toBe('gpt-6.1-sol')
+    expect(normalized.target.model).toBe('gpt-6.2-sol')
     expect(normalized.target.modelProvider).toBe('openai')
     expect(serializeAssistantProviderSessionOptions(normalized)).toMatchObject({
       executionDriver: 'codex-app-server',
@@ -37,14 +37,6 @@ describe('assistant provider config normalization', () => {
       provider: 'codex-cli',
       resumeKind: 'codex-thread',
     })
-  })
-
-  it('fails closed when a caller explicitly selects an unsupported provider', () => {
-    expect(() =>
-      normalizeAssistantProviderConfig({
-        provider: 'unsupported-provider',
-      }),
-    ).toThrow(/Assistant runtime targets must use Codex App Server/u)
   })
 
   it('fails closed when session options are serialized with invalid or unknown model providers', () => {

@@ -21,6 +21,7 @@ import { handleHostedDeviceWebhookQueueBatch } from "../device-webhook-queue.ts"
 import type { DeviceWebhookQueueEnvelopeV1 } from "@murphai/cloudflare-hosted-control/device-webhook-queue";
 import {
   HOSTED_RUNNER_REGION,
+  HOSTED_STANDBY_LOCATION_HINT,
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
   resolveHostedStandbyCoordinatorName,
@@ -97,6 +98,7 @@ export function handleStandbyRunnerScheduled(
       releaseId,
       region: HOSTED_RUNNER_REGION,
     }),
+    { locationHint: HOSTED_STANDBY_LOCATION_HINT },
   );
   ctx.waitUntil(coordinator.ensureReadyStandby({
     releaseId,
@@ -110,11 +112,17 @@ export default {
     env: WorkerEnvironmentSource,
     ctx?: WorkerExecutionContext,
   ): Promise<Response> {
+    let response: Response;
     try {
-      return await handleWorkerFetch(request, env, ctx);
+      response = await handleWorkerFetch(request, env, ctx);
     } catch (error) {
-      return mapWorkerRouteError(request, error);
+      response = mapWorkerRouteError(request, error);
     }
+    // Upgrades retain their WebSocket; every HTTP response is private to crawlers.
+    if (response.status === 101) return response;
+    const privateResponse = new Response(response.body, response);
+    privateResponse.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet, noimageindex");
+    return privateResponse;
   },
   async email(
     message: ForwardableEmailMessage,

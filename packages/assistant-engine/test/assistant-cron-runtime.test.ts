@@ -13,6 +13,7 @@ import type {
 import {
   AVAILABILITY_CONFLICT_BLOCK_END,
   AVAILABILITY_CONFLICT_BLOCK_START,
+  initializeVault,
   readMemoryDocument,
   shouldSkipAutomationOccurrenceForAvailability,
   splitAutomationAvailabilityConflictBlock,
@@ -37,7 +38,7 @@ import {
 import {
   executeMemberMemoryDynamicTool,
 } from '../src/assistant-codex/dynamic-tools/member-memory.js'
-import { getKnowledgePage } from '../src/knowledge/service.js'
+import { getKnowledgePage, upsertKnowledgePage } from '../src/knowledge/service.js'
 import * as assistantDiagnostics from '../src/assistant/diagnostics.js'
 import {
   resolveAssistantConversationPolicy,
@@ -80,9 +81,9 @@ const cronMocks = vi.hoisted(() => ({
   archiveAutomationIfOccurrenceCurrent: vi.fn(),
   archiveScheduledLogIfOccurrenceCurrent: vi.fn(),
   canSkipManagedAutomaticMealCloseout: vi.fn(),
+  canSkipManagedJournalConnectedContext: vi.fn(),
   applyAssistantSelfDeliveryTargetDefaults: vi.fn(),
   automationsByVault: new Map<string, MockAutomationRecord[]>(),
-  buildExperimentFinalResultsSeeds: vi.fn(),
   executeScheduledLogOccurrence: vi.fn(),
   getAssistantChannelAdapter: vi.fn(),
   listCanonicalScheduledLogs: vi.fn(),
@@ -91,7 +92,8 @@ const cronMocks = vi.hoisted(() => ({
   loadRuntimeModule: vi.fn(),
   loadVault: vi.fn(),
   nextAutomationId: 1,
-  persistDueExperimentOutcomes: vi.fn(),
+  patchAutomation: vi.fn(),
+  pauseAutomationForUnavailableRoute: vi.fn(),
   prepareExperimentLifecycleAutomations: vi.fn(),
   readAutomationByRelativePath: vi.fn(),
   resolveAssistantBindingDelivery: vi.fn(),
@@ -109,6 +111,11 @@ vi.mock('../src/assistant/automatic-meal-closeout-eligibility.js', () => ({
   canSkipManagedAutomaticMealCloseout: cronMocks.canSkipManagedAutomaticMealCloseout,
 }))
 
+vi.mock('../src/assistant/journal-connected-context-eligibility.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/assistant/journal-connected-context-eligibility.js')>()),
+  canSkipManagedJournalConnectedContext: cronMocks.canSkipManagedJournalConnectedContext,
+}))
+
 vi.mock('@murphai/core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@murphai/core')>()),
   archiveAutomationIfActiveUntilElapsed:
@@ -124,13 +131,13 @@ vi.mock('@murphai/core', async (importOriginal) => ({
     error.code.startsWith('VAULT_'),
   ),
   loadVault: cronMocks.loadVault,
+  patchAutomation: cronMocks.patchAutomation,
+  pauseAutomationForUnavailableRoute: cronMocks.pauseAutomationForUnavailableRoute,
   setScheduledLogStatus: cronMocks.setScheduledLogStatus,
   upsertAutomation: cronMocks.upsertAutomation,
 }))
 
 vi.mock('../src/assistant/experiment-support-automations.ts', () => ({
-  buildExperimentFinalResultsSeeds: cronMocks.buildExperimentFinalResultsSeeds,
-  persistDueExperimentOutcomes: cronMocks.persistDueExperimentOutcomes,
   prepareExperimentLifecycleAutomations:
     cronMocks.prepareExperimentLifecycleAutomations,
   runExperimentLifecycleDeliveryAuthorityPrecondition:
@@ -150,7 +157,8 @@ vi.mock('@murphai/query', async (importOriginal) => {
   }
 })
 
-vi.mock('@murphai/vault-usecases/runtime', () => ({
+vi.mock('@murphai/vault-usecases/runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@murphai/vault-usecases/runtime')>()),
   loadImporterRuntime: cronMocks.loadImporterRuntime,
   loadRuntimeModule: cronMocks.loadRuntimeModule,
 }))
@@ -207,7 +215,11 @@ import {
   resolveCanonicalRuntimeState,
 } from '../src/assistant/cron/canonical-jobs.ts'
 import {
-  ASSISTANT_CRON_MEMBER_WORDING_INSTRUCTIONS,
+  ASSISTANT_CRON_RECURRING_REMINDER_REPEATING_DAILY_INSTRUCTIONS,
+  ASSISTANT_CRON_RECURRING_REMINDER_SINGLE_DAILY_TIME_INSTRUCTIONS,
+} from '../src/assistant/cron/recurring-reminder-conversation.ts'
+import {
+  ASSISTANT_CRON_RUN_FACTS_HEADING,
   claimResolvedAssistantCronJob,
   executeClaimedAssistantCronJob,
 } from '../src/assistant/cron/execution.ts'
@@ -300,6 +312,7 @@ const tempRoots: string[] = []
 
 beforeEach(() => {
   cronMocks.canSkipManagedAutomaticMealCloseout.mockReset().mockResolvedValue(false)
+  cronMocks.canSkipManagedJournalConnectedContext.mockReset().mockResolvedValue(false)
   vi.useRealTimers()
   cronMocks.automationsByVault.clear()
   cronMocks.scheduledLogsByVault.clear()
@@ -338,10 +351,6 @@ beforeEach(() => {
       record.updatedAt = (input.now ?? new Date()).toISOString()
       return { archived: true, record }
     })
-  cronMocks.buildExperimentFinalResultsSeeds.mockReset().mockResolvedValue([])
-  cronMocks.persistDueExperimentOutcomes
-    .mockReset()
-    .mockResolvedValue({ processedCount: 0 })
   cronMocks.prepareExperimentLifecycleAutomations
     .mockReset()
     .mockResolvedValue({ processedCount: 0, seeds: [] })
@@ -444,6 +453,54 @@ beforeEach(() => {
       record.status = 'archived'
       record.updatedAt = (input.now ?? new Date()).toISOString()
       return true
+    },
+  )
+  cronMocks.patchAutomation.mockReset().mockImplementation(
+    async (input: import('@murphai/core').PatchAutomationInput) => {
+      const record = findCanonicalAutomation(input.vaultRoot, input.lookup)
+      if (!record) {
+        throw Object.assign(new Error('Automation was not found.'), {
+          code: 'VAULT_AUTOMATION_MISSING',
+        })
+      }
+      if (
+        input.expectedUpdatedAt !== undefined
+        && input.expectedUpdatedAt !== record.updatedAt
+      ) {
+        throw Object.assign(new Error('Automation changed before the patch could be applied.'), {
+          code: 'VAULT_AUTOMATION_CONFLICT',
+        })
+      }
+      if (input.route !== undefined) {
+        record.route = input.route
+      }
+      if (input.status !== undefined) {
+        record.status = input.status
+      }
+      if (input.tags !== undefined) {
+        record.tags = input.tags.filter(
+          (tag) => tag !== 'system:managed-automation:route-unavailable-pause',
+        )
+      }
+      record.updatedAt = (input.now ?? new Date(Date.parse(record.updatedAt) + 1_000)).toISOString()
+      return { created: false, record }
+    },
+  )
+  cronMocks.pauseAutomationForUnavailableRoute.mockReset().mockImplementation(
+    async (input: import('@murphai/core').PauseAutomationForUnavailableRouteInput) => {
+      const record = findCanonicalAutomation(input.vaultRoot, input.lookup)
+      if (!record || record.status !== 'active' || record.updatedAt !== input.expectedUpdatedAt) {
+        return null
+      }
+      record.status = 'paused'
+      record.tags = [
+        ...new Set([
+          ...record.tags,
+          'system:managed-automation:route-unavailable-pause',
+        ]),
+      ]
+      record.updatedAt = (input.now ?? new Date(Date.parse(record.updatedAt) + 1_000)).toISOString()
+      return record
     },
   )
   cronMocks.archiveScheduledLogIfOccurrenceCurrent.mockReset().mockImplementation(
@@ -653,10 +710,10 @@ describe('assistant cron runtime orchestration', () => {
         schedule: { kind: 'at', at: '2026-04-08T10:00:00.000Z' },
         route: { channel: 'linq', deliveryTarget: 'thread-1', threadId: 'thread-1', identityId: null, participantId: null },
         instructions: 'Send the synthetic reminder.',
-        assistantTargetOverride: { model: 'gpt-6.1-sol', reasoningEffort: 'high' },
+        assistantTargetOverride: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
       })
       const file = path.join(vaultRoot, first.record.relativePath)
-      await writeFile(file, (await readFile(file, 'utf8')).replace('gpt-6.1-sol', 'gpt-5.6-sol'))
+      await writeFile(file, (await readFile(file, 'utf8')).replace('gpt-6.2-sol', 'gpt-5.6-sol'))
       const nextAt = mode === 'expired' ? '2026-04-08T11:05:00.000Z' : '2026-04-08T10:05:00.000Z'
       const second = await core.upsertAutomation({
         vaultRoot, now: new Date('2026-04-08T08:00:00.000Z'),
@@ -681,7 +738,7 @@ describe('assistant cron runtime orchestration', () => {
       })
       if (mode !== 'expired') {
         expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledWith(expect.objectContaining({
-          assistantTargetOverride: expect.objectContaining({ model: 'gpt-6.1-sol', reasoningEffort: 'high' }),
+          assistantTargetOverride: expect.objectContaining({ model: 'gpt-6.2-sol', reasoningEffort: 'high' }),
         }))
       }
       if (mode === 'queue-only') {
@@ -723,6 +780,8 @@ describe('assistant cron runtime orchestration', () => {
     const job = await addAssistantCronJob({
       name: 'linq-current-route-job',
       prompt: 'Send the check-in.',
+      // A one-time schedule must be in the future, so pin the clock it is checked against.
+      now: new Date('2026-12-01T12:00:00.000Z'),
       schedule: {
         at: '2026-12-08T12:00:00.000Z',
         kind: 'at',
@@ -760,6 +819,7 @@ describe('assistant cron runtime orchestration', () => {
       addAssistantCronJob({
         name: 'linq-missing-route-job',
         prompt: 'Send the check-in.',
+        now: new Date('2026-12-01T12:00:00.000Z'),
         schedule: {
           at: '2026-12-08T12:00:00.000Z',
           kind: 'at',
@@ -1564,6 +1624,41 @@ describe('assistant cron runtime orchestration', () => {
       occurrenceUnverifiedReason: 'stale_recurring_occurrence',
       occurrenceVerified: false,
     })
+  })
+
+  it.each([
+    [{ kind: 'dailyLocal', localTime: '18:00', timeZone: 'UTC' }, '2030-01-21T17:59:59.999Z', '2030-01-21T18:00:00.000Z'],
+    [{ kind: 'dailyLocal', localTime: '18:00', timeZone: 'UTC' }, '2030-01-21T18:00:00.000Z', '2030-01-22T18:00:00.000Z'],
+    [{ kind: 'cron', expression: '0 18 * * 1', timeZone: 'UTC' }, '2030-01-21T17:59:59.999Z', '2030-01-21T18:00:00.000Z'],
+    [{ kind: 'cron', expression: '0 18 * * 1', timeZone: 'UTC' }, '2030-01-21T18:00:00.000Z', '2030-01-28T18:00:00.000Z'],
+    [{ kind: 'every', everyMs: 3_600_000 }, '2030-01-21T18:00:00.000Z', '2030-01-21T19:00:00.000Z'],
+  ] as const)('projects %j strictly after its future anchor %s', async (schedule, anchor, next) => {
+    vi.useFakeTimers()
+    const now = new Date('2030-01-15T12:00:00.000Z')
+    vi.setSystemTime(now)
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-future-anchor-')
+    const job = await upsertAssistantCronAutomation({
+      instructions: 'Remind me to water the seedlings.',
+      now,
+      route: {
+        channel: 'linq', deliverySource: null, deliveryTarget: 'synthetic-thread',
+        identityId: null, participantId: null, threadId: 'synthetic-thread', threadIsDirect: true,
+      },
+      schedule,
+      slug: 'seedling-reminder',
+      title: 'Seedling reminder',
+      vault: vaultRoot,
+    })
+    const source = job && findCanonicalAutomation(vaultRoot, job.jobId)
+    if (!source?.relativePath) throw new Error('Expected recurring automation source.')
+    source.scheduleAnchorAt = anchor
+
+    await expect(getAssistantCronAutomationTimingProjection(vaultRoot, source.relativePath, 'UTC'))
+      .resolves.toMatchObject({
+        job: { state: { nextRunAt: next } },
+        nextOccurrenceAt: next,
+        occurrenceVerified: true,
+      })
   })
 
   it('materializes a finite latest-slot occurrence with execution budget and preserves it on reseed', async () => {
@@ -4187,14 +4282,14 @@ describe('assistant cron runtime orchestration', () => {
       | { instructions?: string }
       | undefined
     expect(providerInput?.instructions).toContain(
-      'Independent automation authority (engine-supplied):',
+      '- Requested automation: the member or room asked for this, and it stands on its own.',
     )
     expect(providerInput?.instructions).toContain(
-      "Do not treat a related plan or experiment's completion as cancellation",
+      'A related plan or experiment ending does not cancel it',
     )
-    expect(providerInput?.instructions).toContain(
-      'You may still skip when the saved instructions authorize that outcome or current evidence proves the requested action already happened.',
-    )
+    // The wrapper states facts; the skip rule lives once in the scheduled prompt.
+    expect(providerInput?.instructions).toContain(ASSISTANT_CRON_RUN_FACTS_HEADING)
+    expect(providerInput?.instructions).not.toContain('You may still skip')
     expect(result.run).toMatchObject({
       notificationDecision: {
         kind: 'send_message',
@@ -4221,7 +4316,7 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledWith(
       expect.objectContaining({
         instructions: expect.stringContaining(
-          'Independent automation authority (engine-supplied):',
+          '- Requested automation: the member or room asked for this, and it stands on its own.',
         ),
         responsePolicy: null,
       }),
@@ -4230,7 +4325,7 @@ describe('assistant cron runtime orchestration', () => {
       | { instructions?: string }
       | undefined
     expect(providerInput?.instructions).toContain(
-      "Completion of a broader plan is not proof that this occurrence's requested action already happened.",
+      'A related plan or experiment ending does not cancel it unless the saved instructions make that a skip condition.',
     )
     expect(result.run.notificationDecision).toEqual({
       kind: 'send_message',
@@ -4261,7 +4356,7 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledWith(
       expect.objectContaining({
         instructions: expect.stringContaining(
-          'Independent automation authority (engine-supplied):',
+          '- Requested automation: the member or room asked for this, and it stands on its own.',
         ),
       }),
     )
@@ -4368,7 +4463,7 @@ describe('assistant cron runtime orchestration', () => {
             input.instructions,
           )
         expect(providerInstructions).toContain(
-          'Independent automation authority (engine-supplied):',
+          '- Requested automation: the member or room asked for this, and it stands on its own.',
         )
         expect(providerInstructions).not.toContain(
           AVAILABILITY_CONFLICT_BLOCK_START,
@@ -4450,25 +4545,25 @@ describe('assistant cron runtime orchestration', () => {
       'missing end marker',
       'missing-end',
       'independent',
-      'Independent automation authority (engine-supplied):',
+      '- Requested automation: the member or room asked for this, and it stands on its own.',
     ],
     [
       'markerless snapshot',
       'markerless',
       'independent',
-      'Independent automation authority (engine-supplied):',
+      '- Requested automation: the member or room asked for this, and it stands on its own.',
     ],
     [
       'duplicate start marker with support scope',
       'duplicate-start',
       'support',
-      'Accepted support scope (engine-supplied;',
+      '- Persisted support kind:',
     ],
     [
       'misplaced end marker with retry evidence',
       'misplaced-end',
       'retry',
-      'Delivery integrity evidence (engine-supplied):',
+      '- Earlier attempt: one failed or ended without confirmed delivery',
     ],
   ] as const)(
     'keeps trusted overlays provider-visible for recurring availability evidence with a %s',
@@ -4617,18 +4712,18 @@ describe('assistant cron runtime orchestration', () => {
   it.each([
     [
       'reminder',
-      'Deliver only the agreed reminder purpose, including a consented first-session walkthrough when the automation says so',
-      'Do not ask whether the action was completed or add a proactive repair, accountability, or reflection question.',
+      'Send only the agreed reminder, including a consented first-session walkthrough when the instructions say so.',
+      'Do not ask whether the action was done, and do not add a repair, accountability, or reflection question.',
     ],
     [
       'check_in',
       'Ask at most one narrow check-in or repair question about the current plan.',
-      'Do not expand into a review, digest, or new coaching agenda.',
+      'Do not widen it into a review, digest, or new coaching agenda.',
     ],
     [
       'review',
-      'Conduct only the bounded review',
-      'Do not record or apply that decision until the user replies in a later turn.',
+      'Give only the bounded review',
+      'Do not record or apply that decision in this turn',
     ],
   ] as const)(
     'passes the exact accepted %s support scope into the provider turn',
@@ -4687,39 +4782,25 @@ describe('assistant cron runtime orchestration', () => {
         | undefined
       expect(providerInput?.instructions).toContain(expectedScope)
       expect(providerInput?.instructions).toContain(expectedBoundary)
-      if (supportKind === 'reminder') {
-        expect(providerInput?.instructions).toContain(
-          'treat every exercise-catalog id, slug, source token, and path in saved instructions or context as private routing data',
-        )
-        expect(providerInput?.instructions).toContain(
-          'read the matching movement skill and its shared exercise-catalog reference',
-        )
-        expect(providerInput?.instructions).toContain(
-          'attach reviewed catalog media when that reference requires it for the current channel',
-        )
-      } else {
-        expect(providerInput?.instructions).not.toContain(
-          'treat every exercise-catalog id, slug, source token, and path in saved instructions or context as private routing data',
-        )
-      }
+      // Exercise-cue and member-wording rules are scheduled-prompt policy now.
+      expect(providerInput?.instructions).not.toContain('exercise-catalog')
+      expect(providerInput?.instructions).not.toContain('Member-facing wording')
       expect(providerInput?.instructions).toContain(
         `- automationId: ${canonicalAutomation.automationId}`,
       )
       expect(providerInput?.instructions).toContain(
         `- contextReferences: ${JSON.stringify(canonicalAutomation.contextReferences)}`,
       )
+      expect(providerInput?.instructions).toContain(ASSISTANT_CRON_RUN_FACTS_HEADING)
       expect(providerInput?.instructions).toContain(
-        'routing and interpretation context; not mutation authority',
+        'grant no permission to change records',
       )
       expect(providerInput?.instructions).toContain(
         'ordinary canonical read surface',
       )
-      expect(providerInput?.instructions).toContain(
-        ASSISTANT_CRON_MEMBER_WORDING_INSTRUCTIONS,
-      )
       if (supportKind === 'review') {
         expect(providerInput?.instructions).toContain(
-          'ask exactly one question about what the user wants next; fold any question about whether the support helped into it',
+          'ask exactly one question about what the member wants next; fold any question about whether the support helped into it',
         )
         expect(providerInput?.instructions).toContain(
           'Offer the next-step options the saved instructions name',
@@ -4727,10 +4808,10 @@ describe('assistant cron runtime orchestration', () => {
         expect(providerInput?.instructions).not.toContain('request or record')
       }
       expect(providerInput?.instructions).toContain(
-        'this overrides any broader repair or follow-up option above',
+        'This limits any broader repair or follow-up option in the saved instructions.',
       )
       expect(providerInput?.instructions).not.toContain(
-        'Independent automation authority (engine-supplied):',
+        '- Requested automation: the member or room asked for this, and it stands on its own.',
       )
     },
   )
@@ -4750,17 +4831,17 @@ describe('assistant cron runtime orchestration', () => {
     const input = cronMocks.sendAssistantMessageLocal.mock.calls[0]?.[0]
     expect(input?.instructions).toContain(automation.instructions)
     expect(input?.instructions).toContain(JSON.stringify(automation.contextReferences))
-    expect(input?.instructions).toContain('The canonical plan owns the target')
-    expect(input?.instructions).toContain('local calendar date')
-    expect(input?.instructions).toContain('do not reset the rotation')
-    expect(input?.instructions).toContain('do not guess a target or silently repair state')
-    expect(input?.instructions.indexOf('The canonical plan owns the target')).toBeGreaterThan(
+    expect(input?.instructions).toContain('the plan as saved now decides the target')
+    expect(input?.instructions).toContain('occurrence local date')
+    expect(input?.instructions).toContain('Do not reset a rotation')
+    expect(input?.instructions).toContain('return `skip` instead of guessing or repairing it')
+    expect(input?.instructions.indexOf('the plan as saved now decides the target')).toBeGreaterThan(
       input?.instructions.indexOf(automation.instructions) ?? -1,
     )
     expect(automation.instructions).toBe('Cue seated rows from a copied anchor. Skip on 2026-04-19 only.')
   })
 
-  it('passes exercise cue guidance into an ordinary independent automation after its saved task', async () => {
+  it('adds run facts after the saved task and leaves exercise cue guidance to the scheduled prompt', async () => {
     const { vaultRoot } = await createRuntimeContext(
       'assistant-cron-runtime-independent-exercise-cue-',
     )
@@ -4794,15 +4875,11 @@ describe('assistant cron runtime orchestration', () => {
       | undefined
     expect(providerInput?.outboxAutomationContextReferences).toBeNull()
     expect(providerInput?.instructions).toContain(
-      'Independent automation authority (engine-supplied):',
+      '- Requested automation: the member or room asked for this, and it stands on its own.',
     )
-    expect(providerInput?.instructions).toContain(
-      'read the matching movement skill and its shared exercise-catalog reference',
-    )
+    expect(providerInput?.instructions).not.toContain('exercise-catalog')
     expect(providerInput?.instructions?.indexOf(savedInstructions)).toBeLessThan(
-      providerInput?.instructions?.indexOf(
-        'read the matching movement skill and its shared exercise-catalog reference',
-      ) ?? -1,
+      providerInput?.instructions?.indexOf(ASSISTANT_CRON_RUN_FACTS_HEADING) ?? -1,
     )
   })
 
@@ -4852,7 +4929,7 @@ describe('assistant cron runtime orchestration', () => {
       | { instructions?: string }
       | undefined
     expect(providerInput?.instructions).not.toContain(
-      'Accepted support scope (engine-supplied',
+      '- Persisted support kind:',
     )
     expect(providerInput?.instructions).not.toContain(
       'Persisted support kind: weekly_digest.',
@@ -4928,7 +5005,7 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledWith(
       expect.objectContaining({
         instructions: expect.not.stringContaining(
-          'Recurring reminder conversation (engine-supplied',
+          '- Recurring reminder',
         ),
       }),
     )
@@ -4957,18 +5034,12 @@ describe('assistant cron runtime orchestration', () => {
     const providerInput = cronMocks.sendAssistantMessageLocal.mock.calls.at(-1)?.[0] as
       | { instructions?: string }
       | undefined
+    // The wrapper says which reports fall in this occurrence's window; the
+    // skip rule itself is stated once in the scheduled prompt.
     expect(providerInput?.instructions).toContain(
-      'Direct-message completion takes precedence: return `skip` for only this occurrence',
+      ASSISTANT_CRON_RECURRING_REMINDER_SINGLE_DAILY_TIME_INSTRUCTIONS,
     )
-    expect(providerInput?.instructions).toContain(
-      'a user report or assistant acknowledgment that explicitly confirms this exact action was completed in its window',
-    )
-    expect(providerInput?.instructions).toContain(
-      'future recurrences remain active',
-    )
-    expect(providerInput?.instructions).toContain(
-      'this schedule has one configured local time per eligible day, so matching completion on the occurrence local date is in-window',
-    )
+    expect(providerInput?.instructions).not.toContain('return `skip`')
   })
 
   it('requires occurrence-specific completion evidence for multi-fire treatment reminders', async () => {
@@ -4998,10 +5069,10 @@ describe('assistant cron runtime orchestration', () => {
       | { instructions?: string }
       | undefined
     expect(providerInput?.instructions).toContain(
-      'do not assume this schedule fires only once per local day',
+      ASSISTANT_CRON_RECURRING_REMINDER_REPEATING_DAILY_INSTRUCTIONS,
     )
-    expect(providerInput?.instructions).toContain(
-      'Local-date coincidence alone is insufficient; require the evidence to identify the current time, dose, or sequence.',
+    expect(providerInput?.instructions).not.toContain(
+      ASSISTANT_CRON_RECURRING_REMINDER_SINGLE_DAILY_TIME_INSTRUCTIONS,
     )
   })
 
@@ -5044,13 +5115,7 @@ describe('assistant cron runtime orchestration', () => {
         { sessionId: 'session-room-reminder' },
       )
       expect(notificationInput.instructions).toContain(
-        'Recurring reminder conversation (engine-supplied',
-      )
-      expect(notificationInput.instructions).toContain(
-        '- Otherwise send the current cue as scheduled with its requested wording. A lack of replies to earlier occurrences never justifies skipping this one or adding a question about keeping, changing, or pausing the reminder.',
-      )
-      expect(notificationInput.instructions).toContain(
-        'Direct-message completion takes precedence: return `skip` for only this occurrence',
+        '- Recurring reminder',
       )
       expect(notificationInput.instructions).not.toContain('keep, change, or pause')
       expect(notificationInput.instructions).not.toContain('Confirmed-output reminder cadence policy')
@@ -5164,12 +5229,8 @@ describe('assistant cron runtime orchestration', () => {
       const notificationInput = await prepareAssistantCronNotificationInput(
         input as AssistantNotificationInput,
       )
-      expect(notificationInput.instructions).toContain(
-        'Otherwise send the current cue as scheduled with its requested wording.',
-      )
-      expect(notificationInput.instructions).toContain(
-        'Direct-message completion takes precedence: return `skip` for only this occurrence',
-      )
+      expect(notificationInput.instructions).toContain('- Recurring reminder')
+      expect(notificationInput.instructions).not.toContain('return `skip`')
       if (occurrenceIndex > 0) {
         expect(notificationInput.instructions).toContain(
           'Recent outputs from this automation',
@@ -5252,7 +5313,7 @@ describe('assistant cron runtime orchestration', () => {
         | { instructions?: string }
         | undefined
     expect(notificationInput?.instructions).not.toContain(
-      'Independent automation authority (engine-supplied):',
+      '- Requested automation: the member or room asked for this, and it stands on its own.',
     )
     expect(findCanonicalAutomation(
       vaultRoot,
@@ -5338,6 +5399,71 @@ describe('assistant cron runtime orchestration', () => {
         },
       }),
     )
+  })
+
+  it('skips without archiving on generic Linq mismatch and archives only on confirmed orphaned group route', async () => {
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-group-room-model-left-linq-',
+    )
+    addGroupRoomModelConsolidationAutomation(vaultRoot)
+    const automation = getVaultAutomationStore(vaultRoot).at(-1)!
+    automation.route = {
+      ...automation.route,
+      channel: 'linq',
+      deliveryTarget: 'left-linq-group',
+      threadId: 'left-linq-group',
+    }
+    const resolveScheduledLinqRoute = vi.fn()
+      .mockRejectedValueOnce(Object.assign(
+        new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+        { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+      ))
+      .mockRejectedValueOnce(Object.assign(
+        new Error('Hosted Linq group container no longer owns an active Linq route.'),
+        { code: 'HOSTED_LINQ_GROUP_ROUTE_ORPHANED', retryable: false, status: 403 },
+      ))
+
+    const genericRefusal = await runAssistantCronJobNow({
+      executionContext: {
+        hosted: {
+          memberId: 'member-group-runtime',
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+
+    expect(genericRefusal.run).toMatchObject({
+      outcome: 'skipped_gate',
+      reason: 'managed_owner_scope_mismatch',
+      status: 'skipped',
+    })
+    expect(genericRefusal.removedAfterRun).toBe(false)
+    expect(automation.status).toBe('active')
+
+    const orphanedRefusal = await runAssistantCronJobNow({
+      executionContext: {
+        hosted: {
+          memberId: 'member-group-runtime',
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+
+    expect(orphanedRefusal.run).toMatchObject({
+      outcome: 'skipped_gate',
+      reason: 'managed_owner_scope_mismatch',
+      status: 'skipped',
+    })
+    expect(orphanedRefusal.removedAfterRun).toBe(true)
+    expect(automation.status).toBe('archived')
+    expect(resolveScheduledLinqRoute).toHaveBeenCalledTimes(2)
+    expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
   })
 
   it('does not claim overnight memory consolidation from local due scans', async () => {
@@ -6525,7 +6651,10 @@ describe('assistant cron runtime orchestration', () => {
     }
   })
 
-  it('abandons a queued cron outbox intent when foreground work appears before durable commit', async () => {
+  it.each([
+    ['a single message', []],
+    ['every bubble of a split message', ['outbox_yield_queued_bubble_0']],
+  ] as const)('abandons %s queued by cron when foreground work appears before durable commit', async (_label, precedingIntentIds) => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-08T10:20:00.000Z'))
     try {
@@ -6556,13 +6685,15 @@ describe('assistant cron runtime orchestration', () => {
         onProviderRequestStarted?: () => Promise<void> | void
       }) => {
         await input.onProviderRequestStarted?.()
-        await saveAssistantOutboxIntent(
-          vaultRoot,
-          buildTestLinqOutboxIntent({
-            createdAt: '2026-04-08T10:20:00.000Z',
-            intentId: queuedIntentId,
-          }),
-        )
+        for (const intentId of [...precedingIntentIds, queuedIntentId]) {
+          await saveAssistantOutboxIntent(
+            vaultRoot,
+            buildTestLinqOutboxIntent({
+              createdAt: '2026-04-08T10:20:00.000Z',
+              intentId,
+            }),
+          )
+        }
         const decision = {
           kind: 'send_message' as const,
           privateSummary: 'Queued scheduled reminder.',
@@ -6572,6 +6703,9 @@ describe('assistant cron runtime orchestration', () => {
           kind: 'queued' as const,
           error: null,
           intentId: queuedIntentId,
+          ...(precedingIntentIds.length > 0
+            ? { bubbleIntentIds: [...precedingIntentIds, queuedIntentId] }
+            : {}),
           session: {
             sessionId: 'session-default',
           },
@@ -6606,11 +6740,13 @@ describe('assistant cron runtime orchestration', () => {
         succeeded: 0,
       })
       expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledOnce()
-      const intent = await readAssistantOutboxIntent(vaultRoot, queuedIntentId)
-      expect(intent?.status).toBe('abandoned')
-      expect(intent?.lastError).toMatchObject({
-        code: 'ASSISTANT_CRON_FOREGROUND_YIELDED',
-      })
+      for (const intentId of [...precedingIntentIds, queuedIntentId]) {
+        const intent = await readAssistantOutboxIntent(vaultRoot, intentId)
+        expect(intent?.status).toBe('abandoned')
+        expect(intent?.lastError).toMatchObject({
+          code: 'ASSISTANT_CRON_FOREGROUND_YIELDED',
+        })
+      }
       await expect(
         listAssistantCronRuns({
           job: canonicalJob.jobId,
@@ -6771,6 +6907,148 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
   })
 
+  it('skips idle morning Journal before model entry and advances to the next daily occurrence without retry', async () => {
+    vi.useFakeTimers()
+    const occurrenceAt = '2026-04-08T08:00:00.000Z'
+    vi.setSystemTime(new Date(occurrenceAt))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-idle-journal-')
+    await initializeVault({ vaultRoot, timezone: 'UTC' })
+    const automationId = MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
+    addManagedBackgroundAutomation(vaultRoot, automationId)
+    // A member-edited slug cannot bypass the immutable-id gate.
+    getVaultAutomationStore(vaultRoot)[0]!.slug = 'renamed-journal-job'
+    const connectedApps = { request: vi.fn(async () => ({ result: { accounts: [], toolkits: [] } })) }
+    const executionContext: AssistantExecutionContext = {
+      hosted: { connectedApps, memberId: 'member-synthetic', userEnvKeys: [],
+        resolveScheduledExternalThreadRoute: async ({ target }) => ({
+          channel: 'telegram', containerMemberId: 'member-synthetic', threadId: target, threadIsDirect: true,
+        }),
+      },
+    }
+    cronMocks.canSkipManagedJournalConnectedContext.mockResolvedValueOnce(true)
+    const onEvent = vi.fn()
+    expect(await processDueAssistantCronJobsLocal({ executionContext, limit: 1, onEvent, vault: vaultRoot }))
+      .toEqual({ failed: 0, processed: 1, succeeded: 0 })
+    expect(cronMocks.canSkipManagedJournalConnectedContext).toHaveBeenCalledExactlyOnceWith({
+      automationId, preparedAdmission: 'empty', signal: expect.any(AbortSignal), vaultRoot,
+    })
+    expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'cron.job.completed', safeDetails: 'cron_job_skipped_gate',
+      failureContext: expect.objectContaining({ runOutcome: 'skipped_gate', retryScheduled: false }),
+    }))
+    expect(await listAssistantOutboxIntents(vaultRoot)).toEqual([])
+    expect(await listAssistantCronRuns({ job: automationId, vault: vaultRoot }))
+      .toMatchObject({ runs: [{ outcome: 'skipped_gate', status: 'skipped',
+        reason: 'lifecycle_precondition',
+        error: 'No reminders or eligible connected context require reconciliation.' }] })
+    const next = await getAssistantCronJob(vaultRoot, automationId)
+    expect(next.state).toMatchObject({
+      nextRunAt: '2026-04-09T08:00:00.000Z', consecutiveFailures: 0,
+      lastSucceededAt: occurrenceAt, lastFailedAt: null, lastError: null,
+    })
+    expect(await processDueAssistantCronJobsLocal({ executionContext, limit: 1, vault: vaultRoot }))
+      .toEqual({ failed: 0, processed: 0, succeeded: 0 })
+    vi.setSystemTime(new Date(next.state.nextRunAt!))
+    await processDueAssistantCronJobsLocal({ limit: 1, vault: vaultRoot })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps explicit morning Journal runs outside idle suppression', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-08T08:00:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-journal-manual-')
+    const automationId = MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
+    addManagedBackgroundAutomation(vaultRoot, automationId)
+    cronMocks.canSkipManagedJournalConnectedContext.mockResolvedValue(true)
+    await runAssistantCronJobNow({ job: automationId, vault: vaultRoot })
+    expect(cronMocks.canSkipManagedJournalConnectedContext).not.toHaveBeenCalled()
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+  })
+
+  it('prepares the morning Journal before model entry and removes generic connected-app authority', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-08T08:00:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-prepared-journal-')
+    await initializeVault({ vaultRoot, timezone: 'UTC' })
+    addManagedBackgroundAutomation(vaultRoot, MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)
+    const connectedApps = { request: vi.fn(async (request: { operation: string }) => request.operation === 'manage'
+      ? { result: { accounts: [{ id: 'synthetic-mail', toolkit: 'gmail', status: 'ACTIVE', alias: null, connectedAt: null,
+          toolkitConfigured: true, toolkitLabel: 'Gmail', wordId: null }], toolkits: [] } }
+      : { result: { data: { messages: [] } } }) }
+    const executionContext: AssistantExecutionContext = { hosted: {
+      connectedApps, memberId: 'member-synthetic', userEnvKeys: [],
+      resolveScheduledExternalThreadRoute: async ({ target }) => ({ channel: 'telegram', containerMemberId: 'member-synthetic', threadId: target, threadIsDirect: true }),
+    } }
+    await processDueAssistantCronJobsLocal({ executionContext, limit: 1, vault: vaultRoot })
+    const notification = cronMocks.sendAssistantMessageLocal.mock.calls.at(-1)?.[0]
+    expect(notification).toBeDefined()
+    expect(notification?.executionContext?.hosted?.connectedApps).toBeNull()
+    expect(notification?.executionContext?.hosted?.preparedJournal?.readSource).toBeTypeOf('function')
+    expect(JSON.stringify(notification?.prompt ?? notification?.instructions)).toContain('Prepared connected context')
+    expect(JSON.stringify(notification?.prompt ?? notification?.instructions)).not.toContain('Journal calendar read window')
+    // Two fixed query batches in each of the three initial 30-day partitions.
+    expect(connectedApps.request.mock.calls.map(([request]) => request.operation)).toEqual(['manage', ...Array.from({ length: 6 }, () => 'read')])
+  })
+
+  it('expires a first morning Journal occurrence without acquiring or changing active accounts', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-08T15:00:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-expired-journal-')
+    await initializeVault({ vaultRoot, timezone: 'UTC' })
+    const automationId = MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
+    addManagedBackgroundAutomation(vaultRoot, automationId)
+    await upsertKnowledgePage({ vault: vaultRoot, slug: 'journal-connected-context', body: JSON.stringify({
+      version: 1, optOuts: { global: false, accounts: [], providers: [], categories: [] }, activeAccounts: [],
+    }) })
+    const before = (await getKnowledgePage({ vault: vaultRoot, slug: 'journal-connected-context' })).page.body
+    const connectedApps = { request: vi.fn(async (request: { operation: string }) => request.operation === 'manage'
+      ? { result: { accounts: [{ id: 'new-mail', toolkit: 'gmail', status: 'ACTIVE', alias: null, connectedAt: null,
+          toolkitConfigured: true, toolkitLabel: 'Gmail', wordId: null }], toolkits: [] } }
+      : { result: { data: { messages: [] } } }) }
+    const result = await processDueAssistantCronJobsLocal({ vault: vaultRoot, limit: 1, executionContext: { hosted: {
+      connectedApps, memberId: 'member-synthetic', userEnvKeys: [],
+      resolveScheduledExternalThreadRoute: async ({ target }) => ({ channel: 'telegram', containerMemberId: 'member-synthetic', threadId: target, threadIsDirect: true }),
+    } } })
+    expect(result).toEqual({ failed: 0, processed: 1, succeeded: 0 })
+    expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
+    expect(connectedApps.request).not.toHaveBeenCalled()
+    expect((await getKnowledgePage({ vault: vaultRoot, slug: 'journal-connected-context' })).page.body).toBe(before)
+    expect((await getAssistantCronJob(vaultRoot, automationId)).state.lastError).toContain('expired before delivery')
+  })
+
+  it.each(['global-opt-out', 'failed-account'] as const)('continues morning reminder review with %s', async mode => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-08T08:00:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-journal-coverage-')
+    await initializeVault({ vaultRoot, timezone: 'UTC' })
+    addManagedBackgroundAutomation(vaultRoot, MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)
+    if (mode === 'global-opt-out') await upsertKnowledgePage({ vault: vaultRoot, slug: 'journal-connected-context', body: JSON.stringify({
+      version: 1, optOuts: { global: true, accounts: [], providers: [], categories: [] }, activeAccounts: [],
+    }) })
+    const request = vi.fn(async (request: import('@murphai/hosted-execution/connected-apps').HostedConnectedAppsRequest) => {
+      if (request.operation === 'manage') return { result: { accounts: ['failed', 'healthy'].map(id => ({
+        id, toolkit: 'gmail', status: 'ACTIVE', alias: null, connectedAt: null, toolkitConfigured: true, toolkitLabel: 'Gmail', wordId: null,
+      })), toolkits: [] } }
+      if (request.operation !== 'read' || request.input.account === 'failed') throw new Error('Synthetic read failure')
+      return { result: { data: { messages: [] } } }
+    })
+    await processDueAssistantCronJobsLocal({ vault: vaultRoot, limit: 1, executionContext: { hosted: {
+      connectedApps: { request }, memberId: 'member-synthetic', userEnvKeys: [],
+      resolveScheduledExternalThreadRoute: async ({ target }) => ({ channel: 'telegram', containerMemberId: 'member-synthetic', threadId: target, threadIsDirect: true }),
+    } } })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledOnce()
+    const prepared = cronMocks.sendAssistantMessageLocal.mock.calls[0]?.[0]?.executionContext?.hosted?.preparedJournal
+    if (mode === 'global-opt-out') {
+      expect(request).not.toHaveBeenCalled()
+      expect(prepared?.issues).toEqual([])
+    } else {
+      expect(prepared?.instructions).toContain('"accountId":"failed","provider":"gmail","coverage":"failed"')
+      expect(prepared?.instructions).toContain('"accountId":"healthy","provider":"gmail","coverage":"complete"')
+      expect(prepared?.issues).toEqual([expect.objectContaining({ details: { failureReason: 'read_failed', failureStage: 'mail', toolkit: 'gmail' } })])
+    }
+  })
+
   it('retries automatic meal closeout read failures without model entry or losing the occurrence', async () => {
     vi.useFakeTimers()
     const occurrenceAt = '2026-04-08T21:00:00.000Z'
@@ -6801,6 +7079,141 @@ describe('assistant cron runtime orchestration', () => {
     await runAssistantCronJobNow({ job: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, vault: vaultRoot })
     expect(cronMocks.canSkipManagedAutomaticMealCloseout).not.toHaveBeenCalled()
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+  })
+
+  it('omits idle automatic meal closeout wakes and resumes cleanly on the current day after days of idle suppression', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-08T12:00:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-meal-idle-wake-')
+    const automationId = MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID
+    addManagedBackgroundAutomation(vaultRoot, automationId)
+
+    // When no captured meals await closeout, status omits the daily wake.
+    cronMocks.canSkipManagedAutomaticMealCloseout.mockResolvedValue(true)
+    await expect(getAssistantCronStatus(vaultRoot)).resolves.toMatchObject({
+      dueJobs: 0,
+      enabledJobs: 1,
+      nextRunAt: null,
+    })
+
+    // Eight days later at 14:00 a meal photo arrives: status projects tonight's
+    // 21:00 slot (not the stale April 8 occurrence) with zero due jobs now.
+    vi.setSystemTime(new Date('2026-04-16T14:00:00.000Z'))
+    cronMocks.canSkipManagedAutomaticMealCloseout.mockResolvedValue(false)
+    await expect(getAssistantCronStatus(vaultRoot)).resolves.toMatchObject({
+      dueJobs: 0,
+      enabledJobs: 1,
+      nextRunAt: '2026-04-16T21:00:00.000Z',
+    })
+
+    // At 21:00:01 the container wakes and executes April 16's closeout cleanly
+    // instead of expiring an eight-day-old occurrence and skipping tonight.
+    vi.setSystemTime(new Date('2026-04-16T21:00:01.000Z'))
+    expect(await processDueAssistantCronJobsLocal({ limit: 1, vault: vaultRoot }))
+      .toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+    await expect(listAssistantCronRuns({ job: automationId, vault: vaultRoot }))
+      .resolves.toMatchObject({
+        runs: [
+          expect.objectContaining({
+            scheduledOccurrenceAt: '2026-04-16T21:00:00.000Z',
+          }),
+        ],
+      })
+  })
+
+  it('skips unchanged overnight memory consolidation, suppresses idle wakes, and resumes on the next overnight slot after new conversation', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-09T03:05:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-overnight-idle-wake-')
+    const automationId = MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID
+    addOvernightMemoryConsolidationAutomation(vaultRoot)
+    await upsertMemory(vaultRoot, {
+      now: new Date('2026-04-08T12:00:00.000Z'),
+      section: 'Preferences',
+      text: 'Prefers brief replies.',
+    })
+    const hostedContext: AssistantExecutionContext = {
+      hosted: { memberId: 'member-hosted', userEnvKeys: [] },
+    }
+    cronMocks.sendAssistantMessageLocal.mockResolvedValue({
+      decision: {
+        kind: 'skip',
+        privateSummary: MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_PRIVATE_SUMMARY,
+      },
+      response: null,
+      session: { sessionId: 'session-overnight-maintenance' },
+    })
+
+    // First pass runs normally (even with no new conversation yet).
+    expect(await processDueAssistantCronJobsLocal({
+      executionContext: hostedContext,
+      limit: 1,
+      vault: vaultRoot,
+    })).toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+
+    // With no new conversation or memory edits, status omits future wakes both
+    // normally and under foreground yield.
+    await expect(getAssistantCronStatus(vaultRoot, {
+      executionContext: hostedContext,
+    })).resolves.toMatchObject({ dueJobs: 0, nextRunAt: null })
+    await expect(getAssistantCronStatus(vaultRoot, {
+      executionContext: hostedContext,
+      shouldYieldBackgroundMaintenance: () => true,
+    })).resolves.toMatchObject({ dueJobs: 0, nextRunAt: null })
+
+    // If another wake runs cron on the next scheduled night while unchanged,
+    // the precondition skips without calling the model.
+    vi.setSystemTime(new Date('2026-04-11T03:05:00.000Z'))
+    expect(await processDueAssistantCronJobsLocal({
+      executionContext: hostedContext,
+      limit: 1,
+      vault: vaultRoot,
+    })).toEqual({ failed: 0, processed: 1, succeeded: 0 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+    await expect(listAssistantCronRuns({ job: automationId, vault: vaultRoot }))
+      .resolves.toMatchObject({
+        runs: [
+          expect.objectContaining({
+            outcome: 'skipped_gate',
+            reason: 'lifecycle_precondition',
+          }),
+          expect.objectContaining({ outcome: 'no_op' }),
+        ],
+      })
+
+    // Manual runs remain outside unchanged-vault suppression.
+    await runAssistantCronJobNow({
+      executionContext: hostedContext,
+      job: automationId,
+      vault: vaultRoot,
+    })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(2)
+
+    // Days later at 14:00, a new memory edit arrives: status schedules the
+    // next overnight 03:00 slot (not an immediate afternoon wake).
+    vi.setSystemTime(new Date('2026-04-18T14:00:00.000Z'))
+    await upsertMemory(vaultRoot, {
+      now: new Date('2026-04-18T14:00:00.000Z'),
+      section: 'Context',
+      text: 'Started training for a 10K.',
+    })
+    await expect(getAssistantCronStatus(vaultRoot, {
+      executionContext: hostedContext,
+    })).resolves.toMatchObject({
+      dueJobs: 0,
+      nextRunAt: '2026-04-19T03:00:00.000Z',
+    })
+
+    // Waking at that overnight slot executes the maintenance pass.
+    vi.setSystemTime(new Date('2026-04-19T03:05:00.000Z'))
+    expect(await processDueAssistantCronJobsLocal({
+      executionContext: hostedContext,
+      limit: 1,
+      vault: vaultRoot,
+    })).toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(3)
   })
 
   it('uses flex service tier with a deadline for clean hosted scheduled notification sends', async () => {
@@ -7002,7 +7415,7 @@ describe('assistant cron runtime orchestration', () => {
       occurrenceAt: '2026-04-08T08:00:00.000Z',
       hasAccount: true,
     },
-  ])('preserves managed $name provider eligibility', async ({
+  ])('preserves managed $name provider eligibility when the precondition cannot prove an idle run', async ({
     automationId,
     hasAccount,
     occurrenceAt,
@@ -7012,12 +7425,14 @@ describe('assistant cron runtime orchestration', () => {
     const { vaultRoot } = await createRuntimeContext(
       'assistant-cron-runtime-journal-eligibility-',
     )
+    await initializeVault({ vaultRoot, timezone: 'UTC' })
     addManagedBackgroundAutomation(vaultRoot, automationId)
     await expect(getKnowledgePage({ vault: vaultRoot, slug: 'journal-connected-context' }))
       .rejects.toMatchObject({ code: 'knowledge_page_not_found' })
-    const request = vi.fn(async () => ({
+    const request = vi.fn(async (request: { operation: string }) => request.operation === 'read' ? { result: { data: { items: [] } } } : ({
       result: {
-        accounts: hasAccount ? [{ id: 'account-new', toolkit: { slug: 'googlecalendar' } }] : [],
+        accounts: hasAccount ? [{ id: 'account-new', toolkit: 'googlecalendar', status: 'ACTIVE', alias: null,
+          connectedAt: null, toolkitConfigured: true, toolkitLabel: 'Google Calendar', wordId: null }] : [],
         toolkits: [],
       },
     }))
@@ -7037,13 +7452,13 @@ describe('assistant cron runtime orchestration', () => {
       vault: vaultRoot,
     })
 
-    // Account inventory cannot prove that member-authored reminders need no work.
-    // Source eligibility is evaluated by the skill after the morning turn starts.
-    expect(request).not.toHaveBeenCalled()
+    // Without an idle proof, the skill still owns reminder repair and capture.
+    expect(cronMocks.canSkipManagedJournalConnectedContext).toHaveBeenCalled()
+    expect(request).toHaveBeenCalledTimes(hasAccount ? 2 : 1)
     expect(summary).toEqual({ failed: 0, processed: 1, succeeded: 1 })
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
-        instructions: expect.stringContaining('timeMax: 2026-04-22T08:00:00.000Z'),
+        instructions: expect.stringContaining('Prepared connected context'),
         scheduledInvocationAuthority: { automationId, occurrenceAt },
         serviceTier: 'flex',
       }),
@@ -9622,61 +10037,6 @@ describe('assistant cron runtime orchestration', () => {
     })
   })
 
-  it('runs canonical one-shot notification cron jobs within the expiry window', async () => {
-    vi.useFakeTimers()
-    // 55 minutes late: stale under the previous 30-minute window, deliverable
-    // under the 60-minute window.
-    vi.setSystemTime(new Date('2026-04-08T09:55:00.000Z'))
-    const { vaultRoot } = await createRuntimeContext(
-      'assistant-cron-runtime-fresh-one-shot-',
-    )
-    const canonicalJob = await addAssistantCronJob({
-      channel: 'telegram',
-      deliveryTarget: 'room-1',
-      name: 'fresh one-shot reminder',
-      now: new Date('2026-04-08T08:00:00.000Z'),
-      prompt: 'First-session prep reminder.',
-      schedule: {
-        kind: 'at',
-        at: '2026-04-08T09:00:00.000Z',
-      },
-      vault: vaultRoot,
-    })
-
-    const summary = await processDueAssistantCronJobsLocal({
-      limit: 1,
-      vault: vaultRoot,
-    })
-
-    expect(summary).toEqual({
-      failed: 0,
-      processed: 1,
-      succeeded: 1,
-    })
-    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledWith(
-      expect.objectContaining({
-        deliveryDedupeToken: expect.stringContaining(
-          `assistant-cron|${canonicalJob.jobId}|2026-04-08T09:00:00.000Z`,
-        ),
-        instructions: expect.stringContaining('First-session prep reminder.'),
-        turnTrigger: 'automation-cron',
-      }),
-    )
-    await expect(
-      listAssistantCronRuns({
-        job: canonicalJob.jobId,
-        vault: vaultRoot,
-      }),
-    ).resolves.toMatchObject({
-      jobId: canonicalJob.jobId,
-      runs: [
-        expect.objectContaining({
-          error: null,
-          status: 'succeeded',
-        }),
-      ],
-    })
-  })
 
   it('delivers canonical one-shot notifications exactly at the 60-minute expiry boundary', async () => {
     vi.useFakeTimers()
@@ -10240,7 +10600,7 @@ describe('assistant cron runtime orchestration', () => {
     expect(updatedCanonical.state.runningAt).toBeNull()
   })
 
-  it('derives the durable scheduled-delivery cohort from every job processed in one pass', async () => {
+  it('derives the durable scheduled-delivery cohort across passes that yield for queued delivery', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-08T08:10:00.000Z'))
     const { vaultRoot } = await createRuntimeContext(
@@ -10307,13 +10667,18 @@ describe('assistant cron runtime orchestration', () => {
 
     expect(summary).toEqual({
       failed: 0,
-      processed: 2,
+      processed: 1,
       succeeded: 0,
     })
 
     const updatedFirst = await getAssistantCronJob(vaultRoot, firstJob.jobId)
     expect(updatedFirst.state.pendingDeliveryIntentId).toBe(queuedIntentIds[0])
     expect(updatedFirst.state.nextRunAt).toBeNull()
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+    // A later pass may proceed even if the first transport is delayed; this
+    // ordering rule must not turn pending delivery into an indefinite barrier.
+    expect(await processDueAssistantCronJobsLocal({ deliveryDispatchMode: 'queue-only', limit: 5, vault: vaultRoot }))
+      .toEqual({ failed: 0, processed: 1, succeeded: 0 })
     const updatedSecond = await getAssistantCronJob(vaultRoot, secondJob.jobId)
     expect(updatedSecond.state.pendingDeliveryIntentId).toBe(queuedIntentIds[1])
     expect(updatedSecond.state.nextRunAt).toBeNull()
@@ -11211,6 +11576,701 @@ describe('assistant cron runtime orchestration', () => {
       }
     },
   )
+
+  it('skips a member managed job before model work when the web refuses its Linq route', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-no-home-chat-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'chat-on-retired-line',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { at: '2026-04-12T18:00:00.000Z', kind: 'at' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    // The shape the hosted transport hands over for a web 403: a plain error
+    // carrying the web's code, not a VaultCliError.
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const { claimed, paths } = await claimFirstCanonicalCronJob(vaultRoot)
+
+    const result = await executeClaimedAssistantCronJob({
+      executionContext: {
+        hosted: {
+          memberId: 'member-owner-no-home-chat',
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: claimed,
+      paths,
+      trigger: 'scheduled',
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
+      outcome: 'skipped_gate',
+      reason: 'managed_owner_scope_mismatch',
+      status: 'skipped',
+    })
+    expect(resolveScheduledLinqRoute).toHaveBeenCalledOnce()
+    expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
+  })
+
+  it('rebinds a member managed job onto a live Telegram route when Web refuses its stale Linq route', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-rebind-telegram-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'chat-on-retired-line',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: [
+        'assistant',
+        'scheduled',
+        'murph-managed',
+        'system:managed-automation:route-unavailable-pause',
+      ],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveMemberNotificationRoute = vi.fn().mockResolvedValueOnce({
+      channel: 'telegram',
+      deliverySource: null,
+      deliveryTarget: 'tg-direct-42',
+      identityId: null,
+      participantId: null,
+      threadId: 'hid_tg_direct_42',
+      threadIsDirect: true,
+    })
+    const resolveScheduledExternalThreadRoute = vi.fn().mockResolvedValue({
+      channel: 'telegram',
+      containerMemberId: 'member-switched-to-telegram',
+      threadId: 'tg-direct-42',
+      threadIsDirect: true,
+    })
+    cronMocks.sendAssistantMessageLocal.mockImplementationOnce(async (input: {
+      beforeProviderAcceptedInputs?: () => Promise<void>
+      channel?: string | null
+      deliveryTarget?: string | null
+      threadIsDirect?: boolean | null
+    }) => {
+      expect(input).toMatchObject({
+        channel: 'telegram',
+        deliveryTarget: 'tg-direct-42',
+        threadIsDirect: true,
+      })
+      await input.beforeProviderAcceptedInputs?.()
+      return {
+        response: 'Delivered weekly digest on Telegram.',
+        session: { sessionId: 'session-telegram' },
+      }
+    })
+    const { claimed, paths } = await claimFirstCanonicalCronJob(vaultRoot)
+
+    const result = await executeClaimedAssistantCronJob({
+      executionContext: {
+        hosted: {
+          memberId: 'member-switched-to-telegram',
+          resolveMemberNotificationRoute,
+          resolveScheduledExternalThreadRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: claimed,
+      paths,
+      trigger: 'scheduled',
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
+      outcome: 'no_op',
+      reason: 'no_delivery',
+      status: 'succeeded',
+    })
+    expect(resolveScheduledLinqRoute).toHaveBeenCalledOnce()
+    expect(resolveMemberNotificationRoute).toHaveBeenCalledOnce()
+    expect(resolveScheduledExternalThreadRoute).toHaveBeenCalledTimes(2)
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledOnce()
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('active')
+    expect(persisted?.route).toMatchObject({
+      channel: 'telegram',
+      deliveryTarget: 'tg-direct-42',
+      threadIsDirect: true,
+    })
+    expect(persisted?.tags).not.toContain('system:managed-automation:route-unavailable-pause')
+  })
+
+  it('rebinds a member managed job onto an updated Linq chat when Web refuses the old chat', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-rebind-linq-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'old-linq-chat',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn()
+      .mockRejectedValueOnce(Object.assign(
+        new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+        { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+      ))
+      .mockResolvedValue({
+        conversationThreadId: 'hid_verified_home_linq_chat',
+        target: 'verified-home-linq-chat',
+        threadIsDirect: true,
+      })
+    const resolveMemberNotificationRoute = vi.fn().mockResolvedValueOnce({
+      channel: 'linq',
+      deliverySource: null,
+      deliveryTarget: 'pending-linq-chat',
+      identityId: 'hid_member',
+      participantId: null,
+      threadId: null,
+      threadIsDirect: true,
+    })
+    const { claimed, paths } = await claimFirstCanonicalCronJob(vaultRoot)
+
+    const result = await executeClaimedAssistantCronJob({
+      executionContext: {
+        hosted: {
+          memberId: 'member-pending-linq-chat',
+          resolveMemberNotificationRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: claimed,
+      paths,
+      trigger: 'scheduled',
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
+      outcome: 'no_op',
+      reason: 'no_delivery',
+      status: 'succeeded',
+    })
+    expect(resolveScheduledLinqRoute).toHaveBeenCalledTimes(2)
+    expect(resolveScheduledLinqRoute).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        homeRouteFallbackAllowed: true,
+        target: 'pending-linq-chat',
+        targetKind: 'explicit',
+      }),
+    )
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('active')
+    expect(persisted?.route).toMatchObject({
+      channel: 'linq',
+      deliveryTarget: 'verified-home-linq-chat',
+      threadId: 'hid_verified_home_linq_chat',
+      threadIsDirect: true,
+    })
+  })
+
+  it('pauses a member managed job with route-unavailable tag when Web confirms no live direct thread exists', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-pause-unavailable-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'chat-on-retired-line',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveMemberNotificationRoute = vi.fn().mockResolvedValueOnce(null)
+    const { claimed, paths } = await claimFirstCanonicalCronJob(vaultRoot)
+
+    const result = await executeClaimedAssistantCronJob({
+      executionContext: {
+        hosted: {
+          memberId: 'member-no-live-thread',
+          resolveMemberNotificationRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: claimed,
+      paths,
+      trigger: 'scheduled',
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
+      outcome: 'skipped_gate',
+      reason: 'managed_owner_scope_mismatch',
+      status: 'skipped',
+    })
+    expect(result.job.enabled).toBe(false)
+    expect(result.job.state.nextRunAt).toBeNull()
+    expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('paused')
+    expect(persisted?.tags).toContain('system:managed-automation:route-unavailable-pause')
+  })
+
+  it('preserves an active one-shot occurrence for retry when live route lookup fails transiently after Linq 403', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-transient-route-lookup-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'chat-on-retired-line',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { at: '2026-04-12T18:00:00.000Z', kind: 'at' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveMemberNotificationRoute = vi.fn().mockRejectedValueOnce(
+      Object.assign(new Error('Web control plane unavailable.'), { status: 503 }),
+    )
+    const { claimed, paths } = await claimFirstCanonicalCronJob(vaultRoot)
+
+    const result = await executeClaimedAssistantCronJob({
+      executionContext: {
+        hosted: {
+          memberId: 'member-route-lookup-503',
+          resolveMemberNotificationRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: claimed,
+      paths,
+      trigger: 'scheduled',
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
+      outcome: 'failed',
+      status: 'failed',
+    })
+    expect(result.removedAfterRun).toBe(false)
+    const runtimeStore = await readAssistantCronCanonicalRuntimeStore(paths)
+    const runtimeRecord = runtimeStore.jobs.find(
+      (record) => record.jobId === MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+    )
+    expect(runtimeRecord?.state.pendingOccurrenceAt).toBe('2026-04-12T18:00:00.000Z')
+    expect(runtimeRecord?.state.retryAfterAt).not.toBeNull()
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('active')
+    expect(persisted?.tags).not.toContain('system:managed-automation:route-unavailable-pause')
+  })
+
+  it('leaves a user-paused member managed job untouched on a manual run when Web refuses its Linq route', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-manual-paused-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'chat-on-retired-line',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'paused',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveMemberNotificationRoute = vi.fn().mockResolvedValueOnce(null)
+
+    const result = await runAssistantCronJobNow({
+      executionContext: {
+        hosted: {
+          memberId: 'member-manual-paused',
+          resolveMemberNotificationRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
+      outcome: 'skipped_gate',
+      reason: 'managed_owner_scope_mismatch',
+      status: 'skipped',
+    })
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('paused')
+    expect(persisted?.tags).not.toContain('system:managed-automation:route-unavailable-pause')
+    expect(cronMocks.pauseAutomationForUnavailableRoute).not.toHaveBeenCalled()
+  })
+
+  it('falls back to a verified Telegram direct thread when the primary projected Linq thread is also refused', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-fallback-telegram-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'stale-linq-chat-1',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValue(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveScheduledExternalThreadRoute = vi.fn().mockResolvedValue({
+      channel: 'telegram',
+      containerMemberId: 'member-fallback-tg',
+      threadId: 'tg-verified-fallback',
+      threadIsDirect: true,
+    })
+    const resolveMemberNotificationRoutes = vi.fn().mockResolvedValueOnce([
+      {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'unusable-linq-chat-2',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      {
+        channel: 'telegram',
+        deliverySource: null,
+        deliveryTarget: 'tg-verified-fallback',
+        identityId: null,
+        participantId: null,
+        threadId: 'hid_tg_verified_fallback',
+        threadIsDirect: true,
+      },
+    ])
+
+    const result = await processDueAssistantCronJobsLocal({
+      executionContext: {
+        hosted: {
+          memberId: 'member-fallback-tg',
+          resolveMemberNotificationRoutes,
+          resolveScheduledExternalThreadRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      limit: 1,
+      vault: vaultRoot,
+    })
+
+    expect(result).toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(resolveScheduledLinqRoute).toHaveBeenCalledTimes(2)
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('active')
+    expect(persisted?.route).toMatchObject({
+      channel: 'telegram',
+      deliveryTarget: 'tg-verified-fallback',
+    })
+    expect(cronMocks.pauseAutomationForUnavailableRoute).not.toHaveBeenCalled()
+  })
+
+  it('preserves host-pause ownership and saved continuity session during a manual run that uses a live replacement thread', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-manual-host-paused-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'preserve',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'stale-linq-chat',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'paused',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed', 'system:managed-automation:route-unavailable-pause'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const paths = resolveAssistantStatePaths(vaultRoot)
+    await writeAssistantCronCanonicalRuntimeStore(paths, {
+      jobs: [{
+        alias: 'saved-linq-alias',
+        createdAt: '2026-04-12T16:00:00.000Z',
+        jobId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+        schema: 'murph.assistant-canonical-cron-runtime-state.v1',
+        sessionId: 'asst_saved_linq_session',
+        state: {
+          activatedAt: '2026-04-12T16:00:00.000Z',
+          consecutiveFailures: 0,
+          lastError: null,
+          lastFailedAt: null,
+          lastRunAt: null,
+          lastSucceededAt: null,
+          pendingDeliveryIntentId: null,
+          pendingOccurrenceAt: null,
+          retryAfterAt: null,
+          runningAt: null,
+          runningClaimId: null,
+          runningPid: null,
+        },
+        updatedAt: '2026-04-12T16:00:00.000Z',
+      }],
+      version: 1,
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveScheduledExternalThreadRoute = vi.fn().mockResolvedValue({
+      channel: 'telegram',
+      containerMemberId: 'member-host-paused-manual',
+      threadId: 'tg-manual-override',
+      threadIsDirect: true,
+    })
+    const resolveMemberNotificationRoutes = vi.fn().mockResolvedValueOnce([
+      {
+        channel: 'telegram',
+        deliverySource: null,
+        deliveryTarget: 'tg-manual-override',
+        identityId: null,
+        participantId: null,
+        threadId: 'hid_tg_manual_override',
+        threadIsDirect: true,
+      },
+    ])
+    cronMocks.sendAssistantMessageLocal.mockResolvedValueOnce({
+      response: 'Sent manual fallback.',
+      session: { sessionId: 'asst_manual_telegram_session' },
+    })
+
+    const result = await runAssistantCronJobNow({
+      executionContext: {
+        hosted: {
+          memberId: 'member-host-paused-manual',
+          resolveMemberNotificationRoutes,
+          resolveScheduledExternalThreadRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+
+    expect(result.run.status).toBe('succeeded')
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('paused')
+    expect(persisted?.tags).toContain('system:managed-automation:route-unavailable-pause')
+    expect(persisted?.route.channel).toBe('linq')
+    const runtimeStore = await readAssistantCronCanonicalRuntimeStore(paths)
+    const runtimeRecord = runtimeStore.jobs.find(
+      (record) => record.jobId === MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+    )
+    expect(runtimeRecord?.alias).toBe('saved-linq-alias')
+    expect(runtimeRecord?.sessionId).toBe('asst_saved_linq_session')
+  })
+
+  it('expires an overdue occurrence instead of retrying forever when route recovery lookup fails transiently', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-13T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-expired-transient-lookup-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'stale-linq-chat',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { at: '2026-04-12T18:00:00.000Z', kind: 'at' },
+      slug: 'weekly-health-digest',
+      status: 'active',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveMemberNotificationRoutes = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted member direct thread route projection is unavailable.'),
+      { code: 'HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE', retryable: true },
+    ))
+
+    const result = await processDueAssistantCronJobsLocal({
+      executionContext: {
+        hosted: {
+          memberId: 'member-expired-lookup',
+          resolveMemberNotificationRoutes,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      limit: 1,
+      vault: vaultRoot,
+    })
+
+    expect(result).toEqual({ failed: 0, processed: 1, succeeded: 0 })
+    const runs = await listAssistantCronRuns({
+      job: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+    expect(runs.runs[0]).toMatchObject({
+      outcome: 'expired',
+      status: 'skipped',
+    })
+    expect(cronMocks.pauseAutomationForUnavailableRoute).not.toHaveBeenCalled()
+  })
 
   it('reuses the admitted static member route and rejects a live-route change before provider work', async () => {
     vi.useFakeTimers()
@@ -12691,7 +13751,7 @@ describe('assistant cron runtime orchestration', () => {
       expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledWith(
         expect.objectContaining({
           instructions: expect.stringContaining(
-            'Independent automation authority (engine-supplied):',
+            '- Requested automation: the member or room asked for this, and it stands on its own.',
           ),
         }),
       )
@@ -13374,6 +14434,31 @@ describe('assistant cron runtime orchestration', () => {
     expect(snapshot.bindingDelivery).toBeNull()
   })
 
+  it('yields after the first queued reminder before generating another due reminder', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-05-04T16:00:12.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-dispatch-before-next-')
+    getVaultAutomationStore(vaultRoot).push(...['first', 'second'].map(name => ({
+      automationId: `automation-${name}`, relativePath: `bank/automations/${name}.md`,
+      continuityPolicy: 'preserve' as const, createdAt: '2026-05-03T12:00:00.000Z',
+      instructions: 'Ask about the scheduled walk.', route: { channel: 'linq' as const,
+        deliveryTarget: 'synthetic-room', threadId: 'synthetic-room', identityId: null, participantId: null },
+      schedule: { kind: 'at' as const, at: '2026-05-04T16:00:00.000Z' },
+      slug: name, status: 'active' as const, tags: [], title: name, updatedAt: '2026-05-03T12:00:00.000Z',
+    })))
+    cronMocks.sendAssistantMessageLocal.mockResolvedValueOnce({
+      decision: { kind: 'send_message', privateSummary: 'Queued reminder.', text: 'Time for a walk?' },
+      deliveryOutcome: { kind: 'queued', error: null, intentId: 'outbox_first_reminder',
+        session: { sessionId: 'session-default' } },
+      response: 'Time for a walk?', session: { sessionId: 'session-default' },
+    })
+    expect(await processDueAssistantCronJobsLocal({ deliveryDispatchMode: 'queue-only', vault: vaultRoot }))
+      .toEqual({ failed: 0, processed: 1, succeeded: 0 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledOnce()
+    expect((await getAssistantCronJob(vaultRoot, 'automation-second')).state.runningAt).toBeNull()
+    expect((await getAssistantCronJob(vaultRoot, 'automation-second')).state.nextRunAt).toBe('2026-05-04T16:00:00.000Z')
+  })
+
   it('keeps queue-only canonical cron pending until sent outbox confirmation', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-05-04T16:00:12.000Z'))
@@ -13641,7 +14726,7 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenLastCalledWith(
       expect.objectContaining({
         instructions: expect.stringContaining(
-          'Do not interpret the absence of a user reply to that attempt as silence',
+          'Do not read the lack of a reply to it as silence or non-adherence',
         ),
       }),
     )

@@ -494,16 +494,12 @@ export function asListEnvelope<
   }
 }
 
-export function recordPath(record: JsonObject) {
-  const relativePath =
-    typeof record.relativePath === "string"
-      ? record.relativePath
-      : typeof record.document === "object" &&
-          record.document !== null &&
-          !Array.isArray(record.document) &&
-          typeof (record.document as JsonObject).relativePath === "string"
-        ? (record.document as JsonObject).relativePath
-        : undefined
+export function recordPath(record: object) {
+  const ownPath = Reflect.get(record, "relativePath")
+  if (typeof ownPath === "string") return ownPath
+  const document = Reflect.get(record, "document")
+  if (typeof document !== "object" || document === null || Array.isArray(document)) return undefined
+  const relativePath = Reflect.get(document, "relativePath")
   return typeof relativePath === "string" ? relativePath : undefined
 }
 
@@ -575,17 +571,12 @@ function normalizeGenericEntityKind(entity: QueryEntity) {
     return "blood_test"
   }
 
-  const healthDefinition = healthEntityDefinitions.find(
-    (definition) => definition.kind === entity.family,
-  )
-  const canonicalListKind =
-    healthDefinition?.listKinds?.length === 1 ? healthDefinition.listKinds[0] : null
+  return genericFamilyListKind(entity.family) ?? (entity.kind || entity.family)
+}
 
-  if (canonicalListKind) {
-    return canonicalListKind
-  }
-
-  return entity.kind || entity.family
+function genericFamilyListKind(family: string) {
+  const definition = healthEntityDefinitions.find((entry) => entry.kind === family)
+  return definition?.listKinds?.length === 1 ? definition.listKinds[0] : null
 }
 
 export function summarizeListMarkdown(
@@ -630,7 +621,7 @@ export function toListEntity(input: {
   links: ListEntity["links"]
   excerpt?: string | null
 }): ListEntity {
-  const data = compactListEntityData(input.data)
+  const data = compactListEntityData(summarizeListEntityData(input.data, input.id))
   if (input.links.length > LIST_LINK_MAX_ITEMS && data.linksCount === undefined) {
     data.linksCount = input.links.length
   }
@@ -663,19 +654,73 @@ export function toListEntity(input: {
   return entity
 }
 
+// A record's link to itself and a supplement ingredient object are the two
+// nested values a list summary would otherwise reduce to a bare count.
+function summarizeListEntityData(
+  data: Record<string, unknown>,
+  id: string,
+): Record<string, unknown> {
+  const summary = { ...data }
+  if (Array.isArray(data.links)) {
+    summary.links = data.links.filter(
+      (link) => !isPlainObject(link) || link.targetId !== id,
+    )
+  }
+  if (Array.isArray(data.ingredients)) {
+    summary.ingredients = data.ingredients.map(summarizeSupplementIngredient)
+  }
+  return summary
+}
+
+function summarizeSupplementIngredient(value: unknown): unknown {
+  if (!isPlainObject(value) || typeof value.compound !== "string") {
+    return value
+  }
+  const label =
+    typeof value.label === "string" && value.label !== value.compound
+      ? ` (${value.label})`
+      : ""
+  const amount =
+    typeof value.amount === "number"
+      ? ` ${value.amount}${typeof value.unit === "string" ? ` ${value.unit}` : ""}`
+      : ""
+  return [
+    `${value.compound}${label}${amount}`,
+    value.active === false ? "inactive" : null,
+    typeof value.note === "string" ? value.note : null,
+  ].filter((part) => part !== null).join("; ")
+}
+
 export function compactListEntityData(data: Record<string, unknown>): Record<string, unknown> {
   const compact: Record<string, unknown> = {}
 
   for (const [key, value] of Object.entries(data)) {
-    const compactValue = compactListEntityValue(value)
-    if (compactValue !== undefined) {
-      compact[key] = compactValue
-    } else {
-      addListEntityCollectionSummary(compact, key, value)
-    }
+    addCompactListEntityField(compact, key, compactListEntityValue(value), value)
   }
 
   return compact
+}
+
+// Empty collections are absent, and a shortened array keeps its full length.
+function addCompactListEntityField(
+  compact: Record<string, unknown>,
+  key: string,
+  compactValue: unknown,
+  value: unknown,
+): void {
+  if (compactValue !== undefined) {
+    compact[key] = compactValue
+  }
+  const shownItems = Array.isArray(compactValue) ? compactValue.length : 0
+  if (Array.isArray(value) && value.length > shownItems) {
+    compact[`${key}Count`] = value.length
+  } else if (
+    compactValue === undefined &&
+    isPlainObject(value) &&
+    Object.keys(value).length > 0
+  ) {
+    compact[`${key}KeyCount`] = Object.keys(value).length
+  }
 }
 
 function compactListEntityValue(value: unknown, depth = 0): unknown {
@@ -716,12 +761,12 @@ function compactListEntityValue(value: unknown, depth = 0): unknown {
     const compactObject: Record<string, unknown> = {}
 
     for (const [key, child] of Object.entries(value)) {
-      const compactChild = compactListEntityValue(child, depth + 1)
-      if (compactChild !== undefined) {
-        compactObject[key] = compactChild
-      } else {
-        addListEntityCollectionSummary(compactObject, key, child)
-      }
+      addCompactListEntityField(
+        compactObject,
+        key,
+        compactListEntityValue(child, depth + 1),
+        child,
+      )
     }
 
     if (Object.keys(compactObject).length === 0) {
@@ -762,21 +807,6 @@ function compactListEntityScalarValue(
     : `${normalized.slice(0, maxStringLength - 3).trimEnd()}...`
 }
 
-function addListEntityCollectionSummary(
-  compact: Record<string, unknown>,
-  key: string,
-  value: unknown,
-): void {
-  if (Array.isArray(value)) {
-    compact[`${key}Count`] = value.length
-    return
-  }
-
-  if (isPlainObject(value)) {
-    compact[`${key}KeyCount`] = Object.keys(value).length
-  }
-}
-
 export function toGenericShowEntity(entity: QueryEntity) {
   return {
     id: entity.entityId,
@@ -807,6 +837,19 @@ export function toGenericListItem(entity: QueryEntity) {
       relatedIds: entity.relatedIds,
     }),
   })
+}
+
+// Family names and public list aliases may match even when the stored kind differs.
+export function genericListIndexedFilters(families: readonly string[], kind?: string) {
+  if (!kind) {
+    return { families: families.filter((family) => !DEFAULT_GENERIC_LIST_EXCLUDED_FAMILIES.has(family)) }
+  }
+  const kindAliasFamilies = families.filter((family) => family === kind || genericFamilyListKind(family) === kind)
+  return {
+    families,
+    kindAliasFamilies,
+    kinds: kind === "blood_test" ? ["test", "blood_test"] : [kind],
+  }
 }
 
 export function matchesGenericKindFilter(entity: QueryEntity, kind?: string) {

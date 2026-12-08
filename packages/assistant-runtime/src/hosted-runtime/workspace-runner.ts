@@ -20,6 +20,11 @@ import {
   type HostedCanonicalWritePort,
   type HostedCanonicalWriteReceipt,
 } from "@murphai/core";
+import {
+  finishDeviceSyncPassTiming,
+  recordDeviceSyncPassTiming,
+  startDeviceSyncPassTiming,
+} from "./device-sync-pass-timing.ts";
 import { VAULT_LAYOUT } from "@murphai/contracts";
 import type {
   HostedRuntimeRedactedJson,
@@ -123,7 +128,7 @@ import {
   externalizeHostedCanonicalWriteMediaPayloads,
 } from "./canonical-write-media.ts";
 import {
-  markHostedWorkspaceLiveRuntimeStateDirtyForSnapshotRefBestEffort,
+  clearHostedWorkspaceCleanCheckpointMarkerBestEffort,
 } from "./workspace-restore.ts";
 import type { HostedBackgroundMaintenanceYieldReason } from "./background-maintenance-cancellation.ts";
 
@@ -312,6 +317,7 @@ export interface HostedWorkspaceRunnerAssistantPhaseInput {
     providerRequestAcceptedInputIds?: readonly string[],
   ) => Promise<void>) | null;
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  trackLocalWorkspaceMutationCompletion?: ((completion: Promise<void> | null) => void) | null;
   workspace: HostedWorkspaceState | null;
 }
 
@@ -349,7 +355,10 @@ interface HostedWorkspaceRunnerAssistantPhaseResultBase {
   runtimeProjectionCheckpointRequested?: true;
   nextWakeAt?: string | null;
   nextWakeReason?: string | null;
+  nextWakeAutonomous?: true;
   redactedStatus?: HostedRuntimeRedactedJson | null;
+  // Invocation-local. Removal at the durable boundary admits the next queued item.
+  preparedSystemMailboxItemId?: string;
   systemMailboxProgressed?: true;
 }
 
@@ -368,6 +377,7 @@ export interface HostedWorkspaceRunnerAssistantPhasePostCheckpoint {
   checkpointReason: HostedWorkspaceCheckpointReason;
   nextWakeAt?: string | null;
   nextWakeReason?: string | null;
+  nextWakeAutonomous?: true;
   redactedStatus?: HostedRuntimeRedactedJson | null;
 }
 
@@ -434,6 +444,7 @@ export interface HostedWorkspaceRunnerRuntimeStatusCheckpointInput {
   nextDefaultProcessingWakeReason?: string | null;
   nextWakeAt?: string | null;
   nextWakeReason?: string | null;
+  nextWakeAutonomous?: true;
   reason: Exclude<HostedWorkspaceCheckpointReason, "idle_shutdown">;
   redactedStatus: HostedRuntimeRedactedJson | null;
   systemMailboxProgressGeneration?: string;
@@ -466,7 +477,7 @@ export interface HostedWorkspaceRunnerInput {
   initialMailboxPrefetch?: HostedMailboxPrefixPrefetch | null;
   limitPerLane: number;
   materializeWorkspaceArtifacts?: HostedWorkspaceArtifactMaterializer | null;
-  onCanonicalWriteReceiptLogUpdated?: ((entryCount: number) => void) | null;
+  onCanonicalWriteReceiptLogUpdated?: ((entryCount: number, pendingReceiptBytes: number) => void) | null;
   trackDeferredUsageCapture?: ((capture: HostedWorkspaceRunnerDeferredUsageCapture) => void) | null;
   trackLocalWorkspaceMutationCompletion?: ((completion: Promise<void> | null) => void) | null;
   withCanonicalWritePersistence?: (<T>(run: () => Promise<T>) => Promise<T>) | null;
@@ -478,6 +489,8 @@ export interface HostedWorkspaceRunnerInput {
   runtimeWakeSignal?: RuntimeWakeSignal | null;
   shouldYieldDeviceImportPreparation?: (() => boolean) | null;
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  /** The clinical apply and retrieval receipt-capacity yield; other background owners keep the one above. */
+  shouldYieldClinicalApply?: (() => boolean) | null;
   backgroundMaintenanceYieldReason?: HostedBackgroundMaintenanceYieldReason;
   signal?: AbortSignal | null;
   runtimeLogContext?: HostedRuntimeLogContext | null;
@@ -797,6 +810,8 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
     recordRedactedStatus: mergeRuntimeRedactedStatus,
   });
   const hostedCanonicalWritePort = createAssistantCanonicalWritePort();
+  let recordedMailboxCanonicalWriteReceipts = 0;
+  let publishedMailboxCanonicalWriteReceipts = 0;
   const hostedCanonicalMailboxWritePort = createHostedWorkspaceCanonicalWritePort({
     checkpointRequestBuilder: checkpointRequestSession,
     deferInboxAttachmentPersistence: true,
@@ -805,13 +820,20 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
     onAssistantContextSnapshotDirty: () => {
       assistantContextSnapshotDirty = true;
     },
+    onDeferredCanonicalWriteRecorded: () => {
+      recordedMailboxCanonicalWriteReceipts += 1;
+    },
     readPreviousRedactedStatus: readCurrentRedactedStatus,
     recordRedactedStatus: mergeRuntimeRedactedStatus,
   });
   const checkpointCanonicalMailboxImportProgress = async (
     result: HostedMailboxImportCheckpointResult,
   ): Promise<void> => {
-    if (!isDeferredHostedMailboxImportDirty(result)) {
+    if (
+      !isDeferredHostedMailboxImportDirty(result)
+      || recordedMailboxCanonicalWriteReceipts
+        <= publishedMailboxCanonicalWriteReceipts
+    ) {
       return;
     }
     const persistQueuedAt = performance.now();
@@ -821,10 +843,22 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
         message: "Hosted mailbox persist wait timing.",
         details: { persistWaitMs: Math.round(performance.now() - persistQueuedAt) },
       });
+      const targetRecordedMailboxCanonicalWriteReceipts =
+        recordedMailboxCanonicalWriteReceipts;
+      if (
+        targetRecordedMailboxCanonicalWriteReceipts
+          <= publishedMailboxCanonicalWriteReceipts
+      ) {
+        return;
+      }
       const pendingReceiptLog = readHostedCanonicalWriteReceiptLogStatusFingerprint(
         readCurrentRedactedStatus(),
       );
       if (!pendingReceiptLog) {
+        publishedMailboxCanonicalWriteReceipts = Math.max(
+          publishedMailboxCanonicalWriteReceipts,
+          targetRecordedMailboxCanonicalWriteReceipts,
+        );
         return;
       }
       if (!input.checkpointRuntimeRedactedStatus) {
@@ -881,6 +915,10 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       }
       checkpointRequestSession.recordStatusCheckpoint(checkpoint);
       mergeRuntimeRedactedStatus(mailboxStatus);
+      publishedMailboxCanonicalWriteReceipts = Math.max(
+        publishedMailboxCanonicalWriteReceipts,
+        targetRecordedMailboxCanonicalWriteReceipts,
+      );
     };
     if (input.withCanonicalWritePersistence) {
       await input.withCanonicalWritePersistence(persist);
@@ -1122,6 +1160,8 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
   }
   let foregroundMailboxImportLoop:
     ReturnType<typeof startHostedForegroundConversationMailboxImportLoop> | null = null;
+  // Deferred delivery outlives this runner. Once closed, the watcher stays closed.
+  let foregroundMailboxImportLoopClosed = false;
   const startForegroundMailboxImportLoop = async (): Promise<
     ReturnType<typeof startHostedForegroundConversationMailboxImportLoop>
   > => {
@@ -1148,8 +1188,12 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
         checkpointCanonicalMailboxImportProgress,
       }),
     );
-    foregroundMailboxImportLoop = startedLoop;
     input.trackLocalWorkspaceMutationCompletion?.(startedLoop.completion);
+    if (foregroundMailboxImportLoopClosed) {
+      await startedLoop.stop();
+      return startedLoop;
+    }
+    foregroundMailboxImportLoop = startedLoop;
     return startedLoop;
   };
   const mailboxImportBeforeForegroundLoop =
@@ -1157,13 +1201,6 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
   const foregroundMailboxImportLoopAtBarrier =
     await startForegroundMailboxImportLoop();
   input.kickSystemWork?.();
-  await input.awaitBackgroundMaintenanceBarrier?.({
-    drainPendingForegroundWake: async () =>
-      await foregroundMailboxImportLoopAtBarrier.drainPendingWake(),
-    foregroundConversationWorkObserved: () =>
-      initialForegroundWork
-      || foregroundConversationWorkObserved,
-  });
   const stopForegroundMailboxImportLoop = async (): Promise<void> => {
     const activeLoop = foregroundMailboxImportLoop;
     if (!activeLoop) {
@@ -1205,7 +1242,9 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       return false;
     }
 
+    const internal = pendingRuntimeWake.internal ? { internal: true } : {};
     input.runtimeWakeSignal?.notify({
+      ...internal,
       ...(pendingRuntimeWake.orchestration
         ? { orchestration: pendingRuntimeWake.orchestration }
         : {}),
@@ -1215,7 +1254,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       pendingRuntimeWake.latestNotifiedAtEpochMs !== undefined
       && pendingRuntimeWake.latestNotifiedAtEpochMs !== pendingRuntimeWake.notifiedAtEpochMs
     ) {
-      input.runtimeWakeSignal?.notify(pendingRuntimeWake.latestNotifiedAtEpochMs);
+      input.runtimeWakeSignal?.notify({ ...internal, notifiedAtEpochMs: pendingRuntimeWake.latestNotifiedAtEpochMs });
     }
     foregroundRuntimeWakeObservedAfterStop = true;
     return true;
@@ -1256,7 +1295,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
     persistGeneratedImageCapture,
     prepareAutoReplyDelivery: async () => {
       await stopForegroundMailboxImportLoop();
-      if (!foregroundConversationWorkObserved && !input.signal?.aborted) {
+      if (!foregroundMailboxImportLoopClosed && !foregroundConversationWorkObserved && !input.signal?.aborted) {
         // Stopping the watcher establishes the local pre-dispatch boundary, but
         // it is not the end of foreground admission. Resume the existing
         // conversation watcher so later input can still preempt delivery.
@@ -1285,6 +1324,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       return Promise.resolve();
     },
     shouldYieldBackgroundMaintenance,
+    trackLocalWorkspaceMutationCompletion: input.trackLocalWorkspaceMutationCompletion,
     workspace: input.workspace,
   };
   let mailboxPostCheckpointEffectsFinished: Promise<void> | null = null;
@@ -1293,6 +1333,13 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
   let latestAssistantInputBatch: HostedWorkspaceRunnerAssistantInputBatch | null = null;
   let runnerError: unknown = null;
   try {
+    await input.awaitBackgroundMaintenanceBarrier?.({
+      drainPendingForegroundWake: async () =>
+        await foregroundMailboxImportLoopAtBarrier.drainPendingWake(),
+      foregroundConversationWorkObserved: () =>
+        initialForegroundWork
+        || foregroundConversationWorkObserved,
+    });
     assistantPhaseResult = await withHostedCanonicalWritePort(
       hostedCanonicalWritePort,
       () => runAssistantPhase(assistantPhaseInput),
@@ -1441,6 +1488,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
     });
     throw error;
   } finally {
+    foregroundMailboxImportLoopClosed = true;
     try {
       await stopForegroundMailboxImportLoop();
     } catch (error) {
@@ -1609,6 +1657,8 @@ export async function runHostedWorkspaceCanonicalWriteAtBoundary<TResult>(input:
   });
   let canonicalWritePersisted = false;
   const port: HostedCanonicalWritePort = {
+    startDiagnosticTiming: startDeviceSyncPassTiming,
+    recordDiagnosticTiming: recordDeviceSyncPassTiming,
     async persistCanonicalWrite(writeInput) {
       await canonicalWritePort.persistCanonicalWrite(writeInput);
       canonicalWritePersisted = true;
@@ -2544,10 +2594,7 @@ async function importHostedMailboxForWorkspaceRunnerUntracked(
   const runtimeLogMs = Math.round(performance.now() - runtimeLogStartedAt);
   const dirtyMarkerStartedAt = performance.now();
   if (isDeferredHostedMailboxImportDirty(result)) {
-    await markHostedWorkspaceLiveRuntimeStateDirtyForSnapshotRefBestEffort({
-      snapshotRef: input.input.workspace?.snapshotRef ?? null,
-      vaultRoot: input.input.vaultRoot,
-    });
+    await clearHostedWorkspaceCleanCheckpointMarkerBestEffort(input.input.vaultRoot);
   }
   emitHostedExecutionStructuredLog({
     component: "runtime", phase: "wake.running", level: "info",
@@ -2961,6 +3008,29 @@ function mergeGeneratedImageRetentionWakeIntoWorkspace(input: {
   };
 }
 
+async function appendHostedCanonicalWriteReceiptWithPassTiming(
+  input: Parameters<typeof appendHostedCanonicalWriteReceiptToArtifactLog>[0],
+): ReturnType<typeof appendHostedCanonicalWriteReceiptToArtifactLog> {
+  const startedAt = startDeviceSyncPassTiming();
+  let artifactUploadElapsedMs = 0;
+  const result = await appendHostedCanonicalWriteReceiptToArtifactLog({
+    ...input,
+    ...(startedAt !== null ? {
+      onArtifactUploadTiming(count: number, elapsedMs: number) {
+        artifactUploadElapsedMs += elapsedMs;
+        recordDeviceSyncPassTiming("artifactUpload", elapsedMs, count);
+      },
+    } : {}),
+  });
+  if (startedAt !== null) {
+    recordDeviceSyncPassTiming(
+      "receiptBuild",
+      Math.max(0, performance.now() - startedAt - artifactUploadElapsedMs),
+    );
+  }
+  return result;
+}
+
 function createHostedWorkspaceCanonicalWritePort(input: {
   canonicalWriteCheckpointCoalescer?:
     HostedWorkspaceCanonicalWriteCheckpointCoalescer;
@@ -2970,6 +3040,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
   generatedImageRetentionWakeAt?: string | null;
   input: HostedWorkspaceRunnerInput;
   onCanonicalWritePersisted?: (receipt: HostedCanonicalWriteReceipt) => void;
+  onDeferredCanonicalWriteRecorded?: (() => void) | null;
   onAssistantAutomationScheduleChanged?: (() => void) | null;
   onAssistantContextSnapshotDirty?: (() => void) | null;
   readPreviousRedactedStatus: () => HostedRuntimeRedactedJson | null;
@@ -2978,6 +3049,8 @@ function createHostedWorkspaceCanonicalWritePort(input: {
   flushDeferredRuntimeStatusCheckpoint(): Promise<void>;
 } {
   const onCanonicalWritePersisted = input.onCanonicalWritePersisted ?? (() => {});
+  const onDeferredCanonicalWriteRecorded =
+    input.onDeferredCanonicalWriteRecorded ?? (() => {});
   const readCurrentStatus = (): HostedRuntimeRedactedJson | null =>
     mergeHostedRuntimeRedactedStatusValues(
       input.readPreviousRedactedStatus(),
@@ -3027,6 +3100,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
         ? createHostedRuntimeWakeCandidate(now, HOSTED_ASSISTANT_WAKE_REASON)
         : null,
     ]);
+    const checkpointStartedAt = startDeviceSyncPassTiming();
     const checkpoint = await input.input.checkpointRuntimeRedactedStatus({
       ...(canonicalWriteReceiptLogUpdated ? { canonicalWriteReceiptLogUpdated: true as const } : {}),
       ...(state.canonicalSystemProgressCommitted
@@ -3041,6 +3115,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
         workspace,
       }),
     });
+    finishDeviceSyncPassTiming("webCheckpoint", checkpointStartedAt);
     if (checkpoint.workspace.userId !== input.input.expectedUserId) {
       throw new HostedMailboxImportCheckpointUserMismatchError({
         actualUserId: checkpoint.workspace.userId,
@@ -3056,6 +3131,8 @@ function createHostedWorkspaceCanonicalWritePort(input: {
   };
 
   return {
+    startDiagnosticTiming: startDeviceSyncPassTiming,
+    recordDiagnosticTiming: recordDeviceSyncPassTiming,
     async flushDeferredRuntimeStatusCheckpoint() {
       const pendingCheckpoint =
         input.canonicalWriteCheckpointCoalescer?.pendingCheckpoint() ?? null;
@@ -3092,6 +3169,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
           listAssistantContextSnapshotDirtyDomainsForCanonicalWrite(
             writeInput.receipt,
           );
+        const localPreparationStartedAt = startDeviceSyncPassTiming();
         if (snapshotDirtyDomains.length > 0) {
           try {
             await markAssistantContextSnapshotDirty({
@@ -3114,7 +3192,8 @@ function createHostedWorkspaceCanonicalWritePort(input: {
             persistence: writeInput,
             vaultRoot: input.input.vaultRoot,
           });
-        const receiptLogUpdate = await appendHostedCanonicalWriteReceiptToArtifactLog({
+        finishDeviceSyncPassTiming("localLedgerWrite", localPreparationStartedAt);
+        const receiptLogUpdate = await appendHostedCanonicalWriteReceiptWithPassTiming({
           artifactStore: input.input.platform.artifactStore,
           payloads: canonicalWritePersistence.payloads,
           previousStatus: readCurrentStatus(),
@@ -3140,13 +3219,16 @@ function createHostedWorkspaceCanonicalWritePort(input: {
               ),
               true,
             );
+            recordCurrentStatus(receiptLogStatus);
           } else {
             coalescer?.recordDeferredWrite(deferredWrite);
+            recordCurrentStatus(receiptLogStatus);
+            onDeferredCanonicalWriteRecorded();
           }
-          recordCurrentStatus(receiptLogStatus);
           input.checkpointRequestBuilder.markRuntimeStateDirty();
           input.input.onCanonicalWriteReceiptLogUpdated?.(
             receiptLogUpdate.entryCount,
+            receiptLogUpdate.pendingReceiptBytes,
           );
         } else {
           const checkpointRedactedStatus =
@@ -3157,6 +3239,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
           if (!input.input.checkpointRuntimeRedactedStatus) {
             throw new TypeError("Hosted canonical write receipt checkpoint requires runtime status checkpoint support.");
           }
+          const checkpointStartedAt = startDeviceSyncPassTiming();
           const checkpoint = await input.input.checkpointRuntimeRedactedStatus({
             canonicalWriteReceiptLogUpdated: true,
             // Keep schedule persistence and wake ownership in one durable checkpoint.
@@ -3178,11 +3261,13 @@ function createHostedWorkspaceCanonicalWritePort(input: {
                 ?? input.input.workspace,
             }),
           });
+          finishDeviceSyncPassTiming("webCheckpoint", checkpointStartedAt);
           input.checkpointRequestBuilder.recordStatusCheckpoint(checkpoint);
           recordCurrentStatus(receiptLogStatus);
           input.checkpointRequestBuilder.markRuntimeStateDirty();
           input.input.onCanonicalWriteReceiptLogUpdated?.(
             receiptLogUpdate.entryCount,
+            receiptLogUpdate.pendingReceiptBytes,
           );
         }
         await writeHostedForegroundCheckpointDeferredLog({
@@ -3252,6 +3337,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
           ),
           systemMailboxWake,
         ]);
+        const checkpointStartedAt = startDeviceSyncPassTiming();
         const checkpoint = await input.input.checkpointRuntimeRedactedStatus({
           nextWakeAt: nextWake.at,
           nextWakeReason: nextWake.reason,
@@ -3259,6 +3345,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
           redactedStatus: readCurrentStatus(),
           workspace,
         });
+        finishDeviceSyncPassTiming("webCheckpoint", checkpointStartedAt);
         if (checkpoint.workspace.userId !== input.input.expectedUserId) {
           throw new HostedMailboxImportCheckpointUserMismatchError({
             actualUserId: checkpoint.workspace.userId,
@@ -3964,16 +4051,19 @@ function mergeDeferredPostCheckpointWake(input: {
     }
     input.assistantPhaseResult.nextWakeAt = null;
     input.assistantPhaseResult.nextWakeReason = null;
+    delete input.assistantPhaseResult.nextWakeAutonomous;
     return;
   }
 
   const postCheckpointWake = createHostedRuntimeWakeCandidate(
     input.postCheckpoint.nextWakeAt ?? null,
     input.postCheckpoint.nextWakeReason ?? null,
+    input.postCheckpoint.nextWakeAutonomous === true,
   );
   const previousWake = createHostedRuntimeWakeCandidate(
     input.assistantPhaseResult.nextWakeAt ?? null,
     input.assistantPhaseResult.nextWakeReason ?? null,
+    input.assistantPhaseResult.nextWakeAutonomous === true,
   );
   if (previousWakeIsInvocationLocal) {
     const selectedWake = selectHostedRuntimeWakeCandidate([
@@ -4013,6 +4103,7 @@ function mergeDeferredPostCheckpointWake(input: {
 
   input.assistantPhaseResult.nextWakeAt = postCheckpointWake.at;
   input.assistantPhaseResult.nextWakeReason = postCheckpointWake.reason;
+  input.assistantPhaseResult.nextWakeAutonomous = postCheckpointWake.autonomous;
 }
 
 function appendHostedWorkspaceDurableCheckpointEffect(input: {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 
 import {
@@ -17,7 +18,7 @@ import {
   parseBrowserVaultReplica,
 } from "../src/browser.ts";
 import { analyzeExperimentOutcome, buildMetricProjection } from "../src/index.ts";
-import { stringifyJsonCooperatively } from "../src/browser-replica/json.ts";
+import { stringifyJsonCooperatively, writeJsonCooperatively } from "../src/browser-replica/json.ts";
 
 type BrowserVaultEntity = Parameters<typeof createVaultReadModel>[0]["entities"][number];
 type CreateReplicaInput = Omit<Parameters<typeof createBrowserVaultReplica>[0], "metricPoints">;
@@ -268,6 +269,10 @@ test("cooperative Browser Vault serialization matches JSON across bounded chunks
     sharedSecond: shared,
   };
   assert.equal(await stringifyJsonCooperatively(value), JSON.stringify(value));
+  const chunks: Buffer[] = [];
+  await writeJsonCooperatively(value, { sortKeys: true }, chunk => chunks.push(Buffer.from(chunk)));
+  assert.ok(chunks.length > 1);
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(await stringifyJsonCooperatively(value, { sortKeys: true })));
 });
 
 test("cooperative Browser Vault serialization preserves recursive sorted-key bytes", async () => {
@@ -1027,6 +1032,8 @@ function createMetricPoint(input: {
 
 function resolveRecordClass(family: BrowserVaultEntity["family"]): BrowserVaultEntity["recordClass"] {
   switch (family) {
+    case "assessment":
+      return "snapshot";
     case "event":
       return "ledger";
     case "experiment":
@@ -1040,3 +1047,224 @@ function resolveRecordClass(family: BrowserVaultEntity["family"]): BrowserVaultE
       throw new Error(`Unsupported browser-vault test family: ${family}`);
   }
 }
+
+test("browser vault replica creation emits Junction blood oxygen aggregate rows", async () => {
+  const replica = await createBrowserVaultReplicaFromVault({
+    generatedAt: "2026-04-22T12:00:00.000Z",
+    sourceBundleHash: "f".repeat(64),
+    vault: createVaultReadModel({
+      entities: [
+        createEntity("event", "evt_junction_spo2_mean", {
+          attributes: {
+            dataOrigin: { sourceProviderSlug: "garmin", sourceType: "watch" },
+            externalRef: {
+              facet: "spo2",
+              resourceId: "blood-oxygen-2026-04-22",
+              resourceType: "junction-garmin-blood-oxygen",
+              system: "junction",
+            },
+            metric: "spo2",
+            observationGrain: "daily_timeseries_aggregate",
+            sampleCount: 3,
+            unit: "%",
+            value: 95.9333,
+          },
+          date: "2026-04-22",
+          kind: "observation",
+          occurredAt: "2026-04-22T08:15:00.000Z",
+          title: "Junction blood oxygen average",
+        }),
+        createEntity("event", "evt_junction_spo2_min", {
+          attributes: {
+            dataOrigin: { sourceProviderSlug: "garmin", sourceType: "watch" },
+            externalRef: {
+              facet: "lowest-spo2",
+              resourceId: "blood-oxygen-2026-04-22",
+              resourceType: "junction-garmin-blood-oxygen",
+              system: "junction",
+            },
+            metric: "lowest-spo2",
+            minObservedAt: "2026-04-22T07:45:00.000Z",
+            observationGrain: "daily_timeseries_aggregate",
+            sampleCount: 3,
+            unit: "%",
+            value: 92.5,
+          },
+          date: "2026-04-22",
+          kind: "observation",
+          occurredAt: "2026-04-22T08:15:00.000Z",
+          title: "Junction blood oxygen minimum",
+        }),
+      ],
+      metadata: { title: "Junction blood oxygen browser vault" },
+      vaultRoot: "browser://junction-spo2",
+    }),
+  });
+  const client = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica));
+
+  assert.equal(replica.metricRows.some((row) =>
+    row.metricKey === "spo2"
+    && row.biomarkerKey === "biomarker:blood-oxygen-spo2"
+    && row.value === 95.9333
+  ), true);
+  assert.equal(replica.metricRows.some((row) =>
+    row.metricKey === "lowest-spo2"
+    && row.biomarkerKey === "biomarker:blood-oxygen-spo2"
+    && row.value === 92.5
+  ), true);
+  assert.equal(replica.metricSelectionRows.some((row) =>
+    row.metricKey === "spo2"
+    && row.biomarkerKey === "biomarker:blood-oxygen-spo2"
+    && row.value === 95.9333
+  ), true);
+  assert.equal(replica.metricSelectionRows.some((row) =>
+    row.metricKey === "lowest-spo2"
+    && row.biomarkerKey === "biomarker:blood-oxygen-spo2"
+    && row.value === 92.5
+  ), true);
+  assert.equal(client.metricSelections.getByBiomarker("biomarker:blood-oxygen-spo2")?.metricKey, "spo2");
+  assert.equal(client.metricSelections.get("lowest-spo2")?.metricKey, "lowest-spo2");
+});
+
+test("browser vault replica excludes dense provider observations but keeps display-grade facts", async () => {
+  const replica = await createBrowserVaultReplicaFromVault({
+    generatedAt: "2026-04-20T12:00:00.000Z",
+    sourceBundleHash: "f".repeat(64),
+    vault: createVaultReadModel({
+      entities: [
+        createEntity("event", "evt_raw_device_point", {
+          attributes: {
+            metric: "heart-rate",
+            source: "device",
+            unit: "bpm",
+            value: 72,
+          },
+          kind: "observation",
+          title: "Raw heart-rate point",
+        }),
+        createEntity("event", "evt_raw_import_point", {
+          attributes: {
+            metric: "resting-heart-rate",
+            source: "import",
+            unit: "bpm",
+            value: 59,
+          },
+          kind: "observation",
+          title: "Raw imported resting heart-rate point",
+        }),
+        createEntity("event", "evt_display_device_fact", {
+          attributes: {
+            metric: "readiness-score",
+            queryVisibility: "default",
+            source: "device",
+            unit: "score",
+            value: 8,
+          },
+          kind: "observation",
+          title: "Readiness fact",
+        }),
+      ],
+      metadata: { title: "Browser dense observation vault" },
+      vaultRoot: "browser://dense-observations",
+    }),
+  });
+
+  const client = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica));
+  const observationSearchRows = client.search("observation");
+
+  assert.equal(client.entities.get("evt_raw_device_point"), null);
+  assert.equal(client.entities.get("evt_raw_import_point"), null);
+  assert.equal(client.entities.get("evt_display_device_fact")?.id, "evt_display_device_fact");
+  assert.equal(observationSearchRows.some((row) => row.entityId === "evt_raw_device_point"), false);
+  assert.equal(observationSearchRows.some((row) => row.entityId === "evt_raw_import_point"), false);
+  assert.equal(observationSearchRows.some((row) => row.entityId === "evt_display_device_fact"), true);
+  assert.equal(replica.timelineRows.some((row) => row.id === "evt_raw_device_point"), false);
+  assert.equal(replica.timelineRows.some((row) => row.id === "evt_raw_import_point"), false);
+  assert.equal(replica.timelineRows.some((row) => row.id === "evt_display_device_fact"), true);
+});
+
+test("current height selects the latest eligible local date", async () => {
+  const metricPoints = ["2026-04-20", "2026-04-21"].map((effectiveDate, index) =>
+    createMetricPoint({ biomarkerKey: null, effectiveDate, metricKey: "body-height",
+      recordId: `height-${index}`, unit: "cm", value: 174 + index }));
+  const replica = await createBrowserVaultReplica({
+    generatedAt: "2026-04-21T01:00:00Z", metricPoints, sourceBundleHash: "height-selection",
+    vault: createVaultReadModel({ vaultRoot: "browser://fixture", metadata: { timezone: "America/Denver" }, entities: [] }),
+  });
+  assert.equal(replica.metricSelectionRows.find(row => row.metricKey === "body-height")?.effectiveDate, "2026-04-20");
+});
+
+test("private core keeps selected sleep instants across DST and only projects recognized check-ins", async () => {
+  const checkIn = { id: "ea06613a-a58a-446d-8233-db34a9738ed3", date: "2028-11-04",
+    response: { instrument: "you-answer", instrumentVersion: 1, answer: { key: "whoopZones", value: "notSure" } } };
+  const startAt = "2028-11-05T04:00:00.000Z", endAt = "2028-11-05T12:00:00.000Z";
+  const timeZone = "America/New_York";
+  const replica = await createBrowserVaultReplicaFromVault({
+    generatedAt: "2028-11-06T00:00:00.000Z", sourceBundleHash: "c".repeat(64),
+    vault: createVaultReadModel({ vaultRoot: "browser://synthetic", metadata: { timezone: timeZone }, entities: [
+      createEntity("event", "synthetic-sleep", { kind: "sleep_session", occurredAt: startAt, date: "2028-11-05",
+        attributes: { startAt, endAt, timeZone, durationMinutes: 480, sleepType: "main_sleep",
+          externalRef: { system: "oura", resourceType: "sleep", resourceId: "synthetic-night" } } }),
+      createEntity("event", "synthetic-bp", { kind: "measurement", occurredAt: startAt, attributes: {
+        dayKey: "2028-11-04", source: "manual", measurements: [{ metric: "diastolic-blood-pressure", value: 71, unit: "mmHg", qualifiers: { setting: "home", validated: true } }],
+      } }),
+      createEntity("assessment", "asmt_check", { attributes: { source: "manual", questionnaireSlug: "you-answer-v1", responses: checkIn } }),
+      createEntity("assessment", "asmt_other", { attributes: { source: "manual", questionnaireSlug: "intake", responses: { other: 1 } } }),
+    ] }),
+  });
+  const decoded = parseBrowserVaultReplica(replica);
+  assert.deepEqual(decoded.sleepTimingProviders, {"2028-11-05":"oura"});
+  assert.deepEqual(decoded.sleepTiming, [{ date: "2028-11-05", startAt, endAt, timeZone }]);
+  assert.deepEqual(decoded.entities.find(row => row.id === "asmt_check")?.attributes.checkIn, checkIn);
+  assert.equal(decoded.entities.find(row => row.id === "asmt_other")?.attributes.responses, undefined);
+  assert.ok(decoded.metricRows.some(row => row.metricKey === "diastolic-blood-pressure" && row.date === "2028-11-04" && row.value === 71));
+  assert.deepEqual(decoded.metricRows.find(row => row.metricKey === "diastolic-blood-pressure")?.context.qualifiers, { setting: "home", validated: true });
+  const { sleepTiming, ...legacy } = replica;
+  assert.ok(sleepTiming);
+  assert.equal(parseBrowserVaultReplica(legacy).sleepTiming, undefined);
+});
+
+test("workout projection preserves same-record evidence and distinguishes a native alias", async () => {
+  function session(system: string, provider: string, version: string, id = system) {
+    return createEntity("event", id, { kind: "activity_session", attributes: {
+      source: "device", activityType: id === "deleted-strap" ? "cycling" : "running", externalRef: { system, resourceType: "workout", resourceId: id, version: "2026-04-20T11:00:00Z" },
+      distanceKm: 4.1, dataOrigin: { normalizerVersion: version, sourceProviderSlug: provider },
+      workout: { sport: "running", sourceWorkoutId: "track", startedAt: "2026-04-20T10:00:00Z",
+        endedAt: "2026-04-20T10:31:00Z", movingTimeMinutes: system === "whoop" ? 0 : 29.5 },
+    } });
+  }
+  const replica = await createBrowserVaultReplicaFromVault({ generatedAt: "2026-04-20T12:00:00Z", sourceBundleHash: "a".repeat(64),
+    vault: createVaultReadModel({ vaultRoot: "browser://vault", entities: [
+      session("junction","whoop-v2","junction-workout.v2"), session("whoop","whoop","whoop-typed-workout.v1"),
+      session("junction","google_health","junction-workout.v2","second-instrument"),
+      session("junction","apple_health_kit","junction-workout.v2","third-instrument"),
+      ...["garmin", "oura", "polar"].map(provider => session("junction", provider, "junction-workout.v2", provider+"-watch")),
+      session("junction","whoop","junction-reported-run.v1","old-report"),
+      session("oura","oura","oura-workout.v1","removed"),
+      session("whoop","whoop","whoop-typed-workout.v1","deleted-strap"),
+      createEntity("event","strap-tombstone",{kind:"observation", attributes: { metric:"external-resource-deleted", source:"device",
+        externalRef:{system:"whoop",resourceType:"workout",resourceId:"deleted-strap",facet:"deleted",version:"2026-04-20T11:30:00Z"} }}),
+      ...["removed","oura"].map(id => createEntity("event", "deletion-"+id, { kind: "observation", attributes: {
+        metric: "external-resource-deleted", source: "device", externalRef: { system: "oura", resourceType: "workout", resourceId: id,
+          facet: "deleted", version: id === "removed" ? "2026-04-20T11:00:00Z" : "2026-04-20T10:40:00Z" },
+      } })),
+      session("oura","oura","oura-workout.v1"), session("unverified","garmin","junction-normalizer.v1"),
+    ] }) });
+  const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).entities.list({ kinds: ["activity_session"] });
+  const forId = (id: string) => rows.find(r => r.id === id)?.attributes.typedWorkout;
+  const key = (system: string,id: string) => createHash("sha256").update(JSON.stringify([system,"workout",id,null])).digest("hex");
+  const common = { provider: "whoop", kind: "running",  start: "2026-04-20T10:00:00Z",
+    end: "2026-04-20T10:31:00Z",  distance_m: 4100 };
+  assert.deepEqual(forId("junction"), { ...common, sourceId: key("junction","junction"), movingMs:1770000 });
+  assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: key("junction","second-instrument"), movingMs:1770000 });
+  assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: key("junction","third-instrument"), movingMs:1770000 });
+  for (const provider of ["garmin", "oura", "polar"]) {
+    assert.deepEqual(forId(provider+"-watch"), {...common, provider, sourceId: key("junction", provider+"-watch"), movingMs: 1770000});
+  }
+  assert.deepEqual(forId("old-report"), {...common, sourceId: key("junction", "old-report"), movingMs: null});
+  assert.equal(forId("removed"), undefined);
+  assert.equal(forId("deleted-strap"), undefined);
+  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:null, corroborationRequired: true });
+  assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", movingMs:null });
+  assert.equal(forId("unverified"), undefined);
+});

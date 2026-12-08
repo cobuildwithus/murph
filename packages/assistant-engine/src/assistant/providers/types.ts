@@ -1,8 +1,10 @@
+import type { AskGrokTurnState } from '../../assistant-codex/ask-grok-tool.js'
 import type {
   AssistantChatProvider,
   AssistantMessageReaction,
   AssistantResponseMedia,
   AssistantSessionBinding,
+  AssistantTurnTrigger,
 } from '@murphai/operator-config/assistant-cli-contracts'
 import type {
   AssistantProviderTraceEvent,
@@ -57,21 +59,6 @@ import type {
 } from '../../assistant-codex/analyze-video-tool.js'
 
 export type AssistantProviderProgressEvent = SharedAssistantProviderProgressEvent
-export type AssistantUserMessageContentType = AssistantUserMessageContentPart['type']
-
-export function supportsAnyAssistantRichUserMessageContent(
-  supportedTypes: readonly AssistantUserMessageContentType[],
-): boolean {
-  return supportedTypes.some((type) => type !== 'text')
-}
-
-export interface AssistantProviderCapabilities {
-  supportedUserMessageContentTypes: readonly AssistantUserMessageContentType[]
-  supportsNativeResume: boolean
-  supportsReasoningEffort: boolean
-  supportsRichUserMessageContent: boolean
-}
-
 export interface AssistantProviderConversationMessage {
   content: string | AssistantUserMessageContentPart[]
   /** Trusted occurrence instant, supplied when a turn needs temporal evidence. */
@@ -120,6 +107,7 @@ export interface AssistantProviderTurn {
   activeTurnId?: string | null
   activeTurnSessionId?: string | null
   allowFinishWithoutReply?: boolean | null
+  askGrokTurnState?: AskGrokTurnState | null
   analyzeVideoTurnState?: AnalyzeVideoTurnState | null
   automationRelativeDateReferenceWindow?: AssistantAcceptedTurnInputReferenceWindow | null
   authorizeAcceptedMessageTarget?: AssistantAcceptedMessageTargetAuthorizer | null
@@ -132,7 +120,10 @@ export interface AssistantProviderTurn {
   env?: NodeJS.ProcessEnv
   followUpAttachmentAllowed?: boolean | null
   groupConversation?: boolean | null
+  idleCompactEligible?: boolean | null
   groupRoomModelMaintenanceAuthorized?: boolean | null
+  groupRoomModelInjectedDigest?: string | null
+  resumedGameRuleDigests?: readonly string[] | null
   memberMemoryMaintenanceAuthorized?: boolean | null
   onFinishWithoutReplyAccepted?: ((
     event: AssistantProviderFinishWithoutReplyAcceptedEvent
@@ -157,6 +148,8 @@ export interface AssistantProviderTurn {
   runtimeWorkspaceRoots?: readonly string[] | null
   resume?: AssistantProviderCodexResume | null
   serviceTier?: AssistantProviderServiceTier | null
+  promptCacheRetention?: '12h' | null
+  turnTrigger?: AssistantTurnTrigger | null
   sessionContext?: {
     binding?: AssistantSessionBinding | null
   }
@@ -166,6 +159,8 @@ export interface AssistantProviderTurn {
   hostedToolContext?: AssistantHostedToolContext | null
   materializeWorkspaceArtifacts?: AssistantWorkspaceArtifactMaterializer | null
   onboardingFirstReadCompletionTransitionAvailable?: boolean | null
+  /** Canonical current-state data, transported separately from user history. */
+  currentStatePrompt?: string | null
   turnContextPrompt?: string | null
   /** Runtime-attested entity context for this turn; never model supplied. */
   trustedContextReferences?: readonly AutomationContextReference[] | null
@@ -252,6 +247,8 @@ export interface AssistantProviderTurnExecutionResult {
   /** A confined routing leaf completed without starting or resuming the root thread. */
   providerThreadUnchanged?: true
   codexRolloutRelativePath?: string | null
+  gameRuleDigestsInContext?: readonly string[] | null
+  groupRoomModelDigestInContext?: string | null
   additionalUsages?: readonly AssistantProviderUsageDraft[] | null
   provider: AssistantChatProvider
   codexThreadId: string | null
@@ -288,7 +285,6 @@ export interface AssistantProviderTurnExecutionResult {
   followUpRequest?: import("@murphai/contracts").AutomationFollowUpRequest | null
   responseCard?: AssistantResponseCard | null
   stderr: string
-  stdout: string
   usage?: AssistantProviderUsage | null
 }
 
@@ -309,9 +305,7 @@ export interface AssistantProviderResponseSegment {
 
 export interface AssistantProviderAttemptMetadata {
   activityLabels: readonly string[]
-  executedToolCount: number
   providerActionCount: number
-  rawToolEvents: readonly unknown[]
   runtimeIssueInputs: readonly AssistantRuntimeIssueInput[]
 }
 

@@ -33,10 +33,8 @@ import {
 import {
   acceptHostedMemberStripeCheckoutCompletionTx,
   assertNoHostedDirectSubscriptionStripeEffectTx,
-  HostedMemberStripeMutationLockBusyError,
   prepareHostedMemberStripeCheckoutSession,
   prepareHostedMemberStripeCheckoutCompletion,
-  withHostedMemberStripeMutationLockForOps,
 } from "@/src/lib/hosted-onboarding/hosted-member-billing-store";
 import { ensureHostedMemberStripeCustomer } from "@/src/lib/hosted-onboarding/hosted-member-stripe-customer";
 import { lockHostedMemberRow } from "@/src/lib/hosted-onboarding/shared";
@@ -65,6 +63,8 @@ import {
   reconcileHostedStripeEventById,
   recordHostedStripeEvent,
 } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
+import { parseHostedStripeActivationResultJson } from "@/src/lib/hosted-onboarding/stripe-activation-result";
+import type { SignalHostedMailboxAppendInput } from "@/src/lib/hosted-orchestration/signal-runtime";
 
 import { deleteHostedAccountData } from "@/src/lib/hosted-privacy/account-data-service";
 import { createPrismaClient } from "@/src/lib/prisma";
@@ -94,6 +94,31 @@ const stripeProvider = vi.hoisted(() => ({
   eventsRetrieve: vi.fn(),
   subscriptionsCancel: vi.fn(),
   subscriptionsRetrieve: vi.fn(),
+}));
+
+const runtimeSignals = vi.hoisted(() => ({
+  mailboxAppend: vi.fn(async (input: SignalHostedMailboxAppendInput) => {
+    if (!input.prisma || !input.expectedUserId) {
+      throw new Error("Activation proof requires an explicit database and mailbox owner.");
+    }
+    const mailbox = await input.prisma.hostedMailboxItem.findUniqueOrThrow({
+      select: { userId: true },
+      where: { id: input.mailboxItemId },
+    });
+    expect(mailbox.userId).toBe(input.expectedUserId);
+    return { signalAccepted: true as const, workflowId: "hosted-user-runtime:fixture" };
+  }),
+  recheck: vi.fn(async () => ({
+    signalAccepted: true as const,
+    workflowId: "hosted-user-runtime:fixture",
+  })),
+}));
+
+// Keep activation persistence real; only the external Temporal transport is synthetic.
+// Loading the original module here can initialize cyclic activation consumers.
+vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
+  signalHostedMailboxAppendRuntime: runtimeSignals.mailboxAppend,
+  signalHostedAllowanceRuntimeRecheck: runtimeSignals.recheck,
 }));
 
 const companionBoundaries = vi.hoisted(() => ({
@@ -266,16 +291,15 @@ vi.mock("@/src/lib/hosted-crypto/env", async () => {
   >("@/src/lib/hosted-crypto/gcp-kms");
   const authoritySignKeyVersionName =
     "projects/example/locations/global/keyRings/hosted/cryptoKeys/authority/cryptoKeyVersions/1";
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
   const gcpKms = createHostedGcpKmsClientFromEnv({
     HOSTED_CRYPTO_ENV: "test",
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
     NODE_ENV: "test",
   });
@@ -360,88 +384,6 @@ function pauseAfterNextInteractiveTransaction(input: {
 describe.skipIf(!runPostgresConcurrencyProof)(
   "hosted member Stripe mutation lock PostgreSQL concurrency",
   () => {
-    it("fails a same-member contender within the acquisition budget and allows a later retry", async () => {
-      const owner = createPrismaClient({ databaseUrl, poolMax: 1 });
-      const contender = createPrismaClient({ databaseUrl, poolMax: 1 });
-      const memberId = `hbm_lock_${randomUUID()}`;
-      const ownerAcquired = createDeferred();
-      const releaseOwner = createDeferred();
-      let contenderRunCount = 0;
-
-      await owner.hostedMember.create({
-        data: {
-          id: memberId,
-        },
-      });
-
-      const ownerTransaction = withHostedMemberStripeMutationLockForOps({
-        acquisitionTimeoutMs: memberLockAcquisitionTimeoutMs,
-        memberId,
-        prisma: owner,
-        run: async () => {
-          ownerAcquired.resolve();
-          await releaseOwner.promise;
-          return "owner";
-        },
-        transactionTimeoutMs,
-      });
-
-      try {
-        await expect(
-          Promise.race([
-            ownerAcquired.promise,
-            ownerTransaction.then(() => {
-              throw new Error(
-                "The owner transaction completed before holding the member row.",
-              );
-            }),
-          ]),
-        ).resolves.toBeUndefined();
-
-        const startedAt = Date.now();
-        await expect(
-          withHostedMemberStripeMutationLockForOps({
-            acquisitionTimeoutMs: memberLockAcquisitionTimeoutMs,
-            memberId,
-            prisma: contender,
-            run: async () => {
-              contenderRunCount += 1;
-              return "contender";
-            },
-            transactionTimeoutMs,
-          }),
-        ).rejects.toBeInstanceOf(HostedMemberStripeMutationLockBusyError);
-        expect(Date.now() - startedAt).toBeLessThan(5_000);
-        expect(contenderRunCount).toBe(0);
-
-        releaseOwner.resolve();
-        await expect(ownerTransaction).resolves.toBe("owner");
-
-        await expect(
-          withHostedMemberStripeMutationLockForOps({
-            acquisitionTimeoutMs: memberLockAcquisitionTimeoutMs,
-            memberId,
-            prisma: contender,
-            run: async () => {
-              contenderRunCount += 1;
-              return "contender";
-            },
-            transactionTimeoutMs,
-          }),
-        ).resolves.toBe("contender");
-        expect(contenderRunCount).toBe(1);
-      } finally {
-        releaseOwner.resolve();
-        await Promise.allSettled([ownerTransaction]);
-        await owner.hostedMember.deleteMany({
-          where: {
-            id: memberId,
-          },
-        });
-        await disconnectClients([owner, contender]);
-      }
-    });
-
     it("lets account deletion reconcile an abandoned Customer claim before cleanup", async () => {
       const deletion = createPrismaClient({ databaseUrl, poolMax: 1 });
       const observer = createPrismaClient({ databaseUrl, poolMax: 1 });
@@ -1818,6 +1760,7 @@ describe.skipIf(!runPostgresConcurrencyProof)(
       prebindSubscription,
       restoreCompletesLast,
     }) => {
+      runtimeSignals.mailboxAppend.mockClear();
       const observer = createPrismaClient({ databaseUrl, poolMax: 1 });
       const restoreClient = createPrismaClient({ databaseUrl, poolMax: 1 });
       const ordinaryClient = createPrismaClient({ databaseUrl, poolMax: 1 });
@@ -2049,6 +1992,19 @@ describe.skipIf(!runPostgresConcurrencyProof)(
             status: HostedStripeEventStatus.completed,
           }),
         ]));
+        const restoredReceipt = await observer.hostedStripeEvent.findUniqueOrThrow({
+          select: { activationResultJson: true },
+          where: { eventId: restoreEvent.id },
+        });
+        const activationResult = parseHostedStripeActivationResultJson(
+          restoredReceipt.activationResultJson,
+        );
+        expect(activationResult?.activationMailboxItemIds).toHaveLength(1);
+        expect(runtimeSignals.mailboxAppend).toHaveBeenCalledWith(expect.objectContaining({
+          expectedUserId: memberId,
+          mailboxItemId: activationResult?.activationMailboxItemIds[0],
+          prisma: restoreClient,
+        }));
       } finally {
         releaseRestoreChargeRead.resolve(
           makeStripeCharge({ chargeId, customerId }),

@@ -1,3 +1,6 @@
+// This lane exercises unblocked planning; real risk ingress has separate PostgreSQL proof.
+vi.mock("@/src/lib/hosted-onboarding/linq-sender-block", () => ({ readHostedLinqSenderBlockWebhookResponse: vi.fn(async () => null) }));
+vi.mock("@/src/lib/hosted-onboarding/linq-group-risk-webhook", () => ({ observeHostedLinqGroupRiskWebhook: vi.fn(async () => undefined), recordHostedLinqGroupRosterEvidenceAfterCommit: vi.fn(async () => undefined) }));
 import { linqRoster } from "./support/linq-roster";
 import { HostedBillingStatus, Prisma } from "@prisma/client";
 import {
@@ -27,7 +30,6 @@ import {
 } from "../src/lib/hosted-routing/thread-delivery-route";
 import {
   appendHostedLinqThreadRouteParticipantContextTx,
-  appendHostedLinqThreadRouteReactionContextTx,
   consumeHostedLinqThreadRoutePendingContextTx,
   markHostedLinqThreadRouteParticipantAdditionPendingTx,
   readHostedThreadRouteByThreadIdentity,
@@ -71,7 +73,7 @@ import {
   handleHostedOnboardingLinqWebhook,
   runHostedLinqMessageEditPreparedTransaction,
 } from "../src/lib/hosted-onboarding/webhook-service";
-import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
+import { hostedOnboardingError, isHostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 
 const secureBoxMocks = vi.hoisted(() => ({
   openHostedUserSecureBoxString: vi.fn(),
@@ -114,17 +116,6 @@ vi.mock("@/src/lib/hosted-onboarding/member-access", async (importOriginal) => {
     readActiveHostedMemberAccess: async (
       input: Parameters<typeof actual.readActiveHostedMemberAccess>[0],
     ) => await actual.readActiveHostedMemberAccessState(input) !== null,
-  };
-});
-
-vi.mock("../src/lib/hosted-routing/thread-route-store", async (importOriginal) => {
-  const actual = await importOriginal<
-    typeof import("../src/lib/hosted-routing/thread-route-store")
-  >();
-  return {
-    ...actual,
-    requiresHostedThreadDeliveryRouteRefresh:
-      actual.requiresHostedThreadDeliveryRouteRefresh,
   };
 });
 
@@ -331,6 +322,7 @@ vi.mock("../src/lib/hosted-onboarding/linq-client", async (importOriginal) => {
   return {
     ...actual,
     getHostedLinqChatSummary: vi.fn(),
+    leaveHostedLinqChat: vi.fn().mockResolvedValue(undefined),
     sendHostedLinqChatMessage: vi.fn(),
   };
 });
@@ -428,6 +420,7 @@ beforeEach(() => {
     handles: [],
     isGroup: null,
   }));
+  vi.mocked(linqClient.leaveHostedLinqChat).mockReset().mockResolvedValue(undefined);
   vi.mocked(mailboxStore.readHostedMailboxItemByDedupeKey).mockReset();
   vi.mocked(mailboxStore.appendHostedMailboxEnvelopeTx).mockReset();
   vi.mocked(mailboxStore.appendHostedMailboxEnvelopeWithSourceMessageTx).mockReset();
@@ -660,6 +653,21 @@ function createAcceptedEditSourceInputId(
     secret: readHostedConversationAssistantIdentifierSecret(originalWake),
     userId: originalWake.userId,
   });
+}
+
+function groupLeaveFixture() {
+  const keys = new Set<string>();
+  return {
+    updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+    findFirst: vi.fn(async ({ where }: { where: { threadIdentityLookupKey: { in: string[] } } }) => {
+      const key = where.threadIdentityLookupKey.in.find(key => keys.has(key));
+      return key ? { threadIdentityLookupKey: key } : null;
+    }),
+    createMany: vi.fn(async ({ data }: { data: { threadIdentityLookupKey: string } }) => {
+      const count = keys.has(data.threadIdentityLookupKey) ? 0 : 1;
+      keys.add(data.threadIdentityLookupKey); return { count };
+    }),
+  };
 }
 
 function createPrisma(input: {
@@ -1141,6 +1149,9 @@ function createPrisma(input: {
     }
   });
   const prisma = {
+    hostedLinqGroupSighting: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    hostedLinqHandleBlock: { findFirst: vi.fn().mockResolvedValue(null) },
+    hostedLinqGroupLeave: groupLeaveFixture(),
     $executeRaw: vi.fn().mockResolvedValue(0),
     $queryRaw: vi.fn().mockImplementation(async (query: Prisma.Sql | TemplateStringsArray) => ("sql" in query ? query.sql : query.join("")).includes("complete_roster_observed_at") ? [{ completeRosterObservedAt: null }] : []),
     $transaction: transaction,
@@ -1151,6 +1162,7 @@ function createPrisma(input: {
     hostedThreadContainer,
     hostedThreadContainerParticipant,
     hostedThreadRoute,
+    hostedLinqGroupLineMove: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
     hostedWorkspace,
     readAccountLookupKeyProjection: () => accountLookupKeyProjection,
     readDeliveryRouteEncrypted: () => deliveryRouteEncrypted,
@@ -1512,57 +1524,8 @@ function createStatefulThreadRoutePrisma() {
         ? { phoneNumberLookupKey: matched.phoneNumberLookupKey }
         : null;
     }),
-    updateMany: vi.fn().mockImplementation(async ({ data, where }: {
-      data: {
-        proactiveConversationCount?: { increment: number } | number;
-        proactiveConversationDayUtc?: Date;
-      };
-      where: {
-        OR?: Array<{
-          proactiveConversationDayUtc?: null | { not: Date };
-        }>;
-        phoneNumberLookupKey: string;
-        proactiveConversationCount?: { lt: number };
-        proactiveConversationDayUtc?: Date;
-      };
-    }) => {
-      const line = linqLines.get(where.phoneNumberLookupKey);
-      if (!line) {
-        return { count: 0 };
-      }
-      const sameDay =
-        where.proactiveConversationDayUtc === undefined
-        || line.proactiveConversationDayUtc?.getTime()
-          === where.proactiveConversationDayUtc.getTime();
-      const underLimit =
-        where.proactiveConversationCount === undefined
-        || (line.proactiveConversationCount ?? 0)
-          < where.proactiveConversationCount.lt;
-      const dayStartAllowed = Boolean(where.OR?.some((predicate) =>
-        predicate.proactiveConversationDayUtc === null
-          ? line.proactiveConversationDayUtc === null
-          : predicate.proactiveConversationDayUtc?.not
-            && line.proactiveConversationDayUtc?.getTime()
-              !== predicate.proactiveConversationDayUtc.not.getTime()
-      ));
-      if (
-        where.OR === undefined
-          ? !(sameDay && underLimit)
-          : !dayStartAllowed
-      ) {
-        return { count: 0 };
-      }
-      if (typeof data.proactiveConversationCount === "number") {
-        line.proactiveConversationCount = data.proactiveConversationCount;
-      } else if (data.proactiveConversationCount?.increment) {
-        line.proactiveConversationCount =
-          (line.proactiveConversationCount ?? 0)
-          + data.proactiveConversationCount.increment;
-      }
-      if (data.proactiveConversationDayUtc) {
-        line.proactiveConversationDayUtc = data.proactiveConversationDayUtc;
-      }
-      return { count: 1 };
+    updateMany: vi.fn(() => {
+      throw new Error("Group planning must defer line capacity claims to transport.");
     }),
   };
   const hostedLinqDelivery = {
@@ -1613,6 +1576,9 @@ function createStatefulThreadRoutePrisma() {
     upsert: vi.fn().mockResolvedValue({}),
   };
   const prisma = {
+    hostedLinqGroupSighting: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    hostedLinqHandleBlock: { findFirst: vi.fn().mockResolvedValue(null) },
+    hostedLinqGroupLeave: groupLeaveFixture(),
     $executeRaw: executeRaw,
     $queryRaw: vi.fn().mockImplementation(async (query: Prisma.Sql | TemplateStringsArray) => ("sql" in query ? query.sql : query.join("")).includes("complete_roster_observed_at") ? [{ completeRosterObservedAt: null }] : []),
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma)),
@@ -1629,6 +1595,7 @@ function createStatefulThreadRoutePrisma() {
     hostedThreadContainer,
     hostedThreadContainerParticipant,
     hostedThreadRoute,
+    hostedLinqGroupLineMove: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
     hostedWorkspace,
     seedActiveManagedLinqLine(phoneNumber: string, overrides: Partial<{
       egressPolicy: string;
@@ -1840,11 +1807,41 @@ async function planHostedOnboardingLinqWebhook(
       prisma: input.prisma,
       threadId: context.summary.chatId,
     });
-  return planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
-    preparedThreadContainerCreation,
-    preparedThreadDeliveryRoute: preparedThreadContainerCreation,
-    ...input,
-  });
+  try {
+    return await planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
+      preparedThreadContainerCreation,
+      preparedThreadDeliveryRoute: preparedThreadContainerCreation,
+      ...input,
+    });
+  } catch (error) {
+    if (
+      isHostedOnboardingError(error)
+      && error.code === "HOSTED_THREAD_ROUTE_PREPARATION_REQUIRED"
+      && error.details?.preparationTarget === "inactive_linq_roster"
+      && input.inactiveRoster === undefined
+    ) {
+      const [inactiveRoster, retriedPreparation] = await Promise.all([
+        linqClient.getHostedLinqChatSummary({
+          chatId: context.summary.chatId,
+          timeoutMs: 1_500,
+        }).catch(() => null),
+        prepareThreadContainerCreationForTest({
+          accountLookupKey,
+          channel: "linq",
+          containerMemberId: "member_thread_container_123",
+          prisma: input.prisma,
+          threadId: context.summary.chatId,
+        }),
+      ]);
+      return planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
+        inactiveRoster,
+        preparedThreadContainerCreation: retriedPreparation,
+        preparedThreadDeliveryRoute: retriedPreparation,
+        ...input,
+      });
+    }
+    throw error;
+  }
 }
 
 function encodeThreadDeliveryRouteForTest(input: {
@@ -1909,11 +1906,10 @@ async function appendRoutedReactionContext(
   prisma: ReturnType<typeof createPrisma>,
   text: string,
 ): Promise<void> {
-  const accountLookupKey = requireTestPhoneLookupKey("+15550000000");
   await expect(
     prisma.$transaction((transaction) =>
-      appendHostedLinqThreadRouteReactionContextTx({
-        accountLookupKey,
+      appendHostedLinqThreadRouteParticipantContextTx({
+        excludedAccountLookupKeys: [],
         containerMemberId: "member_thread_container_123",
         prisma: transaction as never,
         text,
@@ -1963,6 +1959,17 @@ function planHostedLinqMessageEditedWebhookForTest(
 }
 
 describe("Linq message edit correction planning", () => {
+  it("rechecks departure under the chat lock before appending a prepared edit", async () => {
+    const prisma = createPrisma();
+    prisma.hostedLinqGroupLeave.findFirst.mockImplementation(async () => {
+      expect(prisma.$executeRaw).toHaveBeenCalled();
+      return { threadIdentityLookupKey: "synthetic-marker" };
+    });
+    await expect(planHostedLinqMessageEditedWebhookForTest({ event: buildLinqMessageEditedEvent(), prisma: prisma as never }))
+      .rejects.toMatchObject({ code: "HOSTED_LINQ_GROUP_LEFT" });
+    expect(mailboxStore.appendHostedMailboxEnvelopeWithSourceMessageTx).not.toHaveBeenCalled();
+  });
+
   it("reprepares once when the locked mailbox lineage changed", async () => {
     const prisma = createPrisma({
       routeContainerMemberId: "member_thread_container_123",
@@ -2857,6 +2864,19 @@ function restoreEnvValue(key: string, value: string | undefined): void {
 }
 
 describe("Linq explicit external-thread routing", () => {
+  it.each([false, true])("rechecks departure under the chat lock before message admission (reaction=%s)", async affirmativeReaction => {
+    const prisma = createPrisma();
+    prisma.hostedLinqGroupLeave.findFirst.mockImplementation(async () => {
+      expect(prisma.$executeRaw).toHaveBeenCalled();
+      return { threadIdentityLookupKey: "synthetic-marker" };
+    });
+    await expect(planHostedOnboardingLinqWebhookWithoutPreparedCrypto({
+      event: buildLinqMessageReceivedEvent({}), affirmativeReaction, prisma: prisma as never,
+    })).rejects.toMatchObject({ code: "HOSTED_LINQ_GROUP_LEFT" });
+    expect(mailboxStore.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
+    expect(prisma.hostedThreadRoute.update).not.toHaveBeenCalled();
+  });
+
   it("locks and rejects a suspended owner before creating a thread container", async () => {
     const prisma = createStatefulThreadRoutePrisma();
     vi.mocked(hostedMemberStore.readHostedMemberCoreState).mockResolvedValue({
@@ -3060,7 +3080,7 @@ describe("Linq explicit external-thread routing", () => {
       expect(domainRootStore.provisionHostedCryptoDomainRootsForUserTx).not.toHaveBeenCalled();
       expect(prisma.hostedThreadContainer.create).not.toHaveBeenCalled();
       expect(prisma.hostedThreadRoute.create).not.toHaveBeenCalled();
-      expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
       expect(prisma.hostedThreadRoute.findMany).toHaveBeenCalledTimes(1);
       expect(prisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
         prisma.hostedThreadRoute.findMany.mock.invocationCallOrder[0]!,
@@ -3361,7 +3381,7 @@ describe("Linq explicit external-thread routing", () => {
     expect(domainRootStore.provisionPreparedHostedCryptoDomainRootsTx).not.toHaveBeenCalled();
     expect(prisma.hostedThreadContainer.create).not.toHaveBeenCalled();
     expect(prisma.hostedThreadRoute.create).not.toHaveBeenCalled();
-    expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
   });
 
   it("creates and reuses a route container before routing Linq ingress", async () => {
@@ -3414,7 +3434,7 @@ describe("Linq explicit external-thread routing", () => {
       containerMemberId: "member_thread_container_123",
       created: true,
     });
-    expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
 
     await expect(
       ensureHostedThreadContainerRouteTx({
@@ -3434,7 +3454,7 @@ describe("Linq explicit external-thread routing", () => {
     expect(hostedMemberStore.createHostedMember).toHaveBeenCalledTimes(1);
     expect(domainRootStore.provisionPreparedHostedCryptoDomainRootsTx).toHaveBeenCalledTimes(1);
     expect(domainRootStore.provisionHostedCryptoDomainRootsForUserTx).not.toHaveBeenCalled();
-    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(4);
     expect(prisma.hostedThreadContainer.create).toHaveBeenCalledTimes(1);
     expect(prisma.hostedThreadContainer.create).toHaveBeenCalledWith({
       data: {
@@ -3989,31 +4009,15 @@ describe("Linq explicit external-thread routing", () => {
     expect(prisma.readPendingGroupReactionContextEncrypted()).toBeNull();
   });
 
-  it("rechecks account and active access before appending reaction context", async () => {
-    const wrongAccountPrisma = createPrisma({
-      routeContainerMemberId: "member_thread_container_123",
-    });
-    await expect(
-      wrongAccountPrisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15559999999"),
-          containerMemberId: "member_thread_container_123",
-          prisma: transaction as never,
-          text: "A participant liked: group message",
-          threadId: "chat_group_123",
-        }),
-      ),
-    ).resolves.toBe("route_unavailable");
-    expect(wrongAccountPrisma.readPendingGroupReactionContextEncrypted()).toBeNull();
-
+  it("rechecks active access before appending participant context", async () => {
     const inactivePrisma = createPrisma({
       routeContainerActive: false,
       routeContainerMemberId: "member_thread_container_123",
     });
     await expect(
       inactivePrisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "A participant liked: group message",
@@ -4034,8 +4038,8 @@ describe("Linq explicit external-thread routing", () => {
     expect(encryptedAtLimit).not.toBeNull();
     await expect(
       prisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "x".repeat(513),
@@ -4058,8 +4062,8 @@ describe("Linq explicit external-thread routing", () => {
 
     await expect(
       prisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "A participant liked: group message",
@@ -4082,8 +4086,8 @@ describe("Linq explicit external-thread routing", () => {
 
     await expect(
       prisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "A participant liked: group message",
@@ -4713,6 +4717,30 @@ describe("Linq explicit external-thread routing", () => {
     expect(
       memberRoutingStore.readHostedMemberRoutingState,
     ).not.toHaveBeenCalled();
+    expect(hostedMemberStore.createHostedMember).not.toHaveBeenCalled();
+    expect(mailboxStore.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
+  });
+
+  it("stays silent in an unbound Linq group larger than the setup cap", async () => {
+    const prisma = createPrisma();
+    vi.mocked(memberIdentityStore.lookupHostedMemberIdentityByPhoneNumber)
+      .mockResolvedValue(null);
+
+    const plan = await planHostedOnboardingLinqWebhook({
+      event: buildLinqMessageReceivedEvent({}),
+      pendingGroupRosterRejection: "oversized",
+      prisma: prisma as never,
+    });
+
+    // The same sender in a normal-sized group gets the setup offer above. An
+    // oversized room gets nothing: no room notice, no private recovery (its
+    // response reason is outside the visible-secondary set), and no route.
+    expect(plan.response).toMatchObject({
+      ignored: true,
+      ok: true,
+      reason: "group-roster-oversized",
+    });
+    expect(plan.desiredSideEffects).toEqual([]);
     expect(hostedMemberStore.createHostedMember).not.toHaveBeenCalled();
     expect(mailboxStore.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
   });
@@ -5793,14 +5821,39 @@ describe("Linq group chat auto-provision", () => {
     }
   });
 
-  it("offers one group setup link for an unknown phone sender", async () => {
+  it.each([
+    {
+      label: "default admission",
+      requireFirstContactAdmission: undefined,
+      firstContactAdmissionDecision: undefined,
+    },
+    {
+      label: "disabled admission",
+      requireFirstContactAdmission: false,
+      firstContactAdmissionDecision: undefined,
+    },
+    {
+      label: "allowed admission",
+      requireFirstContactAdmission: true,
+      firstContactAdmissionDecision: {
+        confidence: 0.9,
+        kind: "allow",
+        source: "model",
+      } as const,
+    },
+  ])("offers one setup link to an unknown phone sender with $label", async ({
+    requireFirstContactAdmission,
+    firstContactAdmissionDecision,
+  }) => {
     const prisma = createStatefulThreadRoutePrisma();
     prisma.seedActiveManagedLinqLine("+15550000000");
     mockSenderLookup(null);
 
     const plan = await planHostedOnboardingLinqWebhook({
       event: buildLinqMessageReceivedEvent({}),
+      firstContactAdmissionDecision,
       prisma: prisma as never,
+      requireFirstContactAdmission,
     });
 
     expect(plan.response).toMatchObject({
@@ -5809,6 +5862,7 @@ describe("Linq group chat auto-provision", () => {
     });
     expect(plan.desiredSideEffects.map(({ payload }) => payload.template))
       .toEqual(["group_setup"]);
+    expect(plan.firstContactAdmissionRequest).toBeUndefined();
     expect(prisma.hostedThreadContainer.create).not.toHaveBeenCalled();
   });
 
@@ -5894,31 +5948,6 @@ describe("Linq group chat auto-provision", () => {
     }
   });
 
-  it("offers the group setup link once first-contact admission allows the unknown sender", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    prisma.seedActiveManagedLinqLine("+15550000000");
-    mockSenderLookup(null);
-
-    const plan = await planHostedOnboardingLinqWebhook({
-      event: buildLinqMessageReceivedEvent({}),
-      firstContactAdmissionDecision: {
-        confidence: 0.9,
-        kind: "allow",
-        source: "model",
-      },
-      prisma: prisma as never,
-      requireFirstContactAdmission: true,
-    });
-
-    expect(plan.response).toMatchObject({
-      ok: true,
-      reason: "sent-group-setup",
-    });
-    expect(plan.desiredSideEffects.map(({ payload }) => payload.template))
-      .toEqual(["group_setup"]);
-    expect(plan.firstContactAdmissionRequest).toBeUndefined();
-  });
-
   it("plans one setup and private recovery link per day for an allowed unknown email sender", async () => {
     const prisma = createStatefulThreadRoutePrisma();
     prisma.seedActiveManagedLinqLine("+15550000000");
@@ -5972,28 +6001,6 @@ describe("Linq group chat auto-provision", () => {
     for (const effectId of effectIds(nextDay)) {
       expect(effectIds(firstOfDay)).not.toContain(effectId);
     }
-  });
-
-  it("offers the group setup link without an admission request when enforcement is off", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    prisma.seedActiveManagedLinqLine("+15550000000");
-    mockSenderLookup(null);
-
-    const plan = await planHostedOnboardingLinqWebhook({
-      event: buildLinqMessageReceivedEvent({}),
-      prisma: prisma as never,
-      requireFirstContactAdmission: false,
-    });
-
-    // The gate is opt-in: with enforcement off the unknown sender is answered
-    // without asking the classifier.
-    expect(plan.response).toMatchObject({
-      ok: true,
-      reason: "sent-group-setup",
-    });
-    expect(plan.desiredSideEffects.map(({ payload }) => payload.template))
-      .toEqual(["group_setup"]);
-    expect(plan.firstContactAdmissionRequest).toBeUndefined();
   });
 
   it("offers group setup to a known but inactive member without a first-contact admission request", async () => {
@@ -6325,7 +6332,16 @@ describe("Linq group chat auto-provision", () => {
     ).not.toHaveBeenCalled();
   });
 
-  it("uses another roster member's live setup when the sender is billing-inactive", async () => {
+  it.each([
+    {
+      label: "text",
+      parts: [{ type: "text" as const, value: "How did we sleep?" }],
+    },
+    {
+      label: "contentless",
+      parts: [{ type: "imessage_app" as const }],
+    },
+  ])("uses another roster member's live setup for an inactive sender's $label message", async ({ parts }) => {
     const prisma = createStatefulThreadRoutePrisma();
     prisma.seedActiveManagedLinqLine("+15550000000");
     const setupOwnerMemberId = "member_other_live_setup";
@@ -6346,40 +6362,7 @@ describe("Linq group chat auto-provision", () => {
     });
 
     await expect(shouldPrepareHostedLinqThreadContainerCrypto({
-      event: buildLinqMessageReceivedEvent({}),
-      participantMemberIds: [setupOwnerMemberId],
-      prisma: prisma as never,
-    })).resolves.toBe(true);
-
-    expect(
-      pendingGroupSetupMocks.readHostedPendingGroupSetupCandidatesForParticipantsTx,
-    ).toHaveBeenCalled();
-  });
-
-  it("keeps another roster member's live setup for a contentless inactive-sender message", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    prisma.seedActiveManagedLinqLine("+15550000000");
-    const setupOwnerMemberId = "member_other_contentless_setup";
-    pendingGroupSetupMocks.readHostedPendingGroupSetupCandidatesForParticipantsTx
-      .mockResolvedValue([{
-        armedAt: new Date("2026-06-24T00:00:00.000Z"),
-        id: "hpgs_other_contentless_owner",
-        ownerMemberId: setupOwnerMemberId,
-        recipientPhoneLookupKey: requireTestPhoneLookupKey("+15550000000"),
-      }]);
-    mockSenderLookup(senderCore);
-    prisma.hostedMember.findUnique.mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.canceled,
-      consentGrants: [],
-      suspendedAt: null,
-      threadContainer: null,
-    });
-
-    await expect(shouldPrepareHostedLinqThreadContainerCrypto({
-      event: buildLinqMessageReceivedEvent({
-        parts: [{ type: "imessage_app" }],
-      }),
+      event: buildLinqMessageReceivedEvent({ parts }),
       participantMemberIds: [setupOwnerMemberId],
       prisma: prisma as never,
     })).resolves.toBe(true);
@@ -7653,125 +7636,55 @@ describe("Linq group chat auto-provision", () => {
     },
   );
 
-  it("defers recovery sender capacity claims to transport", async () => {
+  it.each([
+    { label: "available", capped: false, pinnedHealth: null },
+    { label: "capped", capped: true, pinnedHealth: null },
+    { label: "missing", capped: false, pinnedHealth: null },
+    { label: "pinned healthy", capped: false, pinnedHealth: "healthy" },
+    { label: "pinned unhealthy", capped: false, pinnedHealth: "unhealthy" },
+  ] as const)("defers $label recovery sender selection and capacity to transport", async ({
+    label,
+    capped,
+    pinnedHealth,
+  }) => {
     const prisma = createStatefulThreadRoutePrisma();
     prisma.seedActiveManagedLinqLine("+15550000000", {
       healthStatus: "unhealthy",
       providerReputationStatus: "CRITICAL",
     });
-    prisma.seedActiveManagedLinqLine("+15550000041", {
-      healthStatus: "healthy",
-      providerReputationStatus: "HEALTHY",
-    });
-    prisma.seedActiveManagedLinqLine("+15550000042", {
-      healthStatus: "healthy",
-      providerReputationStatus: "HEALTHY",
-    });
-    const lostLineLookupKey = createHostedPhoneLookupKey("+15550000041");
-    const selectedLineLookupKey = createHostedPhoneLookupKey("+15550000042");
-    if (!lostLineLookupKey || !selectedLineLookupKey) {
-      throw new Error("Expected recovery line lookup keys.");
-    }
-    const originalUpdateMany =
-      prisma.hostedLinqLine.updateMany.getMockImplementation();
-    if (!originalUpdateMany) {
-      throw new Error("Expected recovery line update fixture.");
-    }
-    prisma.hostedLinqLine.updateMany.mockImplementation(async (args: never) => {
-      const input = args as { where: { phoneNumberLookupKey: string } };
-      if (input.where.phoneNumberLookupKey === lostLineLookupKey) {
-        return { count: 0 };
+    if (label !== "missing") {
+      for (const phoneNumber of ["+15550000042", "+15550000043"]) {
+        prisma.seedActiveManagedLinqLine(phoneNumber, {
+          healthStatus: phoneNumber.endsWith("43") && pinnedHealth
+            ? pinnedHealth
+            : "healthy",
+          providerReputationStatus: phoneNumber.endsWith("43") && pinnedHealth === "unhealthy"
+            ? "CRITICAL"
+            : "HEALTHY",
+          maxNewConversationsPerDay: capped ? 1 : null,
+          proactiveConversationCount: capped ? 1 : null,
+          proactiveConversationDayUtc: capped ? new Date("2026-06-24T00:00:00.000Z") : null,
+        });
       }
-      return originalUpdateMany(args);
-    });
-    mockSenderLookup(senderCore);
-    mockHomeLinqRoute("+15550000000");
-    prisma.hostedMember.findUnique.mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.active,
-      suspendedAt: null,
-      threadContainer: null,
-    });
-
-    const plan = await planHostedOnboardingLinqWebhook({
-      event: buildLinqMessageReceivedEvent({}),
-      prisma: prisma as never,
-    });
-
-    expect(plan.response).toMatchObject({
-      ok: true,
-      reason: "sent-group-line-recovery",
-    });
-    expect(plan.desiredSideEffects[0]).toMatchObject({
-      payload: {
-        assignedRecipientPhone: null,
+    }
+    if (pinnedHealth) {
+      const effectId = buildHostedLinqGroupLineRecoveryEffectId({
         incomingRecipientPhone: "+15550000000",
-        template: "group_line_recovery",
-      },
-    });
-    expect(lostLineLookupKey).not.toBe(selectedLineLookupKey);
-    expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-  });
-
-  it("defers capped healthy recovery senders to transport", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    const dayUtc = new Date("2026-06-24T00:00:00.000Z");
-    prisma.seedActiveManagedLinqLine("+15550000000", {
-      healthStatus: "unhealthy",
-      providerReputationStatus: "CRITICAL",
-    });
-    for (const phoneNumber of ["+15550000042", "+15550000043"]) {
-      prisma.seedActiveManagedLinqLine(phoneNumber, {
-        healthStatus: "healthy",
-        maxNewConversationsPerDay: 1,
-        proactiveConversationCount: 1,
-        proactiveConversationDayUtc: dayUtc,
-        providerReputationStatus: "HEALTHY",
+        memberId: "member_owner_123",
+        threadId: "chat_group_123",
+      });
+      const idempotencyKey = createHostedLinqDeliveryIdempotencyLookupKey(effectId);
+      if (!idempotencyKey) {
+        throw new Error("Expected a recovery delivery lookup key.");
+      }
+      prisma.seedLinqDelivery({
+        id: "hld_group_recovery_retry",
+        idempotencyKey,
+        phoneNumberLookupKey: requireTestPhoneLookupKey("+15550000043"),
       });
     }
     mockSenderLookup(senderCore);
     mockHomeLinqRoute("+15550000000");
-    prisma.hostedMember.findUnique.mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.active,
-      suspendedAt: null,
-      threadContainer: null,
-    });
-
-    const plan = await planHostedOnboardingLinqWebhook({
-      event: buildLinqMessageReceivedEvent({}),
-      prisma: prisma as never,
-    });
-
-    expect(plan.response).toMatchObject({
-      ok: true,
-      reason: "sent-group-line-recovery",
-    });
-    expect(plan.response.ignored).toBeUndefined();
-    expect(plan.desiredSideEffects[0]).toMatchObject({
-      payload: {
-        assignedRecipientPhone: null,
-        incomingRecipientPhone: "+15550000000",
-        template: "group_line_recovery",
-      },
-    });
-    expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-  });
-
-  it("defers missing healthy recovery senders to transport", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    prisma.seedActiveManagedLinqLine("+15550000000", {
-      healthStatus: "unhealthy",
-      providerReputationStatus: "CRITICAL",
-    });
-    mockSenderLookup(senderCore);
-    mockHomeLinqRoute("+15550000000");
-    prisma.hostedMember.findUnique.mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.active,
-      suspendedAt: null,
-      threadContainer: null,
-    });
 
     const plan = await planHostedOnboardingLinqWebhook({
       event: buildLinqMessageReceivedEvent({}),
@@ -7792,65 +7705,6 @@ describe("Linq group chat auto-provision", () => {
     });
     expect(prisma.hostedThreadContainer.create).not.toHaveBeenCalled();
     expect(mailboxStore.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-  });
-
-  it("does not inspect pinned recovery sender health during planning", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    prisma.seedActiveManagedLinqLine("+15550000000", {
-      healthStatus: "unhealthy",
-      providerReputationStatus: "CRITICAL",
-    });
-    prisma.seedActiveManagedLinqLine("+15550000042", {
-      healthStatus: "healthy",
-      providerReputationStatus: "HEALTHY",
-    });
-    prisma.seedActiveManagedLinqLine("+15550000043", {
-      healthStatus: "unhealthy",
-      providerReputationStatus: "CRITICAL",
-    });
-    const effectId = buildHostedLinqGroupLineRecoveryEffectId({
-      incomingRecipientPhone: "+15550000000",
-      memberId: "member_owner_123",
-      threadId: "chat_group_123",
-    });
-    const idempotencyLookupKey =
-      createHostedLinqDeliveryIdempotencyLookupKey(effectId);
-    const pinnedLineLookupKey = createHostedPhoneLookupKey("+15550000043");
-    if (!idempotencyLookupKey || !pinnedLineLookupKey) {
-      throw new Error("Expected recovery delivery lookup keys.");
-    }
-    prisma.seedLinqDelivery({
-      id: "hld_group_recovery_unhealthy_retry",
-      idempotencyKey: idempotencyLookupKey,
-      phoneNumberLookupKey: pinnedLineLookupKey,
-    });
-    mockSenderLookup(senderCore);
-    mockHomeLinqRoute("+15550000000");
-    prisma.hostedMember.findUnique.mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.active,
-      suspendedAt: null,
-      threadContainer: null,
-    });
-
-    const plan = await planHostedOnboardingLinqWebhook({
-      event: buildLinqMessageReceivedEvent({}),
-      prisma: prisma as never,
-    });
-
-    expect(plan.response).toMatchObject({
-      ok: true,
-      reason: "sent-group-line-recovery",
-    });
-    expect(plan.response.ignored).toBeUndefined();
-    expect(plan.desiredSideEffects[0]).toMatchObject({
-      payload: {
-        assignedRecipientPhone: null,
-        incomingRecipientPhone: "+15550000000",
-        template: "group_line_recovery",
-      },
-    });
     expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
   });
 
@@ -7887,64 +7741,6 @@ describe("Linq group chat auto-provision", () => {
     expect(plan.desiredSideEffects).toEqual([]);
     expect(prisma.hostedThreadContainer.create).not.toHaveBeenCalled();
     expect(mailboxStore.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
-  });
-
-  it("does not inspect pinned healthy recovery sender during planning", async () => {
-    const prisma = createStatefulThreadRoutePrisma();
-    prisma.seedActiveManagedLinqLine("+15550000000", {
-      healthStatus: "unhealthy",
-      providerReputationStatus: "CRITICAL",
-    });
-    prisma.seedActiveManagedLinqLine("+15550000042", {
-      healthStatus: "healthy",
-      providerReputationStatus: "HEALTHY",
-    });
-    prisma.seedActiveManagedLinqLine("+15550000043", {
-      healthStatus: "healthy",
-      providerReputationStatus: "HEALTHY",
-    });
-    const effectId = buildHostedLinqGroupLineRecoveryEffectId({
-      incomingRecipientPhone: "+15550000000",
-      memberId: "member_owner_123",
-      threadId: "chat_group_123",
-    });
-    const idempotencyLookupKey =
-      createHostedLinqDeliveryIdempotencyLookupKey(effectId);
-    const pinnedLineLookupKey = createHostedPhoneLookupKey("+15550000043");
-    if (!idempotencyLookupKey || !pinnedLineLookupKey) {
-      throw new Error("Expected recovery delivery lookup keys.");
-    }
-    prisma.seedLinqDelivery({
-      id: "hld_group_recovery_retry",
-      idempotencyKey: idempotencyLookupKey,
-      phoneNumberLookupKey: pinnedLineLookupKey,
-    });
-    mockSenderLookup(senderCore);
-    mockHomeLinqRoute("+15550000000");
-    prisma.hostedMember.findUnique.mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.active,
-      suspendedAt: null,
-      threadContainer: null,
-    });
-
-    const plan = await planHostedOnboardingLinqWebhook({
-      event: buildLinqMessageReceivedEvent({}),
-      prisma: prisma as never,
-    });
-
-    expect(plan.response).toMatchObject({
-      ok: true,
-      reason: "sent-group-line-recovery",
-    });
-    expect(plan.desiredSideEffects[0]).toMatchObject({
-      payload: {
-        assignedRecipientPhone: null,
-        incomingRecipientPhone: "+15550000000",
-        template: "group_line_recovery",
-      },
-    });
     expect(prisma.hostedLinqLine.updateMany).not.toHaveBeenCalled();
   });
 
@@ -8743,7 +8539,7 @@ describe("Linq group chat auto-provision", () => {
       ok: true,
       reason: "wake-appended-thread-route",
     });
-    expect(prismaModule.getPrisma).toHaveBeenCalledTimes(1);
+    expect(prismaModule.getPrisma).toHaveBeenCalledTimes(2);
     expect(linqClient.getHostedLinqChatSummary).toHaveBeenCalledTimes(1);
     expect(linqClient.getHostedLinqChatSummary).toHaveBeenCalledWith({
       chatId: "chat_group_123",
@@ -8776,7 +8572,7 @@ describe("Linq group chat auto-provision", () => {
     for (const task of scheduledTasks) {
       await task();
     }
-    expect(prismaModule.getPrisma).toHaveBeenCalledTimes(2);
+    expect(prismaModule.getPrisma).toHaveBeenCalledTimes(3);
 
     expect(
       usageReferralMocks.reconcileHostedUsageReferralRewardAfterCommit,
@@ -8833,8 +8629,16 @@ describe("Linq group chat auto-provision", () => {
     });
   });
 
-  it("limits oversized-roster setup matching to the authenticated sender", async () => {
+  it.each([
+    { count: 32, outcome: "not_needed", failure: null, blocked: false },
+    { count: 33, outcome: "accepted", failure: null, blocked: false },
+    { count: 33, outcome: "unconfirmed", failure: hostedOnboardingError({ code: "LINQ_GROUP_LEAVE_UNCONFIRMED", httpStatus: 409, retryable: false, message: "synthetic conflict" }), blocked: false },
+    { count: 33, outcome: "timeout", failure: hostedOnboardingError({ code: "LINQ_GROUP_LEAVE_UNCONFIRMED", httpStatus: 504, retryable: false, message: "synthetic timeout" }), blocked: false },
+    { count: 3, outcome: "blocked participant", failure: null, blocked: true },
+  ])("enforces the setup cap at $count with provider outcome $outcome", async ({ count, failure, blocked }) => {
     const prisma = createStatefulThreadRoutePrisma();
+    // A small roster with a blocked handle is rejected exactly like an oversized one.
+    if (blocked) prisma.hostedLinqHandleBlock.findFirst.mockResolvedValue({ contactLookupKey: "synthetic-blocked" });
     let transactionOpen = false;
     prisma.$transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => {
       transactionOpen = true;
@@ -8872,7 +8676,7 @@ describe("Linq group chat auto-provision", () => {
       return linqRoster({
         handles: [
           { handle: "+15550000000", isMe: true, status: "active" },
-          ...Array.from({ length: 33 }, (_, index) => ({
+          ...Array.from({ length: count }, (_, index) => ({
             handle: `+1555${String(index).padStart(7, "0")}`,
             isMe: false,
             status: "active",
@@ -8881,44 +8685,47 @@ describe("Linq group chat auto-provision", () => {
         isGroup: true,
       });
     });
+    const tasks: Array<() => Promise<void>> = [];
     const response = await handleHostedOnboardingLinqWebhook({
+      scheduleAfterResponse: task => { tasks.push(task); },
       rawBody: "{}",
       signature: null,
       timestamp: null,
     });
 
+    if (count === 32) {
+      expect(response.reason).toBe("wake-appended-thread-route");
+      expect(prisma.hostedLinqGroupLeave.createMany).not.toHaveBeenCalled();
+      expect(linqClient.leaveHostedLinqChat).not.toHaveBeenCalled();
+      return;
+    }
+    if (failure) vi.mocked(linqClient.leaveHostedLinqChat).mockRejectedValue(failure);
+    expect(linqClient.leaveHostedLinqChat).not.toHaveBeenCalled();
+    for (const task of tasks) await task();
+    expect(linqClient.leaveHostedLinqChat).toHaveBeenCalledOnce();
+    vi.mocked(linqClient.getHostedLinqChatSummary).mockClear();
+    expect(await handleHostedOnboardingLinqWebhook({ rawBody: "{}", signature: null, timestamp: null }))
+      .toEqual({ ok: true, ignored: true, reason: "group-left" });
+    expect(linqClient.getHostedLinqChatSummary).not.toHaveBeenCalled();
+    expect(linqClient.leaveHostedLinqChat).toHaveBeenCalledOnce();
+    // Big mixed iMessage/RCS rooms reappear under a new chat id on each roster
+    // change, so a bound assistant or setup notice would repeat in every copy.
     expect(response).toMatchObject({
-      ignored: false,
+      ignored: true,
       ok: true,
-      reason: "wake-appended-thread-route",
+      reason: blocked ? "group-roster-blocked" : "group-roster-oversized",
     });
+    expect(prisma.hostedLinqGroupLeave.createMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ reason: blocked ? "blocked_participant" : "oversized" }),
+    }));
     expect(
       preparedThreadMocks.ensureHostedPreparedLinqThreadContainerRouteTx,
-    ).toHaveBeenCalledWith(expect.objectContaining({
-      participantMemberIds: ["member_owner_123"],
-      senderMemberId: "member_owner_123",
-    }));
+    ).not.toHaveBeenCalled();
+    // The oversized roster is detected before any per-handle member lookup.
     const rosterPhoneReads = prisma.hostedMemberIdentity.findMany.mock.calls
       .filter(([query]) => query.select?.phoneLookupKey === true);
-    expect(rosterPhoneReads).toHaveLength(1);
-    expect(rosterPhoneReads[0]?.[0]).toEqual({
-      select: {
-        memberId: true,
-        phoneLookupKey: true,
-      },
-      where: {
-        phoneLookupKey: { in: expect.any(Array) },
-      },
-    });
-    expect(prisma.hostedMemberIdentity.findMany).toHaveBeenCalledTimes(1);
-    expect(prisma.hostedMemberEmailAuthorization.findMany).not.toHaveBeenCalled();
-    const participantReconciles = prisma.$executeRaw.mock.calls
-      .map(([query]) => query as Prisma.Sql)
-      .filter((query) => typeof query.sql === "string" && query.sql.includes(
-        "input_participant(participant_member_id, handle_lookup_key)",
-      ));
-    expect(participantReconciles).toHaveLength(1);
-    expect(prisma.hostedThreadContainerParticipant.updateMany.mock.calls.filter(([query]) => query.data?.removedAt instanceof Date)).toHaveLength(0);
+    expect(rosterPhoneReads).toHaveLength(0);
+    expect(mailboxStore.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
   });
 
   it("retries the first group message when roster authority is unavailable", async () => {
@@ -9779,6 +9586,7 @@ describe("game bootstrap route attachment", () => {
     const tx = {
       $executeRaw: vi.fn(), $queryRaw: vi.fn(), hostedMember: {}, hostedThreadContainer: {},
       game: { findFirst: vi.fn().mockResolvedValue({ id: "game_sample" }) },
+      hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
       hostedThreadRoute: { findMany: vi.fn().mockResolvedValue([]), create: vi.fn() },
     };
     const containerMemberId = "game_group_runtime";
@@ -9803,6 +9611,13 @@ describe("game bootstrap route attachment", () => {
     const { tx, prepared } = fixture();
     vi.mocked(tx.game.findFirst).mockResolvedValue(null);
     await expect(attachHostedThreadContainerBootstrapRouteTx({ gameId: "game_sample", prepared, prisma: tx })).rejects.toThrow("no longer owns");
+    expect(tx.hostedThreadRoute.create).not.toHaveBeenCalled();
+  });
+  it("rejects a prepared bootstrap receipt after local departure", async () => {
+    const { tx, prepared } = fixture();
+    tx.hostedLinqGroupLeave.findFirst.mockResolvedValue({ threadIdentityLookupKey: "synthetic-marker" } as never);
+    await expect(attachHostedThreadContainerBootstrapRouteTx({ gameId: "game_sample", prepared, prisma: tx }))
+      .rejects.toMatchObject({ code: "HOSTED_LINQ_GROUP_LEFT" });
     expect(tx.hostedThreadRoute.create).not.toHaveBeenCalled();
   });
 });

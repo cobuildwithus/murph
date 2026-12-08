@@ -1,40 +1,16 @@
 import { EventEmitter } from 'node:events'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PassThrough, type TransformCallback } from 'node:stream'
 
-import {
-  HOSTED_RUNTIME_CODEX_APP_SERVER_COMMAND_ENV,
-  HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV,
-} from '@murphai/hosted-execution/env'
-import {
-  MURPH_MEMBER_READ_PERMISSION_PROFILE,
-  MURPH_MEMBER_WORKSPACE_PERMISSION_PROFILE,
-} from '@murphai/hosted-execution/assistant-permissions'
-import {
-  HOSTED_ASSISTANT_PRODUCT_MODELS,
-  HOSTED_ASSISTANT_REASONING_EFFORTS,
-  HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
-  HOSTED_ASSISTANT_DEFAULT_MODEL,
-  type HostedAssistantProductModel,
-  type HostedAssistantReasoningEffort,
-} from '@murphai/hosted-execution/assistant-model'
-import {
-  initializeVault,
-  withHostedCanonicalWritePort,
-  type HostedCanonicalWritePort,
-} from '@murphai/core'
-import { normalizeAssistantProviderConfig } from '@murphai/operator-config/assistant/provider-config'
 import type {
   AssistantResponseCard,
   CompactTableWorkoutResponseCardV1,
 } from '@murphai/operator-config/assistant-response-cards'
-import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   afterEach,
   beforeEach,
-  describe,
   expect,
   it,
   type Mock,
@@ -47,6 +23,10 @@ export const codexSteeringLaunchArgs = [
   'features.instant_interrupt=true',
   '--config',
   'features.code_mode_interrupt=true',
+  '--config',
+  'features.unified_image_budget=false',
+  '--config',
+  'features.retain_client_developer_messages=true',
 ]
 
 const codexMocks: {
@@ -70,81 +50,21 @@ vi.mock('node:os', async (importOriginal) => {
 })
 
 import {
-  buildCodexAppServerSteerRequest,
-  buildCodexAppServerArgs,
-  compactWarmCodexThread,
   executeCodexAppServerTurn as executeCodexAppServerTurnUnchecked,
-  preinitializeCodexAppServer,
-  readCodexAppServerTurnFailureContext,
   stopWarmCodexAppServer,
-  waitForWarmCodexBackgroundWork,
 } from '../src/assistant-codex.ts'
 import type {
-  CodexAppServerLiveTurn,
   CodexAppServerTurnInput,
 } from '../src/assistant-codex.ts'
-import type {
-  AssistantRuntimeIssueInput,
-} from '../src/assistant/issue-reporting.ts'
 import {
-  CODEX_ACTION_DIAGNOSTICS_TRACE_SCHEMA,
-  CODEX_ACTION_DIAGNOSTICS_TRACE_TYPE,
-  createCodexActionDiagnosticsReducer,
-  createCodexActionRuntimeIssueTracker,
-} from '../src/assistant-codex/action-diagnostics.ts'
-import {
-  buildCodexThreadResumeParams,
-  buildCodexThreadStartParams,
-  buildCodexTurnStartParams,
-  type CodexAppServerInputItem,
-} from '../src/assistant-codex/app-server-requests.ts'
-import {
-  attachCodexAppServerProcessExitCleanup,
-  stopCodexAppServerChild,
-  withCodexRpcTimeout,
-} from '../src/assistant-codex/app-server-rpc.ts'
-import {
-  extractCodexAppServerUserMessageImages,
-} from '../src/assistant-codex/images.ts'
-import {
-  GROUP_ACCESS_FRESH_NATIVE_RESPONSE_HANDLING,
   resolveMurphDynamicTools,
 } from '../src/assistant-codex/dynamic-tools.ts'
 import {
   createVoiceMemoToolRuntimeFromEnv,
 } from '../src/assistant-codex/generate-voice-memo-tool.ts'
-import {
-  executeCodexAssistantTurnAttempt,
-  executeCodexAssistantTurnAttemptFromInput,
-} from '../src/assistant/codex-runtime.ts'
-import {
-  createAssistantActiveTurnInputController,
-  steerAssistantActiveTurnInput,
-} from '../src/assistant/active-turn-input-controller.ts'
-import {
-  createAssistantProductFeedbackRecorder,
-} from '../src/assistant/turn-progress.ts'
 import type {
   AssistantHostedToolContext,
 } from '../src/assistant/hosted-tool-context.ts'
-import {
-  ASSISTANT_GENERATED_DELIVERY_DIRECTORY,
-} from '../src/assistant/generated-delivery-files.ts'
-import {
-  CODEX_CONTEXT_COMPACTION_PROGRESS_TEXTS,
-  extractAssistantMessageFallback,
-  extractCodexErrorInfo,
-  extractCodexErrorMessage,
-  extractCodexProgressEventFromNormalized,
-  extractCodexSessionId,
-  extractCodexStatusEventFromStderrLine,
-  extractCodexTraceUpdates,
-  extractCodexTraceUpdatesFromNormalized,
-  isCodexConnectionLossText,
-  normalizeCodexEvent,
-  normalizeStatusText,
-  type CodexNormalizedEvent,
-} from '../src/assistant-codex-events.ts'
 
 const MURPH_DYNAMIC_TOOLS = resolveMurphDynamicTools({})
 const MURPH_DYNAMIC_TOOLS_WITHOUT_PROGRESS = resolveMurphDynamicTools({
@@ -1326,6 +1246,14 @@ function mockProcessGroupSignalsForChildren(children: readonly MockChildProcess[
   })
 }
 
+function mockCodexProcess(run: (child: MockChildProcess) => Promise<void>): void {
+  codexMocks.spawn.mockImplementation(() => {
+    const child = new MockChildProcess()
+    queueMicrotask(() => { void run(child) })
+    return child
+  })
+}
+
 function mockWarmCodexProcess(
   children: MockChildProcess[],
   pidBase: number,
@@ -1507,6 +1435,7 @@ function writeStartedTurn(
 }
 
 function writeTokenUsage(input: {
+  modelContextWindow?: number | null
   child: MockChildProcess
   last: Record<string, number>
   threadId: string
@@ -1519,7 +1448,7 @@ function writeTokenUsage(input: {
       threadId: input.threadId,
       tokenUsage: {
         last: input.last,
-        modelContextWindow: null,
+        modelContextWindow: input.modelContextWindow ?? null,
         total: input.total,
       },
       turnId: input.turnId,
@@ -1675,6 +1604,7 @@ export {
   initializeWarmTurn,
   isTestRecord,
   jsonLine,
+  mockCodexProcess,
   mockHostedCodexIdentityServer,
   mockProcessGroupSignalsForChildren,
   mockWarmCodexProcess,

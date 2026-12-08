@@ -35,19 +35,23 @@ export function registerBatchCommands(cli: Cli.Cli) {
       command: z.array(batchCommandOptionSchema).min(1).max(
         VAULT_CLI_BATCH_MAX_COMMANDS,
       ),
-      compact: z.boolean().default(false).describe(
-        'Replace duplicate raw JSON output with an empty stdout string after successful parsing.',
+      compact: z.boolean().default(true).describe(
+        'Omit duplicate raw JSON stdout and injected default flags after successful parsing. Enabled by default.',
+      ),
+      includeStdout: z.boolean().default(false).describe(
+        'Include duplicate raw child stdout and injected default flags in batch results.',
       ),
       stopOnError: z.boolean().default(false),
     }),
     output: batchRunResultSchema,
     async run({ options }) {
       const commands: BatchCommandResult[] = []
+      const compact = options.compact && !options.includeStdout
 
       for (const [index, command] of options.command.entries()) {
         const result = await runBatchCommand({
           command,
-          compact: options.compact,
+          compact,
           index,
           vault: options.vault,
         })
@@ -61,7 +65,6 @@ export function registerBatchCommands(cli: Cli.Cli) {
       return {
         schema:
           VAULT_CLI_BATCH_RESULT_SCHEMA as typeof VAULT_CLI_BATCH_RESULT_SCHEMA,
-        vault: options.vault,
         count: commands.length,
         requested: options.command.length,
         executed: commands.length,
@@ -95,7 +98,14 @@ function parseBatchCommandOption(value: string): string[] {
   return parsed
 }
 
-function prepareBatchCommandArgv(argv: readonly string[], vault: string): string[] {
+function prepareBatchCommandArgv(
+  argv: readonly string[],
+  vault: string,
+): {
+  argv: string[]
+  compactArgv: string[]
+} {
+  const compactArgv = [...argv]
   const normalizedArgv = [...argv]
   assertBatchCommandAllowed(normalizedArgv)
 
@@ -107,7 +117,10 @@ function prepareBatchCommandArgv(argv: readonly string[], vault: string): string
     insertDefaultOption(normalizedArgv, ['--format', 'json'])
   }
 
-  return normalizedArgv
+  return {
+    argv: normalizedArgv,
+    compactArgv,
+  }
 }
 
 function assertBatchCommandAllowed(argv: readonly string[]) {
@@ -151,10 +164,16 @@ async function runBatchCommand(input: {
   const stdout: string[] = []
   const previousExitCode = process.exitCode
   let argv: string[] = []
+  let compactArgv: string[] = []
   let renderedFormat: BatchChildRenderedFormat | null = null
 
   try {
-    argv = prepareBatchCommandArgv(parseBatchCommandOption(input.command), input.vault)
+    const prepared = prepareBatchCommandArgv(
+      parseBatchCommandOption(input.command),
+      input.vault,
+    )
+    argv = prepared.argv
+    compactArgv = prepared.compactArgv
     renderedFormat = resolveBatchChildRenderedFormat(argv)
     const executionArgv = renderedFormat
       ? forceBatchChildJsonOutput(argv)
@@ -177,45 +196,75 @@ async function runBatchCommand(input: {
     }
 
     const internalOutput = stdout.join('')
-    const parsedInternalOutput = parseJsonOutput(internalOutput)
-    const output = renderedFormat && parsedInternalOutput.ok
-      ? formatBatchChildOutput(parsedInternalOutput.data, renderedFormat)
-      : internalOutput
+    const output = renderBatchChildOutput(internalOutput, renderedFormat)
     const parsedOutput = parseJsonOutput(output)
-    return {
+    return buildBatchCommandResult({
+      argv: input.compact ? compactArgv : argv,
+      compact: input.compact,
+      data: parsedOutput.ok ? parsedOutput.data : undefined,
+      hasData: parsedOutput.ok,
       index: input.index,
-      argv,
-      durationMs: elapsedMs(startedAt),
       ok: true,
-      outputBytes: Buffer.byteLength(output, 'utf8'),
-      outputChars: output.length,
-      stdout: input.compact && parsedOutput.ok ? '' : output,
-      ...(parsedOutput.ok ? { data: parsedOutput.data } : {}),
-    }
+      omitStdout: parsedOutput.ok,
+      output,
+      startedAt,
+    })
   } catch (error) {
     const internalOutput = stdout.join('')
-    const parsedInternalOutput = parseJsonOutput(internalOutput)
-    const output = renderedFormat && parsedInternalOutput.ok
-      ? formatBatchChildOutput(parsedInternalOutput.data, renderedFormat)
-      : internalOutput
+    const output = renderBatchChildOutput(internalOutput, renderedFormat)
     const parsedOutput = parseJsonOutput(output)
     const parsedChildError = parseChildCommandError(internalOutput)
-    const childError = parsedChildError?.error ?? projectBatchCommandError(error)
-    return {
+    return buildBatchCommandResult({
+      argv: input.compact ? compactArgv : argv,
+      compact: input.compact,
+      error: parsedChildError?.error ?? projectBatchCommandError(error),
       index: input.index,
-      argv,
-      durationMs: elapsedMs(startedAt),
       ok: false,
-      outputBytes: Buffer.byteLength(output, 'utf8'),
-      outputChars: output.length,
-      stdout:
-        input.compact && parsedOutput.ok && parsedChildError?.direct === true
-          ? ''
-          : output,
-      error: childError,
-    }
+      omitStdout: parsedOutput.ok && parsedChildError?.direct === true,
+      output,
+      startedAt,
+    })
   } finally {
     process.exitCode = previousExitCode
+  }
+}
+
+function renderBatchChildOutput(
+  internalOutput: string,
+  renderedFormat: BatchChildRenderedFormat | null,
+): string {
+  if (!renderedFormat) {
+    return internalOutput
+  }
+  const parsedInternalOutput = parseJsonOutput(internalOutput)
+  return parsedInternalOutput.ok
+    ? formatBatchChildOutput(parsedInternalOutput.data, renderedFormat)
+    : internalOutput
+}
+
+function buildBatchCommandResult(input: {
+  argv: string[]
+  compact: boolean
+  data?: unknown
+  error?: BatchCommandError
+  hasData?: boolean
+  index: number
+  ok: boolean
+  omitStdout: boolean
+  output: string
+  startedAt: number
+}): BatchCommandResult {
+  const childStdout = input.compact && input.omitStdout ? '' : input.output
+  return {
+    index: input.index,
+    argv: input.argv,
+    durationMs: elapsedMs(input.startedAt),
+    ok: input.ok,
+    outputBytes: Buffer.byteLength(input.output, 'utf8'),
+    outputChars: input.output.length,
+    ...(!input.compact || childStdout.length > 0 ? { stdout: childStdout } : {}),
+    ...(input.hasData ? { data: input.data } : {}),
+    ...(input.error ? { error: input.error } : {}),
   }
 }
 

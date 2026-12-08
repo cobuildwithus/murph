@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   activateMealPhotoCaptureEnrollmentForScopedToken: vi.fn(),
   appendHostedMealPhotoMailboxEnvelopeTx: vi.fn(),
   assertPreparedHostedMemberDirectRouteTx: vi.fn(),
-  assertCurrentManualMealPhotoUploadAuthorityTx: vi.fn(),
+  assertCurrentCompanionUploadAuthorityTx: vi.fn(),
   assertCurrentMealPhotoCaptureEnrollmentTx: vi.fn(),
   assertHostedHistoricalLaunchConsentGranted: vi.fn(),
   assertMealPhotoCaptureRequestHasNoBody: vi.fn(),
@@ -52,8 +52,6 @@ vi.mock("@/src/lib/device-sync/meal-photo-capture", () => ({
     mocks.activateMealPhotoCaptureEnrollmentForScopedToken,
   assertCurrentMealPhotoCaptureEnrollmentTx:
     mocks.assertCurrentMealPhotoCaptureEnrollmentTx,
-  assertCurrentManualMealPhotoUploadAuthorityTx:
-    mocks.assertCurrentManualMealPhotoUploadAuthorityTx,
   assertMealPhotoCaptureRequestHasNoBody: mocks.assertMealPhotoCaptureRequestHasNoBody,
   isMealPhotoCaptureScopedAuthorization: mocks.isMealPhotoCaptureScopedAuthorization,
   issueMealPhotoCaptureEnrollment: mocks.issueMealPhotoCaptureEnrollment,
@@ -67,6 +65,11 @@ vi.mock("@/src/lib/device-sync/meal-photo-capture", () => ({
     mocks.revokeMealPhotoCaptureEnrollmentForMember,
   revokeMealPhotoCaptureEnrollmentForScopedToken:
     mocks.revokeMealPhotoCaptureEnrollmentForScopedToken,
+}));
+
+vi.mock("@/src/lib/device-sync/companion-upload-request", async original => ({
+  ...await original<typeof import("@/src/lib/device-sync/companion-upload-request")>(),
+  assertCurrentCompanionUploadAuthorityTx: mocks.assertCurrentCompanionUploadAuthorityTx,
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({
@@ -84,7 +87,8 @@ vi.mock("@/src/lib/hosted-routing/member-direct-route", () => ({
     mocks.readCurrentHostedMemberDirectRoute,
 }));
 
-vi.mock("@/src/lib/legal/consent", () => ({
+vi.mock("@/src/lib/legal/consent", async original => ({
+  ...await original<typeof import("@/src/lib/legal/consent")>(),
   assertHostedHistoricalLaunchConsentGranted:
     mocks.assertHostedHistoricalLaunchConsentGranted,
 }));
@@ -94,7 +98,8 @@ vi.mock("@/src/lib/hosted-execution/control", () => ({
     mocks.readHostedExecutionControlClientIfConfigured,
 }));
 
-vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", () => ({
+vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", async original => ({
+  ...await original<typeof import("@/src/lib/hosted-crypto/domain-root-unwrap-cache")>(),
   runWithHostedDomainRootProviderCallsDisabled:
     mocks.runWithHostedDomainRootProviderCallsDisabled,
   runWithFreshHostedDomainRootUnwrapCache:
@@ -145,6 +150,21 @@ const ENROLLMENT_REQUEST = {
 };
 
 describe("meal photo companion routes", () => {
+  it.each([false, true])("rejects normalized year overflow before first upload and replay (manual: %s)", async manual => {
+    const actual = await vi.importActual<typeof import("@/src/lib/device-sync/meal-photo-capture")>("@/src/lib/device-sync/meal-photo-capture");
+    mocks.readAndValidateMealPhotoUpload.mockImplementation(actual.readAndValidateMealPhotoUpload);
+    mocks.readAndValidateManualMealPhotoUpload.mockImplementation(actual.readAndValidateManualMealPhotoUpload);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await (manual ? manualPhotosRoute : photosRoute).POST(new Request("https://example.test/photos", {
+        method: "POST", body: requestBody(Buffer.from("/9j/wAALCAACAAMBAREA/9oACAEBAAA/AAD/2Q==", "base64")),
+        headers: { "content-type": "image/jpeg", "idempotency-key": manual ? "11111111-1111-4111-8111-111111111111" : "a".repeat(64), "x-murph-meal-capture-schema": "1", "x-murph-captured-at": "9999-12-31T23:59:59-01:00" },
+      }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+    }
+    expect(mocks.stageMealPhoto).not.toHaveBeenCalled();
+  });
+
   beforeAll(async () => {
     enrollmentRoute = await import(
       "../app/api/device-sync/companion/meal-photo-capture/enrollment/route"
@@ -191,6 +211,7 @@ describe("meal photo companion routes", () => {
       threadId: "linq-thread-1",
     });
     mocks.prepareCurrentHostedMemberDirectRoute.mockResolvedValue({
+      contactLookupKey: "contact_lookup_meal_member",
       directRoute: {
         channel: "linq",
         threadId: "linq-thread-1",
@@ -221,7 +242,7 @@ describe("meal photo companion routes", () => {
       memberId: MEMBER_ID,
     });
     mocks.assertCurrentMealPhotoCaptureEnrollmentTx.mockResolvedValue(undefined);
-    mocks.assertCurrentManualMealPhotoUploadAuthorityTx.mockResolvedValue(undefined);
+    mocks.assertCurrentCompanionUploadAuthorityTx.mockResolvedValue(undefined);
     mocks.readAndValidateMealPhotoUpload.mockResolvedValue({
       uploadId: CAPTURE_ID,
       bytes: JPEG,
@@ -511,6 +532,7 @@ describe("meal photo companion routes", () => {
     expect(mocks.stageMealPhoto).toHaveBeenCalledWith({
       bytes: JPEG,
       captureId: CAPTURE_ID,
+      contentType: "image/jpeg",
       sha256: "b".repeat(64),
       userId: MEMBER_ID,
     });
@@ -580,9 +602,12 @@ describe("meal photo companion routes", () => {
       prisma: expect.anything(),
     });
     expect(mocks.assertPreparedHostedMemberDirectRouteTx).toHaveBeenCalledWith({
-      message: "Connect iMessage, Telegram, or a verified email before retrying meal capture.",
       prepared: expect.objectContaining({ memberId: MEMBER_ID }),
       prisma: { label: "tx" },
+      routeRequired: {
+        code: "MEAL_PHOTO_CAPTURE_DIRECT_ROUTE_REQUIRED",
+        message: "Connect iMessage, Telegram, or a verified email before retrying meal capture.",
+      },
     });
     expect(
       mocks.assertPreparedHostedMemberDirectRouteTx.mock.invocationCallOrder[0],
@@ -641,12 +666,12 @@ describe("meal photo companion routes", () => {
         memberId: MEMBER_ID,
       }),
     );
-    expect(mocks.assertCurrentManualMealPhotoUploadAuthorityTx).toHaveBeenCalledWith({
+    expect(mocks.assertCurrentCompanionUploadAuthorityTx).toHaveBeenCalledWith({
       auth: { identity: { userId: "privy_member_1" }, member: { id: MEMBER_ID } },
       prisma: { label: "tx" },
     });
     expect(
-      mocks.assertCurrentManualMealPhotoUploadAuthorityTx.mock.invocationCallOrder[0],
+      mocks.assertCurrentCompanionUploadAuthorityTx.mock.invocationCallOrder[0],
     ).toBeLessThan(
       mocks.appendHostedMealPhotoMailboxEnvelopeTx.mock.invocationCallOrder[0]
         ?? Number.MAX_SAFE_INTEGER,
@@ -674,7 +699,7 @@ describe("meal photo companion routes", () => {
   });
 
   it("cleans up manual staging when the final identity authority changes", async () => {
-    mocks.assertCurrentManualMealPhotoUploadAuthorityTx.mockRejectedValueOnce(
+    mocks.assertCurrentCompanionUploadAuthorityTx.mockRejectedValueOnce(
       hostedOnboardingError({
         code: "PRIVY_USER_MISMATCH",
         httpStatus: 409,
@@ -947,6 +972,21 @@ describe("meal photo companion routes", () => {
     ));
 
     expect(response.status).toBe(503);
+    expect(mocks.appendHostedMealPhotoMailboxEnvelopeTx).not.toHaveBeenCalled();
+    expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
+  });
+
+  it("asks the app to retry when private storage fails", async () => {
+    mocks.stageMealPhoto.mockRejectedValueOnce(new Error("synthetic staging outage"));
+    const response = await photosRoute.POST(new Request(
+      "https://app.example.test/photos",
+      { body: requestBody(JPEG), method: "POST" },
+    ));
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      error: { code: "MEAL_PHOTO_STORAGE_UNAVAILABLE", retryable: true },
+    });
     expect(mocks.appendHostedMealPhotoMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
   });

@@ -1,3 +1,4 @@
+import { hostedFlexModelCatalogPath } from '@murphai/hosted-execution/assistant-model'
 import { homedir } from 'node:os'
 import { constants as fsConstants, readFileSync, statSync } from 'node:fs'
 import { access,  stat } from 'node:fs/promises'
@@ -69,24 +70,41 @@ export function supportsCodexTurnDeveloperInstructions(input: {
 // an admitted follow-up preempts unfinished generation in the same turn, and an
 // interrupted turn stops its code-mode cells and their nested tool calls. These
 // stay CLI-layer process overrides so user config isolation cannot drop them.
-const CODEX_APP_SERVER_STEERING_FEATURE_OVERRIDES = [
+const CODEX_APP_SERVER_RUNTIME_FEATURE_DEFAULTS = [
   'features.instant_interrupt=true',
   'features.code_mode_interrupt=true',
+  // Honor Murph's high-detail gallery cap and original-detail single images.
+  'features.unified_image_budget=false',
 ] as const
 
-export function withCodexAppServerSteeringFeatureOverrides(
+export function withCodexAppServerRuntimeFeatureOverrides(
   configOverrides: readonly string[],
 ): readonly string[] {
-  const missing = CODEX_APP_SERVER_STEERING_FEATURE_OVERRIDES.filter((feature) =>
+  const missing = CODEX_APP_SERVER_RUNTIME_FEATURE_DEFAULTS.filter((feature) =>
     !configOverrides.some((override) =>
       readCodexConfigOverrideKey(override) === readCodexConfigOverrideKey(feature)
     )
   )
-  return missing.length === 0 ? configOverrides : [...configOverrides, ...missing]
+  // Preserve quoted client context during native compaction. The data remains
+  // explicitly untrusted; generated instructions and ordinary tools are unchanged.
+  const retentionKey = 'features.retain_client_developer_messages'
+  const retentionOverride = `${retentionKey}=true`
+  const overrides = missing.length === 0 ? configOverrides : [...configOverrides, ...missing]
+  const retention = overrides.filter((override) => readCodexConfigOverrideKey(override) === retentionKey)
+  if (retention.length === 1 && retention[0] === retentionOverride) return overrides
+  return [
+    ...overrides.filter((override) => readCodexConfigOverrideKey(override) !== retentionKey),
+    retentionOverride,
+  ]
 }
 
 function readCodexConfigOverrideKey(override: string): string {
   return override.split('=', 1)[0]!.trim()
+}
+
+export function withHostedFlexCatalog(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const catalog = env[HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV]
+  return catalog ? { ...env, [HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV]: hostedFlexModelCatalogPath(catalog) } : env
 }
 
 export function hasHostedCodexModelCatalogServiceTier(input: {

@@ -1,3 +1,5 @@
+import { CloudflareHostedControlMalformedResponseError } from "@murphai/cloudflare-hosted-control/client";
+import { parseInput } from "@murphai/hosted-execution/request-input";
 import {
   assessBrowserVaultReplicaFreshness,
 } from "@murphai/hosted-execution";
@@ -7,17 +9,17 @@ import {
 import {
   HOSTED_BROWSER_VAULT_REPLICA_METRIC_BUCKET_IDS,
   HOSTED_BROWSER_VAULT_REPLICA_SHARD_KINDS,
+  type HostedBrowserVaultReplicaRef,
 } from "@murphai/hosted-execution/browser-vault";
-import { parseHostedUserRecipientPublicKeyJwk } from "@murphai/runtime-state";
+import { parseHostedBrowserSessionPublicKeyJwk, type HostedBrowserSessionPublicKeyJwk } from "@murphai/runtime-state";
 import { after } from "next/server";
 
 import { PrismaHostedDirtyConnectionStore } from "@/src/lib/device-sync/prisma-store/dirty-connections";
 import { readHostedExecutionControlClientIfConfigured } from "@/src/lib/hosted-execution/control";
-import { requireHostedAppSessionFromRequest } from "@/src/lib/hosted-onboarding/app-session";
+import { assertHostedAppSessionCurrentTx, requireHostedAppSessionFromRequest } from "@/src/lib/hosted-onboarding/app-session";
 import { assertHostedOnboardingMutationOrigin } from "@/src/lib/hosted-onboarding/csrf";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import {
-  jsonOk,
   readHostedOnboardingJsonObject,
   withJsonError,
 } from "@/src/lib/hosted-onboarding/http";
@@ -27,6 +29,7 @@ import {
   readHostedWorkspaceBrowserVaultSourceStateHash,
 } from "@/src/lib/hosted-workspace/store";
 import {
+  assertHostedConsentScopeGranted,
   assertHostedLaunchRequiredConsentGranted,
   readHostedHealthDataConsentState,
 } from "@/src/lib/legal/consent";
@@ -37,31 +40,30 @@ import {
   verifySensitiveActionChallenge,
 } from "@/src/lib/sensitive-actions/server";
 
+import { prepareHealthProfileExport } from "@/src/lib/health-profile/export";
+import { prepareRecordedActivityExport } from "@/src/lib/health-wins/activity-export";
+import { prepareProgressShareExport } from '@/src/lib/game/progress/share-export';
+import { progressEffect } from '@/src/lib/game/progress/http';
+
+export const maxDuration = 300;
 const SETTINGS_VAULT_EXPORT_BODY_LIMIT_BYTES = 16 * 1024;
 
 export const POST = withJsonError(async (request: Request) => {
   assertHostedOnboardingMutationOrigin(request);
   const prisma = getPrisma();
   const auth = await requireHostedAppSessionFromRequest(request);
-  const healthDataConsentState = await readHostedHealthDataConsentState({
-    memberId: auth.member.id,
-    prisma,
-  });
-  let healthDataProcessingRevoked = healthDataConsentState === "revoked";
-  if (!healthDataProcessingRevoked) {
-    await assertHostedLaunchRequiredConsentGranted({
-      memberId: auth.member.id,
-      prisma,
-    });
-  }
+  await readExportProcessingAllowed(auth.member.id, prisma);
   const body = await readHostedOnboardingJsonObject(request, {
     limitBytes: SETTINGS_VAULT_EXPORT_BODY_LIMIT_BYTES,
     tooLargeErrorCode: "BROWSER_VAULT_SESSION_BODY_TOO_LARGE",
     tooLargeErrorMessage: "Browser vault session request body is too large.",
   });
-  const browserPublicKeyJwk = parseHostedUserRecipientPublicKeyJwk(
+  const browserPublicKeyJwk = parseInput(
     body.browserPublicKeyJwk,
-    "Settings vault export browserPublicKeyJwk",
+    (value) => parseHostedBrowserSessionPublicKeyJwk(
+      value,
+      "Settings vault export browserPublicKeyJwk",
+    ),
   );
   const acceptsBucketedReplica = readSettingsVaultExportBucketCapability({
     requestedMetricBuckets: body.requestedMetricBuckets,
@@ -87,32 +89,13 @@ export const POST = withJsonError(async (request: Request) => {
 
   // Consent may change while the member completes the slow sensitive-action
   // proof. Re-read it before any freshness decision can wake processing.
-  const latestHealthDataConsentState = await readHostedHealthDataConsentState({
-    memberId: auth.member.id,
-    prisma,
-  });
-  healthDataProcessingRevoked = latestHealthDataConsentState === "revoked";
-  if (!healthDataProcessingRevoked) {
-    await assertHostedLaunchRequiredConsentGranted({
-      memberId: auth.member.id,
-      prisma,
-    });
-  }
+  const processingAllowed = await readExportProcessingAllowed(auth.member.id, prisma);
 
   // Re-read the workspace AFTER the approval verification. Export the
   // newest retained replica even when newer source changes are still being
   // processed. Active members also request a refresh; withdrawn members never
   // restart processing.
-  let workspace: Awaited<ReturnType<typeof readHostedWorkspace>>;
-  try {
-    workspace = await readHostedWorkspace({ userId: auth.member.id });
-  } catch {
-    if (healthDataProcessingRevoked) {
-      throw browserVaultRetainedReplicaUnavailableError();
-    }
-    scheduleBrowserVaultRefreshAfterResponse({ userId: auth.member.id });
-    throw browserVaultSessionNotFreshError();
-  }
+  const workspace = await readHostedWorkspace({ userId: auth.member.id });
 
   let deviceSyncImportPending = true;
   try {
@@ -138,14 +121,67 @@ export const POST = withJsonError(async (request: Request) => {
   });
   const refreshPending = freshness.shouldRefresh || deviceSyncImportPending;
 
-  if (!replicaRef) {
-    if (healthDataProcessingRevoked) {
-      throw browserVaultRetainedReplicaUnavailableError();
-    }
-    scheduleBrowserVaultRefreshAfterResponse({ userId: auth.member.id });
-    throw browserVaultSessionNotFreshError();
-  }
+  const assertCurrent = () => prisma.$transaction(tx => assertHostedAppSessionCurrentTx({
+    memberId: auth.member.id, prisma: tx, request, sessionId: auth.sessionId, authProof: auth.authProof,
+  }));
+  // Older Settings clients only recognize picture records.
+  const activityRecords = body.includeRecordedActivities === true
+    ? await prepareRecordedActivityExport(auth.member.id, assertCurrent)
+    : null;
+  const profileRecords = body.includeHealthProfile === true
+    ? await prepareHealthProfileExport(auth.member.id, assertCurrent, body.includeHealthTime === true)
+    : null;
+  const session = replicaRef
+    ? await fetchExportSession({ browserPublicKeyJwk, replicaRef, userId: auth.member.id }, acceptsBucketedReplica)
+    : null;
 
+  if (processingAllowed && (!session || refreshPending)) {
+    scheduleBrowserVaultRefreshAfterResponse({ userId: auth.member.id });
+  }
+  // Only a withdrawn member may download saved activities without a replica: an active member's
+  // refresh is already queued, so keep the approval and ask them to retry.
+  if (!session && (processingAllowed || (!activityRecords && !profileRecords))) {
+    throw processingAllowed ? browserVaultSessionNotFreshError() : browserVaultRetainedReplicaUnavailableError();
+  }
+  const shareRecords = await progressEffect("prepare_share_export", () => prepareProgressShareExport(auth.member.id, assertCurrent));
+
+  // Consume approval only after the retained export is ready to stream.
+  await consumeSensitiveActionChallenge({
+    challenge, prisma, session: { request, sessionId: auth.sessionId, authProof: auth.authProof },
+  });
+
+  // One record at a time keeps image bytes out of the bulk replica response buffer.
+  const encoder = new TextEncoder();
+  async function* exportRecords() {
+    if (activityRecords) yield* activityRecords();
+    if (profileRecords) yield* profileRecords();
+    yield* shareRecords();
+  }
+  const records = exportRecords();
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(JSON.stringify({
+        ...(session ?? { state: "no_replica", exportedAt: new Date().toISOString() }),
+        deviceSyncImportPending, freshness: session ? freshness.freshness : "stale",
+        refreshPending: refreshPending || !session, workspaceVersion: workspace?.version ?? null,
+      }) + '\n'));
+    },
+    async pull(controller) {
+      try {
+        const next = await records.next();
+        if (next.done) controller.close();
+        else controller.enqueue(encoder.encode(next.value));
+      } catch { controller.error(new Error('Data export could not finish. Try again.')); }
+    },
+    async cancel() { await records.return(); },
+  }), { headers: { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } });
+});
+
+async function fetchExportSession(input: {
+  browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
+  replicaRef: HostedBrowserVaultReplicaRef;
+  userId: string;
+}, acceptsBucketedReplica: boolean) {
   const client = readHostedExecutionControlClientIfConfigured();
   if (!client) {
     throw hostedOnboardingError({
@@ -154,57 +190,33 @@ export const POST = withJsonError(async (request: Request) => {
       message: "Hosted execution control plane is not configured.",
     });
   }
-
-  let session:
-    | Awaited<ReturnType<typeof client.createBrowserVaultExportSession>>
-    | Awaited<ReturnType<typeof client.createBrowserVaultSession>>;
   try {
-    const sessionInput = {
-      browserPublicKeyJwk,
-      replicaRef,
-      userId: auth.member.id,
-    };
-    session = acceptsBucketedReplica
-      ? await client.createBrowserVaultExportSession(sessionInput)
-      : await client.createBrowserVaultSession(sessionInput);
+    return await client.createBrowserVaultExportSession({
+      ...input, acceptsBucketedReplica,
+      ...(input.browserPublicKeyJwk.kty === "EC" && { settingsExportP256Fallback: true }),
+    });
   } catch (error) {
-    if (error instanceof Error && error.message === "Hosted execution browser vault replica was not found.") {
-      if (healthDataProcessingRevoked) {
-        throw browserVaultRetainedReplicaUnavailableError();
-      }
-      scheduleBrowserVaultRefreshAfterResponse({ userId: auth.member.id });
-      throw browserVaultSessionNotFreshError();
-    }
-
-    if (error instanceof TypeError) {
+    if (error instanceof Error && error.message === "Hosted execution browser vault replica was not found.") return null;
+    if (error instanceof CloudflareHostedControlMalformedResponseError) {
       throw hostedOnboardingError({
         code: "HOSTED_EXECUTION_CONTROL_INVALID_RESPONSE",
         httpStatus: 502,
         message: "Hosted execution control plane returned an invalid browser vault session.",
       });
     }
-
     throw error;
   }
+}
 
-  if (!healthDataProcessingRevoked && refreshPending) {
-    scheduleBrowserVaultRefreshAfterResponse({ userId: auth.member.id });
+async function readExportProcessingAllowed(memberId: string, prisma: ReturnType<typeof getPrisma>) {
+  const state = await readHostedHealthDataConsentState({ memberId, prisma });
+  if (state === "granted") {
+    await assertHostedLaunchRequiredConsentGranted({ memberId, prisma });
+  } else if (state === "missing") {
+    await assertHostedConsentScopeGranted({ memberId, prisma, scope: "launch.legal" });
   }
-
-  // Consume the challenge atomically only once the encrypted replica is in
-  // hand. A failure here aborts the response without releasing the session.
-  await consumeSensitiveActionChallenge({
-    challenge, prisma, session: { request, sessionId: auth.sessionId, authProof: auth.authProof },
-  });
-
-  return jsonOk({
-    ...session,
-    deviceSyncImportPending,
-    freshness: freshness.freshness,
-    refreshPending,
-    workspaceVersion: workspace?.version ?? null,
-  });
-});
+  return state === "granted";
+}
 
 function browserVaultSessionNotFreshError() {
   return hostedOnboardingError({

@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -22,6 +21,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -34,7 +34,7 @@ const userId = `member_local_idle_handoff_${runId}`;
 const chatId = `chat_local_idle_handoff_${runId}`;
 const inboundText = "process this single message after the idle checkpoint";
 const replyText = "The checkpoint handoff processed the waiting message.";
-const assistantModel = "gpt-6.1-sol";
+const assistantModel = "gpt-6.2-sol";
 const linqWebhookSecret = "linq-local-idle-handoff-secret";
 const providerStartDeadlineMs = 20_000;
 const modelFreeFrontierItemCount = 4;
@@ -451,26 +451,15 @@ function countAssistantProviderRequests(): number {
   ).length;
 }
 
-async function postSignedLinqWebhook(
+function postSignedLinqWebhook(
   event: Record<string, unknown>,
 ): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 function requireScenario(): HostedLocalFullStackScenario {

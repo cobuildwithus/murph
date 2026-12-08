@@ -1,3 +1,5 @@
+import * as requestParsers from "@murphai/contracts";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +14,8 @@ import { createBearerRequest, createJsonPostRequest } from "./route-test-helpers
 
 vi.mock("server-only", () => ({}));
 
-const NATIVE_TOKEN = `murph_auth_v1.${"a".repeat(32)}`;
+const SESSION_TOKEN = "a".repeat(32);
+const NATIVE_TOKEN = `murph_auth_v1.${SESSION_TOKEN}`;
 const SIGN_IN_TOKEN = "junction-sdk-sign-in-token-do-not-log";
 const HRV_ROUTE_NOW = "2026-07-10T13:46:00.000Z";
 
@@ -54,7 +57,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/src/lib/better-auth/config", () => ({
   requireHostedBetterAuthConfig: () => ({ baseURL: "https://app.example.test", secret: "synthetic-session-secret" }),
 }));
-vi.mock("@/src/lib/better-auth/session", () => ({
+vi.mock("@/src/lib/better-auth/session", async (original) => ({
+  ...await original<typeof import("@/src/lib/better-auth/session")>(),
   readHostedAuthSession: mocks.readHostedAuthSession,
 }));
 
@@ -105,8 +109,14 @@ const ACTIVE_MEMBER = {
 };
 
 function mockVerifiedHostedSession(): void {
+  const sessionRow = { id: "synthetic-session", memberId: ACTIVE_MEMBER.id, model: "session" };
+  mocks.prismaClient.hostedAuthRecord.findUnique.mockResolvedValue(sessionRow);
   mocks.readHostedAuthSession.mockResolvedValue({ session: {
-    member: ACTIVE_MEMBER, sessionId: "synthetic-session", proof: {},
+    member: ACTIVE_MEMBER, sessionId: sessionRow.id, proof: {
+      row: sessionRow,
+      expiresAt: new Date(Date.now() + 60_000),
+      credentialDigest: createHash("sha256").update(SESSION_TOKEN).digest(),
+    },
   } });
   mocks.prismaClient.hostedMember.findUnique.mockResolvedValue({
     accountGroupMemberships: [],
@@ -816,6 +826,34 @@ describe("device sync companion routes", () => {
       expect(mocks.createSdkSignInSession).toHaveBeenCalledTimes(1);
     });
 
+    it("withholds the minted token when logout removes the admitted session during the provider request", async () => {
+      mockVerifiedHostedSession();
+      mocks.createSdkSignInSession.mockImplementationOnce(async () => {
+        mocks.prismaClient.hostedAuthRecord.findUnique.mockResolvedValue(null);
+        return { environment: "sandbox", signInToken: SIGN_IN_TOKEN };
+      });
+
+      const response = await signInTokenRoute.POST(signInTokenRequest({}));
+      expect(response.status).toBe(401);
+      const body = await response.json();
+      expect(body).toMatchObject({ error: { code: "AUTH_REQUIRED" } });
+      expect(JSON.stringify(body)).not.toContain(SIGN_IN_TOKEN);
+    });
+
+    it("withholds the minted token when launch consent ends during the provider request", async () => {
+      mockVerifiedHostedSession();
+      mocks.createSdkSignInSession.mockImplementationOnce(async () => {
+        rejectHistoricalLaunchConsent();
+        return { environment: "sandbox", signInToken: SIGN_IN_TOKEN };
+      });
+
+      const response = await signInTokenRoute.POST(signInTokenRequest({}));
+      expect(response.status).toBe(403);
+      const body = await response.json();
+      expect(body).toMatchObject({ error: { code: "HOSTED_CONSENT_REQUIRED" } });
+      expect(JSON.stringify(body)).not.toContain(SIGN_IN_TOKEN);
+    });
+
     it("returns a retryable error before Junction when a pending activation wake is rejected", async () => {
       mockVerifiedHostedSession();
       mocks.prismaClient.hostedMailboxItem.findUnique.mockResolvedValue({
@@ -913,10 +951,12 @@ describe("device sync companion routes", () => {
       }));
 
       expect(response.status).toBe(200);
+      // An Android sign-in owns Health Connect and never touches Apple Health.
       expect(mocks.createSdkSignInSession).toHaveBeenCalledWith(
         "member_1",
         "junction",
         "connect",
+        "health_connect",
       );
     });
 
@@ -975,6 +1015,7 @@ describe("device sync companion routes", () => {
         "member_1",
         "junction",
         "connect",
+        "apple_health_kit",
       );
       expect(mocks.assertHostedHistoricalLaunchConsentGranted).toHaveBeenCalledWith({
         memberId: "member_1",
@@ -995,6 +1036,7 @@ describe("device sync companion routes", () => {
         "member_1",
         "junction",
         "resume",
+        "apple_health_kit",
       );
     });
 
@@ -1037,6 +1079,7 @@ describe("device sync companion routes", () => {
         "member_1",
         "junction",
         null,
+        "apple_health_kit",
       );
     });
 
@@ -1086,6 +1129,18 @@ describe("device sync companion routes", () => {
 
     afterEach(() => {
       vi.useRealTimers();
+    });
+
+    it("reports unexpected parser faults as server failures", async () => {
+      const parser = vi.spyOn(requestParsers, "parseCompanionHrvRmssdObservation")
+        .mockImplementationOnce(() => { throw new TypeError("Parser invariant failed."); });
+      try {
+        const response = await hrvRmssdRoute.POST(hrvRmssdRequest(validHrvObservation));
+        expect(response.status).toBe(500);
+        expect(parser).toHaveBeenCalledOnce();
+      } finally {
+        parser.mockRestore();
+      }
     });
 
     it("requires bearer auth before accepting an observation", async () => {
@@ -1454,6 +1509,55 @@ describe("device sync companion routes", () => {
       expect(mocks.listConnectionsForUser).not.toHaveBeenCalled();
     });
 
+    it("does not count a data-less historical completion as received data", async () => {
+      mockVerifiedHostedSession();
+      mocks.listMemberConnectionStatuses.mockResolvedValue([{
+        id: "dsc_1",
+        status: "active",
+      }]);
+      mocks.listBoundedConnectionSourcesForConnections.mockResolvedValue([]);
+      mocks.listRecentConnectionStatusSignals.mockResolvedValue([
+        {
+          // The pull finished; nothing arrived with it, so no source is named.
+          createdAt: "2026-07-09T11:00:00.000Z",
+          eventType: "historical.data.sleep.created",
+          kind: "webhook_hint",
+          sourceProviderSlug: null,
+        },
+        {
+          createdAt: "2026-07-09T10:00:00.000Z",
+          eventType: "historical.data.workouts.created",
+          kind: "webhook_hint",
+          sourceProviderSlug: "apple_health_kit",
+        },
+      ]);
+
+      const withData = await statusRoute.GET(statusRequest());
+
+      expect(await withData.json()).toEqual({
+        lastDataReceivedAt: "2026-07-09T10:00:00.000Z",
+        observedAt: "2026-07-09T12:00:00.000Z",
+        resources: {
+          workouts: { lastReceivedAt: "2026-07-09T10:00:00.000Z" },
+        },
+      });
+
+      mocks.listRecentConnectionStatusSignals.mockResolvedValue([{
+        createdAt: "2026-07-09T11:00:00.000Z",
+        eventType: "historical.data.sleep.created",
+        kind: "webhook_hint",
+        sourceProviderSlug: null,
+      }]);
+
+      const completionOnly = await statusRoute.GET(statusRequest());
+
+      expect(await completionOnly.json()).toEqual({
+        lastDataReceivedAt: null,
+        observedAt: "2026-07-09T12:00:00.000Z",
+        resources: {},
+      });
+    });
+
     it("uses canonical import completion time as backend-confirmed freshness", async () => {
       mockVerifiedHostedSession();
       mocks.listMemberConnectionStatuses.mockResolvedValue([{
@@ -1766,7 +1870,7 @@ describe("device sync companion routes", () => {
       });
       expect(mocks.listConnectionsForUser).not.toHaveBeenCalled();
       expect(mocks.listConnectionSources).not.toHaveBeenCalled();
-      expect(peakDatabaseReads).toBe(1);
+      expect(peakDatabaseReads).toBe(2);
     });
 
     it("does not use scoped receipts from a connection requiring reauthorization", async () => {
@@ -1818,7 +1922,7 @@ describe("device sync companion routes", () => {
 
     it("stages current device metadata when launch-document acceptance is stale", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([{
+      mocks.listMemberConnectionStatuses.mockResolvedValue([{
         id: "dsc_1",
         provider: "junction",
         status: "active",
@@ -1855,7 +1959,7 @@ describe("device sync companion routes", () => {
 
     it("stages on the sole active Junction connection before source projection", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([{
+      mocks.listMemberConnectionStatuses.mockResolvedValue([{
         id: "dsc_1",
         provider: "junction",
         status: "active",
@@ -1905,15 +2009,16 @@ describe("device sync companion routes", () => {
         resource: "companion_health_metadata",
         sourceProviderSlug: "apple-health-kit",
       });
-      expect(mocks.listConnectionSources).toHaveBeenCalledWith("dsc_1");
+      expect(mocks.listBoundedConnectionSourcesForConnections).toHaveBeenCalledWith(expect.objectContaining({ connectionIds: ["dsc_1"] }));
     });
 
     it("rejects metadata from a source-specific Apple Health disconnect", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([
+      mocks.listMemberConnectionStatuses.mockResolvedValue([
         { id: "dsc_1", provider: "junction", status: "active" },
       ]);
-      mocks.listConnectionSources.mockResolvedValue([{
+      mocks.listBoundedConnectionSourcesForConnections.mockResolvedValue([{
+        connectionId: "dsc_1",
         lastErrorCode: "SOURCE_USER_DISCONNECTED",
         sourceProviderSlug: "apple_health_kit",
         status: "disconnected",
@@ -1937,7 +2042,7 @@ describe("device sync companion routes", () => {
 
     it("keeps durable batch identity stable across receipt-time retries", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([{
+      mocks.listMemberConnectionStatuses.mockResolvedValue([{
         id: "dsc_1",
         provider: "junction",
         status: "active",
@@ -1964,7 +2069,7 @@ describe("device sync companion routes", () => {
 
     it("accepts closed value, sync-version, history, and future-skew boundaries", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([{
+      mocks.listMemberConnectionStatuses.mockResolvedValue([{
         id: "dsc_1",
         provider: "junction",
         status: "active",
@@ -1998,7 +2103,7 @@ describe("device sync companion routes", () => {
 
     it("rejects unknown fields, duplicate hashes, and out-of-range values", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([{
+      mocks.listMemberConnectionStatuses.mockResolvedValue([{
         id: "dsc_1",
         provider: "junction",
         status: "active",
@@ -2121,15 +2226,11 @@ describe("device sync companion routes", () => {
 
     it("uses source projection to disambiguate multiple active Junction connections", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([
+      mocks.listMemberConnectionStatuses.mockResolvedValue([
         { id: "dsc_1", provider: "junction", status: "active" },
         { id: "dsc_2", provider: "junction", status: "active" },
       ]);
-      mocks.listConnectionSources.mockImplementation(async (connectionId: string) =>
-        connectionId === "dsc_2"
-          ? [{ sourceProviderSlug: "apple_health_kit", status: "connected" }]
-          : [{ sourceProviderSlug: "oura", status: "connected" }]
-      );
+      mocks.listBoundedConnectionSourcesForConnections.mockResolvedValue([{ connectionId: "dsc_2", sourceProviderSlug: "apple_health_kit", status: "connected" }]);
 
       const response = await healthMetadataRoute.POST(healthMetadataRequest({
         records: [healthMetadataRecord()],
@@ -2144,7 +2245,7 @@ describe("device sync companion routes", () => {
 
     it("rejects ambiguous active Junction connections without source projection", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([
+      mocks.listMemberConnectionStatuses.mockResolvedValue([
         { id: "dsc_1", provider: "junction", status: "active" },
         { id: "dsc_2", provider: "junction", status: "active" },
       ]);
@@ -2163,9 +2264,7 @@ describe("device sync companion routes", () => {
 
     it("rejects uploads when Apple Health has no active runtime lane", async () => {
       mockVerifiedHostedSession();
-      mocks.listConnectionsForUser.mockResolvedValue([
-        { id: "dsc_old", provider: "junction", status: "disconnected" },
-      ]);
+      mocks.listMemberConnectionStatuses.mockResolvedValue([]);
 
       const response = await healthMetadataRoute.POST(healthMetadataRequest({
         records: [healthMetadataRecord()],

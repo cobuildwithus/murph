@@ -49,6 +49,7 @@ import {
   type RunnerContainerColdWaitDirectCause,
 } from "../src/runner-container-error-codes.ts";
 import {
+  DEPLOY_LIVE_MODEL_ADMISSION_PROBES,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
 } from "../src/deploy-smoke-live-model.ts";
 import {
@@ -162,29 +163,7 @@ function expectRunnerContainerStartupFailureObservation(input: {
 }
 
 describe("RunnerContainer", () => {
-  it("forwards voice controls directly to an existing container without startup", async () => {
-    const fetchControl = vi.fn(async () => Response.json({ kind: "connected", sdp: "v=0\r\nanswer" }));
-    const h = createContainerDouble({ platformRunning: true, containerFetch: fetchControl });
-    const request = { action: "connect" as const, callId: "call-synthetic", attemptId: "attempt-synthetic",
-      leaseGeneration: "1", userId: "member-synthetic", sdp: "v=0\r\noffer" };
-    expect(await h.container.controlVoice(request)).toEqual({ kind: "connected", sdp: "v=0\r\nanswer" });
-    expect(fetchControl).toHaveBeenCalledWith("http://container/internal/voice-control", expect.objectContaining({
-      method: "POST", body: JSON.stringify(request),
-    }));
-    expect(h.start).not.toHaveBeenCalled();
-    expect(h.startAndWaitForPorts).not.toHaveBeenCalled();
-  });
 
-  it("never starts a stopped container for a voice command", async () => {
-    const h = createContainerDouble({ platformRunning: false });
-    expect(await h.container.controlVoice({
-      action: "close", callId: "call-synthetic", attemptId: "attempt-synthetic",
-      leaseGeneration: "1", userId: "member-synthetic",
-    })).toEqual({ kind: "unavailable" });
-    expect(h.containerFetch).not.toHaveBeenCalled();
-    expect(h.start).not.toHaveBeenCalled();
-    expect(h.startAndWaitForPorts).not.toHaveBeenCalled();
-  });
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(runtimeOwnerClient, "commandHostedRuntimeOwner").mockResolvedValue({ cutover: "postgres", status: "updated", owner: null });
@@ -210,8 +189,8 @@ describe("RunnerContainer", () => {
       env: {
         HOSTED_AI_USAGE_REPORTING_SECRET: "fixture-usage-reporting-secret",
         HOSTED_LOG_FINGERPRINT_SECRET: "fixture-log-fingerprint-secret",
-        HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-          "fixture-provider-egress-signing-secret",
+        HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET:
+          "fixture-private-media-capability-secret",
       },
     });
 
@@ -219,7 +198,7 @@ describe("RunnerContainer", () => {
     expect(container.envVars).not.toHaveProperty("HOSTED_LOG_FINGERPRINT_SECRET");
     expect(container.envVars).not.toHaveProperty("HOSTED_AI_USAGE_REPORTING_SECRET");
     expect(container.envVars).not.toHaveProperty(
-      "HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET",
+      "HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET",
     );
   });
 
@@ -259,18 +238,12 @@ describe("RunnerContainer", () => {
       });
 
     const firstResponse = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
     const secondResponse = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_second"),
-      },
+      job: createRunnerInvocationJob("evt_second"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -334,10 +307,7 @@ describe("RunnerContainer", () => {
       });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_recycle_v1_runtime"),
-      },
+      job: createRunnerInvocationJob("evt_recycle_v1_runtime"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -359,10 +329,7 @@ describe("RunnerContainer", () => {
 
     for (let index = 1; index <= 101; index += 1) {
       await expect(container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest(`evt_no_success_recycle_${index}`),
-        },
+        job: createRunnerInvocationJob(`evt_no_success_recycle_${index}`),
         timeoutMs: 60_000,
         userId: "member_123",
       })).resolves.toEqual(createRunnerResult());
@@ -402,10 +369,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       orchestration: {
         freshStartInvocationAcceptedAtEpochMs: 1_777_000_000_090,
         replacedStaleFence: true,
@@ -518,10 +482,7 @@ describe("RunnerContainer", () => {
     });
     await activeRequestStarted.promise;
     const queuedInvocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_queued_during_active_wake"),
-      },
+      job: createRunnerInvocationJob("evt_queued_during_active_wake"),
       timeoutMs: 30_000,
       userId: "member_123",
     });
@@ -601,10 +562,7 @@ describe("RunnerContainer", () => {
     });
     await wakeRequestStarted.promise;
     const queuedInvocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_queued_during_wake_request"),
-      },
+      job: createRunnerInvocationJob("evt_queued_during_wake_request"),
       timeoutMs: 30_000,
       userId: "member_123",
     });
@@ -987,10 +945,7 @@ describe("RunnerContainer", () => {
       );
     });
     const queuedInvocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_successor_after_rejected_wake"),
-      },
+      job: createRunnerInvocationJob("evt_successor_after_rejected_wake"),
       timeoutMs: 30_000,
       userId: "member_123",
     });
@@ -1546,10 +1501,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_active_op_platform_stopped"),
-      },
+      job: createRunnerInvocationJob("evt_active_op_platform_stopped"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -1604,29 +1556,84 @@ describe("RunnerContainer", () => {
     });
   });
 
-  it("treats a legacy identity-blind rejected wake as no active child when health reports idle", async () => {
+  it.each([
+    {
+      name: "idle health proves no active child",
+      accepted: "0",
+      health: () => Response.json({ ...createRunnerHealthResult(), activeJobCount: 0 }),
+      healthCalls: 1,
+      expected: { kind: "not-wakeable", reason: "no-active-child" },
+    },
+    {
+      name: "missing accepted header prevents the legacy health fallback",
+      accepted: undefined,
+      health: () => Response.json({ ...createRunnerHealthResult(), activeJobCount: 0 }),
+      healthCalls: 0,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+    {
+      name: "active count stays authoritative without warmth metadata",
+      accepted: "0",
+      health: () => Response.json({
+        activeJobCount: 1,
+        hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
+        ok: true,
+      }),
+      healthCalls: 1,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+    {
+      name: "unavailable health leaves rejection unconfirmed",
+      accepted: "0",
+      health: () => { throw new Error("health probe unavailable"); },
+      healthCalls: 1,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+    {
+      name: "missing active count leaves rejection unconfirmed",
+      accepted: "0",
+      health: () => Response.json({
+        conversationActivityReceivedAtEpochMs: null,
+        hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
+        ok: true,
+      }),
+      healthCalls: 1,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+    {
+      name: "malformed health leaves rejection unconfirmed",
+      accepted: "0",
+      health: () => new Response("not-json", {
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      }),
+      healthCalls: 1,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+    {
+      name: "nonnumeric active count leaves rejection unconfirmed",
+      accepted: "0",
+      health: () => Response.json({ ...createRunnerHealthResult(), activeJobCount: "0" }),
+      healthCalls: 1,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+    {
+      name: "negative active count leaves rejection unconfirmed",
+      accepted: "0",
+      health: () => Response.json({ ...createRunnerHealthResult(), activeJobCount: -1 }),
+      healthCalls: 1,
+      expected: { kind: "unknown", reason: "active-child-rejected" },
+    },
+  ])("classifies a pointerless legacy wake: $name", async ({ accepted, health, healthCalls, expected }) => {
+    const readHealth = vi.fn(health);
     const { container } = createContainerDouble({
       containerFetch: vi.fn(async (url: string) => {
         if (url.endsWith("/internal/runtime-wake")) {
           return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
+            headers: accepted === undefined ? {} : { "x-runtime-wake-accepted": accepted },
             status: 204,
           });
         }
-        if (url.endsWith("/health")) {
-          return new Response(JSON.stringify({
-            ...createRunnerHealthResult(),
-            activeJobCount: 0,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
+        if (url.endsWith("/health")) return readHealth();
         throw new Error(`Unexpected runner request URL: ${url}`);
       }),
     });
@@ -1635,260 +1642,8 @@ describe("RunnerContainer", () => {
       attemptId: "attempt_lost_pointer",
       leaseGeneration: "12",
       userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "not-wakeable",
-      reason: "no-active-child",
-    });
-  });
-
-  it("does not use the legacy health fallback when the wake response omits the accepted header", async () => {
-    let healthCallCount = 0;
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          healthCallCount += 1;
-          return new Response(JSON.stringify({
-            ...createRunnerHealthResult(),
-            activeJobCount: 0,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
-    expect(healthCallCount).toBe(0);
-  });
-
-  it("keeps legacy active-count liveness authoritative when warmth metadata is absent", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          return new Response(JSON.stringify({
-            activeJobCount: 1,
-            hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
-            ok: true,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
-  });
-
-  it("keeps a legacy identity-blind rejected wake unconfirmed when health is unavailable", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          throw new Error("health probe unavailable");
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
-  });
-
-  it("keeps a legacy identity-blind rejected wake unconfirmed when health omits active job count", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          return new Response(JSON.stringify({
-            conversationActivityReceivedAtEpochMs: null,
-            hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
-            ok: true,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
-  });
-
-  it("keeps a legacy identity-blind rejected wake unconfirmed when health is malformed", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          return new Response("not-json", {
-            headers: {
-              "content-type": "text/plain; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
-  });
-
-  it("keeps a legacy identity-blind rejected wake unconfirmed when health reports a nonnumeric active job count", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          return new Response(JSON.stringify({
-            ...createRunnerHealthResult(),
-            activeJobCount: "0",
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
-  });
-
-  it("keeps a legacy identity-blind rejected wake unconfirmed when health reports a negative active job count", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (url.endsWith("/internal/runtime-wake")) {
-          return new Response(null, {
-            headers: {
-              "x-runtime-wake-accepted": "0",
-            },
-            status: 204,
-          });
-        }
-        if (url.endsWith("/health")) {
-          return new Response(JSON.stringify({
-            ...createRunnerHealthResult(),
-            activeJobCount: -1,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
-        }
-
-        throw new Error(`Unexpected runner request URL: ${url}`);
-      }),
-    });
-
-    await expect(container.wakeRuntime({
-      attemptId: "attempt_lost_pointer",
-      leaseGeneration: "12",
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      kind: "unknown",
-      reason: "active-child-rejected",
-    });
+    })).resolves.toMatchObject(expected);
+    expect(readHealth).toHaveBeenCalledTimes(healthCalls);
   });
 
   it("ensureProcessing wakes the exact active child without starting a replacement", async () => {
@@ -1920,10 +1675,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -2023,10 +1775,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -2089,10 +1838,7 @@ describe("RunnerContainer", () => {
         userId: "member_123",
       },
       invoke: {
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_replacement"),
-        },
+        job: createRunnerInvocationJob("evt_replacement"),
         timeoutMs: 60_000,
         userId: "member_123",
       },
@@ -2134,10 +1880,7 @@ describe("RunnerContainer", () => {
 
     await expect(container.ensureProcessing({
       invoke: {
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_shutdown_replacement_required"),
-        },
+        job: createRunnerInvocationJob("evt_shutdown_replacement_required"),
         timeoutMs: 60_000,
         userId: "member_123",
       },
@@ -2166,29 +1909,6 @@ describe("RunnerContainer", () => {
       kind: "ready",
       preparesSupervisedLaunch: true,
     });
-    if (result.kind !== "ready" || !result.coldStartTiming) {
-      throw new Error("Expected cold readiness timing.");
-    }
-    const timing = result.coldStartTiming;
-    expect(timing.processStartedAtEpochMs).toEqual(expect.any(Number));
-    expect(timing.serverListeningAtEpochMs).toEqual(expect.any(Number));
-    expect(timing.onStartAtEpochMs).toEqual(expect.any(Number));
-    expect(timing.readinessRequestedAtEpochMs)
-      .toBeLessThanOrEqual(timing.lifecycleLockAcquiredAtEpochMs);
-    expect(timing.lifecycleLockAcquiredAtEpochMs)
-      .toBeLessThanOrEqual(timing.stateReadFinishedAtEpochMs);
-    expect(timing.stateReadFinishedAtEpochMs)
-      .toBeLessThanOrEqual(timing.startIssuedAtEpochMs);
-    expect(timing.startIssuedAtEpochMs)
-      .toBeLessThanOrEqual(timing.onStartAtEpochMs ?? Number.POSITIVE_INFINITY);
-    expect(timing.onStartAtEpochMs ?? Number.NEGATIVE_INFINITY)
-      .toBeLessThanOrEqual(timing.portsReadyAtEpochMs);
-    expect(timing.portsReadyAtEpochMs)
-      .toBeLessThanOrEqual(timing.healthCheckStartedAtEpochMs);
-    expect(timing.healthCheckStartedAtEpochMs)
-      .toBeLessThanOrEqual(timing.healthCheckFinishedAtEpochMs);
-    expect(timing.healthCheckFinishedAtEpochMs)
-      .toBeLessThanOrEqual(timing.readyObservedAtEpochMs);
 
     expect(startAndWaitForPorts).toHaveBeenCalledOnce();
     expect(startAndWaitForPorts.mock.calls[0]?.[0]?.cancellationOptions)
@@ -2532,41 +2252,6 @@ describe("RunnerContainer", () => {
     expect(healthChecks).toBe(1);
     expect(startAndWaitForPorts).toHaveBeenCalledTimes(1);
     expect(Reflect.get(container, "currentContainerStart")).not.toBeNull();
-  });
-
-  it("keeps cold readiness compatible with health responses that omit startup timestamps", async () => {
-    const { container } = createContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
-        if (!url.endsWith("/health")) {
-          throw new Error(`Unexpected runner request URL: ${url}`);
-        }
-        return new Response(JSON.stringify({
-          activeJobCount: 0,
-          hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
-          ok: true,
-        }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
-      }),
-    });
-
-    const result = await container.ensureReadyForProcessing({
-      timeoutMs: 7_500,
-      userId: "member_123",
-    });
-
-    expect(result).toMatchObject({
-      action: "started",
-      kind: "ready",
-    });
-    if (result.kind !== "ready" || !result.coldStartTiming) {
-      throw new Error("Expected cold readiness timing.");
-    }
-    expect(result.coldStartTiming).not.toHaveProperty("processStartedAtEpochMs");
-    expect(result.coldStartTiming).not.toHaveProperty("serverListeningAtEpochMs");
   });
 
   it("classifies lifecycle and state-read failures with bounded privacy-safe details", async () => {
@@ -4054,44 +3739,92 @@ describe("RunnerContainer", () => {
     }
   });
 
-  it("reuses immediate startup readiness proof for the following workspace invocation", async () => {
-    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble();
+  it.each([1, 2])(
+    "reuses startup proof after %i readiness checks, then consumes it on invocation",
+    async (readinessChecks) => {
+      const { container, containerFetch, startAndWaitForPorts } = createContainerDouble();
+      await expect(container.ensureReadyForProcessing({
+        timeoutMs: 7_500,
+        userId: "member_123",
+      })).resolves.toMatchObject({ action: "started", kind: "ready" });
+
+      for (let check = 1; check < readinessChecks; check += 1) {
+        await expect(container.ensureReadyForProcessing({
+          timeoutMs: 7_500,
+          userId: "member_123",
+        })).resolves.toEqual({
+          action: "already_warm",
+          kind: "ready",
+          preparesSupervisedLaunch: true,
+        });
+      }
+      await expect(container.invoke({
+        job: createRunnerInvocationJob("evt_after_startup_confirm"),
+        timeoutMs: 60_000,
+        userId: "member_123",
+      })).resolves.toEqual(createRunnerResult());
+
+      expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/health")))
+        .toHaveLength(1);
+      expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/internal/workspace-invocation")))
+        .toHaveLength(1);
+      expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+      expect(startAndWaitForPorts.mock.calls[0]?.[0]?.cancellationOptions)
+        .toMatchObject({ portProbeTimeoutMS: 1_500 });
+      expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          component: "container",
+          details: expect.objectContaining({ readinessProofReused: true }),
+          message: "Hosted execution container is ready.",
+          phase: "container.ready",
+        }),
+      );
+
+      await expect(container.ensureReadyForProcessing({
+        timeoutMs: 7_500,
+        userId: "member_123",
+      })).resolves.toEqual({
+        action: "already_warm",
+        kind: "ready",
+        preparesSupervisedLaunch: true,
+      });
+      expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/health")))
+        .toHaveLength(2);
+      expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("reuses readiness proof across ensureReadyForProcessing and invoke when the container reports healthy", async () => {
+    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "healthy",
+    });
 
     await expect(container.ensureReadyForProcessing({
       timeoutMs: 7_500,
       userId: "member_123",
-    })).resolves.toMatchObject({
-      action: "started",
+    })).resolves.toEqual({
+      action: "already_warm",
       kind: "ready",
+      preparesSupervisedLaunch: true,
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_startup_confirm"),
-      },
+      job: createRunnerInvocationJob("evt_after_healthy_confirm"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
 
-    const healthCalls = containerFetch.mock.calls.filter(([url]) =>
-      String(url).endsWith("/health")
-    );
-    const executeCalls = containerFetch.mock.calls.filter(([url]) =>
-      String(url).endsWith("/internal/workspace-invocation")
-    );
-    expect(healthCalls).toHaveLength(1);
-    expect(executeCalls).toHaveLength(1);
-    expect(startAndWaitForPorts).toHaveBeenCalledTimes(1);
-    expect(startAndWaitForPorts.mock.calls[0]?.[0]?.cancellationOptions)
-      .toMatchObject({
-        portProbeTimeoutMS: 1_500,
-      });
+    expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/health")))
+      .toHaveLength(1);
+    expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/internal/workspace-invocation")))
+      .toHaveLength(1);
+    expect(startAndWaitForPorts).not.toHaveBeenCalled();
     expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
       expect.objectContaining({
         component: "container",
         details: expect.objectContaining({
           readinessProofReused: true,
+          statusBeforeStart: "healthy",
         }),
         message: "Hosted execution container is ready.",
         phase: "container.ready",
@@ -4099,16 +3832,16 @@ describe("RunnerContainer", () => {
     );
   });
 
-  it("keeps reused readiness-only proof available for the following workspace invocation", async () => {
-    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble();
-
-    await expect(container.ensureReadyForProcessing({
-      timeoutMs: 7_500,
-      userId: "member_123",
-    })).resolves.toMatchObject({
-      action: "started",
-      kind: "ready",
+  it("clears healthy readiness proof and runs cold start when platform running becomes false before SDK status updates", async () => {
+    let platformRunning = true;
+    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "healthy",
     });
+    Object.defineProperty((container as unknown as { ctx: { container: { running?: boolean } } }).ctx.container, "running", {
+      configurable: true,
+      get: () => platformRunning,
+    });
+
     await expect(container.ensureReadyForProcessing({
       timeoutMs: 7_500,
       userId: "member_123",
@@ -4118,64 +3851,57 @@ describe("RunnerContainer", () => {
       preparesSupervisedLaunch: true,
     });
 
+    // Simulate process exit before the Containers SDK refreshes cached status.
+    platformRunning = false;
+    startAndWaitForPorts.mockImplementationOnce(async () => {
+      platformRunning = true;
+    });
+
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_reused_readiness_confirm"),
-      },
+      job: createRunnerInvocationJob("evt_after_silent_exit"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
 
-    const healthCalls = containerFetch.mock.calls.filter(([url]) =>
-      String(url).endsWith("/health")
+    expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+    expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/health")))
+      .toHaveLength(2);
+    expect(mocks.emitHostedExecutionStructuredLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        details: expect.objectContaining({ readinessProofReused: true }),
+      }),
     );
-    const executeCalls = containerFetch.mock.calls.filter(([url]) =>
-      String(url).endsWith("/internal/workspace-invocation")
-    );
-    expect(healthCalls).toHaveLength(1);
-    expect(executeCalls).toHaveLength(1);
-    expect(startAndWaitForPorts).toHaveBeenCalledTimes(1);
   });
 
-  it("clears reused readiness proof after a workspace invocation accepts it", async () => {
-    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble();
+  it("keeps the unsettled-destruction guard when SDK status reports stopped while the platform container is still running", async () => {
+    let platformRunning = true;
+    const { container, destroy, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "stopped",
+      platformRunning: true,
+    });
+    Object.defineProperty((container as unknown as { ctx: { container: { running?: boolean } } }).ctx.container, "running", {
+      configurable: true,
+      get: () => platformRunning,
+    });
+    destroy.mockImplementationOnce(async () => {
+      platformRunning = false;
+    });
+    startAndWaitForPorts.mockImplementationOnce(async () => {
+      platformRunning = true;
+    });
+    (container as unknown as { warmShellInvalidatedByUnsettledDestroy: boolean })
+      .warmShellInvalidatedByUnsettledDestroy = true;
 
     await expect(container.ensureReadyForProcessing({
       timeoutMs: 7_500,
       userId: "member_123",
-    })).resolves.toMatchObject({
-      action: "started",
-      kind: "ready",
-    });
+    })).resolves.toMatchObject({ kind: "ready" });
 
-    await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_startup_confirm"),
-      },
-      timeoutMs: 60_000,
-      userId: "member_123",
-    })).resolves.toEqual(createRunnerResult());
-
-    await expect(container.ensureReadyForProcessing({
-      timeoutMs: 7_500,
-      userId: "member_123",
-    })).resolves.toEqual({
-      action: "already_warm",
-      kind: "ready",
-      preparesSupervisedLaunch: true,
-    });
-
-    const healthCalls = containerFetch.mock.calls.filter(([url]) =>
-      String(url).endsWith("/health")
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+    expect(destroy.mock.invocationCallOrder[0]).toBeLessThan(
+      startAndWaitForPorts.mock.invocationCallOrder[0]!,
     );
-    const executeCalls = containerFetch.mock.calls.filter(([url]) =>
-      String(url).endsWith("/internal/workspace-invocation")
-    );
-    expect(healthCalls).toHaveLength(2);
-    expect(executeCalls).toHaveLength(1);
-    expect(startAndWaitForPorts).toHaveBeenCalledTimes(1);
   });
 
   it("does not reuse readiness proof across users", async () => {
@@ -4225,10 +3951,7 @@ describe("RunnerContainer", () => {
 
       nowMs += 5_001;
       await expect(container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_after_stale_startup_confirm"),
-        },
+        job: createRunnerInvocationJob("evt_after_stale_startup_confirm"),
         timeoutMs: 60_000,
         userId: "member_123",
       })).resolves.toEqual(createRunnerResult());
@@ -4277,10 +4000,7 @@ describe("RunnerContainer", () => {
       });
 
       await expect(container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_after_slow_state_read"),
-        },
+        job: createRunnerInvocationJob("evt_after_slow_state_read"),
         timeoutMs: 60_000,
         userId: "member_123",
       })).resolves.toEqual(createRunnerResult());
@@ -4321,10 +4041,7 @@ describe("RunnerContainer", () => {
 
     currentStatus = "stopping";
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_transitional_status"),
-      },
+      job: createRunnerInvocationJob("evt_after_transitional_status"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -4356,10 +4073,7 @@ describe("RunnerContainer", () => {
     );
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_lifecycle_error"),
-      },
+      job: createRunnerInvocationJob("evt_after_lifecycle_error"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -4508,10 +4222,7 @@ describe("RunnerContainer", () => {
     container.onStop({ exitCode: 0, reason: "exit" });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_container_stop"),
-      },
+      job: createRunnerInvocationJob("evt_after_container_stop"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -4541,10 +4252,7 @@ describe("RunnerContainer", () => {
 
     await expect(container.ensureProcessing({
       invoke: {
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_replacement"),
-        },
+        job: createRunnerInvocationJob("evt_replacement"),
         timeoutMs: 60_000,
         userId: "member_other",
       },
@@ -4589,10 +4297,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -4651,10 +4356,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -4710,10 +4412,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -4806,10 +4505,7 @@ describe("RunnerContainer", () => {
       });
 
       const invocation = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest(),
-        },
+        job: createRunnerInvocationJob(),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -4996,12 +4692,18 @@ describe("RunnerContainer", () => {
     });
   });
 
-  it("can extend deploy smoke to run a live model turn probe behind the egress fence", async () => {
+  it.each(["serving", "full", "same", "changed", "unavailable"])("uses a separate single-use provider grant for each required probe (%s)", async scenario => {
+    const webModelAdmission = scenario !== "serving";
+    const measure = !["serving", "full"].includes(scenario);
+    const probes = scenario === "same" ? [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" as const }]
+      : webModelAdmission ? DEPLOY_LIVE_MODEL_ADMISSION_PROBES : [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: undefined }];
+    const expectedModels = probes.map(probe => probe.model);
+    const probedModels: string[] = [];
     let fenceActiveDuringTurn: boolean | null = null;
     let secondFenceReadDuringTurn: { active: boolean; model?: string } | null = null;
     let containerRef: DeploySmokeRunnerContainer | null = null;
     const { container, containerFetch } = createDeploySmokeContainerDouble({
-      containerFetch: vi.fn(async (url: string) => {
+      containerFetch: vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith("/health")) {
           return new Response(JSON.stringify({
             hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
@@ -5028,17 +4730,27 @@ describe("RunnerContainer", () => {
         }
 
         expect(url).toBe("http://container/internal/deploy-live-model-turn-smoke");
+        if (new Headers(init?.headers).get("x-murph-smoke-contract") === "measure") {
+          expect(await containerRef?.readDeploySmokeLiveModelTurnFence()).toEqual({ active: false });
+          return Response.json(scenario === "unavailable" ? {} : { digest: "a".repeat(64) });
+        }
+        const model = new Headers(init?.headers).get("x-murph-smoke-model");
+        expect(model).toBe(expectedModels[probedModels.length]);
+        const serviceTier = probes[probedModels.length]?.serviceTier;
+        expect(new Headers(init?.headers).get("x-murph-smoke-service-tier")).toBe(serviceTier ?? null);
+        probedModels.push(model!);
         const firstFenceRead = await containerRef?.readDeploySmokeLiveModelTurnFence();
         fenceActiveDuringTurn = firstFenceRead?.active ?? null;
         expect(firstFenceRead).toEqual({
           active: true,
-          model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+          model,
+          ...(serviceTier ? { serviceTier } : {}),
         });
         secondFenceReadDuringTurn = await containerRef?.readDeploySmokeLiveModelTurnFence() ?? null;
         return new Response(JSON.stringify({
           liveModelTurn: {
             durationMs: 1_234,
-            model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+            model,
             stdoutBytes: 2_048,
           },
           ok: true,
@@ -5059,18 +4771,13 @@ describe("RunnerContainer", () => {
       active: false,
     });
 
-    const result = await container.smokeHealth({
-      liveModelTurn: {
-        model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-      },
-    });
-
-    expect(result.liveModelTurn).toEqual({
-      durationMs: 1_234,
-      egressGrantConsumed: true,
-      model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-      stdoutBytes: 2_048,
-    });
+    const result = await container.smokeHealth(webModelAdmission
+      ? { liveModelTurn: { webModelAdmission: true, measure, previousDigest: (scenario === "same" ? "a" : "b").repeat(64) } }
+      : { liveModelTurn: { model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL } });
+    expect(probedModels).toEqual(expectedModels);
+    expect(webModelAdmission ? result.webModelTurns : [result.liveModelTurn]).toEqual(
+      probes.map(({ model, serviceTier }) => ({ durationMs: 1_234, egressGrantConsumed: true, model, ...(serviceTier ? { serviceTier } : {}), stdoutBytes: 2_048 })),
+    );
     expect(result.codexShell).toEqual(createCodexShellSmokeResult());
     expect(fenceActiveDuringTurn).toBe(true);
     expect(secondFenceReadDuringTurn).toEqual({
@@ -5079,7 +4786,7 @@ describe("RunnerContainer", () => {
     await expect(container.readDeploySmokeLiveModelTurnFence()).resolves.toEqual({
       active: false,
     });
-    expect(containerFetch).toHaveBeenCalledTimes(3);
+    expect(containerFetch).toHaveBeenCalledTimes(2 + expectedModels.length + Number(measure));
     const smokeCall = containerFetch.mock.calls.find(([url]) =>
       String(url).endsWith("/internal/deploy-live-model-turn-smoke")
     );
@@ -5137,14 +4844,17 @@ describe("RunnerContainer", () => {
       },
     });
 
-    const error = await container.smokeHealth({
+    // A failed turn is reported in the result so the deploy smoke can tell it
+    // from a container that never started.
+    const result = await container.smokeHealth({
       liveModelTurn: {
         model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
       },
-    }).catch((caught: unknown) => caught);
+    });
 
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
+    expect(result.ok).toBe(false);
+    expect(result.liveModelTurn).toBeUndefined();
+    expect(result.liveModelTurnFailure).toBe(
       "Hosted runner container live model turn smoke did not consume the Worker egress grant.",
     );
     await expect(container.readDeploySmokeLiveModelTurnFence()).resolves.toEqual({
@@ -5216,14 +4926,17 @@ describe("RunnerContainer", () => {
       },
     });
 
-    const error = await container.smokeHealth({
+    // A failed turn is reported in the result so the deploy smoke can tell it
+    // from a container that never started.
+    const result = await container.smokeHealth({
       liveModelTurn: {
         model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
       },
-    }).catch((caught: unknown) => caught);
+    });
 
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
+    expect(result.ok).toBe(false);
+    expect(result.liveModelTurn).toBeUndefined();
+    expect(result.liveModelTurnFailure).toBe(
       "Hosted runner container live model turn smoke failed with HTTP 500. "
         + "Hosted live model turn smoke codex exec exited with 1. stdoutBytes=0 stderrExcerpt=\"insufficient_quota\"",
     );
@@ -5236,14 +4949,17 @@ describe("RunnerContainer", () => {
   it("fails the live model turn smoke before contacting the container when OPENAI_API_KEY is missing", async () => {
     const { container, containerFetch } = createDeploySmokeContainerDouble();
 
-    const error = await container.smokeHealth({
+    // A failed turn is reported in the result so the deploy smoke can tell it
+    // from a container that never started.
+    const result = await container.smokeHealth({
       liveModelTurn: {
         model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
       },
-    }).catch((caught: unknown) => caught);
+    });
 
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
+    expect(result.ok).toBe(false);
+    expect(result.liveModelTurn).toBeUndefined();
+    expect(result.liveModelTurnFailure).toBe(
       "Hosted runner live model turn smoke requires the OPENAI_API_KEY Worker secret.",
     );
     expect(containerFetch.mock.calls.some(([url]) =>
@@ -5598,10 +5314,7 @@ describe("RunnerContainer", () => {
     });
 
     await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_local_proxy_upstream"),
-      },
+      job: createRunnerInvocationJob("evt_local_proxy_upstream"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -5620,10 +5333,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_local_bridge_forwarding"),
-      },
+      job: createRunnerInvocationJob("evt_local_bridge_forwarding"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -5669,10 +5379,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_active_proxy_token"),
-      },
+      job: createRunnerInvocationJob("evt_active_proxy_token"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -5691,10 +5398,7 @@ describe("RunnerContainer", () => {
     try {
       vi.setSystemTime(new Date("2026-05-06T00:00:00.000Z"));
       await container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest(),
-        },
+        job: createRunnerInvocationJob(),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -5736,10 +5440,7 @@ describe("RunnerContainer", () => {
       );
 
       await container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_after_alarm"),
-        },
+        job: createRunnerInvocationJob("evt_after_alarm"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -6165,10 +5866,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_container_stop_during_work"),
-      },
+      job: createRunnerInvocationJob("evt_container_stop_during_work"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -6253,10 +5951,7 @@ describe("RunnerContainer", () => {
 
       vi.setSystemTime(new Date("2026-06-04T03:56:40.000Z"));
       await container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_recent_activity"),
-        },
+        job: createRunnerInvocationJob("evt_recent_activity"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -6331,6 +6026,122 @@ describe("RunnerContainer", () => {
     }
   });
 
+  it.each([
+    ["before", "activity-expired"], ["after", "activity-expired"],
+    ["before", "invoke-completed"], ["after", "invoke-completed"],
+  ] as const)(
+    "logs idle SIGKILL at info when onStop arrives %s %s destruction settles",
+    async (timing, trigger) => {
+      const { container, destroy } = createContainerDouble({ initialStatus: "running" });
+      container.onStart();
+      const request = createRunnerRequest("evt_idle_cleanup_logging");
+      if (trigger === "invoke-completed") {
+        await container.invoke({ job: { kind: "workspace-invocation", request }, userId: request.userId });
+      }
+      if (timing === "before") {
+        destroy.mockImplementation(async () => {
+          container.onStop({ exitCode: 137, reason: "exit" });
+        });
+      }
+
+      if (trigger === "activity-expired") await container.onActivityExpired();
+      else await container.onRuntimeCompletionRecorded({
+        attemptId: request.attemptId, leaseGeneration: request.leaseGeneration, userId: request.userId,
+      });
+      expect(destroy).toHaveBeenCalledOnce();
+      if (timing === "after") container.onStop({ exitCode: 137, reason: "exit" });
+
+      expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: expect.objectContaining({
+            activeWorkspaceInvocationPresent: false,
+            destroyRequestPresent: true,
+            destroyRequestReason: trigger,
+            exitCode: 137,
+            stopAppliedToCurrentGeneration: timing === "before",
+            stopClassification: "requested-nonzero-stop",
+          }),
+          level: "info",
+          message: "Hosted execution container lifecycle hook reported stop.",
+          phase: "container.ready",
+        }),
+      );
+
+      // A consumed diagnostic receipt must not suppress another unrequested stop.
+      mocks.emitHostedExecutionStructuredLog.mockClear();
+      container.onStop({ exitCode: 137, reason: "exit" });
+      expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
+        expect.objectContaining({ level: "warn" }),
+      );
+    },
+  );
+
+  it.each(["different-exit", "explicit-destroy", "replacement-start", "unrequested"] as const)(
+    "keeps %s stop warnings after idle cleanup",
+    async (scenario) => {
+      const { container } = createContainerDouble({ initialStatus: "running" });
+      container.onStart();
+      if (scenario === "explicit-destroy") await container.destroyInstance();
+      else if (scenario !== "unrequested") await container.onActivityExpired();
+      if (scenario === "replacement-start") container.onStart();
+      mocks.emitHostedExecutionStructuredLog.mockClear();
+
+      container.onStop({ exitCode: scenario === "different-exit" ? 1 : 137, reason: "exit" });
+
+      expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: expect.objectContaining({
+            destroyRequestReason: scenario === "explicit-destroy"
+              ? "destroy-instance"
+              : scenario === "different-exit" ? "activity-expired" : null,
+          }),
+          level: "warn",
+          message: "Hosted execution container lifecycle hook reported non-zero stop.",
+          phase: "failed",
+        }),
+      );
+    },
+  );
+
+  it("defers idle cleanup without a warning when container health still reports active workspace work", async () => {
+    const request = createRunnerRequest("evt_idle_cleanup_active_health");
+    const containerFetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({
+          ...createRunnerHealthResult(),
+          activeJobCount: 1,
+        }), {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify(createRunnerResult()), {
+        headers: { "content-type": "application/json" },
+        status: 200,
+      });
+    });
+    const { container, destroy } = createContainerDouble({
+      containerFetch,
+      initialStatus: "running",
+    });
+    await container.invoke({ job: { kind: "workspace-invocation", request }, userId: request.userId });
+    mocks.emitHostedExecutionStructuredLog.mockClear();
+
+    await container.onRuntimeCompletionRecorded({
+      attemptId: request.attemptId,
+      leaseGeneration: request.leaseGeneration,
+      userId: request.userId,
+    });
+
+    expect(destroy).not.toHaveBeenCalled();
+    expect(mocks.emitHostedExecutionStructuredLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "warn",
+        message: "Hosted execution container could not verify runtime ownership during idle cleanup.",
+      }),
+    );
+  });
+
   it("logs container lifecycle errors without aborting active workspace invocations", async () => {
     let markRunnerRequestStarted!: () => void;
     const runnerRequestStarted = new Promise<void>((resolve) => {
@@ -6358,10 +6169,7 @@ describe("RunnerContainer", () => {
     });
 
     const invocation = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_container_error_during_work"),
-      },
+      job: createRunnerInvocationJob("evt_container_error_during_work"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -6429,10 +6237,7 @@ describe("RunnerContainer", () => {
       });
 
       const invocation = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_container_status_stop_during_work"),
-        },
+        job: createRunnerInvocationJob("evt_container_status_stop_during_work"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -6497,10 +6302,7 @@ describe("RunnerContainer", () => {
       });
 
       const invocation = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_container_status_stop_response_race"),
-        },
+        job: createRunnerInvocationJob("evt_container_status_stop_response_race"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -6567,10 +6369,7 @@ describe("RunnerContainer", () => {
       });
 
       const invocation = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_container_missing_during_work"),
-        },
+        job: createRunnerInvocationJob("evt_container_missing_during_work"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -6595,10 +6394,7 @@ describe("RunnerContainer", () => {
     });
 
     await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest(),
-      },
+      job: createRunnerInvocationJob(),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -6637,10 +6433,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_reuse_running_shell"),
-      },
+      job: createRunnerInvocationJob("evt_reuse_running_shell"),
       timeoutMs: 30_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -6674,10 +6467,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(rehydrated.container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_reuse_surviving_warm_shell"),
-      },
+      job: createRunnerInvocationJob("evt_reuse_surviving_warm_shell"),
       timeoutMs: 30_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -6727,10 +6517,7 @@ describe("RunnerContainer", () => {
     });
 
     const invokeResultPromise = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_destroy_during_cold_start"),
-      },
+      job: createRunnerInvocationJob("evt_destroy_during_cold_start"),
       timeoutMs: 30_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -6772,10 +6559,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_cold_health_failure"),
-      },
+      job: createRunnerInvocationJob("evt_cold_health_failure"),
       timeoutMs: 30_000,
       userId: "member_123",
     })).rejects.toThrow("Hosted runner container health check returned HTTP 503.");
@@ -6933,10 +6717,7 @@ describe("RunnerContainer", () => {
       "evt_second_queued_behind_preempted_warm_shell",
     ].map((eventId) =>
       container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest(eventId),
-        },
+        job: createRunnerInvocationJob(eventId),
         timeoutMs: 30_000,
         userId: "member_123",
       }).catch((error: unknown) => error)
@@ -6970,10 +6751,7 @@ describe("RunnerContainer", () => {
     await expect(abortResult).resolves.toBe("accepted");
 
     const replacementResult = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_immediate_foreground_replacement"),
-      },
+      job: createRunnerInvocationJob("evt_immediate_foreground_replacement"),
       timeoutMs: 30_000,
       userId: "member_123",
     });
@@ -7100,10 +6878,7 @@ describe("RunnerContainer", () => {
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
     const canceledSuccessor = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_registered_abort_successor"),
-      },
+      job: createRunnerInvocationJob("evt_registered_abort_successor"),
       timeoutMs: 30_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -7136,10 +6911,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_registered_abort"),
-      },
+      job: createRunnerInvocationJob("evt_after_registered_abort"),
       timeoutMs: 30_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -7593,10 +7365,7 @@ describe("RunnerContainer", () => {
 
     await expect(container.destroyInstance()).resolves.toBeUndefined();
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_after_transport_uncertain_destroy"),
-      },
+      job: createRunnerInvocationJob("evt_after_transport_uncertain_destroy"),
       timeoutMs: 30_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -7742,10 +7511,7 @@ describe("RunnerContainer", () => {
     await expect(container.destroyInstance()).resolves.toBeUndefined();
 
     const replacement = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_replacement_after_delayed_abort"),
-      },
+      job: createRunnerInvocationJob("evt_replacement_after_delayed_abort"),
       timeoutMs: 30_000,
       userId: "member_123",
     });
@@ -8953,10 +8719,7 @@ describe("RunnerContainer", () => {
         },
       });
       await container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_restart_after_failed_health"),
-        },
+        job: createRunnerInvocationJob("evt_restart_after_failed_health"),
         timeoutMs: 5_000,
         userId: "member_123",
       });
@@ -9023,10 +8786,7 @@ describe("RunnerContainer", () => {
       });
 
       const invokePromise = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_wait_for_destroy_settle"),
-        },
+        job: createRunnerInvocationJob("evt_wait_for_destroy_settle"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -9089,19 +8849,13 @@ describe("RunnerContainer", () => {
       preparesSupervisedLaunch: true,
     });
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_establish_ready_warm_health"),
-      },
+      job: createRunnerInvocationJob("evt_establish_ready_warm_health"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_non_json_warm_health"),
-      },
+      job: createRunnerInvocationJob("evt_non_json_warm_health"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -9161,10 +8915,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_restart_after_poisoned_health"),
-      },
+      job: createRunnerInvocationJob("evt_restart_after_poisoned_health"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -9215,10 +8966,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_restart_after_stale_bundle"),
-      },
+      job: createRunnerInvocationJob("evt_restart_after_stale_bundle"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).resolves.toEqual(createRunnerResult());
@@ -9233,10 +8981,7 @@ describe("RunnerContainer", () => {
     const { container, startAndWaitForPorts } = createContainerDouble();
 
     const response = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_short_budget"),
-      },
+      job: createRunnerInvocationJob("evt_short_budget"),
       timeoutMs: 1_000,
       userId: "member_123",
     });
@@ -9259,10 +9004,7 @@ describe("RunnerContainer", () => {
     const { container } = createContainerDouble();
 
     await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_workspace_ready"),
-      },
+      job: createRunnerInvocationJob("evt_workspace_ready"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -9328,20 +9070,14 @@ describe("RunnerContainer", () => {
     });
 
     const activeInvoke = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_active_destroyed"),
-      },
+      job: createRunnerInvocationJob("evt_active_destroyed"),
       timeoutMs: 60_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
     await firstWorkspaceFetchStarted.promise;
 
     const queuedInvoke = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_queued_before_destroy"),
-      },
+      job: createRunnerInvocationJob("evt_queued_before_destroy"),
       timeoutMs: 60_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9354,10 +9090,7 @@ describe("RunnerContainer", () => {
     });
     await expect(destroyResult).resolves.toBeUndefined();
     const postDestroyInvoke = container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_queued_after_destroy"),
-      },
+      job: createRunnerInvocationJob("evt_queued_after_destroy"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -9391,10 +9124,7 @@ describe("RunnerContainer", () => {
     });
 
     const thrown = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_config_error"),
-      },
+      job: createRunnerInvocationJob("evt_config_error"),
       timeoutMs: 10_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9425,10 +9155,7 @@ describe("RunnerContainer", () => {
     });
 
     const thrown = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_invalid_request_diagnostics"),
-      },
+      job: createRunnerInvocationJob("evt_invalid_request_diagnostics"),
       timeoutMs: 10_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9477,6 +9204,35 @@ describe("RunnerContainer", () => {
     expectRunnerContainerStructuredLogsToOmitInvalidRequestDetails();
   });
 
+  it.each([
+    ["runtime_error", "ContractValidationError"],
+    ["type_error", "TypeError"],
+  ])("preserves validation wire diagnostics for %s", async (code, errorName) => {
+    const { container } = createContainerDouble({
+      containerFetch: vi.fn(async (url: string) => {
+        if (url.endsWith("/health")) {
+          return new Response(JSON.stringify(createRunnerHealthResult()), {
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+            },
+            status: 200,
+          });
+        }
+
+        return Response.json({ code, error: "Invalid request.", errorName }, { status: 400 });
+      }),
+    });
+
+    const thrown = await container.invoke({
+      job: createRunnerInvocationJob("evt_invalid_request_diagnostics"),
+      timeoutMs: 10_000,
+      userId: "member_123",
+    }).catch((error: unknown) => error);
+
+    expect(thrown).toMatchObject({ code, name: errorName, status: 400, statusCode: 400 });
+    expect(deriveHostedExecutionErrorCode(thrown)).toBe("invalid_request");
+  });
+
   it("omits raw body previews from non-json runner failure responses", async () => {
     const hiddenBody = "hidden non-json runner body with provider text and OPENAI_API_KEY=placeholder";
     const { container } = createContainerDouble({
@@ -9502,10 +9258,7 @@ describe("RunnerContainer", () => {
 
     const thrown = await container.ensureProcessing({
       invoke: {
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_non_json_failure"),
-        },
+        job: createRunnerInvocationJob("evt_non_json_failure"),
         timeoutMs: 10_000,
         userId: "member_123",
       },
@@ -9588,10 +9341,7 @@ describe("RunnerContainer", () => {
     });
 
     const thrown = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_runtime_detail"),
-      },
+      job: createRunnerInvocationJob("evt_runtime_detail"),
       timeoutMs: 10_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9658,10 +9408,7 @@ describe("RunnerContainer", () => {
     });
 
     const thrown = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_legacy_child_response_details"),
-      },
+      job: createRunnerInvocationJob("evt_legacy_child_response_details"),
       timeoutMs: 10_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9742,10 +9489,7 @@ describe("RunnerContainer", () => {
     });
 
     const thrown = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_runtime_inner_status"),
-      },
+      job: createRunnerInvocationJob("evt_runtime_inner_status"),
       timeoutMs: 10_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9793,10 +9537,7 @@ describe("RunnerContainer", () => {
     });
 
     const thrown = await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_bundle_validation_diagnostics"),
-      },
+      job: createRunnerInvocationJob("evt_bundle_validation_diagnostics"),
       timeoutMs: 10_000,
       userId: "member_123",
     }).catch((error: unknown) => error);
@@ -9818,10 +9559,7 @@ describe("RunnerContainer", () => {
 
     const response = await container.fetch(new Request("https://runner.internal/internal/workspace-invocation", {
       body: JSON.stringify({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_no_token"),
-        },
+        job: createRunnerInvocationJob("evt_no_token"),
         timeoutMs: 30_000,
         userId: "member_123",
       }),
@@ -10200,10 +9938,7 @@ describe("RunnerContainer", () => {
       await expect(cleanupPromise).resolves.toBeUndefined();
 
       const invokeResult = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_after_unsettled_best_effort_destroy"),
-        },
+        job: createRunnerInvocationJob("evt_after_unsettled_best_effort_destroy"),
         timeoutMs: 60_000,
         userId: "member_123",
       }).catch((error: unknown) => error);
@@ -10317,10 +10052,7 @@ describe("RunnerContainer", () => {
     vi.useFakeTimers();
     try {
       const invokeResultPromise = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_destroy_failure"),
-        },
+        job: createRunnerInvocationJob("evt_destroy_failure"),
         timeoutMs: 30_000,
         userId: "member_123",
       }).catch((error: unknown) => error);
@@ -10394,10 +10126,7 @@ describe("RunnerContainer", () => {
         },
       });
       const invokePromise = container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_after_destroy_race"),
-        },
+        job: createRunnerInvocationJob("evt_after_destroy_race"),
         timeoutMs: 30_000,
         userId: "member_123",
       }).catch((error: unknown) => error);
@@ -10450,10 +10179,7 @@ describe("RunnerContainer", () => {
       Object.assign(container, { renewActivityTimeout });
 
       await container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest("evt_short_maintenance_cadence"),
-        },
+        job: createRunnerInvocationJob("evt_short_maintenance_cadence"),
         timeoutMs: 60_000,
         userId: "member_123",
       });
@@ -10494,6 +10220,9 @@ describe("RunnerContainer", () => {
         ), { headers: { "content-type": "application/json" } })),
       });
       const request = createRunnerRequest("evt_previous_release_completion");
+      destroy.mockImplementation(async () => {
+        container.onStop({ exitCode: 137, reason: "exit" });
+      });
       await container.invoke({ job: { kind: "workspace-invocation", request }, timeoutMs: 30_000, userId: request.userId });
       expect(destroy).not.toHaveBeenCalled();
       await container.onRuntimeCompletionRecorded({ attemptId: "attempt_unrelated", leaseGeneration: request.leaseGeneration, userId: request.userId });
@@ -10501,6 +10230,17 @@ describe("RunnerContainer", () => {
       await container.onRuntimeCompletionRecorded({ attemptId: request.attemptId, leaseGeneration: request.leaseGeneration, userId: request.userId });
       expect(destroy).toHaveBeenCalledOnce();
       expect(startAndWaitForPorts).not.toHaveBeenCalled();
+      expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(expect.objectContaining({
+        level: "info",
+        phase: "container.ready",
+        message: "Hosted execution container lifecycle hook reported stop.",
+        details: expect.objectContaining({
+          exitCode: 137,
+          destroyRequestReason: "invoke-completed",
+          stopClassification: "requested-nonzero-stop",
+          activeWorkspaceInvocationPresent: false,
+        }),
+      }));
     },
   );
 
@@ -10575,10 +10315,7 @@ describe("RunnerContainer", () => {
     });
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_bad_ready_timeout"),
-      },
+      job: createRunnerInvocationJob("evt_bad_ready_timeout"),
       timeoutMs: 60_000,
       userId: "member_123",
     })).rejects.toThrow("HOSTED_EXECUTION_RUNNER_READY_TIMEOUT_MS must be a positive integer.");
@@ -11037,10 +10774,7 @@ describe("RunnerContainer", () => {
     });
 
     await container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_health_body_consumed"),
-      },
+      job: createRunnerInvocationJob("evt_health_body_consumed"),
       timeoutMs: 60_000,
       userId: "member_123",
     });
@@ -11088,10 +10822,7 @@ describe("RunnerContainer", () => {
       });
 
       await container.invoke({
-        job: {
-          kind: "workspace-invocation",
-          request: createRunnerRequest(`evt_ready_timeout_${expectedTimeoutMs}`),
-        },
+        job: createRunnerInvocationJob(`evt_ready_timeout_${expectedTimeoutMs}`),
         timeoutMs: 120_000,
         userId: "member_123",
       });
@@ -11279,10 +11010,7 @@ describe("RunnerContainer", () => {
     const { container, startAndWaitForPorts } = createContainerDouble();
 
     await expect(container.invoke({
-      job: {
-        kind: "workspace-invocation",
-        request: createRunnerRequest("evt_invoke_mismatch"),
-      },
+      job: createRunnerInvocationJob("evt_invoke_mismatch"),
       timeoutMs: 45_000,
       userId: "member_other",
     })).rejects.toThrow("invoke userId must match workspace job userId");
@@ -11487,6 +11215,66 @@ describe("RunnerContainer", () => {
     expect(getByName).toHaveBeenNthCalledWith(2, "member_789--v-version-123");
     expect(destroyInstance).toHaveBeenCalledTimes(2);
   });
+
+  it("forwards HOSTED_CONTAINER_CPU_PROFILER_ENABLED only when explicitly set to 1", () => {
+    const absent = createContainerDouble({});
+    expect(absent.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const disabled = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "0" },
+    });
+    expect(disabled.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const nonCanonical = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "true" },
+    });
+    expect(nonCanonical.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const enabled = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: " 1 " },
+    });
+    expect(enabled.container.envVars).toEqual({
+      ...EXPECTED_RUNNER_CONTAINER_ENV,
+      HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "1",
+    });
+  });
+
+  it("sends x-murph-warm-codex on readiness health probes for default runs only", async () => {
+    for (const [processingMode, expectWarmHeader] of [
+      [undefined, true],
+      ["default", true],
+      ["system_mailbox", false],
+      ["inbox_media_retention", false],
+    ] as const) {
+      const containerFetch = vi.fn(async () => new Response(JSON.stringify(createRunnerHealthResult()), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      }));
+      const { container } = createContainerDouble({
+        containerFetch,
+        initialStatus: "stopped",
+      });
+
+      const result = await container.ensureReadyForProcessing({
+        ...(processingMode === undefined ? {} : { processingMode }),
+        timeoutMs: 15_000,
+        userId: "member_123",
+      });
+
+      expect(result).toMatchObject({ action: "started", kind: "ready" });
+      expect(containerFetch).toHaveBeenCalledWith(
+        "http://container/health",
+        expectWarmHeader
+          ? expect.objectContaining({
+              headers: { "x-murph-warm-codex": "1" },
+              method: "GET",
+            })
+          : expect.not.objectContaining({
+              headers: expect.anything(),
+            }),
+      );
+    }
+  });
 });
 
 interface CreateContainerDoubleInput {
@@ -11495,7 +11283,7 @@ interface CreateContainerDoubleInput {
   destroy?: ReturnType<typeof vi.fn>;
   env?: Record<string, unknown>;
   getState?: ReturnType<typeof vi.fn>;
-  initialStatus?: "running" | "stopped" | "stopped_with_code";
+  initialStatus?: "healthy" | "running" | "stopped" | "stopped_with_code";
   platformRunning?: boolean;
   start?: ReturnType<typeof vi.fn>;
   storage?: ContainerStorageDouble;
@@ -11758,6 +11546,13 @@ function createRunnerRequest(eventId = "evt_123") {
     leaseGeneration: "11",
     userId: "member_123",
     workspaceVersion: "6",
+  };
+}
+
+function createRunnerInvocationJob(eventId?: string) {
+  return {
+    kind: "workspace-invocation" as const,
+    request: createRunnerRequest(eventId),
   };
 }
 

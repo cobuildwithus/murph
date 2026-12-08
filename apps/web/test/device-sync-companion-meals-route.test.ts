@@ -11,14 +11,18 @@ import { NextRequestAdapter } from "next/dist/server/web/spec-extension/adapters
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 
 vi.mock("server-only", () => ({}));
-const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), authority: vi.fn(), workspace: vi.fn(), control: vi.fn(), decode: vi.fn(), submit: vi.fn(), uploadLinks: vi.fn(), thumbnails: vi.fn() }));
+const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), authority: vi.fn(), workspace: vi.fn(), control: vi.fn(), decode: vi.fn(), submit: vi.fn(), uploadLinks: vi.fn(), thumbnails: vi.fn(), pending: vi.fn() }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ $queryRaw: mocks.uploadLinks }) }));
-vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: mocks.auth }));
-vi.mock("@/src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentTx: mocks.current }));
+vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireHostedMemberAuthFromBearerToken: mocks.auth }));
+vi.mock("@/src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentForRead: mocks.current, assertHostedNativeMemberAuthCurrentTx: mocks.current }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
-vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedWorkspace: mocks.workspace }));
+vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.workspace }));
 vi.mock("@/src/lib/hosted-execution/control", () => ({ readHostedExecutionControlClientIfConfigured: () => ({ createBrowserVaultSession: mocks.control, mealThumbnailDeliveries: mocks.thumbnails }) }));
 vi.mock("@/src/lib/member-actions/submit", () => ({ submitMemberAction: mocks.submit }));
+vi.mock("@/src/lib/member-actions/pending", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/src/lib/member-actions/pending")>()),
+  readPendingMemberActionsBestEffort: mocks.pending,
+}));
 vi.mock("@/src/lib/browser-vault/loader", () => ({ parseBrowserVaultSessionResponse: (value: unknown) => value, decodeReadyBrowserVaultSession: mocks.decode }));
 import { GET } from "../app/api/device-sync/companion/meals/route";
 import { GET as detail, DELETE } from "../app/api/device-sync/companion/meals/[mealId]/route";
@@ -43,6 +47,10 @@ beforeEach(() => {
   mocks.control.mockResolvedValue({ state: "ready" });
   mocks.decode.mockResolvedValue({ client: { replica: { displayName: "Avery", generation: 17, generatedAt: savedAt, meals: projection, entities: [], privateNotes: ["must not leave reader"] } } });
   mocks.submit.mockResolvedValue({ accepted: true, actionId: "2f1c1fdc-c7b0-4d90-b902-8e6295959243" });
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "0", quizAnswers: [], demographics: [], measurements: [],
+    deletedMealIds: [], foodWeeks: [], combines: [], hasSettledDemographics: false,
+  });
 });
 
 it("pages whole days using vault timezone, saved timestamp, and native identity", async () => {
@@ -67,6 +75,39 @@ it.each(["?limit=0", "?limit=32", "?limit=1.5", "?limit=1&limit=2", "?memberId=s
 
 it("returns only the one member-owned meal without images or provenance", async () => {
   expect(await (await detail(request(), context())).json()).toEqual({ timeZone: "Asia/Tokyo", savedAt, meal: { ...meal, photo: null } });
+});
+
+it("overlays pending meal deletions immediately across list, day totals, and detail", async () => {
+  const secondMeal = { ...meal, id: "meal_second", calories: 300, proteinGrams: 25 };
+  const combinedDay = {
+    date: "2026-11-01", calories: 800, proteinGrams: 25, carbsGrams: null, fatGrams: null,
+    mealCount: 2, calorieMealCount: 2, meals: [meal, secondMeal],
+  };
+  mocks.decode.mockResolvedValueOnce({
+    client: { replica: { generation: 17, generatedAt: savedAt, memberActionsThrough: "9", meals: { schemaVersion: 1, timeZone: "Asia/Tokyo", days: [combinedDay] }, entities: [] } },
+  }).mockResolvedValueOnce({
+    client: { replica: { generation: 17, generatedAt: savedAt, memberActionsThrough: "9", meals: { schemaVersion: 1, timeZone: "Asia/Tokyo", days: [combinedDay] }, entities: [] } },
+  });
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "10", quizAnswers: [], demographics: [], measurements: [],
+    deletedMealIds: [meal.id], foodWeeks: [], combines: [], hasSettledDemographics: false,
+  });
+  const listRes = await GET(request());
+  expect(listRes.status).toBe(200);
+  expect(await listRes.json()).toEqual({
+    timeZone: "Asia/Tokyo",
+    savedAt,
+    days: [{
+      date: "2026-11-01", calories: 300, proteinGrams: 25, carbsGrams: null, fatGrams: null,
+      mealCount: 1, calorieMealCount: 1, meals: [{ ...secondMeal, photo: null }],
+    }],
+    nextCursor: null,
+  });
+  expect((await detail(request(), context(meal.id))).status).toBe(404);
+  // A retried removal checks the saved meals, so it is queued again rather than refused.
+  mocks.pending.mockClear();
+  expect((await DELETE(request("", { method: "DELETE" }), context(meal.id))).status).toBe(202);
+  expect(mocks.pending).not.toHaveBeenCalled();
 });
 
 it.each([undefined, null, 0, 6.5])("serves legacy and fiber core replicas through both route presenters: %s", async fiberGrams => {
@@ -118,6 +159,26 @@ it("distinguishes a valid empty snapshot from a missing meals payload or decrypt
   expect((await GET(request())).status).toBe(503);
 });
 
+it("logs which saved-replica stage failed without its private text", async () => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    mocks.control.mockResolvedValueOnce({ state: "empty" });
+    mocks.decode.mockRejectedValueOnce(new Error("synthetic private ciphertext locator"));
+    mocks.decode.mockRejectedValueOnce(new DOMException("The operation was aborted.", "AbortError"));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const response = await GET(request());
+      expect(response.status).toBe(503);
+      expect(await response.text()).not.toMatch(/session_not_ready|AbortError|ciphertext locator/);
+    }
+    const failures = logged.mock.calls.filter(([message]) => message === "Hosted onboarding route failed.");
+    expect(failures.map(([, details]) => (details as { errorCauseMessage?: string }).errorCauseMessage))
+      .toEqual(["session_not_ready", "Error", "AbortError"]);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain("ciphertext locator");
+  } finally {
+    logged.mockRestore();
+  }
+});
+
 it("returns accepted only after typed mailbox admission with session revalidation", async () => {
   const response = await DELETE(request("", { method: "DELETE" }), context());
   expect(response.status).toBe(202);
@@ -126,6 +187,16 @@ it("returns accepted only after typed mailbox admission with session revalidatio
   expect(submitted).toMatchObject({ memberId: "member_native", request: { action: { kind: "meal.delete", version: 1, mealId: meal.id }, schemaVersion: 1 } });
   await submitted.assertCurrentAuthorityTx({ transaction: true });
   expect(mocks.current).toHaveBeenLastCalledWith({ member: { id: "member_native" } }, { transaction: true });
+});
+
+it("does not describe an unrelated stream RangeError as a prohibited body", async () => {
+  const response = await DELETE(request("", {
+    method: "DELETE", duplex: "half",
+    body: new ReadableStream({ start(controller) { controller.error(new RangeError("Invalid array length")); } }),
+  }), context());
+  expect(response.status).toBe(500);
+  expect(await response.json()).toEqual({ error: { code: "INTERNAL_ERROR", message: "Internal error." } });
+  expect(mocks.submit).not.toHaveBeenCalled();
 });
 
 it("reports failed admission and does not accept request bodies", async () => {
@@ -248,7 +319,7 @@ it("recovers legacy exact automatic upload links in list and detail, then rechec
   expect(await (await detail(request(), context())).json()).toEqual({ timeZone: projection.timeZone, savedAt, meal: { ...meal, uploadId: captureId, photo: null } });
   expect(mocks.uploadLinks).toHaveBeenCalledTimes(2);
   expect(mocks.uploadLinks.mock.calls[0]![0].values).toEqual(["member_native", [captureId]]);
-  expect(mocks.current.mock.invocationCallOrder[0]).toBeGreaterThan(mocks.uploadLinks.mock.invocationCallOrder[0]!);
+  expect(mocks.current.mock.invocationCallOrder[1]).toBeGreaterThan(mocks.uploadLinks.mock.invocationCallOrder[0]!);
   expect(JSON.stringify(list)).not.toContain("externalRef");
   mocks.uploadLinks.mockResolvedValue([]);
   expect((await (await detail(request(), context())).json()).meal.uploadId).toBeNull();
@@ -325,4 +396,18 @@ it("preserves the meal-removal unavailable response on an action identity collis
   const response = await DELETE(request(), context());
   expect(response.status).toBe(503);
   expect(await response.json()).toMatchObject({ error: { code: "MEAL_REMOVAL_UNAVAILABLE", retryable: true } });
+});
+
+it("looks up capture receipts only for the requested day or detail", async () => {
+  const entities = days.map((day, index) => ({ family: "event", kind: "meal", attributes: {
+    mealId: day.meals[0]!.id,
+    externalRef: { system: "meal-photo-capture", resourceType: "photo", resourceId: String(index).repeat(64) },
+  } }));
+  mocks.decode.mockResolvedValue({ client: { replica: { generation: 17, generatedAt: savedAt, meals: projection, entities } } });
+  mocks.uploadLinks.mockResolvedValue([]);
+  expect((await GET(request("?limit=1"))).status).toBe(200);
+  expect((await detail(request(), context(days[1]!.meals[0]!.id))).status).toBe(200);
+  expect(mocks.uploadLinks.mock.calls.map(([query]) => query.values[1])).toEqual([
+    ["0".repeat(64)], ["1".repeat(64)],
+  ]);
 });

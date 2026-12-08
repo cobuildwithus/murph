@@ -19,6 +19,9 @@ const STRIPE_POLL_TIMEOUT_MS = 120_000;
 const STRIPE_FIXTURE_TIMEOUT_MS = 120_000;
 const STRIPE_FIXTURE_OUTPUT_LIMIT_BYTES = 8_192;
 const CLEANUP_PAGE_LIMIT = 100;
+/** The pre-provisioned $5 usage-credit price, found by its stable lookup key. */
+export const HOSTED_STRIPE_BILLING_USAGE_CREDIT_5_USD_LOOKUP_KEY =
+  "murph_usage_credit_5_usd_v1";
 const CHECKOUT_FIXTURE_PATH = fileURLToPath(new URL(
   "../fixtures/stripe/complete-checkout-session.json",
   import.meta.url,
@@ -67,6 +70,12 @@ export interface HostedStripeSubscriptionTruth {
   trialStartedAt: Date | null;
 }
 
+export interface HostedStripeUsageCreditPaymentTruth {
+  paymentIntentId: string;
+  status: Stripe.PaymentIntent.Status;
+  succeededEvents: readonly { created: number; id: string }[];
+}
+
 export interface HostedStripeScheduleTruth {
   currentPriceIds: readonly string[];
   nextPhasePriceIds: readonly string[];
@@ -104,6 +113,7 @@ export class HostedStripeBillingSandbox {
   readonly priceIds: HostedStripeBillingCatalog["priceIds"];
 
   private readonly secretKey: string;
+  private usageCreditPriceId: string | null = null;
   private readonly tracked: TrackedStripeResources = {
     checkoutSessionIds: new Set(),
     customerIds: new Set(),
@@ -143,6 +153,8 @@ export class HostedStripeBillingSandbox {
           this.priceIds.familyPulse,
         HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_MONTHLY:
           this.priceIds.pulse,
+        HOSTED_ONBOARDING_STRIPE_PRICE_ID_USAGE_CREDIT_5_USD:
+          this.requireUsageCreditPriceId(),
         MURPH_DEV_SKIP_STRIPE_LISTEN: "0",
         // The live configuration secret is present only in the Vitest process.
         // Blank it before the full-stack harness derives any child environment.
@@ -201,6 +213,8 @@ export class HostedStripeBillingSandbox {
         priceId: this.priceIds.familyMax,
       }),
     ]);
+
+    this.usageCreditPriceId = await this.resolveUsageCreditPrice();
 
     const configuration = await this.callStripe(
       "billing_portal.configuration.retrieve",
@@ -273,6 +287,61 @@ export class HostedStripeBillingSandbox {
       subscriptionId: subscription.id,
       testClockId: testClock?.id ?? null,
     };
+  }
+
+  /**
+   * Stripe's own record of a usage-credit purchase's saved-card payment: the
+   * PaymentIntent Murph created for it and every payment_intent.succeeded
+   * event Stripe emitted for that intent.
+   */
+  async readUsageCreditPaymentTruth(input: {
+    customerId: string;
+    purchaseId: string;
+  }): Promise<HostedStripeUsageCreditPaymentTruth | null> {
+    const paymentIntents = await this.callStripe("payment_intent.list.usage-credit", () =>
+      this.stripe.paymentIntents.list({ customer: input.customerId, limit: 100 })
+    );
+    const paymentIntent = paymentIntents.data.find((candidate) =>
+      candidate.metadata?.purchaseId === input.purchaseId
+    );
+    if (!paymentIntent) {
+      return null;
+    }
+    const events = await this.callStripe("event.list.usage-credit", () =>
+      this.stripe.events.list({
+        created: { gte: paymentIntent.created - 60 },
+        limit: 100,
+        type: "payment_intent.succeeded",
+      })
+    );
+    return {
+      paymentIntentId: paymentIntent.id,
+      status: paymentIntent.status,
+      succeededEvents: events.data
+        .filter((event) =>
+          (event.data.object as { id?: unknown }).id === paymentIntent.id
+        )
+        .map((event) => ({ created: event.created, id: event.id })),
+    };
+  }
+
+  async waitForUsageCreditPaymentTruth(input: {
+    customerId: string;
+    label: string;
+    purchaseId: string;
+    ready: (truth: HostedStripeUsageCreditPaymentTruth) => boolean;
+  }): Promise<HostedStripeUsageCreditPaymentTruth> {
+    const truth = await this.pollStripe({
+      label: input.label,
+      read: () => this.readUsageCreditPaymentTruth(input),
+      ready: (candidate) => candidate !== null && input.ready(candidate),
+    });
+    if (!truth) {
+      throw new HostedStripeBillingLiveError(
+        `Stripe usage-credit payment was not found: ${input.label}.`,
+      );
+    }
+    return truth;
   }
 
   async createTestClock(scenario: string): Promise<Stripe.TestHelpers.TestClock> {
@@ -399,6 +468,9 @@ export class HostedStripeBillingSandbox {
     }
 
     await runOfficialStripeCheckoutFixture({
+      // Stripe refuses to confirm a Session created with customer_email when
+      // the PaymentMethod is billed to a different address.
+      email: session.customer_email ?? "hosted-billing-fixture@example.invalid",
       expectedAmount: input.expectedAmount,
       runId: this.runId,
       scenario: input.ownership.scenario,
@@ -670,6 +742,47 @@ export class HostedStripeBillingSandbox {
     }
   }
 
+  private requireUsageCreditPriceId(): string {
+    if (!this.usageCreditPriceId) {
+      throw new HostedStripeBillingLiveError(
+        "Run assertCatalogContract before building the hosted-local environment.",
+      );
+    }
+    return this.usageCreditPriceId;
+  }
+
+  /**
+   * The $5 one-time price production sells as a usage-credit refill. CI has
+   * no variable for it: the sandbox keeps it under a stable lookup key.
+   */
+  private async resolveUsageCreditPrice(): Promise<string> {
+    const prices = await this.callStripe("price.list.usage-credit", () =>
+      this.stripe.prices.list({
+        active: true,
+        expand: ["data.currency_options"],
+        lookup_keys: [HOSTED_STRIPE_BILLING_USAGE_CREDIT_5_USD_LOOKUP_KEY],
+      })
+    );
+    const [price] = prices.data;
+    if (
+      prices.data.length !== 1
+      || !price
+      || price.livemode
+      || price.type !== "one_time"
+      || price.billing_scheme !== "per_unit"
+      || price.currency !== "usd"
+      || price.unit_amount !== 500
+      || price.custom_unit_amount !== null
+      || price.transform_quantity !== null
+      || Object.keys(price.currency_options ?? {}).some((currency) => currency !== "usd")
+    ) {
+      throw new HostedStripeBillingLiveError(
+        "The $5 usage-credit Stripe price does not match the pre-provisioned one-time USD test contract.",
+      );
+    }
+    return price.id;
+  }
+
   private async assertRecurringPrice(input: {
     expectedAmount: number;
     label: string;
@@ -733,6 +846,7 @@ export class HostedStripeBillingSandbox {
 }
 
 export function buildStripeFixtureChildEnvironmentForTest(input: {
+  email: string;
   expectedAmount: number;
   runId: string;
   scenario: string;
@@ -753,6 +867,7 @@ export function buildStripeFixtureChildEnvironmentForTest(input: {
       return value === undefined ? [] : [[key, value]];
     })),
     NODE_ENV: input.sourceEnv.NODE_ENV,
+    MURPH_HOSTED_STRIPE_FIXTURE_EMAIL: input.email,
     MURPH_HOSTED_STRIPE_FIXTURE_EXPECTED_AMOUNT: String(input.expectedAmount),
     MURPH_HOSTED_STRIPE_FIXTURE_RUN_ID: input.runId,
     MURPH_HOSTED_STRIPE_FIXTURE_SCENARIO: input.scenario,
@@ -762,6 +877,7 @@ export function buildStripeFixtureChildEnvironmentForTest(input: {
 }
 
 async function runOfficialStripeCheckoutFixture(input: {
+  email: string;
   expectedAmount: number;
   runId: string;
   scenario: string;
@@ -858,10 +974,16 @@ function formatStripeFixtureRejection(body: string | null): string {
     const type = [
       "api_error", "card_error", "idempotency_error", "invalid_request_error",
     ].find((value) => "type" in error && error.type === value) ?? "unknown";
+    // Documented Stripe codes only. The confirm step's payment_method rejection
+    // reported none of the original seven, so name the payment-method ones.
     const code = [
       "parameter_missing", "parameter_unknown", "parameter_invalid_integer",
       "resource_missing", "card_declined", "authentication_required",
-      "payment_intent_unexpected_state",
+      "payment_intent_unexpected_state", "parameter_invalid_empty",
+      "payment_method_invalid_parameter", "payment_method_unexpected_state",
+      "payment_method_unactivated", "payment_method_not_available",
+      "payment_intent_incompatible_payment_method",
+      "payment_method_billing_details_address_missing",
     ].find((value) => "code" in error && error.code === value) ?? "unknown";
     const param = [
       "expected_amount", "payment_method",

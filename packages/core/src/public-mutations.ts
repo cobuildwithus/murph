@@ -1,20 +1,17 @@
-import type { MetricSampleRecord } from "@murphai/contracts";
-import {
-  metricSampleRecordSchema,
-  safeParseContract,
-  VAULT_LAYOUT,
-} from "@murphai/contracts";
-
+export { withDeviceBatchImportPass } from "./mutations.ts";
 import {
   addMeal as addMealInternal,
   dedupeDeviceEventsByExternalRef as dedupeDeviceEventsByExternalRefInternal,
   importDeviceBatch as importDeviceBatchInternal,
   importEventBatch as importEventBatchInternal,
+  type ImportEventDecisionBatchInput,
+  type ImportEventBatchResult,
   importDocument as importDocumentInternal,
   recordInboxDocumentDefaultPromotion as recordInboxDocumentDefaultPromotionInternal,
   importSamples as importSamplesInternal,
   validateSampleImport as validateSampleImportInternal,
 } from "./mutations.ts";
+import type { ClinicalChangeReceipt, ClinicalChangeReceiptIdentity } from "./clinical-change-receipts.ts";
 import { resolveWorkoutSourceImportStatus as resolveWorkoutSourceImportStatusInternal } from "./domains/documents/source-evidence.ts";
 import {
   promoteInboxExperimentNote as promoteInboxExperimentNoteInternal,
@@ -38,6 +35,7 @@ import { deleteProvider as deleteProviderInternal, upsertProvider as upsertProvi
 import { deleteRecipe as deleteRecipeInternal, upsertRecipe as upsertRecipeInternal } from "./bank/recipes.ts";
 import { upsertWorkoutFormat as upsertWorkoutFormatInternal } from "./bank/workout-formats.ts";
 import {
+  deleteRegimen as deleteRegimenInternal,
   stopRegimen as stopRegimenInternal,
   upsertRegimen as upsertRegimenInternal,
 } from "./bank/regimens.ts";
@@ -96,12 +94,17 @@ import {
   repairVault as repairVaultInternal,
   validateVault as validateVaultInternal,
 } from "./vault.ts";
-import { toMonthlyShardRelativePath } from "./jsonl.ts";
-import { sanitizePathSegment } from "./path-safety.ts";
 
 import type { DateInput, ValidationIssue } from "./types.ts";
 
 export {
+  validateSampleImportInternal as validateSampleImport,
+  updateVaultSummaryInternal as updateVaultSummary,
+  importAssessmentResponseInternal as importAssessmentResponse,
+  updateWorkoutUnitPreferencesInternal as updateWorkoutUnitPreferences,
+  updateWorkoutCapturePreferencesInternal as updateWorkoutCapturePreferences,
+  updateWearablePreferencesInternal as updateWearablePreferences,
+  updateAssistantPreferencesInternal as updateAssistantPreferences,
   deleteEventInternal as deleteEvent,
   removeAutomaticMealPhotoInternal as removeAutomaticMealPhoto,
   upsertEventInternal as upsertEvent,
@@ -152,6 +155,7 @@ export interface ApplyCanonicalWriteBatchInput {
   summary: string;
   occurredAt?: DateInput;
   audit: CanonicalMutationAuditInput;
+  onBeforeCommit?: (() => void) | null;
   rawCopies?: CanonicalRawCopyInput[];
   rawContents?: CanonicalRawContentInput[];
   textWrites?: CanonicalTextWriteInput[];
@@ -254,31 +258,6 @@ export async function appendJsonlRecord<TRecord extends Record<string, unknown>>
   return input.record;
 }
 
-export async function appendMetricSample(input: {
-  vaultRoot: string;
-  record: MetricSampleRecord;
-}): Promise<MetricSampleRecord> {
-  const result = safeParseContract(metricSampleRecordSchema, input.record);
-  if (!result.success) {
-    throw new VaultError("SAMPLE_INVALID", `Metric sample failed contract validation. ${JSON.stringify(result.errors)}`, {
-      errors: result.errors,
-    });
-  }
-
-  const metricSegment = sanitizePathSegment(input.record.metric, "metric sample metric");
-  const relativePath = toMonthlyShardRelativePath(
-    `${VAULT_LAYOUT.metricSampleLedgerDirectory}/${metricSegment}`,
-    input.record.recordedAt,
-    "recordedAt",
-  );
-
-  return appendJsonlRecord({
-    vaultRoot: input.vaultRoot,
-    relativePath,
-    record: input.record,
-  });
-}
-
 export async function applyCanonicalWriteBatch(
   input: ApplyCanonicalWriteBatchInput,
 ): Promise<ApplyCanonicalWriteBatchResult> {
@@ -309,6 +288,7 @@ export async function applyCanonicalWriteBatch(
     summary: input.summary,
     occurredAt: input.occurredAt,
     audit: input.audit,
+    onBeforeCommit: input.onBeforeCommit,
     mutate: async ({ batch }) => {
       for (const rawCopy of rawCopies) {
         await batch.stageRawCopy({
@@ -576,12 +556,6 @@ export async function importSamples(
   return withCanonicalInputWriteLock(input, importSamplesInternal);
 }
 
-export async function validateSampleImport(
-  input: Parameters<typeof validateSampleImportInternal>[0],
-): ReturnType<typeof validateSampleImportInternal> {
-  return validateSampleImportInternal(input);
-}
-
 export async function upsertProvider(
   input: Parameters<typeof upsertProviderInternal>[0],
 ): ReturnType<typeof upsertProviderInternal> {
@@ -598,12 +572,6 @@ export async function deleteProvider(
   input: Parameters<typeof deleteProviderInternal>[0],
 ): ReturnType<typeof deleteProviderInternal> {
   return withCanonicalInputWriteLock(input, deleteProviderInternal);
-}
-
-export async function updateVaultSummary(
-  input: Parameters<typeof updateVaultSummaryInternal>[0],
-): ReturnType<typeof updateVaultSummaryInternal> {
-  return updateVaultSummaryInternal(input);
 }
 
 export async function repairVault(
@@ -652,40 +620,14 @@ export async function dedupeDeviceEventsByExternalRef(
   return withCanonicalInputWriteLock(input, dedupeDeviceEventsByExternalRefInternal);
 }
 
+export function importEventBatch(
+  input: ImportEventDecisionBatchInput & { apply: true; receiptIdentity: ClinicalChangeReceiptIdentity },
+): Promise<ImportEventBatchResult & { receipt: ClinicalChangeReceipt }>;
+export function importEventBatch(input: Parameters<typeof importEventBatchInternal>[0]): Promise<ImportEventBatchResult>;
 export async function importEventBatch(
   input: Parameters<typeof importEventBatchInternal>[0],
 ): ReturnType<typeof importEventBatchInternal> {
   return withCanonicalInputWriteLock(input, importEventBatchInternal);
-}
-
-export async function importAssessmentResponse(
-  input: Parameters<typeof importAssessmentResponseInternal>[0],
-): ReturnType<typeof importAssessmentResponseInternal> {
-  return importAssessmentResponseInternal(input);
-}
-
-export async function updateWorkoutUnitPreferences(
-  input: Parameters<typeof updateWorkoutUnitPreferencesInternal>[0],
-): ReturnType<typeof updateWorkoutUnitPreferencesInternal> {
-  return updateWorkoutUnitPreferencesInternal(input);
-}
-
-export async function updateWorkoutCapturePreferences(
-  input: Parameters<typeof updateWorkoutCapturePreferencesInternal>[0],
-): ReturnType<typeof updateWorkoutCapturePreferencesInternal> {
-  return updateWorkoutCapturePreferencesInternal(input);
-}
-
-export async function updateWearablePreferences(
-  input: Parameters<typeof updateWearablePreferencesInternal>[0],
-): ReturnType<typeof updateWearablePreferencesInternal> {
-  return updateWearablePreferencesInternal(input);
-}
-
-export async function updateAssistantPreferences(
-  input: Parameters<typeof updateAssistantPreferencesInternal>[0],
-): ReturnType<typeof updateAssistantPreferencesInternal> {
-  return updateAssistantPreferencesInternal(input);
 }
 
 export async function appendHistoryEvent(
@@ -788,6 +730,12 @@ export async function stopRegimen(
   input: Parameters<typeof stopRegimenInternal>[0],
 ): ReturnType<typeof stopRegimenInternal> {
   return withCanonicalInputWriteLock(input, stopRegimenInternal);
+}
+
+export async function deleteRegimen(
+  input: Parameters<typeof deleteRegimenInternal>[0],
+): ReturnType<typeof deleteRegimenInternal> {
+  return withCanonicalInputWriteLock(input, deleteRegimenInternal);
 }
 
 export async function upsertProtocol(

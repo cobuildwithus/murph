@@ -32,7 +32,6 @@ import { DEFAULT_LINQ_API_BASE_URL, readAllowedHostedLinqOperation } from "../ru
 import { writeRunnerRuntimeWriteFenceHeaders } from "../runner-outbound/headers.ts";
 import type { HostedWorkspaceCheckpointBridgeAuthority } from "./authority-headers.ts";
 import {
-  HostedRuntimeControlPlaneRejectedError,
   HostedRuntimeInternalAuthorityRejectedError,
   isHostedRuntimeInternalAuthorityRejectedError,
   isInternalAuthorityRejectedStatus,
@@ -197,17 +196,8 @@ async function fetchCloudflareHostedInternalRequest(input: {
       });
       throw error;
     }
-    if (response.status === 403) {
-      throw await buildHostedRuntimeControlPlaneRejectedError({
-        description: readHostedRuntimeInternalRequestDescription({
-          hostname: input.url.hostname,
-          method: internalRequest.method,
-          operation,
-          pathname: input.url.pathname,
-        }),
-        response,
-      });
-    }
+    // Other refusals are answers: each endpoint's own response decoder reads
+    // the status, code and retryability the server sent.
     return response;
   } catch (error) {
     if (!isHostedRuntimeInternalAuthorityRejectedError(error)) {
@@ -218,7 +208,9 @@ async function fetchCloudflareHostedInternalRequest(input: {
           workspaceAttemptId: input.workspaceAttemptId ?? null,
         },
         error,
-        level: "warn",
+        level: internalRequest.signal.aborted && error === internalRequest.signal.reason
+          ? "info"
+          : "warn",
         message: "Hosted runtime internal request failed.",
         phase: "outbox",
         userId: input.boundUserId,
@@ -226,59 +218,6 @@ async function fetchCloudflareHostedInternalRequest(input: {
     }
     throw error;
   }
-}
-
-async function buildHostedRuntimeControlPlaneRejectedError(input: {
-  description: string;
-  response: Response;
-}): Promise<HostedRuntimeControlPlaneRejectedError> {
-  const body = await input.response.text().catch(() => null);
-  const parsed = parseHostedRuntimeControlPlaneErrorBody(body);
-  return new HostedRuntimeControlPlaneRejectedError({
-    code: parsed?.code ?? null,
-    description: input.description,
-    message: parsed?.message ?? null,
-    status: input.response.status,
-  });
-}
-
-function parseHostedRuntimeControlPlaneErrorBody(
-  body: string | null,
-): { code: string | null; message: string | null } | null {
-  if (!body || body.trim().length === 0) {
-    return null;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return null;
-  }
-
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return null;
-  }
-
-  const record = parsed as Record<string, unknown>;
-  const error = record.error;
-  if (!error || typeof error !== "object" || Array.isArray(error)) {
-    return null;
-  }
-
-  const errorRecord = error as Record<string, unknown>;
-  return {
-    code: normalizeHostedRuntimeControlPlaneErrorText(errorRecord.code),
-    message: normalizeHostedRuntimeControlPlaneErrorText(errorRecord.message),
-  };
-}
-
-function normalizeHostedRuntimeControlPlaneErrorText(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const normalized = value.trim();
-  return normalized.length > 0 ? normalized : null;
 }
 
 export function createCloudflareHostedProviderFetch(
@@ -573,6 +512,8 @@ const HOSTED_RUNTIME_INTERNAL_OPERATION_DESCRIPTIONS: Record<string, string> = {
   browser_vault_replica_write: "Hosted browser-vault replica write",
   clinical_records_connect_link: "Hosted clinical records connect link",
   clinical_records_fetch_page: "Hosted clinical records fetch page",
+  apple_clinical_read: "Clinical batch read",
+  apple_clinical_ack: "Clinical batch acknowledgement",
   clinical_records_read_run: "Hosted clinical records read run",
   clinical_records_record_outcome: "Hosted clinical records record outcome",
   device_sync_connect_link: "Hosted device-sync connect link",

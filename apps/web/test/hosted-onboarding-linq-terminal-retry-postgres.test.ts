@@ -1,3 +1,5 @@
+import { clinicalChangeDeliveryKey, clinicalReplyTurnKey } from "@murphai/hosted-execution/clinical-records-boundary";
+import { buildAssistantReplyBubbleDeliveryIdempotencyKey } from "@murphai/runtime-state/assistant-ids";
 import { randomInt, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -16,6 +18,7 @@ import {
 import {
   applyHostedLinqDeliveryReceiptTx,
   recordHostedLinqRuntimeDeliveryOutcomeTx,
+  recordHostedLinqRuntimeProviderDispatchFenceTx,
 } from "@/src/lib/hosted-onboarding/linq-delivery-store";
 import { buildHostedLinqInviteSignupEffectId } from "@/src/lib/hosted-onboarding/linq-invite-signup-effect-id";
 import { claimHostedLinqInstantFirstTurn, completeHostedLinqInstantFirstTurn } from "@/src/lib/hosted-onboarding/linq-instant-first-turn";
@@ -73,8 +76,8 @@ if (enabled) {
   ) throw new Error("Terminal retry proof requires an explicitly selected local test database.");
 }
 
-async function withFixture(run: (fixture: Awaited<ReturnType<typeof seed>>) => Promise<void>) {
-  const fixture = await seed();
+async function withFixture(run: (fixture: Awaited<ReturnType<typeof seed>>) => Promise<void>, bubble?: number | "final") {
+  const fixture = await seed(bubble);
   try {
     await run(fixture);
   } finally {
@@ -89,7 +92,7 @@ async function withFixture(run: (fixture: Awaited<ReturnType<typeof seed>>) => P
   }
 }
 
-async function seed() {
+async function seed(bubble?: number | "final") {
   provider.start.mockClear();
   provider.firstTurnSend.mockReset();
   provider.log.mockReset();
@@ -102,7 +105,11 @@ async function seed() {
   const chatId = `retry-chat-${nonce}`;
   const messageId = `retry-original-${nonce}`;
   const retryId = `retry-replacement-${nonce}`;
-  const idempotencyKey = `retry-intent-${nonce}`;
+  const turnId = "turn_" + nonce.replaceAll("-", "");
+  const finalKey = clinicalReplyTurnKey(clinicalChangeDeliveryKey(nonce), turnId);
+  const idempotencyKey = bubble === undefined ? `retry-intent-${nonce}`
+    : bubble === "final" ? finalKey
+    : buildAssistantReplyBubbleDeliveryIdempotencyKey({ deliveryIdempotencyKey: finalKey, turnId, index: bubble });
   const phoneNumber = `+1555000${randomInt(1000, 9999)}`;
   const chatKey = createHostedLinqChatLookupKey(chatId)!;
   const lineKey = createHostedPhoneLookupKey(phoneNumber)!;
@@ -132,6 +139,13 @@ async function seed() {
       phoneNumberLookupKey: lineKey, sourceRef: idempotencyKey,
       targetKind: "thread", threadIsDirect, userId: memberId, prisma: client,
     });
+  if (bubble !== undefined) {
+    await prisma.$transaction(tx => recordHostedLinqRuntimeProviderDispatchFenceTx({
+      idempotencyKey, linqChatId: chatId, targetKind: "thread", sourceRef: idempotencyKey, prisma: tx,
+    }));
+    expect(await prisma.hostedLinqDelivery.findFirstOrThrow({ where: { linqChatLookupKey: chatKey } }))
+      .toMatchObject({ template: "clinical_change" });
+  }
   const result = await accepted();
   if (!result.deliveryId) throw new Error("Synthetic acceptance must have a delivery.");
   const deliveryId = result.deliveryId;
@@ -317,9 +331,9 @@ describe.skipIf(!enabled)("terminal Linq retry with PostgreSQL and provider boun
       const completion = completeHostedLinqInstantFirstTurn({
         ...input,
         generation: { attemptedAt: reservation.attemptedAt, kind: "reply", message, usage: {
-          requestedModel: "gpt-5.6-luna",
+          requestedModel: "gpt-6-luna",
           // Same narrow accounting fixture as the first-turn unit tests.
-          response: { id: "resp_first_turn", model: "gpt-5.6-luna", service_tier: "default", usage: {
+          response: { id: "resp_first_turn", model: "gpt-6-luna", service_tier: "default", usage: {
             input_tokens: 90, input_tokens_details: { cached_tokens: 0 },
             output_tokens: 22, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 112,
           } } as OpenAiResponse,
@@ -460,7 +474,7 @@ describe.skipIf(!enabled)("terminal Linq retry with PostgreSQL and provider boun
             if (key !== "$queryRaw") return Reflect.get(target, key);
             return async (...args: Parameters<typeof target.$queryRaw>) => {
               const [sql] = args;
-              if (!("sql" in sql) || !sql.sql.includes("SELECT MIN(COALESCE(")) {
+              if (!("sql" in sql) || !sql.sql.includes("MIN(COALESCE(")) {
                 return target.$queryRaw(...args);
               }
               // Observe the actual SQL and await the real database, without replacing it.
@@ -472,8 +486,9 @@ describe.skipIf(!enabled)("terminal Linq retry with PostgreSQL and provider boun
         });
       const accept = () => f.prisma.$transaction((tx) => f.accepted(ids, owner !== "owned", observe(tx)));
       await f.prisma.hostedLinqDelivery.delete({ where: { id: f.deliveryId } });
-      await accept(); // No receipt: no added aggregate, including the ten-part group path.
-      expect(aggregates).toHaveLength(0);
+      await accept(); // No receipt: scalar skips aggregate; owned runs 1 batched check for all 10 parts.
+      expect(aggregates).toHaveLength(owner === "owned" ? 1 : 0);
+      aggregates.length = 0;
       expect(await f.prisma.hostedLinqDelivery.findUniqueOrThrow({ where: { id: f.deliveryId } })).toMatchObject({
         status: owner === "owned" ? "sent_no_receipt_expected" : "accepted", deliveredAt: null,
       });
@@ -496,11 +511,21 @@ describe.skipIf(!enabled)("terminal Linq retry with PostgreSQL and provider boun
         }));
       }
       await accept();
-      expect(aggregates.map((sql) => sql.values)).toEqual(
-        ids.map((id) => createHostedLinqMessageLookupKeyReadCandidates(id)),
-      );
-      for (const sql of aggregates) {
-        expect(sql.sql).toMatch(/FROM hosted_linq_provider_event\s+WHERE message_lookup_key IN \([?,\s]+\)\s+AND delivery_status = 'delivered'\s*$/u);
+      if (owner === "owned") {
+        expect(aggregates).toHaveLength(1);
+        expect(aggregates[0]?.sql).toMatch(/MIN\(COALESCE\([\s\S]*FILTER \(WHERE delivery_status = 'delivered'\) OVER \(\)/u);
+        for (const id of ids) {
+          for (const candidate of createHostedLinqMessageLookupKeyReadCandidates(id)) {
+            expect(aggregates[0]?.values).toContain(candidate);
+          }
+        }
+      } else {
+        expect(aggregates.map((sql) => sql.values)).toEqual(
+          ids.map((id) => createHostedLinqMessageLookupKeyReadCandidates(id)),
+        );
+        for (const sql of aggregates) {
+          expect(sql.sql).toMatch(/FROM hosted_linq_provider_event\s+WHERE message_lookup_key IN \([?,\s]+\)\s+AND delivery_status = 'delivered'\s*$/u);
+        }
       }
       expect(peakAggregates).toBe(1);
       expect(activeAggregates).toBe(0);
@@ -575,6 +600,19 @@ describe.skipIf(!enabled)("terminal Linq retry with PostgreSQL and provider boun
       expect((await f.ingest(timingReceipt(f, { eventAt: f.at(50_000) }))).restoreOnboardingLink)
         .toMatchObject({ memberId: f.memberId });
     });
+  });
+
+  it.each([0, 1, "final"] as const)("excludes clinical bubble %s at the dispatch fence and after terminal failure", async bubble => {
+    await withFixture(async f => {
+      await f.grantConsent();
+      await f.receipt();
+      await f.retry();
+      const delivery = await f.prisma.hostedLinqDelivery.findUniqueOrThrow({ where: { id: f.deliveryId } });
+      expect(delivery).toMatchObject({ status: "failed", template: "clinical_change" });
+      expect(provider.read).not.toHaveBeenCalled();
+      expect(provider.send).not.toHaveBeenCalled();
+      expect(provider.start).not.toHaveBeenCalled();
+    }, bubble);
   });
 
   it("resets original timing and catches up only replacement delivery evidence", async () => {

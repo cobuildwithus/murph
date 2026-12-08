@@ -1,5 +1,9 @@
+import { parseInput } from "@murphai/hosted-execution/request-input";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { interactionMemberId, recordRuntimeMemberInteraction } from "../hosted-execution/runtime-dormancy";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA,
@@ -7,7 +11,6 @@ import {
   HOSTED_MAILBOX_LANES,
   HOSTED_MAILBOX_PAYLOAD_SCHEMA,
   isHostedRetiredMailboxKind,
-  type HostedMailboxFetchCursorMode,
   type HostedMailboxItem,
   type HostedMailboxKind,
   type HostedMailboxLane,
@@ -77,11 +80,9 @@ import {
 } from "./encryption";
 import { hashHostedMailboxStoredPayload } from "./fingerprint";
 import {
-  type HostedMailboxRuntimeFetchLaneCursor,
   type HostedMailboxStoreClient,
   type HostedMailboxItemRecord,
   requireNonEmptyString,
-  normalizeHostedMailboxFetchLimit,
   normalizeHostedMailboxDate,
   HOSTED_MAILBOX_RETENTION_MS,
   requireHostedMailboxLane,
@@ -198,15 +199,6 @@ export function isHostedMailboxSourceConversationPreparationMismatchError(
   return error instanceof HostedMailboxSourceConversationPreparationMismatchError;
 }
 
-export interface HostedMailboxLaneCursor {
-  lane: HostedMailboxLane | string;
-  afterSeq: bigint | number | string;
-}
-
-export interface FetchHostedMailboxItemsResult {
-  items: HostedMailboxItemRecord[];
-}
-
 export type HostedMailboxProducerEnvelope = HostedExecutionWake;
 
 export type PreparedHostedMailboxEnvelopeAppend =
@@ -235,6 +227,7 @@ export type PreparedHostedMailboxEnvelopeAppend =
       payloadStorage: HostedMailboxEncryptedPayloadStorage;
       sourceMessageLookupKey: string | null;
       userId: string;
+      interactionMemberId: string | null;
       mode: "prepared";
     };
 
@@ -396,124 +389,6 @@ async function revalidatePreparedHostedMailboxAppendCryptoTx(input: {
   });
 }
 
-export async function appendHostedMailboxItem(
-  input: AppendHostedMailboxItemBaseInput & {
-    prisma?: PrismaClient;
-  },
-): Promise<AppendHostedMailboxItemResult> {
-  const prisma = input.prisma ?? getPrisma();
-  const normalized = normalizeHostedMailboxAppendInput(input);
-  const existingBeforePreparation = await findHostedMailboxItemByDedupeKeyTx({
-    dedupeKey: normalized.dedupeKey,
-    tx: prisma,
-    userId: normalized.userId,
-  });
-  if (existingBeforePreparation) {
-    const duplicate = await buildHostedMailboxDuplicateResult({
-      existing: existingBeforePreparation,
-      normalized,
-    });
-    recordHostedMailboxDedupeConflictLog({
-      dedupeConflict: duplicate.dedupeConflict,
-      existing: existingBeforePreparation,
-      kind: normalized.kind,
-      lane: normalized.lane,
-      payloadBytes: normalized.payloadBytes,
-      payloadHash: normalized.payloadHash,
-      payloadSchema: normalized.payloadSchema,
-    });
-    return duplicate;
-  }
-
-  try {
-    return await runWithPreparedHostedMailboxItemAppendCrypto({
-      append: (prepared) =>
-        prisma.$transaction((tx) =>
-            appendHostedMailboxItemWithPreparedCryptoTx({
-              dedupeKey: normalized.dedupeKey,
-              expiresAt: normalized.expiresAt,
-              kind: normalized.kind,
-              lane: normalized.lane,
-              occurredAt: normalized.occurredAt,
-              payloadSchema: normalized.payloadSchema,
-              payloadSerializedJson: normalized.serialized,
-              prepared,
-              tx,
-              userId: normalized.userId,
-            })
-        ),
-      prisma,
-      userId: normalized.userId,
-    });
-  } catch (error) {
-    if (isPrismaUniqueConstraintError(error)) {
-      const existing = await findHostedMailboxItemByDedupeKeyTx({
-        dedupeKey: normalized.dedupeKey,
-        tx: prisma,
-        userId: normalized.userId,
-      });
-
-      if (existing) {
-        return buildHostedMailboxDuplicateResult({
-          existing,
-          normalized,
-        });
-      }
-    }
-
-    throw error;
-  }
-}
-
-/**
- * Legacy provider-capable transaction surface retained for separately migrated
- * callers. New generic owners must use the prepared transaction surface below.
- */
-export async function appendHostedMailboxItemTx(
-  input: AppendHostedMailboxItemBaseInput & {
-    tx: HostedMailboxMutationTx;
-  },
-): Promise<AppendHostedMailboxItemResult> {
-  return appendHostedMailboxItemWithAssistantInputLookupKeyTx({
-    ...input,
-    assistantInputLookupKey: null,
-  });
-}
-
-/**
- * Transaction-safe generic append surface. Crypto must be prepared before the
- * transaction begins; this owner revalidates root authority and seals only
- * from the exact request-scoped cache entry represented by `prepared`. The
- * token does not replace any caller-owned admission or target checks.
- */
-export async function appendHostedMailboxItemWithPreparedCryptoTx(
-  input: AppendHostedMailboxItemBaseInput & {
-    prepared: PreparedHostedMailboxItemAppendCrypto;
-    tx: HostedMailboxMutationTx;
-  },
-): Promise<AppendHostedMailboxItemResult> {
-  return appendHostedMailboxItemWithEncryptionTx({
-    ...input,
-    assistantInputLookupKey: null,
-    encryption: {
-      mode: "prepared-root",
-      prepared: input.prepared,
-    },
-  });
-}
-
-async function appendHostedMailboxItemWithAssistantInputLookupKeyTx(
-  input: AppendHostedMailboxItemInternalInput & {
-    assistantInputLookupKey: string | null;
-    tx: HostedMailboxMutationTx;
-  },
-): Promise<AppendHostedMailboxItemResult> {
-  return appendHostedMailboxItemWithEncryptionTx({
-    ...input,
-    encryption: { mode: "legacy-transaction" },
-  });
-}
-
 async function appendHostedMailboxItemWithEncryptionTx(
   input: AppendHostedMailboxItemInternalInput & {
     assistantInputLookupKey: string | null;
@@ -599,15 +474,7 @@ async function appendHostedMailboxItemWithEncryptionTx(
   const itemId = input.itemId === undefined
     ? randomUUID()
     : requireHostedMailboxItemId(input.itemId);
-  await acquireHostedMailboxCausalAppendLockTx({
-    tx: input.tx,
-    userId,
-  });
-  const causalSeq = await allocateHostedMailboxCausalSeqTx({
-    tx: input.tx,
-    userId,
-  });
-  const laneSeq = await allocateHostedMailboxLaneSeqTx({
+  const { causalSeq, laneSeq } = await allocateHostedMailboxSequencesTx({
     lane,
     tx: input.tx,
     userId,
@@ -970,6 +837,7 @@ export async function prepareHostedMailboxEnvelopeAppend(input: {
     payloadStorage,
     sourceMessageLookupKey: null,
     userId: envelope.userId,
+    interactionMemberId: interactionMemberId(envelope),
     mode: "prepared",
   };
 }
@@ -1029,15 +897,7 @@ export async function appendPreparedHostedMailboxEnvelopeTx(input: {
     }
     return { mailboxItemId: existing.id };
   }
-  await acquireHostedMailboxCausalAppendLockTx({
-    tx: input.tx,
-    userId: prepared.userId,
-  });
-  const causalSeq = await allocateHostedMailboxCausalSeqTx({
-    tx: input.tx,
-    userId: prepared.userId,
-  });
-  const laneSeq = await allocateHostedMailboxLaneSeqTx({
+  const { causalSeq, laneSeq } = await allocateHostedMailboxSequencesTx({
     lane: prepared.lane,
     tx: input.tx,
     userId: prepared.userId,
@@ -1074,6 +934,7 @@ export async function appendPreparedHostedMailboxEnvelopeTx(input: {
       },
     });
   }
+  if (prepared.interactionMemberId) await recordRuntimeMemberInteraction(input.tx, prepared.interactionMemberId, prepared.occurredAt, prepared.userId);
   return { mailboxItemId };
 }
 
@@ -1135,7 +996,7 @@ async function appendHostedMailboxEnvelopeInternalTx(input: {
       )
     : null;
 
-  return appendHostedMailboxItemWithEncryptionTx({
+  const result = await appendHostedMailboxItemWithEncryptionTx({
     ...(input.acceptRuntimeOwnedRetiredDuplicate === undefined
       ? {}
       : {
@@ -1157,15 +1018,26 @@ async function appendHostedMailboxEnvelopeInternalTx(input: {
     tx: input.tx,
     userId: envelope.userId,
   });
+  const memberId = result.inserted && interactionMemberId(envelope);
+  if (memberId) await recordRuntimeMemberInteraction(input.tx, memberId, new Date(envelope.occurredAt), envelope.userId);
+  return result;
 }
 
-export async function appendHostedMealPhotoMailboxEnvelopeTx(input: {
-  envelope: HostedExecutionMealPhotoCapturedWake;
+/**
+ * Appends the wake for one staged app upload. Each attempt stages its own
+ * object, so a retry of the same upload re-appends the first accepted wake and
+ * its staging instead of conflicting on the new staging key.
+ */
+export async function appendHostedStagedUploadMailboxEnvelopeTx<
+  TWake extends HostedMailboxProducerEnvelope,
+>(input: {
+  envelope: TWake;
   prepared: PreparedHostedMailboxItemAppendCrypto;
+  sameUpload(existing: HostedExecutionWake): existing is TWake;
   tx: HostedMailboxMutationTx;
 }): Promise<AppendHostedMailboxItemResult & {
-  claimedMealPhotoKey: string;
-  captureReceipt?: { captureId: string; capturedAt: string };
+  accepted: TWake;
+  existing: HostedExecutionWake | null;
 }> {
   await acquireHostedMailboxDedupeAppendLockTx({
     dedupeKey: input.envelope.eventId,
@@ -1177,18 +1049,31 @@ export async function appendHostedMealPhotoMailboxEnvelopeTx(input: {
     prisma: input.tx,
     userId: input.envelope.userId,
   });
-  const canonicalEnvelope = existing?.kind === "meal-photo.captured"
-    && hasSameMealPhotoCapture(existing, input.envelope)
-    ? existing
-    : input.envelope;
+  const accepted = existing && input.sameUpload(existing) ? existing : input.envelope;
   const appended = await appendHostedMailboxEnvelopeWithPreparedCryptoTx({
-    envelope: canonicalEnvelope,
+    envelope: accepted,
     prepared: input.prepared,
     tx: input.tx,
   });
+  return { ...appended, accepted, existing };
+}
+
+export async function appendHostedMealPhotoMailboxEnvelopeTx(input: {
+  envelope: HostedExecutionMealPhotoCapturedWake;
+  prepared: PreparedHostedMailboxItemAppendCrypto;
+  tx: HostedMailboxMutationTx;
+}): Promise<AppendHostedMailboxItemResult & {
+  claimedMealPhotoKey: string;
+  captureReceipt?: { captureId: string; capturedAt: string };
+}> {
+  const { accepted, existing, ...appended } = await appendHostedStagedUploadMailboxEnvelopeTx({
+    ...input,
+    sameUpload: (existing): existing is HostedExecutionMealPhotoCapturedWake =>
+      existing.kind === "meal-photo.captured" && hasSameMealPhotoCapture(existing, input.envelope),
+  });
   return {
     ...appended,
-    claimedMealPhotoKey: canonicalEnvelope.mealPhoto.mealPhotoKey,
+    claimedMealPhotoKey: accepted.mealPhoto.mealPhotoKey,
     // A retry may render an edited version of a photo whose first response was
     // lost. Preserve strict payload binding, but let its authenticated owner
     // recover the original acceptance without replacing or re-enqueuing it.
@@ -1248,15 +1133,10 @@ async function assertHostedMailboxEnvelopeWorkspaceTargetTx(input: {
   const message = input.envelope.message;
   if (message.channel === "linq") {
     const authority = message.routeAuthority;
-    if (
-      message.linqMessage.threadIsDirect === false
-      && (
-        !authority
-        || authority.channel !== "linq"
-        || authority.containerMemberId !== input.envelope.userId
-        || authority.threadId !== message.linqMessage.chatId
-      )
-    ) {
+    const ownsMessageTarget = authority?.channel === "linq"
+      && authority.containerMemberId === input.envelope.userId
+      && authority.threadId === message.linqMessage.chatId;
+    if (message.linqMessage.threadIsDirect === false && !ownsMessageTarget) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
 
@@ -1280,16 +1160,7 @@ async function assertHostedMailboxEnvelopeWorkspaceTargetTx(input: {
         },
       },
     });
-    if (
-      route
-      && (
-        !authority
-        || authority.channel !== "linq"
-        || authority.containerMemberId !== route.containerMemberId
-        || authority.containerMemberId !== input.envelope.userId
-        || authority.threadId !== message.linqMessage.chatId
-      )
-    ) {
+    if (route && (!ownsMessageTarget || route.containerMemberId !== input.envelope.userId)) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
     if (!route && (message.linqMessage.threadIsDirect === false || authority)) {
@@ -1342,114 +1213,10 @@ function throwHostedMailboxGroupWorkspaceTargetMismatch(): never {
   });
 }
 
-export async function fetchHostedMailboxItemsAfterLaneCursors(input: {
-  lanes: readonly HostedMailboxLaneCursor[];
-  limitPerLane: number;
-  now?: Date | string;
-  prisma?: HostedMailboxStoreClient;
-  userId: string;
-}): Promise<FetchHostedMailboxItemsResult> {
-  const prisma = input.prisma ?? getPrisma();
-  const userId = requireNonEmptyString(input.userId, "Hosted mailbox userId");
-  const limitPerLane = normalizeHostedMailboxFetchLimit(input.limitPerLane);
-  const payloadAvailabilityAt = normalizeHostedMailboxDate(
-    input.now ?? new Date(),
-    "Hosted mailbox fetch date",
-  );
-  const seenLanes = new Set<HostedMailboxLane>();
-  const items: HostedMailboxItemRecord[] = [];
-
-  for (const cursor of input.lanes) {
-    const lane = requireHostedMailboxLane(cursor.lane);
-
-    if (seenLanes.has(lane)) {
-      throw new TypeError(`Hosted mailbox lane ${JSON.stringify(lane)} was requested more than once.`);
-    }
-
-    seenLanes.add(lane);
-    const afterSeq = normalizeHostedMailboxSeq(cursor.afterSeq, "Hosted mailbox cursor afterSeq");
-    const records = await fetchHostedMailboxItemRowsAfterSeq({
-      afterSeq,
-      at: payloadAvailabilityAt,
-      lane,
-      prisma,
-      take: limitPerLane,
-      userId,
-    });
-
-    items.push(...records.map((record) =>
-        projectHostedMailboxItem(record, {
-          payloadAvailabilityAt,
-        })
-      ));
-  }
-
-  return { items };
-}
-
 function isHostedMailboxRootClient(
   client: HostedMailboxStoreClient,
 ): client is PrismaClient {
   return "$transaction" in client;
-}
-
-export function resolveHostedMailboxRuntimeFetchLaneCursors(input: {
-  consumedSeqByLane?: readonly HostedMailboxLaneConsumed[];
-  cursorMode?: HostedMailboxFetchCursorMode | null;
-  lanes: readonly HostedMailboxRuntimeFetchLaneCursor[];
-}): HostedMailboxLaneCursor[] {
-  const consumedSeqByLane = new Map<HostedMailboxLane, bigint>();
-
-  for (const entry of input.consumedSeqByLane ?? []) {
-    const lane = requireHostedMailboxLane(entry.lane);
-    const consumedSeq = normalizeHostedMailboxSeq(
-      entry.consumedSeq,
-      "Hosted mailbox consumedSeq",
-    );
-    const current = consumedSeqByLane.get(lane);
-
-    if (current === undefined || consumedSeq > current) {
-      consumedSeqByLane.set(lane, consumedSeq);
-    }
-  }
-
-  return input.lanes.map((cursor) => {
-    const lane = requireHostedMailboxLane(cursor.lane);
-    const importedSeq = normalizeHostedMailboxSeq(
-      cursor.importedSeq,
-      "Hosted mailbox importedSeq",
-    );
-    const consumedSeq = consumedSeqByLane.get(lane) ?? null;
-
-    return {
-      afterSeq: resolveHostedMailboxRuntimeFetchAfterSeq({
-        consumedSeq,
-        cursorMode: input.cursorMode ?? null,
-        importedSeq,
-        lane,
-      }).toString(),
-      lane,
-    };
-  });
-}
-
-function resolveHostedMailboxRuntimeFetchAfterSeq(input: {
-  consumedSeq: bigint | null;
-  cursorMode: HostedMailboxFetchCursorMode | null;
-  importedSeq: bigint;
-  lane: HostedMailboxLane;
-}): bigint {
-  if (
-    input.cursorMode === "imported_seq"
-    || input.lane !== "conversation"
-    || input.consumedSeq === null
-  ) {
-    return input.importedSeq;
-  }
-
-  return input.consumedSeq < input.importedSeq
-    ? input.consumedSeq
-    : input.importedSeq;
 }
 
 export async function readHostedMailboxMaxSeqByLane(input: {
@@ -1468,7 +1235,7 @@ export async function readHostedMailboxMaxSeqByLane(input: {
     const lane = requireHostedMailboxLane(rawLane);
 
     if (seenLanes.has(lane)) {
-      throw new TypeError(`Hosted mailbox lane ${JSON.stringify(lane)} was requested more than once.`);
+      throw new ContractValidationError(`Hosted mailbox lane ${JSON.stringify(lane)} was requested more than once.`);
     }
 
     seenLanes.add(lane);
@@ -1561,6 +1328,39 @@ export async function readHostedMailboxFirstLiveSystemItemAfterSeq(input: {
     : null;
 }
 
+export async function readHostedMailboxFirstLiveMemberActionAfterSeq(input: {
+  afterSeq: bigint | number | string;
+  at: Date;
+  prisma?: HostedMailboxStoreClient;
+  userId: string;
+}): Promise<{ laneSeq: string } | null> {
+  const prisma = input.prisma ?? getPrisma();
+  const userId = requireNonEmptyString(input.userId, "Hosted mailbox userId");
+  const afterSeq = normalizeHostedMailboxSeq(
+    input.afterSeq,
+    "Hosted mailbox member action frontier afterSeq",
+  );
+  const row = await prisma.hostedMailboxItem.findFirst({
+    orderBy: {
+      laneSeq: "asc",
+    },
+    select: {
+      laneSeq: true,
+    },
+    where: {
+      ...buildHostedMailboxLiveItemWhere(input.at),
+      kind: "member.action.requested",
+      lane: "system",
+      laneSeq: {
+        gt: afterSeq,
+      },
+      userId,
+    },
+  });
+
+  return row ? { laneSeq: row.laneSeq.toString() } : null;
+}
+
 export async function readHostedMailboxConsumedSeqByLane(input: {
   lanes?: readonly (HostedMailboxLane | string)[];
   prisma?: HostedMailboxStoreClient;
@@ -1624,7 +1424,7 @@ export async function advanceHostedMailboxConsumedSeqByLane(input: {
   for (const entry of input.lanes) {
     const lane = requireHostedMailboxLane(entry.lane);
     if (seenLanes.has(lane)) {
-      throw new TypeError(`Hosted mailbox lane ${JSON.stringify(lane)} was consumed more than once.`);
+      throw new ContractValidationError(`Hosted mailbox lane ${JSON.stringify(lane)} was consumed more than once.`);
     }
     seenLanes.add(lane);
     const requestedSeq = normalizeHostedMailboxSeq(
@@ -1712,6 +1512,25 @@ export async function hasHostedMailboxAutomationEngagementSince(input: {
   return row !== null;
 }
 
+/** Counts a member's recent items from one producer; a retry of `excludeDedupeKey` is not new. */
+export async function countRecentHostedMailboxItems(input: {
+  dedupeKeyPrefix: string;
+  excludeDedupeKey: string;
+  kind: HostedExecutionWake["kind"];
+  prisma?: HostedMailboxStoreClient;
+  since: Date;
+  userId: string;
+}): Promise<number> {
+  return (input.prisma ?? getPrisma()).hostedMailboxItem.count({
+    where: {
+      createdAt: { gte: input.since },
+      dedupeKey: { not: input.excludeDedupeKey, startsWith: input.dedupeKeyPrefix },
+      kind: input.kind,
+      userId: input.userId,
+    },
+  });
+}
+
 export async function readHostedMailboxItemByDedupeKey(input: {
   dedupeKey: string;
   prisma?: HostedMailboxStoreClient;
@@ -1742,30 +1561,7 @@ export async function readHostedMailboxWakeByDedupeKey(input: {
     prisma,
     userId: input.userId,
   });
-  if (!item) {
-    return null;
-  }
-  const payload = item.payloadRef
-    ? await readHostedMailboxPayload({
-        item,
-        payloadRef: item.payloadRef,
-        prisma,
-      })
-    : null;
-  const decoded = await decodeHostedMailboxStoredPayload({
-    dedupeKey: item.dedupeKey,
-    kind: item.kind,
-    lane: item.lane,
-    laneSeq: item.laneSeq,
-    mailboxItemId: item.id,
-    occurredAt: item.occurredAt,
-    payloadCiphertext: payload?.payloadCiphertext ?? null,
-    payloadInlineCiphertext: item.payloadInlineCiphertext,
-    payloadSchema: item.payloadSchema,
-    prisma,
-    userId: item.userId,
-  });
-  return decoded ? parseHostedExecutionWake(decoded) : null;
+  return readHostedMailboxItemWake(prisma, item);
 }
 
 export async function readHostedMailboxSourceConversationPreparation(input: {
@@ -1845,7 +1641,7 @@ export async function readHostedMailboxSourceConversationEntriesTx(input: {
     input.sourceMessageLookupKeys,
   );
   if (
-    !areHostedMailboxSourceMessageLookupKeysEqual(
+    !isDeepStrictEqual(
       sourceMessageLookupKeys,
       input.preparation.sourceMessageLookupKeys,
     )
@@ -1868,7 +1664,7 @@ export async function readHostedMailboxSourceConversationEntriesTx(input: {
     prisma: input.tx,
     sourceMessageLookupKeys,
   });
-  if (!areHostedMailboxSourceConversationRowsEqual(rows, input.preparation.rows)) {
+  if (!isDeepStrictEqual(rows, input.preparation.rows)) {
     throw new HostedMailboxSourceConversationPreparationMismatchError();
   }
 
@@ -2008,52 +1804,6 @@ function buildHostedMailboxSourceConversationPayloadEntry(input: {
   };
 }
 
-function areHostedMailboxSourceConversationRowsEqual(
-  current: readonly HostedMailboxSourceConversationPreparationRow[],
-  prepared: readonly HostedMailboxSourceConversationPreparationRow[],
-): boolean {
-  return current.length === prepared.length
-    && current.every((row, index) => {
-      const candidate = prepared[index];
-      return candidate !== undefined
-        && row.itemId === candidate.itemId
-        && row.userId === candidate.userId
-        && row.sourceMessageLookupKey === candidate.sourceMessageLookupKey
-        && row.causalSeq === candidate.causalSeq
-        && row.lane === candidate.lane
-        && row.laneSeq === candidate.laneSeq
-        && row.dedupeKey === candidate.dedupeKey
-        && row.kind === candidate.kind
-        && row.occurredAt.getTime() === candidate.occurredAt.getTime()
-        && row.payloadSchema === candidate.payloadSchema
-        && row.payloadInlineCiphertext === candidate.payloadInlineCiphertext
-        && row.payloadRef === candidate.payloadRef
-        && row.createdAt.getTime() === candidate.createdAt.getTime()
-        && nullableHostedMailboxDateEquals(row.expiresAt, candidate.expiresAt)
-        && row.sidecarMailboxItemId === candidate.sidecarMailboxItemId
-        && row.sidecarUserId === candidate.sidecarUserId
-        && row.sidecarPayloadCiphertext === candidate.sidecarPayloadCiphertext
-        && row.sidecarPayloadSchema === candidate.sidecarPayloadSchema;
-    });
-}
-
-function nullableHostedMailboxDateEquals(
-  left: Date | null,
-  right: Date | null,
-): boolean {
-  return left === null
-    ? right === null
-    : right !== null && left.getTime() === right.getTime();
-}
-
-function areHostedMailboxSourceMessageLookupKeysEqual(
-  left: readonly string[],
-  right: readonly string[],
-): boolean {
-  return left.length === right.length
-    && left.every((value, index) => value === right[index]);
-}
-
 export async function readHostedMailboxWakeByItemId(input: {
   availableAt?: Date;
   mailboxItemId: string;
@@ -2065,6 +1815,13 @@ export async function readHostedMailboxWakeByItemId(input: {
     mailboxItemId: input.mailboxItemId,
     prisma,
   });
+  return readHostedMailboxItemWake(prisma, item);
+}
+
+async function readHostedMailboxItemWake(
+  prisma: HostedMailboxStoreClient,
+  item: HostedMailboxItemRecord | null,
+): Promise<HostedExecutionWake | null> {
   if (!item) {
     return null;
   }
@@ -2135,48 +1892,6 @@ export async function readHostedMailboxUserIdsByKind(input: {
   });
 
   return new Set(records.map((record) => record.userId));
-}
-
-export async function hasHostedMailboxItemByKind(input: {
-  kind: HostedMailboxKind | string;
-  prisma?: HostedMailboxStoreClient;
-  userId: string;
-}): Promise<boolean> {
-  const prisma = input.prisma ?? getPrisma();
-  const userId = requireNonEmptyString(input.userId, "Hosted mailbox userId");
-  const kind = requireHostedMailboxKind(input.kind);
-  const record = await prisma.hostedMailboxItem.findFirst({
-    select: {
-      id: true,
-    },
-    where: {
-      kind,
-      userId,
-    },
-  });
-
-  return Boolean(record);
-}
-
-export async function readHostedMailboxItemOwnerById(input: {
-  mailboxItemId: string;
-  prisma?: HostedMailboxStoreClient;
-}): Promise<{ id: string; userId: string } | null> {
-  const prisma = input.prisma ?? getPrisma();
-  const mailboxItemId = requireNonEmptyString(
-    input.mailboxItemId,
-    "Hosted mailbox item id",
-  );
-
-  return await prisma.hostedMailboxItem.findUnique({
-    select: {
-      id: true,
-      userId: true,
-    },
-    where: {
-      id: mailboxItemId,
-    },
-  });
 }
 
 export async function readHostedMailboxItemCheckpointById(input: {
@@ -2277,7 +1992,7 @@ export async function readHostedMailboxRecentLiveConversationItemIds(input: {
     input.limit <= 0 ||
     input.limit > 100
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted mailbox recent conversation limit must be between 1 and 100.",
     );
   }
@@ -2588,7 +2303,11 @@ export async function readHostedMailboxConversationWakeByAssistantInputId(input:
   }
 
   const rows = await prisma.hostedMailboxItem.findMany({
-    select: { id: true },
+    select: {
+      id: true, userId: true, lane: true, laneSeq: true, dedupeKey: true, kind: true,
+      occurredAt: true, payloadSchema: true, payloadInlineCiphertext: true, payloadRef: true,
+      payloadBytes: true, consumedAt: true, expiresAt: true, createdAt: true, updatedAt: true,
+    },
     take: 2,
     where: {
       assistantInputLookupKey: { in: assistantInputLookupKeys },
@@ -2602,53 +2321,45 @@ export async function readHostedMailboxConversationWakeByAssistantInputId(input:
     return null;
   }
 
-  const wake = await readHostedMailboxWakeByItemId({
-    availableAt,
-    mailboxItemId: rows[0].id,
-    prisma,
-  });
+  const wake = await readHostedMailboxItemWake(prisma, projectHostedMailboxItem(rows[0], {
+    payloadAvailabilityAt: availableAt,
+  }));
   return wake?.kind === "conversation.message" ? wake : null;
 }
 
-export async function allocateHostedMailboxLaneSeqTx(input: {
+async function allocateHostedMailboxSequencesTx(input: {
   lane: HostedMailboxLane;
   tx: HostedMailboxMutationTx;
   userId: string;
-}): Promise<bigint> {
-  const rows = await input.tx.$queryRaw<Array<{ seq: bigint }>>`
-    INSERT INTO hosted_mailbox_lane_counter (user_id, lane, next_seq, updated_at)
-    VALUES (${input.userId}, ${input.lane}, 2, NOW())
-    ON CONFLICT (user_id, lane)
-    DO UPDATE SET next_seq = hosted_mailbox_lane_counter.next_seq + 1,
-                  updated_at = NOW()
-    RETURNING next_seq - 1 AS seq
+}): Promise<{ causalSeq: bigint; laneSeq: bigint }> {
+  // Consume each preceding result to enforce lock -> causal -> lane ordering.
+  // ON CONFLICT updates the latest counter even if the lock waits past our snapshot.
+  const rows = await input.tx.$queryRaw<Array<{ causalSeq: bigint; laneSeq: bigint }>>`
+    WITH causal_lock AS MATERIALIZED (
+      SELECT pg_advisory_xact_lock(hashtext(${input.userId}), hashtext('mailbox-causal-seq'))
+    ), causal AS (
+      INSERT INTO hosted_mailbox_lane_counter (user_id, lane, next_seq, updated_at)
+      SELECT ${input.userId}, 'causal', 2, NOW() FROM causal_lock
+      ON CONFLICT (user_id, lane)
+      DO UPDATE SET next_seq = hosted_mailbox_lane_counter.next_seq + 1,
+                    updated_at = NOW()
+      RETURNING user_id, next_seq - 1 AS seq
+    ), lane AS (
+      INSERT INTO hosted_mailbox_lane_counter (user_id, lane, next_seq, updated_at)
+      SELECT user_id, ${input.lane}, 2, NOW() FROM causal
+      ON CONFLICT (user_id, lane)
+      DO UPDATE SET next_seq = hosted_mailbox_lane_counter.next_seq + 1,
+                    updated_at = NOW()
+      RETURNING next_seq - 1 AS seq
+    )
+    SELECT causal.seq AS "causalSeq", lane.seq AS "laneSeq" FROM causal CROSS JOIN lane
   `;
 
   if (rows.length !== 1) {
-    throw new Error("Hosted mailbox lane allocation failed.");
+    throw new Error("Hosted mailbox sequence allocation failed.");
   }
 
-  return rows[0].seq;
-}
-
-async function allocateHostedMailboxCausalSeqTx(input: {
-  tx: HostedMailboxMutationTx;
-  userId: string;
-}): Promise<bigint> {
-  const rows = await input.tx.$queryRaw<Array<{ seq: bigint }>>`
-    INSERT INTO hosted_mailbox_lane_counter (user_id, lane, next_seq, updated_at)
-    VALUES (${input.userId}, 'causal', 2, NOW())
-    ON CONFLICT (user_id, lane)
-    DO UPDATE SET next_seq = hosted_mailbox_lane_counter.next_seq + 1,
-                  updated_at = NOW()
-    RETURNING next_seq - 1 AS seq
-  `;
-
-  if (rows.length !== 1) {
-    throw new Error("Hosted mailbox causal sequence allocation failed.");
-  }
-
-  return rows[0].seq;
+  return rows[0];
 }
 
 export async function acquireHostedMailboxCausalAppendLockTx(input: {
@@ -2946,7 +2657,7 @@ function normalizeHostedMailboxAppendInput(
   );
   const kind = requireHostedMailboxWritableKind(input.kind);
   const occurredAt = new Date(
-    requireDate(input.occurredAt, "Hosted mailbox occurredAt").getTime(),
+    parseInput(input.occurredAt, () => requireDate(input.occurredAt, "Hosted mailbox occurredAt")).getTime(),
   );
   const expiresAt = input.expiresAt === undefined || input.expiresAt === null
     ? null
@@ -3036,27 +2747,6 @@ async function encryptHostedMailboxPayloadStorage(input: {
       payloadRef: `${HOSTED_MAILBOX_PAYLOAD_REF_PREFIX}${input.itemId}`,
       storage: "ref",
     };
-}
-
-async function buildHostedMailboxDuplicateResult(input: {
-  existing: HostedMailboxItemRow;
-  normalized: NormalizedHostedMailboxAppendInput;
-}): Promise<AppendHostedMailboxItemResult> {
-  return {
-    duplicate: true,
-    dedupeConflict: hasHostedMailboxDedupeConflict({
-      existing: input.existing,
-      kind: input.normalized.kind,
-      lane: input.normalized.lane,
-      payloadBytes: input.normalized.payloadBytes,
-      payloadHash: input.normalized.payloadHash,
-      payloadSchema: input.normalized.payloadSchema,
-    }),
-    inserted: false,
-    item: await hydrateHostedMailboxItemTx({
-      record: input.existing,
-    }),
-  };
 }
 
 function requireHostedMailboxSerializedPayload(value: string): string {
@@ -3246,30 +2936,6 @@ export function resolveHostedMailboxPayloadRef(payloadRef: string): string {
     : payloadRef;
 }
 
-async function fetchHostedMailboxItemRowsAfterSeq(input: {
-  afterSeq: bigint;
-  at: Date;
-  lane: HostedMailboxLane;
-  prisma: HostedMailboxStoreClient;
-  take: number;
-  userId: string;
-}): Promise<HostedMailboxItemRow[]> {
-  return input.prisma.hostedMailboxItem.findMany({
-    where: {
-      lane: input.lane,
-      laneSeq: {
-        gt: input.afterSeq,
-      },
-      ...buildHostedMailboxLiveItemWhere(input.at),
-      userId: input.userId,
-    },
-    orderBy: {
-      laneSeq: "asc",
-    },
-    take: input.take,
-  });
-}
-
 async function resolveHostedMailboxEffectiveConsumedSeq(input: {
   consumedSeq: bigint;
   lane: HostedMailboxLane;
@@ -3322,7 +2988,7 @@ function requireHostedMailboxWritableKind(value: string): HostedMailboxKind {
   const kind = requireHostedMailboxKind(value);
 
   if (isHostedRetiredMailboxKind(kind)) {
-    throw new TypeError("Hosted mailbox retired kinds are read-only.");
+    throw new ContractValidationError("Hosted mailbox retired kinds are read-only.");
   }
 
   return kind;
@@ -3331,7 +2997,7 @@ function requireHostedMailboxWritableKind(value: string): HostedMailboxKind {
 function requireHostedMailboxItemId(value: string): string {
   const itemId = requireNonEmptyString(value, "Hosted mailbox item id");
   if (itemId.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(itemId)) {
-    throw new TypeError("Hosted mailbox item id is invalid.");
+    throw new ContractValidationError("Hosted mailbox item id is invalid.");
   }
   return itemId;
 }
@@ -3340,14 +3006,8 @@ function requireDate(value: Date | string, label: string): Date {
   const date = value instanceof Date ? value : new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    throw new TypeError(`${label} must be a valid ISO-8601 timestamp.`);
+    throw new ContractValidationError(`${label} must be a valid ISO-8601 timestamp.`);
   }
 
   return date;
-}
-
-function isPrismaUniqueConstraintError(
-  error: unknown,
-): error is Prisma.PrismaClientKnownRequestError {
-  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }

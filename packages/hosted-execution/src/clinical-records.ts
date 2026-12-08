@@ -1,3 +1,6 @@
+import { CLINICAL_RECEIPT_PROTOCOL, clinicalRetrievalProtocols } from "@murphai/clinical-records/retrieval-limits";
+export * from "./apple-clinical.ts";
+export { clinicalRecordRecipients } from "./clinical-record-recipients.ts";
 import {
   CLINICAL_FHIR_RESOURCE_TYPES,
   clinicalFhirResourceTypeSchema,
@@ -11,6 +14,8 @@ import {
   HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_RESPONSE_MAX_BYTES,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_MAX_CHARS,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_PATTERN,
   HOSTED_CLINICAL_RECORDS_IDENTIFIER_MAX_CHARS,
@@ -38,6 +43,8 @@ export {
   HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_RESPONSE_MAX_BYTES,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_MAX_CHARS,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_PATTERN,
   HOSTED_CLINICAL_RECORDS_IDENTIFIER_MAX_CHARS,
@@ -69,6 +76,8 @@ const identifierSchema = z
   .min(1)
   .max(HOSTED_CLINICAL_RECORDS_IDENTIFIER_MAX_CHARS)
   .regex(HOSTED_CLINICAL_RECORDS_IDENTIFIER_PATTERN);
+export { CLINICAL_TEXT_TRANSPORT_BLOCK, parseHostedClinicalCheckpointRequest, type HostedClinicalChangeProof } from "./clinical-records-boundary.ts";
+
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/u);
 const errorCodeSchema = z
   .string()
@@ -91,6 +100,42 @@ export const hostedClinicalRecordsConnectLinkResponseSchema = z.object({
   ok: z.literal(true),
 }).strict();
 
+export const hostedClinicalRecordsDirectorySearchRequestSchema = z.object({
+  query: z.string().trim().min(2).max(120),
+}).strict();
+
+// The public link for one place: its directory id and nothing about the member.
+const medicalRecordsConnectUrlSchema = z.string().max(200)
+  .regex(/^https:\/\/www\.withmurph\.ai\/connect\/medical-records\?provider=[a-z0-9-]+$/u);
+const directoryText = (max: number) => z.string().min(1).max(max).optional();
+
+export const hostedClinicalRecordsDirectoryMatchSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("hospital"),
+    name: z.string().min(1).max(160),
+    place: directoryText(240),
+    connectUrl: medicalRecordsConnectUrlSchema,
+  }).strict(),
+  z.object({
+    kind: z.literal("doctor"),
+    name: z.string().min(1).max(160),
+    specialty: directoryText(120),
+    practice: directoryText(160),
+    place: directoryText(240),
+    recordsFrom: directoryText(160),
+    connectUrl: medicalRecordsConnectUrlSchema.optional(),
+  }).strict(),
+]);
+
+export const hostedClinicalRecordsDirectorySearchResponseSchema = z.object({
+  matches: z.array(hostedClinicalRecordsDirectoryMatchSchema).max(10),
+  ok: z.literal(true),
+}).strict();
+
+export type HostedClinicalRecordsDirectorySearchRequest = z.infer<typeof hostedClinicalRecordsDirectorySearchRequestSchema>;
+export type HostedClinicalRecordsDirectoryMatch = z.infer<typeof hostedClinicalRecordsDirectoryMatchSchema>;
+export type HostedClinicalRecordsDirectorySearchResponse = z.infer<typeof hostedClinicalRecordsDirectorySearchResponseSchema>;
+
 export const hostedClinicalRecordsSyncRequestedWakeSchema = z.object({
   eventId: z.string().min(1),
   generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
@@ -104,6 +149,18 @@ export const hostedClinicalRecordsReadRunRequestSchema = z.object({
   generation: z.number().int().min(1),
   runId: identifierSchema,
 }).strict();
+
+export const clinicalNotificationRequestSchema = hostedClinicalRecordsReadRunRequestSchema.extend({
+  purpose: z.literal("notification"),
+  savedReplyResult: z.object({ turnId: z.string().regex(/^turn_[a-f0-9]{32}$/u),
+    status: z.enum(["missing", "drained"]) }).strict().optional(),
+}).strict();
+
+export const clinicalNotificationDecisionSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("off") }).strict(),
+  z.object({ mode: z.literal("detail"), savedTurnId: z.string().regex(/^turn_[a-f0-9]{32}$/u).optional(), threadId: z.string().min(1).max(256) }).strict(),
+]);
+export type ClinicalNotificationDecision = z.infer<typeof clinicalNotificationDecisionSchema>;
 
 export const hostedClinicalRecordsRetrievalSliceSchema = clinicalFhirRetrievalSliceSchema;
 
@@ -123,7 +180,9 @@ const hostedClinicalRecordsRunDescriptorBaseShape = {
 
 export const hostedClinicalRecordsRunDescriptorSchema = z.object({
   ...hostedClinicalRecordsRunDescriptorBaseShape,
-  retrievalProtocol: z.literal("query-slices-v2"),
+  evidenceRepresentation: z.literal("original-json-v1").optional(),
+  changeReceipts: z.literal(true).optional(),
+  retrievalProtocol: z.enum(clinicalRetrievalProtocols),
   retrievalSlices: clinicalFhirRetrievalSlicesSchema,
 }).strict();
 
@@ -152,7 +211,7 @@ export const hostedClinicalRecordsFetchPageRequestSchema = z.object({
   ...hostedClinicalRecordsFetchPageRequestBaseShape,
   queryFingerprint: sha256Schema,
   queryScopeId: clinicalFhirRetrievalSliceSchema.options[0].shape.queryScopeId,
-  retrievalProtocol: z.literal("query-slices-v2"),
+  retrievalProtocol: z.enum(clinicalRetrievalProtocols),
   sliceId: clinicalFhirRetrievalSliceSchema.options[0].shape.sliceId,
 }).strict();
 
@@ -168,6 +227,7 @@ export const hostedClinicalRecordsDocumentDescriptorSchema = z.object({
 export type HostedClinicalRecordsDocumentDescriptor = z.infer<typeof hostedClinicalRecordsDocumentDescriptorSchema>;
 
 export const hostedClinicalRecordsFetchDocumentRequestSchema = z.object({
+  retrievalProtocol: z.literal(CLINICAL_RECEIPT_PROTOCOL).optional(),
   runId: identifierSchema,
   generation: z.number().int().min(1),
   ticket: z.string().min(1).max(HOSTED_CLINICAL_RECORDS_MAX_DOCUMENT_TICKET_CHARS),

@@ -1,3 +1,4 @@
+import { generateKeyPairSync, webcrypto } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -49,6 +50,22 @@ describe("device webhook queue transport", () => {
     expect(payload.preparedWebhook).toEqual(preparedWebhook);
     expect(payload).not.toHaveProperty("headers");
     expect(payload).not.toHaveProperty("rawBodyBase64");
+  });
+
+  it("rejects classical keys and legacy root wraps at the Queue boundary", async () => {
+    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const input = { env: "test", preparedWebhook: createPreparedWebhook(), recipientKeyId: "automation:test" };
+    await expect(sealDeviceWebhookQueueEnvelope({
+      ...input, recipientPublicJwk: ec.publicKey.export({ format: "jwk" }),
+    })).rejects.toThrow();
+    expect(() => createDeviceWebhookTransportPrivateKeyring({
+      activeRecipientKeyId: input.recipientKeyId, activePrivateJwk: ec.privateKey.export({ format: "jwk" }),
+    })).toThrow();
+    const keys = await createRecipientKeys();
+    const envelope = await sealDeviceWebhookQueueEnvelope({ ...input, recipientPublicJwk: keys.publicJwk });
+    expect(() => parseDeviceWebhookQueueEnvelope({
+      ...envelope, rootKeyWrap: { ...envelope.rootKeyWrap, kind: "p256-ecdh-aesgcm" },
+    })).toThrow();
   });
 
   it("fails closed for a wrong environment or tampered ciphertext", async () => {
@@ -129,9 +146,10 @@ describe("device webhook queue transport", () => {
     expect(canQueuePreparedDeviceWebhook(malformed as PreparedDeviceSyncWebhookV1)).toBe(false);
   });
 
-  it("decrypts an old envelope through a decrypt-only rotation key", async () => {
+  it("reseals ingress under the active ML-KEM key and opens persisted messages across a writer rollback", async () => {
     const oldKeys = await createRecipientKeys();
-    const activeKeys = await createRecipientKeys();
+    const pair = generateKeyPairSync("ml-kem-768");
+    const activeKeys = { privateJwk: pair.privateKey.export({ format: "jwk" }) };
     const envelope = await sealDeviceWebhookQueueEnvelope({
       env: "test",
       preparedWebhook: createPreparedWebhook(),
@@ -164,6 +182,7 @@ describe("device webhook queue transport", () => {
       envelope,
       privateKeyring,
     });
+    expect(persisted.rootKeyWrap.kind).toBe("ml-kem-768-hkdf-sha256-aes-256-gcm");
     expect(persisted.transportId).not.toBe(envelope.transportId);
     await expect(openDeviceWebhookQueueEnvelope({
       env: "test",
@@ -175,6 +194,17 @@ describe("device webhook queue transport", () => {
     })).resolves.toMatchObject({
       preparedWebhook: { provider: "whoop" },
     });
+
+    const rollbackReader = createDeviceWebhookTransportPrivateKeyring({
+      activePrivateJwk: oldKeys.privateJwk,
+      activeRecipientKeyId: "automation:old",
+      keyringJson: JSON.stringify({
+        "automation:active": { privateJwk: activeKeys.privateJwk, recipient: "cloudflare-automation-secret", status: "decrypt_only" },
+      }),
+    });
+    await expect(openDeviceWebhookQueueEnvelope({
+      env: "test", envelope: parseDeviceWebhookQueueEnvelope(JSON.parse(JSON.stringify(persisted))), privateKeyring: rollbackReader,
+    })).resolves.toMatchObject({ preparedWebhook: createPreparedWebhook() });
   });
 
   it("classifies an unusable active persistence key before Queue storage", async () => {
@@ -186,11 +216,9 @@ describe("device webhook queue transport", () => {
       recipientKeyId: "automation:old",
       recipientPublicJwk: oldKeys.publicJwk,
     });
+    const unusablePrivateKey = { ...activeKeys.privateJwk, pub: Buffer.alloc(1184, 255).toString("base64url") };
     const privateKeyring = createDeviceWebhookTransportPrivateKeyring({
-      activePrivateJwk: {
-        ...activeKeys.privateJwk,
-        x: "not-base64url",
-      },
+      activePrivateJwk: unusablePrivateKey,
       activeRecipientKeyId: "automation:active",
       keyringJson: JSON.stringify({
         "automation:old": {
@@ -230,14 +258,11 @@ async function createRecipientKeys(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keys = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keys = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keys.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keys.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keys.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keys.publicKey),
   };
 }
 

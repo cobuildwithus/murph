@@ -1,5 +1,6 @@
 import {
   HOSTED_RUNNER_REGION,
+  HOSTED_STANDBY_LOCATION_HINT,
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
   readHostedStandbyTarget,
@@ -61,6 +62,7 @@ export async function handleTestEnsureStandbyReadyRoute(
       releaseId,
       region: HOSTED_RUNNER_REGION,
     }),
+    { locationHint: HOSTED_STANDBY_LOCATION_HINT },
   );
   if (!coordinator.readStandbyCoordinatorState) {
     return json({ error: "Hosted standby state inspection is unavailable." }, 503);

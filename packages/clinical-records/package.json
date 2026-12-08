@@ -16,6 +16,11 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./apple-health": {
+      "types": "./dist/apple-health.d.ts",
+      "import": "./dist/apple-health.js",
+      "default": "./dist/apple-health.js"
+    },
     "./retrieval-limits": {
       "types": "./dist/retrieval-limits.d.ts",
       "import": "./dist/retrieval-limits.js",
@@ -36,7 +41,7 @@
     "@murphai/contracts": "workspace:*"
   },
   "devDependencies": {
-    "zod": "^4.5.4"
+    "zod": "^4.6.7"
   },
   "engines": {
     "node": ">=24.22.1"

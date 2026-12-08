@@ -26,7 +26,9 @@ const deviceProviderSchema = z
   .max(120)
   .regex(/^[a-z0-9][a-z0-9_-]*$/u)
 
-const deviceArgumentsSchema = z.union([
+// Discriminated so an invalid call gets only its own action's issues back,
+// not every branch's.
+const deviceArgumentsSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('companion_status') }).strict(),
   z.object({
     action: z.literal('list_accounts'),
@@ -42,23 +44,43 @@ const deviceArgumentsSchema = z.union([
     action: z.literal('reconcile'),
   }).strict(),
   z.object({
-    action: z.literal('configure_no_data_outreach'),
-    afterDays: z.number().int().min(5).max(30),
-    mode: z.literal('after_days'),
-    sourceProvider: deviceProviderSchema,
+    accountId: z.string().trim().min(1).max(191),
+    action: z.literal('disconnect'),
   }).strict(),
-  z.object({
-    action: z.literal('configure_no_data_outreach'),
-    mode: z.enum(['default', 'off']),
-    sourceProvider: deviceProviderSchema,
-  }).strict(),
+  z.discriminatedUnion('mode', [
+    z.object({
+      action: z.literal('configure_no_data_outreach'),
+      afterDays: z.number().int().min(5).max(30),
+      mode: z.literal('after_days'),
+      sourceProvider: deviceProviderSchema,
+    }).strict(),
+    z.object({
+      action: z.literal('configure_no_data_outreach'),
+      mode: z.enum(['default', 'off']),
+      sourceProvider: deviceProviderSchema,
+    }).strict(),
+  ]),
 ])
 
 export const MURPH_DEVICE_TOOL = {
   namespace: 'murph',
   name: 'device',
-  description:
-    'Work with the current authenticated member’s wearable and health-device accounts. companion_status reports lastContactAt (foreground or opportunistic background contact) and lastForegroundAt; use it alongside list_accounts when debugging Apple Health. recently_active is contact evidence only, never proof of successful Health sync, granted Health permissions, or continuous background execution. unknown includes older apps without heartbeat support. list_accounts returns matching accountId, provider, status, last sync, and safe error context. connect returns a short-lived connectUrl for a supported provider. reconcile queues a refresh for one returned accountId; queued does not mean completed. configure_no_data_outreach changes Garmin (sourceProvider garmin), Apple Health (sourceProvider apple_health_kit), or WHOOP (sourceProvider whoop_v2) check-in timing: use after_days with 5–30 days, off, or default only when the current private member message states that preference. Call configure_no_data_outreach at most once for that message; after any result, do not retry. A saved result confirms the check-in preference: acknowledge it once and finish. Off stops only these check-ins; connection and syncing stay unchanged. Never call it from a group or scheduled turn or for another provider. No data is not proof of disconnection or app closure; reserve reconnect guidance for explicit authentication failure. Never ask for or pass provider credentials, tokens, delivery routes, or generic commands.',
+  deferLoading: true,
+  description: [
+    "Manage the member's wearable and health-device connections.",
+    "list_accounts returns each account's accountId, provider, status, last sync, error code, and sources. A source's lastDataAt is when it last delivered any data, and its firstSeenAt is when it was connected.",
+    'After an empty recent read, an old lastDataAt means that source stopped sending, and a firstSeenAt minutes or hours ago means its history may still be importing.',
+    'connect returns a short-lived connectUrl for a supported provider. Send only that returned URL.',
+    'reconcile queues a refresh for one accountId. A queued refresh has not finished yet.',
+    "disconnect removes a whole account by its exact accountId from list_accounts, only on a clear private request; name the device when more than one could match. On not_finished, say they can remove Murph access in the provider's account.",
+    "companion_status reports the iPhone app's lastContactAt and lastForegroundAt. Use it with list_accounts when debugging Apple Health.",
+    'recently_active means only that the app made contact. It does not show that Health synced, that Health permissions are granted, or that the app keeps running in the background. unknown includes older app versions that do not report.',
+    'configure_no_data_outreach sets when Murph checks in after a source goes quiet. Pass a sourceProvider from list_accounts. Use mode after_days with afterDays from 5 to 30, or mode off, or mode default.',
+    "Call it once, and only when the member's current private message asks for or agrees to that change.",
+    'off stops only these check-ins and leaves the connection and syncing unchanged.',
+    'Missing data does not show that a source is disconnected or that the app is closed, so suggest reconnecting only after an authentication failure.',
+    'Never ask for provider passwords or tokens.',
+  ].join(' '),
   inputSchema: z.toJSONSchema(deviceArgumentsSchema, { io: 'input' }),
 } as const
 
@@ -109,19 +131,19 @@ export async function executeDeviceDynamicTool(input: {
   request: Extract<DeviceDynamicToolRequest, { kind: 'device' }>
 }): Promise<MurphDynamicToolExecutionResult> {
   try {
-    if (
-      input.request.request.action === 'configure_no_data_outreach'
-      && !input.acceptedInputAuthority
-    ) {
+    const action = input.request.request.action
+    const requiresPrivateInput = action === 'configure_no_data_outreach' || action === 'disconnect'
+    if (requiresPrivateInput && !input.acceptedInputAuthority) {
       return deviceTextResult(
         false,
-        'no-data outreach can only be changed from current private member input',
+        action === 'disconnect'
+          ? 'A device can only be disconnected on a current private member request.'
+          : 'no-data outreach can only be changed from current private member input',
         'authority_rejected',
       )
     }
     const response = await input.deviceTool.request(input.request.request, {
-      ...(input.request.request.action === 'configure_no_data_outreach'
-        && input.acceptedInputAuthority
+      ...(requiresPrivateInput && input.acceptedInputAuthority
         ? { acceptedInputAuthority: input.acceptedInputAuthority }
         : {}),
       signal: input.abortSignal ?? null,
@@ -457,28 +479,38 @@ function serializeDeviceToolResponse(
     ? {
         accounts: response.accounts.map((account) => ({
           accountId: account.accountId,
-          displayName: account.displayName,
-          lastErrorCode: account.lastErrorCode,
-          lastSyncCompletedAt: account.lastSyncCompletedAt,
+          ...(account.displayName != null ? { displayName: account.displayName } : {}),
+          ...(account.lastErrorCode != null ? { lastErrorCode: account.lastErrorCode } : {}),
+          ...(account.lastSyncCompletedAt != null ? { lastSyncCompletedAt: account.lastSyncCompletedAt } : {}),
           provider: account.provider,
           status: account.status,
+          ...(account.sources?.length ? {
+            sources: account.sources.map((source) => ({
+              sourceProvider: source.sourceProvider,
+              status: source.status,
+              firstSeenAt: source.firstSeenAt,
+              ...(source.lastDataAt ? { lastDataAt: source.lastDataAt } : {}),
+            })),
+          } : {}),
         })),
-        action: response.action,
-        provider: response.provider,
-        sourceProvider: response.sourceProvider,
+        ...(response.provider != null ? { provider: response.provider } : {}),
+        ...(response.sourceProvider != null ? { sourceProvider: response.sourceProvider } : {}),
       }
     : response.action === 'connect'
       ? {
           action: response.action,
+          // The Web route sets authorizationUrl to the same connectUrl that
+          // the description and skills tell the model to send.
           link: {
-            authorizationUrl: response.link.authorizationUrl,
             connectUrl: response.link.connectUrl,
             expiresAt: response.link.expiresAt,
             provider: response.link.provider,
             providerLabel: response.link.providerLabel,
           },
         }
-      : response.action === 'reconcile'
+      : response.action === 'disconnect'
+        ? { action: response.action, status: response.status }
+        : response.action === 'reconcile'
         ? {
           accountId: response.accountId,
           action: response.action,

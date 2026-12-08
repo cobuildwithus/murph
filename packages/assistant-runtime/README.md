@@ -4,6 +4,40 @@ Workspace-private headless hosted/runtime surface for Murph assistant execution.
 
 This package exists so hosted runtimes such as `apps/cloudflare` do not need to import their execution seams directly from the public `@murphai/murph` CLI package.
 
+Invocations pass environment and workspace roots explicitly. Child-process env
+projection does not replace the parent environment or change its working directory.
+Email retention uses the trusted mailbox occurrence time as receipt time; the
+sender-controlled message Date header is message metadata only.
+
+The optional `customConnections` platform port supplies only approved mount
+identity (id, slug, generation, catalog). It is passed into hosted execution
+context without reading it. The engine reads it when an eligible personal
+ordinary hosted turn plans; the Cloudflare implementation memoizes that read
+for the invocation. Web owns all connection credentials and admission checks.
+
+Background notifications yield at the existing delivery checkpoint before
+another automation decision or managed-automation setup. Queue-only cron work
+also yields after creating pending output. The existing outbox dispatch and
+retry owners record acceptance; later notifications derive bounded context
+from those receipts. Pending text never counts as a prior send, and a failed
+send creates no indefinite scheduling barrier.
+
+Ordinary Linq text sends to the current delivery context claim Web
+egress authority once, before building the provider request. A reply must carry
+its matching inbound message ID; sends without one retain route/alias resolution
+through the existing two calls. The matching context accepts thread and explicit
+targets; participant targets cannot match.
+A direct reply carries the home-route fallback flag, and it does not change
+this: Web resolves an anchored reply to its inbound's chat and never re-homes a
+claiming call, so a chat the member no longer owns is rejected before any claim.
+Unanchored home-route fallback sends, cards, any media, reviewed/private Assistant Ask
+completions, progress updates, reactions and voice memos keep their existing
+authority ordering. Web must return the resolved route even for an already
+started claim; legacy already-started errors without a route fail closed.
+Provider-entry liveness checks and attempt stamping remain at every fetch.
+Dispatch-fence timing begins with the claim; ordinary sends report zero
+route-authority-check time. The direct iMessage turn-commit probe is unchanged.
+
 Stopping the active mailbox watcher cancels its system HTTP fetch, preserving
 the system watermark for retry. Conversation imports keep their completion
 boundary, and stop still joins in-flight canonical persistence or rollback.
@@ -14,6 +48,12 @@ The existing provider-start callback emits
 `automationSessionPreflightMs`, `automationCrossSessionContextMs`, and
 `automationPromptPreparationMs` when available. These describe preparation
 before reply-started, add no awaits, and also remain in the latency trace.
+
+Assistant/system phase composition constructs shared progress and wake fields
+once, retaining the existing distinction between an omitted wake and explicit
+wake clearing. Checkpoint callbacks stay ordered at their existing publication
+barriers; foreground ownership and autonomous wake classification remain attached
+to the same results. This changes no persisted format or additional wake source.
 
 Current responsibilities:
 
@@ -63,6 +103,8 @@ Current responsibilities:
   canonical imports can safely reuse core’s process-local event identity index, while
   cumulative progress remains observable and the service-owned foreground
   yield check still runs between jobs
+- preserve the importer's optional pass-scope method through the hosted error
+  translation wrapper so the existing bounded cache spans that same worker drain
 - run inbox media retention during existing idle checkpoint maintenance so raw inbox image/audio bytes expire at their ordinary deadline, while unprotected hosted video bytes expire immediately and stay outside every new snapshot without a separate scheduler
 - run bounded post-device-sync dense raw retention through the core dense-prune primitive, logging only counts, byte totals, and tombstone totals
 - build the encrypted hosted browser-vault replica from one strict canonical source snapshot, with its metric projection derived in memory instead of through local SQLite, plus schema-valid saved experiment outcomes referenced by canonical experiment frontmatter; referenced outcome bytes participate in source freshness, while invalid, escaping, missing, or mismatched references are omitted fail-closed
@@ -70,7 +112,7 @@ Current responsibilities:
 - own the canonical hosted runtime launch spec: semantic env split,
   forwarded env profiles, platform-only runtime config, typed resolved config,
   typed parser toolchain validation, commit timeout, and child-env projection helpers
-- keep hosted execution local-runtime-first: normal hosted turns write mailbox and assistant input state into the warm container, may defer intermediate foreground checkpoints, services its projected wakes of every reason through the existing wakeable wait before the idle floor or retained-work deadline, including clean voice retention; device timers enter the existing mailbox claim owner and repeated no-progress wake keys stay bounded, and otherwise keep dirty state dirty until the runtime-owned idle-floor—or last-chance shutdown—`idle_shutdown` checkpoint succeeds
+- keep hosted execution local-runtime-first: normal hosted turns write mailbox and assistant input state into the warm container, may defer intermediate foreground checkpoints, services its projected wakes of every reason through the existing wakeable wait before the idle floor or retained-work deadline; device timers enter the existing mailbox claim owner and repeated no-progress wake keys stay bounded, and otherwise keep dirty state dirty until the runtime-owned idle-floor—or last-chance shutdown—`idle_shutdown` checkpoint succeeds
 - prune assistant-generated delivery staging before snapshot construction when
   the outbox inventory is trusted: existing active files remain protected, a
   missing active reference is counted without blocking safe cleanup of other
@@ -208,6 +250,15 @@ provider acceptance is pending. Typing never blocks admission. Failed staging,
 self-authored input, consumed replay, disabled auto-replies, and unbound routes do
 not start preparation; failed admission cancels an unclaimed handle. Attachment
 evidence and canonical receipt/watermark checkpoints keep their existing gates.
+Direct iMessage typing asks Web once for confirmed burst tapback coverage, after
+500 ms from the first typing request, with a one-second lookup budget.
+Only literal `ackCovered: true` holds the existing engine-owned typing handle;
+errors, timeouts and old Web responses start typing. Final-answer start or the
+30-second deadline releases it. Preparation and the turn share that decision
+and deadline; receipt time is not carried by the typing delivery context.
+Web's typing branch is advisory, read-only, and outside delivery locks. Roll
+out Web before the runner. Disabling `HOSTED_LINQ_ACK_REACTIONS` makes new reads
+uncovered; already-held handles drain on final answer, deadline or stop.
 Runtime status checkpoints resolve independent pending-input, outbox,
 provider-cleanup, system-mailbox and cron wake reads concurrently (at most five).
 Wake selection keeps its existing precedence; every started read settles before
@@ -361,6 +412,18 @@ the pass finite, and the runtime enforces the raw manifest's per-page and total
 resource-count caps before import; raw FHIR is never added to a model prompt or
 runtime log.
 
+When a prepared clinical fact has a whitespace-only note body, apply uses the
+frozen fact’s statement as the body of the canonical note. This also works for
+jobs restored from a checkpoint.
+
+A clinical enrichment job waiting for extraction keeps its future retry time.
+Once that time passes, an empty cache starts a fresh one-minute wait. A ready
+result can wake its job earlier. A thrown apply error uses the ordinary mailbox
+backoff, which reaches fifteen minutes once the job is at least ten minutes old
+and has had at least ten attempts. The runner records the failure classification
+and attempt count so an operator can distinguish repeated failures from work
+yielding to a checkpoint.
+
 The current implementation imports its local-only assistant runtime plus the canonical vault/inbox app surfaces directly from `@murphai/assistant-engine`, and explicit operator/setup owner subpaths such as `@murphai/operator-config/operator-config`, `@murphai/operator-config/hosted-assistant-config`, and `@murphai/operator-config/text/shared`. Shared hosted execution contracts remain owned by `@murphai/hosted-execution`; this package should not re-export that surface.
 
 Hosted runtime env/config helpers that Cloudflare needs at the app boundary export from
@@ -406,13 +469,32 @@ Device import yield reasons and receipt-capacity slicing are specified in
 [`agent-docs/RELIABILITY.md`](../../agent-docs/RELIABILITY.md).
 
 
-### Background stale retry discovery
+### Pending reply ownership
 
-Background input selection reuses its content-retention event snapshot for stale
-retry discovery. Retention still owns the full-store scan; retry discovery does
-not perform a second scan. It groups recent pending member messages by exact
-source/account/thread, considers only later member inputs in those chats, and
-stops at the newest replied or committed-reply evidence per chat. System inputs
-and image completions cannot supersede member messages. The caller's abort
-signal reaches history listing, retention, compaction and retry evidence checks.
-No prompt, reply policy, persisted index, or foreground provider input changes.
+An answered newer message does not settle an earlier unanswered input. Background
+selection retains that input until its own terminal evidence or the separate
+privacy content-retention limit applies. A fifteen-minute delay never settles it. Historical suppression evidence stays terminal.
+Retention owns the full-store scan; selection no longer scans later chat messages
+or reads their terminal evidence to infer supersession.
+
+A selected reply's dated retry belongs to the current invocation regardless of
+foreground or background selection. Both phase result paths carry that deadline
+to the existing hot-wake timer. Aggregate cron, cleanup and outbox wake times do
+not confer this authority; publication gates and no-progress wake keys remain.
+
+Deferred background delivery uses the current durable-effect cancellation scope
+alongside the original phase signal, including provider cleanup. A batch carrying
+a current-turn reply preserves its delivery priority across scheduling wakes.
+Cancellation before provider entry releases only exact prepared claims; provider
+entry uncertainty and accepted receipts continue to prevent blind resend.
+
+
+Group departure uses the existing group-tool port with accepted-input origin;
+the runtime adds no Linq room context, including on RCS. Web derives the room
+from the persisted input. The marker makes transport replay safe with only one
+provider leave attempt. Deploy Web and its additive reason expansion before
+Cloudflare enables the tool. Older runners already deny revoked route egress
+and durably settle stale notifications; no new egress error is introduced.
+Typing already in flight and poll notifications admitted before the leave can
+still run, but route loss denies their output. See `ARCHITECTURE.md` for the
+sticky local-departure and game-history contracts.

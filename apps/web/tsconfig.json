@@ -37,6 +37,9 @@
       "@murphai/clinical-records/retrieval-limits": [
         "../../packages/clinical-records/src/retrieval-limits.ts"
       ],
+      "@murphai/clinical-records/apple-health": [
+        "../../packages/clinical-records/src/apple-health.ts"
+      ],
       "@murphai/contracts": [
         "../../packages/contracts/src/index.ts"
       ],
@@ -51,6 +54,9 @@
       ],
       "@murphai/contracts/journal-presentation": [
         "../../packages/contracts/src/journal-presentation.ts"
+      ],
+      "@murphai/contracts/supplement-label": [
+        "../../packages/contracts/src/supplement-label.ts"
       ],
       "@murphai/contracts/zod-runtime": [
         "../../packages/contracts/src/zod-runtime.ts"
@@ -94,8 +100,8 @@
       "@murphai/hosted-execution/auth": [
         "../../packages/hosted-execution/src/auth.ts"
       ],
-      "@murphai/hosted-execution/voice-control": [
-        "../../packages/hosted-execution/src/voice-control.ts"
+      "@murphai/hosted-execution/provider-webhook-events": [
+        "../../packages/hosted-execution/src/provider-webhook-events.ts"
       ],
       "@murphai/hosted-execution/assistant-identifiers": [
         "../../packages/hosted-execution/src/assistant-identifiers.ts"
@@ -136,6 +142,9 @@
       "@murphai/hosted-execution/clinical-records": [
         "../../packages/hosted-execution/src/clinical-records.ts"
       ],
+      "@murphai/hosted-execution/clinical-records-boundary": [
+        "../../packages/hosted-execution/src/clinical-records-boundary.ts"
+      ],
       "@murphai/hosted-execution/contracts": [
         "../../packages/hosted-execution/src/contracts.ts"
       ],
@@ -168,6 +177,9 @@
       ],
       "@murphai/hosted-execution/usage-diagnostics": [
         "../../packages/hosted-execution/src/usage-diagnostics.ts"
+      ],
+      "@murphai/hosted-execution/request-input": [
+        "../../packages/hosted-execution/src/request-input.ts"
       ],
       "@murphai/hosted-execution/plan-usage": [
         "../../packages/hosted-execution/src/plan-usage.ts"
@@ -226,6 +238,9 @@
       "@murphai/runtime-state/assistant-generated-deliveries": [
         "../../packages/runtime-state/src/assistant-generated-deliveries.ts"
       ],
+      "@murphai/runtime-state/assistant-ids": [
+        "../../packages/runtime-state/src/assistant-ids.ts"
+      ],
       "@murphai/runtime-state/cli-timing": [
         "../../packages/runtime-state/src/cli-timing.ts"
       ],
@@ -274,20 +289,35 @@
       "@murphai/query/browser-overview": [
         "../../packages/query/src/browser-overview.ts"
       ],
+      "@murphai/query/browser-replica": [
+        "../../packages/query/src/browser-replica.ts"
+      ],
       "@murphai/query/browser-replica-client": [
         "../../packages/query/src/browser-replica-client.ts"
       ],
       "@murphai/query/browser-replica-server": [
         "../../packages/query/src/browser-replica-server.ts"
       ],
+      "@murphai/query/medical-summary-pdf": [
+        "../../packages/query/src/medical-summary-pdf.ts"
+      ],
       "@murphai/vault-usecases/clinical-records": [
         "../../packages/vault-usecases/src/clinical-records.ts"
+      ],
+      "@murphai/vault-usecases/clinical-enrichment": [
+        "../../packages/vault-usecases/src/clinical-enrichment.ts"
+      ],
+      "@murphai/vault-usecases/clinical-duplicate-cleanup": [
+        "../../packages/vault-usecases/src/clinical-duplicate-cleanup.ts"
       ],
       "@murphai/core": [
         "../../packages/core/src/index.ts"
       ],
       "@murphai/core/event-read": [
         "../../packages/core/src/event-read.ts"
+      ],
+      "@murphai/core/clinical-event-read": [
+        "../../packages/core/src/clinical-event-read.ts"
       ],
       "@murphai/importers": [
         "../../packages/importers/src/index.ts"
@@ -396,6 +426,48 @@
       ],
       "@murphai/hosted-execution/companion-presence": [
         "../../packages/hosted-execution/src/companion-presence.ts"
+      ],
+      "@murphai/contracts/recap-show": [
+        "../../packages/contracts/src/recap-show.ts"
+      ],
+      "@murphai/contracts/recap-material": [
+        "../../packages/contracts/src/recap-material.ts"
+      ],
+      "@murphai/contracts/validation-error": [
+        "../../packages/contracts/src/validation-error.ts"
+      ],
+      "@murphai/contracts/elevenlabs-music": [
+        "../../packages/contracts/src/elevenlabs-music.ts"
+      ],
+      "@murphai/contracts/recap-validation": [
+        "../../packages/contracts/src/recap-validation.ts"
+      ],
+      "@murphai/operator-config/generated-audio": [
+        "../../packages/operator-config/src/generated-audio.ts"
+      ],
+      "@murphai/contracts/constants": [
+        "../../packages/contracts/src/constants.ts"
+      ],
+      "@murphai/contracts/zod": [
+        "../../packages/contracts/src/zod.ts"
+      ],
+      "@murphai/contracts/time": [
+        "../../packages/contracts/src/time.ts"
+      ],
+      "@murphai/contracts/shares": [
+        "../../packages/contracts/src/shares.ts"
+      ],
+      "@murphai/contracts/health-entities": [
+        "../../packages/contracts/src/health-entities.ts"
+      ],
+      "@murphai/vault-usecases/json-input": [
+        "../../packages/vault-usecases/src/json-input.ts"
+      ],
+      "@murphai/vault-usecases/option-utils": [
+        "../../packages/vault-usecases/src/option-utils.ts"
+      ],
+      "@murphai/vault-usecases/health-cli-descriptors": [
+        "../../packages/vault-usecases/src/health-cli-descriptors.ts"
       ]
     },
     "sourceMap": false,

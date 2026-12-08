@@ -15,6 +15,16 @@ describe("shared game progress", () => {
   it("does not call a grace-window blank day missed", () => {
     expect(gameChatProgress(state(), new Date("2030-03-05T03:30:00Z")).players[0].days[0].status).toBe("due");
   });
+  it("counts only eligible dates toward a late group player's target", () => {
+    const input = state();
+    input.game.seats = 10;
+    input.players[1].joinedAt = new Date("2030-03-08T12:00:00Z");
+    const targets = () => gameChatProgress(input, new Date("2030-03-09T12:00:00Z")).players.map(player => player.target);
+    expect(targets()).toEqual([5, 1]);
+    input.game.terms.versions[0].schedule = { count: 6 };
+    expect(targets()).toEqual([6, 3]);
+  });
+
   it("uses each player's time zone", () => {
     const input = state(); input.players[1].timeZone = "America/Los_Angeles";
     const players = gameChatProgress(input, new Date("2030-03-05T07:00:00Z")).players;
@@ -31,6 +41,16 @@ describe("shared game progress", () => {
     expect(result.players[0]).toMatchObject({ score: 1, currentEntryId: "entry_retake", attemptsRemaining: 0 });
     expect(JSON.stringify(result)).not.toMatch(/private|excuse|media|withdrawn/iu);
     expect(result.players[1].days[0].status).toBe("missed");
+  });
+  it("never shows a day its player marked not done as posted, in a pair or a group game", () => {
+    for (const seats of [2, 10]) {
+      const input = state(); input.game.seats = seats;
+      input.entries = [{ id: "entry_marked", memberId: "player_a", dayIndex: 0, kind: "words", attempt: 1, incomplete: true,
+        receivedAt: new Date("2030-03-04T12:00:00Z"), blurHash: null, withdrawnAt: null, mediaKeys: [] }];
+      const player = gameChatProgress(input, new Date("2030-03-05T12:00:00Z")).players[0];
+      expect(player.days[0].status).not.toBe("posted");
+      expect(player.score).toBe(0);
+    }
   });
   it("uses historical terms for earlier dates and the updated schedule only from its effective day", () => {
     const input = state();

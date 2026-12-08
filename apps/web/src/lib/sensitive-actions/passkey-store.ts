@@ -15,6 +15,7 @@ export interface ApprovalPasskeyState {
   credentials: ApprovalPasskey[];
   encrypted: string | null;
   memberId: string;
+  recoveryHashEncrypted: string | null;
 }
 
 export interface PreparedApprovalPasskeyWrite {
@@ -31,7 +32,7 @@ export async function readApprovalPasskeyState(input: {
     where: { memberId: input.memberId },
   });
   if (!record) {
-    return { credentials: [], encrypted: null, memberId: input.memberId };
+    return { credentials: [], encrypted: null, memberId: input.memberId, recoveryHashEncrypted: null };
   }
   const plaintext = await decryptHostedWebNullableString({
     field: APPROVAL_CREDENTIALS_FIELD,
@@ -46,6 +47,7 @@ export async function readApprovalPasskeyState(input: {
     credentials: parseApprovalPasskeys(plaintext),
     encrypted: record.credentialsEncrypted,
     memberId: input.memberId,
+    recoveryHashEncrypted: record.recoveryHashEncrypted,
   };
 }
 
@@ -54,7 +56,7 @@ export async function readApprovalPasskeyState(input: {
 export async function prepareApprovalPasskeyWrite(input: {
   credentials: ApprovalPasskey[];
   prisma: PrismaClient;
-  state: ApprovalPasskeyState;
+  state: Pick<ApprovalPasskeyState, "encrypted" | "memberId">;
 }): Promise<PreparedApprovalPasskeyWrite> {
   const serialized = JSON.stringify(input.credentials);
   parseApprovalPasskeys(serialized);

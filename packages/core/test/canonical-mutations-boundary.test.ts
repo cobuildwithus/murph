@@ -83,10 +83,10 @@ test("append-style mutation ports bypass the outer canonical write lock while ex
   const vaultRoot = await makeTempDirectory("murph-core-boundary-lock");
   await initializeVault({ vaultRoot });
 
-  const { withCanonicalWriteLockScope } = await import("../src/operations/canonical-write-lock.ts");
-  const scopeMock = vi.mocked(withCanonicalWriteLockScope);
+  const { withCanonicalWriteLock } = await import("../src/operations/canonical-write-lock.ts");
+  const outerLockMock = vi.mocked(withCanonicalWriteLock);
 
-  scopeMock.mockClear();
+  outerLockMock.mockClear();
 
   await addMeal({
     vaultRoot,
@@ -94,7 +94,7 @@ test("append-style mutation ports bypass the outer canonical write lock while ex
     note: "Lunch",
   });
 
-  assert.equal(scopeMock.mock.calls.length, 0);
+  assert.equal(outerLockMock.mock.calls.length, 0);
 
   await addActivitySession({
     vaultRoot,
@@ -125,7 +125,7 @@ test("append-style mutation ports bypass the outer canonical write lock while ex
     },
   });
 
-  assert.equal(scopeMock.mock.calls.length, 2);
+  assert.equal(outerLockMock.mock.calls.length, 2);
 });
 
 test("only exact document reuse and workout completion reads use the outer canonical write lock", async () => {
@@ -135,20 +135,20 @@ test("only exact document reuse and workout completion reads use the outer canon
   await fs.writeFile(sourcePath, "session,exercise\na,Squat\n", "utf8");
   await initializeVault({ vaultRoot });
 
-  const { withCanonicalWriteLockScope } = await import("../src/operations/canonical-write-lock.ts");
-  const scopeMock = vi.mocked(withCanonicalWriteLockScope);
-  scopeMock.mockClear();
+  const { withCanonicalWriteLock } = await import("../src/operations/canonical-write-lock.ts");
+  const outerLockMock = vi.mocked(withCanonicalWriteLock);
+  outerLockMock.mockClear();
 
   const source = await importDocument({ vaultRoot, sourcePath });
-  assert.equal(scopeMock.mock.calls.length, 0);
+  assert.equal(outerLockMock.mock.calls.length, 0);
   const reused = await importDocument({ vaultRoot, sourcePath, reuseExact: true });
   assert.equal(reused.created, false);
-  assert.equal(scopeMock.mock.calls.length, 1);
+  assert.equal(outerLockMock.mock.calls.length, 1);
   assert.equal(await resolveWorkoutSourceImportStatus({
     vaultRoot,
     rawRef: source.raw.relativePath,
   }), "not_imported");
-  assert.equal(scopeMock.mock.calls.length, 2);
+  assert.equal(outerLockMock.mock.calls.length, 2);
 });
 
 test("high-level core experiment mutation ports reject invalid experiment statuses consistently", async () => {

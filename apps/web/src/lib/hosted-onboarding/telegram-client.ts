@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
 import {
@@ -41,11 +42,13 @@ function requireHostedTelegramBotToken(): string {
  */
 export async function callHostedTelegramApi(input: {
   body: unknown;
+  /** Defaults to the deployment's TELEGRAM_BOT_TOKEN. */
+  botToken?: string;
   method: string;
   readJson?: boolean;
   signal?: AbortSignal;
 }): Promise<unknown | null> {
-  const token = requireHostedTelegramBotToken();
+  const token = input.botToken ?? requireHostedTelegramBotToken();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), HOSTED_TELEGRAM_REQUEST_TIMEOUT_MS);
   const onAbort = () => controller.abort();
@@ -58,6 +61,7 @@ export async function callHostedTelegramApi(input: {
         body: JSON.stringify(input.body),
         headers: { "content-type": "application/json" },
         method: "POST",
+        redirect: "manual",
         signal: controller.signal,
       });
     } catch {
@@ -163,7 +167,7 @@ export async function getHostedTelegramGroupTitle(input: {
 }): Promise<string | null> {
   const target = parseTelegramThreadTarget(input.threadId);
   if (!target) {
-    throw new TypeError("Hosted Telegram group read requires a valid thread id.");
+    throw new ContractValidationError("Hosted Telegram group read requires a valid thread id.");
   }
 
   const payload = await callHostedTelegramApi({
@@ -202,7 +206,7 @@ export async function sendHostedTelegramTextMessage(input: {
   const chatId = normalizeNullableString(input.target.chatId);
   const message = normalizeNullableString(input.message);
   if (!chatId || !message) {
-    throw new TypeError("Hosted Telegram text delivery requires a target and message.");
+    throw new ContractValidationError("Hosted Telegram text delivery requires a target and message.");
   }
 
   const replyToMessageId = typeof input.replyToMessageId === "number"

@@ -182,13 +182,11 @@ vi.mock("@/src/lib/hosted-crypto/env", async (importOriginal) => {
   >("@/src/lib/hosted-crypto/gcp-kms");
   const authoritySignKeyVersionName =
     "projects/example/locations/global/keyRings/hosted/cryptoKeys/authority/cryptoKeyVersions/1";
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -201,8 +199,8 @@ vi.mock("@/src/lib/hosted-crypto/env", async (importOriginal) => {
   const gcpKms = createHostedGcpKmsClientFromEnv({
     HOSTED_CRYPTO_ENV: "test",
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
     NODE_ENV: "test",
   });
@@ -577,9 +575,6 @@ describe.skipIf(!runPostgresProof)(
               phoneNumber: participantPhone,
               prisma,
 
-              signupPhoneCodeSendAttemptId: null,
-              signupPhoneCodeSendAttemptStartedAt: null,
-              signupPhoneCodeSentAt: null,
               signupPhoneNumber: null,
             })),
             maskedPhoneNumberHint: `*** ${participantPhone.slice(-4)}`,
@@ -4085,9 +4080,6 @@ describe.skipIf(!runPostgresProof)(
               phoneNumber: fixture.participantPhone,
               prisma: fixture.deletionPrisma,
 
-              signupPhoneCodeSendAttemptId: null,
-              signupPhoneCodeSendAttemptStartedAt: null,
-              signupPhoneCodeSentAt: null,
               signupPhoneNumber: null,
             })),
             maskedPhoneNumberHint:
@@ -4911,9 +4903,6 @@ async function createGroupLineRecoveryFixture():
         phoneNumber: participantPhone,
         prisma,
 
-        signupPhoneCodeSendAttemptId: null,
-        signupPhoneCodeSendAttemptStartedAt: null,
-        signupPhoneCodeSentAt: null,
         signupPhoneNumber: null,
       })),
       maskedPhoneNumberHint: `*** ${participantPhone.slice(-4)}`,
@@ -5142,9 +5131,6 @@ async function createPhoneBoundMemberIdentityTx(input: {
         phoneNumber: input.phoneNumber,
         prisma: input.tx,
 
-        signupPhoneCodeSendAttemptId: null,
-        signupPhoneCodeSendAttemptStartedAt: null,
-        signupPhoneCodeSentAt: null,
         signupPhoneNumber: null,
       })),
       maskedPhoneNumberHint: `*** ${input.phoneNumber.slice(-4)}`,

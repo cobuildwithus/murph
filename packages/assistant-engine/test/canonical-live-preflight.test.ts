@@ -20,7 +20,7 @@ import * as bootstrap from '../src/assistant/cli-surface-bootstrap.js'
 import { createCanonicalLiveFixture, createCanonicalReminderAutomationPort, runCanonicalReminderJourney } from './support/canonical-live-journeys.js'
 
 const cli = fileURLToPath(new URL('../../cli/dist/bin.js', import.meta.url))
-const config = { codexHome: null, env: {}, model: 'gpt-6-sol', modelProvider: 'openai' }
+const config = { codexHome: null, env: {}, model: 'gpt-6.2-sol', modelProvider: 'openai' }
 
 afterEach(() => { vi.resetAllMocks() })
 
@@ -117,4 +117,13 @@ it('executes the actual automation dynamic tool with the fixture port and reject
     expect((await listAutomations({ vaultRoot: fixture.vault })).count).toBe(1)
     expect(requests).toEqual([request.request])
   } finally { await fixture.close() }
+})
+
+
+it.each([1, 2])('rejects missing public reference artifact %s before allocating the natural-goal fixture', async (artifactIndex) => {
+  for (let index = 0; index < artifactIndex; index++) vi.mocked(access).mockResolvedValueOnce(undefined)
+  vi.mocked(access).mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }))
+  await expect(createCanonicalLiveFixture(config, 'linq', { requirePublicReferences: true })).rejects.toThrow('pnpm health-commons:generate')
+  expect(mkdtemp).not.toHaveBeenCalled()
+  expect(sendAssistantMessageLocal).not.toHaveBeenCalled()
 })

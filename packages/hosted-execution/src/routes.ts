@@ -4,10 +4,10 @@ export const HOSTED_MACHINE_ROUTE_PREFIX = "/api/internal/";
 export const HOSTED_RUNTIME_DATA_API_PATHS: readonly string[] = ["/api/foods", "/api/supplements"];
 
 export const HOSTED_RUNTIME_POLL_TOOL_PATH = "/api/internal/hosted-execution/polls/tool";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type { HostedExecutionResolvedLinqDeliveryRoute } from "./contracts.ts";
 
 export const HOSTED_RUNTIME_MAILBOX_FETCH_PATH = "/api/internal/hosted-mailbox/fetch";
-export const HOSTED_RUNTIME_VOICE_INPUT_PATH = "/api/internal/hosted-mailbox/voice-input";
 export const HOSTED_RUNTIME_MAILBOX_PAYLOAD_FETCH_PATH =
   "/api/internal/hosted-mailbox/payload/fetch";
 export const HOSTED_RUNTIME_MEMBER_ACTION_OUTCOME_PATH =
@@ -77,7 +77,7 @@ export function parseHostedRuntimeOwnerReleaseSearch(
       && !immediateRecheckRequested
     )
   ) {
-    throw new TypeError("Hosted runtime owner-release query is invalid.");
+    throw new ContractValidationError("Hosted runtime owner-release query is invalid.");
   }
 
   const canonical = runtimeAttemptId === null
@@ -87,7 +87,7 @@ export function parseHostedRuntimeOwnerReleaseSearch(
         runtimeAttemptId,
       });
   if (value !== canonical) {
-    throw new TypeError("Hosted runtime owner-release query is invalid.");
+    throw new ContractValidationError("Hosted runtime owner-release query is invalid.");
   }
 
   return {
@@ -102,7 +102,7 @@ function requireHostedRuntimeOwnerReleaseAttemptId(value: string): string {
     || value.length > 192
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(value)
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime owner-release runtimeAttemptId must be a bounded opaque identifier.",
     );
   }
@@ -182,6 +182,10 @@ export type HostedRuntimeLinqDeliveryPosture =
 
 export const HOSTED_RUNTIME_LINQ_DELIVERY_BLOCK_CODES = [
   "automation_engagement_paused",
+  "clinical_authority_unavailable",
+  "clinical_checkpoint_pending",
+  "clinical_window_closed",
+  "clinical_imessage_only_unavailable",
   "operator_disabled",
   "line_flagged",
   "line_critical",

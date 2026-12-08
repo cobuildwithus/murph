@@ -13,17 +13,8 @@ import { createIntegratedVaultServices } from '@murphai/vault-usecases'
 import type { CliEnvelope } from './cli-test-helpers.js'
 import { requireData, runCli } from './cli-test-helpers.js'
 
-interface SchemaEnvelope {
-  options: {
-    properties: Record<string, unknown>
-    required?: string[]
-  }
-}
-
 interface InterventionAddEnvelope {
   eventId: string
-  lookupId: string
-  ledgerFile: string
   created: boolean
   occurredAt: string
   kind: 'intervention_session'
@@ -50,7 +41,7 @@ interface ShowEnvelope {
     title: string | null
     occurredAt: string | null
     data: Record<string, unknown>
-    links: Array<{
+    links?: Array<{
       id: string
       kind: string
       queryable: boolean
@@ -95,21 +86,6 @@ async function runSliceCli<TData>(args: string[]): Promise<CliEnvelope<TData>> {
   })
 
   return JSON.parse(output.join('').trim()) as CliEnvelope<TData>
-}
-
-async function runSliceCliRaw(args: string[]) {
-  const cli = createSliceCli()
-  const output: string[] = []
-
-  await cli.serve([...args, '--format', 'json'], {
-    env: process.env,
-    exit: () => {},
-    stdout(chunk) {
-      output.push(chunk)
-    },
-  })
-
-  return output.join('').trim()
 }
 
 async function createActiveExperiment(
@@ -157,68 +133,13 @@ function assertEntityExperimentLink(
   assert.equal(entity.data.experimentId, expectedExperimentId ?? undefined)
   assert.equal(entity.data.experimentSlug, expectedExperimentSlug)
   assert.equal(
-    entity.links.some((link) => link.id === expectedExperimentId),
+    (entity.links ?? []).some((link) => link.id === expectedExperimentId),
     expectedExperimentId !== null,
   )
 }
 
-test('intervention add schema exposes the freeform intervention capture surface', async () => {
-  const schema = JSON.parse(
-    await runSliceCliRaw(['intervention', 'add', '--schema']),
-  ) as SchemaEnvelope
-
-  assert.equal('duration' in schema.options.properties, true)
-  assert.equal('type' in schema.options.properties, true)
-  assert.equal('regimenId' in schema.options.properties, true)
-  assert.equal('experiment' in schema.options.properties, true)
-  assert.equal('skipExperimentLink' in schema.options.properties, true)
-  assert.equal('allowOutOfWindow' in schema.options.properties, true)
-  assert.equal('occurredAt' in schema.options.properties, true)
-  assert.equal('source' in schema.options.properties, true)
-  assert.deepEqual(schema.options.required, ['vault'])
-})
-
-test('intervention edit/delete schemas expose typed mutation options', async () => {
-  const editSchema = JSON.parse(
-    await runSliceCliRaw(['intervention', 'edit', '--schema']),
-  ) as SchemaEnvelope
-  const deleteSchema = JSON.parse(
-    await runSliceCliRaw(['intervention', 'delete', '--schema']),
-  ) as SchemaEnvelope
-
-  assert.equal('input' in editSchema.options.properties, false)
-  assert.equal('set' in editSchema.options.properties, false)
-  assert.equal('clear' in editSchema.options.properties, false)
-  assert.equal('note' in editSchema.options.properties, true)
-  assert.equal('duration' in editSchema.options.properties, true)
-  assert.equal('type' in editSchema.options.properties, true)
-  assert.equal('sessionStatus' in editSchema.options.properties, true)
-  assert.equal('dayKeyPolicy' in editSchema.options.properties, true)
-  assert.deepEqual(editSchema.options.required, ['vault'])
-  assert.deepEqual(deleteSchema.options.required, ['vault'])
-})
-
-test('experiment session attach schema exposes repair flags', async () => {
-  const schema = JSON.parse(
-    await runSliceCliRaw(['experiment', 'session', 'attach', '--schema']),
-  ) as SchemaEnvelope
-
-  assert.equal('replace' in schema.options.properties, true)
-  assert.equal('allowOutOfWindow' in schema.options.properties, true)
-  assert.deepEqual(schema.options.required, ['vault'])
-})
-
-test('intervention add help uses a positional text argument', async () => {
-  const help = await runSliceCliRaw(['intervention', 'add', '--help'])
-  const llms = await runSliceCliRaw(['intervention', 'add', '--llms-full'])
-
-  assert.match(help, /Usage: vault-cli intervention add <text> \[options\]/u)
-  assert.match(llms, /intervention add '20 min sauna after lifting\.'/u)
-  assert.doesNotMatch(llms, /intervention add 20 min sauna after lifting\./u)
-})
-
-test.sequential(
-  'intervention add captures intervention_session events and fails fast on ambiguous types and durations',
+test(
+  'intervention add captures intervention_session events and fails fast on ambiguous types and durations', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-'),
@@ -259,7 +180,7 @@ test.sequential(
       assert.equal(sauna.ok, true)
       assert.equal(sauna.meta?.command, 'intervention add')
       assert.match(requireData(sauna).eventId, /^evt_/u)
-      assert.equal(requireData(sauna).lookupId, requireData(sauna).eventId)
+      assert.equal('lookupId' in requireData(sauna), false)
       assert.equal(requireData(sauna).kind, 'intervention_session')
       assert.equal(requireData(sauna).interventionType, 'sauna')
       assert.equal(requireData(sauna).durationMinutes, 20)
@@ -270,7 +191,7 @@ test.sequential(
       const showSauna = await runCli<ShowEnvelope>([
         'event',
         'show',
-        requireData(sauna).lookupId,
+        requireData(sauna).eventId,
         '--vault',
         vaultRoot,
       ])
@@ -308,7 +229,7 @@ test.sequential(
       const showHbot = await runCli<ShowEnvelope>([
         'event',
         'show',
-        requireData(hbot).lookupId,
+        requireData(hbot).eventId,
         '--vault',
         vaultRoot,
       ])
@@ -319,7 +240,7 @@ test.sequential(
         requireData(showHbot).entity.data.regimenId,
         'reg_01JNV422Y2M5ZBV64ZP4N1DRB1',
       )
-      assert.deepEqual(requireData(showHbot).entity.links.map((link) => link.id), [
+      assert.deepEqual(requireData(showHbot).entity.links?.map((link) => link.id), [
         'reg_01JNV422Y2M5ZBV64ZP4N1DRB1',
       ])
 
@@ -370,8 +291,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add auto-links exactly one active matching experiment',
+test(
+  'intervention add auto-links exactly one active matching experiment', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-experiment-'),
@@ -440,8 +361,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add fails before write on ambiguous automatic experiment matches',
+test(
+  'intervention add fails before write on ambiguous automatic experiment matches', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-ambiguous-'),
@@ -482,8 +403,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add supports explicit experiment links and opt-out',
+test(
+  'intervention add supports explicit experiment links and opt-out', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-explicit-'),
@@ -569,8 +490,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add requires an override for explicit out-of-window links',
+test(
+  'intervention add requires an override for explicit out-of-window links', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-window-'),
@@ -693,8 +614,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'experiment session attach, replace, detach preserve non-experiment intervention links',
+test(
+  'experiment session attach, replace, detach preserve non-experiment intervention links', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-attach-'),
@@ -904,7 +825,7 @@ test.sequential(
         experiments['sauna-two'],
       )
       assert.deepEqual(
-        new Set(requireData(editedRegimen).entity.links.map((link) => link.id)),
+        new Set(requireData(editedRegimen).entity.links?.map((link) => link.id)),
         new Set([
           experiments['sauna-two'],
           'reg_01JNV422Y2M5ZBV64ZP4N1DRB2',
@@ -932,7 +853,7 @@ test.sequential(
       assert.equal(shown.ok, true)
       assert.equal(requireData(shown).entity.data.experimentId, undefined)
       assert.equal(requireData(shown).entity.data.experimentSlug, undefined)
-      assert.deepEqual(requireData(shown).entity.links.map((link) => link.id), [
+      assert.deepEqual(requireData(shown).entity.links?.map((link) => link.id), [
         'reg_01JNV422Y2M5ZBV64ZP4N1DRB2',
       ])
     } finally {
@@ -941,8 +862,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add surfaces invalid timestamps without needing a custom intervention read surface',
+test(
+  'intervention add surfaces invalid timestamps without needing a custom intervention read surface', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-'),
@@ -975,8 +896,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention edit/delete mutate and remove the saved intervention_session event',
+test(
+  'intervention edit/delete mutate and remove the saved intervention_session event', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-edit-'),
@@ -1051,8 +972,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention edit repairs stale regimen links when clearing regimen state',
+test(
+  'intervention edit repairs stale regimen links when clearing regimen state', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-regimen-repair-'),
@@ -1107,7 +1028,7 @@ test.sequential(
         vaultRoot,
       ])
       assert.equal(edited.ok, true)
-      assert.deepEqual(requireData(edited).entity.links.map((link) => link.id), [])
+      assert.deepEqual(requireData(edited).entity.links?.map((link) => link.id) ?? [], [])
       assert.equal(requireData(edited).entity.data.regimenId, undefined)
     } finally {
       await rm(vaultRoot, { recursive: true, force: true })

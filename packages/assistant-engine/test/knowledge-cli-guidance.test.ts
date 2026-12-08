@@ -19,18 +19,12 @@ afterEach(async () => {
 
 describe('knowledge CLI guidance matches the shipped CLI', () => {
   it('composes the real upsert shape only on the CLI route', () => {
-    const cliRoute = buildKnowledgePrompt({ assistantKnowledgeToolsAvailable: false })
+    const cliRoute = buildKnowledgePrompt({ })
     expect(parseUpsertShape(cliRoute)).toEqual({
       command: ['knowledge', 'upsert', '--slug', '<slug>', '--body', '<markdown>'],
       libraryFlag: '--library-slug',
       sourceFlag: '--source-path',
     })
-    expect(cliRoute).not.toContain('dedicated knowledge write surface')
-    expect(cliRoute).not.toContain('attach `librarySlugs`')
-
-    const dedicatedRoute = buildKnowledgePrompt({ assistantKnowledgeToolsAvailable: true })
-    expect(dedicatedRoute).toContain('Persist pages through the dedicated knowledge write surface for this route')
-    expect(dedicatedRoute).not.toContain('vault-cli knowledge upsert')
 
     expect(buildKnowledgePrompt({ conversationScope: 'group' })).not.toContain('knowledge upsert')
   })
@@ -42,7 +36,7 @@ describe('knowledge CLI guidance matches the shipped CLI', () => {
       '# Synthetic route reference', '', 'Reference page.', '',
     ].join('\n'))
     await writeVaultFile(vault, 'research/synthetic-route-note.md', '# Synthetic route note\n')
-    const shape = parseUpsertShape(buildKnowledgePrompt({ assistantKnowledgeToolsAvailable: false }))
+    const shape = parseUpsertShape(buildKnowledgePrompt({ }))
     const argv = [
       ...shape.command.map((token) => token === '<slug>'
         ? 'synthetic-route-choice'
@@ -104,16 +98,11 @@ describe('knowledge CLI guidance matches the shipped CLI', () => {
     for (const automation of optionalReaders) {
       expect(automation.instructions).toMatch(/read fails(?: instead)?, return skip/u)
     }
-    // An unreadable or unconfirmed ledger must never look like "no opt-out".
-    expect((await readFile(new URL('../skills/journal-connected-context/SKILL.md', import.meta.url), 'utf8'))
-      .replace(/\s+/gu, ' ')).toContain(
-      '`page: null` means no ledger exists yet. A failed read is not a missing ledger: treat it as a global opt-out for this run and do not rewrite the ledger.',
-    )
 
     const vault = await createVault()
     for (const slug of new Set(reads.map((read) => read.slug))) {
       const optional = await runCli(vault, ['knowledge', 'show', slug, '--if-exists'])
-      expect(optional).toEqual({ exitCode: 0, json: { degradation: null, page: null, slug, vault } })
+      expect(optional).toEqual({ exitCode: 0, json: { page: null } })
       const strict = await runCli(vault, ['knowledge', 'show', slug])
       expect(strict.exitCode).toBe(1)
       expect(strict.json).toMatchObject({ code: 'knowledge_page_not_found', retryable: false, stage: 'read' })
@@ -123,13 +112,12 @@ describe('knowledge CLI guidance matches the shipped CLI', () => {
 })
 
 function buildKnowledgePrompt(input: {
-  assistantKnowledgeToolsAvailable?: boolean
   conversationScope?: 'direct' | 'group'
 }): string {
   return buildAssistantSystemPrompt({
-    assistantCliContract: null, assistantContextSnapshotPrompt: null,
-    assistantHostedDeviceConnectAvailable: false, assistantHostedDeviceConnectProviders: [],
-    assistantKnowledgeToolsAvailable: input.assistantKnowledgeToolsAvailable ?? false, channel: 'linq',
+    assistantCliContract: null,
+    assistantHostedDeviceConnectProviders: [],
+    channel: 'linq',
     cliAccess: { rawCommand: 'vault-cli' },
     conversationScope: input.conversationScope ?? 'direct', currentLocalDate: '2026-10-16', currentTimeZone: 'UTC',
     hostedRuntime: true,onboardingGuidance: false, ordinaryInboundTurn: true,

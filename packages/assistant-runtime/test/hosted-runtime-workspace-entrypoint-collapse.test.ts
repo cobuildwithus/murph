@@ -1,4 +1,5 @@
 import {
+  createWorkspaceRunRequest,
   TEST_NOW,
   TEST_USER_ID,
   createSnapshotFixtureRef,
@@ -20,57 +21,26 @@ import {
 } from "./hosted-runtime-workspace-entrypoint.harness.ts";
 
 import assert from "node:assert/strict";
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  addCaptureWithLookup,
-  CURRENT_VAULT_FORMAT_VERSION,
-  HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
-  buildIntegrationEvidencePart,
-  buildIntegrationIngestRecord,
-  findCaptureByLookup,
   initializeVault,
-  patchAutomation,
-  readJsonlRecords,
-  repairVault,
-  runCanonicalWrite,
-  showAutomation,
-  upsertAutomation,
-  validateVault,
 } from "@murphai/core";
 import {
-  HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA,
-  HOSTED_MAILBOX_PAYLOAD_SCHEMA,
-  readHostedRuntimeFailurePhaseCode,
-  type HostedMailboxFetchRequest,
-  type HostedMailboxFetchResponse,
   type HostedMailboxItem,
-  type HostedMailboxPayloadFetchRequest,
-  type HostedMailboxPayloadFetchResponse,
   type HostedRuntimeRedactedJson,
-  type HostedRuntimeLatencyTraceRequest,
-  type HostedRuntimeLogRequest,
   type HostedRuntimeAssistantConfigurationControlRequest,
-  type HostedRuntimeAssistantConfigurationSnapshot,
   type HostedRuntimeAssistantConfigurationToolResponse,
   type HostedWorkspaceCheckpointRequest,
-  type HostedWorkspaceCheckpointResponse,
-  type HostedWorkspaceReadResponse,
-  type HostedWorkspaceInvocationRequest,
-  type HostedWorkspaceState,
 } from "@murphai/hosted-execution/runtime-control";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   createCoalescingRuntimeWakeSignal,
-  HostedRuntimeCheckpointInterruptedByWakeError,
-  HostedWorkspaceRuntimeJobWorkspaceVersionMismatchError,
-  HostedWorkspaceRunnerUserMismatchError,
-  drainHostedRuntimeDeferredUsageCompletionsBestEffort,
   parseHostedAssistantWorkspaceRuntimeJobInput,
   runHostedWorkspaceRuntimeJobInProcess,
-  type HostedWorkspaceRuntimeJobOptions,
-  type HostedWorkspaceSnapshotCheckpointRequestBuilderInput,
 } from "../src/hosted-runtime.ts";
 
 beforeEach(() => { mocks.runHostedIdleCheckpointMaintenance.mockClear(); });
@@ -235,11 +205,11 @@ describe("hosted workspace runtime entrypoint", () => {
         action: "update",
         result: {
           appliesAt: "next_turn",
-          availableModels: ["gpt-6-sol", "gpt-6.1-sol"],
+          availableModels: ["gpt-6.1-terra", "gpt-6.2-sol"],
           availableReasoningEfforts: ["low", "high"],
           configurationAvailable: true,
           dormantSolPreference: false,
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           reasoningEffort: "high",
           requiredPlan: null,
           solAvailable: true,
@@ -254,7 +224,7 @@ describe("hosted workspace runtime entrypoint", () => {
           availableReasoningEfforts: [],
           configurationAvailable: false,
           dormantSolPreference: false,
-          model: "gpt-6-sol",
+          model: "gpt-6.1-terra",
           reasoningEffort: "low",
           requiredPlan: null,
           solAvailable: false,
@@ -265,11 +235,11 @@ describe("hosted workspace runtime entrypoint", () => {
         action: "update",
         result: {
           appliesAt: "next_turn",
-          availableModels: ["gpt-6-sol", "gpt-6.1-sol"],
+          availableModels: ["gpt-6.1-terra", "gpt-6.2-sol"],
           availableReasoningEfforts: ["low", "high"],
           configurationAvailable: true,
           dormantSolPreference: false,
-          model: "gpt-6-sol",
+          model: "gpt-6.1-terra",
           reasoningEffort: "low",
           requiredPlan: null,
           solAvailable: true,
@@ -280,11 +250,11 @@ describe("hosted workspace runtime entrypoint", () => {
         action: "update",
         result: {
           appliesAt: "next_turn",
-          availableModels: ["gpt-6-sol", "gpt-6.1-sol"],
+          availableModels: ["gpt-6.1-terra", "gpt-6.2-sol"],
           availableReasoningEfforts: ["low", "high"],
           configurationAvailable: true,
           dormantSolPreference: false,
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           reasoningEffort: "high",
           requiredPlan: null,
           solAvailable: true,
@@ -295,11 +265,11 @@ describe("hosted workspace runtime entrypoint", () => {
         action: "update",
         result: {
           appliesAt: "next_turn",
-          availableModels: ["gpt-6-sol", "gpt-6.1-sol"],
+          availableModels: ["gpt-6.1-terra", "gpt-6.2-sol"],
           availableReasoningEfforts: ["low", "high"],
           configurationAvailable: true,
           dormantSolPreference: false,
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           reasoningEffort: "high",
           requiredPlan: null,
           solAvailable: true,
@@ -325,7 +295,7 @@ describe("hosted workspace runtime entrypoint", () => {
         runHostedWorkspaceRuntimeJobInProcess(
           createWorkspaceRuntimeJobInput({
             forwardedEnv: {
-              HOSTED_ASSISTANT_MODEL: "gpt-6-sol",
+              HOSTED_ASSISTANT_MODEL: "gpt-6.1-terra",
               HOSTED_ASSISTANT_REASONING_EFFORT: "low",
             },
             request: {
@@ -358,11 +328,11 @@ describe("hosted workspace runtime entrypoint", () => {
                     return {
                       action: "read",
                       result: {
-                        availableModels: ["gpt-6-sol", "gpt-6.1-sol"],
+                        availableModels: ["gpt-6.1-terra", "gpt-6.2-sol"],
                         availableReasoningEfforts: ["low", "high"],
                         configurationAvailable: true,
                         dormantSolPreference: false,
-                        model: "gpt-6-sol",
+                        model: "gpt-6.1-terra",
                         reasoningEffort: "low",
                         solAvailable: true,
                       },
@@ -404,7 +374,7 @@ describe("hosted workspace runtime entrypoint", () => {
                 await configurationTool.request({
                   action: "update",
                   assistantInputId: `ain_${"1".repeat(32)}`,
-                  model: "gpt-6.1-sol",
+                  model: "gpt-6.2-sol",
                   reasoningEffort: "high",
                 });
                 assert.deepEqual(
@@ -424,28 +394,28 @@ describe("hosted workspace runtime entrypoint", () => {
                 await configurationTool.request({
                   action: "update",
                   assistantInputId: `ain_${"2".repeat(32)}`,
-                  model: "gpt-6-sol",
+                  model: "gpt-6.1-terra",
                   reasoningEffort: "low",
                 });
               } else if (assistantPhaseCalls === 3) {
                 await configurationTool.request({
                   action: "update",
                   assistantInputId: `ain_${"3".repeat(32)}`,
-                  model: "gpt-6-sol",
+                  model: "gpt-6.1-terra",
                   reasoningEffort: "low",
                 });
               } else if (assistantPhaseCalls === 4) {
                 await configurationTool.request({
                   action: "update",
                   assistantInputId: `ain_${"4".repeat(32)}`,
-                  model: "gpt-6.1-sol",
+                  model: "gpt-6.2-sol",
                   reasoningEffort: "high",
                 });
               } else if (assistantPhaseCalls === 5) {
                 await configurationTool.request({
                   action: "update",
                   assistantInputId: `ain_${"5".repeat(32)}`,
-                  model: "gpt-6.1-sol",
+                  model: "gpt-6.2-sol",
                   reasoningEffort: "high",
                 });
               }
@@ -491,33 +461,33 @@ describe("hosted workspace runtime entrypoint", () => {
       assert.deepEqual(observedTargets, [
         {
           forwardedEffort: "low",
-          forwardedModel: "gpt-6-sol",
+          forwardedModel: "gpt-6.1-terra",
           runtimeEffort: "low",
-          runtimeModel: "gpt-6-sol",
+          runtimeModel: "gpt-6.1-terra",
         },
         {
           forwardedEffort: "high",
-          forwardedModel: "gpt-6.1-sol",
+          forwardedModel: "gpt-6.2-sol",
           runtimeEffort: "high",
-          runtimeModel: "gpt-6.1-sol",
+          runtimeModel: "gpt-6.2-sol",
         },
         {
           forwardedEffort: "high",
-          forwardedModel: "gpt-6.1-sol",
+          forwardedModel: "gpt-6.2-sol",
           runtimeEffort: "high",
-          runtimeModel: "gpt-6.1-sol",
+          runtimeModel: "gpt-6.2-sol",
         },
         {
           forwardedEffort: "low",
-          forwardedModel: "gpt-6-sol",
+          forwardedModel: "gpt-6.1-terra",
           runtimeEffort: "low",
-          runtimeModel: "gpt-6-sol",
+          runtimeModel: "gpt-6.1-terra",
         },
         {
           forwardedEffort: "high",
-          forwardedModel: "gpt-6.1-sol",
+          forwardedModel: "gpt-6.2-sol",
           runtimeEffort: "high",
-          runtimeModel: "gpt-6.1-sol",
+          runtimeModel: "gpt-6.2-sol",
         },
       ]);
       assert.deepEqual(configurationRequests.map((request) => request.action), [
@@ -535,14 +505,9 @@ describe("hosted workspace runtime entrypoint", () => {
       const result = await resultPromise;
       assert.equal(result.status, "idle");
       assert.equal(checkpointRequests.length, 1);
+      // Usage attribution comes from the model bound to the warm thread, so
+      // idle maintenance takes no configured model.
       expect(mocks.runHostedIdleCheckpointMaintenance).toHaveBeenCalledOnce();
-      // Idle maintenance can still check runtime configuration, while usage
-      // attribution comes from the model actually bound to the warm thread.
-      expect(mocks.runHostedIdleCheckpointMaintenance).toHaveBeenCalledWith(
-        expect.objectContaining({
-          model: "gpt-6.1-sol",
-        }),
-      );
     } finally {
       vi.useRealTimers();
       await removeTempRoot(vaultRoot);
@@ -1357,9 +1322,7 @@ describe("hosted workspace runtime entrypoint", () => {
         createWorkspaceRuntimeJobInput({
           request: {
             attemptId: "attempt_round4_foreground_drain_loop_terminates",
-            runnerIdleTtlMs: 1,
             leaseGeneration: "9",
-            userId: TEST_USER_ID,
             workspaceVersion: "4",
           },
         }),

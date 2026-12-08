@@ -1,11 +1,19 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import type { webcrypto } from "node:crypto";
+import {
+  parseHostedRecipientPrivateJwk,
+  parseHostedRecipientPublicJwk,
+  type HostedRecipientPrivateJwk,
+  type HostedRecipientPublicJwk,
+} from "./hosted-ecdh-jwk.ts";
+
+const HOSTED_ML_KEM_WRAP_KIND = "ml-kem-768-hkdf-sha256-aes-256-gcm";
+const HOSTED_ML_KEM_WRAP_SALT = new TextEncoder().encode("murph.hosted-domain-root-mlkem768-wrap.v1");
+const HOSTED_ML_KEM_CIPHERTEXT_BYTES = 1088;
 const HOSTED_DOMAIN_ROOT_KEY_BYTES = 32;
 const HOSTED_SECURE_BOX_IV_BYTES = 12;
-const HOSTED_ECDH_WRAP_IV_BYTES = 12;
 const HOSTED_SECURE_BOX_HKDF_SALT = toArrayBuffer(
   utf8("murph.hosted-domain-secure-box.v1"),
-);
-const HOSTED_ECDH_WRAP_HKDF_SALT = toArrayBuffer(
-  utf8("murph.hosted-domain-root-ecdh-wrap.v1"),
 );
 
 export const HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA =
@@ -34,6 +42,7 @@ export const HOSTED_CRYPTO_LANES = [
   "device-webhook-transport",
   "mailbox-payload",
   "email-raw",
+  "apple-health-clinical",
   "meal-photo",
   "bundle",
   "workspace-snapshot",
@@ -63,6 +72,7 @@ export const HOSTED_CRYPTO_LANE_DOMAINS: Record<
   "email-raw": "ingress",
   "hosted-member-private-field": "control",
   "mailbox-payload": "ingress",
+  "apple-health-clinical": "ingress",
   "meal-photo": "ingress",
   "runner-secrets": "runtime",
   "workspace-snapshot": "runtime",
@@ -77,18 +87,18 @@ export const HOSTED_CRYPTO_KMS_RECIPIENT_KINDS = [
 export type HostedCryptoKmsRecipientKind =
   (typeof HOSTED_CRYPTO_KMS_RECIPIENT_KINDS)[number];
 
-export const HOSTED_CRYPTO_ECDH_RECIPIENT_KINDS = [
+export const HOSTED_CRYPTO_KEM_RECIPIENT_KINDS = [
   "cloudflare-automation-secret",
   "tee-runtime-attested",
   "recovery-offline",
 ] as const;
 
-export type HostedCryptoEcdhRecipientKind =
-  (typeof HOSTED_CRYPTO_ECDH_RECIPIENT_KINDS)[number];
+export type HostedCryptoKemRecipientKind =
+  (typeof HOSTED_CRYPTO_KEM_RECIPIENT_KINDS)[number];
 
 export type HostedCryptoRecipientKind =
   | HostedCryptoKmsRecipientKind
-  | HostedCryptoEcdhRecipientKind;
+  | HostedCryptoKemRecipientKind;
 
 export const HOSTED_CRYPTO_DOMAIN_RECIPIENT_KINDS: Record<
   HostedCryptoDomain,
@@ -121,20 +131,20 @@ export interface HostedGcpKmsWrappedDomainRootKey {
   recipient: HostedCryptoKmsRecipientKind;
 }
 
-export interface HostedEcdhWrappedDomainRootKey {
+
+export interface HostedMlKem768WrappedDomainRootKey {
   ciphertext: string;
   encryptionContext: Record<string, string>;
-  ephemeralPublicJwk: JsonWebKey;
   iv: string;
-  kind: "p256-ecdh-aesgcm";
-  recipient: HostedCryptoEcdhRecipientKind;
+  kemCiphertext: string;
+  kind: typeof HOSTED_ML_KEM_WRAP_KIND;
+  recipient: HostedCryptoKemRecipientKind;
   recipientKeyId: string;
   teePolicyId?: string;
 }
 
-export type HostedDomainRootKeyWrap =
-  | HostedGcpKmsWrappedDomainRootKey
-  | HostedEcdhWrappedDomainRootKey;
+export type HostedRecipientWrappedDomainRootKey = HostedMlKem768WrappedDomainRootKey;
+export type HostedDomainRootKeyWrap = HostedGcpKmsWrappedDomainRootKey | HostedRecipientWrappedDomainRootKey;
 
 export interface HostedDomainRootKeyEnvelopeBodyV1 {
   createdAt: string;
@@ -148,7 +158,7 @@ export interface HostedDomainRootKeyEnvelopeBodyV1 {
 }
 
 export interface HostedDomainRootKeyAuthoritySignatureV1 {
-  alg: "GCP-KMS-EC-P256-SHA256";
+  alg: "GCP-KMS-ML-DSA-65";
   keyVersionName: string;
   signedAt: string;
   signature: string;
@@ -261,6 +271,7 @@ export function buildHostedDomainRootEnvelopeSigningPayload(
 }
 
 export function attachHostedDomainRootEnvelopeSignature(input: {
+  alg: HostedDomainRootKeyAuthoritySignatureV1["alg"];
   body: HostedDomainRootKeyEnvelopeBodyV1;
   keyVersionName: string;
   signature: string;
@@ -269,7 +280,7 @@ export function attachHostedDomainRootEnvelopeSignature(input: {
   return {
     ...input.body,
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: input.alg,
       keyVersionName: requireNonEmptyString(
         input.keyVersionName,
         "Hosted domain root authority signature keyVersionName",
@@ -306,19 +317,11 @@ export function parseHostedDomainRootKeyEnvelope(
     record.authoritySignature,
     `${label}.authoritySignature`,
   );
-  const alg = requireNonEmptyString(
-    signatureRecord.alg,
-    `${label}.authoritySignature.alg`,
-  );
-  if (alg !== "GCP-KMS-EC-P256-SHA256") {
-    throw new TypeError(
-      `${label}.authoritySignature.alg must be GCP-KMS-EC-P256-SHA256.`,
-    );
-  }
+  const alg = requireLiteral(signatureRecord.alg, "GCP-KMS-ML-DSA-65", `${label}.authoritySignature.alg`);
   return {
     ...body,
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg,
       keyVersionName: requireNonEmptyString(
         signatureRecord.keyVersionName,
         `${label}.authoritySignature.keyVersionName`,
@@ -463,11 +466,7 @@ export async function openHostedSecureBox(input: {
       {
         additionalData: toArrayBuffer(input.aad),
         iv: toArrayBuffer(
-          decodeFixedBase64(
-            envelope.iv,
-            HOSTED_SECURE_BOX_IV_BYTES,
-            "Hosted secure-box IV",
-          ),
+          decodeBase64(envelope.iv),
         ),
         name: "AES-GCM",
       },
@@ -504,162 +503,126 @@ export function parseHostedSecureBoxEnvelope(
     schema: requireLiteral(record.schema, HOSTED_SECURE_BOX_ENVELOPE_SCHEMA, `${label}.schema`),
     scope: requireNonEmptyString(record.scope, `${label}.scope`),
   };
+  decodeFixedBase64(envelope.iv, HOSTED_SECURE_BOX_IV_BYTES, "Hosted secure-box IV");
   const expectedDomain = getHostedCryptoDomainForLane(envelope.lane);
   if (expectedDomain !== envelope.domain) {
-    throw new TypeError(`${label}.lane belongs to ${expectedDomain}, not ${envelope.domain}.`);
+    throw new ContractValidationError(`${label}.lane belongs to ${expectedDomain}, not ${envelope.domain}.`);
   }
   return envelope;
 }
 
-export async function wrapHostedDomainRootKeyWithP256Ecdh(input: {
+interface HostedRecipientWrapInput {
   encryptionContext: Record<string, string>;
-  recipient: HostedCryptoEcdhRecipientKind;
+  recipient: HostedCryptoKemRecipientKind;
   recipientKeyId: string;
-  recipientPublicJwk: JsonWebKey;
+  recipientPublicJwk: JsonWebKey | HostedRecipientPublicJwk;
   rootKey: Uint8Array;
   teePolicyId?: string | null;
-}): Promise<HostedEcdhWrappedDomainRootKey> {
-  const recipient = requireHostedCryptoEcdhRecipientKind(input.recipient, "ECDH wrap recipient");
-  const recipientKeyId = requireNonEmptyString(input.recipientKeyId, "ECDH wrap recipientKeyId");
-  const rootKey = requireRootKey(input.rootKey, "ECDH wrap rootKey");
-  const teePolicyId = normalizeHostedTeePolicyId(
-    input.teePolicyId ?? null,
-    recipient,
-    "ECDH wrap teePolicyId",
-  );
-  const ephemeral = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
-  const recipientPublicJwk = normalizeP256PublicJwk(
-    input.recipientPublicJwk,
-    "ECDH wrap recipientPublicJwk",
-  );
-  const recipientPublicKey = await crypto.subtle.importKey(
-    "jwk",
-    recipientPublicJwk,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-  const sharedSecret = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      { name: "ECDH", public: recipientPublicKey },
-      ephemeral.privateKey,
-      256,
-    ),
-  );
-  let wrapKey: CryptoKey;
-  const ephemeralPublicJwk = await crypto.subtle.exportKey("jwk", ephemeral.publicKey);
-  const wrapAad = buildHostedEcdhWrapAad({
-    encryptionContext: input.encryptionContext,
-    ephemeralPublicJwk,
-    recipient,
-    recipientKeyId,
-    teePolicyId,
-  });
-  try {
-    wrapKey = await deriveHostedEcdhWrapKey({
-      encryptionContext: input.encryptionContext,
-      recipient,
-      recipientKeyId,
-      sharedSecret,
-      teePolicyId,
-    });
-  } finally {
-    sharedSecret.fill(0);
-  }
-  const iv = crypto.getRandomValues(new Uint8Array(HOSTED_ECDH_WRAP_IV_BYTES));
-  const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { additionalData: toArrayBuffer(wrapAad), iv, name: "AES-GCM" },
-      wrapKey,
-      toArrayBuffer(rootKey),
-    ),
-  );
-  return {
-    ciphertext: encodeBase64(ciphertext),
-    encryptionContext: normalizeStringRecord(input.encryptionContext, "ECDH wrap encryptionContext"),
-    ephemeralPublicJwk: normalizePublicJwkForEnvelope(ephemeralPublicJwk),
-    iv: encodeBase64(iv),
-    kind: "p256-ecdh-aesgcm",
-    recipient,
-    recipientKeyId,
-    ...(teePolicyId ? { teePolicyId } : {}),
-  };
 }
 
-export async function unwrapHostedDomainRootKeyWithP256Ecdh(input: {
-  privateJwk: JsonWebKey;
-  wrap: HostedEcdhWrappedDomainRootKey;
-}): Promise<Uint8Array> {
-  const wrap = parseHostedEcdhWrappedDomainRootKey(input.wrap, "ECDH domain root wrap");
-  const privateKey = await crypto.subtle.importKey(
-    "jwk",
-    normalizeP256PrivateJwk(input.privateJwk, "ECDH unwrap privateJwk"),
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    ["deriveBits"],
-  );
-  const ephemeralPublicKey = await crypto.subtle.importKey(
-    "jwk",
-    wrap.ephemeralPublicJwk,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-  const sharedSecret = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      { name: "ECDH", public: ephemeralPublicKey },
-      privateKey,
-      256,
-    ),
-  );
-  const teePolicyId = normalizeHostedTeePolicyId(
-    wrap.teePolicyId ?? null,
-    wrap.recipient,
-    "ECDH unwrap teePolicyId",
-  );
-  const wrapAad = buildHostedEcdhWrapAad({
-    encryptionContext: wrap.encryptionContext,
-    ephemeralPublicJwk: wrap.ephemeralPublicJwk,
-    recipient: wrap.recipient,
-    recipientKeyId: wrap.recipientKeyId,
-    teePolicyId,
-  });
-  let wrapKey: CryptoKey;
+type MlKemWrapBinding = Pick<HostedMlKem768WrappedDomainRootKey,
+  "encryptionContext" | "kemCiphertext" | "recipient" | "recipientKeyId" | "teePolicyId">;
+
+async function deriveMlKemWrapKey(sharedSecret: ArrayBuffer, binding: MlKemWrapBinding) {
+  if (sharedSecret.byteLength !== 32) throw new Error("Invalid ML-KEM-768 shared secret length.");
+  const info = new TextEncoder().encode(canonicalJson({
+    encryptionContext: binding.encryptionContext,
+    kemCiphertext: binding.kemCiphertext,
+    recipient: binding.recipient,
+    recipientKeyId: binding.recipientKeyId,
+    schema: HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
+    teePolicyId: binding.teePolicyId ?? null,
+    wrapAlg: "ML-KEM-768-HKDF-SHA256-AES-256-GCM",
+  }));
+  // RFC 5869 extract and expand for L = HashLen. Node's HKDF API caps info
+  // at 1024 bytes, shorter than the canonical transcript containing the KEM ciphertext.
+  const hmac = { name: "HMAC", hash: "SHA-256" };
+  const saltKey = await crypto.subtle.importKey("raw", HOSTED_ML_KEM_WRAP_SALT, hmac, false, ["sign"]);
+  const prk = await crypto.subtle.sign(hmac, saltKey, sharedSecret);
+  let okm: ArrayBuffer | undefined;
   try {
-    wrapKey = await deriveHostedEcdhWrapKey({
-      encryptionContext: wrap.encryptionContext,
-      recipient: wrap.recipient,
-      recipientKeyId: wrap.recipientKeyId,
-      sharedSecret,
-      teePolicyId,
-    });
+    const expandKey = await crypto.subtle.importKey("raw", prk, hmac, false, ["sign"]);
+    const block = new Uint8Array(info.length + 1);
+    block.set(info);
+    block[info.length] = 1;
+    okm = await crypto.subtle.sign(hmac, expandKey, block);
+    const key = await crypto.subtle.importKey("raw", okm, "AES-GCM", false, ["encrypt", "decrypt"]);
+    return { key, additionalData: info };
   } finally {
-    sharedSecret.fill(0);
+    new Uint8Array(prk).fill(0);
+    if (okm) new Uint8Array(okm).fill(0);
   }
-  return new Uint8Array(
-    await crypto.subtle.decrypt(
-      {
-        additionalData: toArrayBuffer(wrapAad),
-        iv: toArrayBuffer(
-          decodeFixedBase64(wrap.iv, HOSTED_ECDH_WRAP_IV_BYTES, "ECDH root wrap IV"),
-        ),
-        name: "AES-GCM",
-      },
-      wrapKey,
-      toArrayBuffer(decodeBase64(wrap.ciphertext)),
-    ),
-  );
+}
+
+export {
+  wrapHostedDomainRootKeyForRecipient as wrapHostedDomainRootKeyWithMlKem768,
+  unwrapHostedDomainRootKeyForRecipient as unwrapHostedDomainRootKeyWithMlKem768,
+};
+
+export async function wrapHostedDomainRootKeyForRecipient(input: HostedRecipientWrapInput): Promise<HostedMlKem768WrappedDomainRootKey> {
+  const rootKey = requireRootKey(input.rootKey, "ML-KEM wrap rootKey");
+  const jwk = parseHostedRecipientPublicJwk(input.recipientPublicJwk);
+  const recipient = requireHostedCryptoKemRecipientKind(input.recipient, "ML-KEM wrap recipient");
+  const teePolicyId = normalizeHostedTeePolicyId(input.teePolicyId ?? null, recipient, "ML-KEM wrap teePolicyId");
+  const context = normalizeStringRecord(input.encryptionContext, "ML-KEM wrap encryptionContext");
+  const recipientKeyId = requireNonEmptyString(input.recipientKeyId, "ML-KEM wrap recipientKeyId");
+  // Node and workerd expose the modern methods on the native global SubtleCrypto.
+  const subtle = crypto.subtle as webcrypto.SubtleCrypto;
+  const publicKey = await subtle.importKey("jwk", jwk, jwk.alg, false, ["encapsulateBits"]);
+  const { ciphertext, sharedKey } = await subtle.encapsulateBits(jwk.alg, publicKey);
+  const plaintext = Uint8Array.from(rootKey);
+  try {
+    if (ciphertext.byteLength !== HOSTED_ML_KEM_CIPHERTEXT_BYTES) throw new Error("Invalid ML-KEM-768 ciphertext length.");
+    const binding = {
+      encryptionContext: context,
+      kemCiphertext: encodeBase64(new Uint8Array(ciphertext)),
+      recipient,
+      recipientKeyId,
+      ...(teePolicyId ? { teePolicyId } : {}),
+    };
+    const { key, additionalData } = await deriveMlKemWrapKey(sharedKey, binding);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = await crypto.subtle.encrypt({ additionalData, iv, name: "AES-GCM" }, key, plaintext);
+    return {
+      ...binding,
+      ciphertext: encodeBase64(new Uint8Array(sealed)),
+      iv: encodeBase64(iv),
+      kind: HOSTED_ML_KEM_WRAP_KIND,
+    };
+  } finally {
+    new Uint8Array(sharedKey).fill(0);
+    plaintext.fill(0);
+  }
+}
+
+export async function unwrapHostedDomainRootKeyForRecipient(input: {
+  privateJwk: JsonWebKey | HostedRecipientPrivateJwk;
+  wrap: HostedMlKem768WrappedDomainRootKey;
+}): Promise<Uint8Array> {
+  const wrap = parseHostedRecipientWrappedDomainRootKey(input.wrap, "ML-KEM domain root wrap");
+  const jwk = parseHostedRecipientPrivateJwk(input.privateJwk);
+  const subtle = crypto.subtle as webcrypto.SubtleCrypto;
+  const privateKey = await subtle.importKey("jwk", jwk, jwk.alg, false, ["decapsulateBits"]);
+  const sharedKey = await subtle.decapsulateBits(jwk.alg, privateKey, toArrayBuffer(decodeBase64(wrap.kemCiphertext)));
+  try {
+    const { key, additionalData } = await deriveMlKemWrapKey(sharedKey, wrap);
+    return new Uint8Array(await crypto.subtle.decrypt(
+      { additionalData, iv: toArrayBuffer(decodeBase64(wrap.iv)), name: "AES-GCM" },
+      key, toArrayBuffer(decodeBase64(wrap.ciphertext)),
+    ));
+  } finally {
+    new Uint8Array(sharedKey).fill(0);
+  }
 }
 
 export async function verifyHostedDomainRootEnvelopeSignatureWithPublicKey(input: {
   envelope: HostedDomainRootKeyEnvelopeV1;
   publicKeyPem: string;
 }): Promise<boolean> {
-  const publicKey = await importP256PublicKeyFromPem(input.publicKeyPem);
+  const publicKey = await importHostedAuthorityVerifyPublicKeyFromPem(input.publicKeyPem);
+  if (input.envelope.authoritySignature.alg !== "GCP-KMS-ML-DSA-65") {
+    return false;
+  }
   const signature = tryNormalizeHostedDomainRootEnvelopeAuthoritySignature(
     input.envelope.authoritySignature.signature,
   );
@@ -667,7 +630,7 @@ export async function verifyHostedDomainRootEnvelopeSignatureWithPublicKey(input
     return false;
   }
   return crypto.subtle.verify(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     publicKey,
     toArrayBuffer(signature),
     toArrayBuffer(
@@ -679,7 +642,7 @@ export async function verifyHostedDomainRootEnvelopeSignatureWithPublicKey(input
 export async function assertHostedAuthorityVerifyPublicKeyPem(
   publicKeyPem: string,
 ): Promise<void> {
-  await importP256PublicKeyFromPem(publicKeyPem);
+  await importHostedAuthorityVerifyPublicKeyFromPem(publicKeyPem);
 }
 
 async function deriveHostedSecureBoxKey(input: {
@@ -720,68 +683,6 @@ async function deriveHostedSecureBoxKey(input: {
   );
 }
 
-async function deriveHostedEcdhWrapKey(input: {
-  encryptionContext: Record<string, string>;
-  recipient: HostedCryptoEcdhRecipientKind;
-  recipientKeyId: string;
-  sharedSecret: Uint8Array;
-  teePolicyId: string | null;
-}): Promise<CryptoKey> {
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    toArrayBuffer(input.sharedSecret),
-    "HKDF",
-    false,
-    ["deriveKey"],
-  );
-  return crypto.subtle.deriveKey(
-    {
-      hash: "SHA-256",
-      info: toArrayBuffer(utf8(
-        canonicalJson({
-          encryptionContext: normalizeStringRecord(
-            input.encryptionContext,
-            "ECDH wrap encryptionContext",
-          ),
-          recipient: input.recipient,
-          recipientKeyId: input.recipientKeyId,
-          schema: HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
-          teePolicyId: input.teePolicyId,
-          wrapAlg: "P-256-ECDH-HKDF-SHA256-AES-GCM",
-        }),
-      )),
-      name: "HKDF",
-      salt: HOSTED_ECDH_WRAP_HKDF_SALT,
-    },
-    keyMaterial,
-    { length: 256, name: "AES-GCM" },
-    false,
-    ["decrypt", "encrypt"],
-  );
-}
-
-function buildHostedEcdhWrapAad(input: {
-  encryptionContext: Record<string, string>;
-  ephemeralPublicJwk: JsonWebKey;
-  recipient: HostedCryptoEcdhRecipientKind;
-  recipientKeyId: string;
-  teePolicyId: string | null;
-}): Uint8Array {
-  return utf8(
-    canonicalJson({
-      encryptionContext: normalizeStringRecord(
-        input.encryptionContext,
-        "ECDH wrap encryptionContext",
-      ),
-      ephemeralPublicJwk: normalizePublicJwkForEnvelope(input.ephemeralPublicJwk),
-      recipient: input.recipient,
-      recipientKeyId: input.recipientKeyId,
-      teePolicyId: input.teePolicyId,
-      wrapAlg: "P-256-ECDH-HKDF-SHA256-AES-GCM",
-    }),
-  );
-}
-
 function parseHostedDomainRootKeyWrap(
   value: unknown,
   label: string,
@@ -791,10 +692,7 @@ function parseHostedDomainRootKeyWrap(
   if (kind === "gcp-kms") {
     return parseHostedGcpKmsWrappedDomainRootKey(record, label);
   }
-  if (kind === "p256-ecdh-aesgcm") {
-    return parseHostedEcdhWrappedDomainRootKey(record, label);
-  }
-  throw new TypeError(`${label}.kind must be gcp-kms or p256-ecdh-aesgcm.`);
+  return parseHostedRecipientWrappedDomainRootKey(record, label);
 }
 
 function parseHostedGcpKmsWrappedDomainRootKey(
@@ -814,14 +712,26 @@ function parseHostedGcpKmsWrappedDomainRootKey(
   };
 }
 
-export function parseHostedEcdhWrappedDomainRootKey(
-  value: unknown,
-  label: string,
-): HostedEcdhWrappedDomainRootKey {
+export function parseHostedRecipientWrappedDomainRootKey(value: unknown, label: string): HostedMlKem768WrappedDomainRootKey {
   const record = requireRecord(value, label);
-  const recipient = requireHostedCryptoEcdhRecipientKind(record.recipient, `${label}.recipient`);
+  const fields = parseRecipientWrapFields(record, label);
+  const kemCiphertext = requireNonEmptyString(record.kemCiphertext, `${label}.kemCiphertext`);
+  assertCanonicalBase64(kemCiphertext, HOSTED_ML_KEM_CIPHERTEXT_BYTES, `${label}.kemCiphertext`);
+  assertCanonicalBase64(fields.iv, 12, `${label}.iv`);
+  assertCanonicalBase64(fields.ciphertext, HOSTED_DOMAIN_ROOT_KEY_BYTES + 16, `${label}.ciphertext`);
+  return { ...fields, kemCiphertext, kind: requireLiteral(record.kind, HOSTED_ML_KEM_WRAP_KIND, `${label}.kind`) };
+}
+
+function assertCanonicalBase64(value: string, bytes: number, label: string): void {
+  if (value.length !== 4 * Math.ceil(bytes / 3) || encodeBase64(decodeFixedBase64(value, bytes, label)) !== value) {
+    throw new ContractValidationError(`${label} must contain ${bytes} canonical base64 bytes.`);
+  }
+}
+
+function parseRecipientWrapFields(record: Record<string, unknown>, label: string) {
+  const recipient = requireHostedCryptoKemRecipientKind(record.recipient, `${label}.recipient`);
   if ("teePolicyId" in record && typeof record.teePolicyId !== "string") {
-    throw new TypeError(`${label}.teePolicyId must be a string when present.`);
+    throw new ContractValidationError(`${label}.teePolicyId must be a string when present.`);
   }
   const teePolicyId = normalizeHostedTeePolicyId(
     "teePolicyId" in record ? (record.teePolicyId as string) : null,
@@ -831,12 +741,7 @@ export function parseHostedEcdhWrappedDomainRootKey(
   return {
     ciphertext: requireNonEmptyString(record.ciphertext, `${label}.ciphertext`),
     encryptionContext: requireStringRecord(record.encryptionContext, `${label}.encryptionContext`),
-    ephemeralPublicJwk: normalizeP256PublicJwk(
-      requireRecord(record.ephemeralPublicJwk, `${label}.ephemeralPublicJwk`) as JsonWebKey,
-      `${label}.ephemeralPublicJwk`,
-    ),
     iv: requireNonEmptyString(record.iv, `${label}.iv`),
-    kind: requireLiteral(record.kind, "p256-ecdh-aesgcm", `${label}.kind`),
     recipient,
     recipientKeyId: requireNonEmptyString(record.recipientKeyId, `${label}.recipientKeyId`),
     ...(teePolicyId ? { teePolicyId } : {}),
@@ -851,7 +756,7 @@ function assertUniqueHostedRecipients(
   for (const wrap of wraps) {
     const key = wrap.recipient;
     if (seen.has(key)) {
-      throw new TypeError(`${label} contains duplicate recipient ${key}.`);
+      throw new ContractValidationError(`${label} contains duplicate recipient ${key}.`);
     }
     seen.add(key);
   }
@@ -862,7 +767,7 @@ function assertHostedDomainRootEnvelopeWrapPolicy(
   label: string,
 ): void {
   if (body.wraps.length === 0) {
-    throw new TypeError(`${label} must contain at least one recipient wrap.`);
+    throw new ContractValidationError(`${label} must contain at least one recipient wrap.`);
   }
   for (const wrap of body.wraps) {
     assertHostedCryptoRecipientAllowedForDomain({
@@ -880,7 +785,7 @@ function assertHostedCryptoRecipientAllowedForDomain(input: {
   recipient: HostedCryptoRecipientKind;
 }): void {
   if (!isHostedCryptoRecipientAllowedForDomain(input)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${input.label} ${input.recipient} is not allowed for hosted ${input.domain} domain roots.`,
     );
   }
@@ -903,7 +808,7 @@ function assertHostedDomainRootWrapContextMatchesEnvelope(input: {
   };
   for (const [key, value] of Object.entries(expected)) {
     if (context[key] !== value) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${input.label}.${input.wrap.recipient}.encryptionContext.${key} mismatch.`,
       );
     }
@@ -916,7 +821,7 @@ function assertHostedDomainRootWrapContextMatchesEnvelope(input: {
     input.wrap.kind === "gcp-kms"
     && input.wrap.additionalAuthenticatedData !== serializeAdditionalAuthenticatedData(context)
   ) {
-    throw new TypeError(`${input.label}.${input.wrap.recipient}.additionalAuthenticatedData mismatch.`);
+    throw new ContractValidationError(`${input.label}.${input.wrap.recipient}.additionalAuthenticatedData mismatch.`);
   }
 }
 
@@ -927,7 +832,7 @@ function requireDomainRootEnvelopeSchema(value: unknown, label: string) {
 function requireHostedCryptoDomain(value: unknown, label: string): HostedCryptoDomain {
   const text = requireNonEmptyString(value, label);
   if (!isHostedCryptoDomain(text)) {
-    throw new TypeError(`${label} must be a hosted crypto domain.`);
+    throw new ContractValidationError(`${label} must be a hosted crypto domain.`);
   }
   return text;
 }
@@ -935,7 +840,7 @@ function requireHostedCryptoDomain(value: unknown, label: string): HostedCryptoD
 function requireHostedCryptoLane(value: unknown, label: string): HostedCryptoLane {
   const text = requireNonEmptyString(value, label);
   if (!isHostedCryptoLane(text)) {
-    throw new TypeError(`${label} must be a hosted crypto lane.`);
+    throw new ContractValidationError(`${label} must be a hosted crypto lane.`);
   }
   return text;
 }
@@ -943,11 +848,11 @@ function requireHostedCryptoLane(value: unknown, label: string): HostedCryptoLan
 function requireHostedCryptoRecipientKind(value: unknown, label: string): HostedCryptoRecipientKind {
   const text = requireNonEmptyString(value, label);
   if (
-    ![...HOSTED_CRYPTO_KMS_RECIPIENT_KINDS, ...HOSTED_CRYPTO_ECDH_RECIPIENT_KINDS].includes(
+    ![...HOSTED_CRYPTO_KMS_RECIPIENT_KINDS, ...HOSTED_CRYPTO_KEM_RECIPIENT_KINDS].includes(
       text as HostedCryptoRecipientKind,
     )
   ) {
-    throw new TypeError(`${label} must be a hosted crypto recipient.`);
+    throw new ContractValidationError(`${label} must be a hosted crypto recipient.`);
   }
   return text as HostedCryptoRecipientKind;
 }
@@ -958,20 +863,20 @@ function requireHostedCryptoKmsRecipientKind(
 ): HostedCryptoKmsRecipientKind {
   const text = requireNonEmptyString(value, label);
   if (!(HOSTED_CRYPTO_KMS_RECIPIENT_KINDS as readonly string[]).includes(text)) {
-    throw new TypeError(`${label} must be a hosted KMS recipient.`);
+    throw new ContractValidationError(`${label} must be a hosted KMS recipient.`);
   }
   return text as HostedCryptoKmsRecipientKind;
 }
 
-function requireHostedCryptoEcdhRecipientKind(
+function requireHostedCryptoKemRecipientKind(
   value: unknown,
   label: string,
-): HostedCryptoEcdhRecipientKind {
+): HostedCryptoKemRecipientKind {
   const text = requireNonEmptyString(value, label);
-  if (!(HOSTED_CRYPTO_ECDH_RECIPIENT_KINDS as readonly string[]).includes(text)) {
-    throw new TypeError(`${label} must be a hosted ECDH recipient.`);
+  if (!(HOSTED_CRYPTO_KEM_RECIPIENT_KINDS as readonly string[]).includes(text)) {
+    throw new ContractValidationError(`${label} must be a hosted ML-KEM recipient.`);
   }
-  return text as HostedCryptoEcdhRecipientKind;
+  return text as HostedCryptoKemRecipientKind;
 }
 
 function requireRootKey(value: Uint8Array, label: string): Uint8Array {
@@ -983,14 +888,14 @@ function requireRootKey(value: Uint8Array, label: string): Uint8Array {
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+    throw new ContractValidationError(`${label} must be an object.`);
   }
   return value as Record<string, unknown>;
 }
 
 function requireArray(value: unknown, label: string): unknown[] {
   if (!Array.isArray(value)) {
-    throw new TypeError(`${label} must be an array.`);
+    throw new ContractValidationError(`${label} must be an array.`);
   }
   return value;
 }
@@ -1003,7 +908,7 @@ function normalizeStringRecord(value: Record<string, unknown>, label: string): R
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(value)) {
     if (typeof entry !== "string" || entry.length === 0) {
-      throw new TypeError(`${label}.${key} must be a non-empty string.`);
+      throw new ContractValidationError(`${label}.${key} must be a non-empty string.`);
     }
     out[key] = entry;
   }
@@ -1012,7 +917,7 @@ function normalizeStringRecord(value: Record<string, unknown>, label: string): R
 
 function requireNonEmptyString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new TypeError(`${label} must be a non-empty string.`);
+    throw new ContractValidationError(`${label} must be a non-empty string.`);
   }
   return value;
 }
@@ -1023,71 +928,21 @@ function normalizeOptionalString(value: unknown): string | null {
 
 function requirePositiveInteger(value: unknown, label: string): number {
   if (!Number.isInteger(value) || (value as number) <= 0) {
-    throw new TypeError(`${label} must be a positive integer.`);
+    throw new ContractValidationError(`${label} must be a positive integer.`);
   }
   return value as number;
 }
 
 function requireLiteral<T extends string>(value: unknown, expected: T, label: string): T {
   if (value !== expected) {
-    throw new TypeError(`${label} must be ${expected}.`);
+    throw new ContractValidationError(`${label} must be ${expected}.`);
   }
   return expected;
 }
 
-function normalizePublicJwkForEnvelope(jwk: JsonWebKey): JsonWebKey {
-  return normalizeP256PublicJwk(jwk, "P-256 public JWK");
-}
-
-function normalizeP256PublicJwk(jwk: JsonWebKey, label: string): JsonWebKey {
-  if (
-    jwk.kty !== "EC"
-    || jwk.crv !== "P-256"
-    || typeof jwk.x !== "string"
-    || typeof jwk.y !== "string"
-    || jwk.x.length === 0
-    || jwk.y.length === 0
-    || jwk.d !== undefined
-  ) {
-    throw new TypeError(`${label} must be a public P-256 EC JWK.`);
-  }
-  return {
-    crv: "P-256",
-    ext: true,
-    key_ops: [],
-    kty: "EC",
-    x: jwk.x,
-    y: jwk.y,
-  };
-}
-
-function normalizeP256PrivateJwk(jwk: JsonWebKey, label: string): JsonWebKey {
-  if (
-    jwk.kty !== "EC"
-    || jwk.crv !== "P-256"
-    || typeof jwk.d !== "string"
-    || typeof jwk.x !== "string"
-    || typeof jwk.y !== "string"
-    || jwk.d.length === 0
-    || jwk.x.length === 0
-    || jwk.y.length === 0
-  ) {
-    throw new TypeError(`${label} must be a private P-256 EC JWK with d, x, and y.`);
-  }
-  return {
-    crv: "P-256",
-    d: jwk.d,
-    ext: false,
-    key_ops: ["deriveBits"],
-    kty: "EC",
-    x: jwk.x,
-    y: jwk.y,
-  };
-}
-
 function normalizeHostedTeePolicyId(
   value: string | null,
-  recipient: HostedCryptoEcdhRecipientKind,
+  recipient: HostedCryptoKemRecipientKind,
   label: string,
 ): string | null {
   const normalized = typeof value === "string" && value.length > 0 ? value : null;
@@ -1095,104 +950,56 @@ function normalizeHostedTeePolicyId(
     return requireNonEmptyString(normalized, label);
   }
   if (normalized !== null) {
-    throw new TypeError(`${label} is only valid for tee-runtime-attested recipients.`);
+    throw new ContractValidationError(`${label} is only valid for tee-runtime-attested recipients.`);
   }
   return null;
 }
 
-async function importP256PublicKeyFromPem(pem: string): Promise<CryptoKey> {
-  const base64 = pem
-    .replace(/-----BEGIN PUBLIC KEY-----/g, "")
-    .replace(/-----END PUBLIC KEY-----/g, "")
-    .replace(/\s+/g, "");
+function decodeAuthoritySpki(pem: string): Uint8Array {
+  const match = /^-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PUBLIC KEY-----$/u.exec(pem.trim());
+  if (!match) throw new ContractValidationError("Hosted authority key must be a public SPKI PEM.");
+  return decodeBase64(match[1]!.replace(/\s+/gu, ""));
+}
+
+// DER SubjectPublicKeyInfo for id-ml-dsa-65 with absent parameters and a
+// byte-aligned BIT STRING containing the 1952-byte public key.
+const ML_DSA_65_SPKI_PREFIX = [
+  0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+  0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
+
+function authoritySpkiAlgorithm(spki: Uint8Array): "ML-DSA-65" {
+  if (spki.length !== ML_DSA_65_SPKI_PREFIX.length + 1952
+    || !ML_DSA_65_SPKI_PREFIX.every((byte, index) => spki[index] === byte)) {
+    throw new ContractValidationError("Hosted authority key must be an ML-DSA-65 SPKI.");
+  }
+  return "ML-DSA-65";
+}
+
+export function detectHostedAuthorityVerifyPublicKeyAlgorithm(publicKeyPem: string): "ML-DSA-65" {
+  return authoritySpkiAlgorithm(decodeAuthoritySpki(publicKeyPem));
+}
+
+export async function importHostedAuthorityVerifyPublicKeyFromPem(publicKeyPem: string): Promise<CryptoKey> {
+  const spki = decodeAuthoritySpki(publicKeyPem);
   return crypto.subtle.importKey(
     "spki",
-    toArrayBuffer(decodeBase64(base64)),
-    { name: "ECDSA", namedCurve: "P-256" },
+    toArrayBuffer(spki),
+    authoritySpkiAlgorithm(spki),
     false,
     ["verify"],
   );
-}
-
-function normalizeP256EcdsaSignature(signature: Uint8Array): Uint8Array {
-  if (signature.byteLength === 64) {
-    return signature;
-  }
-  if (signature[0] !== 0x30) {
-    throw new TypeError("ECDSA signature must be DER sequence or P-1363 raw signature.");
-  }
-  let offset = 1;
-  const sequenceLength = readDerLength(signature, offset);
-  offset = sequenceLength.nextOffset;
-  if (sequenceLength.length + offset !== signature.byteLength) {
-    throw new TypeError("ECDSA DER signature has invalid length.");
-  }
-  const r = readDerInteger(signature, offset);
-  offset = r.nextOffset;
-  const s = readDerInteger(signature, offset);
-  if (s.nextOffset !== signature.byteLength) {
-    throw new TypeError("ECDSA DER signature contains trailing bytes.");
-  }
-  return concatBytes(leftPadTo32(r.value), leftPadTo32(s.value));
 }
 
 function tryNormalizeHostedDomainRootEnvelopeAuthoritySignature(
   signature: string,
 ): Uint8Array | null {
   try {
-    return normalizeP256EcdsaSignature(decodeBase64(signature));
+    const bytes = decodeBase64(signature);
+    return bytes.length === 3309 ? bytes : null;
   } catch {
     return null;
   }
-}
-
-function readDerLength(bytes: Uint8Array, offset: number): { length: number; nextOffset: number } {
-  const first = bytes[offset];
-  if (first === undefined) {
-    throw new TypeError("Missing DER length.");
-  }
-  if ((first & 0x80) === 0) {
-    return { length: first, nextOffset: offset + 1 };
-  }
-  const count = first & 0x7f;
-  if (count <= 0 || count > 2) {
-    throw new TypeError("Unsupported DER length encoding.");
-  }
-  let length = 0;
-  for (let index = 0; index < count; index += 1) {
-    const byte = bytes[offset + 1 + index];
-    if (byte === undefined) {
-      throw new TypeError("Truncated DER length.");
-    }
-    length = (length << 8) | byte;
-  }
-  return { length, nextOffset: offset + 1 + count };
-}
-
-function readDerInteger(bytes: Uint8Array, offset: number): { value: Uint8Array; nextOffset: number } {
-  if (bytes[offset] !== 0x02) {
-    throw new TypeError("Expected DER integer.");
-  }
-  const length = readDerLength(bytes, offset + 1);
-  const start = length.nextOffset;
-  const end = start + length.length;
-  if (end > bytes.byteLength) {
-    throw new TypeError("Truncated DER integer.");
-  }
-  let value = bytes.slice(start, end);
-  while (value.byteLength > 0 && value[0] === 0x00) {
-    value = value.slice(1);
-  }
-  return { nextOffset: end, value };
-}
-
-function leftPadTo32(value: Uint8Array): Uint8Array {
-  if (value.byteLength > 32) {
-    throw new TypeError("ECDSA integer is larger than P-256 size.");
-  }
-  const out = new Uint8Array(32);
-  out.set(value, 32 - value.byteLength);
-  return out;
 }
 
 function canonicalJson(value: unknown): string {
@@ -1201,7 +1008,7 @@ function canonicalJson(value: unknown): string {
   }
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
     if (typeof value === "number" && !Number.isFinite(value)) {
-      throw new TypeError("Cannot canonicalize non-finite number.");
+      throw new ContractValidationError("Cannot canonicalize non-finite number.");
     }
     return JSON.stringify(value);
   }
@@ -1216,7 +1023,7 @@ function canonicalJson(value: unknown): string {
       .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
       .join(",")}}`;
   }
-  throw new TypeError("Cannot canonicalize unsupported JSON value.");
+  throw new ContractValidationError("Cannot canonicalize unsupported JSON value.");
 }
 
 function utf8(value: string): Uint8Array {
@@ -1241,20 +1048,16 @@ function decodeBase64(value: string): Uint8Array {
 }
 
 function decodeFixedBase64(value: string, expectedBytes: number, label: string): Uint8Array {
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(value)) {
+    throw new ContractValidationError(`${label} must be base64.`);
+  }
   const decoded = decodeBase64(value);
   if (decoded.byteLength !== expectedBytes) {
-    throw new TypeError(`${label} must decode to ${expectedBytes} bytes.`);
+    throw new ContractValidationError(`${label} must decode to ${expectedBytes} bytes.`);
   }
   return decoded;
 }
 
 function toArrayBuffer(value: Uint8Array): ArrayBuffer {
   return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer;
-}
-
-function concatBytes(first: Uint8Array, second: Uint8Array): Uint8Array {
-  const out = new Uint8Array(first.byteLength + second.byteLength);
-  out.set(first, 0);
-  out.set(second, first.byteLength);
-  return out;
 }

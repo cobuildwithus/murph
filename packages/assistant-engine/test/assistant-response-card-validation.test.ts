@@ -15,9 +15,6 @@ import {
   MURPH_ATTACH_EXERCISE_ROUTINE_CARD_TOOL,
   MURPH_ATTACH_RESPONSE_CARD_TOOL,
 } from '../src/assistant-codex/dynamic-tools.ts'
-import {
-  buildResponseCardValidationFeedback,
-} from '../src/assistant-codex/response-card-validation-feedback.ts'
 import { readTestMurphDynamicToolRequest } from './support/codex-app-server.ts'
 
 const INVALID_TABLE = {
@@ -131,8 +128,23 @@ function readCardToolRequest(card: unknown) {
   return readCardToolArguments({ card }, 'private')
 }
 
+async function readCardRejectionFeedback(request: ReturnType<typeof readCardToolRequest>): Promise<string> {
+  if (!request) throw new Error('Expected a recognized card tool request.')
+  const result = await executeMurphDynamicToolRequest({
+    env: {},
+    fetchImpl: fetch,
+    nextUsageOrdinal: () => 0,
+    privateDirectResponseCardAllowed: true,
+    progressDelivery: null,
+    request,
+  })
+  expect(result.rpcResult.success).toBe(false)
+  expect(result.responseCardPatch).toBeUndefined()
+  return result.rpcResult.contentItems[0]?.text ?? ''
+}
+
 describe('response-card validation feedback', () => {
-  it('returns one family-choice hint when card kind is absent or invalid', () => {
+  it('returns one family-choice hint when card kind is absent or invalid', async () => {
     const cardWithoutKind: Record<string, unknown> = {
       ...VALID_NUTRITION_CARD,
     }
@@ -143,7 +155,7 @@ describe('response-card validation feedback', () => {
     ]) {
       const request = readCardToolRequest(card)
       expect(request).toMatchObject({
-        kind: 'invalid-response-card-arguments',
+        kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
         validationDigest: {
           pathIssues: [{
             path: 'card.kind',
@@ -152,12 +164,7 @@ describe('response-card validation feedback', () => {
           }],
         },
       })
-      if (!request || request.kind !== 'invalid-response-card-arguments') {
-        throw new Error('expected response-card family choice feedback')
-      }
-      expect(JSON.parse(buildResponseCardValidationFeedback(
-        request.validationDigest,
-      ))).toMatchObject({
+      expect(JSON.parse(await readCardRejectionFeedback(request))).toMatchObject({
         error: 'invalid_response_card_arguments',
         validationIssues: [{
           code: 'custom',
@@ -183,7 +190,7 @@ describe('response-card validation feedback', () => {
       typo: { marker: 'synthetic-private-marker' },
     }, 'private')
     expect(privateRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({ path: 'card' }),
@@ -198,7 +205,7 @@ describe('response-card validation feedback', () => {
 
     const groupRequest = readCardToolArguments({}, 'group')
     expect(groupRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({ path: 'challengeSlug' }),
@@ -208,7 +215,7 @@ describe('response-card validation feedback', () => {
       },
     })
     expect(
-      groupRequest?.kind === 'invalid-response-card-arguments'
+      groupRequest?.kind === 'invalid-tool-arguments'
         ? groupRequest.validationDigest.pathIssues
         : [],
     ).not.toEqual(expect.arrayContaining([
@@ -218,8 +225,8 @@ describe('response-card validation feedback', () => {
 
   it('returns complete validation reasons and accepts the corrected retry', async () => {
     const request = readCardToolRequest(INVALID_TABLE)
-    expect(request?.kind).toBe('invalid-response-card-arguments')
-    if (!request || request.kind !== 'invalid-response-card-arguments') {
+    expect(request?.kind).toBe('invalid-tool-arguments')
+    if (!request || request.kind !== 'invalid-tool-arguments') {
       throw new Error('expected invalid response card arguments')
     }
 
@@ -243,7 +250,7 @@ describe('response-card validation feedback', () => {
       }],
     })
     expect(invalidCellRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({
@@ -262,22 +269,7 @@ describe('response-card validation feedback', () => {
       card: { goals: { carbsGrams: { target: 200, status: 'under_target' } } },
     })
 
-    const result = await executeMurphDynamicToolRequest({
-      currentResponseCard: null,
-      currentResponseMedia: [],
-      env: {},
-      fetchImpl: fetch,
-      groupChallengeResponseCardAllowed: false,
-      groupSharedReadTurnState: null,
-      knowledgePageReadTextFile: null,
-      nextUsageOrdinal: () => 0,
-      privateDirectResponseCardAllowed: true,
-      progressDelivery: null,
-      request,
-      vaultRoot: null,
-    })
-    const feedback = result.rpcResult.contentItems[0]?.text ?? ''
-    expect(result.rpcResult.success).toBe(false)
+    const feedback = await readCardRejectionFeedback(request)
     expect(JSON.parse(feedback)).toMatchObject({
       error: 'invalid_response_card_arguments',
       validationIssues: expect.arrayContaining([
@@ -339,25 +331,9 @@ describe('response-card validation feedback', () => {
         tool: MURPH_ATTACH_EXERCISE_ROUTINE_CARD_TOOL.name,
       },
     })
-    expect(request).toMatchObject({ kind: 'invalid-response-card-arguments' })
+    expect(request).toMatchObject({ kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments' })
 
-    const result = await executeMurphDynamicToolRequest({
-      currentResponseCard: null,
-      currentResponseMedia: [],
-      env: {},
-      fetchImpl: fetch,
-      groupChallengeResponseCardAllowed: false,
-      groupSharedReadTurnState: null,
-      knowledgePageReadTextFile: null,
-      nextUsageOrdinal: () => 0,
-      privateDirectResponseCardAllowed: true,
-      progressDelivery: null,
-      request: request!,
-      vaultRoot: null,
-    })
-    const feedback = result.rpcResult.contentItems[0]?.text ?? ''
-
-    expect(result.rpcResult.success).toBe(false)
+    const feedback = await readCardRejectionFeedback(request)
     expect(JSON.parse(feedback)).toMatchObject({
       error: 'invalid_response_card_arguments',
       validationIssues: [expect.objectContaining({
@@ -369,10 +345,9 @@ describe('response-card validation feedback', () => {
     expect(feedback).not.toContain(privateMarker)
     expect(feedback).not.toContain('privateMarker')
     expect(feedback).not.toContain('"received"')
-    expect(result.responseCardPatch).toBeUndefined()
   })
 
-  it('keeps compact-table repair hints on exactly one card shape', () => {
+  it('keeps compact-table repair hints on exactly one card shape', async () => {
     const genericWithoutColumns = {
       kind: 'compact_table',
       version: 1,
@@ -385,7 +360,7 @@ describe('response-card validation feedback', () => {
     }
     const genericRequest = readCardToolRequest(genericWithoutColumns)
     expect(genericRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({ path: 'card.columns' }),
@@ -413,7 +388,7 @@ describe('response-card validation feedback', () => {
       },
     })
     expect(workoutRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({ path: 'card.workout.exercises' }),
@@ -438,7 +413,7 @@ describe('response-card validation feedback', () => {
       },
     })
     expect(workoutWithoutDetailRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({ path: 'card.workout' }),
@@ -455,7 +430,7 @@ describe('response-card validation feedback', () => {
       },
     })
     expect(trackedGenericRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({ path: 'card.columns' }),
@@ -472,7 +447,7 @@ describe('response-card validation feedback', () => {
       },
     })
     expect(conflictingShapeRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: [{
           path: 'card',
@@ -490,7 +465,7 @@ describe('response-card validation feedback', () => {
       tracking: null,
     })
     expect(shapeChoiceRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: [{
           path: 'card',
@@ -498,15 +473,7 @@ describe('response-card validation feedback', () => {
         }],
       },
     })
-    if (
-      !shapeChoiceRequest
-      || shapeChoiceRequest.kind !== 'invalid-response-card-arguments'
-    ) {
-      throw new Error('expected compact-table shape choice feedback')
-    }
-    expect(JSON.parse(buildResponseCardValidationFeedback(
-      shapeChoiceRequest.validationDigest,
-    ))).toMatchObject({
+    expect(JSON.parse(await readCardRejectionFeedback(shapeChoiceRequest))).toMatchObject({
       error: 'invalid_response_card_arguments',
       validationIssues: [{
         code: 'custom',
@@ -517,12 +484,12 @@ describe('response-card validation feedback', () => {
     })
   })
 
-  it('returns refinement-owned semantics for provider-permissive failures', () => {
+  it('returns refinement-owned semantics for provider-permissive failures', async () => {
     const nutritionMealCountRequest = readCardToolRequest(
       INVALID_NUTRITION_MEAL_COUNT_CARD,
     )
     expect(nutritionMealCountRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({
@@ -533,15 +500,7 @@ describe('response-card validation feedback', () => {
         ]),
       },
     })
-    if (
-      !nutritionMealCountRequest
-      || nutritionMealCountRequest.kind !== 'invalid-response-card-arguments'
-    ) {
-      throw new Error('expected nutrition meal-count relation to fail')
-    }
-    expect(buildResponseCardValidationFeedback(
-      nutritionMealCountRequest.validationDigest,
-    )).toContain('"murphExpectedShape":"at_most_card.meal_count"')
+    expect(await readCardRejectionFeedback(nutritionMealCountRequest)).toContain('"murphExpectedShape":"at_most_card.meal_count"')
     expect(readCardToolRequest({
       ...INVALID_NUTRITION_MEAL_COUNT_CARD,
       totals: {
@@ -567,7 +526,7 @@ describe('response-card validation feedback', () => {
       } as const
       const hybridRequest = readCardToolRequest(hybridMetricCard)
       expect(hybridRequest).toMatchObject({
-        kind: 'invalid-response-card-arguments',
+        kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
         validationDigest: {
           pathIssues: [{
             path: 'card.totals.proteinGrams.mealCount',
@@ -576,15 +535,7 @@ describe('response-card validation feedback', () => {
           }],
         },
       })
-      if (
-        !hybridRequest
-        || hybridRequest.kind !== 'invalid-response-card-arguments'
-      ) {
-        throw new Error('expected optional metric relation to fail')
-      }
-      expect(JSON.parse(buildResponseCardValidationFeedback(
-        hybridRequest.validationDigest,
-      ))).toMatchObject({
+      expect(JSON.parse(await readCardRejectionFeedback(hybridRequest))).toMatchObject({
         error: 'invalid_response_card_arguments',
         validationIssues: [{
           code: 'custom',
@@ -612,7 +563,7 @@ describe('response-card validation feedback', () => {
       INVALID_PENDING_ACTUAL_WORKOUT_CARD,
     )
     expect(pendingActualRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({
@@ -637,7 +588,7 @@ describe('response-card validation feedback', () => {
     const oversizedCard = buildOversizedGenericTableCard()
     const oversizedRequest = readCardToolRequest(oversizedCard)
     expect(oversizedRequest).toMatchObject({
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_card_arguments',
       validationDigest: {
         pathIssues: expect.arrayContaining([
           expect.objectContaining({
@@ -648,12 +599,7 @@ describe('response-card validation feedback', () => {
         ]),
       },
     })
-    if (!oversizedRequest || oversizedRequest.kind !== 'invalid-response-card-arguments') {
-      throw new Error('expected oversized response card arguments to fail')
-    }
-    const feedback = buildResponseCardValidationFeedback(
-      oversizedRequest.validationDigest,
-    )
+    const feedback = await readCardRejectionFeedback(oversizedRequest)
     expect(feedback).toContain('within_response_card_payload_limit')
     expect(feedback).not.toContain('generic_or_workout_shape')
     expect(feedback).not.toContain(oversizedCard.title)
@@ -755,8 +701,8 @@ describe('compact-table debug: argument admission', () => {
       expect(result.responseCardTextFallbackPatch).toBeUndefined()
       expect(result.usageDraft ?? null).toBeNull()
       if (issue) {
-        expect(request.kind).toBe('invalid-response-card-arguments')
-        if (request.kind !== 'invalid-response-card-arguments') {
+        expect(request.kind).toBe('invalid-tool-arguments')
+        if (request.kind !== 'invalid-tool-arguments') {
           throw new Error('Expected argument rejection, not envelope recovery.')
         }
         expect(request.validationDigest.pathIssues).toEqual([

@@ -1,18 +1,16 @@
+import type { HostedWebCallbackSigningEnvironment } from "@murphai/hosted-execution/auth";
 import {
   requireHostedExecutionVercelOidcValidationEnvironment,
   type HostedExecutionVercelOidcValidationEnvironment,
 } from "./auth-adapter.ts";
 import {
   readHostedExecutionWorkerEnvironment,
+  readHostedWebCallbackSigningEnvironment,
   type HostedExecutionWorkerEnvironment,
 } from "./hosted-execution-worker-env.ts";
 import type {
   HostedWorkerCryptoEnv,
 } from "./hosted-crypto/runtime-crypto-context.ts";
-import {
-  readHostedWebCallbackSigningEnvironment,
-  type HostedWebCallbackSigningEnvironment,
-} from "./web-callback-auth.ts";
 import type { StringEnvSource } from "./string-env.ts";
 
 export type HostedExecutionEnvironment = HostedExecutionWorkerEnvironment & {
@@ -41,6 +39,12 @@ export function readHostedExecutionEnvironment(
         ? {
             HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON:
               workerEnvironment.hostedCryptoAuthorityVerifyKeyringJson,
+          }
+        : {}),
+      ...(workerEnvironment.hostedCryptoAuthorityVerifyKeyringJson2
+        ? {
+            HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2:
+              workerEnvironment.hostedCryptoAuthorityVerifyKeyringJson2,
           }
         : {}),
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:

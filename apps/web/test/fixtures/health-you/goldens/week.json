@@ -1,0 +1,56 @@
+{
+  "daysAged": 7.92,
+  "saved": -0.92,
+  "days": [
+    {
+      "date": "2025-03-23",
+      "label": "Sun",
+      "aged": 1.3
+    },
+    {
+      "date": "2025-03-24",
+      "label": "Mon",
+      "aged": 1.3
+    },
+    {
+      "date": "2025-03-25",
+      "label": "Tue",
+      "aged": 1.3
+    },
+    {
+      "date": "2025-03-26",
+      "label": "Wed",
+      "aged": 1.29
+    },
+    {
+      "date": "2025-03-27",
+      "label": "Thu",
+      "aged": 1.13
+    },
+    {
+      "date": "2025-03-28",
+      "label": "Fri",
+      "aged": 1.09
+    },
+    {
+      "date": "2025-03-29",
+      "label": "Sat",
+      "aged": 1.08
+    }
+  ],
+  "helped": [],
+  "cost": [
+    {
+      "key": "restingHeartRate",
+      "label": "Resting heart rate",
+      "icon": "restingHeartRate",
+      "days": 0.28
+    },
+    {
+      "key": "mealFibreDensity",
+      "label": "Fibre in logged meals",
+      "icon": "mealFibreDensity",
+      "days": 0.58
+    }
+  ]
+}

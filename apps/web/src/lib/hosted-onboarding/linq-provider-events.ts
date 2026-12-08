@@ -1,3 +1,7 @@
+import {
+  HOSTED_LINQ_WEBHOOK_EVENT_TYPES,
+  type HostedLinqWebhookEventType,
+} from "@murphai/hosted-execution/provider-webhook-events";
 import type { Prisma } from "@prisma/client";
 
 import {
@@ -30,22 +34,8 @@ import {
 import { normalizePhoneNumber } from "./phone";
 import { normalizeNullableString, sha256Hex } from "../primitives";
 
-export const HOSTED_LINQ_PROVIDER_EVENT_TYPES = [
-  "chat.group_icon_updated",
-  "chat.group_icon_update_failed",
-  "message.edited",
-  "message.received",
-  "message.sent",
-  "message.delivered",
-  "message.failed",
-  "participant.added",
-  "participant.removed",
-  "phone_number.status_updated",
-  "reaction.added",
-  "reaction.removed",
-] as const;
-
-export type HostedLinqProviderEventType = typeof HOSTED_LINQ_PROVIDER_EVENT_TYPES[number];
+/** Poll votes take the early poll path and never reach the provider-event ledger. */
+export type HostedLinqProviderEventType = Exclude<HostedLinqWebhookEventType, `poll.${string}`>;
 export type HostedLinqProviderEventPhoneRole = "line" | "participant" | "unknown";
 const HOSTED_LINQ_GROUP_ICON_FAILURE_CODES = new Set([3007, 5006, 5007]);
 type HostedLinqProviderWebhookEvent = HostedLinqWebhookEvent & {
@@ -403,7 +393,8 @@ function parseHostedLinqParticipantProviderEvent(input: {
 }
 
 export function isHostedLinqProviderEventType(value: string): value is HostedLinqProviderEventType {
-  return (HOSTED_LINQ_PROVIDER_EVENT_TYPES as readonly string[]).includes(value);
+  return !value.startsWith("poll.")
+    && (HOSTED_LINQ_WEBHOOK_EVENT_TYPES as readonly string[]).includes(value);
 }
 
 export function isHostedLinqAffirmativeReaction(input: {
@@ -693,6 +684,7 @@ function parseGenericHostedLinqProviderEvent(input: {
       ? "failed"
       : null;
 
+  const messageText = input.event.event_type === "phone_number.status_updated" ? [] : outboundReceiptText(data);
   return buildParsedProviderEvent({
     chatId,
     deliveryStatus,
@@ -710,7 +702,7 @@ function parseGenericHostedLinqProviderEvent(input: {
       servicePresent: service !== null,
     },
     failureCode,
-    failureReason,
+    failureReason: withoutEchoedText(failureReason, messageText),
     messageId,
     phoneNumber,
     phoneNumberRole,
@@ -719,7 +711,7 @@ function parseGenericHostedLinqProviderEvent(input: {
       ? parseProviderDate(readStringAtPath(data, ["delivered_at"]))
         ?? parseProviderDate(readStringAtPath(data, ["message", "delivered_at"]))
       : null,
-    providerReason,
+    providerReason: withoutEchoedText(providerReason, messageText),
     providerStatus,
     rawBody: input.rawBody,
     reactionCustomEmoji: null,
@@ -727,6 +719,25 @@ function parseGenericHostedLinqProviderEvent(input: {
     reactionType: null,
     service,
   });
+}
+
+// A provider diagnostic can quote a text part. Compare inside the verified
+// webhook boundary, before sanitizing or handing the reason to any owner.
+function outboundReceiptText(data: Record<string, unknown> | null): string[] {
+  const message = readRecord(data?.message);
+  const values = [data?.message, data?.text, data?.body, message?.text, message?.body];
+  for (const parts of [data?.parts, message?.parts]) {
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      const item = readRecord(part);
+      if (item?.type === "text") values.push(item.value, item.text);
+    }
+  }
+  return values.filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+}
+
+function withoutEchoedText(reason: string | null, texts: string[]): string | null {
+  return reason && texts.some(text => reason.includes(text.trim())) ? null : reason;
 }
 
 function buildParsedProviderEvent(input: {

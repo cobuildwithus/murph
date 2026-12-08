@@ -6,18 +6,10 @@ import { fileURLToPath } from "node:url";
 
 import { test } from "vitest";
 
-import * as rootExports from "../src/index.ts";
 import {
   JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG,
   JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG,
 } from "../src/fitbit-migration.ts";
-import { createSecretCodec } from "../src/local-secret-codec.ts";
-
-test("@murphai/device-syncd root barrel exposes the local secret codec API", () => {
-  assert.equal(rootExports.createSecretCodec, createSecretCodec);
-  assert.equal("buildDeviceSyncSecretAad" in rootExports, false);
-  assert.equal("buildDeviceSyncTokenCipherOptions" in rootExports, false);
-});
 
 test("Fitbit migration public entrypoint and browser consumers stay browser-safe", async () => {
   const source = await readFile(
@@ -96,8 +88,6 @@ const webRoot = resolve(repoRoot, "apps/web");
 
 const WEB_SAFE_DEVICE_SYNC_GRAPH_ROOTS = [
   "apps/web/app/api/device-sync/route.ts",
-  "apps/web/app/api/device-sync/agent/connections/[connectionId]/export-token-bundle/route.ts",
-  "apps/web/app/api/device-sync/agent/connections/[connectionId]/local-heartbeat/route.ts",
   "apps/web/app/api/device-sync/agent/session/revoke/route.ts",
   "apps/web/app/api/device-sync/agents/pair/route.ts",
   "apps/web/app/api/device-sync/companion/admission/route.ts",

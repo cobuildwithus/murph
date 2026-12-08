@@ -112,42 +112,60 @@ test('batch runs multiple vault-cli argv arrays in one process', async () => {
         ok: boolean
         outputBytes: number
         outputChars: number
-        stdout: string
+        stdout?: string
       }>
       schema: string
-      vault: string
     }
 
     assert.equal(result.schema, VAULT_CLI_BATCH_RESULT_SCHEMA)
-    assert.equal(result.vault, vault)
+    assert.equal('vault' in result, false)
     assert.equal(result.count, 2)
     assert.equal(result.failed, 0)
     assert.deepEqual(result.commands.map((command) => command.ok), [true, true])
-    assert.deepEqual(result.commands[0]?.argv.slice(0, 2), ['memory', 'show'])
-    assert.equal(result.commands[0]?.argv.includes('--vault'), true)
-    assert.equal(result.commands[0]?.argv.includes('--format'), true)
-    assert.equal(typeof result.commands[0]?.stdout, 'string')
-    assert.equal(typeof result.commands[1]?.stdout, 'string')
-    assert.equal(
-      result.commands[0]?.outputChars,
-      result.commands[0]?.stdout.length,
-    )
-    assert.equal(
-      result.commands[1]?.outputChars,
-      result.commands[1]?.stdout.length,
-    )
-    assert.equal(
-      result.commands[0]?.outputBytes,
-      Buffer.byteLength(result.commands[0]?.stdout ?? '', 'utf8'),
-    )
-    assert.equal(
-      result.commands[1]?.outputBytes,
-      Buffer.byteLength(result.commands[1]?.stdout ?? '', 'utf8'),
-    )
+    assert.deepEqual(result.commands[0]?.argv, ['memory', 'show'])
+    assert.deepEqual(result.commands[1]?.argv, ['goal', 'list'])
+    assert.equal('stdout' in (result.commands[0] ?? {}), false)
+    assert.equal('stdout' in (result.commands[1] ?? {}), false)
+    assert.ok((result.commands[0]?.outputChars ?? 0) > 0)
+    assert.ok((result.commands[1]?.outputChars ?? 0) > 0)
+    assert.ok((result.commands[0]?.outputBytes ?? 0) > 0)
+    assert.ok((result.commands[1]?.outputBytes ?? 0) > 0)
     assert.equal(typeof result.commands[0]?.data, 'object')
     assert.equal(typeof result.commands[1]?.data, 'object')
-    assert.deepEqual(JSON.parse(result.commands[0]?.stdout ?? ''), result.commands[0]?.data)
-    assert.deepEqual(JSON.parse(result.commands[1]?.stdout ?? ''), result.commands[1]?.data)
+
+    const verboseRaw = await runCli([
+      'batch',
+      '--include-stdout',
+      '--vault',
+      vault,
+      '--command',
+      '["memory","show"]',
+      '--command',
+      '["goal","list"]',
+      '--format',
+      'json',
+    ])
+    const verboseResult = JSON.parse(verboseRaw) as typeof result
+    assert.equal(verboseResult.commands[0]?.argv.includes('--vault'), true)
+    assert.equal(verboseResult.commands[0]?.argv.includes('--format'), true)
+    assert.equal(typeof verboseResult.commands[0]?.stdout, 'string')
+    assert.equal(typeof verboseResult.commands[1]?.stdout, 'string')
+    assert.equal(
+      verboseResult.commands[0]?.outputChars,
+      verboseResult.commands[0]?.stdout?.length,
+    )
+    assert.equal(
+      verboseResult.commands[0]?.outputBytes,
+      Buffer.byteLength(verboseResult.commands[0]?.stdout ?? '', 'utf8'),
+    )
+    assert.deepEqual(
+      JSON.parse(verboseResult.commands[0]?.stdout ?? ''),
+      verboseResult.commands[0]?.data,
+    )
+    assert.deepEqual(
+      JSON.parse(verboseResult.commands[1]?.stdout ?? ''),
+      verboseResult.commands[1]?.data,
+    )
   } finally {
     await rm(parent, {
       recursive: true,
@@ -176,6 +194,7 @@ test('batch compact mode removes duplicate parsed JSON bytes without changing th
 
     const nonCompactRaw = await runCli([
       'batch',
+      '--include-stdout',
       '--vault',
       vault,
       '--command',
@@ -216,12 +235,12 @@ test('batch compact mode removes duplicate parsed JSON bytes without changing th
         ok: boolean
         outputBytes: number
         outputChars: number
-        stdout: string
+        stdout?: string
       }>
     }
 
     assert.deepEqual(result.commands.map((command) => command.ok), [true, true])
-    assert.deepEqual(result.commands.map((command) => command.stdout), ['', ''])
+    assert.deepEqual(result.commands.map((command) => 'stdout' in command), [false, false])
     assert.equal(
       result.commands.every((command) => command.outputChars > 0),
       true,
@@ -406,7 +425,7 @@ test('batch captures executed child command failures and continues by default', 
       result.commands[0]?.error?.message.includes('exited with status'),
       false,
     )
-    assert.equal(typeof result.commands[0]?.stdout, 'string')
+    assert.equal('stdout' in (result.commands[0] ?? {}), false)
   } finally {
     await rm(parent, {
       recursive: true,
@@ -441,7 +460,7 @@ test('batch preserves query-source recovery fields without echoing private sourc
       '--vault',
       vault,
       '--command',
-      '["timeline"]',
+      '["audit","list"]',
       '--command',
       '["memory","show"]',
       '--stopOnError',
@@ -476,10 +495,10 @@ test('batch preserves query-source recovery fields without echoing private sourc
         `Repair ${relativeSourcePath}:1, then rerun the command. Vault validation can identify additional source issues.`,
       stage: 'query_source',
     })
-    assert.equal(command?.stdout, '')
+    assert.equal(command?.stdout, undefined)
     const safeFailureOutput = JSON.stringify({
       error: command?.error,
-      stdout: command?.stdout,
+      stdout: command?.stdout ?? '',
     })
     assert.doesNotMatch(safeFailureOutput, new RegExp(privateMarker, 'u'))
     assert.doesNotMatch(
@@ -533,12 +552,12 @@ test('batch compact mode retains requested child failure envelopes', async () =>
   assert.equal(command?.error?.retryable, false)
   assert.equal(command?.error?.stage, 'validation')
   assert.equal(command?.error?.fieldErrors?.[0]?.path, 'kind')
-  assert.ok((command?.stdout.length ?? 0) > 0)
+  assert.ok((command?.stdout?.length ?? 0) > 0)
   assert.equal(
     command?.outputBytes,
     Buffer.byteLength(command?.stdout ?? '', 'utf8'),
   )
-  assert.equal(command?.outputChars, command?.stdout.length)
+  assert.equal(command?.outputChars, command?.stdout?.length)
 
   const childEnvelope = JSON.parse(command?.stdout ?? '') as {
     error?: {
@@ -610,7 +629,7 @@ test('batch normalizes native validation fields in compact and noncompact output
   for (const compact of [false, true]) {
     const raw = await runCli([
       'batch',
-      ...(compact ? ['--compact'] : []),
+      ...(compact ? ['--compact'] : ['--include-stdout']),
       '--vault',
       './vault',
       ...scenarios.flatMap((scenario) => [
@@ -648,7 +667,7 @@ test('batch normalizes native validation fields in compact and noncompact output
       assert.ok((command?.outputBytes ?? 0) > 0)
 
       if (compact) {
-        assert.equal(command?.stdout, '')
+        assert.equal(command?.stdout, undefined)
         continue
       }
 
@@ -813,6 +832,7 @@ test('batch inserts inherited defaults before child argv terminator', async () =
 
     const raw = await runCli([
       'batch',
+      '--include-stdout',
       '--vault',
       vault,
       '--command',
@@ -971,6 +991,54 @@ test('batch rejects nested child commands behind leading root options', async ()
       result.commands[0]?.error?.message ?? '',
       /Nested batch commands are not supported/u,
     )
+  } finally {
+    await rm(parent, {
+      recursive: true,
+      force: true,
+    })
+  }
+})
+
+test('batch compact mode preserves explicit caller argv tokens without heuristic flag stripping', async () => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'murph-cli-batch-argv-'))
+  const vault = path.join(parent, 'vault')
+  const otherVault = path.join(parent, 'other-vault')
+
+  try {
+    await runCli(['init', '--vault', vault, '--format', 'json'])
+    await runCli(['init', '--vault', otherVault, '--format', 'json'])
+
+    const explicitVaultCommand = ['memory', 'show', '--vault', otherVault]
+    const literalFlagValueCommand = [
+      'memory',
+      'upsert',
+      '--text',
+      '--vault',
+      '--section',
+      'Preferences',
+    ]
+
+    const raw = await runCli([
+      'batch',
+      '--vault',
+      vault,
+      '--command',
+      JSON.stringify(explicitVaultCommand),
+      '--command',
+      JSON.stringify(literalFlagValueCommand),
+      '--format',
+      'json',
+    ])
+    const result = JSON.parse(raw) as {
+      commands: Array<{
+        argv: string[]
+        ok: boolean
+      }>
+    }
+
+    assert.equal(result.commands[0]?.ok, true)
+    assert.deepEqual(result.commands[0]?.argv, explicitVaultCommand)
+    assert.deepEqual(result.commands[1]?.argv, literalFlagValueCommand)
   } finally {
     await rm(parent, {
       recursive: true,

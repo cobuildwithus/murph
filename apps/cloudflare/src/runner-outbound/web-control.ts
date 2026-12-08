@@ -1,9 +1,12 @@
+import { ORACLE_LIFETIME_PAGE_CALLBACK_MS, ORACLE_LIFETIME_PAGE_HEADER } from "@murphai/hosted-execution/clinical-records-boundary";
+import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import { boundUsageRequestCliTiming } from "../usage-record-body.ts";
-import type { RuntimeProviderCaller } from "../runtime-provider-authorization.ts";
+import { readNativeRuntimeProviderContainer, type RuntimeProviderCaller } from "../runtime-provider-authorization.ts";
 import { beginHostedRuntimeUsageSettlement } from "../runtime-usage-settlement.ts";
 import { type readHostedExecutionEnvironment } from "../env.ts";
 import {
   jsonError,
+  parseJsonInput,
   methodNotAllowed,
   notFound,
   readRequestBodyText,
@@ -29,6 +32,7 @@ import {
 import {
   HOSTED_RUNTIME_USAGE_RECORD_PATH
 } from "@murphai/hosted-execution/routes";
+import { HOSTED_WEB_REQUEST_MAX_BYTES } from "@murphai/hosted-execution/runtime-control";
 import {
   createAssistantUsageReportingUserId,
 } from "@murphai/hosted-execution/assistant-usage";
@@ -65,8 +69,6 @@ import {
   HOSTED_WEB_CONTROL_FORWARDED_RESPONSE_HEADER,
   readHostedRuntimeFetchCorrelationId,
 } from "./headers.ts";
-
-const HOSTED_RUNNER_WEB_CONTROL_BODY_LIMIT_BYTES = 256 * 1024;
 
 export async function handleRunnerWebControlRequest(input: {
   caller?: RuntimeProviderCaller;
@@ -144,12 +146,9 @@ export async function handleRunnerWebControlRequest(input: {
       input.request.headers.get(HOSTED_VAULT_SHARE_EFFECT_DEADLINE_HEADER),
     )
     : null;
-  const isClinicalRecordsRequest = (
-    policy.operation === "clinical_records_connect_link"
-    || policy.operation === "clinical_records_fetch_page"
-    || policy.operation === "clinical_records_read_run"
-    || policy.operation === "clinical_records_record_outcome"
-  ) && input.request.method === "POST";
+  const isClinicalRecordsRequest = ["apple_clinical_read", "apple_clinical_ack", "clinical_records_connect_link", "clinical_records_fetch_page",
+    "clinical_records_read_run", "clinical_records_record_outcome"].includes(policy.operation)
+    && input.request.method === "POST";
   let writeAuthority: RunnerRuntimeWriteFenceHeaders;
   try {
     writeAuthority = requireRunnerRuntimeWriteFenceHeaders(input.request);
@@ -161,32 +160,30 @@ export async function handleRunnerWebControlRequest(input: {
   }
 
   let body: string | undefined;
+  let checkpointRequest: ReturnType<typeof parseHostedWorkspaceCheckpointRequest> | null;
   try {
     body = input.request.method === "POST"
       ? await readOptionalHostedRunnerWebControlBody(input.request)
       : undefined;
-    body = augmentHostedRunnerWebControlBody({
-      body,
-      env: input.env,
-      includeDeviceSyncCredentialMaterial: isDeviceSyncRuntimeSnapshotRequest,
-      path: input.url.pathname,
-      userId: input.userId,
-    });
     body = addRunnerMailboxCryptoContextRequest({
       body,
       environment: input.environment,
       mailboxFetch: policy.operation === "mailbox_fetch",
       userId: input.userId,
     });
+    checkpointRequest = isCheckpointRequest
+      ? parseInput(parseJsonInput(body ?? "{}"), parseHostedWorkspaceCheckpointRequest)
+      : null;
   } catch (error) {
-    if (error instanceof RangeError) {
-      return jsonError("Request body too large.", 413);
-    }
-    throw error;
+    return mapRunnerWebControlBodyReadError(error);
   }
-  const checkpointRequest = isCheckpointRequest
-    ? parseHostedWorkspaceCheckpointRequest(JSON.parse(body ?? "{}"))
-    : null;
+  body = augmentHostedRunnerWebControlBody({
+    body,
+    env: input.env,
+    includeDeviceSyncCredentialMaterial: isDeviceSyncRuntimeSnapshotRequest,
+    path: input.url.pathname,
+    userId: input.userId,
+  });
   if (
     checkpointRequest
     && (
@@ -226,6 +223,9 @@ export async function handleRunnerWebControlRequest(input: {
       String(vaultShareEffectDeadlineAtEpochMs),
     );
   }
+  const callbackTimeoutMs = clinicalPageCallbackTimeout(
+    policy.operation, input.request.headers, forwardHeaders, input.environment.webControlTimeoutMs,
+  );
   const forwardStartedAt = performance.now();
   const webControlTiming: { prepareMs?: number; fetchHeadersMs?: number } = {};
   const response = await forwardWithRuntimeUsageSettlement({
@@ -255,9 +255,10 @@ export async function handleRunnerWebControlRequest(input: {
             vaultShareEffectDeadlineAtEpochMs,
           ) - Date.now(),
         )
-        : input.environment.webControlTimeoutMs,
+        : callbackTimeoutMs,
     }),
   });
+  if (response.headers.has('x-murph-recap-scope')) await applyRecapMediaScope(input, policy.operation, response, writeAuthority);
   const mailboxResponse = policy.operation === "mailbox_fetch"
     ? await completeRunnerMailboxFetchResponse({ ...input, response, body, requestStartedAt, forwardStartedAt, webControlTiming })
     : null;
@@ -322,7 +323,9 @@ async function forwardWithRuntimeUsageSettlement(input: {
   body: string | undefined; usageRecord: boolean; forward: () => Promise<Response>;
 }): Promise<Response> {
   if (!input.usageRecord) return input.forward();
-  const payload: unknown = JSON.parse(input.body ?? "{}");
+  let payload: unknown;
+  try { payload = parseJsonInput(input.body ?? "{}"); }
+  catch (error) { return mapRunnerWebControlBodyReadError(error); }
   if (!isHostedRunnerRecord(payload) || typeof payload.usage.usageId !== "string") return jsonError("Usage identity is required.", 400);
   const receipt = await beginHostedRuntimeUsageSettlement({ caller: input.caller, env: input.env, userId: input.userId,
     authority: input.writeAuthority, reportId: payload.usage.usageId });
@@ -341,6 +344,12 @@ async function forwardWithRuntimeUsageSettlement(input: {
   }
   await receipt.finish(allowed);
   return response;
+}
+
+function clinicalPageCallbackTimeout(operation: string, incoming: Headers, forwarded: Headers, defaultMs: number) {
+  if (operation !== "clinical_records_fetch_page" || incoming.get(ORACLE_LIFETIME_PAGE_HEADER) !== "1") return defaultMs;
+  forwarded.set(ORACLE_LIFETIME_PAGE_HEADER, "1");
+  return Math.max(defaultMs, ORACLE_LIFETIME_PAGE_CALLBACK_MS);
 }
 
 function requireHostedVaultShareSettlementDeadlineAtEpochMs(
@@ -457,9 +466,15 @@ function forceHostedRunnerRuntimeSnapshotCredentialMaterial(body: string): strin
   });
 }
 
+function mapRunnerWebControlBodyReadError(error: unknown): Response {
+  if (error instanceof RequestBodyTooLargeError) return jsonError("Request body too large.", 413);
+  if (error instanceof RequestInputError) return jsonError("Invalid request.", 400);
+  throw error;
+}
+
 async function readOptionalHostedRunnerWebControlBody(request: Request): Promise<string | undefined> {
   const bodyText = await readRequestBodyText(request, {
-    limitBytes: HOSTED_RUNNER_WEB_CONTROL_BODY_LIMIT_BYTES,
+    limitBytes: HOSTED_WEB_REQUEST_MAX_BYTES,
   });
   return bodyText.length > 0 ? bodyText : undefined;
 }
@@ -486,3 +501,11 @@ function readRunnerStringEnv(
   const value = env[key];
   return typeof value === "string" && value.trim() ? value : null;
 }
+
+async function applyRecapMediaScope(input: Parameters<typeof handleRunnerWebControlRequest>[0], operation: string, response: Response, writeAuthority: RunnerRuntimeWriteFenceHeaders): Promise<void> {
+  const recapScope = response.headers.get('x-murph-recap-scope');
+  if (response.ok && operation === 'group_tool' && recapScope) {
+    await readNativeRuntimeProviderContainer(input.env, input.caller)?.setRecapMediaScope?.({ userId: input.userId,
+      attemptId: writeAuthority.attemptId, generation: writeAuthority.generation, eventId: recapScope === 'clear' ? null : recapScope });
+  }
+ }

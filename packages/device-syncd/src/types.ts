@@ -50,10 +50,7 @@ export interface DeviceSyncLogger {
 
 export interface DeviceSyncServiceConfig {
   vaultRoot: string;
-  publicBaseUrl: string;
-  allowedReturnOrigins?: string[];
   stateDatabasePath?: string;
-  sessionTtlMs?: number;
   workerLeaseMs?: number;
   // Number of durable job rows per drain tick. A provider batch may complete
   // multiple compatible rows in one worker pass, and each row counts here.
@@ -127,6 +124,10 @@ export interface DeviceSyncJobFailureDiagnosticDetails extends JunctionRequestTi
   normalizationSourceProvider?: string;
   normalizationTimestampKind?: string;
   normalizationTimestampSemantics?: string;
+  normalizationRecordExpanded?: boolean;
+  normalizationDayBasis?: string;
+  normalizationUtcDayRelation?: string;
+  normalizationResolvedDayRelation?: string;
   normalizationValueKind?: string;
   normalizationValueRange?: string;
   normalizationUnitKind?: string;
@@ -153,29 +154,6 @@ export interface DeviceSyncJobFailureDiagnosticDetails extends JunctionRequestTi
   providerResponseErrorDescriptionFieldPresent?: boolean;
   providerResponseErrorFieldPresent?: boolean;
   providerResponseShapeKind?: string;
-  providerOAuthErrorCode?: string;
-  providerOAuthErrorDescription?: string;
-  providerOAuthGrantType?: string;
-  providerOAuthRequestBodyBuilderKind?: string;
-  providerOAuthRequestClientAuthPlacement?: string;
-  providerOAuthRequestClientCredentialPresent?: boolean;
-  providerOAuthRequestClientIdPresent?: boolean;
-  providerOAuthRequestContentType?: string;
-  providerOAuthRequestDuplicateParameterCount?: number;
-  providerOAuthRequestEncodingKind?: string;
-  providerOAuthRequestHasDuplicateParameters?: boolean;
-  providerOAuthRequestMethod?: string;
-  providerOAuthRequestOfflineScopePresent?: boolean;
-  providerOAuthRequestParameterCount?: number;
-  providerOAuthRequestParameterNames?: string;
-  providerOAuthRequestRefreshCredentialPresent?: boolean;
-  providerOAuthRequestScopeCount?: number;
-  providerOAuthRequestScopePresent?: boolean;
-  providerOAuthRequestScopeValue?: string;
-  providerOAuthRequestTokenEndpointKind?: string;
-  providerOAuthResponseErrorDescriptionFieldPresent?: boolean;
-  providerOAuthResponseErrorFieldPresent?: boolean;
-  providerOAuthResponseShapeKind?: string;
 }
 
 /**
@@ -273,7 +251,15 @@ export interface DeviceSyncJobTimingDiagnostic {
   snapshotCanonicalWriteElapsedMs: number;
   snapshotEventIdentityIndexCacheHitCount: number;
   snapshotEventIdentityIndexElapsedMs: number;
+  snapshotIngestInspectionElapsedMs: number;
+  snapshotIngestInventoryCacheHitCount: number;
   snapshotNormalizationElapsedMs: number;
+  /** Local SQLite queue/progress transition after provider execution. */
+  localProgressCommitElapsedMs?: number;
+  /** Time spent yielding import preparation to foreground work. */
+  snapshotImportDeferralElapsedMs?: number;
+  /** Importer wall time for snapshots that returned applied=false. */
+  snapshotNoopImportElapsedMs?: number;
 }
 
 export type PublicProviderDescriptor = DeviceSyncProviderDescriptor;
@@ -667,6 +653,8 @@ export type DeviceSyncPublicIngressSourceAdmissionCandidate = Pick<
   lastSeenAt: Date | string;
 };
 
+export const DEFAULT_DEVICE_SYNC_JOB_MAX_ATTEMPTS = 5;
+
 export interface DeviceSyncJobInput {
   kind: string;
   payload?: Record<string, unknown>;
@@ -732,7 +720,6 @@ export interface ProviderWebhookContext {
 
 export interface ProviderWebhookResult {
   externalAccountId: string;
-  externalAccountDiagnostic?: DeviceSyncWebhookExternalAccountDiagnostic;
   acceptanceMode: DeviceSyncWebhookAcceptanceMode;
   eventType: string;
   traceId: string;
@@ -752,12 +739,6 @@ export interface ProviderWebhookResult {
   dataSourceProviderSlug?: string | null;
   jobs: DeviceSyncJobInput[];
   unknownAccountAction?: "retry" | "accept";
-}
-
-export interface DeviceSyncWebhookExternalAccountDiagnostic {
-  selectedPath: string | null;
-  selectedExternalAccountIdHash: string;
-  candidates: readonly DeviceSyncWebhookExternalAccountCandidateDiagnostic[];
 }
 
 export interface DeviceSyncWebhookExternalAccountCandidateDiagnostic {
@@ -1006,8 +987,6 @@ export interface ProviderSnapshotImportReceipt {
 }
 
 export interface ProviderSnapshotCanonicalCoverageEvidence {
-  coverageBoundary: string;
-  coverageFinalizedAt?: string;
   resource: string;
   sourceProviderSlug: string;
 }
@@ -1238,9 +1217,26 @@ export interface DeviceSyncRegistry extends NamedDeviceProviderRegistry<DeviceSy
   list(): DeviceSyncProvider[];
 }
 
+/**
+ * Where the provider sends the person after sign-in. The website's callback
+ * route is the default; the Murph app names one of its own fixed return
+ * bridges. A caller picks a name from this closed set and never supplies a URL.
+ */
+export const DEVICE_SYNC_APP_CONNECT_RETURN_PATHS = {
+  ios: "/companion/connect-return/ios",
+  "ios-dev": "/companion/connect-return/ios-dev",
+} as const;
+
+export type DeviceSyncAppConnectReturn = keyof typeof DEVICE_SYNC_APP_CONNECT_RETURN_PATHS;
+
+export function isDeviceSyncAppConnectReturn(value: unknown): value is DeviceSyncAppConnectReturn {
+  return typeof value === "string" && Object.hasOwn(DEVICE_SYNC_APP_CONNECT_RETURN_PATHS, value);
+}
+
 export interface StartConnectionInput {
   provider: string;
   returnTo?: string | null;
+  appReturn?: DeviceSyncAppConnectReturn | null;
   ownerId?: string | null;
   sourceProviderSlug?: string | null;
   sourceLifecycleProof?: StartConnectionSourceLifecycleProof | null;
@@ -1315,11 +1311,10 @@ export interface DeviceSyncServiceSummary {
   jobsQueued: number;
   jobsRunning: number;
   jobsDead: number;
-  oauthStates: number;
-  webhookTraces: number;
 }
 
 export interface DeviceSyncImporterPort {
+  withDeviceImportPass?<T>(work: () => Promise<T>): Promise<T>;
   importDeviceProviderSnapshot(input: {
     completeSourceDay?: CompleteDeviceProviderSourceDay;
     provider: string;

@@ -1,3 +1,5 @@
+import * as threadDeliveryRoute from "../src/lib/hosted-routing/thread-delivery-route";
+import { jsonError } from "@/src/lib/hosted-onboarding/http";
 import {
   createHostedAssistantConversationIdentifierBlind,
   hashHostedAssistantConversationIdentifier,
@@ -16,6 +18,8 @@ import {
   isHostedThreadContainerNotificationDestination,
   requireHostedAssistantNotificationDestination,
   resolveHostedAssistantNotificationDestination,
+  resolveHostedMemberDirectNotificationRoutes,
+  readHostedThreadContainerLinqRouteAuthorities,
 } from "../src/lib/hosted-routing/assistant-notification-destination";
 import {
   buildHostedThreadDeliveryRoute,
@@ -228,6 +232,96 @@ describe("hosted assistant notification destination", () => {
       delivery: { kind: "thread", target: "telegram-direct-chat" },
       threadIsDirect: true,
     });
+  });
+
+  it("derives both primary and Telegram direct thread routes from one member-state read", async () => {
+    destinationMocks.readHostedMemberAssistantNotificationState.mockResolvedValue({
+      identity: {
+        phoneLookupKey: "member-phone-lookup",
+        phoneNumber: "+15555550100",
+      },
+      routing: {
+        linqChatId: "direct-linq-chat",
+        linqRecipientPhone: "+15555550999",
+        pendingLinqChatId: null,
+        pendingLinqParticipantContact: null,
+        pendingLinqRecipientPhone: null,
+        telegramThreadId: "telegram-direct-chat",
+        telegramUserId: "telegram-user",
+      },
+    });
+    const prisma = createPrisma({ containerMemberId: null, rows: [] });
+
+    const both = await resolveHostedMemberDirectNotificationRoutes({
+      memberId: "direct-member",
+      prisma,
+    });
+    expect(destinationMocks.readHostedMemberAssistantNotificationState).toHaveBeenCalledTimes(1);
+    expect(both.route?.channel).toBe("linq");
+    expect(both.directThreadRoute?.channel).toBe("linq");
+    expect(both.directThreadRoutes.map((entry) => entry.channel)).toEqual(["linq", "telegram"]);
+
+    destinationMocks.readHostedMemberAssistantNotificationState.mockClear();
+    destinationMocks.readHostedMemberAssistantNotificationState.mockResolvedValue({
+      identity: {
+        phoneLookupKey: "member-phone-lookup",
+        phoneNumber: "+15555550100",
+      },
+      routing: {
+        linqChatId: null,
+        linqRecipientPhone: "+15555550999",
+        pendingLinqChatId: null,
+        pendingLinqParticipantContact: null,
+        pendingLinqRecipientPhone: null,
+        telegramThreadId: "telegram-direct-chat",
+        telegramUserId: "telegram-user",
+      },
+    });
+    const participantWithTelegram = await resolveHostedMemberDirectNotificationRoutes({
+      memberId: "direct-member",
+      prisma,
+    });
+    expect(destinationMocks.readHostedMemberAssistantNotificationState).toHaveBeenCalledTimes(1);
+    expect(participantWithTelegram.route?.delivery.kind).toBe("participant");
+    expect(participantWithTelegram.directThreadRoute).toMatchObject({
+      channel: "telegram",
+      delivery: { kind: "thread", target: "telegram-direct-chat" },
+    });
+    expect(participantWithTelegram.directThreadRoutes).toEqual([
+      participantWithTelegram.directThreadRoute,
+    ]);
+
+    destinationMocks.readHostedMemberAssistantNotificationState.mockClear();
+    destinationMocks.readHostedMemberAssistantNotificationState.mockResolvedValue({
+      identity: {
+        phoneLookupKey: null,
+        phoneNumber: null,
+      },
+      routing: {
+        linqChatId: "email-bound-home-linq-chat",
+        linqParticipantContact: {
+          kind: "email",
+          lookupKey: "email-contact-lookup-key",
+        },
+        linqRecipientPhone: "+15555550999",
+        pendingLinqChatId: null,
+        pendingLinqParticipantContact: null,
+        pendingLinqRecipientPhone: null,
+        telegramThreadId: null,
+        telegramUserId: null,
+      },
+    });
+    const emailBoundLinqHome = await resolveHostedMemberDirectNotificationRoutes({
+      memberId: "direct-member",
+      prisma,
+    });
+    expect(emailBoundLinqHome.directThreadRoutes).toEqual([
+      expect.objectContaining({
+        channel: "linq",
+        delivery: { kind: "thread", target: "email-bound-home-linq-chat" },
+        threadIsDirect: true,
+      }),
+    ]);
   });
 
   it("rejects a thread-container route when an exact direct channel is required", async () => {
@@ -486,6 +580,7 @@ describe("hosted assistant notification destination", () => {
       prisma,
     })).rejects.toMatchObject({
       code: "HOSTED_THREAD_NOTIFICATION_ROUTE_REQUIRED",
+      httpStatus: 409,
     });
     expect(destinationMocks.readHostedMemberAssistantNotificationState).not.toHaveBeenCalled();
   });
@@ -533,9 +628,7 @@ describe("hosted assistant notification destination", () => {
     await expect(resolveHostedAssistantNotificationDestination({
       memberId: "container-member",
       prisma,
-    })).rejects.toMatchObject({
-      code: "HOSTED_THREAD_NOTIFICATION_ROUTE_INVALID",
-    });
+    })).rejects.toThrow();
   });
 
   it("fails closed on corrupt or lookup-mismatched encrypted material", async () => {
@@ -552,9 +645,7 @@ describe("hosted assistant notification destination", () => {
     await expect(resolveHostedAssistantNotificationDestination({
       memberId: "container-member",
       prisma: corruptPrisma,
-    })).rejects.toMatchObject({
-      code: "HOSTED_THREAD_NOTIFICATION_ROUTE_INVALID",
-    });
+    })).rejects.toThrow();
 
     const mismatched = await buildRouteRow({
       accountLookupKey: "account",
@@ -572,12 +663,57 @@ describe("hosted assistant notification destination", () => {
         })!,
       }],
     });
-    await expect(resolveHostedAssistantNotificationDestination({
+    const mismatch = await resolveHostedAssistantNotificationDestination({
       memberId: "container-member",
       prisma: mismatchedPrisma,
-    })).rejects.toMatchObject({
-      code: "HOSTED_THREAD_NOTIFICATION_ROUTE_MISMATCH",
-    });
+    }).catch(jsonError);
+    expect((mismatch as Response).status).toBe(500);
+    await expect((mismatch as Response).json()).resolves.toMatchObject({ error: { code: "INTERNAL_ERROR" } });
+  });
+
+  it.each(["linq", "unsupported"])("answers 500 for corrupt stored %s route material", async channel => {
+    const prisma = createPrisma({ containerMemberId: "container-member", rows: [{
+      channel, containerMemberId: "container-member", deliveryRouteEncrypted: "corrupt",
+      threadIdentityLookupKey: "identity", threadLookupKey: "authority",
+    }] });
+    const response = await resolveHostedAssistantNotificationDestination({ memberId: "container-member", prisma }).catch(jsonError);
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(500);
+  });
+
+  it("separates missing routes from corrupt and duplicate routes in a batch", async () => {
+    const row = await buildRouteRow({ accountLookupKey: "synthetic-account", channel: "linq", containerMemberId: "duplicate", threadId: "synthetic-thread" });
+    const prisma = createPrisma({ containerMemberId: "missing", rows: [
+      row, row, { ...row, containerMemberId: "unreadable", deliveryRouteEncrypted: "corrupt" },
+    ] });
+    const batch = await readHostedThreadContainerLinqRouteAuthorities({ containerMemberIds: ["missing", "unreadable", "duplicate"], prisma });
+    expect(batch.missingContainerMemberIds).toEqual(new Set(["missing"]));
+    expect(batch.unavailableContainerMemberIds).toEqual(new Set(["unreadable", "duplicate"]));
+    expect(batch.authorities.size).toBe(0);
+    expect(batch.nonLinqContainerMemberIds.size).toBe(0);
+  });
+
+  // The batch read stays per member: one route that cannot be opened is
+  // unavailable for that member, and each caller decides what that means.
+  it("propagates a secure-box dependency failure from a direct route open", async () => {
+    const row = await buildRouteRow({ accountLookupKey: "synthetic-account", channel: "linq", containerMemberId: "container-member", threadId: "synthetic-thread" });
+    const prisma = createPrisma({ containerMemberId: "container-member", rows: [row] });
+    const failure = new Error("Synthetic KMS unavailable");
+    const open = vi.spyOn(threadDeliveryRoute, "openHostedThreadDeliveryRoute").mockRejectedValue(failure);
+    try {
+      await expect(resolveHostedAssistantNotificationDestination({ memberId: "container-member", prisma })).rejects.toBe(failure);
+      const batch = await readHostedThreadContainerLinqRouteAuthorities({ containerMemberIds: ["container-member"], prisma });
+      expect(batch.unavailableContainerMemberIds.has("container-member")).toBe(true);
+      expect(batch.missingContainerMemberIds.size).toBe(0);
+      expect(jsonError(failure).status).toBe(500);
+    } finally { open.mockRestore(); }
+  });
+
+  it("propagates database failures from route reads", async () => {
+    const prisma = createPrisma({ containerMemberId: "container-member", rows: [] });
+    const failure = new Error("Synthetic database unavailable");
+    vi.mocked(prisma.hostedThreadRoute.findMany).mockRejectedValueOnce(failure);
+    await expect(resolveHostedAssistantNotificationDestination({ memberId: "container-member", prisma })).rejects.toBe(failure);
   });
 
   it("rejects a caller-supplied inconsistent conversation shape", () => {

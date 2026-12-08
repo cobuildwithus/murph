@@ -22,7 +22,7 @@ interface JsonValueAction {
 type JsonStringifyAction = JsonExitAction | JsonTextAction | JsonValueAction;
 
 interface JsonChunkBuffer {
-  completedChunks: string[];
+  write(chunk: string): void;
   currentChunkChars: number;
   currentChunkParts: string[];
 }
@@ -33,9 +33,17 @@ export async function stringifyJsonCooperatively(
   value: unknown,
   options: CooperativeJsonStringifyOptions = {},
 ): Promise<string> {
+  const chunks: string[] = [];
+  await writeJsonCooperatively(value, options, chunk => chunks.push(chunk));
+  return chunks.join("");
+}
+
+export async function writeJsonCooperatively(
+  value: unknown, options: CooperativeJsonStringifyOptions, write: (chunk: string) => void,
+): Promise<void> {
   const activeObjects = new Set<object>();
   const output: JsonChunkBuffer = {
-    completedChunks: [],
+    write,
     currentChunkChars: 0,
     currentChunkParts: [],
   };
@@ -54,10 +62,7 @@ export async function stringifyJsonCooperatively(
       options.signal.throwIfAborted();
     }
 
-    const action = stack.pop();
-    if (!action) {
-      continue;
-    }
+    const action = stack.pop()!;
     if (action.kind === "text") {
       appendJsonChunk(output, action.value);
       continue;
@@ -110,17 +115,14 @@ export async function stringifyJsonCooperatively(
     }
     stack.push({ kind: "text", value: "}" });
     for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index];
-      if (!entry) {
-        continue;
-      }
+      const [key, value] = entries[index]!;
       stack.push({
         kind: "value",
         location: "root",
-        value: entry[1],
+        value,
       });
       stack.push({ kind: "text", value: ":" });
-      stack.push({ kind: "text", value: JSON.stringify(entry[0]) });
+      stack.push({ kind: "text", value: JSON.stringify(key) });
       if (index > 0) {
         stack.push({ kind: "text", value: "," });
       }
@@ -129,7 +131,7 @@ export async function stringifyJsonCooperatively(
   }
 
   options.signal?.throwIfAborted();
-  return finishJsonChunks(output);
+  flushJsonChunk(output);
 }
 
 function appendJsonChunk(output: JsonChunkBuffer, value: string): void {
@@ -140,16 +142,11 @@ function appendJsonChunk(output: JsonChunkBuffer, value: string): void {
   output.currentChunkChars += value.length;
 }
 
-function finishJsonChunks(output: JsonChunkBuffer): string {
-  flushJsonChunk(output);
-  return output.completedChunks.join("");
-}
-
 function flushJsonChunk(output: JsonChunkBuffer): void {
   if (output.currentChunkParts.length === 0) {
     return;
   }
-  output.completedChunks.push(output.currentChunkParts.join(""));
+  output.write(output.currentChunkParts.join(""));
   output.currentChunkChars = 0;
   output.currentChunkParts = [];
 }

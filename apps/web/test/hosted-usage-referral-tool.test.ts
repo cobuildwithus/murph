@@ -17,6 +17,10 @@ vi.mock("@/src/lib/hosted-onboarding/member-access", () => ({
   readStrictHostedPersonAccess: mocks.readStrictHostedPersonAccess,
 }));
 
+vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
+  signalHostedAllowanceRuntimeRecheck: vi.fn(),
+}));
+
 vi.mock("@/src/lib/hosted-execution/usage-allowance", () => ({
   readHostedAiUsageGate: mocks.readHostedAiUsageGate,
 }));

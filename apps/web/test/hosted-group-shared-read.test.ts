@@ -42,6 +42,7 @@ import {
   HOSTED_VAULT_SHARE_PROJECTION_SNAPSHOT_MAX_BYTES,
   parseHostedVaultShareProjectionSnapshot,
   decryptHostedVaultShareProjectionSnapshots,
+  decryptHostedVaultShareProjectionSnapshotsWithAgeGroups,
   serializeHostedVaultShareProjectionSnapshot,
 } from "@/src/lib/hosted-vault-share/projection-snapshot";
 import {
@@ -52,6 +53,7 @@ const RUNTIME_MEMBER_ID = "member_group_runtime";
 const PROFILE_SCOPE = hostedVaultShareProjectionKindToScope("profile-name.v0");
 const PROTEIN_SCOPE = hostedVaultShareProjectionKindToScope("protein-days.v0");
 const STEPS_SCOPE = hostedVaultShareProjectionKindToScope("steps-days.v0");
+const RHR_SCOPE = hostedVaultShareProjectionKindToScope("resting-heart-rate-days.v0");
 const DEEP_SLEEP_SCOPE = hostedVaultShareProjectionKindToScope("deep-sleep-days.v0");
 const DEEP_SLEEP_SOURCES_SCOPE = hostedVaultShareProjectionKindToScope(
   "deep-sleep-sources-days.v1",
@@ -82,6 +84,7 @@ type TestProjectionScope =
   | typeof PROFILE_SCOPE
   | typeof PROTEIN_SCOPE
   | typeof STEPS_SCOPE
+  | typeof RHR_SCOPE
   | typeof DEEP_SLEEP_SCOPE
   | typeof DEEP_SLEEP_SOURCES_SCOPE
   | typeof REM_SLEEP_SCOPE
@@ -289,7 +292,7 @@ async function replaceAndReadProjectionRecords(input: {
   const hostedVaultShareFindMany = vi.fn().mockImplementation(
     (args: { where?: { id?: unknown } }) => Promise.resolve(
       args.where?.id
-        ? [{ id: row.id, projectionSnapshotCiphertext }]
+        ? [{ id: row.id, grantedAt: row.grantedAt, projectionSnapshotCiphertext }]
         : [row],
     ),
   );
@@ -1018,6 +1021,7 @@ describe("readHostedGroupSharedDataByRuntimeMemberId", () => {
           select: {
             firstSeenAt: true,
             lastDataAt: true,
+            lastErrorCode: true,
             sourceProviderSlug: true,
             status: true,
             updatedAt: true,
@@ -2085,6 +2089,28 @@ describe("readHostedGroupSharedDataByRuntimeMemberId", () => {
 
 
 describe("plain-grant group history reads", () => {
+  it("keeps age groups in the board opt-in and out of read_shared", async () => {
+    const share = { ...shareRow({ id: "age", memberId: "member_a", projectionScope: RHR_SCOPE }), projectionScope: RHR_SCOPE };
+    const memberAgeGroup = { biologicalSex: "female", ageFrom: 30 } as const;
+    const plaintext = serializeHostedVaultShareProjectionSnapshot({ share, records: [], memberTimeZone: "UTC", memberAgeGroup });
+    expect(parseHostedVaultShareProjectionSnapshot({ share, plaintext })).toEqual([]);
+    expect(() => parseHostedVaultShareProjectionSnapshot({ share, plaintext: JSON.stringify({ ...JSON.parse(plaintext),
+      memberAgeGroup: { ...memberAgeGroup, birthYear: 2000 } }) })).toThrow();
+    const stepsShare = { ...share, projectionKind: STEPS_SCOPE.projectionKind, projectionScope: STEPS_SCOPE,
+      projectionScopeKey: buildHostedVaultShareProjectionScopeKey(STEPS_SCOPE) };
+    expect(() => serializeHostedVaultShareProjectionSnapshot({ share: stepsShare, records: [], memberAgeGroup })).toThrow();
+    installCiphertexts({ age: plaintext });
+    await expect(decryptHostedVaultShareProjectionSnapshots({ entries: [{ ...share, ciphertext: "age" }] })).resolves.toEqual([[]]);
+    await expect(decryptHostedVaultShareProjectionSnapshotsWithAgeGroups({ entries: [{ ...share, ciphertext: "age" }] }))
+      .resolves.toEqual([{ records: [], memberAgeGroup }]);
+    const { prisma } = createPrisma({ group: { members: [{ id: "participant_a", memberId: "member_a" }] }, shares: [
+      shareRow({ ciphertext: "age", id: "age", memberId: "member_a", projectionScope: RHR_SCOPE }),
+    ] });
+    const result = await readHostedGroupSharedDataByRuntimeMemberId({ prisma, runtimeMemberId: RUNTIME_MEMBER_ID, projectionScopes: [RHR_SCOPE] });
+    expect(result.status).toBe("ok");
+    expect(JSON.stringify(result)).not.toContain("memberAgeGroup");
+    expect(JSON.stringify(result)).not.toContain("demographics");
+  });
   const date = (age: number) => new Date(Date.now() - age * 86_400_000).toISOString().slice(0, 10);
   const records = (count: number): HostedVaultShareDeliveryRecord[] => Array.from({ length: count }, (_, age) => ({
     recordKey: `${date(age)}.whoop`, occurredAt: `${date(age)}T00:00:00.000Z`,
@@ -2176,6 +2202,23 @@ describe("plain-grant group history reads", () => {
     await expect(decryptHostedVaultShareProjectionSnapshots({ entries: [{ ...share, ciphertext: "published" }],
       requestedHistoryDays: 90 })).resolves.toEqual([records(90)]);
   });
+  it("withholds a shared answer when a grant changes after loading its snapshot", async () => {
+    const { prisma, hostedVaultShareFindMany } = fixture();
+    const read = hostedVaultShareFindMany.getMockImplementation()!;
+    let loaded = false;
+    hostedVaultShareFindMany.mockImplementation(async args => {
+      if (loaded) return [];
+      const rows = await read(args);
+      if (args.select?.projectionSnapshotCiphertext) loaded = true;
+      return rows;
+    });
+    const result = await readHostedGroupSharedDataByRuntimeMemberId({
+      prisma, runtimeMemberId: RUNTIME_MEMBER_ID, projectionScopes: [STEPS_SCOPE],
+    });
+    expect(loaded).toBe(true);
+    expect(result.status).toBe("unavailable");
+  });
+
   it("cannot substitute a regrant ciphertext for an id captured before revocation", async () => {
     const { prisma, hostedVaultShareFindMany } = fixture();
     const original = hostedVaultShareFindMany.getMockImplementation()!;
@@ -2210,13 +2253,14 @@ it("bounds a maximum 200-member three-scope read to sequential four-snapshot bat
   for (const [request] of hostedVaultShareFindMany.mock.calls.slice(0, 2)) {
     expect(request.take).toBe(1_201); // One overflow sentinel, no duplicate history authority.
   }
-  expect(transaction).toHaveBeenCalledTimes(201);
-  expect(hostedVaultShareFindMany).toHaveBeenCalledTimes(202);
-  expect(mocks.hasHostedRuntimeActiveAccess).toHaveBeenCalledTimes(201);
-  for (const [request] of hostedVaultShareFindMany.mock.calls.slice(2)) {
+  expect(transaction).toHaveBeenCalledTimes(202);
+  expect(hostedVaultShareFindMany).toHaveBeenCalledTimes(203);
+  expect(mocks.hasHostedRuntimeActiveAccess).toHaveBeenCalledTimes(202);
+  for (const [request] of hostedVaultShareFindMany.mock.calls.slice(2, -1)) {
     expect(request).toMatchObject({ take: 4, select: { id: true, projectionSnapshotCiphertext: true }, where: { destinationMemberId: RUNTIME_MEMBER_ID, status: "granted" } });
     expect(request.where.id.in).toHaveLength(4);
   }
+  expect(hostedVaultShareFindMany).toHaveBeenLastCalledWith(expect.objectContaining({ take: 800, select: { id: true, grantedAt: true } }));
 });
 
 it.each([
@@ -2228,6 +2272,10 @@ it.each([
   { provider: "oura", arrivalHours: 96, firstSeenHours: 240, status: "connected", expected: "connected" },
   { provider: "garmin", arrivalHours: 40, firstSeenHours: 240, status: "disconnected", expected: "disconnected" },
   { provider: "garmin", arrivalHours: 40, firstSeenHours: 240, status: "reauthorization_required", expected: "needs-reconnect" },
+  { provider: "oura", arrivalHours: 400, firstSeenHours: 2_000, status: "error", lastErrorCode: "TOKEN_REFRESH_FAILED", expected: "needs-reconnect" },
+  { provider: "oura", arrivalHours: 400, firstSeenHours: 2_000, status: "error", lastErrorCode: "DEREGISTERED_PER_PROVIDER", expected: "needs-attention" },
+  { provider: "oura", arrivalHours: 400, firstSeenHours: 2_000, status: "error", expected: "needs-attention" },
+  { provider: "oura", arrivalHours: 1, firstSeenHours: 240, status: "connected", lastErrorCode: "TOKEN_REFRESH_FAILED", expected: "connected" },
 ])("reports delivery attention independently of successful polling: $provider/$arrivalHours/$status", async (scenario) => {
   installCiphertexts({});
   const now = Date.now();
@@ -2235,6 +2283,7 @@ it.each([
   const source = {
     firstSeenAt: new Date(now - scenario.firstSeenHours * 3_600_000),
     lastDataAt: scenario.arrivalHours === null ? null : new Date(now - scenario.arrivalHours * 3_600_000),
+    lastErrorCode: "lastErrorCode" in scenario ? scenario.lastErrorCode ?? null : null,
     sourceProviderSlug: scenario.provider, status: scenario.status, updatedAt: recent,
   };
   const { prisma, deviceConnectionFindMany } = createPrisma({
@@ -2251,12 +2300,12 @@ it.each([
   expect(result.members[0]?.projections[0]?.records[0]?.data).toMatchObject({
     sources: [{ status: scenario.expected, connectionSyncJobCompletedAt: recent.toISOString() }],
   });
-  expect(JSON.stringify(result)).not.toMatch(/lastDataAt|firstSeenAt|sourceProviderSlug/);
+  expect(JSON.stringify(result)).not.toMatch(/lastDataAt|firstSeenAt|sourceProviderSlug|lastErrorCode|TOKEN_REFRESH|DEREGISTERED/);
   expect(deviceConnectionFindMany).toHaveBeenCalledTimes(1);
   expect(deviceConnectionFindMany.mock.calls[0]?.[0]).toMatchObject({
-    select: { sources: { select: { lastDataAt: true, firstSeenAt: true } } },
+    select: { sources: { select: { lastDataAt: true, firstSeenAt: true, lastErrorCode: true } } },
   });
-  if (scenario.expected === "needs-attention") {
+  if (scenario.expected === "needs-attention" && scenario.status === "connected") {
     source.lastDataAt = recent;
     const recovered = await read();
     expect(recovered.status).toBe("ok");

@@ -1,14 +1,25 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { clinicalRawManifestSchema, externalRefForFhir, hashClinicalFhirPatientId, type ClinicalDocumentExtractionOutput } from "@murphai/clinical-records";
-import { importEventBatch, initializeVault } from "@murphai/core";
+import { applyHostedCanonicalWriteReceipt, importEventBatch, initializeVault, withHostedCanonicalWritePort, type HostedCanonicalWritePersistenceInput } from "@murphai/core";
 import { listCanonicalEntities } from "@murphai/query";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { applyClinicalEnrichmentProposals, blockClinicalEnrichment, deferClinicalEnrichment, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, readClinicalEnrichmentStatus, readNextClinicalEnrichment } from "../src/clinical-enrichment.js";
+import { minimizeClinicalDocumentImages } from "../src/clinical-document-storage.js";
+import { applyClinicalEnrichmentProposals, blockClinicalEnrichment, terminalClinicalEnrichmentCovers, deferClinicalEnrichment, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
+
+// Counts integrity-checked reads of stored downloads.
+const storedReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock("../src/clinical-document-storage.ts", async (importOriginal) => {
+  const storage = await importOriginal<typeof import("../src/clinical-document-storage.ts")>();
+  return { ...storage, readClinicalStoredDocument: (input: Parameters<typeof storage.readClinicalStoredDocument>[0]) => {
+    storedReads.count++;
+    return storage.readClinicalStoredDocument(input);
+  } };
+});
 
 const roots: string[] = [];
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -20,25 +31,27 @@ const parentExternalRef = externalRefForFhir({ sourceSystem: "epic-fhir", fhirBa
 
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 
-async function fixture(twoDocuments = false, timezone = "UTC", clinicalDate?: string | (string | undefined)[]) {
+async function fixture(twoDocuments = false, timezone = "UTC", clinicalDate?: string | (string | undefined)[], receiptRequired = false, statuses: string[] = [],
+  document = { bytes: Buffer.from("%PDF-1.7 synthetic clinical evidence"), mediaType: "application/pdf" }) {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-clinical-enrichment-"));
   roots.push(vaultRoot);
   await initializeVault({ vaultRoot, createdAt: "2026-07-10T12:00:00.000Z", timezone });
-  const bytes = Buffer.from("%PDF-1.7 synthetic clinical evidence");
+  const { bytes, mediaType } = document;
   const sha256 = digest(bytes);
   const manifestPath = "raw/clinical/fhir/synthetic-connection/synthetic-batch/manifest.json";
   const rawRef = `${path.posix.dirname(manifestPath)}/attachments/${sha256}.bin`;
   const parentIds = twoDocuments ? ["synthetic-document", "synthetic-second-document"] : ["synthetic-document"];
   const parentPage = JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: parentIds.map((id, index) => ({ resource: {
-    resourceType: "DocumentReference", id, status: "current", docStatus: "final",
+    resourceType: "DocumentReference", id, status: statuses[index] ?? "current", docStatus: "final",
     meta: { lastUpdated: "2026-07-10T12:00:00.000Z" },
     date: Array.isArray(clinicalDate) ? clinicalDate[index] : clinicalDate,
     subject: { reference: "Patient/synthetic-patient" },
-    content: [{ attachment: { contentType: "application/pdf", url: `Binary/${id}` } }],
+    content: [{ attachment: { contentType: mediaType, url: `Binary/${id}` } }],
   } })) });
   const parentPagePath = "documentreference/whole/DocumentReference/page-0001.json";
   const parentPageSha256 = digest(parentPage);
   const manifest = clinicalRawManifestSchema.parse({
+    ...(receiptRequired ? { retrievalProtocol: "query-slices-receipts-v3" } : {}),
     schemaVersion: "murph.clinical-raw-manifest.v3", kind: "clinical_fhir_retrieval",
     sourceSystem: "epic-fhir", connectionId: "synthetic-connection", retrievalJobId: "synthetic-batch",
     fhirBaseUrlHash: "a".repeat(64), patientIdHash: hashClinicalFhirPatientId("synthetic-patient"), fetchedAt: "2026-07-10T12:00:00.000Z",
@@ -46,7 +59,7 @@ async function fixture(twoDocuments = false, timezone = "UTC", clinicalDate?: st
     retrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: "DocumentReference", coverage: "whole-family", queryFingerprint: "c".repeat(64) }],
     completedRetrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole" }],
     resourceFiles: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: "DocumentReference", relativePath: parentPagePath, count: parentIds.length, sha256: parentPageSha256 }],
-    documentAttachments: parentIds.map((resourceId) => ({ parentPageSha256, resourceType: "DocumentReference", resourceId, attachmentIndex: 0, status: "downloaded", relativePath: `attachments/${sha256}.bin`, mediaType: "application/pdf", sha256, byteLength: bytes.length })),
+    documentAttachments: parentIds.map((resourceId) => ({ parentPageSha256, resourceType: "DocumentReference", resourceId, attachmentIndex: 0, status: "downloaded", relativePath: `attachments/${sha256}.bin`, mediaType, sha256, byteLength: bytes.length })),
   });
   await mkdir(path.dirname(path.join(vaultRoot, rawRef)), { recursive: true });
   await writeFile(path.join(vaultRoot, rawRef), bytes);
@@ -66,7 +79,98 @@ async function prepare(input: Awaited<ReturnType<typeof fixture>>, options: { pa
   await persistClinicalEnrichmentProposals({ ...input, sourceSha256: input.sha256, page: options.page ?? 1, totalPages: options.totalPages ?? 1, outputs: options.outputs ?? { labs: empty, measurements: { status: "complete", records: [{ dateBasis: "document", dateEvidence: occurredAt, payload: measurement() }] }, history: empty } });
 }
 
+// Hosted durability: canonical writes reach the receipt log at once, while the
+// rest of the vault reaches storage only with the next workspace snapshot.
+async function captureCanonicalWrites<T>(run: () => Promise<T>) {
+  const writes: HostedCanonicalWritePersistenceInput[] = [];
+  const result = await withHostedCanonicalWritePort({ async persistCanonicalWrite(write) { writes.push(write); } }, run);
+  return { result, writes };
+}
+async function snapshotVault(vaultRoot: string) {
+  const snapshot = await mkdtemp(path.join(tmpdir(), "murph-clinical-enrichment-snapshot-"));
+  roots.push(snapshot);
+  await cp(vaultRoot, snapshot, { recursive: true });
+  return snapshot;
+}
+async function replayCanonicalWrites(vaultRoot: string, writes: readonly HostedCanonicalWritePersistenceInput[]) {
+  for (const write of writes) {
+    const payloads = new Map(write.payloads.map((payload) => [payload.sha256, payload.bytes]));
+    await applyHostedCanonicalWriteReceipt({ vaultRoot, receipt: write.receipt, readPayload: async (ref) => payloads.get(ref.sha256) ?? null });
+  }
+}
+const measurementsPage = (time: string) => ({ labs: empty, history: empty, measurements: { status: "complete" as const, records: [{ dateBasis: "document" as const, dateEvidence: occurredAt, payload: measurement(time) }] } });
+const pageTimes = ["2020-03-12T08:00:00.000Z", "2020-03-12T09:00:00.000Z", "2020-03-12T10:00:00.000Z"];
+
+describe("clinical document enrichment crash recovery", () => {
+  it("restores applied pages from the canonical write log without extracting them again", async () => {
+    const input = await fixture();
+    const snapshot = await snapshotVault(input.vaultRoot);
+    const { result: applied, writes } = await captureCanonicalWrites(async () => {
+      const results = [];
+      for (const [index, time] of pageTimes.entries()) {
+        await prepare(input, { page: index + 1, totalPages: pageTimes.length, outputs: measurementsPage(time) });
+        results.push(await applyClinicalEnrichmentProposals(input));
+      }
+      return results;
+    });
+    // The container dies before its next snapshot; restore replays the log.
+    const restored = { ...input, vaultRoot: snapshot };
+    await replayCanonicalWrites(snapshot, writes);
+    expect(await readNextClinicalEnrichment(restored)).toEqual({ status: "apply", jobId: input.jobId });
+    const replay = await applyClinicalEnrichmentProposals(restored);
+    expect(replay.receipt).toEqual(applied.at(-1)?.receipt);
+    expect(replay.canonical).toBeNull();
+    // The replayed page's fact already exists, so it counts as existing, not created.
+    expect((await readClinicalEnrichmentStatus(restored)).counts).toMatchObject({ pages: 3, created: 2, existing: 1 });
+    expect(await readNextClinicalEnrichment(restored)).not.toMatchObject({ status: "extract" });
+    expect(await listCanonicalEntities(snapshot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(3);
+    const jobFile = path.join(snapshot, ".runtime/operations/clinical-records/enrichment", `${input.jobId}.json`);
+    expect((await stat(jobFile)).mode & 0o077, "Replayed clinical job state stays owner-only").toBe(0);
+  });
+
+  it("commits the accepted job before the receipt that binds it, including held pages", async () => {
+    const input = await fixture();
+    await prepare(input);
+    await importEventBatch({ vaultRoot: input.vaultRoot, apply: true, decisions: [{ action: "retract", externalRef: { ...parentExternalRef, version: "2026-07-11T12:00:00.000Z" }, reason: "Synthetic parent withdrawal", retractFacetPrefixes: ["document-extraction"] }] });
+    const { writes } = await captureCanonicalWrites(() => applyClinicalEnrichmentProposals(input));
+    const targets = writes.flatMap((write) => write.receipt.actions.map((action) => action.targetRelativePath));
+    const jobWrite = targets.indexOf(`.runtime/operations/clinical-records/enrichment/${input.jobId}.json`);
+    const receiptWrite = targets.findIndex((target) => target.startsWith("ledger/clinical-change-receipts/"));
+    expect(jobWrite).toBeGreaterThanOrEqual(0);
+    expect(jobWrite).toBeLessThan(receiptWrite);
+  });
+
+  it("keeps a second replay of the same log idempotent", async () => {
+    const input = await fixture();
+    const { writes } = await captureCanonicalWrites(async () => {
+      await prepare(input);
+      return applyClinicalEnrichmentProposals(input);
+    });
+    const finished = await readClinicalEnrichmentStatus(input);
+    await replayCanonicalWrites(input.vaultRoot, writes);
+    expect(await readNextClinicalEnrichment(input)).toEqual({ status: "apply", jobId: input.jobId });
+    expect((await applyClinicalEnrichmentProposals(input)).canonical).toBeNull();
+    expect((await readClinicalEnrichmentStatus(input)).counts.pages).toBe(finished.counts.pages);
+    expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
+  });
+});
+
 describe("clinical document enrichment durable application", () => {
+  it("refuses restored prepared work whose protocol no longer matches its manifest", async () => {
+    const input = await fixture(false, "UTC", occurredAt, true);
+    await prepare(input);
+    const file = path.join(input.vaultRoot, ".runtime/operations/clinical-records/enrichment", `${input.jobId}.json`);
+    const original = await readFile(file, "utf8");
+    const restored = JSON.parse(original);
+    expect(restored.retrievalProtocol).toBe("query-slices-receipts-v3");
+    delete restored.retrievalProtocol;
+    await writeFile(file, JSON.stringify(restored));
+    await expect(applyClinicalEnrichmentProposals(input)).rejects.toThrow("protocol mismatch");
+    expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 1 })).toEqual([]);
+    await writeFile(file, original);
+    expect((await applyClinicalEnrichmentProposals(input)).counts.created).toBe(1);
+  });
+
   it.each([undefined, "unknown"] as const)("holds a delayed fresh proposal without supported provenance: %s", async (dateBasis) => {
     const input = await fixture(false, "UTC", occurredAt);
     await prepare(input, { outputs: { labs: empty, history: empty, measurements: {
@@ -179,12 +283,14 @@ describe("clinical document enrichment durable application", () => {
   it("reuses byte-identical extraction across documents while checking and applying each parent", async () => {
     const input = await fixture(true);
     await prepare(input);
-    await applyClinicalEnrichmentProposals(input);
-    // A separate parent carries identical bytes. Reuse the accepted proposals,
-    // then run the ordinary parent/canonical checks without another model call.
-    expect(await readNextClinicalEnrichment(input)).toEqual({ status: "apply", jobId: input.jobId });
-    const result = await applyClinicalEnrichmentProposals(input);
-    expect(result.counts.existing).toBeGreaterThan(0);
+    const first = await applyClinicalEnrichmentProposals(input);
+    // A separate parent carries identical bytes. Reuse the accepted proposals
+    // and run the ordinary parent/canonical checks without another model call.
+    // Its fact matches the first parent's, so the page writes nothing and
+    // finishes without an empty receipt.
+    expect(first.receipt.changes).toHaveLength(1);
+    expect(await readNextClinicalEnrichment(input)).toEqual({ status: "advance", jobId: input.jobId });
+    expect((await readClinicalEnrichmentStatus(input)).counts.existing).toBeGreaterThan(0);
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
   });
 
@@ -221,13 +327,19 @@ describe("clinical document enrichment durable application", () => {
     await prepare(input);
     const statePath = path.join(input.vaultRoot, ".runtime/operations/clinical-records/enrichment", `${input.jobId}.json`);
     const accepted = await readFile(statePath, "utf8");
-    await applyClinicalEnrichmentProposals(input);
+    const original = await applyClinicalEnrichmentProposals(input);
     // Simulate a process loss after canonical publication but before its state receipt.
     await writeFile(statePath, accepted);
     const replay = await applyClinicalEnrichmentProposals(input);
+    expect(original.receipt.changes).toMatchObject([{ action: "created", eventId: original.readback.eventIds[0], revision: 1 }]);
+    expect(replay.receipt).toEqual(original.receipt);
     expect(replay.canonical).toBeNull();
     expect(replay.counts).toMatchObject({ created: 0, existing: 1 });
     expect(replay.readback.verifiedCount).toBe(1);
+    const changed = JSON.parse(accepted);
+    changed.prepared.outputs.measurements.records = [];
+    await writeFile(statePath, JSON.stringify(changed));
+    await expect(applyClinicalEnrichmentProposals(input)).rejects.toMatchObject({ code: "CLINICAL_RECEIPT_CONFLICT" });
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
   });
 
@@ -273,12 +385,53 @@ describe("clinical document enrichment durable application", () => {
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(2);
   });
 
+  it("covers an attested ineligible document parent without a cached extraction", async () => {
+    const input = await fixture(false, "UTC", undefined, false, ["superseded"]);
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", counts: { held: 1, pages: 0 } });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
+  });
+
+  // A later slice can withdraw the other source's fact; only a scheduled repeat rechecks a reused match.
+  it.each([91, 77])("reuses a match on another source's fact only before a scheduled repeat (%i bpm)", async (observed) => {
+    const input = await fixture();
+    await importEventBatch({ vaultRoot: input.vaultRoot, apply: true,
+      payloads: [{ ...measurement(), measurements: [{ metric: "heart-rate", value: observed, unit: "bpm" }], source: "import",
+        externalRef: { system: "s-72", resourceType: "observation", resourceId: "r-85", version: parentRevision } }] });
+    await prepare(input, { outputs: { labs: empty, history: empty, measurements: { status: "complete", records: [{ dateBasis: "document",
+      dateEvidence: occurredAt, payload: { ...measurement(), measurements: [{ metric: "heart-rate", value: 77, unit: "bpm" }] } }] } } });
+    expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject(observed === 77 ? { existing: 1, held: 0 } : { held: 1 });
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: observed === 77 ? "complete" : "blocked" });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [], [], true)).toBe(observed === 77);
+  });
+
+  it("declines reuse when two proposals exchange the same overlap hold", async () => {
+    const input = await fixture();
+    const observed = async (value: number, version: string) => importEventBatch({ vaultRoot: input.vaultRoot, apply: true,
+      payloads: [{ ...measurement(), measurements: [{ metric: "heart-rate", value, unit: "bpm" }], source: "import",
+        externalRef: { system: "s-71", resourceType: "observation", resourceId: "r-84", version } }] });
+    await observed(72, parentRevision);
+    const records = [72, 78].map(value => ({ dateBasis: "document" as const, dateEvidence: occurredAt,
+      payload: { ...measurement(), measurements: [{ metric: "heart-rate" as const, value, unit: "bpm" }] } }));
+    await prepare(input, { outputs: { labs: empty, history: empty, measurements: { status: "complete", records } } });
+    expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ held: 1, existing: 1 });
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked" });
+    await observed(78, "2026-07-11T12:00:00.000Z");
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+  });
+
   it("keeps partial model blockage explicit after applying supported records", async () => {
     const input = await fixture();
     await prepare(input, { outputs: { labs: { status: "blocked", reason: "Synthetic table is illegible.", records: [] }, measurements: { status: "complete", records: [{ dateBasis: "document", dateEvidence: occurredAt, payload: measurement() }] }, history: empty } });
     expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ created: 1, held: 1 });
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked" });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [],
+      [{ attachmentIndex: 0, revision: "2026-07-11T12:00:00.000Z" }])).toBe(false);
   });
 
   it("rejects forged provenance and altered source bytes before any canonical write", async () => {
@@ -309,6 +462,7 @@ describe("clinical document enrichment durable application", () => {
     expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ created: 1, held: 1 });
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", holdReasons: ["unsupported_document"] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
   });
 
   it("caps failed provider attempts and retains a review hold instead of retrying forever", async () => {
@@ -320,6 +474,7 @@ describe("clinical document enrichment durable application", () => {
     expect(await deferClinicalEnrichment(retry)).toEqual({ status: "pending", nextAttemptAt: undefined });
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", counts: { held: 1 }, holdReasons: ["Clinical extraction exceeded three provider attempts."] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
   });
 
   it("records unavailable source bytes before extraction as a durable hold", async () => {
@@ -327,6 +482,7 @@ describe("clinical document enrichment durable application", () => {
     await rm(path.join(input.vaultRoot, input.rawRef));
     expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "advance" });
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", counts: { held: 1 }, holdReasons: ["Clinical document or parent evidence failed integrity validation."] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
     expect(await readNextClinicalEnrichment(input)).toBeNull();
   });
 
@@ -382,7 +538,9 @@ describe("clinical document enrichment durable application", () => {
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "complete" });
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
 
-    expect(await readNextClinicalEnrichment({ vaultRoot: input.vaultRoot })).toMatchObject({ status: "apply", jobId: next.jobId });
+    // The next retrieval reads the same evidence, whose fact is already live.
+    expect(await readNextClinicalEnrichment({ vaultRoot: input.vaultRoot })).toMatchObject({ status: "advance", jobId: next.jobId });
+    expect(await readClinicalEnrichmentStatus({ vaultRoot: input.vaultRoot, jobId: next.jobId })).toMatchObject({ counts: { created: 0, existing: 1, pages: 1 } });
   });
 
   it("finds existing structured facts across the UTC and vault-date boundary", async () => {
@@ -394,5 +552,171 @@ describe("clinical document enrichment durable application", () => {
     expect(result.canonical).toBeNull();
     expect(result.counts).toMatchObject({ created: 0, existing: 1, held: 0, pages: 1 });
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
+  });
+});
+
+describe("clinical extraction lookahead", () => {
+  const vitals = (page: number) => ({ labs: empty, history: empty,
+    measurements: { status: "complete" as const, records: [{ dateBasis: "document" as const, dateEvidence: occurredAt, page, payload: measurement() }] } });
+  const plan = (input: Awaited<ReturnType<typeof fixture>>, extra: Partial<Parameters<typeof planClinicalExtractionUnits>[0]> = {}) =>
+    planClinicalExtractionUnits({ vaultRoot: input.vaultRoot, limit: 10, countPages: async () => 3, ...extra });
+
+  it("plans the cursor first, then later pages, skipping cached and excluded units", async () => {
+    const input = await fixture();
+    const units = await plan(input);
+    expect(units.map((unit) => [unit.page, unit.cursor, unit.cursorRef, unit.failures])).toEqual([[1, true, "document:0:1", 0], [2, false, "document:0:2", 0], [3, false, "document:0:3", 0]]);
+    expect(units.every((unit) => unit.jobId === input.jobId && unit.source.sha256 === input.sha256)).toBe(true);
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: units[1]!, totalPages: 3, outputs: vitals(2) })).toBe("saved");
+    expect((await plan(input)).map((unit) => unit.page)).toEqual([1, 3]);
+    expect((await plan(input, { exclude: (unit) => unit.cursor })).map((unit) => unit.page)).toEqual([3]);
+    expect((await plan(input, { limit: 1 })).map((unit) => unit.page)).toEqual([1]);
+  });
+
+  it("passes a cached attachment ahead of the cursor without reading its download", async () => {
+    // Two records share one download, so both attachments have the same cache keys.
+    const input = await fixture(true);
+    const units = await plan(input);
+    expect(units.map((unit) => unit.cursorRef)).toEqual(["document:0:1", "document:0:2", "document:0:3", "document:1:1", "document:1:2", "document:1:3"]);
+    for (const unit of units.slice(0, 2)) {
+      expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit, totalPages: 3, outputs: vitals(unit.page) })).toBe("saved");
+    }
+    // A page missing from the attachment ahead still gets it attested and planned.
+    storedReads.count = 0;
+    expect((await plan(input)).map((unit) => unit.cursorRef)).toEqual(["document:0:3", "document:1:3"]);
+    expect(storedReads.count).toBe(2);
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: units[2]!, totalPages: 3, outputs: vitals(3) })).toBe("saved");
+    // Once every page is cached, only the cursor's attachment is read. Both
+    // page counts are taken from bytes matching the manifest.
+    storedReads.count = 0;
+    const counted: string[] = [];
+    expect(await plan(input, { countPages: async (document) => { counted.push(document.sha256); return 3; } })).toEqual([]);
+    expect(storedReads.count).toBe(1);
+    expect(counted).toEqual([input.sha256, input.sha256]);
+  });
+
+  it("counts a download whose images were omitted by the bytes it keeps", async () => {
+    const image = Buffer.alloc(3000, 1);
+    const html = `<html><body><p>Synthetic visit note.</p><img src="data:image/png;base64,${image.toString("base64")}"></body></html>`;
+    const input = await fixture(true, "UTC", undefined, false, [], { bytes: Buffer.from(html), mediaType: "text/html" });
+    await minimizeClinicalDocumentImages({ vaultRoot: input.vaultRoot, manifestPath: input.manifestPath, manifestSha256: input.manifestSha256,
+      attachmentRelativePath: path.posix.relative(path.posix.dirname(input.manifestPath), input.rawRef), reviewedImageSha256s: [digest(image)] });
+    // Like the runner's counter, this refuses bytes other than the ones it is told to count.
+    const countPages = async (document: { documentPath: string; sha256: string }) => {
+      if (digest(await readFile(document.documentPath)) !== document.sha256) throw new Error("Synthetic digest mismatch.");
+      return 3;
+    };
+    const units = await plan(input, { countPages });
+    expect(units.map((unit) => unit.cursorRef)).toEqual(["document:0:1", "document:0:2", "document:0:3", "document:1:1", "document:1:2", "document:1:3"]);
+    for (const unit of units.slice(0, 3)) {
+      expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit, totalPages: 3, outputs: vitals(unit.page) })).toBe("saved");
+    }
+    // The attachment ahead is passed by its receipt's digest, without reading it.
+    storedReads.count = 0;
+    expect(await plan(input, { countPages })).toEqual([]);
+    expect(storedReads.count).toBe(1);
+  });
+
+  it("passes an ineligible attachment ahead of the cursor without counting its pages", async () => {
+    const input = await fixture(true, "UTC", undefined, false, ["current", "superseded"]);
+    let counted = 0;
+    const units = await plan(input, { countPages: async () => { counted++; return 3; } });
+    expect(units.map((unit) => unit.cursorRef)).toEqual(["document:0:1", "document:0:2", "document:0:3"]);
+    expect(counted).toBe(1);
+  });
+
+  it("still plans the cursor's page when no attachment can be counted", async () => {
+    const input = await fixture(true);
+    const uncountable = async (): Promise<number> => { throw new Error("Synthetic unreadable document."); };
+    expect((await plan(input, { countPages: uncountable })).map((unit) => unit.cursorRef)).toEqual(["document:0:1"]);
+  });
+
+  it("saves write-if-absent and the cursor promotes cached pages in order with retry state cleared", async () => {
+    const input = await fixture();
+    const units = await plan(input);
+    for (const unit of units.reverse()) {
+      expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit, totalPages: 3, outputs: vitals(unit.page) })).toBe("saved");
+    }
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: units[0]!, totalPages: 3, outputs: vitals(units[0]!.page) })).toBe("existing");
+    // A failed earlier attempt leaves a retry on the job; accepting the cached page clears it.
+    expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "apply" });
+    await applyClinicalEnrichmentProposals(input);
+    // Pages 2 and 3 repeat page 1's fact, now live, so they finish without an apply.
+    for (const _page of [2, 3]) expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "advance" });
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "pending", counts: { pages: 3 }, nextAttemptAt: undefined });
+    expect(await plan(input)).toEqual([]);
+  });
+
+  it("clears a deferred cursor's retry when its cached proposal is accepted", async () => {
+    const input = await fixture();
+    const [cursor] = await plan(input);
+    expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "extract", failures: 0 });
+    await deferClinicalEnrichment({ ...input, reason: "Synthetic retry.", nextAttemptAt: "2026-07-10T12:01:00.000Z", cursorRef: cursor!.cursorRef });
+    // The deferred job plans nothing until its retry time.
+    expect(await plan(input, { now: new Date("2026-07-10T12:00:30.000Z") })).toEqual([]);
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: cursor!, totalPages: 3, outputs: vitals(1) })).toBe("saved");
+    expect(await readNextClinicalEnrichment({ ...input, now: new Date("2026-07-10T12:02:00.000Z") })).toMatchObject({ status: "apply" });
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "prepared", nextAttemptAt: undefined });
+    // A prepared cursor page is frozen in the job; only later pages are planned.
+    expect((await plan(input)).map((unit) => unit.page)).toEqual([2, 3]);
+  });
+
+  it("settles a failure only while the job's cursor still points at that unit", async () => {
+    const input = await fixture();
+    const [cursor, ahead] = await plan(input);
+    expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "extract" });
+    const deferral = { ...input, reason: "Synthetic retry.", nextAttemptAt: "2026-07-10T12:01:00.000Z" };
+    expect(await deferClinicalEnrichment({ ...deferral, cursorRef: ahead!.cursorRef })).toMatchObject({ status: "pending", nextAttemptAt: undefined });
+    await blockClinicalEnrichment({ ...input, reason: "Synthetic unsupported.", cursorRef: ahead!.cursorRef });
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "pending", counts: { held: 0 } });
+    expect(await deferClinicalEnrichment({ ...deferral, cursorRef: cursor!.cursorRef })).toMatchObject({ nextAttemptAt: deferral.nextAttemptAt });
+  });
+
+  it("refuses a save whose unit no longer matches its attested source", async () => {
+    const input = await fixture();
+    const [cursor] = await plan(input);
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: { ...cursor!, key: "forged/1.json" }, totalPages: 3, outputs: vitals(1) })).toBe("stale");
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: { ...cursor!, source: { ...cursor!.source, sha256: "f".repeat(64) } }, totalPages: 3, outputs: vitals(1) })).toBe("stale");
+    expect((await plan(input)).map((unit) => unit.page)).toEqual([1, 2, 3]);
+  });
+
+  it("holds whitespace-only proposal text instead of crashing canonical event batch import", async () => {
+    const input = await fixture();
+    await prepare(input, {
+      outputs: {
+        labs: empty,
+        measurements: {
+          status: "complete",
+          records: [
+            { dateBasis: "document", dateEvidence: occurredAt, payload: { ...measurement(), title: "   " } },
+            { dateBasis: "document", dateEvidence: "2020-03-12T16:00:00Z", payload: measurement("2020-03-12T16:00:00.000Z") },
+          ],
+        },
+        history: empty,
+      },
+    });
+    const applied = await applyClinicalEnrichmentProposals(input);
+    expect(applied.counts).toMatchObject({ created: 1, held: 1 });
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({
+      status: "pending",
+      holdReasons: expect.arrayContaining(["Clinical fact lacks required non-empty text."]),
+    });
+    expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
+  });
+
+  it("does not commit an accepted job canonical write when planning throws before import", async () => {
+    const input = await fixture();
+    await prepare(input);
+    // Corrupt vault metadata so planClinicalEnrichmentPage throws before importEventBatch.
+    await writeFile(path.join(input.vaultRoot, "vault.json"), "{invalid");
+    await expect(applyClinicalEnrichmentProposals(input)).rejects.toThrow();
+    const operationsDir = path.join(input.vaultRoot, ".runtime/operations");
+    const files = await readdir(operationsDir).catch(() => []);
+    const acceptOps = [];
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const content = await readFile(path.join(operationsDir, file), "utf8");
+      if (content.includes("clinical_enrichment_accept")) acceptOps.push(file);
+    }
+    expect(acceptOps).toEqual([]);
   });
 });

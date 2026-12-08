@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -231,17 +232,15 @@ async function prepareHandoffRows(harness: CompositionHarness): Promise<void> {
 
 async function createCompositionHarness(): Promise<CompositionHarness> {
   const signer = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
-  const automation = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  if (!("privateKey" in signer)) throw new Error("Expected a key pair.");
+  const automation = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in automation)) throw new Error("Expected a key pair.");
   configureHostedCryptoEnv({
-    automationPublicJwk: await crypto.subtle.exportKey(
+    automationPublicJwk: await webcrypto.subtle.exportKey(
       "jwk",
       automation.publicKey,
     ),
@@ -354,7 +353,7 @@ function createPrismaStub(input: {
           row.userId === query.where?.userId
           && row.assistantInputLookupKey !== null
           && lookupKeys.has(row.assistantInputLookupKey)
-        ).map((row) => ({ id: row.id }));
+        );
       }),
       findUnique: vi.fn(async (query: {
         where?: {
@@ -424,7 +423,7 @@ function createPrismaStub(input: {
       return root ? [root.row] : [];
     }
     if (sql.includes("insert into hosted_mailbox_lane_counter")) {
-      return [{ seq: 1n }];
+      return [{ causalSeq: 1n, laneSeq: 1n }];
     }
     if (sql.includes("insert into hosted_mailbox_item")) {
       input.state.mailboxInsertCount += 1;
@@ -631,11 +630,12 @@ async function createSignedRoot(input: {
     }],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

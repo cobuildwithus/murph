@@ -3,22 +3,14 @@
 ## Status
 
 MVP backend implemented and dark: off in production unless
-`MURPH_GAME_ENABLED=true`. Unset means on outside production only. A non-empty
-`MURPH_GAME_MEMBER_ALLOWLIST` makes it invite only (`isGameOn` in
-`apps/web/src/lib/game/access.ts`): a game is on when at least one of its people
-is listed, its players or a rematch's addressee, so an open invite is on when its
-creator is listed. Listed members can do everything. Anyone else can accept an
-invite to a game that is on, play it fully (posts, changes, settle, tickets,
-Murph's chat and pushes), see it on Home, and rematch its other player in either
-direction, but can't start a fresh game (`GAME_DISABLED`); Home's
-`canStartGames` says which. A game that is off is invisible to everyone. The
-HTTP door admits an unlisted member only when they're in a game that is on
-(settled included) or hold an open invite to one: the accept and negotiate routes
-vouch with their path token, and other routes may carry the held token in the
-`X-Murph-Game-Invite` header so a new invitee can load Home and set a name before
-accepting. Everyone else sees every game route as missing. Removing a listed
-member turns their unlisted opponents' games off, mid-game included. The iOS
-client is the Murph app.
+`MURPH_GAME_ENABLED=true`. Unset means on outside production only.
+`isGameEnabled()` in `apps/web/src/lib/game/access.ts` is the access switch:
+when on, every signed-in member can start, accept and play games. Each command
+and read still checks the player's roster and content access. When off, game
+routes and game content are invisible to everyone. Home retains the boolean
+`canStartGames`, which follows this switch, and multiplayer Home retains
+`canStartGroups`, which follows `areGameGroupsEnabled()` alone. Installed apps'
+`X-Murph-Game-Invite` header is ignored. The iOS client is the Murph app.
 
 With `MURPH_GAME_REQUIRE_CURRENT_TERMS=true` (unset or anything else is off, and
 off changes nothing), the HTTP door also refuses creating, accepting,
@@ -34,6 +26,39 @@ shows Murph's Terms step, records the grant, and sends the write again. Clients
 that predate the code see an ordinary refusal, so turn it on only once a build
 that handles it is out. Pair moves made in Murph's chat retain that behavior. Group chat mutations
 apply the same current-terms check before calling the canonical command.
+
+Game-only members can play with the Terms grant and no health grant, without
+companion admission, starter usage or a personal runtime. Only `heart_rate`
+posts and `reps` posts carrying `data.heartRate` require
+`launch.health-data = granted`. The canonical post mutation locks the member
+before the game and reads the grant inside that transaction, so a withdrawal
+committed during preparation wins. Missing and revoked grants return HTTP 403
+with `HEALTH_DATA_REQUIRED`, `Allow health data to post a heart rate.`, and
+`retryable: false` in the ordinary error envelope. Older clients receive an
+ordinary refusal. Photos, words, routes and plain rep counts require no health
+grant. Shared-room funding and the existing explicit-withdrawal restrictions
+on chat and recaps stay unchanged.
+
+### App Review demo games
+
+The configured review member gets a fixture opponent, a settled game with an
+open IOU, and a live 30-day game on Day 3 with the opponent's photo today locked.
+Home checks review membership in parallel with its normal read. Only that
+member refreshes the seed when there is no live game shared with the fixture
+opponent whose Day 1 matches the seed's current Pacific game day minus two.
+Freshness uses PostgreSQL's clock, as normal Home reads do, without development
+time travel. The seed uses that same instant, with the 3 AM Pacific boundary.
+
+The existing seed apply path rechecks freshness under the pair lock, so
+concurrent Home requests create one replacement pair. Home reads again after a
+refresh, including when another request refreshed after its initial read.
+A block, unavailable storage or another seed failure leaves the initial Home
+available and logs only an error code or name. Ordinary members never reseed.
+No daily operator rerun is needed; an explicit Ops apply still always replaces
+the fixture games. Rows are written directly with no push, chat, Linq or email,
+and the opponent stays unreachable. Without refresh, a seed one game day old
+still shows the live game on Day 4, yesterday's locked photo and the settled
+IOU; there is no opponent post for today.
 
 ## Group lifecycle staging
 
@@ -66,10 +91,20 @@ A second acceptance activates it; until then it waits without expiry. Addressed
 invitees keep their seats. Bearer joiners use separate seats, and ten total
 admissions includes departures. There is no rejoin. Late joiners share the
 existing calendar and can score only from their local joining day, capped by
-the common schedule. While invited, the starter alone can edit full terms
-directly. Once live, any remaining seated player can ask for a change from the
+the common schedule. A live group accepts a new seat only while a scheduled
+day remains in the joining time zone. Home and the signed-in invite preview
+accept the device’s current IANA zone in the optional `timeZone` query parameter.
+After the local cutoff, Home omits the invitation and the preview returns
+`status: "expired"` with `noPlayableDay: true`. Without a valid zone, the reads
+leave this decision to the join command, which checks the submitted zone.
+While invited, the starter alone can edit full terms
+directly. Waiting invitations retain only their latest terms and encrypted words;
+version numbers still increase, so stale acceptance remains invalid. Once live,
+played-day history remains available and any remaining seated player can ask for a change from the
 app or bound group chat with full terms, the current terms version and a new
-proposal ID. New app asks require a proven bound room for their announcement.
+proposal ID. New app asks require a proven bound room for their announcement. When
+`changeControls.requiresGroupChat` is true, offer to share the invitation in the
+matching group text. A write before binding returns 409 `GAME_CHAT_REQUIRED`.
 More than half of the remaining players must say yes, including
 the proposer. Each person can answer only for themselves; their yes or no is
 final for that ask. Repeating the same answer is a no-op, even after resolution.
@@ -94,7 +129,8 @@ Day 1 for everyone; stale joins must read the new terms before accepting.
 App and chat reads expose remaining seated votes and yeses still needed.
 Unjoined invitees retain invitations and cannot vote; stale acceptance must
 refresh the terms version. Controls are closed for invitees and leavers.
-Cancelling the game stays starter-only until the first check-in, while not due.
+Cancelling the game stays starter-only until the first check-in, while not due;
+after that, only a unanimous call-off (below) ends a live group early.
 Posted history retained after account deletion still locks cancellation. Excuses
 alone keep their existing behavior: they block cancellation while present, and
 removing the last excuser's account permits cancellation when no posted history remains.
@@ -131,12 +167,20 @@ match that contact's own unbound invitation key, even after registration.
 Bound invitations grant only their member; their old contact keys grant nothing.
 Adding anyone outside the original audience or losing a still-playing person
 from the text detaches the game. Creation and Same again still require the exact
-audience. Leaving a waiting invitation voids it, as does an active game falling
+audience. When the previous room no longer matches, Same again returns a non-retryable
+409 `GAME_CHAT_CHANGED`. Offer a fresh game with recipient selection. When partial
+recipient discovery exceeds its room budget, a fresh game opens the Messages composer.
+Leaving a waiting invitation voids it, as does an active game falling
 below two remaining players. Group blocks mask content symmetrically without
 changing scores or ending the game. The game keeps its chat, and nothing is sent
 there while the block stands. Waiting notices and the recap send once it lifts
 if they are still current. Explicit player reports identify their subject;
 posts remain counted when their reporter hides them.
+
+Account deletion settles a due group before removing the player's entries. The chat
+keeps the erased seat's frozen score under an anonymous seat reference. Survivors
+of a live group retain its share link. Deleting someone who already left preserves
+a subsequent vote among the remaining players.
 
 Exactly one winner's prize is shared by a proper subset tied for the highest
 numeric score. An all-way tie has no ticket. Eligibility and scores freeze at
@@ -181,6 +225,12 @@ keep the pending invitee placeholder. Group ticket scalar member fields are
 empty strings; clients render `parties`. Player reports name `reportedMemberId`;
 post reports derive their author and terms reports target the starter.
 
+Multiplayer Home includes `groupInvitations` with `gameId` and `token` for
+outstanding addressed invitations. Open the token's invite preview. A waiting
+game can also appear in `games`, so display one item per game ID.
+`POST /api/game/v1/games/:id/dismiss-invite` hides the invitation on that
+member's Home. The original link still works while admission is open.
+
 `POST /api/game/v1/games/:id/leave` and
 `PUT /api/game/v1/games/:id/terms` use the existing locked commands. Invited
 starter edits use `{expectedTermsVersion, terms}` and remain immediate. Live
@@ -217,8 +267,8 @@ Open capable previews include `maxPlayers`, `group`, nullable `expiresAt` and
 `alreadyIn` is authenticated-only: joined nonstarter count, at most two own
 profile names and the first named player's signed own photo. Block and report
 masks apply before signing; private contact labels never enter this preview.
-Home computes `canStartGroups` per request from the admission switch and member
-allowlist. Both server create and join retain the admission gate.
+Home computes `canStartGroups` per request from the group admission switch.
+Both server create and join retain the admission gate.
 
 The public Web invite page and its metadata/image renderer opt into multiplayer
 without a member identity. An open group headline is "<Starter> started a
@@ -229,14 +279,18 @@ renders sparse seat overrides, authenticated preview extras, private labels or
 other players' names. Pair rendering, app links and closed/cancelled copy stay
 unchanged.
 
-Group history keeps each round's roster, frozen standings and previews, plus
+Group history computes each seat's streak from its completed scheduled days across
+the full round. It keeps each round's roster, frozen standings and previews, plus
 the shared default `task` and `prize` from the latest round's final terms at group
 level. The task is the same for every viewer, including players with a seat override.
 It returns at most twenty groups with the twenty-five most recent rounds each. Pair history independently
 retains its fifty-people/fifty-round limits. Each record counts the returned
-rounds, following existing pair semantics. Selection limits precede hydration.
+rounds. Each returned person also has an `allTimeRecord` across all eligible
+settled pair rounds. Perfect rounds and equal scores count as ties. Older
+rounds contribute only their frozen outcomes. Selection limits precede hydration.
 
-Home keeps fifty games and two hundred wallet tickets. Group cards retain every
+Home keeps fifty games. Its wallet includes every open, unexpired ticket and the
+two hundred newest redeemed or expired tickets, ordered by creation time. Group cards retain every
 calendar day and the viewer's own entries/status for the live film strip and
 settled result card. Other players' entries/status appear only on the viewer's
 current live day. Detail keeps all days and peers. Ordinary JSON responses
@@ -260,19 +314,41 @@ page opens on the Web. Builds before the game send the link to the app without
 the game until they update. The page's Open in Murph
 button opens `ai.withmurph.app://invite/<token>`; `MURPH_GAME_APP_URL_SCHEME`
 overrides the scheme (local stacks use the Debug app's `ai.withmurph.app.dev`).
+For a picked contact whose invite is not bound to a member, a one-on-one invite
+stores the contact's hashed lookup key on its unbound seat, never the address.
+Typed-name invites have no key. Accepting or claiming the seat through Talk it
+over clears the key, as does calling off, blocking or expiring the game.
+An unread expired invite keeps its key until the existing settlement path runs.
+Account deletion clears keys matching the member's currently verified contacts,
+including rotation read candidates, without changing contact-only invitations,
+labels, seats or events. A contact match alone does not make them a participant.
+Group invitation keys keep their existing lifetime.
+
+`GET /api/game/v1/me/invite` requires a bearer session and the game switch,
+like every game route, and returns `{ ok: true, token: string | null }` with private/no-store
+headers. It finds the newest open one-on-one invite matching a verified contact,
+ordered by creation time then id descending. Before limiting candidates to five,
+it excludes games that are off, expired on the normal clock, called off, created
+by the caller or a deleted challenger, already played by the caller, or blocked
+either way. Development clock offsets are checked after the query. Stored live
+or negotiating games with the challenger also exclude a candidate; reports do
+not. The lookup never settles or writes anything, and returns null when games
+are disabled or no candidate qualifies. Preview and acceptance repeat their own
+checks. The app can pass the token through its existing held-invite path after
+sign-in; typed-name invitations still need the original link.
+
 Its link preview (`/g/<token>/opengraph-image`) shows an open invite as a ticket
 with the challenger's first name against "You", both tasks, the days, and the
 stake, titled "<Name> challenged you"; the name the challenger typed for the
 invitee is their private label and never appears, there or in the public
 invite preview (`GET /api/game/v1/invites/<token>`). A used, expired, or missing
 invite share-card previews as "This invite isn't available" and names nobody.
-The API keeps cancellation compatible with older clients: a void game with a
-`cancelled` event returns `{ status: "expired", reason: "cancelled", inviterFirstName }`.
-The optional reason and inviter name are absent for real expiry. The inviter name
-is included only when the cancellation actor is the inviter; other cancellations
-use neutral wording. The opened web
-page names the inviter for cancellation, with a neutral empty-name fallback;
-terms and private invitee labels stay absent. A game's
+Anonymous closed previews return the same null result as missing tokens, so
+the public API returns the same 404 shape and the page and Open Graph image show
+generic unavailable content. Closed previews never decrypt names or terms.
+Authenticated readers retain used/expired status and their own Talk delivery
+receipt; cancellation adds only `reason: "cancelled"`, never an inviter name.
+Public open invite previews are unchanged. A game's
 players keep its invite token after it goes live (a spent token can't be
 accepted again), so reopening your own link is recognized as yours.
 Either seated player can cancel an invited or negotiating game with
@@ -302,7 +378,7 @@ error, Messages opens with no recipient.
 An invite nobody accepts expires, and stays on the challenger's Home for a week
 marked expired. The invitee opens it, signs in, and shakes on the terms they saw; a
 changed version is refused with `TERMS_CHANGED`. Accepting makes the game live.
-Two people can have up to ten open games together. Unexpired addressed rematch
+Two people can have up to ten open one-on-one games together. Group games count toward their own audience cap. Unexpired addressed rematch
 invites, unexpired negotiations and live games count; unclaimed link invites do
 not count until joined. An eleventh is refused with `TOO_MANY_GAMES` (409). Each
 game keeps its own schedule, days, posts, unlocks, prize, changes, recap and
@@ -358,6 +434,22 @@ memory update; time-zone-only changes do not. Existing game profiles remain
 authoritative. See [first-name persistence](ios-game.md#first-name-persistence)
 for validation, authority, timeout and concurrent-save behavior.
 
+The profile also owns `notForMe`, the closed activity list from
+`GAME_ACTIVITIES` in hosted-execution. `PUT /me/profile` replaces the whole list;
+omission keeps it and `[]` clears it. Unknown activity keys are invalid. Lists
+are deduplicated in canonical activity order. A list-only write requires an
+existing profile (`PROFILE_REQUIRED` otherwise). The profile reply and home
+`me.notForMe` always carry an array. Visible players, bound invitees and history
+people carry `notForMe` only when nonempty; hidden, reported and departed people
+never expose it. Unbound contacts stay unknown; there is no contact lookup.
+
+`murph.my_game_not_for_me` reads or sets this same list in a current direct chat,
+using the private reminders tool's wake and route authority, port and availability.
+`operation: set` requires `activities` and replaces the list through `setProfile`;
+read first to add or remove one. No profile is created. Results carry the saved
+`activities` or a refusal. Surfing, kayaking and beach days are not swimming.
+The separate action preserves compatibility with older strict tool readers.
+
 Each member may also upload, replace or remove their own profile photo. It syncs
 across devices and becomes their default when creating or joining a game. Inside
 the app, the person's own profile photo wins, then the viewer's private contact
@@ -367,8 +459,13 @@ Private photos stay stored while hidden and appear again if the person removes
 their own photo. Shared recap exports use only each person's own profile photo,
 never private contact overrides. Daily challenge photos remain separate.
 Profile media is authenticated: the owner, existing game participants and an
-addressed rematch's participants can read the current profile photo. Public
-invite previews never include profile photos. Removing a profile photo clears
+addressed rematch's participants can read the current profile photo.
+Public invite previews never include profile photos. A signed-in member reading
+an open one-on-one invite gets the challenger's current profile photo through
+optional `inviterAvatarUrl`, a short-lived signed link. Invitation, profile,
+expiry, blocks and reports are rechecked before signing; no photo or unavailable
+signed media returns null. Public pages and share cards keep the initial.
+Removing a profile photo clears
 this default without deleting other people's private contact choices.
 
 Either player can set or change their private photo of someone they play or
@@ -421,27 +518,44 @@ resulting avatar. No private photo is shared with the subject or other players.
   Relative dates use the acting message’s occurrence time in that player’s
   game timezone, including its 3am boundary; delayed processing cannot shift
   the chosen day. Missing or ambiguous occurrence timestamps need clarification.
+- **Leaving a group game.** A player can leave their own seat on a clear
+  request in the game's bound chat. The app's existing leave rules decide
+  whether the game ends. Murph confirms a departure in one line. A departure
+  that ends the game uses the existing bound-room cancellation notice for
+  that confirmation and retains room access until it dispatches.
+- **Accept notifications.** An invite acceptance that activates a pair game sends
+  the other player one push per game: "Sam shook on it." / "Your game starts
+  today.", "tomorrow.", a weekday (2–6 days away), or a short date (7+ days away).
+  Words use the written Day 1 and real calendar date in the recipient's frozen
+  zone; expiry is the following date's 3am. `game_accepted` requires alerts,
+  not reminders; live game, participation, blocks and route are rechecked.
+  The activating accept runs once under the game lock, so no separate receipt
+  is kept; a send never retries. Kickoff chat and private kickoff are unchanged.
 - **Post notifications.** One notifier owns two recipient-local daily slots:
   the first eligible peer artifact, then completion ("Everyone's in but you."
   or "Everyone's in."). Incomplete artifacts count as submitted; excuses do
   not. The posting actor is excluded. Simultaneous milestones consume both
-  claims and send one message. Pairs always coincide: a pair recipient who
-  hasn't posted that day gets the generic "Someone posted. Share yours to see
-  it."; one who already has (permanent unlock) gets "They're in too." /
-  "Theirs develops when you open it.", because the app develops a post the
-  first time its viewer sees it on Home. Claims use `GameEvent.commandKey`
+  claims and send one message. The title names the poster: "Sam posted a
+  photo." (any other kind: "Sam checked in."). Pairs always coincide: a pair
+  recipient who hasn't posted that day gets "Share yours to see it."; one who
+  already has (permanent unlock) gets "Sam's in too." / "Theirs develops when
+  you open it.", because the app develops a post the first time its viewer
+  sees it on Home. Claims use `GameEvent.commandKey`
   over game, recipient and the real 03:00-to-03:00 day in their frozen zone;
   legacy daily receipts consume both slots. Candidate posts participate in the
   calculation. Retakes, retries, corrections and excuses create no new slots.
   Sending happens after commit, with route/session, active participation, block,
   report, real-day and milestone rechecks. Stale or uncertain sends keep claims
-  consumed. A blocked peer suppresses completion wording. No content or names
-  enter pushes. Missed-day chat is separate from these push milestones.
-- **Excuses.** An excuse explains a missed day in a few words: the phone
-  transcribes the voice note on-device and sends only the transcript (1-500
-  characters); no audio is uploaded or stored, and it's never replayed. It
-  applies to the player's most recent past scheduled day with no photo and no
-  excuse yet, never today. It neither scores nor unlocks.
+  consumed. A blocked peer suppresses completion wording. Pushes name people
+  the way the recipient sees them in the app (their private label, else the
+  person's first name) and fall back to "They"/"Someone" when no name reads.
+  No other content enters pushes except the recipient's own task words in a
+  daily reminder, whose single-game body names who posted ("Sam posted. Share
+  yours to see it.").
+  Missed-day chat is separate from these push milestones.
+- **Excuses.** An excuse explains a missed day in a few words (1-500
+  characters). It applies to the player's most recent past scheduled day with
+  no photo and no excuse yet, never today. It neither scores nor unlocks.
 - **Post to unlock.** A posted partner day exposes only its posting time and
   optional device-rendered blur preview until you post that day. No words,
   summary data or entry id is exposed while locked. On the viewer's today
@@ -490,17 +604,40 @@ resulting avatar. No private photo is shared with the subject or other players.
   command or upload has read its request, a server failure is not a refusal: it returns
   `retryable: true`, as `INTERNAL_ERROR` (500) or `GAME_MEDIA_UNAVAILABLE` (503),
   and the app keeps its unsent shot or reply. Same-ID replay makes that retry
-  safe after a commit whose response failed. Malformed input, a foreign or
+  safe after a commit whose response failed. Replay requires the same entry ID,
+  member and game; an entry from another game is not a successful retry.
+  Malformed input, a foreign or
   genuinely missing media key, an image the store refuses and every rule refusal
   stay final.
-- **Settle.** When the last player's last day ends, the game is over; it waits
-  one more hour only while a player's last day can still take an offline-grace
-  post. Once a player's own last day is over, their view carries `settlesAt`
-  (results soon, at that expected time) and editing is off for both players: score is scheduled days with a live photo (capped at N in any-N games),
-  misses are scheduled days without one (the shortfall from N in any-N games;
-  N counts across the whole game, not per week). The result is frozen on the
-  game. There is no timer: the first read of a finished game settles it, and so
-  does either player accepting their next invite.
+- **Settle.** A pair ends when both remaining players have completed their last
+  scheduled day, or both have reached N in any-N games. Incomplete posts do not
+  decide it. The read following the last post settles under the game lock,
+  freezes the result and writes tickets, the settled event and the bound room's
+  recap reservation exactly once. Retakes, withdrawals, Prove it and score edits
+  already refuse in the interval between that post and the settling read;
+  duplicate post replays still succeed. The last post's push survives settlement.
+  Trailing days off do not delay a decided pair. Groups keep their natural timing.
+  Otherwise the game ends after the last player's final local day, with one more
+  hour only while an offline-grace post remains possible. `settleDueAt` and
+  `settlesAt` retain this natural end. Replies to posts remain open on an
+  early-settled pair until that time, then close. These settled-aware push and
+  reply readers are the rollback floor once early-settled rows exist.
+  Score is completed scheduled days, capped at N across the whole any-N game;
+  misses are scheduled days without credit, or the shortfall from N. Prizes and
+  tie rules are unchanged.
+  Foreground reads settle due games, including overnight reads. Background chat
+  reads expire pending changes but do not settle. For chat-bound pairs nobody
+  opens, the existing sharded room sweep settles at or after the latest next-day
+  9am across remaining players' frozen zones. It does this before choosing the
+  pair or group check-in collector, including mixed rooms and count schedules.
+  Due pairs get no check-ins while awaiting morning. Unbound games still settle
+  on a foreground read.
+  A settled pair is not frozen at once: for 7 days each player can still count
+  or uncount their own days through Murph in the game's chat, and the result,
+  record and prize are settled again from the same rules. The game stays
+  settled with the same end time, the recap is left as made, and nothing is
+  re-announced beyond Murph's reply. After 7 days, and for every group game,
+  the result is final.
 - **Missed-day host check-ins.** Around 9am in a player's frozen game time zone,
   after a scheduled day has closed without a post, Murph may address that player
   with one short line in the pair's already-bound group. Consecutive missed days
@@ -510,7 +647,8 @@ resulting avatar. No private photo is shared with the subject or other players.
   produce one message per game. Days off, still-open days, any-N open capacity and posts the
   player marked incomplete do not trigger it. Murph reads bounded current-room
   history and the exact pair's lore first and stays quiet when the player already
-  explained the miss. This path requires the exact two-player roster, never
+  explained the miss. An earlier reminder never covers a miss, so pair and group
+  missed-day turns get no accepted-reminder history. This path requires the exact two-player roster, never
   discovers or creates a chat, and permits a no-reply result. A check-in that
   cannot go out within two hours of its claim is dropped, never sent late.
 - **Group missed-day host check-ins.** A group game, including two-person
@@ -530,12 +668,94 @@ resulting avatar. No private photo is shared with the subject or other players.
   and group facts from up to twenty games; pair-only timing and copy stay the
   same. Pre-join, off/open, any-N and incomplete days do not qualify. Corrected
   misses, terms or room changes, unsafe audiences and any new departure suppress
-  an already-prepared message. Any conversation received since transcript capture
-  also suppresses it, even unrelated chatter. Quiet and suppressed turns consume
+  an already-prepared message. Chat never does: Murph reads the day's chat when it
+  writes the message and stays quiet about anything a player already explained,
+  at its own judgment. Quiet and suppressed turns consume
   the daily claim; replay never creates a replacement message. Earlier historical
   departures do not stop future eligible dates. A check-in that cannot go out
   within two hours of its claim is dropped, never sent late.
-- **Hosted recap.** Settlement reserves one durable recap turn for the bound
+- **Evening room check-ins.** At the latest local 8pm among the room's eligible
+  scheduled game/player slots, Murph may ask one short question in the existing
+  room naming each still-open player's own task. The half-hour window and one
+  room/date claim never move earlier when someone posts; a late item is dropped.
+  Pair, group and mixed rooms share this path. Each eligible game needs all its
+  current players in the bound room, with known current game-profile time zones
+  and a widest clock gap strictly under three hours. Bystanders may receive the
+  message but are not addressed and their time zones do not gate the check-in. A player switched off for a game is not addressed.
+  Murph omits only tasks their player clearly said they did, will do or will not
+  do for that date, or an equivalent question already sent for that person,
+  task and local date by another reminder. Statements about another day or
+  task leave other open tasks eligible for the same question. A reminder or
+  stated intention never counts as completion. Shared notification context uses
+  bounded accepted outgoing messages from this exact room, timed in the room's
+  local zone so last night's 8pm question never reads as today's; pending
+  output is not evidence of a prior send.
+  Three consecutive accepted scheduled evening sends without a player message
+  pause future evenings until someone writes. Skips and failures do not count.
+  The 90-day iMessage inactivity pause still applies. The feature is off unless
+  `MURPH_GAME_EVENING_CHECK_IN_ENABLED` is exactly `true`.
+- **Pair recap show.** When `MURPH_GAME_RECAP_SHOW_ENABLED=true`, the parent
+  GPT-6.2 Sol turn reads retained shared material and the centralized craft guide,
+  composes five to seven authored pages, generates selected scenes and an optional
+  twenty-second theme song, previews and revises, then submits the finished show.
+  Whole real photos use contain sizing. Zero to two “Most likely to” cards get one
+  page each; the result remains canonical. The accepted delivery is exactly one
+  line plus the recap link, with no chat image or audio. Groups keep the existing
+  behavior below. The [presentation contract](../references/recap-show-contract.md)
+  owns the stable synthetic native fixtures and media authentication.
+  Failed scenes preserve readable text or whole-photo pages; missing songs are omitted.
+  One normal group turn receives the authorized game, retained chat and narrative
+  lore in read_game, generates files, and calls write_recap once. No separate
+  sandbox, working directory, preview, frozen draft or lore acknowledgment is
+  required. Pair-show acceptance checks structure, selected bytes and current
+  source authority; writing preferences stay in the craft guide. An accepted
+  event replays its canonical result through the existing outbox.
+
+  Only the show-writing notification runs on OpenAI Flex. Its first attempt
+  starts a twenty-minute capacity budget, retained with the generation's native
+  Codex binding in an unbound assistant execution session. Flex capacity refusals
+  keep that notification pending on the existing five-minute mailbox retry; the first
+  attempt starting at or after twenty minutes uses standard service. If that
+  standard attempt also fails for capacity, it takes the existing failed-recap
+  settlement path rather than extending capacity retries. Retries resume the
+  same native thread and recover an accepted story before provider work. Media
+  provenance and song timing remain in per-turn host memory. After a failure,
+  the next attempt cannot submit files generated by the earlier attempt and
+  must regenerate the media it uses; retaining the thread does not retain media
+  authority. No durable media provenance receipts are stored in the vault.
+  The budget never interrupts a slow generation. Images and songs retain their
+  separate provider settings, and writing keeps default prompt-cache retention.
+
+  Non-capacity initial generation failure, or capacity failure on the standard
+  fallback attempt, publishes a plain result from canonical facts.
+  An interrupted initial generation also has a read-only result projection after
+  the existing UI wait. Failed regeneration preserves the prior recap and assets,
+  silently retires the queued generation and permits a later regeneration ID.
+
+  Recap media funding comes from authenticated Web game authority, installed in
+  the current native invocation. Model arguments and request headers cannot grant
+  it. One in-memory egress counter allows seven total forwarded media requests;
+  forwarded failures consume the count, and a container restart may reset it.
+  Bounded recap image/song requests bypass ordinary subscription/allowance vetoes.
+  There are no reservations, per-kind limits, pricing estimates or recap deadlines.
+  Scenes default to high quality at 1024×1536; reference exports fit 1024×1024.
+
+  Deploy Web, then runner, with no recap turns in flight. The post-deploy contract
+  migration drops hosted_runtime_owner.recap_media_scope after old Web functions
+  drain; older Web cannot be restored after that drop without re-expansion.
+  The presentation payload and decoder fixtures remain compatible with iOS build
+  96. MURPH_GAME_RECAP_SHOW_ENABLED remains the producer flag;
+  MURPH_GAME_RECAP_MEDIA_VISIBLE=false hides generated media and cover previews.
+  MURPH_GAME_RECAP_VIDEO_ENABLED=true lets Web store one recap video with a pair
+  show; it is off. With it on, the recap turn renders the show as one video
+  and stores it with the recap, and Murph's recap message in the pair's chat
+  carries it beside the line, real photos included, while the link still goes
+  alone. A video that cannot be made, stored or sent leaves the message as it
+  was. A sent copy cannot be recalled, like any message.
+  MURPH_GAME_RECAP_MEDIA_DIR is local-test storage only. No production regeneration
+  is part of implementation or local proof.
+
+- **Hosted recap (groups and legacy pairs).** Settlement reserves one durable recap turn for the bound
   group. The turn reads the finished shared game, a bounded current-room
   transcript and the authorized game audience's lore, then calls `write_recap` with
   three to seven story pages from the fixed page kit and `chatLine`. The prompt
@@ -551,7 +771,11 @@ resulting avatar. No private photo is shared with the subject or other players.
   The model never selects a game id: trusted notification authority
   binds the tool to the exact settled game and room, even after a rematch starts.
   A finished game can receive its first recap late. Ordinary turns preserve the
-  first saved recap; only the operator regeneration path below may replace it. Versioned schedules mark rest days as off, not missed. The server checks
+  first saved recap; only the operator regeneration path below may replace it.
+  Versioned schedules mark rest days as off, not missed. Settled any-N pair
+  recap material stops at the local day play ended, derived from `settledAt`
+  and the game clock; blank any-N days are off, never missed. Natural endings
+  retain the full game span. The server checks
   entry ownership and shared visibility, visual kinds and counts, text, quote,
   score and chat-line limits, banned language, third-person shared copy, quote
   density and verbatim player chat/post evidence. It also rejects stock chat
@@ -602,6 +826,12 @@ resulting avatar. No private photo is shared with the subject or other players.
   IDs before producing the field. Once saved, compatible Web is the rollback
   floor; old strict Web readers cannot read these sealed records.
 
+- **Recap UI wait.** `GameView.recapPending?: true` appears only when the game is
+  settled, its recap is null, it has a bound chat, and fewer than
+  `GAME_RECAP_UI_WAIT_MS` (10 minutes) have elapsed since `settledAt` on the real
+  clock. The field is otherwise omitted. This limits the app's wait, not recap
+  generation: late recaps remain allowed, and no recap-ready push is added.
+  Older clients ignore the additive field. The companion UI ships separately.
 - **Operator recap regeneration.** An authenticated, allowlisted operator may
   reserve one settled game's recap again through `POST /api/ops/game-recap`, with
   same-origin mutation protection. `scripts/ops-game-recap --game-id <GAME_ID>
@@ -660,14 +890,54 @@ resulting avatar. No private photo is shared with the subject or other players.
   answers the terminal value for them. Keep compatible Web and runtime readers while
   any remains. Accepted replacements
   are canonical: old ciphertext is not retained, and sent messages cannot be undone.
+- **Both-win offer.** A live pair on a set-days schedule, with a prize or dare
+  and no shared prize, qualifies when neither has a closed scheduled miss, both
+  have completed at least `ceil(2 * S / 3)` of the game's `S` scheduled days, and
+  each still has an unfinished scheduled day that is not closed. There is no
+  Day 3 floor and no automatic offer on any-N-days schedules. A post, counted
+  day or restored day reserves one `game-both-win:<gameId>` receipt when the
+  chat is bound and no change is waiting. The receipt keeps the game id as its
+  source reference, including for block cleanup. It waits until the later
+  player's `morningAfter` time: now within 09:00 to 21:00, otherwise their next
+  09:00, falling back to now if a time cannot be resolved. The cron checks the
+  held time; delivery does not repeat the time-window check. Generation, queued
+  wake recovery and final dispatch rejudge currentness. A miss, finish, waiting
+  change, accepted shared prize or lost chat skips it permanently. Murph names
+  both players and offers the choice; it never chooses or records a prize by
+  itself. This adds no timer, sweep, feature flag or provider policy.
 - **Tickets.** A prize or dare makes the loser owe the winner one ticket; a tie
-  or all-perfect game owes nothing. Each ticket carries its stake kind. The
+  or all-perfect game owes nothing for that prize or dare. A pair can also carry
+  a `both_get` prize: a perfect result issues two tickets for it, one each way.
+  Murph says both earned it; if either missed a day, it lapses without a ticket.
+  Terms and views keep the prize or dare first. Prize edits preserve the unnamed
+  both-win slot and its key; legacy kinds retain whole-list replacement. Rematches
+  compare the original prize or dare and never copy the both-win prize. A player
+  names a both-win prize in chat and the other agrees through the existing change
+  path. A delta names at most one prize or dare and one both-win prize. Group and
+  legacy-kind games cannot add one; create still accepts only one prize or dare.
+  Proposal and approval both reject a requested both-win prize after a closed
+  scheduled miss, using each player's clock and grace hour. An ask approved after
+  a miss expires; an ordinary prize edit remains valid after the shared prize
+  lapses. Any-N-days games can accept a requested prize until the game ends.
+  Readers
+  accept this kind before any writer is enabled, including pending asks. Recap
+  fallback names the earned prize when available, otherwise says both get their
+  prize. Each ticket carries its stake kind. The
   winner marks a dare done with the same redeem action, without proof. Legacy
   "winner gets" retains winner/loser settlement. "Per miss" makes each player owe every
   better player the difference in misses. A ticket is good for 14 days: the
   holder redeems it after sending it through Messages, and after its use-by
   date it shows as expired and can't be redeemed. In dev time travel, issuance
   and expiry both use the game's shifted clock, including long games.
+  An open, unexpired pair ticket held by the viewer includes optional
+  `owedByPhone` for addressing Messages to the owing player. It is their current
+  verified E.164 phone from the hosted identity store, and is absent for a
+  departed or hidden/blocked player, a group ticket, an owed or redeemed ticket,
+  or an unverified/missing phone. It never contains the viewer's own number.
+  View hydration loads distinct eligible owing members in one identity query,
+  skips that query for an empty set, and opens only their phone fields through
+  the existing batch identity codec, once per member. Phones stay in the
+  request-local view map and response, never logs or telemetry.
   Players read a ticket as a prize: the app and Murph's game texts say who
   owes whom ("Ava owes you breakfast in bed") and never ticket, bet, wager,
   winnings or cash in, and Murph's texts also avoid stake. `ticket` stays the
@@ -689,6 +959,9 @@ resulting avatar. No private photo is shared with the subject or other players.
   never agrees to one. The refused player reads the offer on Home and answers
   with Shake on it or Suggest changes. Repeating your own create with the same
   game id returns that game.
+  A settled game's detail includes `rematchGameId`, the ID of its direct open
+  or settled rematch visible to the viewer, or null if none exists. An expired
+  invitation or a void game leaves the chain available for a new offer.
   Independent games and their rematches do not conflict. The pair's ten-open-game
   cap still applies, including to addressed rematches.
 - **Retries.** Every action is safe to repeat: creating a game with the same id,
@@ -731,6 +1004,61 @@ resulting avatar. No private photo is shared with the subject or other players.
   and sends still-current waiting notices and its recap after the block lifts.
 - **What can't be posted.** Money stakes, clearly dangerous tasks or dares,
   slurs and explicit sexual words are refused with "This can't be posted."
+
+## Daily reminders
+
+The profile owns one local reminder time (default 19:00), push on, text off;
+each live seat can opt out. Current native Settings and the two chat tools edit
+individual preferences. Older Settings screens replace their full selection
+only while it matches the settings last returned to that session. A conflict
+asks the member to reopen Reminders before saving again. Text can be enabled only
+with the private-reminders flag, remaining AI access and usage, and an existing
+deliverable direct thread. Reading settings never creates a profile or changes
+Home. Tool results distinguish a saved setting from one that can reach the member
+by push or text; when neither can, Murph asks them to enable notifications in the
+app. Only a current game push registration with `gameReminders: true`
+can receive reminders; older game registrations clear that capability, while
+same-address wearable refreshes preserve it.
+
+The minute sweep makes at most one best-effort push attempt per member, local
+calendar date and reminder time, within 30 minutes of that time. A game uses
+its seat's reminder time when set and otherwise follows the profile. Eligibility
+uses the seat's frozen zone and requires a live, remaining, scheduled, admitted
+day with no post or excuse and an attempt left. Count games remind only when outstanding credit
+is positive and remaining opportunities are no greater than that shortfall,
+unless that player's `reminder_every_day` choice asks for every open evening.
+An earlier miss does not stop reminders; an incomplete artifact earns no credit
+but still suppresses a reminder for its own day. A post alert already underway
+or sent to this player also covers that game for their current game day. A
+known failed or skipped post alert leaves the game eligible. Other due games
+can still appear in the same scheduled reminder.
+
+After claiming a member-wide `reminder_notification` event, a fresh projection
+supplies only the member's open games and current own task words, including
+seat overrides. The title joins those tasks with ", " and stops at 120 characters.
+The body is "They posted. Share yours to see it." only for one open game with
+a visible peer post today; otherwise "Still time today." Symmetric blocks and
+reported posts cannot supply that peer signal. The push opens the first open
+game, uses default sound and expires at the window's end. Claims never retry,
+even after failure or a newly closed day.
+
+One private evening check-in may follow an hour after the member's reminder time
+on an open day, within a 30-minute window, when text is on and no room check-in
+covers that game. It uses only the member's own unfinished tasks, a frozen batch,
+and the room check-in's unanswered-evening pause. A new message from the member
+does not cancel it. It remains subject to the 90-day engagement pause. On activation, the
+member's reminder opt-out and count-game cadence carry from a validated previous
+game, then the latest same-people game if there is no lineage. An explicit choice
+for the new game wins over carry-over, including a delayed activation retry.
+On/off and every-day choices are independent; omitting every-day selection keeps
+that field eligible for ordinary carry-over. A new person gets
+one private help offer; familiar people with a changed schedule or length get
+one check-in preference question; an unchanged rhythm stays quiet. The offer
+waits until 09:00 local if activation is between 21:00 and 09:00 and expires
+24 hours after game start. Recovery considers started live games regardless of
+age, in batches of at most twenty, so delayed activation can still carry reminder
+preferences after that offer expires. Recovery does not revive the expired offer.
+Replies use normal direct behavior-followthrough.
 
 ## Replies
 
@@ -794,6 +1122,53 @@ Deploy the additive migration, then the complete Web backend, then the native
 client. Once a reply or reply report exists, this Web release is the rollback
 floor. Disable new replies with a forward fix that preserves reads, playback,
 delete and report review. Privacy Policy/version changes ship separately.
+
+## Typed-word game ideas
+
+Ordinary game-creation suggestions stay in the native app's bundled bank.
+Typing in More ideas can call `POST /api/game/v1/ideas` for fresh task, prize or
+dare suggestions. It requires game member auth and a valid request of at most
+16 KiB. The request carries step, optional category, relationship kind, apart,
+up to six direction labels, required trimmed words (1-120 characters), optional
+chosen task (up to 120 characters for stakes), up to 24 skipped texts, and optional
+`notForMe` activity keys. Unknown activity keys are invalid. The caller sends the
+applicable list; the endpoint does not look up players.
+Labels are at most 30 characters and skipped texts at most 40 characters.
+It returns `{ ok: true, ideas: [{ text, schedule }] }`, zero to nine ideas,
+with private/no-store caching. Schedules are `every_day`, `weekdays` or
+`three_days`; stakes always use `every_day`.
+
+OpenAI receives those fields only. Neither the app nor the server attaches
+names, numbers, private relationship labels or member identifiers. Typed words
+can contain anything a member writes, including personal details; the task and
+skipped texts can also contain member-authored text. This optional action sends
+creation context before a stake is agreed. The route does not save that context
+or its suggestions. Writing uses `store: false` and shares the existing
+`OPENAI_API_KEY`; `HOSTED_GAME_IDEAS=off` disables provider work, default on.
+
+The app keeps bank ideas while waiting and on any failure, including missing
+route, rate limit, offline, malformed response and server error. The server
+returns empty ideas on provider error, malformed output or its shared eight-
+second deadline. Auth, input and rate-limit errors keep their normal statuses.
+One budget of 30 requests per member per 10 minutes covers all steps. At most
+two writes and two checks occur, outside database transactions. The live check
+copies the rule text in `murph-ios/scripts/game-ideas/build.mjs`; update both.
+With a nonempty `notForMe`, the brief names excluded activity descriptions and
+Decisions adds one activity choice per idea. A listed activity at probability
+0.5 or higher drops the idea before fit sorting, even below four survivors.
+Malformed or incomplete choice answers return no ideas. Absent or empty lists
+leave both provider bodies unchanged. Deploy this backend before the native
+filtering feature; rolling Web back below it loses typed-word exclusions while
+the native bank remains filtered.
+Manual-entry acceptance remains unchanged, including ordinary alcohol-related
+wording. Suggestions have stricter rules and are checked after cleanup.
+
+`GET /api/game/v1/home` adds optional caller-only `me.areaCode`, three digits
+from the caller's verified NANP phone. Missing means unknown. It is never the
+other player's phone or area code. Native distance inference can compare this
+hint with a locally picked contact and fall back to near when either is absent.
+Old clients ignore the new field. No migration or coordinated deployment is
+needed; new clients retain bank ideas when talking to an older server.
 
 ## Prove it
 
@@ -905,7 +1280,7 @@ templates and non-null source refs before the drain
 batch limit, so an older compatible drain ignores new challenge receipts.
 Deploy this Web backend before the iOS build that calls it. Hosted-runtime
 schemas and tools are unchanged. This backend foundation does not yet expose a
-member-facing control; the complete app release owns its public changelog entry.
+member-facing control.
 
 The previous Web release rejects rows without `deadlineAt`. Once a new case
 exists, this Web release is the rollback floor. Recover with this release or
@@ -951,6 +1326,33 @@ Native clients render and capture artifacts; there is no server map or dare bank
 
 ## Changes agreed in chat
 
+During a live group turn, game reads, updates and photo actor refs may use a
+player's own message from this same chat received at most 24 hours ago. Web
+resolves the sender and rechecks the cutoff before mutation. The words must
+clearly request or agree to exactly the action: a request made before another
+player proposes that identical change counts as the first player's yes.
+Another player's report of what someone said never supplies consent. Expired
+refs require that player to say it again. Photo source, day and offer rules
+still apply.
+
+In Linq iMessage, a like or heart from the player being asked on Murph's exact
+waiting ask or an invitation they can accept counts as their yes. The runtime
+attests the target as a sent Murph message, and Web derives the actor from the
+reaction's own synthetic message. The asker, other people, unrelated targets,
+negative reactions and question reactions do not approve. Telegram group
+reactions remain context only and cannot trigger this path.
+The first message that creates a game chat records its accepted Web delivery
+receipt as a terminal outbox entry, so it supports the same reaction attestation
+without queuing another send.
+
+Several requested fields travel together in one pair proposal or group terms
+edit. An addition to the asker's own waiting ask cancels it and replaces it with
+one ask containing the earlier and new changes; the latest requested value wins
+for an overlapping field. Another player's counteroffer declines the old ask
+and proposes that player's new request. Combined edits validate atomically: a
+locked task rejects the entire edit, even with an otherwise allowed schedule.
+Murph explains the named rule and proposes the requested fields still allowed.
+
 Before Day 1, either player can propose Start now. Until anyone checks in
 (any post, words or excuse), either player can propose a different start date,
 even after Day 1 has begun, from the latest player's today to 60 days out. That
@@ -965,10 +1367,11 @@ people may still join. A strictly earlier live game suppresses a later kickoff's
 offer. Players 3 or more hours apart at kickoff get no offer and no mention of
 reminders, because one message in their chat can't suit them all; the gap is the
 widest between any two seated players' clocks at that instant. Simultaneous starts each offer, and settled games do not suppress it.
-There is no room reminder claim. A bare yes needs a time and number of days;
-one person or a majority cannot consent for another. Existing automations save
-only the requesting member's exact game/member IDs, time, timezone and bounded
-duration. Each occurrence requires an OK scheduled read, that exact game's live
+New reminder requests use the member's saved Settings through `set_reminder`;
+a bare yes without a time needs that detail. One person or a majority cannot
+consent for another. Earlier bounded room automations remain in force until
+they expire; they save only the requesting member's exact game/member IDs, time,
+timezone and bounded duration. Each occurrence requires an OK scheduled read, that exact game's live
 status and the requester in its current players, then derives their name and task.
 It stays quiet for ended, departed, unavailable or missing targets and never
 substitutes another game. Rematch invitations do not
@@ -982,14 +1385,18 @@ notification. Concurrent games reuse the pair's established room, including a
 room whose first message is still being prepared. An already-bound game keeps
 that room for app announcements.
 Either exact same-pair room can read and discuss the same canonical game; Murph
-replies where the players are talking without asking them to relink it. Extra
-participants make that room ineligible. Proposal copy
+replies where the players are talking without asking them to relink it. In the
+bound room, additional people do not interrupt play or announcements while all
+current players remain present. They gain no player actions, and Murph does not
+announce their arrival. A larger room the game is not bound to stays ineligible. Proposal copy
 names only the requested changes and asks the other player naturally. It mentions
 a date only for an explicit start-date change, omitting cutoff times and routine
 check-in preservation text. An
 ordinary contextual agreement is enough. App proposals, including Suggest
-changes on an invite, post their one model-written request right after the app
-write commits; the minute sweep is recovery only. A proposal made in chat is explained by Murph in its normal reply,
+changes on an invite, schedule their one model-written request after the app
+response. Talk notes and rematch announcements use the same post-response window.
+The accepted command and its delivery receipt commit first; the minute sweep
+recovers interrupted delivery. A proposal made in chat is explained by Murph in its normal reply,
 without a duplicate announcement. The app shows it waiting for agreement, not
 as a separately delivered notification. New group creation uses that same first
 message, rather than a generic opener followed by another message. Initial
@@ -1011,9 +1418,25 @@ and neither does a change cancellation or refused approval made from the bound
 chat, where Murph's reply is the one explanation. In chat, either player can
 cancel a negotiating game; the lifecycle cancellation notice is then the one
 announcement (Murph does not also reply), because that reserved notice is what
-keeps a game-funded room deliverable once the game is void. A live game cannot
-be called off, so Murph
-says it settles on schedule and offers shortening, rescheduling, a new prize or
+keeps a game-funded room deliverable once the game is void.
+
+A live game, pair or group, can be called off until it is due, but only when
+every remaining seated player agrees. It is a chat-only change ask,
+`change: { kind: "call_off" }`, made on an explicit request to end the whole
+game. The asker counts as yes; a pair needs the other player's yes and a group
+needs everyone left, so one no closes the ask. App proposals and app votes for
+it are refused, and a declined call-off is never kept as a standing offer: the
+decliner coming round later makes a new ask. It is judged against the due rule
+only, so it stays available after the last day becomes too late to edit. The
+deciding yes writes no new terms version; it records the applied resolution,
+voids the game (no winner, tickets or recap), records one `cancelled` event with
+`calledOff: true`, and reserves the same single cancellation notice, written as
+an agreed call-off. Murph stays quiet after that yes. Home hides it like any
+cancelled game. A retried deciding pair approval still reaches its recorded
+outcome after the void. While it waits, older apps show it as a generic change.
+Terms reports skip the applied call-off when naming the latest terms author.
+
+Short of that, Murph offers shortening, rescheduling, a new prize or
 dare, or marking days incomplete. A request to change tasks once Day 1 has begun
 gets one answer: they stay for this game, and Murph names what can still change. Chat refusals carry the server's plain rule (for example the 60-day
 start limit) so Murph can give the reason and the nearest valid option.
@@ -1059,8 +1482,13 @@ schedule, pending proposal, daily check-in status and settled results. It never 
 photos, check-in photos, excuses or invite tokens. A live two-player game grants
 its eligible groups the normal included group usage allowance without granting
 the players personal AI access. Duplicate rooms share the primary game allowance;
-they do not create more included credit. Suspension, withdrawn health-data consent, the game
-feature flag and member allowlist still apply. Tasks can change, with the other player's yes, until either player's Day 1
+they do not create more included credit. An expanded duplicate room proves eligibility
+from its own bound pair game, then derives its allowance beneficiary from the
+same primary-pair selector as an exact room. A borrowing room has no balance of
+its own, so a billing wake for the primary room (a credit grant or an operator
+usage reset) also rechecks each room borrowing it, once per wake. A room with
+its own access keeps its own balance and is not woken. Suspension, withdrawn
+health-data consent and the global game switch still apply. Tasks can change, with the other player's yes, until either player's Day 1
 begins, including on a live game that has not reached Day 1. The prize or dare
 can change the same way until the game is due: the new one counts for the whole
 game, and a stake-only change needs no future unstarted day, so it works on the
@@ -1137,7 +1565,7 @@ Fresh creation in a two-human room remains a pair, while Same again preserves
 the previous game's immutable group mode even with two humans present. The
 accepted message's signed sender is always the actor. Group creation and rematch
 require the original exact audience; later reads and delivery use the existing
-subset-room authority.
+bound-room authority with every current player present and bystanders allowed.
 
 Murph gathers each person's task (or the same task for both), one prize for the
 winner or dare for the loser, schedule, length and optional Day 1. It asks only
@@ -1167,7 +1595,7 @@ cancellation use the existing moves. A poll vote never starts a game. Chat moves
 continue to bypass the HTTP `MURPH_GAME_REQUIRE_CURRENT_TERMS` door.
 
 Fresh-game access, moderation, ten-open-games cap and settled same-pair rematch
-chain rules are the app's rules, including the unlisted-player rematch exception.
+chain rules are the app's rules.
 New game IDs are game_ followed by at least 20 random lowercase letters and
 digits, never names, dates or terms. Creation retries reuse that ID; a waiting
 duplicate is not another game. Creating
@@ -1175,7 +1603,8 @@ a new game leaves other games alone. Ambiguous new-versus-change asks need one
 clarification.
 
 Setup and poll guidance is returned by the engine on each successful ordinary
-`read_game`, alongside the existing multiple-game selection guidance. Shared setup
+`read_game`, alongside the existing multiple-game selection guidance; a later
+read in the same provider turn points back to the blocks it already returned. Shared setup
 and the poll paragraph appear once, followed by scoped rules for every pair/group
 mode present, including settled groups. Rules apply to the selected game's
 maxPlayers, never the number currently seated. The initial
@@ -1266,7 +1695,14 @@ without its delivery link. That room message uses only room conversation and
 shared state, never app-only captions or photo details. Pair recap and missed-day
 turns keep their existing lore writes. Group missed-day turns may also replace
 their original-audience lore because they receive only room conversation and
-shared state; they never merge pair notebooks or different audiences. Deploy
+shared state; they never merge pair notebooks or different audiences. Pair
+notebooks may include app-only recap details, so ordinary and scheduled game
+reads expose their fingerprint only while the room contains exactly the pair.
+Pair recap and pair missed-day messages keep that private audience boundary at
+final provider dispatch, including text sealed or queued before a bystander
+arrives. The existing delivery retry policy owns those held messages; the app
+recap stays available to its players and shared game actions remain available.
+Group recap messages retain their room-public content rule. Deploy
 compatible runner readers before Web emits group recap or missed-day policies.
 Once new envelopes exist, keep compatible readers and final egress as the
 rollback floor. Production group admission stays dark; no old lore files are
@@ -1280,8 +1716,10 @@ blank dates are simply not posted, with the total target reported separately.
 Shared reads settle due games through the same locked path as app reads and
 return the frozen scores and owed tickets.
 
-In iMessage, a player can explicitly ask Murph to use one received JPEG or HEIC
-photo as their current-day check-in. This deliberately extends the app's
+In iMessage, Murph posts one received JPEG or HEIC photo as a player's
+current-day check-in whenever the player means it as one: they say they did the
+task or want it posted, it answers Murph's ask for the photo, it shows them
+doing the task, or they ask Murph to save it. This deliberately extends the app's
 live-camera honor rule to user-submitted chat photos. It does not verify the
 activity, read camera capture time, backdate a post or satisfy a heart-rate
 challenge. The server resolves both the current requester and original photo
@@ -1289,10 +1727,13 @@ sender. Only their own photo in the same room and current game day qualifies.
 An offer remembers the accepted attachment identity without fetching it. Only
 a consented save refreshes its temporary provider download URL and imports bytes.
 The usual two attempts, replacement, scoring and post notifications still apply.
-An existing post needs explicit replacement consent before consuming the retake.
+An existing app post needs explicit replacement consent before consuming the
+retake. A photo Murph saved from chat can be fixed: the player asks for a
+different one of today's photos and Murph swaps the upload on that same post,
+so the player keeps their retake. Replies to the old photo are removed with it.
 
-When a clear contextual photo relates to the sender's task and they have no
-current post, Murph may introduce this option once per person across games.
+When a photo might be the sender's check-in but they have not said so, and they
+have no current post, Murph may offer to post it once per person across games.
 Ordinary unrelated photos and conversation between people remain quiet. The
 member-owned game profile records the introduction attempt and exact pending
 photo selection; the question is model-authored, and recording the attempt does
@@ -1321,7 +1762,10 @@ obligation is credited. Use `completedEntry`, `eligibleFromDay`, and effective
 never count. Dates with nothing scheduled are skipped. An unfinished current
 date does not break the run until it ends at 3 AM in each game's frozen player
 time zone. Receipt dates do not replace credited day indexes. Frozen game
-results and winners are unchanged. No streak is stored.
+results and winners are unchanged. A settled any-N pair creates obligations
+only through the local day of `settledAt`, adjusted by its game clock offset;
+its remaining blank days cannot break a run or compete with a rematch. Natural
+endings and live count-mode streak behavior are unchanged. No streak is stored.
 
 Reads admit at most 100 games and 5,000 live attempts for this calculation;
 if either bound is exceeded, return null rather than a truncated streak.

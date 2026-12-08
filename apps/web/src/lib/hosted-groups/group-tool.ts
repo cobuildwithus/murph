@@ -1,7 +1,10 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { handleGameChatBootstrapControl } from "../game/chat-bootstrap";
 import { handleGameChatTool } from "../game/chat-tool";
 import type { HostedRuntimeIdentity } from "../hosted-execution/runtime-owner";
 import "server-only";
+import { after } from "next/server";
+import { handleHostedLinqGroupLeaveTool } from "./linq-group-leave-tool";
 import { sharesCompanionContact } from "@murphai/hosted-execution/vault-share";
 
 import {
@@ -104,6 +107,7 @@ import {
 import {
   requestHostedGroupAssistantAsk,
   requestHostedGroupContextHandoff,
+  type HostedAssistantAskMailboxWake,
   requestHostedGroupMemberAssistantAsk,
 } from "./group-assistant-ask";
 import {
@@ -144,6 +148,7 @@ import {
   readHostedGroupParticipantDisplayNameCandidatesByRuntimeMemberId,
   recordHostedGroupJoinOfferTx,
   revokeHostedGroupMemberEmailShareTx,
+  revokeHostedGroupMemberHealthSharesTx,
   type HostedGroupSummary,
   updateHostedGroupDisplayNameByRuntimeMemberIdTx,
 } from "./group-store";
@@ -249,7 +254,7 @@ export function buildHostedGroupJoinOfferProviderIdempotencyKey(input: {
     buildHostedVaultShareProjectionScopeKey,
   );
   if (projectionScopeKeys.length !== input.projectionScopes.length) {
-    throw new TypeError("Hosted group join-offer idempotency input is invalid.");
+    throw new ContractValidationError("Hosted group join-offer idempotency input is invalid.");
   }
   const digest = sha256Hex(JSON.stringify({
     groupId: input.groupId,
@@ -274,6 +279,9 @@ export type HostedRuntimeGroupToolAccessClassification =
   | "participant_aware";
 
 export const HOSTED_RUNTIME_GROUP_TOOL_ACCESS_CLASSIFICATION = {
+  my_game_reminders: "personal_active",
+  my_game_not_for_me: "personal_active",
+  leave_group: "participant_aware",
   read_game: "participant_aware",
   update_game: "participant_aware",
   game_photo: "participant_aware",
@@ -303,6 +311,7 @@ export const HOSTED_RUNTIME_GROUP_TOOL_ACCESS_CLASSIFICATION = {
   read_next_group: "personal_active",
   read_participant_display_names: "participant_aware",
   revoke_disclosure_grant: "personal_active",
+  revoke_health_sharing: "personal_active",
   read_usage: "participant_aware",
   read_usage_referral: "participant_aware",
   read_shared: "participant_aware",
@@ -331,10 +340,7 @@ type HostedRuntimeGroupToolHandlerInput = {
    * budget as the work below. Direct unit callers may omit it.
    */
   requestStartedAtMs?: number;
-  scheduleMailboxWake?: (input: {
-    expectedUserId: string;
-    mailboxItemId: string;
-  }) => Promise<void>;
+  scheduleMailboxWake?: (input: HostedAssistantAskMailboxWake) => Promise<void>;
 };
 
 type HostedRuntimeGroupJournalToolRequest = Extract<
@@ -454,8 +460,17 @@ async function recordHostedRuntimeGroupJournalFact(
 export async function handleHostedRuntimeConversationTool(
   input: HostedRuntimeGroupToolHandlerInput,
 ): Promise<HostedRuntimeGroupToolResponse> {
+  if (input.request.action === "leave_group") return handleHostedLinqGroupLeaveTool({ memberId: input.memberId, runtimeIdentity: input.runtimeIdentity ?? null, request: input.request });
   if (input.request.action === "game_chat_bootstrap") {
     return handleGameChatBootstrapControl({ memberId: input.memberId, runtimeIdentity: input.runtimeIdentity ?? null, request: input.request });
+  }
+  if (input.request.action === "my_game_not_for_me") {
+    const { handleMyGameNotForMeTool } = await import("../game/direct-tool");
+    return handleMyGameNotForMeTool({ memberId: input.memberId, runtimeIdentity: input.runtimeIdentity ?? null, request: input.request });
+  }
+  if (input.request.action === "my_game_reminders") {
+    const { handleMyGameRemindersTool } = await import("../game/direct-tool");
+    return handleMyGameRemindersTool({ memberId: input.memberId, runtimeIdentity: input.runtimeIdentity ?? null, request: input.request });
   }
   if (input.request.action === "read_game" || input.request.action === "update_game" || input.request.action === "game_photo" || input.request.action === "write_recap") {
     return handleGameChatTool({ multiplayer: input.gameMultiplayer, memberId: input.memberId, runtimeIdentity: input.runtimeIdentity ?? null, request: input.request });
@@ -464,7 +479,7 @@ export async function handleHostedRuntimeConversationTool(
 }
 
 type HostedRuntimeNonGameToolHandlerInput = Omit<HostedRuntimeGroupToolHandlerInput, "request"> & {
-  request: Exclude<HostedRuntimeGroupToolRequest, { action: "read_game" | "update_game" | "game_photo" | "write_recap" | "game_chat_bootstrap" }>;
+  request: Exclude<HostedRuntimeGroupToolRequest, { action: "leave_group" | "read_game" | "update_game" | "game_photo" | "write_recap" | "game_chat_bootstrap" | "my_game_reminders" | "my_game_not_for_me" }>;
 };
 
 export async function handleHostedRuntimeGroupTool(
@@ -529,20 +544,8 @@ export async function handleHostedRuntimeGroupTool(
     return { action: "ask_member", result: admission.result };
   }
 
-  if (input.request.action === "post_disclosure_request") {
-    return handleHostedRuntimeGroupPostDisclosureRequest({
-      linqThread: input.request.linqThread ?? null,
-      memberId: input.memberId,
-      originAssistantInputId: input.request.originAssistantInputId,
-      permissionText: input.request.permissionText,
-    });
-  }
-
-  if (input.request.action === "revoke_disclosure_grant") {
-    return handleHostedRuntimeGroupRevokeDisclosureGrant({
-      grantId: input.request.grantId,
-      memberId: input.memberId,
-    });
+  if (isHostedRuntimeGroupSharingRequest(input.request)) {
+    return handleHostedRuntimeGroupSharingTool(input.memberId, input.request);
   }
 
   if (input.request.action === "list_memberships") {
@@ -1160,6 +1163,57 @@ function buildMembershipSponsorshipUrl(input: {
     : null;
 }
 
+type HostedRuntimeGroupSharingRequest = Extract<HostedRuntimeGroupToolRequest, {
+  action: "post_disclosure_request" | "revoke_disclosure_grant" | "revoke_health_sharing";
+}>;
+
+function isHostedRuntimeGroupSharingRequest(
+  request: HostedRuntimeGroupToolRequest,
+): request is HostedRuntimeGroupSharingRequest {
+  const { action } = request;
+  return action === "post_disclosure_request" || action === "revoke_disclosure_grant" || action === "revoke_health_sharing";
+}
+
+function handleHostedRuntimeGroupSharingTool(
+  memberId: string,
+  request: HostedRuntimeGroupSharingRequest,
+): Promise<HostedRuntimeGroupToolResponse> {
+  switch (request.action) {
+    case "post_disclosure_request":
+      return handleHostedRuntimeGroupPostDisclosureRequest({
+        linqThread: request.linqThread ?? null,
+        memberId,
+        originAssistantInputId: request.originAssistantInputId,
+        permissionText: request.permissionText,
+      });
+    case "revoke_disclosure_grant":
+      return handleHostedRuntimeGroupRevokeDisclosureGrant({ grantId: request.grantId, memberId });
+    case "revoke_health_sharing":
+      return handleHostedRuntimeGroupRevokeHealthSharing(memberId, request);
+  }
+}
+
+async function handleHostedRuntimeGroupRevokeHealthSharing(
+  memberId: string,
+  request: Extract<HostedRuntimeGroupToolRequest, { action: "revoke_health_sharing" }>,
+): Promise<HostedRuntimeGroupToolResponse> {
+  const access = await readHostedRuntimePersonalActiveAccess(memberId);
+  if (access.status !== "ok") return { action: request.action, result: access };
+  const count = await access.prisma.$transaction((tx) => revokeHostedGroupMemberHealthSharesTx({
+    memberId,
+    membershipId: request.membershipId,
+    projectionScopes: request.projectionScopes,
+    now: new Date(),
+    tx,
+  }), HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
+  return {
+    action: request.action,
+    result: count === null
+      ? { status: "unavailable", unavailableReason: "membership_unavailable" }
+      : { status: count > 0 ? "revoked" : "already_revoked" },
+  };
+}
+
 async function handleHostedRuntimeGroupRevokeDisclosureGrant(input: {
   grantId: string;
   memberId: string;
@@ -1488,15 +1542,7 @@ async function handleHostedRuntimeGroupCreateJoinLink(input: {
     return unavailable("join_links_unavailable");
   }
 
-  try {
-    // The owner's membership grants profile-name.v0 in the transaction above;
-    // waking their runtime lets the name projection deliver promptly instead of
-    // waiting for the owner's next organic wake.
-    await signalHostedRuntimeMaintenanceRuntime({ userId: created.ownerMemberId });
-  } catch {
-    // Durable grant already committed; the owner's runtime offers the
-    // projection on a later wake if this best-effort signal fails.
-  }
+  await scheduleGroupOwnerMaintenance(created.ownerMemberId);
   return {
     action: "create_join_link",
     result: {
@@ -1505,6 +1551,15 @@ async function handleHostedRuntimeGroupCreateJoinLink(input: {
       status: "ok",
     },
   };
+}
+
+async function scheduleGroupOwnerMaintenance(userId: string): Promise<void> {
+  const signal = async () => {
+    try { await signalHostedRuntimeMaintenanceRuntime({ userId }); } catch {
+      // The next runtime wake also delivers the committed grant.
+    }
+  };
+  try { after(signal); } catch { await signal(); }
 }
 
 async function handleHostedRuntimeGroupPostDisclosureRequest(input: {
@@ -1799,12 +1854,7 @@ async function handleHostedRuntimeGroupPostJoinOffer(input: {
     return unavailable("offer_binding_failed");
   }
 
-  try {
-    await signalHostedRuntimeMaintenanceRuntime({ userId: created.ownerMemberId });
-  } catch {
-    // The group and offer binding are durable; owner runtime maintenance can
-    // catch up on its next organic wake.
-  }
+  await scheduleGroupOwnerMaintenance(created.ownerMemberId);
   return {
     action: "post_join_offer",
     result: {

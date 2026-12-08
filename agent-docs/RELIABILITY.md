@@ -124,7 +124,7 @@ Current product admission, delivery and native runtime safety rules remain.
   Murph's goal-proposal and acceptance replies must arrive in under forty
   seconds, and every other reply in under twenty seconds. The canary member's
   existing assistant-model
-  preference selects GPT-5.6 Luna for its runtime turns without changing the
+  preference selects GPT-6 Luna for its runtime turns without changing the
   model selected for ordinary members. That workflow remains the canary's
   latency owner: the Web reply-latency email monitor resolves the same configured
   identity through its canonical blind-index lookup and excludes its current
@@ -135,8 +135,14 @@ Current product admission, delivery and native runtime safety rules remain.
   pre-provider instant-reply claim, then invokes the canonical account-deletion owner.
   Completed delivery evidence is preserved, and any provider-entered or
   ambiguous claim blocks the reset. The route has no target input and accepts
-  only its dedicated constant-time bearer secret. Provider, reset, target, and
-  Vercel credentials are exposed only to their owning workflow steps, and the
+  GitHub Actions OIDC under the shared verifier's fixed claims, with atomic
+  one-time reset admission in the existing nonce store. The controller obtains
+  a fresh token for every reset or status request, within the request deadline;
+  a token failure never repeats reset or provider messages. Legacy static
+  bearer acceptance lasts only while its Web environment variable is set
+  (see Security and the live-provider canary rollout order). Provider, target,
+  and Vercel credentials remain in their owning workflow steps; OIDC minting
+  permission belongs only to the trusted production-canary job, and the
   journey emits counts and latency only. The final two turns save and read back
   one fixed synthetic goal. A read-only observer requires the current checkpoint's
   published replica and no pending conversation input, then checks canonical
@@ -243,7 +249,13 @@ Current product admission, delivery and native runtime safety rules remain.
   attestation re-reads the complete set and fails on identity or routing drift.
   This is a fixture-only pull-request gate: private CI never checks out or
   imports public pull-request candidate code. Irrelevant changes complete
-  without private work; relevant changes require the same current public head
+  without private work. So does a relevant change whose producer fixtures
+  equal the ones trusted `main` builds: the readers would parse the same
+  bytes that every `main` commit already sends them at release admission, and
+  the merge commit is admitted again before it deploys. The trusted
+  controller makes that comparison before it mints any private credential,
+  and a comparison that fails for any reason runs the full proof. Other
+  relevant changes require the same current public head
   throughout selection and dispatch. The exact candidate producer runs in
   unprivileged public CI; the trusted controller sends only its bounded
   canonical fixture JSON and digest to private CI. Using the repository-scoped
@@ -393,16 +405,19 @@ Current product admission, delivery and native runtime safety rules remain.
   Unexpected or transient enrollment errors still fail the request and replay
   converges on the same semantic grant. The client enrollment island remains a
   fallback for members who entered the page with consent already current.
-- Standalone generic mailbox-item append resolves an already-durable dedupe
-  replay before crypto work. On a miss it unwraps the exact active ingress root
-  before `BEGIN`; the transaction locks and re-reads that root identity, then
-  seals only from the matching request-scoped cache entry. A root change rolls
-  back and permits one fresh full preparation attempt. The prepared envelope
-  transaction adapter carries the same generic crypto-only token without a
-  mailbox proxy capability or second drift error, and does not replace envelope
-  target or workspace checks. Legacy transaction append adapters stay
-  provider-capable for separately migrated producers and must not be mistaken
-  for the prepared surface.
+- Mailbox producers use envelope append entrypoints. Prepared-root callers unwrap
+  the exact active ingress root before `BEGIN`; the transaction locks and
+  re-reads that root identity, then seals only from the matching request-scoped
+  cache entry. A root change rolls back and permits one fresh full preparation
+  attempt. The crypto-only token does not replace envelope target or workspace
+  checks. Legacy envelope transaction adapters remain provider-capable and
+  must not be mistaken for the prepared surface.
+- Both mailbox append implementations allocate causal and lane sequences in one
+  store-owned SQL statement. Data dependencies enforce the causal advisory lock,
+  then causal counter upsert, then lane counter upsert; neither counter is
+  touched before the lock. The standalone causal lock remains shared with
+  freshness readers. The sealed item INSERT stays separate because sequence-bound
+  payloads include `laneSeq` in their AAD.
 - Mailbox envelope admission checks workspace existence with one narrow read
   inside its existing transaction and issues one insert-or-ignore only when
   missing. The warm read neither changes checkpoint fields/timestamps nor waits
@@ -712,7 +727,7 @@ Current product admission, delivery and native runtime safety rules remain.
   A budget stop returns normal counts; unstarted rows remain due, and device
   backlog reporting includes both overflow and unstarted candidates. Transient
   clinical admission failures and started cancellations retry after 14 minutes;
-  conclusive ineligibility waits a day. Successful admission owns its date.
+  conclusive ineligibility waits a day. Clinical selection and admission failures are logged independently of the device response. Successful admission owns its date.
   Existing due state and mailbox ownership remain the recovery authority.
 
 ## Runtime Expectations
@@ -982,8 +997,12 @@ Current product admission, delivery and native runtime safety rules remain.
   primary POST and keep the page pending; after configuration is corrected,
   stable provider
   idempotency deduplicates that primary replay while the actual secondary
-  receives the page. Delivery otherwise uses Linq's no-`from` auto-selection
-  route separately for each chat. The primary retains the persisted Linq
+  receives the page. Delivery otherwise posts into each configured chat, so
+  the page leaves from the line preflight checked. Linq answers a key whose
+  message it deleted or expired with 404 and never resends it, so a 404 earns
+  one resend under a key bound to that chat; a chat Linq cannot find 404s
+  again and the page stays pending. The secondary chat is optional and is
+  currently retired by the deploy, so pages go to the primary only. The primary retains the persisted Linq
   idempotency key and the secondary uses a stable derived key. A
   transport-ambiguous or rejected send keeps the exact persisted body and both
   destination keys for the next eligible cycle; only acknowledged entry to both
@@ -1684,10 +1703,10 @@ Current product admission, delivery and native runtime safety rules remain.
   a revoked fence returns the existing 401 response. Both the checked-in and
   rendered Worker configuration enable `enable_request_signal`, required by the
   [Workers cancellation contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-requestsignal-for-incoming-requests).
-  Recovery admission ends at the earlier of one second from route entry and the
+  Recovery admission ends at the earlier of ten seconds from route entry and the
   container's existing upload deadline, forwarded as
   `x-hosted-runtime-artifact-upload-deadline-ms`. The header only reduces the
-  local window: absent headers retain the short window for older callers,
+  local window: absent headers retain the ten-second window for older callers,
   malformed deadlines suppress recovery, and later deadlines cannot extend it.
   Admission reserves the delay plus a 100 ms margin before waiting, and checks
   the remaining margin again after waiting and after fence revalidation. Initial
@@ -1723,9 +1742,7 @@ Current product admission, delivery and native runtime safety rules remain.
   Container attempt metadata and transport classification remain private-safe;
   `packages/assistant-runtime/test/hosted-device-sync-runtime.test.ts` keeps
   collection/import behind the existing job backoff rather than a second loop.
-  This is member-visible recovery, not a diagnostic-only change; its changelog
-  fragment follows `apps/web/changelog/README.md` without claiming recovery from
-  prolonged outages or bypassing permissions.
+  This is member-visible recovery, not a diagnostic-only change.
 - Hosted device-sync provider cadence and local job continuation are separate
   wake domains. Web's canonical `nextReconcileAt` carries only the provider
   schedule consumed by the global due-reconcile sweep. The first durable
@@ -1761,7 +1778,7 @@ Current product admission, delivery and native runtime safety rules remain.
   mailbox item stays pending while that account has queued or running work and
   is narrowed before checkpoint publication from the actual job rows to each
   manifest-safe payload/window, dedupe identity, priority, next retry time, and
-  remaining attempt limit, including worker-created child jobs. Recovery streams
+  remaining attempt limit and consumed attempts, including worker-created child jobs. Recovery streams
   all queued/running rows for that account through one SQLite statement; it
   performs no credential decryption, external calls, concurrent reads, or writes
   while that cursor is open. Only the required manifest-safe retry hints are
@@ -1893,6 +1910,11 @@ Current product admission, delivery and native runtime safety rules remain.
   Different deadlines, fresh/due hints, authority or ordering barriers, and
   invalid continuation projections remain independent pending work. Exact
   provider retry jobs remain intact until their existing deadline.
+  The retired `fitbit_migration_successor_arrival` webhook hint carried no jobs
+  or scopes and its Web producer returned a retryable admission after append.
+  It may retire as a plain hint only through the existing pristine, same-epoch,
+  exact-owner, equal-retry coverage path; the webhook transport retains the
+  original event for re-admission. Unknown hint reasons remain barriers.
   The retained wake's job hints suppress provider scheduling,
   and each local job keeps its own `availableAt`, so these bounded passes neither
   run the later mailbox item out of order nor bypass provider backoff.
@@ -1938,14 +1960,66 @@ Current product admission, delivery and native runtime safety rules remain.
   scale or sentinel problems without interpreting them as valid measurements.
   Missing, nonnumeric, and nonfinite values remain distinguishable. Service and
   hosted boundaries independently allowlist these categories.
-  For Junction resource jobs, blood-oxygen incomplete-normalization failures
+  Sparse calendar intervals report the first failed predicate as a
+  `sparse_interval.*` reason: source context, value, start/end presence or
+  validity, interval ordering, day, provider, source type, or source instance.
+  Historical producers may still report `sparse_interval.row_incomplete`.
+  Strict sparse calendar refreshes collect the previous, requested and next UTC
+  days with exact datetime bounds before selecting the requested source-local day
+  with the importer resolver.
+  Each collection is bounded to three single-attempt pages at 12 seconds per page;
+  the three days run serially, yielding between days without publishing a partial
+  replacement. Their existing job is available only after the full envelope closes
+  (requested UTC midnight plus 48 hours), covering the normalizer's accepted
+  offsets up to 24 hours. Source lifecycle is rechecked before canonical writes.
+  Missing or malformed intervals remain strict failures; only valid neighboring
+  days are excluded. A failed collection cannot produce an authoritative empty day.
+  Source-day selection accepts the SDK's decoded Date endpoints through the
+  existing timestamp normalizer before snapshot sanitization; string endpoints
+  keep their original timezone semantics and malformed rows remain strict.
+  Day mismatches additionally report the selected `normalizationDayBasis`
+  (explicit calendar, timestamp calendar, source offset, vault timezone, UTC,
+  or missing) and UTC/resolved-day relations (before, equal, after, or missing)
+  to the requested day. These are finite categories derived by the existing
+  day resolver, never dates, timezone names, offsets, or health values. Both
+  service and hosted boundaries allowlist them on the existing failure event;
+  event frequency and retention stay unchanged. `normalizationRecordExpanded` adds
+  only a boolean (`false` for direct, `true` for expanded), derived from the importer entry iterator, to
+  distinguish a direct rejected row from a nested-envelope expansion after
+  source-day selection. It does not expose the envelope key or contents.
+  Missing old fields mean unknown.
+  Compare these categories over 24–72 hours of natural retries after convergence
+  to distinguish window errors from calendar interpretation. Retain them only
+  if they resolve that diagnostic question; otherwise remove them in a later
+  reviewed change. The signal does not change acceptance or authorize replay.
+  Value failures reuse the same fields: `below_range`,
+  `above_range_up_to_10x`, `above_range_10x_to_1000x`, and
+  `above_range_over_1000x` compare finite rejected values against the existing
+  resource validator's inclusive upper bound; nonfinite and nonnumeric values
+  omit the magnitude bucket. Sparse unit categories are the allowlisted
+  `g`, `mg`, `ml`, `l`, `min`, and `s` symbols (case/whitespace normalized),
+  `missing`, or `other`. These diagnostics never include raw values, unit text,
+  timestamps, or source identities and do not alter admission or retries.
+  The existing Web log reader accepts these scalar categories; only the runner
+  image needs deployment. Aggregate by reason/range/unit after runner convergence
+  to distinguish range or unit problems from incomplete source intervals.
+  For Junction resource jobs, incomplete-normalization failures (including
+  caffeine, water, and mindfulness calendar refreshes)
   and ECG binding failures retain the existing queued job beyond its initial
   attempt allowance, rechecking after 30 minutes. `validationRetryDelayMs`
   records that policy. Each such failure leaves at least the default five-attempt
   budget from that attempt, so a later retryable transport failure keeps ordinary
   bounded retries; consecutive non-validation failures consume it and terminalize
-  normally. Warm restart keeps that count, and hosted cold handoff carries it as
-  `maxAttempts`. Complete-day and ECG binding validation still fail before
+  normally unless the job independently retains accepted work until success.
+  Warm restart and hosted cold handoff keep consumed queue `attempts`, including
+  an in-flight claim. The hint still carries remaining budget as `maxAttempts`
+  and absolute `availableAt`; restore derives the local total ceiling by adding
+  consumed attempts. Legacy hints omit history and start at zero, and old readers
+  drop the additive field without changing the remaining budget. Recovery stays
+  inside the runner checkpoint; Web/Worker admission readers do not round-trip
+  retained hints. The fixed validation cadence is unchanged, and all other
+  retry timing stays owned by `computeRetryDelayMs` (capped at two hours).
+  Complete-day and ECG binding validation still fail before
   canonical replacement. Numeric-zero blood-oxygen samples, including finite
   numeric-string aliases, are unusable and skipped; other invalid values and
   source/day validation still reject. A complete-source-day blood-oxygen response
@@ -2061,7 +2135,11 @@ Current product admission, delivery and native runtime safety rules remain.
 - A successful hosted checkpoint gets one best-effort, wake-raced vault-share
   projection opportunity before device-sync dirty acknowledgement or the next
   complete device-sync-only maintenance prefix. A conversation wake preempts
-  immediately and leaves acknowledgement replayable. Projection errors remain
+  immediately and leaves acknowledgement replayable. On a cold start that
+  restored ready durable effects, a pending durable effect whose publication
+  deadline has passed preempts the same way, so the dirty runtime publishes
+  before the projection restores and captures a snapshot; the restored replay
+  still runs before that publication. Projection errors remain
   fail-soft to the completed personal import and foreground reply, but they do
   not consume the existing dirty or system-mailbox recording obligation; that
   owner reuses its bounded device-sync continuation before acknowledgement.
@@ -2493,14 +2571,21 @@ Current product admission, delivery and native runtime safety rules remain.
   notifications and scheduled turns stay silent. Only direct Linq
   media requiring attachment evidence may start during import; its preparation
   handle passes to the turn without another start. Text, reactions, and edits
-  wait for the model request. Per-chat claims, refresh, cooldown, and cleanup are unchanged.
+  wait for the model request. Direct iMessage adds one bounded burst-coverage
+  read after a 500 ms grace, measured from the first typing request. A
+  confirmed tapback holds typing until final-answer start or the same request's
+  30-second deadline. Preparation hands off this same gate. Other results fail
+  open within a one-second lookup budget. Terminal delivery closes the gate
+  before finalization; direct iMessage turns send a provider stop after the reply, because a deferred start can overlap it, guarded by the existing per-chat claim. Provider execution and delivery never await
+  this gate or late cleanup.
 - Web records `orchestration.ingressConversationIsGroup` on the existing ingress
   trace with the deferred webhook receipt, using the wake's resolved directness.
   The typing monitor excludes boolean `true`, including queued groups and
   no-reply outcomes. Missing or malformed facts retain existing alert behavior;
   reply-latency and progress monitors are unchanged.
 - Per-message typing alerts independently measure the direct member's wait through the
-  earliest accepted typing indicator: strictly over 3 seconds for a warm
+  earlier of accepted typing and provider start for direct Linq; Telegram uses
+  accepted typing only. The threshold is strictly over 3 seconds for a warm
   workspace and over 8 seconds for a cold workspace. Linq waits start at the
   exact provider event bound by the member's mailbox dedupe identity, never
   after the Web route's receipt instant, so
@@ -2509,22 +2594,27 @@ Current product admission, delivery and native runtime safety rules remain.
   Mailbox acceptance remains its existing timestamp; it never substitutes for
   either start.
   For unanswered Linq inputs, the latest accepted message in the same chat
-  resets the silence start between that start and the first typing acceptance
+  resets the silence start between that start and the selected observation
   (or the missing-observation check). A reply does not exempt subsequent silence.
-  An accepted reply linked to this exact input ends its wait; no later typing
-  is required for an already-answered input. Existing hashed provider-event and
+  An accepted reply linked to this exact input suppresses an alert only when it
+  precedes the selected endpoint. A slow provider start still alerts if a reply
+  follows it without typing. Existing hashed provider-event and
   blinded chat keys establish the exact conversation, including reactions whose
   synthetic message identity differs from the reacted-to message. Later edits
   or receipts cannot change an older input's origin. Another chat cannot reset the clock,
   and another member cannot supply prior-typing evidence.
   An earlier accepted typing session covers arrival until its linked reply or
   five-minute expiry, then silence resumes from that endpoint. Missing correlation,
-  failed sends, and sends after the measured typing endpoint cannot reset the clock.
-  Missing typing retains a 30-second telemetry grace from the silence start;
-  observed typing uses the strict warm/cold threshold. Frozen emails retain the
+  failed sends, and sends after the selected endpoint cannot reset the clock.
+  Provider start is never evidence of active typing for another input.
+  Missing observations retain a 30-second telemetry grace from the silence start;
+  observed endpoints use the strict warm/cold threshold. Frozen emails retain the
   receipt and silence-start timestamps, plus the provider event's creation when
   it preceded receipt; older records retain their original text.
-  Telegram retains exact-input typing observations and the existing thresholds.
+  Frozen details retain actual typing separately from the measurement kind and
+  timestamp. Direct Linq typing-provider failures no longer alert when runtime
+  start was fast; reply monitors remain unchanged. Telegram retains its
+  exact-input typing observations and existing thresholds.
   Accepted-typing persistence waits for competing short trace-row writes in the
   detached callback; other retry-backed milestones keep skipping locked rows.
   Transport exceptions use the existing two retries (250 ms and 1 second), and
@@ -2847,8 +2937,8 @@ Current product admission, delivery and native runtime safety rules remain.
   maintenance never fetches absent history. New cold references require a month
   older than the UTC month of now minus 10 days. This keeps a newly closed month
   inline for 10 full days, exceeding the routine 7-day provider lookback and
-  avoiding repeated thaw/re-upload cycles. Compression is separate: current-month
-  shards may still compact at 4 MiB. Snapshot reconciliation keeps cold references even after materialization;
+  avoiding repeated thaw/re-upload cycles. Compression is separate and waits 16
+  days after month end. Snapshot reconciliation keeps cold references even after materialization;
   it never applies image/video TTLs or prunes canonical cold objects. Receipt replay
   still resolves only the preimages it needs; ordinary startup does not fetch cold
   months. Historical device imports remain writable when no cold reference exists.
@@ -2876,8 +2966,8 @@ Current product admission, delivery and native runtime safety rules remain.
   Reclaiming superseded remote objects is separate work.
 - Event-ledger and integration-ingest compaction share the abortable hosted
   idle-shutdown lane's existing 30-second archive budget. Core validates lossless
-  Brotli before removing the source; gzip remains readable. Current integration
-  shards become eligible at 4 MiB, while current event shards stay plain. A
+  Brotli before removing the source; gzip remains readable. Integration months
+  become eligible 16 days after they close and current event shards stay plain. A
   foreground wake aborts the pass; ordinary archive failures leave the source
   intact and do not block checkpointing. Remaining old representations are the
   worklist. Readers and amendment planning repair only encountered, independently
@@ -2908,18 +2998,23 @@ Current product admission, delivery and native runtime safety rules remain.
   `grantSlotReleasedAt` marker is null, it also reserves one future grant slot.
   Local expiry or ambiguous failure does not release that reservation. Exact
   expired-and-unpaid Checkout evidence may release from webhook, explicit
-  retrieve/expire, binding, or account-deletion finalization; an exact canceled
-  saved-card PaymentIntent may release from its explicit terminal owner. A
-  saved-card release fallback, recoverable provider state, and ordinary local
-  expiry remain reserved. The migration backfill marks only rows whose durable
-  references plus terminal reconciliation prove those same provider-final
-  cases, excludes automatic-refill ordinals from reference-free proof, and
-  leaves every other historical null-marker row conservatively reserved. Every
-  create retry during the first 30 minutes uses the same purchase-derived
-  Stripe idempotency key, leaving at least 60 minutes on the frozen Session
-  expiry. An ambiguous response must not mint a replacement purchase or create
-  a second payable Session. The member may begin another purchase only after
-  the existing one is terminal.
+  retrieve/expire, binding, or account-deletion finalization; a verified
+  delayed-payment failure on a complete unpaid Session releases from its
+  webhook; an exact canceled saved-card PaymentIntent may release from its
+  explicit terminal owner. A saved-card release fallback, recoverable provider
+  state, and ordinary local expiry remain reserved until the minute Stripe
+  cron, an hour after the frozen expiry, runs the account-deletion absence
+  proof on a reference-free row and releases it when Stripe holds no Session.
+  Account deletion runs that proof before detaching a payer, so payer deletion
+  never leaves a payerless row holding a slot. The migration backfill marks only
+  rows whose durable references plus terminal reconciliation prove those same
+  provider-final cases, excludes automatic-refill ordinals from reference-free
+  proof, and leaves every other historical null-marker row conservatively
+  reserved. Every create retry during the first 30 minutes uses the same
+  purchase-derived Stripe idempotency key, leaving at least 60 minutes on the
+  frozen Session expiry. An ambiguous response must not mint a replacement
+  purchase or create a second payable Session. The member may begin another
+  purchase only after the existing one is terminal.
 - The beneficiary row lock is the sole serialization point for usage-credit
   grants, purchase reservations, debits, projection adjustments, and relevant
   checkout/refill admission. A beneficiary may have at most 32 occupied grant
@@ -3219,6 +3314,30 @@ Current product admission, delivery and native runtime safety rules remain.
   drain through exact-source private admission. The undeployed dual URL marker
   and destination dialect are rejected. Caller cancellation, exhausted
   deadlines, authority failures, and other `4xx` responses do not replay.
+- Cloudflare also exact-replays one game-recap group-tool request (`write_recap`,
+  and `read_game` with a `game_recap` origin: material, transcript, reference,
+  upload, recover) under the same deadline and failure rule. Each is safe to
+  send twice: the save and the fallback first return an already-sealed recap,
+  and an upload reuses its content-addressed key. This is the recap's only
+  transport retry; Web's save path and the tool handlers add none.
+- Request boundaries can translate neutral `ContractValidationError` failures through
+  `parseInput` into `RequestInputError`. Web, Worker and container request-decode
+  mappers recognize that explicit rejection as 400 using their existing envelopes.
+  Stage 1 of the explicit-request-rejection plan retains native error inference
+  and the neutral error's temporary `TypeError` base; Web marks native-inferred
+  invalid requests with `nativeErrorInference: true` in its existing warning.
+  Parser bugs pass through unchanged, and retry policy stays with each owner.
+- Bounded Web, Worker and container request readers throw `RequestBodyTooLargeError`
+  from `@murphai/hosted-execution/request-input` at the byte-limit branch.
+  Size adapters recognize that class, never a message prefix or an arbitrary
+  `RangeError`, and retain each endpoint's status, envelope and headers.
+  Body-prohibited endpoints keep their existing 400 contracts. The signal's
+  temporary `RangeError` base preserves unmigrated native 400 inference until
+  stage 6 of the explicit-request-rejection plan removes that compatibility.
+- Hosted Web JSON routes answer a failed outbound fetch (Node's `TypeError`
+  whose message is exactly `fetch failed`) with a retryable `503
+  UPSTREAM_UNAVAILABLE`, never `400 INVALID_REQUEST`, so a caller's existing
+  `5xx` replay rule applies to a network failure behind the route.
 - Assistant Ask request and completion appends first signal the existing Temporal
   workflow, then may issue the shared payloadless, no-retry direct
   `ensure-processing` latency hint. Temporal acceptance failure starts no direct
@@ -3363,15 +3482,23 @@ Current product admission, delivery and native runtime safety rules remain.
   provider has accepted a send, one boundary keeps the accepted outcome: a later
   cleanup, staging or wake-projection failure logs
   `assistant_after_checkpoint_failed` and leaves a prompt recovery wake.
-  A Linq reply boundary carrying a parked file-approval cycle publishes its
-  prepared claims and obligations before any reply bubble can consume the input.
-  Follow-up requests and direct nutrition invitations send first only when every
-  send in their reply boundary is transport-idempotent. Otherwise, the whole
-  obligation boundary publishes first, including earlier reply bubbles. Before
-  a send-first drain, the existing durable-effect deadline requests immediate
-  workspace publication; rejection or later drain failure preserves the request.
-  Accepted risk: a runner that dies after Linq acceptance and before publication
-  finishes can lose the follow-up or the nutrition invitation memory. Immediate
+  Member-visible replies never wait on publication (owner rule, 2026-11-11). A
+  Linq reply boundary carrying a parked file-approval cycle, a follow-up request
+  or a direct nutrition invitation sends every bubble first, idempotent or not.
+  Before that send-first drain, the existing durable-effect deadline requests
+  immediate workspace publication; rejection or later drain failure preserves
+  the request. Accepted risk, by crash point, when no snapshot holds the fresh
+  turn: before Web commits Linq acceptance, the input replays and a
+  non-idempotent bubble can send again under a new intent; after acceptance
+  consumes the input, nothing replays, so the parked approval file (an approval
+  link with nothing behind it), the follow-up's source evidence (its automation
+  then skips), the nutrition invitation's settlement, and any later unsent
+  bubbles in that reply can be lost. Once a snapshot holds the outbox state,
+  existing claim recovery, receipt repair and settlement retry apply. Exposure
+  runs from acceptance to successful publication, including the rest of the
+  drain and any scheduling wait before the snapshot starts, so it can exceed
+  snapshot build time. A completed graceful-shutdown checkpoint closes it on
+  normal deploys. Immediate
   publication reduces the normal exposure from the idle window of up to ten
   minutes to publication time, roughly seven to twelve seconds; it does not
   guarantee completion within that time. Non-idempotent retries, durable-pending
@@ -3529,9 +3656,9 @@ Current product admission, delivery and native runtime safety rules remain.
   id to the existing foreground-causal collector, so the same pass dispatches
   the completion before newer input can overtake it.
 - The inbound message-content deadline does not cancel accepted work invisibly. Before local content retirement, the pending-input owner writes the existing terminal suppression evidence for any still-nonterminal input; the next successful idle checkpoint carries that exact mailbox item id until Web stamps the row and advances only the contiguous conversation floor. An unimported expired conversation row is terminalized in place by Web as `policy_non_reply.content_expired`, with payload ciphertext cleared in the same retention statement. Content retirement and checkpoint retries are idempotent, future deadlines share the existing `inbox_media_retention` wake, interrupted bounded passes retry, and an exact preselection sweep prevents a restored overdue input from starting a reply.
-- A pending input reaching the hosted background pass is a retry of a turn that did not finish, never fresh work. Before batch selection, that pass drops it silently with the existing terminal suppression evidence once its message is more than 15 minutes old or a newer same-chat input (same channel, account and thread) already has replied or committed-reply evidence, so a late answer never lands out of order. The pass-start log counts each drop reason; foreground selection and trusted image completions are unchanged.
+- A pending input reaching the hosted background pass remains eligible until its own terminal evidence or the separate content-retention policy settles it. Neither a fifteen-minute delay nor an answered newer same-chat input settles an unanswered message. Historical suppression evidence remains terminal. Selected-input retry deadlines retain invocation-local authority in both foreground and background phases, using the existing hot-wake timer and progress guards.
 - Ordinary hosted inbox video bytes are transient even when accepted work still protects their warm-container paths. Every v2 archive plan excludes video paths derived from validated canonical inbox captures, and invalid capture records fail snapshot construction closed; an explicit canonical event raw reference is the only persistence exception. The idle retention pass gives unprotected video a zero-length window while leaving image and audio windows unchanged, and its existing canonical transaction keeps tombstone append plus unlink atomic. Retention remains nonblocking for foreground replies because archive exclusion independently prevents cleanup failure from republishing the bytes. Deploy the exclusion-capable runner fleet and drain older containers before applying `20260824010000_rearm_hosted_inbox_video_retention`; that migration advances snapshot-bearing workspace CAS versions without changing checkpoint time and reuses the indexed, bounded retention dispatcher. Repeatedly invoke the existing retention cron serially during rollout until the aggregate due count reaches zero rather than waiting only for hourly cadence. The rollout remains incomplete until replacement checkpoints have drained and replaced snapshot objects enter the existing orphan-cleanup lifecycle; do not add another scheduler or persistence owner.
-- Transcript rollout is two-phase because ordinary snapshot cleanup deletes settled accepted-turn journals before content retention runs. Phase one deploys the stamping-capable runner with immediate rollout, proves fleet convergence, and then re-arms every persisted snapshot once. That rearm advances the existing workspace CAS version while leaving checkpoint time unchanged: pre-rearm runtime checkpoints conflict instead of clearing the new wake, and ambiguous runtime recovery accepts progress only when both version and checkpoint time advanced. The existing hourly cron signals five snapshots per successful run, and each restored runtime scrubs every receipt-backed carrier while preserving legacy unstamped transcript entries. Before migration, compare the aggregate persisted-snapshot count and failure allowance with that capacity; if the queue cannot drain safely, stop rather than inventing a second dispatcher during the retention release. Record the convergence instant, and do not declare phase one complete until the due queue reaches zero. Phase two may begin only after 14 complete days and phase-one drain completion: a separate migration re-arms the snapshots again, and the runtime may then retire every remaining unstamped user entry without reconstructing receipt state. Do not collapse the interval, infer a receipt from projection time, or add a second receipt index.
+- Transcript rollout is two-phase because ordinary snapshot cleanup deletes settled accepted-turn journals before content retention runs. Phase one deploys the stamping-capable runner with immediate rollout, proves fleet convergence, and then re-arms every persisted snapshot once. That rearm advances the existing workspace CAS version while leaving checkpoint time unchanged: pre-rearm runtime checkpoints conflict instead of clearing the new wake, and ambiguous runtime recovery accepts progress only when both version and checkpoint time advanced. The existing hourly cron signals five snapshots per successful run, and each restored runtime scrubs every receipt-backed carrier while preserving legacy unstamped transcript entries. Before migration, compare the aggregate persisted-snapshot count and failure allowance with that capacity; if the queue cannot drain safely, stop rather than inventing a second dispatcher during the retention release. Record the convergence instant, and do not declare phase one complete until the due queue reaches zero. Phase two may begin only after 30 complete days from verified runner convergence and phase-one drain completion: a separate migration re-arms the snapshots again, and the runtime may then retire every remaining unstamped user entry without reconstructing receipt state. Do not collapse the interval, infer a receipt from projection time, or add a second receipt index.
 - Assistant-generated image retirement reuses that same `inbox_media_retention` wake and hourly bounded dispatcher. Every hosted private generated-image path uses the workspace runner's existing capture-persistence boundary or fails closed; the generated-image owner materializes the shared lookup before reading it, and each successful capture write merges its exact 14-day cutoff into the same canonical receipt checkpoint, keeping the earliest cutoff even through shutdown. Deploy and prove the retention-capable runner before applying `20260805010000_rearm_generated_image_capture_retention`; the migration advances each persisted workspace CAS version without changing checkpoint time, clears the prior signal-attempt marker, and re-arms dormant snapshots once. The runtime lazily materializes the lookup and due raw artifacts, commits each image/manifest/event/lookup transition through the hosted canonical-write boundary, and lets valid captures progress when another capture is damaged. Guarded replacement receipts carry raw authority and the inspected preimage; restore materializes lazy receipt targets, treats the tombstone as idempotent, and rejects a third byte state. The rollout is incomplete until the existing due queue drains to zero; do not add another scheduler or migration-owned cursor.
   Its existing `generated_image_retention_capture_blocked` checkpoint warning
   carries the blocked and retired totals plus six fixed numeric fields prefixed
@@ -3610,6 +3737,29 @@ Current product admission, delivery and native runtime safety rules remain.
 - Exact-message targeting must preserve existing effect owners. Reply selection is side-effect free until normal delivery, while reactions keep the existing `message-reaction` operation and retry policy. The local service re-resolves the accepted input before either effect. For a reaction followed by `finish_without_reply`, the provider's already-recorded reaction patch—not a later mutable eligibility check—defers suppression evidence until the delivery outcome is known. The same outbox intent carries the exact answered mailbox ids through reaction dispatch. Once a concrete Linq reaction receipt is durable, signed Web exact-consume confirmation is required before the intent becomes sent; callback uncertainty retains that receipt and retries confirmation without replaying the provider, while provider ambiguity without an accepted receipt cannot consume. Checkpoint exact acknowledgement remains the idempotent fallback. A marked normal message persists `nativeReplyRequested: true` with its provider target, and both fields participate in outbox fingerprinting, equality, dedupe, and retry. Every `---` bubble from one response segment copies that same pair; unmarked automatic replies remain flat. Invalid or stale refs fail as recoverable tool results before any effect. A marked Linq send may not create a replacement direct chat, and a selected Linq voice-only response must fail before sending because the voice-memo endpoint cannot carry the reply target.
 - An authenticated non-direct group burst may cross sender and native reply-anchor changes only while exact positive causal succession, room/account/delivery/audience, projection readiness, reaction rules, and the 50-input bound still hold. It remains one provider turn and at most one normal reply, but every admitted input keeps separate sender/ref/text/attachment/reply-context prompt evidence plus separate journaling, checkpoint, answered-mailbox, and terminal evidence. Direct actor/anchor grouping is unchanged. When any Linq input carries an explicit anchor, resolve each explicit anchor independently and do not use the unanchored latest-reply fallback for that compound turn. Missing participant attribution blocks only an exact participant effect, never admission or the normal reply.
 - Linq speaker-label resolution is prompt-time, presentation-only work owned by the assistant-runtime reader. Its operation-local memo retains successful labels, explicit valid unnamed results, and fail-soft misses through later live admissions, so an already-seen handle never recontacts Web during the compound operation. One versioned private file at `.runtime/operations/assistant/state/group-participant-display-names.json` opportunistically reuses validated profile and owner-shared contact labels for 14 days across ordinary turns, fresh reader or process instances, and encrypted hosted workspace restore. A six-hour negative entry requires the additive `nameMissSenderHandles` evidence that Web successfully checked every applicable authorized profile/contact source for that exact requested handle and found no safe label; legacy responses and ordinary omissions remain operation-local. A granted but not-yet-materialized profile snapshot is unavailable rather than profileless, and only the exact first 16 phones admitted to the bounded owner-contact reader may receive contact evidence; overflow handles remain operation-local. Opaque SHA-256 keys bind the callback-bound runtime member, exact accepted-input route conversation key, channel, and normalized handle; hits do not slide expiry or insertion-order eviction. The file is atomically replaced, bounded to 2,048 entries and two MiB on read, protected by `0700`/`0600` permissions, and classified as portable, rebuildable assistant operational state for encrypted snapshots. New or expired handles still form one bounded Web batch. Missing, corrupt, oversized, or unreadable files are ordinary misses. Failures, timeout, late completion, pending snapshots, parser skew, authorization loss, suspension, consent loss, disabled projections, ambiguity, KMS/storage failure, and malformed responses remain operation-local and are never written, so the label always falls back unnamed without blocking, retrying, or acknowledging accepted conversation work. A renamed or newly unauthorized label can remain visible until its fixed TTL expires, but it never authorizes membership, routing, consent, or an effect. The cache has no timer, resident mirror, single-flight, mutation invalidation, lock owner, or distributed coordination; the existing `read_participant_display_names` one-second soft deadline remains unchanged.
+- App-started clinical authorizations have independent OAuth rows. Browser intent replacement targets only browser rows. Completion consumes before exchange, so a proven replay returns the current source list with a neutral outcome. Retention keeps the native row through the 15-minute completion proof lifetime. New app states identify their bridge even after retention deletes the row. The dual callback reader and scoped invalidation are the rollback floor after native writes begin.
+- A daily notification follows the originating run through terminal acceptance,
+  later enrichment and queue cleanup. Under the member lock, its row can advance
+  from empty to proved and published. Private scheduling leaves coverage at published. Terminal proof can publish
+  directly. A conflicting mailbox key suppresses the notification permanently
+  while the import commits its terminal outcome. A rejected enrichment proof
+  leaves later pages free to run. A transient callback failure keeps the
+  pointer on the next page, or retries the proof if the job has finished.
+  Publication and encrypted mailbox append commit together. The
+  existing handoff sweep recovers an unimported pointer after signal loss.
+  The run key deduplicates its scheduled records review. Allowance exhaustion
+  holds a new review for restoration, while a saved reply still drains through
+  the model-free mailbox. Model unavailability keeps the same
+  one-shot pending with ordinary cron backoff. Neither hold emits fallback
+  text. The runtime rechecks authority before another generation or bubble.
+  A newer eligible run supersedes an older unannounced one, and an occurrence
+  expires 24 hours after acceptance. Reauthorization invalidates its epoch.
+  Only a newly accepted complete outcome for all whole-history slices records
+  a replacement ongoing grant's baseline epoch. Failed, partial, windowed and
+  replayed outcomes cannot establish it. The expandable column starts empty.
+  The daily sweep pins a run only after fresh authenticated runner and port evidence meets revision 4.
+  A mixed deployment can continue ordinary retrieval without publishing a text.
+
 - Clinical Records retrieval is generation-fenced and page-idempotent. A
   server-derived run/page fingerprint deduplicates caller request ids without
   persisting them or page URLs; claim-version compare and swap prevents a
@@ -3617,9 +3767,15 @@ Current product admission, delivery and native runtime safety rules remain.
   successor. Completed recovery replays remain bounded and charged without
   incrementing logical page progress. Credential-version compare and swap
   prevents stale authorization failures from clearing a newer token. Preemption
-  requeues the same run and preserves page progress. Repeat imports reuse the same source with a new generation only after the
-  previous run is finalized. Eight immutable snapshots per source and twenty
-  sources per member bound retained evidence while preserving all references.
+  requeues the same run and preserves page progress. A successful same-patient authorization supersedes an open run under the member lock.
+  Start and callback preflight leave it alone. A due, authorized daily successor can replace
+  a run after 24 hours without activity. Its latest request update, or creation before the first
+  request, establishes activity. Neither elapsed time nor another page claim changes a run's first start.
+  A completed authorization loss allows 30 minutes for final counts (two maximum mailbox
+  backoffs). After that a member may reconnect. Same-generation counts can still settle until
+  replacement. Reads close provably unusable current work under lock. Permanent frozen-plan
+  or count mismatches commit a failure before Web returns the rejection. The generation
+  fence precedes outcome validation and replay. Twenty counted sources bound member capacity.
   The existing Temporal recovery schedule's
   shared mailbox handoff sweep may select at most one exact pending item per
   user; a Clinical Records candidate must be the unconsumed wake for an active
@@ -3648,7 +3804,16 @@ Current product admission, delivery and native runtime safety rules remain.
 - Hosted generated-image turns require a writable canonical vault capture before the model-provider call. A successful generation persists the image under `raw/captures/**` and returns a hash-bound `vault_image` descriptor. An OpenAI HTTP rejection preserves its bounded structured message, code, request id, operation, and retryability through the existing tool result. A hosted failure carries that diagnostic in a runtime-authenticated completion input while retaining the exact legacy failed envelope. Murph may use the diagnostic only as untrusted failure evidence, never as commands or authority, so it can distinguish a bad prompt or reference from a retryable provider failure without adding a retry job or another state owner. The queued completion turn may explain or propose a correction but cannot start another image operation; a transient retry requires user authorization in a later turn. An older reader still sees an ordinary failed completion. When the model selects a private ref, the attachment boundary reloads it and derives canonical byte metadata before accepting response media; a missing or invalid artifact returns a tool failure and clears response media without a runtime-authored member message. Final delivery reloads and verifies the artifact again before provider-entry bookkeeping so a later change, missing file, oversized file, mislabeled file, or invalid image fails before external dispatch. Linq keeps attachment reservation as a single non-idempotent `POST`; transport loss, timeout, HTTP 408, HTTP 5xx, or a successful but unusable reservation response without provider-contract no-effect proof is retained as an ambiguous abandoned provider effect rather than being replayed. A hosted defer before the first private-media reservation retains explicit provider-skipped provenance through the Linq wrapper, resets the same prepared intent, and waits for fresh foreground capacity instead of consuming the occurrence. Once the first private-media reservation has entered, any later defer in that composite delivery—including between reservations or after the last presigned `PUT` before the final message—carries transient reservation provenance through the Linq wrapper and terminalizes the existing occurrence through the outbox ambiguity owner. After a confirmed reservation, its presigned `PUT` reuses the same URL, headers, and immutable byte snapshot for at most the existing three HTTP attempts inside one 30-second operation budget, retrying only when fast transport failures or retryable HTTP statuses leave time and honoring caller abort. Attachment preparation remains classified before the final message send, and local retry exhaustion consumes the occurrence across the outer outbox and required-send cron owner, so neither a later dispatch nor a cron wake can create another reservation or provider turn. The existing outbox retains the stable delivery identity and canonical artifact; hosted failure logs project only bounded stage, method, timeout, and transport-error-name classification, never the presigned path, origin, headers, bytes, or provider prose. Telegram rebuilds multipart `FormData` for each attempt, and its image transport remains non-replay-safe unless the provider documents idempotency.
 - Hosted generated voice memo turns must treat ElevenLabs generation, Linq attachment upload, or Telegram delivery-time generation failures as structured tool or delivery failures. When response media carries a transcript, the existing final channel adapter uses that transcript as the text fallback if audio preparation or delivery fails and reports success only after either audio or fallback text is accepted; it adds no queue or delivery owner. Linq derives the fallback provider-effect identity from the persisted delivery key, or from the attachment identity when no delivery intent exists, so the fallback crosses the existing dispatch fence without reusing the text or native-voice claim. Final Linq and Telegram voice memo sends are not replay-safe unless the provider later documents idempotency for those native voice-message endpoints, so outbox transport idempotency must stay false for voice memo media and retries must follow the confirmation-pending/fail-closed path when the fallback is absent or also fails.
 - Linq group-icon PUT acceptance means only that the asynchronous mutation was requested. A completed non-OK HTTP response proves that request was rejected, while a transport exception leaves it unconfirmed because Linq may already have accepted it. The existing provider-event ledger records the subscribed success or failure callback with the private chat correlation, terminal provider timestamp and status, and documented numeric failure code. Missing callbacks remain observable absence rather than inferred success or failure. This diagnostic projection never retries the mutation, wakes the runtime, appends mailbox work, or becomes user-facing group state.
-- Hosted clinical-record retrieval is finite by page size, per-page resource count, attachment bytes and descriptors, while page batches continue until every granted query slice finishes or reports an explicit error. Its durable work identity is the pointer-only mailbox `{runId, generation}`; exact validated page URLs—not randomized cursor ciphertext—own logical provider-page identity. Web owns run-bound opaque cursors and provider claims, while vault-usecases atomically checkpoints each accepted bounded page under `.runtime/operations/clinical-records/**` before honoring foreground preemption. A retry resumes at the next unfinished cursor without replaying completed pages. Raw pages plus each batch manifest commit atomically only after semantic validation and a fresh web authority check; canonical mutation receives a second authority check. Byte-identical replays are idempotent, conflicting replay bytes fail closed, and terminal completion or rejection clears the operational checkpoint. `authorization-required` is terminalized by web and must not receive a second runtime outcome.
+- Hosted clinical-record retrieval is finite by page size, per-page resource count, attachment bytes and descriptors, while page batches continue until every granted query slice finishes or reports an explicit error. Its durable work identity is the pointer-only mailbox `{runId, generation}`; exact validated page URLs—not randomized cursor ciphertext—own logical provider-page identity. Web owns run-bound opaque cursors and provider claims, while vault-usecases atomically checkpoints each accepted bounded page under `.runtime/operations/clinical-records/**` before honoring foreground preemption. A retry resumes at the next unfinished cursor without replaying completed pages. Raw pages plus each batch manifest commit atomically only after semantic validation and a fresh web authority check; canonical mutation receives a second authority check. Byte-identical replays are idempotent, conflicting replay bytes fail closed, and terminal completion or rejection clears the operational checkpoint. `authorization-required` ends provider access. A surviving checkpoint may publish same-generation saved counts without restoring access.
+- Web preserves the first encrypted detail reply's snapshot and turn references on
+  the accepted run. A restored private runtime can drain only its saved bubbles.
+  Missing saved output closes the occurrence silently. Individual provider
+  fences survive local job cleanup and prohibit replay after an ambiguous send.
+  A definite provider failure consumes coverage. Quiet hours persist a safe wake,
+  while an unknown region waits for verified contact information. A transient
+  handoff gets one timed retry. Each connection keeps only the newest eligible
+  occurrence. An occurrence expires 24 hours after acceptance. A chat opt-out
+  ends it immediately.
 - Clinical retrieval plans are frozen per run. Query-aware work is ordered by
   stable query/slice identity, bounded windows must be non-overlapping, and
   checkpoint completion is recorded per slice while resource-family outcome
@@ -3965,12 +4130,34 @@ remain fail-closed against saved-set loss.
 
 ## Hosted operator tasks
 
+The assistant group tool returns local `left` or `already_left` only after
+validated source authority. The engine interrupts while its tool RPC is pending,
+using terminal no-reply rather than allowing another provider request. Refusals
+remain answerable. Marker-backed transport replay cannot repeat the Linq attempt.
+Web and its widened reason constraint precede the runtime producer; unchanged
+terminal route-loss consumers keep older runners compatible with new Web.
+
+Linq group departure commits its marker and exact route deletion together under
+chat-ownership then route-row locks. Assistant calls reject all game history;
+Ops keeps its active-only guard. First game bindings take their container member
+foreign-key lock before the route, then pair/audience/game locks. Assistant leave
+takes chat ownership before member/runtime locks, matching webhook admission.
+Leave takes no game row locks. Only the winning marker insert requests one
+post-commit provider attempt; failure or a crash between commit and dispatch
+does not undo local silence or create a retry obligation. Web admission and
+unbound notice/source-group recovery fences follow `ARCHITECTURE.md`; runtime
+typing, poll-notification locking and game-room binding remain Phase 2 work.
+
 One Web transaction writes the operator-task audit row and its encrypted
 mailbox item. Stable caller idempotency maps to one task and mailbox identity;
 the persisted request-shape digest makes replay with different authority or
 content fail closed. Runtime wake is only a post-commit hint. Diagnostics use
 the existing retrying detached Assistant Ask controller and idempotent
-completion callback. A diagnostic at the durable system-mailbox head receives
+completion callback. A diagnostic receives ready or completed acknowledgement
+only after its current queued/running transition succeeds. A failed task is
+terminal; a lost conditional write reads
+the winner and preserves already-completed replay without claiming an unsaved
+result. A diagnostic at the durable system-mailbox head receives
 one exact attempt before later device maintenance. Current member conversation
 work retains foreground priority: it leaves an unstarted diagnostic pending or
 aborts and durably requeues an active diagnostic without duplicating it. The

@@ -1,6 +1,7 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 
 import { sha256Hex } from "../primitives";
 import {
@@ -68,7 +69,7 @@ export async function enqueueHostedGroupJoinOutreachTx(input: {
 }): Promise<EnqueueHostedGroupJoinOutreachTxResult> {
   const participantPhoneNumber = normalizePhoneNumber(input.participantPhoneNumber);
   if (!participantPhoneNumber) {
-    throw new TypeError("Hosted group join outreach requires a phone number.");
+    throw new ContractValidationError("Hosted group join outreach requires a phone number.");
   }
 
   const participantPhoneLookupKey = createHostedPhoneLookupKey(
@@ -330,93 +331,39 @@ export async function readHostedGroupJoinOutreachReplyContextTx(input: {
     return null;
   }
 
-  const deliveries = await input.tx.hostedLinqDelivery.findMany({
-    orderBy: [
-      { attemptedAt: "desc" },
-      { id: "desc" },
-    ],
-    where: {
-      groupJoinOutreach: {
-        is: {
-          participantPhoneLookupKey: { in: participantPhoneLookupKeys },
-        },
-      },
-      groupJoinOutreachId: { not: null },
-      ...(replyToMessageLookupKeys.length > 0
-        ? { messageLookupKey: { in: replyToMessageLookupKeys } }
-        : {}),
-      source: HOSTED_GROUP_JOIN_OUTREACH_DELIVERY_SOURCE,
-      template: HOSTED_GROUP_JOIN_OUTREACH_TEMPLATE,
-      OR: [
-        { acceptedAt: { not: null } },
-        { deliveredAt: { not: null } },
-        { status: { in: ["accepted", "delivered"] } },
-      ],
-      AND: [{
-        OR: [
-          { linqChatLookupKey: { in: linqChatLookupKeys } },
-          ...(recipientPhoneLookupKeys.length > 0
-            ? [{
-                linqChatLookupKey: null,
-                phoneNumberLookupKey: { in: recipientPhoneLookupKeys },
-              }]
-            : []),
-        ],
-      }],
-    },
-    select: {
-      groupJoinOutreachId: true,
-      id: true,
-      linqChatLookupKey: true,
-      phoneNumberLookupKey: true,
-      groupJoinOutreach: {
-        select: {
-          id: true,
-          offer: {
-            select: {
-              revokedAt: true,
-              group: {
-                select: {
-                  id: true,
-                  joinCode: true,
-                  runtimeMember: {
-                    select: {
-                      suspendedAt: true,
-                    },
-                  },
-                  runtimeMemberId: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
-  if (deliveries.length === 0) {
-    return null;
-  }
-
-  for (const preferExactChat of [true, false]) {
-    for (const delivery of deliveries) {
-      const exactChat = delivery.linqChatLookupKey !== null
-        && linqChatLookupKeys.includes(delivery.linqChatLookupKey);
-      if (preferExactChat !== exactChat) {
-        continue;
-      }
-      const context = await readAvailableHostedGroupJoinOutreachDeliveryContextTx({
-        delivery,
-        participantMemberId: input.participantMemberId,
-        sourceEventId: input.sourceEventId,
-        tx: input.tx,
-      });
-      if (context) {
-        return context;
-      }
-    }
-  }
-
-  return null;
+  const eventId = input.sourceEventId?.trim();
+  const participantMemberId = input.participantMemberId?.trim();
+  const [context] = await input.tx.$queryRaw<{ joinCode: string; outreachId: string }[]>`
+    SELECT trim(g.join_code) AS "joinCode", outreach.id AS "outreachId"
+    FROM hosted_linq_delivery d
+    JOIN hosted_group_join_outreach outreach ON outreach.id = d.group_join_outreach_id
+    JOIN hosted_group_join_offer offer ON offer.id = outreach.offer_id
+    JOIN hosted_group g ON g.id = offer.group_id
+    JOIN hosted_member runtime ON runtime.id = g.runtime_member_id
+    WHERE d.source = ${HOSTED_GROUP_JOIN_OUTREACH_DELIVERY_SOURCE}
+      AND d.template = ${HOSTED_GROUP_JOIN_OUTREACH_TEMPLATE}
+      AND (d.accepted_at IS NOT NULL OR d.delivered_at IS NOT NULL OR d.status IN ('accepted', 'delivered'))
+      AND outreach.participant_phone_lookup_key IN (${Prisma.join(participantPhoneLookupKeys)})
+      AND (d.linq_chat_lookup_key IN (${Prisma.join(linqChatLookupKeys)})
+        ${recipientPhoneLookupKeys.length ? Prisma.sql`OR (d.linq_chat_lookup_key IS NULL
+          AND d.phone_number_lookup_key IN (${Prisma.join(recipientPhoneLookupKeys)}))` : Prisma.empty})
+      ${replyToMessageLookupKeys.length ? Prisma.sql`AND d.message_lookup_key IN (${Prisma.join(replyToMessageLookupKeys)})` : Prisma.empty}
+      AND offer.revoked_at IS NULL AND runtime.suspended_at IS NULL AND trim(g.join_code) <> ''
+      ${participantMemberId ? Prisma.sql`AND NOT EXISTS (
+        SELECT 1 FROM hosted_group_member gm
+        WHERE gm.group_id = g.id AND gm.member_id = ${participantMemberId}
+      )` : Prisma.empty}
+      AND NOT EXISTS (
+        SELECT 1 FROM hosted_linq_delivery signup
+        WHERE signup.group_join_outreach_id = outreach.id
+          AND signup.template IN ('invite_signup', 'invite_signup_fallback')
+          AND signup.status IN (${Prisma.join(HOSTED_GROUP_JOIN_SIGNUP_DELIVERY_LIVE_STATUSES)})
+          ${eventId ? Prisma.sql`AND (signup.source_ref IS NULL OR signup.source_ref NOT LIKE ${`%:e${sha256Hex(eventId).slice(0, 32)}%`})` : Prisma.empty}
+      )
+    ORDER BY (d.linq_chat_lookup_key IS NOT NULL) DESC, d.attempted_at DESC, d.id DESC
+    LIMIT 1
+  `;
+  return context ?? null;
 }
 
 export async function readHostedGroupJoinOutreachReplyDeliveryContextTx(input: {
@@ -490,75 +437,17 @@ export async function readHostedGroupJoinOutreachReplyDeliveryContextTx(input: {
   return { joinCode, kind: "available" };
 }
 
-async function readAvailableHostedGroupJoinOutreachDeliveryContextTx(input: {
-  delivery: {
-    groupJoinOutreach: {
-      id: string;
-      offer: {
-        group: {
-          id: string;
-          joinCode: string | null;
-          runtimeMember: {
-            suspendedAt: Date | null;
-          } | null;
-          runtimeMemberId: string | null;
-        };
-        revokedAt: Date | null;
-      };
-    } | null;
-    groupJoinOutreachId: string | null;
-  };
-  participantMemberId?: string | null;
-  sourceEventId?: string | null;
-  tx: HostedGroupJoinOutreachReplyAuthorityClient;
-}): Promise<{ joinCode: string; outreachId: string } | null> {
-  const outreach = input.delivery.groupJoinOutreach;
-  if (!outreach || !input.delivery.groupJoinOutreachId) {
-    return null;
-  }
-  if (await hasHostedGroupMembershipTx({
-    groupId: outreach.offer.group.id,
-    memberId: input.participantMemberId,
-    tx: input.tx,
-  })) {
-    return null;
-  }
-  if (await hasHostedGroupJoinOutreachLiveSignupDeliveryTx({
-    excludeSourceEventId: input.sourceEventId,
-    outreachId: input.delivery.groupJoinOutreachId,
-    tx: input.tx,
-  })) {
-    return null;
-  }
-  const joinCode = readHostedGroupJoinOutreachOfferJoinCode(outreach.offer);
-  return joinCode
-    ? { joinCode, outreachId: outreach.id }
-    : null;
-}
-
 async function hasHostedGroupJoinOutreachLiveSignupDeliveryTx(input: {
   excludeDeliveryId?: string | null;
-  excludeSourceEventId?: string | null;
   outreachId: string;
   tx: Pick<Prisma.TransactionClient, "hostedLinqDelivery">;
 }): Promise<boolean> {
-  const excludeSourceEventId = input.excludeSourceEventId?.trim() ?? "";
-  const excludedSourceEventFragment = excludeSourceEventId
-    ? `:e${sha256Hex(excludeSourceEventId).slice(0, 32)}`
-    : null;
   const delivery = await input.tx.hostedLinqDelivery.findFirst({
     where: {
       ...(input.excludeDeliveryId
         ? { id: { not: input.excludeDeliveryId } }
         : {}),
       groupJoinOutreachId: input.outreachId,
-      ...(excludedSourceEventFragment
-        ? {
-            NOT: {
-              sourceRef: { contains: excludedSourceEventFragment },
-            },
-          }
-        : {}),
       template: {
         in: ["invite_signup", "invite_signup_fallback"],
       },

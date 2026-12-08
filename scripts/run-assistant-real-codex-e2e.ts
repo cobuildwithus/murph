@@ -18,6 +18,7 @@ export interface AssistantRealCodexCommandRequest {
   command: string
   env: NodeJS.ProcessEnv
   stdio: 'capture' | 'ignore' | 'inherit'
+  timeoutMs?: number
 }
 
 export interface AssistantRealCodexCommandResult {
@@ -46,7 +47,7 @@ const DEFAULT_OPTIONS: AssistantRealCodexRunOptions = {
 const REAL_CODEX_E2E_TAG = 'real-codex-live'
 const LIVE_TEST_DISCOVERY_HINT = [
   'List exact names without running a journey:',
-  'MURPH_RUN_REAL_CODEX_E2E=1 pnpm --dir packages/assistant-engine exec vitest list',
+  'MURPH_RUN_REAL_CODEX_E2E=1 pnpm --dir packages/assistant-engine exec vitest list --no-static-parse',
   '--config vitest.config.ts test/assistant-codex-real-e2e.test.ts',
   `--tagsFilter ${REAL_CODEX_E2E_TAG} --json`,
 ].join(' ')
@@ -67,7 +68,7 @@ const USAGE = [
   '  --auth subscription|provider  Use local ChatGPT auth (default) or provider env.',
   '  --codex-home <absolute-path>   Use a dedicated local Codex home for subscription auth.',
   '  --codex-command <absolute-path> Use a native Codex build instead of the pinned npm binary.',
-  '  --model <model>               Override the default gpt-6.1-sol model.',
+  '  --model <model>               Override the default gpt-6.2-sol model.',
   '  -h, --help                    Show this help.',
 ].join('\n')
 
@@ -179,6 +180,7 @@ export function buildAssistantRealCodexListArgs(
     'exec',
     'vitest',
     'list',
+    '--no-static-parse',
     '--config',
     'vitest.config.ts',
     'test/assistant-codex-real-e2e.test.ts',
@@ -193,7 +195,6 @@ export function buildAssistantRealCodexListArgs(
 export function buildAssistantRealCodexVitestArgs(
   fullTestName: string,
 ): string[] {
-  const matcherName = fullTestName.replaceAll(' > ', ' ')
   return [
     '--dir',
     'packages/assistant-engine',
@@ -206,7 +207,7 @@ export function buildAssistantRealCodexVitestArgs(
     '--reporter=default',
     'test/assistant-codex-real-e2e.test.ts',
     '--testNamePattern',
-    `^${escapeRegularExpression(matcherName)}$`,
+    `^${escapeRegularExpression(fullTestName)}$`,
     '--tagsFilter',
     REAL_CODEX_E2E_TAG,
   ]
@@ -217,7 +218,12 @@ export function requireSingleAssistantRealCodexTest(
 ): string {
   let listed: unknown
   try {
-    listed = JSON.parse(listOutput)
+    // pnpm can precede the JSON with engine warnings. Accept only its finite
+    // warning lines; arbitrary stdout still fails closed.
+    const json = listOutput.split('\n').filter((line) =>
+      !/^\s*(?:\S+\s+(?:\|\s+)?)?(?:WARN|WARN\u2009|\u2009WARN\u2009)\s+Unsupported engine:/.test(line),
+    ).join('\n')
+    listed = JSON.parse(json)
   } catch {
     throw new Error('Vitest returned an unreadable focused-test list.')
   }
@@ -307,13 +313,13 @@ export function executeAssistantRealCodexRun(
   const effectiveModel =
     options.model
     ?? dependencies.sourceEnv.MURPH_REAL_CODEX_MODEL?.trim()
-    ?? 'gpt-6.1-sol'
+    ?? 'gpt-6.2-sol'
   dependencies.writeStdout(
     `Running one real Murph assistant journey with ${effectiveModel} via ${options.authMode} auth.\n`,
   )
   if (options.authMode === 'subscription') {
     dependencies.writeStdout(
-      'Subscription runs keep the selected Codex home configuration; use a dedicated home for production-like evidence.\n',
+      'Subscription runs retain personal configuration and global instructions; they are developer-local evidence. Use the configured provider lane for isolated release evidence.\n',
     )
   }
 
@@ -399,6 +405,7 @@ function runAssistantRealCodexCommand(
   const result = request.stdio === 'capture'
     ? spawnSync(request.command, request.args, {
         encoding: 'utf8',
+        timeout: request.timeoutMs,
         env: request.env,
         stdio: ['ignore', 'pipe', 'pipe'],
       })

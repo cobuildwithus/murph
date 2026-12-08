@@ -9,7 +9,7 @@ import type {
   HostedExecutionSystemWake,
 } from "@murphai/hosted-execution/contracts";
 
-import { HOSTED_RETIRED_MAILBOX_KINDS } from "@murphai/hosted-execution/runtime-control";
+import { HOSTED_RETIRED_MAILBOX_KINDS, HOSTED_OUTBOX_QUIESCENT_SNAPSHOT_STATUS_KEY } from "@murphai/hosted-execution/runtime-control";
 import type {
   HostedRetiredMailboxKind,
   HostedWorkspaceCheckpointResponse,
@@ -51,6 +51,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as core from "@murphai/core";
 import * as runtimeResidue from "@murphai/assistant-engine/assistant-runtime-residue";
 import * as runtimeState from "@murphai/runtime-state/node";
+import * as observability from "@murphai/hosted-execution/observability";
 import * as snapshotCleanup from "../src/hosted-runtime/snapshot-cleanup.ts";
 import * as pendingInputIndex from "../src/hosted-runtime/pending-input-index.ts";
 import * as mediaReferences from "../src/hosted-runtime/media-references.ts";
@@ -122,7 +123,11 @@ import {
 } from "../src/hosted-runtime/pending-input-index.ts";
 
 import { createHostedArtifactMaterializer } from "../src/hosted-runtime/artifacts.ts";
-import { createHostedMealMediaBudget, withHostedMealMediaRetry } from "../src/hosted-runtime/meal-media-maintenance.ts";
+import {
+  createHostedMealMediaBudget,
+  HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS,
+  withHostedMealMediaRetry,
+} from "../src/hosted-runtime/meal-media-maintenance.ts";
 
 import { runHostedIdleCheckpointMaintenance } from "../src/hosted-runtime/idle-maintenance.ts";
 
@@ -582,7 +587,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
         f.store.hooks.before = async operation => { if (stall === "put" && operation === "put") { started(); await new Promise(() => {}); } };
         const persistRetry = vi.fn(async () => {});
         const running = runPhotoIdleMaintenance(vaultRoot, f.store, { persistRetry });
-        await reached; await vi.advanceTimersByTimeAsync(2_000);
+        await reached; await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
         const idle = await running;
         discovery?.mockRestore();
         if (attempt >= 5) expect(idle.nextWakeAt).toBeUndefined();
@@ -676,7 +681,8 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       expect(thumbnails).toHaveLength(32);
       const expected = await Promise.all(thumbnails.map(entry => readFile(path.join(vaultRoot, entry.relativePath))));
       // Each delivery fits alone; the second record crosses the shared deadline.
-      f.store.hooks.before = async op => { if (op === "record" || op === "put") vi.setSystemTime(Date.now() + 750); };
+      const singleOpBudgetStepMs = Math.floor(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS * 0.375);
+      f.store.hooks.before = async op => { if (op === "record" || op === "put") vi.setSystemTime(Date.now() + singleOpBudgetStepMs); };
       for (let pass = 0; pass < 34; pass++) {
         const wake = f.calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest.inboxMediaRetentionWakeAt;
         if (!wake) break;
@@ -723,7 +729,8 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       catalogue.mealUploadCursor = cleanupFirst ? thumbnail!.mediaId : tombstone!.mediaId;
       await writeHostedMediaReferenceCatalogue({ vaultRoot, catalogue });
       await f.checkpoint();
-      f.store.hooks.before = async () => { vi.setSystemTime(Date.now() + 750); };
+      const singleOpBudgetStepMs = Math.floor(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS * 0.375);
+      f.store.hooks.before = async () => { vi.setSystemTime(Date.now() + singleOpBudgetStepMs); };
       let wakes = 0;
       for (; wakes < 3; wakes++) {
         const wake = f.calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest.inboxMediaRetentionWakeAt;
@@ -774,7 +781,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       f.store.hooks.before = async op => {
         if (op === "delete") {
           deleteAttempts += 1;
-          vi.setSystemTime(Date.now() + 2_001);
+          vi.setSystemTime(Date.now() + HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS + 1);
           throw mediaFailure("Synthetic DELETE timeout");
         }
       };
@@ -851,7 +858,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
           .toMatchObject({ pendingUpload: true, uploadAttempts: 6 });
         vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
         const discovery = vi.spyOn(core, "visitEventLedgerShardRecordsInterruptible").mockImplementation(async () => {
-          await vi.advanceTimersByTimeAsync(2_000);
+          await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
           return await new Promise(() => {});
         });
         f.store.hooks.before = async op => {
@@ -899,7 +906,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       catalogue.entries[0]!.uploadAttempts = 5;
       await writeHostedMediaReferenceCatalogue({ vaultRoot, catalogue });
       await deleteEvent({ vaultRoot, eventId: meal.event.id });
-      f.store.hooks.before = async op => { if (op === "record") { vi.setSystemTime(Date.now() + 2_000); throw mediaFailure("Synthetic registration outage"); } };
+      f.store.hooks.before = async op => { if (op === "record") { vi.setSystemTime(Date.now() + HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS); throw mediaFailure("Synthetic registration outage"); } };
       for (let pass = 0; pass < 4; pass++) {
         await f.checkpoint(await runPhotoIdleMaintenance(vaultRoot, f.store));
         const wake = f.calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest.inboxMediaRetentionWakeAt;
@@ -990,6 +997,51 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       expect(laterMaintenance).not.toHaveBeenCalled();
       expect(f.store.calls.map(call => call.operation)).toEqual(["record"]);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])("hands only a committed archive to the snapshot port (committed=%s)", async (committed) => {
+    const log = vi.spyOn(observability, "emitHostedExecutionStructuredLog");
+    const vaultRoot = await createVaultRoot();
+    const { calls, platform } = createRuntimePlatform();
+    const retainCommittedSnapshotArchive = vi.fn<
+      NonNullable<WorkspaceSnapshotPort["retainCommittedSnapshotArchive"]>
+    >(async () => {});
+    platform.workspaceSnapshotPort = { ...platform.workspaceSnapshotPort!, retainCommittedSnapshotArchive };
+    if (!committed) {
+      const complete = calls.completeSnapshotSession.getMockImplementation()!;
+      calls.completeSnapshotSession.mockImplementationOnce(async input => {
+        const completed = await complete(input);
+        completed.checkpoint.checkpointed = false;
+        return completed;
+      });
+    }
+    const snapshotArchiveBuilder = createSnapshotArchiveBuilder();
+    const options = createBridgeOptions({ platform, vaultRoot, snapshotArchiveBuilder });
+
+    await options.createCheckpointSnapshot(createCheckpointInput("idle_shutdown"));
+
+    const built = await vi.mocked(snapshotArchiveBuilder.buildEncryptedSnapshot).mock.results[0]!.value;
+    // Every archive reports its size breakdown; below the threshold it is info.
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      details: expect.objectContaining({ encryptedByteSize: built.encryptedByteSize, warnEncryptedBytes: 512 }),
+      level: "info",
+      message: "Hosted workspace snapshot archive built.",
+      phase: "checkpoint",
+    }));
+    if (committed) {
+      expect(retainCommittedSnapshotArchive).toHaveBeenCalledExactlyOnceWith({
+        dataKey: "data-key-base64",
+        encryptedFilePath: built.encryptedFilePath,
+        ref: calls.completeSnapshotSession.mock.lastCall![0].ref,
+        temporaryDirectoryPath: built.temporaryDirectoryPath,
+      });
+      // The port owns the retained bytes now; the bridge must not delete them.
+      expect(existsSync(built.encryptedFilePath)).toBe(true);
+      await rm(built.temporaryDirectoryPath, { force: true, recursive: true });
+    } else {
+      expect(retainCommittedSnapshotArchive).not.toHaveBeenCalled();
+      expect(existsSync(built.temporaryDirectoryPath)).toBe(false);
+    }
   });
 
   it("fails closed when the mailbox decoder is missing", () => {
@@ -2805,7 +2857,24 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
     });
   });
 
+  it.each(["empty", "pending", "cleanup failure"])("binds outbox settlement to the published snapshot for %s", async state => {
+    const vaultRoot = await createVaultRoot();
+    const { calls, platform } = createRuntimePlatform();
+    if (state === "pending") await createAssistantOutboxIntent({ vault: vaultRoot, channel: "linq",
+      identityId: "synthetic-person", sessionId: "synthetic-session", turnId: "synthetic-turn",
+      threadId: "synthetic-group", threadIsDirect: false, message: "Synthetic pending reply" });
+    if (state === "cleanup failure") vi.spyOn(runtimeResidue, "pruneAssistantGeneratedDeliveryResidue")
+      .mockRejectedValueOnce(new Error("Synthetic unavailable inventory"));
+    const options = createBridgeOptions({ platform, vaultRoot });
+    await options.createCheckpointSnapshot({ ...createCheckpointInput("idle_shutdown"),
+      redactedStatus: { [HOSTED_OUTBOX_QUIESCENT_SNAPSHOT_STATUS_KEY]: "synthetic-old-snapshot" } });
+    const request = calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest;
+    expect(request.redactedStatus?.[HOSTED_OUTBOX_QUIESCENT_SNAPSHOT_STATUS_KEY])
+      .toBe(state === "empty" ? calls.completeSnapshotSession.mock.lastCall![0].ref.snapshotId : null);
+  });
+
   it("prunes only quiescent runtime deliveries before archive planning", async () => {
+    const log = vi.spyOn(observability, "emitHostedExecutionStructuredLog");
     const vaultRoot = await createVaultRoot();
     const { calls, platform } = createRuntimePlatform();
     const snapshotArchiveBuilder = createSnapshotArchiveBuilder();
@@ -2865,6 +2934,11 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
     await expectPresent(path.join(vaultRoot, activeRef));
     await expectPresent(path.join(vaultRoot, nestedRef));
     await expectPresent(path.join(vaultRoot, legacyRef));
+
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      level: "info",
+      message: "Hosted workspace generated-delivery cleanup retained legacy nested entries.",
+    }));
 
     await drainHostedRuntimeLogWritesBestEffort();
     const entries = calls.logWrite.mock.calls.flatMap(([request]) => request.entries);
@@ -2989,6 +3063,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
   });
 
   it("prunes unrelated generated deliveries when an active delivery file is missing", async () => {
+    const log = vi.spyOn(observability, "emitHostedExecutionStructuredLog");
     const vaultRoot = await createVaultRoot();
     const activeRef = `${ASSISTANT_GENERATED_DELIVERY_DIRECTORY}/missing.pdf`;
     const orphanRef = `${ASSISTANT_GENERATED_DELIVERY_DIRECTORY}/orphan.pdf`;
@@ -3031,6 +3106,10 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
     expect(calls.completeSnapshotSession).toHaveBeenCalledOnce();
     expect(calls.abortSnapshotSession).not.toHaveBeenCalled();
     await expectMissing(path.join(vaultRoot, orphanRef));
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      level: "warn",
+      message: "Hosted workspace generated-delivery cleanup found active references without staging files.",
+    }));
     await drainHostedRuntimeLogWritesBestEffort();
     const entries = calls.logWrite.mock.calls.flatMap(([request]) => request.entries);
     expect(entries.some((entry) =>
@@ -3731,6 +3810,7 @@ function createSnapshotArchiveBuilder(): HostedWorkspaceSnapshotArchiveBuilder {
         compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
         encryptedByteSize: 18,
         encryptedFilePath,
+        encryptedMd5: createHash("md5").update("encrypted snapshot").digest("hex"),
         encryptedObjectSha256: "a".repeat(64),
         fileCount: input.archiveEntries.length,
         plaintextArchiveSha256: "b".repeat(64),
@@ -4147,7 +4227,7 @@ function runPhotoIdleMaintenance(vaultRoot: string, store: ReturnType<typeof cre
   reportRetentionIssue?: Parameters<typeof runHostedIdleCheckpointMaintenance>[0]["reportRetentionIssue"];
 } = {}) {
   return runHostedIdleCheckpointMaintenance({ vaultRoot, credentialSource: "platform", memberId: "member_synthetic",
-    model: null, providerName: null, pendingWork: false, foregroundWorkPending: false, processingMode: options.processingMode ?? "inbox_media_retention",
+    providerName: null, pendingWork: false, foregroundWorkPending: false, processingMode: options.processingMode ?? "inbox_media_retention",
     recordUsage: null, resolveAssistantSessionId: null, shutdownSignal: null, wakeSignal: null,
     reportRetentionIssue: options.reportRetentionIssue,
     mealMedia: { mediaStore: store.mediaStore, budget: createHostedMealMediaBudget(), persistRetry: options.persistRetry ?? (async () => {}) } });

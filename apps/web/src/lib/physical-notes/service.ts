@@ -1,3 +1,5 @@
+import { hostedOnboardingError } from "../hosted-onboarding/errors";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
@@ -36,7 +38,7 @@ import {
   requireHostedAssistantNotificationDestination,
 } from "../hosted-routing/assistant-notification-destination";
 import { getPrisma } from "../prisma";
-import { readHostedAiUsageGate } from "../hosted-execution/usage-allowance";
+import { readHostedPaidCapabilityAccess } from "../hosted-onboarding/image-generation-access";
 import { recordHostedAiUsageRecords } from "../hosted-execution/usage";
 import { buildHostedLobPhysicalNoteUsageRecord } from "../hosted-execution/usage-lob";
 import { readPhysicalNoteConfig } from "./config";
@@ -141,7 +143,7 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
 
   const artworkExpiresAt = new Date(input.artwork.expiresAt);
   if (artworkExpiresAt.getTime() <= Date.now() + 60_000) {
-    throw new TypeError("Physical-note artwork URL expires too soon.");
+    throw hostedOnboardingError({ code: "INVALID_REQUEST", httpStatus: 400, message: "Physical-note artwork URL expires too soon." });
   }
   await reassertActionOrigin();
   input.signal?.throwIfAborted();
@@ -180,6 +182,24 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
       }
       return { kind: "existing" as const, row: existing };
     }
+    const access = await readHostedPaidCapabilityAccess({
+      allowExhaustedUsage: true,
+      memberId: input.memberId,
+      prisma: tx,
+    });
+    if (!access.allowed) {
+      if (access.reason === "subscription_required") {
+        throw hostedOnboardingError({
+          code: "HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED",
+          httpStatus: 403,
+          message: "Physical notes require a subscription.",
+        });
+      }
+      return {
+        kind: "insufficient" as const,
+        costUsdMicros: config.costUsdMicros,
+      };
+    }
     const priorComplimentary = await tx.hostedPhysicalNote.findFirst({
       select: { id: true },
       where: {
@@ -191,13 +211,9 @@ export async function createHostedPhysicalNote(input: HostedPhysicalNoteSendRequ
     // Product access alone never pays for mail: a lapsed member needs usage
     // even for the complimentary note.
     if (!complimentary || !runtimeAccess) {
-      const gate = await readHostedAiUsageGate({
-        memberId: input.memberId,
-        prisma: tx,
-      });
       if (
-        !gate.allowed
-        || gate.remainingUsdMicros < config.costUsdMicros
+        !access.gate.allowed
+        || access.gate.remainingUsdMicros < config.costUsdMicros
       ) {
         return {
           kind: "insufficient" as const,
@@ -1161,7 +1177,7 @@ async function assertHostedPhysicalNoteMemberAccess(input: {
   memberId: string;
   prisma: Prisma.TransactionClient;
 }): Promise<boolean> {
-  if (await readStrictHostedMemberAccess(input)) return true;
+  if (await readStrictHostedMemberAccess({ ...input, includeGames: false })) return true;
   await assertActiveHostedMemberAccessAllowed(input);
   return false;
 }

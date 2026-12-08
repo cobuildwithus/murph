@@ -41,7 +41,8 @@ const processingSummary = { entries: [{
 
 let privateKey: CryptoKey;
 beforeEach(async () => {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
   const publicJwk = await crypto.subtle.exportKey("jwk", keys.publicKey);
   privateKey = keys.privateKey;
   vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID", "v1");
@@ -69,7 +70,7 @@ async function request(options: { version?: string; payload?: unknown; userId?: 
   // Same public payload encoder and WebCrypto signer pattern as Web's auth tests.
   const timestamp = new Date().toISOString();
   const signature = await crypto.subtle.sign(
-    { name: "ECDSA", hash: "SHA-256" }, privateKey,
+    "ML-DSA-65", privateKey,
     encodeHostedExecutionSignedRequestPayload({
       method, path: url.pathname, search: url.search, nonce, payload, timestamp, userId: options.userId,
     }),
@@ -92,6 +93,7 @@ describe("served Web protocol admission", () => {
     expect(response.status).toBe(200);
     const evidence = await response.json();
     expect(() => assertHostedRuntimeWebProtocolAdmission(evidence, probe.headers.get(HOSTED_EXECUTION_NONCE_HEADER)!)).not.toThrow();
+    expect(evidence.pricedAssistantModels).toEqual(["gpt-6.2-sol", "gpt-6.2-astra"]);
     expect(edges.consume).toHaveBeenCalledOnce();
     expect(edges.consume).toHaveBeenCalledWith(expect.objectContaining({ userId: "system:hosted-runtime-protocol-admission" }));
     expect(edges.write).not.toHaveBeenCalled();

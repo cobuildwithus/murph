@@ -16,6 +16,7 @@ import type {
 } from "@murphai/hosted-execution/runtime-control";
 import type {
   HostedClinicalRecordsRecordOutcomeRequest,
+  HostedClinicalChangeProof,
 } from "@murphai/hosted-execution/clinical-records";
 import type { MemberActionOutcomeV1 } from "@murphai/contracts";
 import type {
@@ -159,10 +160,13 @@ export interface HostedDeviceSyncDirtyProcessedPostCheckpointRecord {
 }
 
 export type HostedSystemMailboxPostCheckpointRecord =
+  | { kind: "clinical-records.apple-ack"; request: import("@murphai/hosted-execution/clinical-records").AppleClinicalAck; nextWakeAt?: null }
+  | { kind: "game.recap-lore-checkpointed"; gameId: string; eventId: string; generationIds: string[]; resume: boolean; nextWakeAt?: null }
   | {
       kind: "clinical-records.outcome-recorded";
+      resumeEnrichmentAt?: string;
       nextWakeAt?: null;
-      request: HostedClinicalRecordsRecordOutcomeRequest;
+      request: HostedClinicalRecordsRecordOutcomeRequest | HostedClinicalChangeProof;
     }
   | (HostedDeviceSyncDirtyProcessedPostCheckpointRecord & {
       kind: "device-sync.dirty-processed";
@@ -214,6 +218,8 @@ export interface HostedMaintenanceMetrics {
   assistantAutomationCurrentTurnDeliveryIntentIds?: string[] | null;
   assistantAutomationElapsedMs?: number | null;
   assistantAutomationOutboxOnlyNextWakeAt?: string | null;
+  assistantAutomationAutonomousNextWakeAt?: string | null;
+  assistantAutomationRoutingNextWakeAt?: string | null;
   assistantAutomationPassElapsedMs?: number | null;
   assistantAutomationPostScanTailElapsedMs?: number | null;
   assistantAutomationCommittedUsageAuditKeys?: readonly string[] | null;

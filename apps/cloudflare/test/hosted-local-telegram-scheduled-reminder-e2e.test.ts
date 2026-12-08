@@ -3,6 +3,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   buildHostedExecutionMemberActivatedWake,
 } from "@murphai/hosted-execution";
+import {
+  resolveHostedFlexModel,
+} from "@murphai/hosted-execution/assistant-model";
 
 import {
   buildAssistantProviderMurphToolCall,
@@ -44,7 +47,9 @@ const scheduledReminderInstructions =
 const scheduledReminderLeadMs = 360_000;
 const scheduledReminderMinimumRunwayMs = 30_000;
 const scheduledReminderSendWaitMs = 240_000;
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
+const expectedScheduledReminderFlexModel =
+  resolveHostedFlexModel(productionLikeAssistantModel) ?? productionLikeAssistantModel;
 
 const streamDevLogs = process.env.MURPH_E2E_STREAM_DEV_LOGS === "1";
 const telegramDebugLogFile = process.env.MURPH_E2E_TELEGRAM_DEBUG_LOG_FILE?.trim() || null;
@@ -315,6 +320,7 @@ function buildHostedAssistantAutomationSaveResponses(input: {
   return [
     buildAssistantProviderMurphToolCall("automation", {
       action: "save",
+      assistantTargetOverride: { model: productionLikeAssistantModel },
       continuityPolicy: "fresh",
       instructions: scheduledReminderInstructions,
       schedule: {
@@ -506,12 +512,15 @@ async function assertScheduledReminderCronProviderRequestUsedFlex(input: {
       request.method === "POST" && request.url === "/v1/responses"
     );
   const requestSummaries = providerRequests.map(summarizeAssistantProviderRequest);
-  const scheduledReminderRequest = requestSummaries.find((request) =>
-    request.model === productionLikeAssistantModel
+  const matchingReminderRequest = providerRequests.find((request) =>
+    request.body.includes(scheduledReminderInstructions)
   );
-  if (!scheduledReminderRequest) {
+  const scheduledReminderRequest = matchingReminderRequest
+    ? summarizeAssistantProviderRequest(matchingReminderRequest)
+    : null;
+  if (!scheduledReminderRequest || scheduledReminderRequest.model !== expectedScheduledReminderFlexModel) {
     throw new Error(await requireScenario().buildFailureMessage(input.userId, [
-      "Scheduled reminder cron did not send a provider request for the configured assistant model.",
+      `Scheduled reminder cron did not send a provider request for expected flex model ${expectedScheduledReminderFlexModel}.`,
       `provider request baseline count: ${input.baselineCount}`,
       `observed provider requests: ${JSON.stringify(requestSummaries)}`,
     ]));

@@ -35,8 +35,8 @@ test('formatStructuredErrorMessage expands structured validation details and red
   )
 })
 
-test.sequential(
-  'resolveDefaultVault falls back to the current working directory vault when saved config is stale',
+test(
+  'resolveDefaultVault falls back to the current working directory vault when saved config is stale', { concurrent: false, timeout: ASSISTANT_CLI_TIMEOUT_MS },
   async () => {
     const parent = await mkdtemp(path.join(tmpdir(), 'murph-stale-default-vault-'))
     const homeRoot = path.join(parent, 'home')
@@ -63,7 +63,6 @@ test.sequential(
       restoreEnvironmentVariable('HOME', originalHome)
     }
   },
-  ASSISTANT_CLI_TIMEOUT_MS,
 )
 
 test('manifest marks query as vault-backed while route is exempt', () => {

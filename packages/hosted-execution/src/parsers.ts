@@ -1,4 +1,5 @@
-import { gameGroupMissedCheckInPolicySchema } from "./game-group-missed.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { gameEveningCheckInPolicySchema, gameGroupMissedCheckInPolicySchema, gamePrivateEveningCheckInPolicySchema, gamePrivateKickoffPolicySchema } from "./game-group-missed.ts";
 import {
   parseHostedVaultShareDeliveryPayload,
   parseHostedVaultShareRevokePayload,
@@ -23,7 +24,8 @@ import {
 import {
   HOSTED_EXECUTION_ASSISTANT_NOTIFICATION_PROMPT_PROFILES,
   HOSTED_EXECUTION_ASSISTANT_ASK_TARGET_LABEL_MAX_CODE_POINTS,
-  HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES,
+  isCompanionFileType,
+  COMPANION_FILE_MAX_BYTES,
   HOSTED_EXECUTION_LINQ_GROUP_REACTION_CONTEXT_MAX_CHARS,
   isHostedConversationMessageChannel,
   isHostedExecutionWakeKind,
@@ -54,7 +56,6 @@ import type {
   HostedExecutionOperatorTaskNotification,
   HostedExecutionPrivateAssistantAskCompletionDeliveryAuthority,
   HostedExecutionPrivateAssistantAskCompletionNotification,
-  HostedExecutionClinicalRecordsSyncRequestedEvent,
   HostedExecutionAssistantNotificationRequestedPayload,
   HostedExecutionAssistantNotificationResponsePolicy,
   HostedExecutionMemberActivationSignupWelcome,
@@ -71,6 +72,9 @@ import type {
   HostedExecutionWake,
   HostedExecutionWakeKind,
   HostedExecutionEvent,
+  HostedExecutionCompanionConversationMessagePayload,
+  HostedExecutionTelegramConversationMessagePayload,
+  HostedExecutionConversationMessageChannel,
   HostedExecutionConversationMessageWake,
   HostedExecutionEmailAttachmentSummary,
   HostedExecutionExternalThreadRouteAuthority,
@@ -171,6 +175,7 @@ export {
   readHostedExecutionSnapshotHotRef,
 } from "./parsers/cursor.ts";
 export {
+  parseHostedWorkspaceSnapshotV2Archive,
   parseHostedWorkspaceSnapshotV2Ref,
 } from "./parsers/workspace-snapshot-v2.ts";
 export {
@@ -215,6 +220,7 @@ export {
   parseHostedRuntimeProductFeedbackRecordResponse,
   parseHostedRuntimeHealthDataAdmissionResponse,
   parseHostedRuntimeWebStatusResponse,
+  parseHostedCustomConnectionManifestEntries,
   parseHostedWorkspaceCheckpointRequest,
   parseHostedWorkspaceCheckpointResponse,
   parseHostedWorkspaceReadResponse,
@@ -242,14 +248,100 @@ export {
   parseHostedRuntimeSignal,
 } from "./parsers/orchestration-control.ts";
 
+function appleClinicalUuid(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value)) {
+    throw new ContractValidationError("Invalid Apple Health clinical pointer.");
+  }
+  return value;
+}
+
+function parseClinicalPointerWake(input: {
+  eventId: string;
+  kind: string;
+  occurredAt: string;
+  record: Record<string, unknown>;
+  wireUserId: string;
+}): HostedExecutionWake | null {
+  if (input.kind === "clinical-records.apple-batch") {
+    assertExactHostedClinicalRecordsKeys(input.record, ["kind", "eventId", "userId", "occurredAt", "enrollmentId", "batchId"], "Clinical batch wake");
+    return {
+      kind: input.kind,
+      eventId: appleClinicalUuid(input.eventId),
+      occurredAt: input.occurredAt,
+      userId: input.wireUserId,
+      enrollmentId: appleClinicalUuid(input.record.enrollmentId),
+      batchId: appleClinicalUuid(input.record.batchId),
+    };
+  }
+  if (!isClinicalRunPointerKind(input.kind)) return null;
+  assertExactHostedClinicalRecordsKeys(
+    input.record,
+    ["eventId", "generation", "kind", "occurredAt", "runId", "userId"],
+    "Hosted execution wake clinical-records.sync-requested",
+  );
+  return {
+    eventId: input.eventId,
+    generation: parseHostedExecutionPositiveGeneration(
+      input.record.generation,
+      "Hosted execution wake clinical-records.sync-requested generation",
+    ),
+    occurredAt: input.occurredAt,
+    kind: input.kind,
+    runId: parseHostedClinicalRecordsIdentifier(input.record.runId),
+    userId: input.wireUserId,
+  };
+}
+
+function parseClinicalPointerEvent(input: {
+  kind: string;
+  record: Record<string, unknown>;
+  userId: string;
+}): HostedExecutionEvent | null {
+  if (input.kind === "clinical-records.apple-batch") {
+    assertExactHostedClinicalRecordsKeys(input.record, ["kind", "userId", "enrollmentId", "batchId"], "Clinical batch event");
+    return {
+      kind: input.kind,
+      userId: input.userId,
+      enrollmentId: appleClinicalUuid(input.record.enrollmentId),
+      batchId: appleClinicalUuid(input.record.batchId),
+    };
+  }
+  if (!isClinicalRunPointerKind(input.kind)) return null;
+  assertExactHostedClinicalRecordsKeys(
+    input.record,
+    ["generation", "kind", "runId", "userId"],
+    "Hosted execution clinical-records.sync-requested",
+  );
+  return {
+    generation: parseHostedExecutionPositiveGeneration(
+      input.record.generation,
+      "Hosted execution clinical-records.sync-requested generation",
+    ),
+    kind: input.kind,
+    runId: parseHostedClinicalRecordsIdentifier(input.record.runId),
+    userId: input.userId,
+  };
+}
+
+function isClinicalRunPointerKind(kind: string): kind is "clinical-records.sync-requested" | "clinical-records.change-recorded" {
+  return kind === "clinical-records.sync-requested" || kind === "clinical-records.change-recorded";
+}
+
+function parseClinicalChangeRun(value: unknown) {
+  const record = requireObject(value, "Clinical change run");
+  assertExactHostedClinicalRecordsKeys(record, ["runId", "generation"], "Clinical change run");
+  return { runId: parseHostedClinicalRecordsIdentifier(record.runId),
+    generation: parseHostedExecutionPositiveGeneration(record.generation, "Clinical change generation") };
+}
+
 function parseHostedClinicalEnrichmentWakeJobId(record: Record<string, unknown>): string {
   assertExactHostedClinicalRecordsKeys(
     record,
-    ["eventId", "jobId", "kind", "occurredAt", "userId"],
+    ["changeRun", "eventId", "jobId", "kind", "occurredAt", "userId"],
     "Hosted execution wake clinical-records.enrichment-requested",
   );
   if (typeof record.jobId !== "string" || !/^[a-f0-9]{64}$/u.test(record.jobId)) {
-    throw new TypeError("Hosted clinical enrichment job identity is invalid.");
+    throw new ContractValidationError("Hosted clinical enrichment job identity is invalid.");
   }
   return record.jobId;
 }
@@ -265,6 +357,7 @@ function parseHostedExecutionVaultDataWake(input: {
     return {
       eventId: input.eventId,
       jobId: parseHostedClinicalEnrichmentWakeJobId(input.record),
+      ...(input.record.changeRun === undefined ? {} : { changeRun: parseClinicalChangeRun(input.record.changeRun) }),
       occurredAt: input.occurredAt,
       kind: input.kind,
       userId: input.wireUserId,
@@ -318,6 +411,8 @@ export function parseHostedExecutionWake(value: unknown): HostedExecutionWake {
     wireUserId,
   });
   if (vaultDataWake) return vaultDataWake;
+  const clinicalWake = parseClinicalPointerWake({ eventId, kind, occurredAt, record, wireUserId });
+  if (clinicalWake) return clinicalWake;
 
   switch (kind) {
     case "conversation.message":
@@ -461,23 +556,6 @@ export function parseHostedExecutionWake(value: unknown): HostedExecutionWake {
         memberId: wireUserId,
         occurredAt,
       });
-    case "clinical-records.sync-requested":
-      assertExactHostedClinicalRecordsKeys(
-        record,
-        ["eventId", "generation", "kind", "occurredAt", "runId", "userId"],
-        "Hosted execution wake clinical-records.sync-requested",
-      );
-      return {
-        eventId,
-        generation: parseHostedExecutionPositiveGeneration(
-          record.generation,
-          "Hosted execution wake clinical-records.sync-requested generation",
-        ),
-        occurredAt,
-        kind,
-        runId: parseHostedClinicalRecordsIdentifier(record.runId),
-        userId: wireUserId,
-      };
     case "member.action.requested":
       assertExactHostedExecutionKeys(record, [
         "eventId",
@@ -560,7 +638,7 @@ export function parseHostedExecutionWake(value: unknown): HostedExecutionWake {
     case "meal-photo.captured": {
       const mealPhoto = parseHostedExecutionMealPhotoCapturedPayload(record.mealPhoto);
       if (mealPhoto.capturedAt !== occurredAt) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted execution wake meal-photo.captured occurredAt must match capturedAt.",
         );
       }
@@ -587,7 +665,7 @@ export function parseHostedExecutionWake(value: unknown): HostedExecutionWake {
         userId: wireUserId,
       });
     default:
-      throw new TypeError(`Unsupported hosted execution wake kind: ${kind}`);
+      throw new ContractValidationError(`Unsupported hosted execution wake kind: ${kind}`);
   }
 }
 
@@ -602,7 +680,7 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
     "Hosted execution meal-photo.captured captureId",
   );
   if (!/^[a-f0-9]{64}$/u.test(captureId)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted execution meal-photo.captured captureId must be a lowercase SHA-256 digest.",
     );
   }
@@ -615,7 +693,7 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
     mealPhotoKey.length > 192
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(mealPhotoKey)
   ) {
-    throw new TypeError("Hosted execution meal-photo.captured mealPhotoKey is invalid.");
+    throw new ContractValidationError("Hosted execution meal-photo.captured mealPhotoKey is invalid.");
   }
 
   const capturedAt = requireString(
@@ -626,7 +704,7 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u.test(capturedAt)
     || !Number.isFinite(Date.parse(capturedAt))
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted execution meal-photo.captured capturedAt must be an ISO timestamp.",
     );
   }
@@ -636,10 +714,10 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
     typeof byteLength !== "number"
     || !Number.isSafeInteger(byteLength)
     || byteLength <= 0
-    || byteLength > HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES
+    || byteLength > COMPANION_FILE_MAX_BYTES
   ) {
-    throw new TypeError(
-      `Hosted execution meal-photo.captured byteLength must be between 1 and ${HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES}.`,
+    throw new ContractValidationError(
+      `Hosted execution meal-photo.captured byteLength must be between 1 and ${COMPANION_FILE_MAX_BYTES}.`,
     );
   }
 
@@ -648,7 +726,7 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
     "Hosted execution meal-photo.captured sha256",
   );
   if (!/^[a-f0-9]{64}$/u.test(sha256)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted execution meal-photo.captured sha256 must be a lowercase SHA-256 digest.",
     );
   }
@@ -665,10 +743,45 @@ export function parseHostedExecutionMealPhotoCapturedPayload(
   };
 }
 
+function parseHostedExecutionCompanionConversationMessagePayload(
+  record: Record<string, unknown>,
+): HostedExecutionCompanionConversationMessagePayload {
+  assertExactHostedExecutionKeys(
+    record,
+    ["channel", "contactLookupKey", "directRoute", "file", "text"],
+    "Companion message",
+  );
+  const file = requireObject(record.file, "Companion message file");
+  assertExactHostedExecutionKeys(file, ["byteLength", "contentType", "sha256", "stagingKey"], "Companion message file");
+  const { byteLength, contentType, sha256, stagingKey } = file;
+  if (!isCompanionFileType(contentType) || typeof byteLength !== "number"
+    || !Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > COMPANION_FILE_MAX_BYTES
+    || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(sha256)
+    || typeof stagingKey !== "string" || !/^[a-f0-9]{40}$/u.test(stagingKey)) {
+    throw new ContractValidationError("Companion message file is invalid.");
+  }
+  const directRoute = parseHostedExecutionDirectRoute(record.directRoute);
+  if (record.contactLookupKey !== undefined && directRoute.channel !== "linq") {
+    throw new ContractValidationError("Companion message contactLookupKey is only for Linq routes.");
+  }
+  return {
+    channel: "companion",
+    ...(record.contactLookupKey === undefined
+      ? {}
+      : { contactLookupKey: requireString(record.contactLookupKey, "Companion message contactLookupKey") }),
+    directRoute,
+    file: { byteLength, contentType, sha256, stagingKey },
+    text: requireString(record.text, "Companion message text"),
+  };
+}
+
 export function parseHostedExecutionConversationMessagePayload(
   value: unknown,
 ): HostedExecutionConversationMessageWake["message"] {
   const record = requireObject(value, "Hosted execution conversation.message wake payload");
+  if (record.channel === "companion") {
+    return parseHostedExecutionCompanionConversationMessagePayload(record);
+  }
   const channel = parseHostedConversationMessageChannel(
     record.channel,
     "Hosted execution conversation.message wake payload channel",
@@ -684,21 +797,8 @@ export function parseHostedExecutionConversationMessagePayload(
       };
     case "linq":
       return parseHostedExecutionLinqConversationMessagePayload(record, channel);
-    case "telegram": {
-      const routeAuthority = parseOptionalHostedExecutionTelegramExternalThreadRouteAuthority(
-        record.routeAuthority,
-        "Hosted execution conversation.message wake payload routeAuthority",
-      );
-      const senderMemberId = parseOptionalHostedExecutionGroupSenderMemberId(
-        record.senderMemberId,
-      );
-      return {
-        channel,
-        ...(routeAuthority === undefined ? {} : { routeAuthority }),
-        ...(senderMemberId === undefined ? {} : { senderMemberId }),
-        telegramMessage: parseHostedExecutionTelegramMessage(record.telegramMessage),
-      };
-    }
+    case "telegram":
+      return parseHostedExecutionTelegramConversationMessagePayload(record, channel);
     case "email":
       return {
         ...(record.assistantStyleSettingsAuthorized === undefined
@@ -812,6 +912,25 @@ export function parseHostedExecutionConversationMessagePayload(
   }
 }
 
+function parseHostedExecutionTelegramConversationMessagePayload(
+  record: Record<string, unknown>,
+  channel: "telegram",
+): HostedExecutionTelegramConversationMessagePayload {
+  const routeAuthority = parseOptionalHostedExecutionTelegramExternalThreadRouteAuthority(
+    record.routeAuthority,
+    "Hosted execution conversation.message wake payload routeAuthority",
+  );
+  const senderMemberId = parseOptionalHostedExecutionGroupSenderMemberId(
+    record.senderMemberId,
+  );
+  return {
+    channel,
+    ...(routeAuthority === undefined ? {} : { routeAuthority }),
+    ...(senderMemberId === undefined ? {} : { senderMemberId }),
+    telegramMessage: parseHostedExecutionTelegramMessage(record.telegramMessage),
+  };
+}
+
 function parseHostedExecutionLinqConversationMessagePayload(
   record: Record<string, unknown>,
   channel: "linq",
@@ -830,7 +949,7 @@ function parseHostedExecutionLinqConversationMessagePayload(
   let groupParticipantAdded: true | undefined;
   if (record.groupParticipantAdded !== undefined) {
     if (record.groupParticipantAdded !== true) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted execution conversation.message wake payload groupParticipantAdded must be true when present.",
       );
     }
@@ -849,7 +968,7 @@ function parseHostedExecutionLinqConversationMessagePayload(
       || groupReactionContext.length > HOSTED_EXECUTION_LINQ_GROUP_REACTION_CONTEXT_MAX_CHARS
     )
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted execution conversation.message wake payload groupReactionContext is invalid.",
     );
   }
@@ -927,7 +1046,7 @@ function parseOptionalHostedExecutionGroupSenderMemberId(
     "Hosted execution conversation.message wake payload senderMemberId",
   );
   if (senderMemberId.trim().length === 0 || senderMemberId.trim() !== senderMemberId) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted execution conversation.message wake payload senderMemberId must be a non-empty normalized string.",
     );
   }
@@ -957,7 +1076,7 @@ function parseOptionalHostedExecutionLinqExternalThreadRouteAuthority(
   }
 
   if (authority.channel !== "linq") {
-    throw new TypeError(`${label} channel must be linq.`);
+    throw new ContractValidationError(`${label} channel must be linq.`);
   }
 
   return {
@@ -975,7 +1094,7 @@ function parseOptionalHostedExecutionTelegramExternalThreadRouteAuthority(
     return authority;
   }
   if (authority.channel !== "telegram") {
-    throw new TypeError(`${label} channel must be telegram.`);
+    throw new ContractValidationError(`${label} channel must be telegram.`);
   }
   return {
     ...authority,
@@ -1016,7 +1135,7 @@ function parseHostedExecutionExternalThreadRouteChannel(
     case "telegram":
       return channel;
     default:
-      throw new TypeError(`${label} is invalid.`);
+      throw new ContractValidationError(`${label} is invalid.`);
   }
 }
 
@@ -1025,7 +1144,7 @@ function parseHostedExecutionLinqConversationContactKind(
   label: string,
 ) {
   if (!isHostedLinqConversationContactKind(value)) {
-    throw new TypeError(`${label} must be phone or email.`);
+    throw new ContractValidationError(`${label} must be phone or email.`);
   }
 
   return value;
@@ -1036,7 +1155,7 @@ function parseHostedExecutionEmailAttachmentSummaries(
   label: string,
 ): HostedExecutionEmailAttachmentSummary[] {
   if (!Array.isArray(value)) {
-    throw new TypeError(`${label} must be an array.`);
+    throw new ContractValidationError(`${label} must be an array.`);
   }
 
   return value.map((entry, index) => {
@@ -1083,7 +1202,7 @@ function parseHostedExecutionOptionalTimeZone(
   const normalized = normalizeIanaTimeZone(timeZone);
 
   if (!normalized) {
-    throw new TypeError(`${label} must be a valid IANA timezone.`);
+    throw new ContractValidationError(`${label} must be a valid IANA timezone.`);
   }
 
   return normalized;
@@ -1098,7 +1217,7 @@ function parseHostedExecutionLinqConversationMessage(
     record.affirmativeReaction !== undefined
     && record.affirmativeReaction !== true
   ) {
-    throw new TypeError(`${label} affirmativeReaction must be true when present.`);
+    throw new ContractValidationError(`${label} affirmativeReaction must be true when present.`);
   }
   return {
     ...(record.affirmativeReaction === undefined
@@ -1172,7 +1291,7 @@ function parseHostedExecutionLinqEditedTextPartIndex(
 ): number {
   const index = requireNumber(value, label);
   if (!Number.isSafeInteger(index) || index < 0 || index > 2_147_483_647) {
-    throw new TypeError(`${label} must be a non-negative int32.`);
+    throw new ContractValidationError(`${label} must be a non-negative int32.`);
   }
   return index;
 }
@@ -1183,7 +1302,7 @@ function parseHostedExecutionLinqEditedSourceInputId(
 ): string {
   const inputId = requireString(value, label);
   if (!/^ain_[0-9a-f]{32}$/u.test(inputId)) {
-    throw new TypeError(`${label} must be an opaque assistant input id.`);
+    throw new ContractValidationError(`${label} must be an opaque assistant input id.`);
   }
   return inputId;
 }
@@ -1236,7 +1355,7 @@ function parseHostedExecutionLinqConversationMessagePart(
     };
   }
 
-  throw new TypeError(`${label} type must be "text", "link", "media", or "voice_memo".`);
+  throw new ContractValidationError(`${label} type must be "text", "link", "media", or "voice_memo".`);
 }
 
 function parseHostedExecutionRedactedLogEntry(
@@ -1272,13 +1391,15 @@ function parseHostedExecutionLogLevelValue(
   if (isHostedExecutionLogLevel(level)) {
     return level;
   }
-  throw new TypeError(`${label} must be a valid hosted execution log level.`);
+  throw new ContractValidationError(`${label} must be a valid hosted execution log level.`);
 }
 
 export function parseHostedExecutionEvent(value: unknown): HostedExecutionEvent {
   const record = requireObject(value, "Hosted execution event");
   const kind = requireString(record.kind, "Hosted execution event kind");
   const userId = requireString(record.userId, "Hosted execution event userId");
+  const clinicalEvent = parseClinicalPointerEvent({ kind, record, userId });
+  if (clinicalEvent) return clinicalEvent;
 
   switch (kind) {
     case "member.activated": {
@@ -1393,21 +1514,6 @@ export function parseHostedExecutionEvent(value: unknown): HostedExecutionEvent 
         kind,
         userId,
       } satisfies HostedExecutionAssistantAskCompletedEvent;
-    case "clinical-records.sync-requested":
-      assertExactHostedClinicalRecordsKeys(
-        record,
-        ["generation", "kind", "runId", "userId"],
-        "Hosted execution clinical-records.sync-requested",
-      );
-      return {
-        generation: parseHostedExecutionPositiveGeneration(
-          record.generation,
-          "Hosted execution clinical-records.sync-requested generation",
-        ),
-        kind,
-        runId: parseHostedClinicalRecordsIdentifier(record.runId),
-        userId,
-      } satisfies HostedExecutionClinicalRecordsSyncRequestedEvent;
     case "member.action.requested":
       assertExactHostedExecutionKeys(record, [
         "kind",
@@ -1489,7 +1595,7 @@ export function parseHostedExecutionEvent(value: unknown): HostedExecutionEvent 
         userId,
       };
     default:
-      throw new TypeError(`Unsupported hosted execution event kind: ${kind}`);
+      throw new ContractValidationError(`Unsupported hosted execution event kind: ${kind}`);
   }
 }
 
@@ -1611,7 +1717,7 @@ function parseHostedExecutionOperatorTaskNotification(
   const expiresAt = requireString(record.expiresAt, `${label}.expiresAt`);
   const date = new Date(expiresAt);
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== expiresAt) {
-    throw new TypeError(`${label}.expiresAt must be a canonical timestamp.`);
+    throw new ContractValidationError(`${label}.expiresAt must be a canonical timestamp.`);
   }
   return {
     expiresAt,
@@ -1638,7 +1744,7 @@ function parseHostedExecutionGroupContextHandoffNotification(
     || !membershipId
     || [...membershipId].length > 256
   ) {
-    throw new TypeError(`${label}.membershipId is invalid.`);
+    throw new ContractValidationError(`${label}.membershipId is invalid.`);
   }
   return {
     membershipId,
@@ -1671,7 +1777,7 @@ function parseHostedExecutionGroupContextHandoffDisplayName(
       > HOSTED_EXECUTION_ASSISTANT_ASK_TARGET_LABEL_MAX_CODE_POINTS
     || /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}]/u.test(displayName)
   ) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return displayName;
 }
@@ -1684,7 +1790,7 @@ function parseHostedExecutionPrivateAssistantAskCompletionNotification(
   assertExactHostedExecutionKeys(record, ["expiresAt", "requestId"], label);
   const requestId = requireString(record.requestId, `${label}.requestId`);
   if (!/^aask_req_[0-9a-f]{64}$/u.test(requestId)) {
-    throw new TypeError(`${label}.requestId is invalid.`);
+    throw new ContractValidationError(`${label}.requestId is invalid.`);
   }
   return {
     expiresAt: parseHostedExecutionAssistantAskTimestamp(
@@ -1707,7 +1813,7 @@ function parseHostedExecutionAssistantNotificationPromptProfile(
   ) {
     return profile as HostedExecutionAssistantNotificationPromptProfile;
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     `${label} must be one of ${HOSTED_EXECUTION_ASSISTANT_NOTIFICATION_PROMPT_PROFILES.join(", ")}.`,
   );
 }
@@ -1731,10 +1837,38 @@ function parseHostedExecutionAssistantNotificationDeliveryDispatchMode(
   const mode = requireString(value, label);
 
   if (mode !== "immediate" && mode !== "queue-only") {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
 
   return mode;
+}
+
+function parseGameRecapResponsePolicy(record: Record<string, unknown>, label: string) {
+      assertExactHostedExecutionKeys(
+        record,
+        ["eventId", "gameId", "kind", "pairFingerprint", "loreAccess", "show", "video"],
+        label,
+      );
+      if (record.show !== undefined && record.show !== true) throw new ContractValidationError(`${label}.show must be true.`);
+      if (record.show && record.loreAccess === "read") throw new ContractValidationError(`${label}.show is pair-only.`);
+      // The show may also become one video. A runtime that reads this and makes none carries on unchanged.
+      if (record.video !== undefined && record.video !== true) throw new ContractValidationError(`${label}.video must be true.`);
+      if (record.video && !record.show) throw new ContractValidationError(`${label}.video requires a show.`);
+      if (record.loreAccess !== undefined && record.loreAccess !== "read") {
+        throw new ContractValidationError(`${label}.loreAccess must be read.`);
+      }
+      return {
+        kind: "require_game_recap" as const,
+        ...(record.loreAccess === "read" ? { loreAccess: "read" as const } : {}),
+        ...(record.show === true ? { show: true as const } : {}),
+        ...(record.video === true ? { video: true as const } : {}),
+        eventId: requireString(record.eventId, `${label}.eventId`),
+        gameId: requireString(record.gameId, `${label}.gameId`),
+        pairFingerprint: requireString(
+          record.pairFingerprint,
+          `${label}.pairFingerprint`,
+        ),
+      };
 }
 
 function parseHostedExecutionAssistantNotificationResponsePolicy(
@@ -1750,7 +1884,7 @@ function parseHostedExecutionAssistantNotificationResponsePolicy(
       const gameId = requireString(record.gameId, `${label}.gameId`);
       const eventId = requireString(record.eventId, `${label}.eventId`);
       if (eventId !== `game-rematch:${gameId}` || !Number.isSafeInteger(record.termsVersion) || Number(record.termsVersion) < 1) {
-        throw new TypeError(`${label} has invalid rematch revision authority.`);
+        throw new ContractValidationError(`${label} has invalid rematch revision authority.`);
       }
       return { kind, gameId, eventId, termsVersion: Number(record.termsVersion) };
     }
@@ -1763,26 +1897,15 @@ function parseHostedExecutionAssistantNotificationResponsePolicy(
         text: requireString(record.text, `${label}.text`),
       };
     case "require_game_recap":
-      assertExactHostedExecutionKeys(
-        record,
-        ["eventId", "gameId", "kind", "pairFingerprint", "loreAccess"],
-        label,
-      );
-      if (record.loreAccess !== undefined && record.loreAccess !== "read") {
-        throw new TypeError(`${label}.loreAccess must be read.`);
-      }
-      return {
-        kind,
-        ...(record.loreAccess === "read" ? { loreAccess: "read" as const } : {}),
-        eventId: requireString(record.eventId, `${label}.eventId`),
-        gameId: requireString(record.gameId, `${label}.gameId`),
-        pairFingerprint: requireString(
-          record.pairFingerprint,
-          `${label}.pairFingerprint`,
-        ),
-      };
+      return parseGameRecapResponsePolicy(record, label);
     case "game_group_missed_check_in":
       return gameGroupMissedCheckInPolicySchema.parse(record);
+    case "game_evening_check_in":
+      return gameEveningCheckInPolicySchema.parse(record);
+    case "game_private_evening_check_in":
+      return gamePrivateEveningCheckInPolicySchema.parse(record);
+    case "game_private_kickoff":
+      return gamePrivateKickoffPolicySchema.parse(record);
     case "game_missed_check_in":
       assertExactHostedExecutionKeys(
         record,
@@ -1811,7 +1934,7 @@ function parseHostedExecutionAssistantNotificationResponsePolicy(
         ),
       };
     default:
-      throw new TypeError(`${label}.kind is invalid.`);
+      throw new ContractValidationError(`${label}.kind is invalid.`);
   }
 }
 
@@ -1877,7 +2000,7 @@ export function parseHostedExecutionPrivateAssistantAskCompletionDeliveryAuthori
     || completionId.trim() !== completionId
     || [...completionId].length > 256
   ) {
-    throw new TypeError(`${label}.answeredMailboxItemIds is invalid.`);
+    throw new ContractValidationError(`${label}.answeredMailboxItemIds is invalid.`);
   }
   const idempotencyKey = requireString(
     record.idempotencyKey,
@@ -1890,14 +2013,14 @@ export function parseHostedExecutionPrivateAssistantAskCompletionDeliveryAuthori
         completionId,
       )
   ) {
-    throw new TypeError(`${label}.idempotencyKey is invalid.`);
+    throw new ContractValidationError(`${label}.idempotencyKey is invalid.`);
   }
   const responseTextDigest = requireString(
     record.responseTextDigest,
     `${label}.responseTextDigest`,
   );
   if (!/^[0-9a-f]{64}$/u.test(responseTextDigest)) {
-    throw new TypeError(`${label}.responseTextDigest is invalid.`);
+    throw new ContractValidationError(`${label}.responseTextDigest is invalid.`);
   }
   return {
     answeredMailboxItemIds,
@@ -1939,7 +2062,7 @@ export function parseHostedExecutionDirectRoute(
     };
   }
 
-  throw new TypeError(`${label}.channel is invalid.`);
+  throw new ContractValidationError(`${label}.channel is invalid.`);
 }
 
 function parseHostedExecutionAssistantNotificationDelivery(
@@ -1950,7 +2073,7 @@ function parseHostedExecutionAssistantNotificationDelivery(
   const kind = requireString(record.kind, `${label}.kind`);
 
   if (kind !== "explicit" && kind !== "participant" && kind !== "thread" && kind !== "bootstrap") {
-    throw new TypeError(`${label}.kind is invalid.`);
+    throw new ContractValidationError(`${label}.kind is invalid.`);
   }
 
   return {
@@ -1977,7 +2100,7 @@ function parseHostedExecutionAssistantNotificationDeliverySource(
   const kind = requireString(record.kind, `${label}.kind`);
 
   if (kind !== "linq") {
-    throw new TypeError(`${label}.kind is invalid.`);
+    throw new ContractValidationError(`${label}.kind is invalid.`);
   }
 
   return {
@@ -2029,7 +2152,7 @@ function parseHostedExecutionMemberPreferences(
     && voice === undefined
     && personality === undefined
   ) {
-    throw new TypeError(`${label} must include persona, tone, voice, or personality.`);
+    throw new ContractValidationError(`${label} must include persona, tone, voice, or personality.`);
   }
 
   return {
@@ -2047,7 +2170,7 @@ function parseHostedExecutionMemberPersonalityPreferences(
   const record = requireObject(value, label);
   for (const key of Object.keys(record)) {
     if (!isAssistantPersonalitySettingId(key)) {
-      throw new TypeError(`${label}.${key} is not a personality setting.`);
+      throw new ContractValidationError(`${label}.${key} is not a personality setting.`);
     }
   }
 
@@ -2058,13 +2181,13 @@ function parseHostedExecutionMemberPersonalityPreferences(
       continue;
     }
     if (score !== null && !isAssistantPersonalityScore(score)) {
-      throw new TypeError(`${label}.${settingId} is invalid.`);
+      throw new ContractValidationError(`${label}.${settingId} is invalid.`);
     }
     personality[settingId] = score;
   }
 
   if (Object.keys(personality).length === 0) {
-    throw new TypeError(`${label} must include at least one setting.`);
+    throw new ContractValidationError(`${label} must include at least one setting.`);
   }
 
   return personality;
@@ -2077,7 +2200,7 @@ function parseHostedExecutionAssistantPersonaPreference(
   const persona = requireString(value, label);
   const normalizedPersona = normalizeStoredAssistantPersonaId(persona);
   if (!normalizedPersona) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return normalizedPersona;
 }
@@ -2088,7 +2211,7 @@ function parseHostedExecutionAssistantTonePreference(
 ): HostedExecutionMemberPreferences["tone"] {
   const tone = requireString(value, label);
   if (!isAssistantTonePreference(tone)) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return tone;
 }
@@ -2099,7 +2222,7 @@ function parseHostedExecutionAssistantVoicePreference(
 ): HostedExecutionMemberPreferences["voice"] {
   const voice = requireString(value, label);
   if (!isAssistantVoiceOptionId(voice)) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return voice;
 }
@@ -2116,7 +2239,7 @@ function parsePreferenceCausalMetadata(
     && causalOrigin !== "event"
     && causalOrigin !== "turn"
   ) {
-    throw new TypeError("Hosted preference causalOrigin is invalid.");
+    throw new ContractValidationError("Hosted preference causalOrigin is invalid.");
   }
   const preferenceCausalSeq = record.preferenceCausalSeq;
   if (
@@ -2126,7 +2249,7 @@ function parsePreferenceCausalMetadata(
       || !/^(0|[1-9]\d*)$/u.test(preferenceCausalSeq)
     )
   ) {
-    throw new TypeError("Hosted preference preferenceCausalSeq is invalid.");
+    throw new ContractValidationError("Hosted preference preferenceCausalSeq is invalid.");
   }
   return {
     ...(causalOrigin === undefined ? {} : { causalOrigin }),
@@ -2148,7 +2271,7 @@ function parsePreferenceRequestedFields(
     )
     || new Set(value).size !== value.length
   ) {
-    throw new TypeError("Hosted preference requestedFields is invalid.");
+    throw new ContractValidationError("Hosted preference requestedFields is invalid.");
   }
   return { requestedFields: [...value] };
 }
@@ -2156,7 +2279,7 @@ function parsePreferenceRequestedFields(
 function parseHostedExecutionWakeKind(value: unknown, label: string): HostedExecutionWakeKind {
   const kind = requireString(value, label);
   if (!isHostedExecutionWakeKind(kind)) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return kind;
 }
@@ -2164,7 +2287,7 @@ function parseHostedExecutionWakeKind(value: unknown, label: string): HostedExec
 function parseHostedExecutionPositiveGeneration(value: unknown, label: string): number {
   const generation = requireNumber(value, label);
   if (!Number.isSafeInteger(generation) || generation < 1) {
-    throw new TypeError(`${label} must be a positive safe integer.`);
+    throw new ContractValidationError(`${label} must be a positive safe integer.`);
   }
   return generation;
 }
@@ -2177,7 +2300,7 @@ function assertExactHostedClinicalRecordsKeys(
   const allowed = new Set(keys);
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
-      throw new TypeError(`${label} contains unsupported field ${JSON.stringify(key)}.`);
+      throw new ContractValidationError(`${label} contains unsupported field ${JSON.stringify(key)}.`);
     }
   }
 }
@@ -2190,7 +2313,7 @@ function assertExactHostedExecutionKeys(
   const allowed = new Set(keys);
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
-      throw new TypeError(`${label} contains unsupported field ${JSON.stringify(key)}.`);
+      throw new ContractValidationError(`${label} contains unsupported field ${JSON.stringify(key)}.`);
     }
   }
 }
@@ -2206,7 +2329,7 @@ function assertExactHostedMealPhotoKeys(record: Record<string, unknown>): void {
   ]);
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `Hosted execution meal-photo.captured payload contains unsupported field ${JSON.stringify(key)}.`,
       );
     }
@@ -2216,11 +2339,11 @@ function assertExactHostedMealPhotoKeys(record: Record<string, unknown>): void {
 function parseHostedConversationMessageChannel(
   value: unknown,
   label: string,
-): HostedExecutionConversationMessageWake["message"]["channel"] {
+): HostedExecutionConversationMessageChannel {
   const channel = requireString(value, label);
 
   if (!isHostedConversationMessageChannel(channel)) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
 
   return channel;

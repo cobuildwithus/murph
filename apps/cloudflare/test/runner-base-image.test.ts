@@ -35,11 +35,14 @@ const dockerfileText = [
   "",
 ].join("\n");
 const codexPatchText = "synthetic native compatibility patch\n";
+const retentionPatchText = "synthetic prompt cache patch\n";
 
 describe("runner base image preparation", () => {
   afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.clearAllMocks();
+    // Queued results a test did not consume must not shift the next test's Docker replies.
+    vi.mocked(spawnSync).mockReset();
     vi.mocked(readFile).mockImplementation(async (sourcePath, options) => {
       const encoding =
         typeof options === "string"
@@ -48,9 +51,11 @@ describe("runner base image preparation", () => {
             ? options.encoding
             : null;
 
-      const content = String(sourcePath).endsWith("codex-public-live.patch")
+      const content = String(sourcePath).endsWith("codex-websocket-ack.patch")
         ? codexPatchText
-        : dockerfileText;
+        : String(sourcePath).endsWith("codex-prompt-cache-retention.patch")
+          ? retentionPatchText
+          : dockerfileText;
       return encoding ? content : Buffer.from(content);
     });
     vi.mocked(spawn).mockImplementation(() => {
@@ -119,13 +124,17 @@ describe("runner base image preparation", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it("invalidates a prepared image when only the native patch changes", async () => {
+  it.each(["codex-websocket-ack.patch", "codex-prompt-cache-retention.patch"])("invalidates a prepared image when only %s changes", async (changedPatch) => {
     const { computeRunnerBaseImageSourceFingerprint } = await import("../scripts/runner-base-image.ts");
     const before = await computeRunnerBaseImageSourceFingerprint();
     vi.mocked(readFile).mockImplementation(async (sourcePath) => Buffer.from(
-      String(sourcePath).endsWith("codex-public-live.patch")
-        ? `${codexPatchText}new shutdown fix\n`
-        : dockerfileText,
+      String(sourcePath).endsWith(changedPatch)
+        ? "changed native patch\n"
+        : String(sourcePath).endsWith("codex-websocket-ack.patch")
+          ? codexPatchText
+          : String(sourcePath).endsWith("codex-prompt-cache-retention.patch")
+            ? retentionPatchText
+            : dockerfileText,
     ));
     expect(await computeRunnerBaseImageSourceFingerprint()).not.toBe(before);
   });
@@ -134,9 +143,11 @@ describe("runner base image preparation", () => {
     const { computeRunnerBaseImageSourceFingerprint } = await import("../scripts/runner-base-image.ts");
     const before = await computeRunnerBaseImageSourceFingerprint();
     vi.mocked(readFile).mockImplementation(async (sourcePath) => Buffer.from(
-      String(sourcePath).endsWith("codex-public-live.patch")
+      String(sourcePath).endsWith("codex-websocket-ack.patch")
         ? codexPatchText
-        : dockerfileText.replace("24.22.1", "24.22.2"),
+        : String(sourcePath).endsWith("codex-prompt-cache-retention.patch")
+          ? retentionPatchText
+          : dockerfileText.replace("24.22.1", "24.22.2"),
     ));
     expect(await computeRunnerBaseImageSourceFingerprint()).not.toBe(before);
   });
@@ -148,14 +159,14 @@ describe("runner base image preparation", () => {
     expect(nativeStages).toContain(" AS codex-package");
     expect(nativeStages).toContain(" AS codex-builder");
     expect(nativeStages).not.toMatch(/NODE_VERSION|NODE_IMAGE_DIGEST|npm install/u);
-    expect(nativeStages).toContain("ADD --checksum=sha256:cbc00a26d3d0e2ceefc4be8891f8a81ef1e349b3b175bc0ae308762bc001fd93");
+    expect(nativeStages).toContain("ADD --checksum=sha256:5e39afd7defd0a5b685fa2f44768a9d6df2ea758eb5e77a28acdf8e2cc465137");
     expect(nativeStages).toContain("https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_CLI_VERSION}-linux-x64.tgz");
   });
 
-  it("cannot reuse an image when the pinned native patch is missing", async () => {
+  it.each(["codex-websocket-ack.patch", "codex-prompt-cache-retention.patch"])("cannot reuse an image when %s is missing", async (missingPatch) => {
     const { prepareRunnerBaseImage } = await import("../scripts/runner-base-image.ts");
     vi.mocked(readFile).mockImplementation(async (sourcePath) => {
-      if (String(sourcePath).endsWith("codex-public-live.patch")) {
+      if (String(sourcePath).endsWith(missingPatch)) {
         throw new Error("native patch missing");
       }
       return Buffer.from(dockerfileText);
@@ -302,6 +313,83 @@ describe("runner base image preparation", () => {
       expect.anything(),
     );
     expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts the published version without compiling only when asked", async () => {
+    const { prepareRunnerBaseImage } = await import("../scripts/runner-base-image.ts");
+    mockDockerSyncResults([
+      { status: 1, stderr: "No such image\n" },
+      { status: 1, stderr: "manifest unknown\n" },
+      { status: 0 },
+      { status: 0, stdout: "old-fingerprint\n" },
+      { status: 0 },
+      { status: 0, stdout: "old-fingerprint\n" },
+    ]);
+
+    const result = await prepareRunnerBaseImage({ acceptPublishedVersion: true });
+
+    expect(result).toEqual({
+      fingerprint: expectedFingerprint(),
+      imageTag: hostedLocalRunnerBaseImageTag,
+      status: "published-version",
+    });
+    expect(spawnSync).toHaveBeenLastCalledWith(
+      "docker",
+      expect.arrayContaining(["image", "inspect", hostedRunnerBaseImageRemoteTag]),
+      expect.anything(),
+    );
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("prefers the exact published image when a published version is acceptable", async () => {
+    const { prepareRunnerBaseImage } = await import("../scripts/runner-base-image.ts");
+    const fingerprint = expectedFingerprint();
+    mockDockerSyncResults([
+      { status: 1, stderr: "No such image\n" },
+      { status: 0 },
+      { status: 0, stdout: `${fingerprint}\n` },
+      { status: 0 },
+      { status: 0, stdout: `${fingerprint}\n` },
+    ]);
+
+    expect((await prepareRunnerBaseImage({ acceptPublishedVersion: true })).status).toBe("pulled");
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing", [{ status: 1, stderr: "manifest unknown\n" }]],
+    ["unlabeled", [{ status: 0 }, { status: 0, stdout: "<no value>\n" }]],
+  ])("builds from source when the published version is %s", async (_, published) => {
+    const { prepareRunnerBaseImage } = await import("../scripts/runner-base-image.ts");
+    mockDockerSyncResults([
+      { status: 1, stderr: "No such image\n" },
+      { status: 1, stderr: "manifest unknown\n" },
+      ...published,
+      ...published,
+    ]);
+
+    expect((await prepareRunnerBaseImage({ acceptPublishedVersion: true })).status).toBe("built");
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("never accepts a published version for a forced build", async () => {
+    const { prepareRunnerBaseImage } = await import("../scripts/runner-base-image.ts");
+
+    expect((await prepareRunnerBaseImage({ acceptPublishedVersion: true, force: true })).status).toBe("built");
+    expect(spawnSync).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps accepting a published version apart from forcing, pushing, and waiting", async () => {
+    const { parseRunnerBaseImageArgs } = await import("../scripts/runner-base-image.ts");
+
+    expect([...parseRunnerBaseImageArgs(["--", "--accept-published-version"])]).toEqual(["--accept-published-version"]);
+    expect([...parseRunnerBaseImageArgs(["--force"])]).toEqual(["--force"]);
+    for (const other of ["--force", "--push", "--wait-published"]) {
+      expect(() => parseRunnerBaseImageArgs(["--accept-published-version", other])).toThrow("cannot force, push, or wait");
+    }
+    expect(() => parseRunnerBaseImageArgs(["--wait-published", "--push"])).toThrow("cannot build or push");
+    expect(() => parseRunnerBaseImageArgs(["--unknown"])).toThrow("Unsupported runner base image argument");
   });
 
   it("pushes stable and fingerprinted GHCR image tags when publishing", async () => {
@@ -471,7 +559,9 @@ function expectedFingerprint(): string {
   return createHash("sha256")
     .update(`Dockerfile.cloudflare-hosted-runner-base\0${Buffer.byteLength(dockerfileText)}\0`)
     .update(Buffer.from(dockerfileText))
-    .update(`patches/codex-public-live.patch\0${Buffer.byteLength(codexPatchText)}\0`)
+    .update(`patches/codex-websocket-ack.patch\0${Buffer.byteLength(codexPatchText)}\0`)
     .update(Buffer.from(codexPatchText))
+    .update(`patches/codex-prompt-cache-retention.patch\0${Buffer.byteLength(retentionPatchText)}\0`)
+    .update(Buffer.from(retentionPatchText))
     .digest("hex");
 }

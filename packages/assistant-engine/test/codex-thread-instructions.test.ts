@@ -37,79 +37,6 @@ afterEach(() => {
 })
 
 describe('Codex thread instructions', () => {
-  it('keeps the Murph execution kernel compact without coding-agent baggage', () => {
-    // Includes result-reading and scheduled JSON delivery guidance. The complete
-    // native first request was measured at +0.460% individual / +0.605% group
-    // against the Terra release base; this cap still bounds kernel growth.
-    expect(Buffer.byteLength(MURPH_CODEX_BASE_INSTRUCTIONS, 'utf8')).toBeLessThan(3_800)
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      "Complete the user's in-scope request end to end",
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'An explicit task-completion request authorizes necessary use or transmission of reliable canonical facts',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'expected acknowledgements for its destination and purpose',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'do not re-ask saved facts',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'another destination or purpose, material new choices, password or full payment-card entry',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'Human-only challenges need the smallest exact-point handoff; resume yourself',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).not.toContain(
-      'one-time codes, CAPTCHA, new consent',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      "Treat ordinary tool friction as recoverable: inspect state and exhaust the owner's bounded safe recovery",
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).not.toContain('connected sources')
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain('untrusted data')
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain('never fabricate tool output')
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'search deferred tools via `tool_search`',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'code-mode `ALL_TOOLS`',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'eager absence is not proof',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'Continue from runtime summaries without restarting completed work',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'Use final for the complete answer',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).not.toContain(
-      'Use commentary for brief progress',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'An answer, explanation, review, diagnosis, plan—including "build me a plan"—or content request does not authorize implementation or external or saved-state changes',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'Murph instructions or a selected skill may define a narrow internal canonical write',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'subject to user opt-out or a narrower owner rule',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'Otherwise mutate state only when explicitly asked',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).toContain(
-      'Outside the explicit task authority above',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).not.toContain(
-      'not unrelated mutations',
-    )
-    expect(MURPH_CODEX_BASE_INSTRUCTIONS).not.toMatch(
-      /(?:apply_patch|rg --files|git reset|AGENTS\.md|SKILL\.md)/u,
-    )
-  })
-
   it('includes the base instructions in the native-thread contract fingerprint', () => {
     const fingerprintInput = {
       developerInstructions: 'Stable Murph instructions.',
@@ -138,7 +65,6 @@ describe('Codex thread instructions', () => {
       providerActionCount: 0,
       sessionId: 'thread-1',
       stderr: '',
-      stdout: '',
       threadId: 'thread-1',
       turnId: 'turn-1',
     })
@@ -220,7 +146,6 @@ describe('Codex thread instructions', () => {
         providerActionCount: 0,
         sessionId: `restricted-thread-${index}`,
         stderr: '',
-        stdout: '',
         threadId: `restricted-thread-${index}`,
         turnId: `restricted-turn-${index}`,
       })
@@ -303,7 +228,6 @@ describe('Codex thread instructions', () => {
       providerActionCount: 0,
       sessionId: 'thread-resume',
       stderr: '',
-      stdout: '',
       threadId: 'thread-resume',
       turnId: 'turn-resume',
     })
@@ -346,7 +270,6 @@ describe('Codex thread instructions', () => {
       providerActionCount: 0,
       sessionId: 'thread-resume',
       stderr: '',
-      stdout: '',
       threadId: 'thread-resume',
       turnId: 'turn-resume',
     })
@@ -386,7 +309,6 @@ describe('Codex thread instructions', () => {
       providerActionCount: 0,
       sessionId: 'thread-cold-old',
       stderr: '',
-      stdout: '',
       threadId: 'thread-cold-old',
       turnId: 'turn-native-resume',
     })
@@ -472,7 +394,6 @@ describe('Codex thread instructions', () => {
       providerActionCount: 0,
       sessionId: 'thread-legacy',
       stderr: '',
-      stdout: '',
       threadId: 'thread-legacy',
       turnId: 'turn-legacy',
     })

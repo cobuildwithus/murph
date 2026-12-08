@@ -8,9 +8,7 @@ import { test } from 'vitest'
 import { registerEncounterCommands } from '../src/commands/encounter.js'
 import { registerEventCommands } from '../src/commands/event.js'
 import { createHealthEntityCrudGroup } from '../src/commands/health-entity-command-registry.js'
-import { payloadSchemaEnvelopeSchema } from '../src/commands/command-factory-primitives.js'
 import { incurErrorBridge } from '../src/incur-error-bridge.js'
-import { vaultCliCommandDescriptors } from '../src/vault-cli-command-manifest.js'
 import {
   requireData,
   runInProcessJsonCli,
@@ -91,39 +89,6 @@ function propertiesOf(schema: JsonRecord): JsonRecord {
 function assertJsonSchemaValidation(schema: Schema, value: unknown, expectedValid: boolean) {
   const result = new Validator(schema).validate(value)
   assert.equal(result.valid, expectedValid, JSON.stringify(result.errors))
-}
-
-function findManifestLeafCommand(path: string) {
-  for (const descriptor of vaultCliCommandDescriptors) {
-    if (!('leafCommands' in descriptor) || !descriptor.leafCommands) {
-      continue
-    }
-
-    const leafCommand = descriptor.leafCommands.find(
-      (candidate) => candidate.path.join(' ') === path,
-    )
-    if (leafCommand) {
-      return leafCommand
-    }
-  }
-
-  return undefined
-}
-
-function manifestLeafHint(path: string): string {
-  const leafCommand = findManifestLeafCommand(path)
-
-  if (!leafCommand || !('hint' in leafCommand)) {
-    return ''
-  }
-
-  return String(leafCommand.hint ?? '')
-}
-
-function manifestLeafOutput(path: string): unknown {
-  const leafCommand = findManifestLeafCommand(path)
-
-  return leafCommand && 'output' in leafCommand ? leafCommand.output : undefined
 }
 
 async function runRawInProcessCli(
@@ -409,9 +374,9 @@ test('payload-schema commands emit import body schemas without requiring vault s
   }
   assert.equal(
     (activitySession.schema.required as unknown[] | undefined)?.includes('durationMinutes'),
-    true,
+    false,
   )
-  assertJsonSchemaValidation(activitySession.schema, activitySessionRow, false)
+  assertJsonSchemaValidation(activitySession.schema, activitySessionRow, true)
   assertJsonSchemaValidation(activitySession.schema, {
     ...activitySessionRow,
     durationMinutes: 45,
@@ -438,50 +403,6 @@ test('payload-schema discovery copy is limited to supported import nouns', async
   assert.match(goalHelp.output, /goal scaffold/u)
   assert.doesNotMatch(goalHelp.output, /goal payload-schema/u)
 
-  for (const path of [
-    'condition payload-schema',
-    'blood-test payload-schema',
-    'immunization payload-schema',
-    'encounter payload-schema',
-    'event payload-schema',
-  ]) {
-    assert.notEqual(findManifestLeafCommand(path), undefined, `expected ${path}`)
-  }
-
-  for (const path of [
-    'goal payload-schema',
-    'allergy payload-schema',
-    'family payload-schema',
-    'genetics payload-schema',
-  ]) {
-    assert.equal(findManifestLeafCommand(path), undefined, `unexpected ${path}`)
-  }
-
-  assert.match(
-    manifestLeafHint('condition import-json'),
-    /condition payload-schema --format json/u,
-  )
-  assert.doesNotMatch(
-    manifestLeafHint('goal import-json'),
-    /payload-schema/u,
-  )
-})
-
-test('payload-schema manifest leaves share the canonical envelope output schema', () => {
-  for (const path of [
-    'condition payload-schema',
-    'blood-test payload-schema',
-    'immunization payload-schema',
-    'encounter payload-schema',
-    'event payload-schema',
-    'workout payload-schema',
-  ]) {
-    assert.equal(
-      manifestLeafOutput(path),
-      payloadSchemaEnvelopeSchema,
-      path,
-    )
-  }
 })
 
 test('payload-schema --schema remains an Incur command schema', async () => {

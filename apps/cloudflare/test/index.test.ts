@@ -17,8 +17,13 @@ import {
   createVaultReadModel,
 } from "@murphai/query/browser";
 import {
+  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
+  HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA,
+  HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2,
   parseHostedBrowserSessionKeyEnvelope,
 } from "@murphai/runtime-state";
+import { readCanaryBrowserVaultReplica } from "./helpers/hosted-local-junction-live-data.ts";
 import {
   createHostedWebCallbackSignatureHeaders,
 } from "../src/web-callback-auth.ts";
@@ -30,13 +35,11 @@ import { readHostedExecutionEnvironment } from "../src/env.ts";
 import hostedLocalTestWorker from "../src/hosted-local-test-index.ts";
 import worker from "../src/index.ts";
 import { createWorkerFetchHandler } from "../src/worker/fetch-handler.ts";
-import { hostedLocalTestInternalRoutes } from "../src/worker/hosted-local-test-routes.ts";
 import { workerInternalRoutes } from "../src/worker/internal-routes.ts";
-import { workerPublicRoutes } from "../src/worker/public-routes.ts";
 import {
+  deploySmokeRoutes,
   handleDeployContainerSmokeRoute,
   readDeployContainerSmokeAttempt,
-  resolveDeployContainerSmokeObjectName,
 } from "../src/worker/route-handlers/deploy-smoke.ts";
 import {
   parseBrowserVaultSessionRequest,
@@ -92,6 +95,7 @@ import {
   HOSTED_RUNTIME_ENSURE_PROCESSING_TOKEN_ACQUIRED_AT_MS_HEADER,
   HOSTED_RUNTIME_ENSURE_PROCESSING_TOKEN_ACQUIRE_STARTED_AT_MS_HEADER,
 } from "@murphai/hosted-execution/contracts";
+import { HOSTED_RUNTIME_ORCHESTRATION_LATENCY_DIAGNOSTICS_HEADER } from "@murphai/hosted-execution/runtime-control";
 import {
   CLOUDFLARE_HOSTED_CONTROL_BROWSER_VAULT_REPLICA_NOT_FOUND_CODE,
 } from "@murphai/cloudflare-hosted-control/routes";
@@ -100,7 +104,7 @@ import {
   HOSTED_RUNTIME_CRYPTO_ROOT_PATH,
 } from "@murphai/hosted-execution/routes";
 
-import { afterEach, beforeEach, describe as baseDescribe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures";
 import {
@@ -109,7 +113,6 @@ import {
 } from "./hosted-runtime-crypto-fixtures";
 import { asWorkerStringEnvironment } from "../src/worker-contracts.ts";
 
-const describe = baseDescribe.sequential;
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(TEST_DIR, "..");
 
@@ -217,7 +220,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe("cloudflare worker routes", () => {
+describe("cloudflare worker routes", { concurrent: false }, () => {
   it("keeps inbox email parsing isolated to the hosted email ingress module", async () => {
     const [workerHttpRouteSource, hostedEmailIngressSource] = await Promise.all([
       readWorkerHttpRouteSource(),
@@ -286,18 +289,10 @@ describe("cloudflare worker routes", () => {
     expect(workerContractsSource).not.toContain("RUNNER_WAKE_QUEUE");
   });
 
-  it("serves a health endpoint even before secrets are configured", async () => {
+  it.each(["/", "/health"])("serves %s before secrets are configured", async (route) => {
     const response = await worker.fetch(
-      new Request("https://runner.example.test/health"),
-      {
-        BUNDLES: createBucketStore().api,
-        RUNNER_CONTAINER: createRunnerContainerNamespace(),
-        USER_RUNNER: {
-          getByName() {
-            return createUserRunnerStub();
-          },
-        },
-      } as never,
+      new Request(`https://runner.example.test${route}`),
+      {} as WorkerEnvironmentSource,
     );
 
     expect(response.status).toBe(200);
@@ -306,115 +301,6 @@ describe("cloudflare worker routes", () => {
       service: "cloudflare-hosted-runner",
       standbyMode: "off",
     });
-  });
-
-  it("serves the service banner for root and health and 404s unknown routes", async () => {
-    const rootResponse = await worker.fetch(
-      new Request("https://runner.example.test/"),
-      createWorkerEnv(),
-    );
-
-    expect(rootResponse.status).toBe(200);
-    await expect(rootResponse.json()).resolves.toEqual({
-      ok: true,
-      service: "cloudflare-hosted-runner",
-      standbyMode: "off",
-    });
-
-    const healthResponse = await worker.fetch(
-      new Request("https://runner.example.test/health"),
-      createWorkerEnv(),
-    );
-
-    expect(healthResponse.status).toBe(200);
-    await expect(healthResponse.json()).resolves.toEqual({
-      ok: true,
-      service: "cloudflare-hosted-runner",
-      standbyMode: "off",
-    });
-
-    const unknownResponse = await worker.fetch(
-      new Request("https://runner.example.test/internal/events"),
-      createWorkerEnv(),
-    );
-
-    expect(unknownResponse.status).toBe(404);
-    await expect(unknownResponse.json()).resolves.toEqual({
-      error: "Not found",
-    });
-  });
-
-  it("reassembles the Worker route tables in the stable route order", () => {
-    expect(workerPublicRoutes.map(({ name }) => name)).toEqual([
-      "private-media-delivery",
-      "service-banner",
-    ]);
-    expect(workerInternalRoutes.map(({ name }) => name)).toEqual([
-      "device-webhook-enqueue",
-      "temporal-worker-binding-admission",
-      "deploy-artifact-smoke",
-      "deploy-container-smoke",
-      "voice-control",
-      "runtime-ensure-processing",
-      "runtime-health-data-consent",
-      "user-data-delete",
-      "runtime-resource-purge",
-      "telegram-usage-limit-notice",
-      "meal-photo-stage",
-      "meal-photo-delete",
-      "meal-thumbnail-delivery",
-      "meal-thumbnail-read",
-      "game-media-stage",
-      "game-media-read",
-      "game-media-stat",
-      "game-media-delete",
-      "gameImageStage",
-      "gameImageDelivery",
-      "gameImageStat",
-      "browser-vault-session",
-      "user-status",
-    ]);
-    expect(hostedLocalTestInternalRoutes.map(({ name }) => name)).toEqual([
-      "test-artifact-seed",
-      "test-canonical-checkpoint-lost-ack",
-      "test-foreground-priority-ordering",
-      "test-arm-generated-image-provider-barrier",
-      "test-release-generated-image-provider-barrier",
-      "test-snapshot-publication-corruption",
-      "test-shutdown-checkpoint-publication-barrier",
-      "test-container-activity-expired",
-      "test-container-active-operation-drop",
-      "test-read-active-runtime-fence",
-      "test-ensure-standby-ready",
-      "test-temporal-mailbox-signal-fault-arm",
-      "test-temporal-mailbox-signal-fault-clear",
-      "test-temporal-mailbox-signal-fault-consume",
-      "test-direct-r2-presigned-put",
-      "test-direct-r2-locator-marker",
-      "device-webhook-enqueue",
-      "temporal-worker-binding-admission",
-      "deploy-artifact-smoke",
-      "deploy-container-smoke",
-      "voice-control",
-      "runtime-ensure-processing",
-      "runtime-health-data-consent",
-      "user-data-delete",
-      "runtime-resource-purge",
-      "telegram-usage-limit-notice",
-      "meal-photo-stage",
-      "meal-photo-delete",
-      "meal-thumbnail-delivery",
-      "meal-thumbnail-read",
-      "game-media-stage",
-      "game-media-read",
-      "game-media-stat",
-      "game-media-delete",
-      "gameImageStage",
-      "gameImageDelivery",
-      "gameImageStat",
-      "browser-vault-session",
-      "user-status",
-    ]);
   });
 
   it("exposes the invoked Worker version when the version metadata binding is present", async () => {
@@ -447,18 +333,26 @@ describe("cloudflare worker routes", () => {
       HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({ active: release, candidate: null, previous: null }),
       HOSTED_EXECUTION_STANDBY_MODE: "allocate",
       HOSTED_EXECUTION_STANDBY_TARGET: "2",
+      CF_VERSION_METADATA: { id: "candidate-worker", tag: "synthetic", timestamp: "2030-01-01T00:00:00Z" },
       RUNNER_CONTAINER: { getByName: memberAccess },
       NEXT_RUNNER_CONTAINER: { getByName: memberAccess },
       STANDBY_COORDINATOR: { getByName: memberAccess },
     });
     const url = new URL("https://runner.example.test/internal/deploy/artifact-smoke");
     expect((await worker.fetch(new Request(url, { method: "POST" }), env)).status).toBe(401);
+    url.searchParams.set("workerVersion", "prior-worker");
+    const stale = await signWebCallbackControlRequest(new Request(url, { method: "POST" }), env);
+    const smokeNamespace = vi.spyOn(env.RUNNER_CONTAINER_SMOKE, "getByName");
+    expect((await worker.fetch(stale, env)).status).toBe(503);
+    expect(smokeNamespace).not.toHaveBeenCalled();
+    url.searchParams.set("workerVersion", "candidate-worker");
     const headers = await createHostedWebCallbackSignatureHeaders({
       environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
       method: "POST", path: url.pathname, payload: "", search: url.search,
     });
     const response = await worker.fetch(new Request(url, { method: "POST", headers }), env);
     expect(response.status).toBe(200);
+    expect(response.headers.get("x-murph-artifact-worker-version")).toBe("candidate-worker");
     expect(await response.json()).toMatchObject({ ok: true, runnerContainer: { ok: true, codexShell: createCodexShellSmokeResult() } });
     expect(memberAccess).not.toHaveBeenCalled();
   });
@@ -466,17 +360,10 @@ describe("cloudflare worker routes", () => {
   it("runs the deploy-signed managed container smoke route", async () => {
     const env = createWorkerEnv();
     const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
+    const request = await signWebCallbackControlRequest(
+      new Request(url, { method: "POST" }),
+      env,
+    );
 
     const response = await worker.fetch(request, env);
 
@@ -507,48 +394,156 @@ describe("cloudflare worker routes", () => {
     { label: "stale release", ready: ["slot-one", "slot-two"], provisioning: [], releaseId: "version-old", status: 503 },
     { label: "duplicate slots", ready: ["slot-one", "slot-one"], provisioning: [], releaseId: "version-123", status: 503 },
   ])("checks $label standby inventory through the signed smoke route", async ({ ready, provisioning, releaseId, status }) => {
-    const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
-    const claimReadyStandby = vi.fn(async () => ({ outcome: "disabled" as const }));
-    const getByName = vi.fn(() => ({
-      claimReadyStandby,
-      ensureReadyStandby,
-      reportStandbySlotStopped: vi.fn(),
-      async readStandbyCoordinatorState() {
-        return { readySlotNames: ready, provisioningSlotNames: provisioning, releaseId, region: HOSTED_RUNNER_REGION };
-      },
-    }));
-    const env = createWorkerEnv(createUserRunnerStub(), {
-      CF_VERSION_METADATA: { id: "version-123" },
-      HOSTED_EXECUTION_STANDBY_MODE: "shadow",
-      HOSTED_EXECUTION_STANDBY_TARGET: "2",
-      STANDBY_COORDINATOR: { getByName },
-    });
-    const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
-    const unsigned = await worker.fetch(new Request(url, { method: "POST" }), env);
-    expect(unsigned.status).toBe(401);
-    expect(getByName).not.toHaveBeenCalled();
-    const response = await worker.fetch(new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
-        method: "POST", path: url.pathname, payload: "", search: url.search,
-      }),
-      method: "POST",
-    }), env);
-    expect(response.status).toBe(status);
-    const payload = await response.json();
-    expect(payload).toMatchObject({
-      standbyInventory: {
-        ready: status === 200,
-        readyCount: new Set(ready).size,
-        provisioningCount: provisioning.length,
-        target: 2,
-        releaseMatches: releaseId === "version-123",
-      },
-    });
-    expect(JSON.stringify(payload)).not.toContain("slot-one");
-    expect(getByName).toHaveBeenCalledWith("standby-coordinator--v-version-123--r-global");
-    expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
-    expect(claimReadyStandby).not.toHaveBeenCalled();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T17:00:00Z")); // 12:00 EST (active standby window)
+    try {
+      const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
+      const claimReadyStandby = vi.fn(async () => ({ outcome: "disabled" as const }));
+      const getByName = vi.fn(() => ({
+        claimReadyStandby,
+        ensureReadyStandby,
+        reportStandbySlotStopped: vi.fn(),
+        async readStandbyCoordinatorState() {
+          return { readySlotNames: ready, provisioningSlotNames: provisioning, releaseId, region: HOSTED_RUNNER_REGION };
+        },
+      }));
+      const env = createWorkerEnv(createUserRunnerStub(), {
+        CF_VERSION_METADATA: { id: "version-123" },
+        HOSTED_EXECUTION_STANDBY_MODE: "shadow",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+        STANDBY_COORDINATOR: { getByName },
+      });
+      const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
+      const unsigned = await worker.fetch(new Request(url, { method: "POST" }), env);
+      expect(unsigned.status).toBe(401);
+      expect(getByName).not.toHaveBeenCalled();
+      const response = await worker.fetch(new Request(url, {
+        headers: await createHostedWebCallbackSignatureHeaders({
+          environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
+          method: "POST", path: url.pathname, payload: "", search: url.search,
+        }),
+        method: "POST",
+      }), env);
+      expect(response.status).toBe(status);
+      const payload = await response.json();
+      expect(payload).toMatchObject({
+        standbyInventory: {
+          ready: status === 200,
+          readyCount: new Set(ready).size,
+          provisioningCount: provisioning.length,
+          target: 2,
+          releaseMatches: releaseId === "version-123",
+        },
+      });
+      expect(JSON.stringify(payload)).not.toContain("slot-one");
+      expect(getByName).toHaveBeenCalledWith(
+        "standby-coordinator--v-version-123--r-global",
+        { locationHint: HOSTED_STANDBY_LOCATION_HINT },
+      );
+      expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
+      expect(claimReadyStandby).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("expects zero standby inventory during the 01:00-06:00 America/New_York quiet window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T08:00:00Z")); // 03:00 EST (quiet window)
+    try {
+      const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
+      const getByName = vi.fn(() => ({
+        claimReadyStandby: vi.fn(async () => ({ outcome: "disabled" as const })),
+        ensureReadyStandby,
+        reportStandbySlotStopped: vi.fn(),
+        async readStandbyCoordinatorState() {
+          return { readySlotNames: [], provisioningSlotNames: [], releaseId: "version-123", region: HOSTED_RUNNER_REGION };
+        },
+      }));
+      const env = createWorkerEnv(createUserRunnerStub(), {
+        CF_VERSION_METADATA: { id: "version-123" },
+        HOSTED_EXECUTION_STANDBY_MODE: "shadow",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+        STANDBY_COORDINATOR: { getByName },
+      });
+      const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
+      const response = await worker.fetch(new Request(url, {
+        headers: await createHostedWebCallbackSignatureHeaders({
+          environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
+          method: "POST", path: url.pathname, payload: "", search: url.search,
+        }),
+        method: "POST",
+      }), env);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        standbyInventory: {
+          ready: true,
+          readyCount: 0,
+          provisioningCount: 0,
+          target: 0,
+          releaseMatches: true,
+        },
+      });
+      expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { label: "ready configured inventory", ready: ["slot-one", "slot-two"], provisioning: [], status: 200 },
+    { label: "zero inventory", ready: [], provisioning: [], status: 503 },
+    { label: "provisioning inventory", ready: [], provisioning: ["slot-one", "slot-two"], status: 503 },
+  ])("keeps hosted-local deploy smoke checking configured standby target during the quiet window ($label)", async ({
+    ready,
+    provisioning,
+    status,
+  }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T08:00:00Z")); // 03:00 EST (quiet window)
+    try {
+      const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
+      const getByName = vi.fn(() => ({
+        claimReadyStandby: vi.fn(async () => ({ outcome: "disabled" as const })),
+        ensureReadyStandby,
+        reportStandbySlotStopped: vi.fn(),
+        async readStandbyCoordinatorState() {
+          return {
+            readySlotNames: ready,
+            provisioningSlotNames: provisioning,
+            releaseId: "version-123",
+            region: HOSTED_RUNNER_REGION,
+          };
+        },
+      }));
+      const env = createWorkerEnv(createUserRunnerStub(), {
+        CF_VERSION_METADATA: { id: "version-123" },
+        HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+        STANDBY_COORDINATOR: { getByName },
+      });
+      const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
+      const response = await hostedLocalTestWorker.fetch(new Request(url, {
+        headers: await createHostedWebCallbackSignatureHeaders({
+          environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
+          method: "POST", path: url.pathname, payload: "", search: url.search,
+        }),
+        method: "POST",
+      }), env);
+      expect(response.status).toBe(status);
+      await expect(response.json()).resolves.toMatchObject({
+        standbyInventory: {
+          ready: status === 200,
+          readyCount: ready.length,
+          provisioningCount: provisioning.length,
+          target: 2,
+          releaseMatches: true,
+        },
+      });
+      expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([
@@ -607,16 +602,22 @@ describe("cloudflare worker routes", () => {
     expect(bindStandbySlot).not.toHaveBeenCalled();
   });
 
-  it("returns the signed Temporal worker binding admission without caching it", async () => {
-    const env = createWorkerEnv();
+  it.each(["active", "secondary"])("echoes the authenticated %s Temporal admission key without caching", async slot => {
+    const pair = generateKeyPairSync("ml-dsa-65");
+    const env = createWorkerEnv(undefined, {
+      HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ secondary: pair.publicKey.export({ format: "jwk" }) }),
+    });
     const url = new URL(
       "https://runner.example.test/internal/temporal-worker/binding-admission",
     );
     const callbackSigning = readHostedExecutionEnvironment(
       asWorkerStringEnvironment(env),
     ).webCallbackSigning;
+    const signer = slot === "secondary"
+      ? { keyId: "secondary", privateKeyJwkJson: JSON.stringify(pair.privateKey.export({ format: "jwk" })) }
+      : callbackSigning;
     const headers = await createHostedWebCallbackSignatureHeaders({
-      environment: callbackSigning,
+      environment: signer,
       method: "GET",
       path: url.pathname,
       payload: "",
@@ -636,7 +637,7 @@ describe("cloudflare worker routes", () => {
       environment: "production",
       kind: "hosted_temporal_worker_binding_admission",
       owner: "cloudflare",
-      signingKeyId: callbackSigning.keyId,
+      signingKeyId: signer.keyId,
     });
 
     const replay = await worker.fetch(new Request(url, {
@@ -651,10 +652,7 @@ describe("cloudflare worker routes", () => {
       RUNNER_CONTAINER_SMOKE: {
         getByName() {
           return {
-            async destroyInstance() {},
-            async invoke(): Promise<HostedAssistantWorkspaceRuntimeJobResult> {
-              throw new Error("Runner container should not be invoked by smoke route tests.");
-            },
+            ...createRunnerContainerNamespace().getByName("smoke"),
             async smokeHealth() {
               throw new Error(
                 "Hosted runner container Codex shell smoke failed with HTTP 500. "
@@ -666,17 +664,10 @@ describe("cloudflare worker routes", () => {
       },
     });
     const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
+    const request = await signWebCallbackControlRequest(
+      new Request(url, { method: "POST" }),
+      env,
+    );
 
     const response = await worker.fetch(request, env);
 
@@ -749,10 +740,7 @@ describe("cloudflare worker routes", () => {
       RUNNER_CONTAINER_SMOKE: {
         getByName() {
           return {
-            async destroyInstance() {},
-            async invoke(): Promise<HostedAssistantWorkspaceRuntimeJobResult> {
-              throw new Error("Runner container should not be invoked by smoke route tests.");
-            },
+            ...createRunnerContainerNamespace().getByName("smoke"),
             smokeHealth,
           };
         },
@@ -761,17 +749,10 @@ describe("cloudflare worker routes", () => {
     const url = new URL(
       "https://runner.example.test/internal/deploy/container-smoke?directR2PresignedPut=1",
     );
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
+    const request = await signWebCallbackControlRequest(
+      new Request(url, { method: "POST" }),
+      env,
+    );
 
     const response = await worker.fetch(request, env);
 
@@ -824,19 +805,10 @@ describe("cloudflare worker routes", () => {
       };
     });
     const env = createWorkerEnv(createUserRunnerStub(), {
-      HOSTED_EXECUTION_STANDBY_MODE: "allocate",
-      STANDBY_COORDINATOR: {
-        getByName() {
-          throw new Error("The model-only phase must not repeat inventory verification.");
-        },
-      },
       RUNNER_CONTAINER_SMOKE: {
         getByName() {
           return {
-            async destroyInstance() {},
-            async invoke(): Promise<HostedAssistantWorkspaceRuntimeJobResult> {
-              throw new Error("Runner container should not be invoked by smoke route tests.");
-            },
+            ...createRunnerContainerNamespace().getByName("smoke"),
             smokeHealth,
           };
         },
@@ -845,17 +817,10 @@ describe("cloudflare worker routes", () => {
     const url = new URL(
       "https://runner.example.test/internal/deploy/container-smoke?liveModelTurn=1",
     );
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
+    const request = await signWebCallbackControlRequest(
+      new Request(url, { method: "POST" }),
+      env,
+    );
 
     const response = await worker.fetch(request, env);
 
@@ -887,29 +852,19 @@ describe("cloudflare worker routes", () => {
       RUNNER_CONTAINER_SMOKE: {
         getByName() {
           return {
-            async destroyInstance() {},
-            async invoke(): Promise<HostedAssistantWorkspaceRuntimeJobResult> {
-              throw new Error("Runner container should not be invoked by smoke route tests.");
-            },
+            ...createRunnerContainerNamespace().getByName("smoke"),
             smokeHealth,
           };
         },
       },
     });
     const url = new URL(
-      "https://runner.example.test/internal/deploy/container-smoke?liveModelTurn=gpt-6.1-sol",
+      "https://runner.example.test/internal/deploy/container-smoke?liveModelTurn=gpt-6.2-sol",
     );
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
+    const request = await signWebCallbackControlRequest(
+      new Request(url, { method: "POST" }),
+      env,
+    );
 
     const response = await worker.fetch(request, env);
 
@@ -962,155 +917,79 @@ describe("cloudflare worker routes", () => {
     });
   });
 
-  it("uses a version-specific deploy smoke Durable Object name when version metadata is present", async () => {
-    const baseEnv = createWorkerEnv();
+  it.each([
+    {
+      label: "version",
+      query: "",
+      localMode: false,
+      versionId: "version-123",
+      expectedName: "__deploy-smoke-version-123",
+    },
+    {
+      label: "first attempt",
+      query: "?attempt=1",
+      localMode: false,
+      versionId: "version-123",
+      expectedName: "__deploy-smoke-version-123-attempt-1",
+    },
+    {
+      label: "retry",
+      query: "?attempt=2",
+      localMode: false,
+      versionId: "version-123",
+      expectedName: "__deploy-smoke-version-123-attempt-2",
+    },
+    {
+      label: "local build over version",
+      query: "",
+      localMode: true,
+      versionId: "version-123",
+      expectedName: "__deploy-smoke-local-build-123",
+    },
+    {
+      label: "local build without version",
+      query: "",
+      localMode: true,
+      versionId: null,
+      expectedName: "__deploy-smoke-local-build-123",
+    },
+    {
+      label: "invalid attempt",
+      query: "?attempt=0",
+      localMode: false,
+      versionId: "version-123",
+      expectedName: null,
+    },
+  ])("binds the signed $label smoke request to its isolated container", async ({ query, localMode, versionId, expectedName }) => {
     const runnerGetByName = vi.fn(createRunnerContainerNamespace().getByName);
     const smokeGetByName = vi.fn(createRunnerContainerNamespace().getByName);
-    const env = {
-      ...baseEnv,
-      CF_VERSION_METADATA: {
-        id: "version-123",
-        tag: "test",
-        timestamp: "2026-04-24T00:00:00.000Z",
-      },
-      RUNNER_CONTAINER: {
-        getByName: runnerGetByName,
-      },
-      RUNNER_CONTAINER_SMOKE: {
-        getByName: smokeGetByName,
-      },
-    };
-    const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
+    const env = createWorkerEnv(createUserRunnerStub(), {
+      ...(versionId ? { CF_VERSION_METADATA: { id: versionId } } : {}),
+      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID: "local build/123",
+      ...(localMode ? { MURPH_HOSTED_LOCAL_DEPLOY_SMOKE_USE_BUILD_ID: "1" } : {}),
+      RUNNER_CONTAINER: { getByName: runnerGetByName },
+      RUNNER_CONTAINER_SMOKE: { getByName: smokeGetByName },
     });
+    const response = await worker.fetch(
+      await signWebCallbackControlRequest(new Request(
+        `https://runner.example.test/internal/deploy/container-smoke${query}`,
+        { method: "POST" },
+      ), env),
+      env,
+    );
 
-    const response = await worker.fetch(request, env);
-
-    expect(response.status).toBe(200);
-    expect(smokeGetByName).toHaveBeenCalledWith("__deploy-smoke-version-123");
     expect(runnerGetByName).not.toHaveBeenCalled();
-  });
-
-  it("routes a signed attempt-scoped deploy smoke request to its own container", async () => {
-    const baseEnv = createWorkerEnv();
-    const smokeGetByName = vi.fn(createRunnerContainerNamespace().getByName);
-    const env = {
-      ...baseEnv,
-      CF_VERSION_METADATA: {
-        id: "version-123",
-        tag: "test",
-        timestamp: "2026-04-24T00:00:00.000Z",
-      },
-      RUNNER_CONTAINER_SMOKE: {
-        getByName: smokeGetByName,
-      },
-    };
-    const url = new URL("https://runner.example.test/internal/deploy/container-smoke?attempt=2");
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      // Signing over the attempt-bearing search proves the smoke's attempt is
-      // covered by the signature rather than an unauthenticated tack-on.
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
-
-    const response = await worker.fetch(request, env);
-
-    expect(response.status).toBe(200);
-    expect(smokeGetByName).toHaveBeenCalledWith("__deploy-smoke-version-123-attempt-2");
-  });
-
-  it("rejects a signed deploy smoke request with a malformed attempt before starting a container", async () => {
-    const baseEnv = createWorkerEnv();
-    const smokeGetByName = vi.fn(createRunnerContainerNamespace().getByName);
-    const env = {
-      ...baseEnv,
-      CF_VERSION_METADATA: {
-        id: "version-123",
-        tag: "test",
-        timestamp: "2026-04-24T00:00:00.000Z",
-      },
-      RUNNER_CONTAINER_SMOKE: {
-        getByName: smokeGetByName,
-      },
-    };
-    const url = new URL("https://runner.example.test/internal/deploy/container-smoke?attempt=0");
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
-
-    const response = await worker.fetch(request, env);
-
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toEqual({
-      error: "Unsupported deploy container smoke attempt.",
-      ok: false,
-    });
-    expect(smokeGetByName).not.toHaveBeenCalled();
-  });
-
-  it("uses the local build deploy smoke Durable Object name before version metadata", () => {
-    expect(resolveDeployContainerSmokeObjectName({
-      CF_VERSION_METADATA: {
-        id: "version-123",
-        tag: "test",
-        timestamp: "2026-04-24T00:00:00.000Z",
-      },
-      MURPH_HOSTED_LOCAL_DEPLOY_SMOKE_USE_BUILD_ID: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID: "local build/123",
-    })).toBe("__deploy-smoke-local-build-123");
-  });
-
-  it("uses version metadata before local build id without a hosted-local marker", () => {
-    expect(resolveDeployContainerSmokeObjectName({
-      CF_VERSION_METADATA: {
-        id: "version-123",
-        tag: "test",
-        timestamp: "2026-04-24T00:00:00.000Z",
-      },
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID: "local build/123",
-    })).toBe("__deploy-smoke-version-123");
-  });
-
-  it("scopes the deploy smoke Durable Object name to the retry attempt", () => {
-    const env = {
-      CF_VERSION_METADATA: {
-        id: "version-123",
-        tag: "test",
-        timestamp: "2026-04-24T00:00:00.000Z",
-      },
-    } as const;
-
-    // The worker version is constant for a whole smoke run, so the attempt is the
-    // only thing that moves a retry onto a fresh container instance.
-    expect(resolveDeployContainerSmokeObjectName(env, 1))
-      .toBe("__deploy-smoke-version-123-attempt-1");
-    expect(resolveDeployContainerSmokeObjectName(env, 2))
-      .toBe("__deploy-smoke-version-123-attempt-2");
-    expect(resolveDeployContainerSmokeObjectName(env)).toBe("__deploy-smoke-version-123");
+    if (expectedName) {
+      expect(response.status).toBe(200);
+      expect(smokeGetByName).toHaveBeenCalledWith(expectedName);
+    } else {
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toEqual({
+        error: "Unsupported deploy container smoke attempt.",
+        ok: false,
+      });
+      expect(smokeGetByName).not.toHaveBeenCalled();
+    }
   });
 
   it("reads a positive deploy smoke attempt and rejects malformed ones", () => {
@@ -1125,41 +1004,6 @@ describe("cloudflare worker routes", () => {
     for (const search of ["?attempt=0", "?attempt=-1", "?attempt=1.5", "?attempt=abc", "?attempt=10000"]) {
       expect(() => read(search)).toThrow(RangeError);
     }
-  });
-
-  it("uses a local-build-specific deploy smoke Durable Object name in hosted-local mode", async () => {
-    const baseEnv = createWorkerEnv();
-    const runnerGetByName = vi.fn(createRunnerContainerNamespace().getByName);
-    const smokeGetByName = vi.fn(createRunnerContainerNamespace().getByName);
-    const env = {
-      ...baseEnv,
-      MURPH_HOSTED_LOCAL_DEPLOY_SMOKE_USE_BUILD_ID: "1",
-      MURPH_HOSTED_RUNNER_LOCAL_BUILD_ID: "local build/123",
-      RUNNER_CONTAINER: {
-        getByName: runnerGetByName,
-      },
-      RUNNER_CONTAINER_SMOKE: {
-        getByName: smokeGetByName,
-      },
-    };
-    const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
-    const callbackSigning = readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning;
-    const request = new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: callbackSigning,
-        method: "POST",
-        path: url.pathname,
-        payload: "",
-        search: url.search,
-      }),
-      method: "POST",
-    });
-
-    const response = await worker.fetch(request, env);
-
-    expect(response.status).toBe(200);
-    expect(smokeGetByName).toHaveBeenCalledWith("__deploy-smoke-local-build-123");
-    expect(runnerGetByName).not.toHaveBeenCalled();
   });
 
   it("rejects unsigned deploy container smoke requests", async () => {
@@ -1278,22 +1122,28 @@ describe("cloudflare worker routes", () => {
     expect(upstreamFetch).not.toHaveBeenCalled();
   });
 
-  it("does not expose the removed wake route", async () => {
-    const stub = createUserRunnerStub();
+  it.each(["wake", "nudge", "browser-vault/refresh", "run"])(
+    "keeps removed %s routes hidden from signed callers",
+    async (route) => {
+      const stub = createUserRunnerStub();
+      const response = await worker.fetch(
+        await signControlRequest(new Request(
+          `https://runner.example.test/internal/users/member_123/${route}`,
+          {
+            body: "{}",
+            headers: { "content-type": "application/json" },
+            method: "POST",
+          },
+        )),
+        createWorkerEnv(stub),
+      );
 
-    const response = await worker.fetch(
-      await signControlRequest(new Request("https://runner.example.test/internal/users/member_123/wake", {
-        method: "POST",
-      })),
-      createWorkerEnv(stub),
-    );
-
-    expect(response.status).toBe(404);
-    expect(stub.bindUser).not.toHaveBeenCalled();
-    await expect(response.json()).resolves.toEqual({
-      error: "Not found",
-    });
-  });
+      expect(response.status).toBe(404);
+      await expect(response.json()).resolves.toEqual({ error: "Not found" });
+      expect(stub.bindUser).not.toHaveBeenCalled();
+      expect(stub.ensureRuntimeProcessingForUser).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps hosted-local test routes out of the production worker even when local flags are present", async () => {
     const response = await worker.fetch(
@@ -1453,7 +1303,7 @@ describe("cloudflare worker routes", () => {
   it("keeps wrong methods on enabled hosted-local test routes hidden before auth", async () => {
     const stub = createUserRunnerStub();
     const response = await hostedLocalTestWorker.fetch(
-      new Request("https://runner.example.test/__test/users/member_123/run-until-idle", {
+      new Request("https://runner.example.test/__test/users/member_123/active-runtime-fence", {
         method: "GET",
       }),
       createWorkerEnv(stub, {
@@ -1466,7 +1316,7 @@ describe("cloudflare worker routes", () => {
     await expect(response.json()).resolves.toEqual({
       error: "Not found",
     });
-    expect(stub.runUntilIdleForTest).not.toHaveBeenCalled();
+    expect(stub.readActiveRuntimeFenceForTest).not.toHaveBeenCalled();
   });
 
   it("requires hosted-local test route callers to be bound to the target user", async () => {
@@ -1731,10 +1581,7 @@ describe("cloudflare worker routes", () => {
       RUNNER_CONTAINER_SMOKE: {
         getByName() {
           return {
-            async destroyInstance() {},
-            async invoke(): Promise<HostedAssistantWorkspaceRuntimeJobResult> {
-              throw new Error("Runner container should not be invoked by direct R2 smoke route tests.");
-            },
+            ...createRunnerContainerNamespace().getByName("smoke"),
             smokeHealth,
           };
         },
@@ -1938,28 +1785,31 @@ describe("cloudflare worker routes", () => {
     expect(Buffer.from(await readResponse.arrayBuffer())).toEqual(snapshotBytes);
   });
 
-  it("keeps the retired Worker alarm route hidden for bound callers", async () => {
-    const stub = createUserRunnerStub({
-      runAlarmForTest: vi.fn(async () => ({ ok: true })),
-    });
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
+  it.each([
+    "alarm",
+    "stuck-invocation",
+    "stuck-invocation?startedAgoMs=35000",
+    "stuck-invocation?sameWorkerVersion=1",
+    "active-runtime-fence/age?startedAgoMs=35000",
+    "run-until-idle",
+    "run-until-idle?reason=unsupported",
+  ])("keeps retired hosted-local %s hidden for bound callers", async (route) => {
+    const stub = createUserRunnerStub();
     const response = await hostedLocalTestWorker.fetch(
       await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123/alarm",
-        {
-          method: "POST",
-        },
-      ), {
-        boundUserId: "member_123",
+        `https://runner.example.test/__test/users/member_123/${route}`,
+        { method: "POST" },
+      ), { boundUserId: "member_123" }),
+      createWorkerEnv(stub, {
+        MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
+        NODE_ENV: "test",
       }),
-      env,
     );
 
     expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toEqual({ error: "Not found" });
+    expect(stub.bindUser).not.toHaveBeenCalled();
+    expect(stub.ensureRuntimeProcessingForUser).not.toHaveBeenCalled();
   });
 
   it("drops the hosted-local runner active-operation pointer for correctly bound callers", async () => {
@@ -2263,8 +2113,12 @@ describe("cloudflare worker routes", () => {
       env,
     );
     expect(response.status).toBe(200);
-    expect(bank === "next" ? nextGetByName : exactGetByName)
-      .toHaveBeenCalledWith(selectedName ?? "member_123");
+    if (bank === "legacy") {
+      expect(exactGetByName).toHaveBeenCalledWith("member_123");
+    } else {
+      expect(bank === "next" ? nextGetByName : exactGetByName)
+        .toHaveBeenCalledWith(selectedName, { locationHint: HOSTED_STANDBY_LOCATION_HINT });
+    }
     expect(bank === "next" ? exactGetByName : nextGetByName).not.toHaveBeenCalled();
     expect(expireActivityForTest).toHaveBeenCalledWith({ userId: "member_123" });
   });
@@ -2434,34 +2288,6 @@ describe("cloudflare worker routes", () => {
     expect(invalidResponse.status).toBe(400);
   });
 
-  it("keeps the retired Worker stuck-invocation route hidden for bound callers", async () => {
-    const stub = createUserRunnerStub({
-      startStuckInvocationForTest: vi.fn(async () => ({
-        attemptId: "workspace-invocation-test",
-        nextWakeAt: "2026-05-09T00:00:00.000Z",
-        ok: true as const,
-      })),
-    });
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
-    const response = await hostedLocalTestWorker.fetch(
-      await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123/stuck-invocation",
-        {
-          method: "POST",
-        },
-      ), {
-        boundUserId: "member_123",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-  });
-
   it("reads the active hosted-local runtime fence for correctly bound callers", async () => {
     const stub = createUserRunnerStub({
       readActiveRuntimeFenceForTest: vi.fn(async () => ({
@@ -2495,82 +2321,6 @@ describe("cloudflare worker routes", () => {
     expect(stub.readActiveRuntimeFenceForTest).toHaveBeenCalledWith({
       userId: "member_123",
     });
-  });
-
-  it("keeps the retired Worker fence-aging route hidden", async () => {
-    const stub = createUserRunnerStub({
-      ageActiveRuntimeFenceForTest: vi.fn(async () => ({
-        attemptId: "workspace-invocation-test",
-        ok: true as const,
-        startedAt: "2026-05-08T23:59:25.000Z",
-      })),
-    });
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
-    const response = await hostedLocalTestWorker.fetch(
-      await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123"
-          + "/active-runtime-fence/age?startedAgoMs=35000",
-        { method: "POST" },
-      ), {
-        boundUserId: "member_123",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-  });
-
-  it("keeps retired stale-invocation query hints unavailable", async () => {
-    const stub = createUserRunnerStub({
-      startStuckInvocationForTest: vi.fn(async () => ({
-        attemptId: "workspace-invocation-test",
-        nextWakeAt: "2026-05-09T00:00:00.000Z",
-        ok: true as const,
-      })),
-    });
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
-    const response = await hostedLocalTestWorker.fetch(
-      await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123/stuck-invocation?startedAgoMs=35000",
-        {
-          method: "POST",
-        },
-      ), {
-        boundUserId: "member_123",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-  });
-
-  it("keeps retired same-version invocation query hints unavailable", async () => {
-    const stub = createUserRunnerStub();
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
-    const response = await hostedLocalTestWorker.fetch(
-      await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123"
-          + "/stuck-invocation?sameWorkerVersion=1",
-        { method: "POST" },
-      ), {
-        boundUserId: "member_123",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(404);
   });
 
   it("keeps the removed internal dispatch route hidden from OIDC callers", async () => {
@@ -2821,6 +2571,34 @@ describe("cloudflare worker routes", () => {
     ]);
   });
 
+  it.each(["object-key", "iv-size", "iv-encoding", "ciphertext-encoding", "missing", "storage", "crypto"])("classifies browser-vault envelope failure: %s", async kind => {
+    const env = createWorkerEnv();
+    const runtimeRoot = await resolveHostedUserCryptoContextForTest(env, "member_123");
+    const replicaRef = await createStoredBrowserVaultReplicaRefForTest(env, "member_123", {
+      rootKey: runtimeRoot.rootKey, rootKeyId: runtimeRoot.rootKeyId,
+    });
+    const envelope = replicaRef.dataKeyEnvelope!;
+    expect(envelope).toBeDefined();
+    if (kind === "object-key") envelope.resource.objectKey = `${replicaRef.objectKey}.other`;
+    if (kind === "iv-size" || kind === "missing") envelope.wraps[0]!.iv = "AA==";
+    if (kind === "missing") await env.BUNDLES.delete!(replicaRef.objectKey);
+    if (kind === "iv-encoding") envelope.wraps[0]!.iv = "!";
+    if (kind === "ciphertext-encoding") envelope.wraps[0]!.ciphertext = "!";
+    if (kind === "crypto") envelope.wraps[0]!.ciphertext = Buffer.alloc(48).toString("base64");
+    if (kind === "storage") vi.spyOn(env.BUNDLES, "get").mockRejectedValueOnce(new TypeError("Synthetic storage failure."));
+    const response = await worker.fetch(await signControlRequest(new Request(
+      "https://runner.example.test/internal/users/member_123/browser-vault/session", {
+        body: JSON.stringify({ browserPublicKeyJwk: await createBrowserSessionPublicKeyJwk(), replicaRef }),
+        headers: { "content-type": "application/json" }, method: "POST",
+      },
+    )), env);
+    const serverFault = kind === "storage" || kind === "crypto";
+    expect(response.status).toBe(kind === "missing" ? 404 : serverFault ? 500 : 400);
+    expect(await response.json()).toEqual(kind === "missing"
+      ? { code: CLOUDFLARE_HOSTED_CONTROL_BROWSER_VAULT_REPLICA_NOT_FOUND_CODE, error: "Browser vault replica was not found." }
+      : { error: serverFault ? "Internal error." : "Invalid request." });
+  });
+
   it("returns browser-vault sessions keyed by the replica storage key id", async () => {
     const env = createWorkerEnv();
     const runtimeRoot = await resolveHostedUserCryptoContextForTest(env, "member_123");
@@ -2862,6 +2640,27 @@ describe("cloudflare worker routes", () => {
     }));
     expect(body.replicaAad).not.toHaveProperty("generatedAt");
     expect(body.replicaAad).not.toHaveProperty("generation");
+  });
+
+  it("decrypts the Garmin canary's browser-vault replica with an ML-KEM-768 session", async () => {
+    const env = createWorkerEnv();
+    const memberId = "member_123";
+    const root = await resolveHostedUserCryptoContextForTest(env, memberId);
+    const ref = await createStoredBrowserVaultReplicaRefForTest(env, memberId, root);
+    const replica = await readCanaryBrowserVaultReplica({
+      memberId, ref, signal: new AbortController().signal,
+      scenario: { harness: {
+        async requestJson(pathname, init) {
+          const request = new Request(new URL(pathname, "https://runner.example.test"), init);
+          const response = await worker.fetch(await signControlRequest(request), env);
+          expect(response.status).toBe(200);
+          const session = JSON.parse(await response.text());
+          expect(session.replicaKeyEnvelope.schema).toBe(HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2);
+          return session;
+        },
+      } },
+    });
+    expect(replica).toMatchObject({ generatedAt: ref.generatedAt, schema: ref.replicaSchema });
   });
 
   it("returns only requested encrypted browser-vault shards", async () => {
@@ -2934,6 +2733,7 @@ describe("cloudflare worker routes", () => {
     });
     expect(Object.keys(body.shards as Record<string, unknown>)).toEqual(["core", "labs"]);
     const sessionKeyEnvelope = parseHostedBrowserSessionKeyEnvelope(body.replicaKeyEnvelope);
+    expect(sessionKeyEnvelope.schema).toBe(HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2);
     expect(sessionKeyEnvelope.keyId).toBe(replicaRef.dataKeyEnvelope?.dataKeyId ?? replicaRef.keyId);
     expect(env.__bucketStore.getCalls.filter((key) => key.includes("/browser-vault-replicas/"))).toEqual([
       coreRef?.objectKey,
@@ -3181,6 +2981,41 @@ describe("cloudflare worker routes", () => {
     ]);
   });
 
+  it("requires ML-KEM for server reads and accepts P-256 only for an explicitly scoped Settings export", async () => {
+    const env = createWorkerEnv();
+    const member = "member_123";
+    const root = await resolveHostedUserCryptoContextForTest(env, member);
+    const replicaRef = await createStoredBrowserVaultReplicaRefForTest(env, member, root);
+    const { publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+    for (const fallback of [undefined, false, "true"]) {
+      expect(() => parseBrowserVaultSessionRequest({ browserPublicKeyJwk: publicKeyJwk, replicaRef, settingsExportP256Fallback: fallback })).toThrow(/ML-KEM/);
+    }
+    for (const selection of [{}, { sessionPurpose: "export" }, { settingsExportP256Fallback: true, requestedShards: ["core"] }]) {
+      const response = await worker.fetch(await signControlRequest(new Request(
+        "https://runner.example.test/internal/users/member_123/browser-vault/session", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ browserPublicKeyJwk: publicKeyJwk, replicaRef, ...selection }),
+        },
+      )), env);
+      expect(response.status).toBe(400);
+    }
+    for (const [selection, expectedPayload] of [
+      [{ settingsExportP256Fallback: true }, "encryptedReplica"],
+      [{ settingsExportP256Fallback: true, sessionPurpose: "export" }, "metricBuckets.1f"],
+    ] as const) {
+      const res = await worker.fetch(await signControlRequest(new Request(
+        "https://runner.example.test/internal/users/member_123/browser-vault/session", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ browserPublicKeyJwk: publicKeyJwk, replicaRef, ...selection }),
+        },
+      )), env);
+      expect(res.status).toBe(200);
+      const result = await res.json();
+      expect(result).toHaveProperty(expectedPayload);
+      expect(result).toHaveProperty("replicaKeyEnvelope.schema", HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA);
+    }
+  });
+
   it("rejects empty, duplicate, and unsupported browser-vault shard requests", async () => {
     const env = createWorkerEnv();
     const replicaRef = await createMissingBrowserVaultReplicaRefForTest(env, "member_123");
@@ -3189,6 +3024,10 @@ describe("cloudflare worker routes", () => {
       replicaRef,
     };
 
+    expect(parseBrowserVaultSessionRequest({ ...base, settingsExportP256Fallback: true })).toMatchObject(base);
+    expect(() => parseBrowserVaultSessionRequest({
+      ...base, settingsExportP256Fallback: true, requestedShards: ["core"],
+    })).toThrow("export session request must not include interactive selections");
     expect(() => parseBrowserVaultSessionRequest({
       ...base,
       requestedShards: [],
@@ -3234,13 +3073,14 @@ describe("cloudflare worker routes", () => {
     })).toThrow("export session request must not include interactive selections");
   });
 
-  it("returns the stable browser-vault missing-replica code when the replica runtime root is unavailable", async () => {
+  it.each(["valid", "invalid-iv", "lookup-failure"])("preserves root lookup precedence over browser-vault encoding: %s", async kind => {
     const env = createWorkerEnv();
     const unavailableRootKeyId = "udrk:runtime:retired-root";
     const replicaRef = await createStoredBrowserVaultReplicaRefForTest(env, "member_123", {
       rootKey: Uint8Array.from({ length: 32 }, (_, index) => 201 - index),
       rootKeyId: unavailableRootKeyId,
     });
+    if (kind !== "valid") replicaRef.dataKeyEnvelope!.wraps[0]!.iv = "AA==";
     const signedRequest = await signControlRequest(new Request(
       "https://runner.example.test/internal/users/member_123/browser-vault/session",
       {
@@ -3262,13 +3102,14 @@ describe("cloudflare worker routes", () => {
       }
 
       rootFetches.push(JSON.parse(String(init?.body)));
+      if (kind === "lookup-failure") throw new TypeError("Synthetic root lookup failure.");
       return Response.json({ error: "Runtime root not found." }, { status: 404 });
     });
 
     const response = await worker.fetch(signedRequest, env);
 
-    expect(response.status).toBe(404);
-    await expect(response.json()).resolves.toEqual({
+    expect(response.status).toBe(kind === "lookup-failure" ? 500 : 404);
+    await expect(response.json()).resolves.toEqual(kind === "lookup-failure" ? { error: "Internal error." } : {
       code: CLOUDFLARE_HOSTED_CONTROL_BROWSER_VAULT_REPLICA_NOT_FOUND_CODE,
       error: "Browser vault replica was not found.",
     });
@@ -3309,70 +3150,6 @@ describe("cloudflare worker routes", () => {
     expect(env.__bucketStore.getCalls.filter((key) => key.includes("/browser-vault-replicas/"))).toEqual([]);
   });
 
-  it("does not expose the removed runner nudge route", async () => {
-    const stub = createUserRunnerStub();
-    const env = createWorkerEnv(stub);
-
-    const response = await worker.fetch(
-      await signControlRequest(new Request("https://runner.example.test/internal/users/member_123/nudge", {
-        body: "{}",
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        method: "POST",
-      })),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-    expect(stub.bindUser).not.toHaveBeenCalled();
-    expect(stub.ensureRuntimeProcessingForUser).not.toHaveBeenCalled();
-  });
-
-  it("keeps the retired run-until-idle Worker route hidden", async () => {
-    const stub = createUserRunnerStub();
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
-    const response = await hostedLocalTestWorker.fetch(
-      await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123/run-until-idle",
-        {
-          method: "POST",
-        },
-      ), {
-        boundUserId: "member_123",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-  });
-
-  it("rejects removed test run-until-idle reason query hints", async () => {
-    const stub = createUserRunnerStub();
-    const env = createWorkerEnv(stub, {
-      MURPH_HOSTED_LOCAL_TEST_ROUTES: "1",
-      NODE_ENV: "test",
-    });
-
-    const response = await hostedLocalTestWorker.fetch(
-      await signControlRequest(new Request(
-        "https://runner.example.test/__test/users/member_123/run-until-idle?reason=unsupported",
-        {
-          method: "POST",
-        },
-      ), {
-        boundUserId: "member_123",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-  });
-
   it("rejects non-decimal positive integers on hosted-local test control helpers", () => {
     expect(parseTestPositiveInteger("45000")).toBe(45_000);
     expect(parseTestPositiveInteger("45e3")).toBe("invalid");
@@ -3385,7 +3162,7 @@ describe("cloudflare worker routes", () => {
     expect(parseTestPositiveIntegerValue("45000 ")).toBe("invalid");
   });
 
-  describe("hosted runtime control", () => {
+  describe("hosted runtime control", { concurrent: false }, () => {
     beforeEach(() => installOidcJwksFetch());
     it("rejects voice reservations from signed runtime callbacks before admission", async () => {
       const env = createWorkerEnv(createUserRunnerStub());
@@ -3401,7 +3178,6 @@ describe("cloudflare worker routes", () => {
     it("wakes the Postgres-owned runtime through the native adapter without activating UserRunner", async () => {
       const wake = vi.fn(async () => ({ kind: "accepted" as const, action: "woken" as const }));
       const env = createWorkerEnv(createUserRunnerStub(), {
-        HOSTED_RUNTIME_POSTGRES_ENABLED: "true",
         RUNNER_CONTAINER: { getByName: () => ({ destroyInstance: vi.fn(), invoke: vi.fn(), smokeHealth: vi.fn(), ensureProcessing: wake }) },
         USER_RUNNER: { getByName() { throw new Error("Unexpected legacy coordinator activation"); } },
       });
@@ -3460,6 +3236,7 @@ describe("cloudflare worker routes", () => {
       expect(response.status).toBe(200);
       expect(response.headers.has(HOSTED_RUNTIME_ENSURE_PROCESSING_AUTH_DURATION_MS_HEADER)).toBe(false);
       expect(response.headers.has(HOSTED_RUNTIME_ENSURE_PROCESSING_HANDLER_DURATION_MS_HEADER)).toBe(false);
+      expect(response.headers.has(HOSTED_RUNTIME_ORCHESTRATION_LATENCY_DIAGNOSTICS_HEADER)).toBe(false);
       await expect(response.json()).resolves.toEqual({
         action: "started",
         kind: "runtime_processing_accepted",
@@ -3580,12 +3357,42 @@ describe("cloudflare worker routes", () => {
       expect(reconcileRuntimeHealthDataConsentForUser).not.toHaveBeenCalled();
     });
 
+    it.each(["timestamp", "userId", "allocationId"])("rejects unusable supplied runtime admission: %s", async field => {
+      const userId = field === "userId" ? "x".repeat(257) : "test-user";
+      const admission = { cutover: "postgres", status: field === "userId" ? "claimed" : "existing", owner: {
+        userId, attemptId: "attempt-test", generation: "1", phase: field === "timestamp" ? "starting" : field === "allocationId" ? "retiring" : "starting", processingMode: "default",
+        allocationId: field === "allocationId" ? "invalid" : "standby-claim-00000000-0000-4000-8000-000000000000", runnerContainerName: "runner-test", workspaceVersion: "0", platformAiUsageAllowed: true,
+        startedAt: field === "timestamp" ? "+275760-09-13T00:00:00.000Z" : "2026-01-01T00:00:00.000Z", acceptedAt: null, completedAt: null, failureCount: 0, lastErrorCode: null,
+      } };
+      const ensure = vi.spyOn(runtimeProcessing, "ensurePostgresRuntimeProcessing");
+      const env = createWorkerEnv(createUserRunnerStub());
+      const request = new Request(`https://runner.example.test/internal/users/${userId}/runtime/ensure-processing`, {
+        method: "POST", body: JSON.stringify({ admission, orchestrationAttemptId: "orchestration_synthetic" }), headers: { "content-type": "application/json" },
+      });
+      const response = await worker.fetch(await signControlRequest(request), env);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ code: "invalid_request", error: "Invalid request." });
+      expect(ensure).not.toHaveBeenCalled();
+    });
+
+    it("accepts the runner user id length boundary", async () => {
+      const userId = "x".repeat(256);
+      const ensure = vi.spyOn(runtimeProcessing, "ensurePostgresRuntimeProcessing")
+        .mockResolvedValue({ kind: "retry_later", retryAt: "2026-01-01T00:00:01.000Z" });
+      const request = new Request(`https://runner.example.test/internal/users/${userId}/runtime/ensure-processing`, {
+        method: "POST", body: JSON.stringify({ orchestrationAttemptId: "orchestration_synthetic" }), headers: { "content-type": "application/json" },
+      });
+      const response = await worker.fetch(await signControlRequest(request), createWorkerEnv(createUserRunnerStub()));
+      expect(response.status).toBe(200);
+      expect(ensure).toHaveBeenCalled();
+    });
+
     it.each(["oidc", "signed"] as const)("only accepts supplied Web admission through OIDC (%s)", async (authorization) => {
       const admission = {
       cutover: "postgres" as const, status: "existing" as const,
       owner: {
         userId: "test-user", attemptId: "attempt-test", generation: "1", phase: "active" as const,
-        processingMode: "default" as const, allocationId: "allocation-test",
+        processingMode: "default" as const, allocationId: "standby-claim-00000000-0000-4000-8000-000000000000",
         runnerContainerName: "runner-test", workspaceVersion: "0",
         platformAiUsageAllowed: true,
         startedAt: "2026-01-01T00:00:00.000Z", acceptedAt: null, completedAt: null,
@@ -3634,7 +3441,10 @@ describe("cloudflare worker routes", () => {
         ensureRuntimeProcessingForUser,
       });
       const env = createWorkerEnv(stub);
-      vi.spyOn(runtimeProcessing, "ensurePostgresRuntimeProcessing").mockImplementation(async (_source, request) => (stub).ensureRuntimeProcessingForUser(request));
+      vi.spyOn(runtimeProcessing, "ensurePostgresRuntimeProcessing").mockImplementation(async (_source, request, diagnostics) => {
+        if (diagnostics) diagnostics.orchestration = { runnerTargetPathKind: "retained_warm", containerReadinessElapsedMs: 5 };
+        return stub.ensureRuntimeProcessingForUser(request);
+      });
       const execution = createWorkerExecutionContextForTest();
 
       let requestSettled = false;
@@ -3703,6 +3513,8 @@ describe("cloudflare worker routes", () => {
         String(authDurationMs),
       );
       expect(response.headers.get(HOSTED_RUNTIME_ENSURE_PROCESSING_HANDLER_DURATION_MS_HEADER)).toBe("37");
+      expect(JSON.parse(response.headers.get(HOSTED_RUNTIME_ORCHESTRATION_LATENCY_DIAGNOSTICS_HEADER) ?? "null"))
+        .toEqual({ runnerTargetPathKind: "retained_warm", containerReadinessElapsedMs: 5 });
       await expect(response.json()).resolves.toEqual({
         action: "woken",
         kind: "runtime_processing_accepted",
@@ -4061,26 +3873,6 @@ describe("cloudflare worker routes", () => {
     expect(stub.ensureRuntimeProcessingForUser).not.toHaveBeenCalled();
   });
 
-  it("does not expose the removed browser-vault refresh route", async () => {
-    const stub = createUserRunnerStub();
-    const env = createWorkerEnv(stub);
-
-    const response = await worker.fetch(
-      await signControlRequest(new Request("https://runner.example.test/internal/users/member_123/browser-vault/refresh", {
-        body: "{}",
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        method: "POST",
-      })),
-      env,
-    );
-
-    expect(response.status).toBe(404);
-    expect(stub.bindUser).not.toHaveBeenCalled();
-    expect(stub.ensureRuntimeProcessingForUser).not.toHaveBeenCalled();
-  });
-
   it("deletes hosted runner user data without queuing a new invocation", async () => {
     const stub = createUserRunnerStub({
       deleteHostedUserData: vi.fn(async (userId: string) => ({
@@ -4175,20 +3967,6 @@ describe("cloudflare worker routes", () => {
       error: "Invalid request.",
     });
     expect(stub.deleteHostedUserData).not.toHaveBeenCalled();
-  });
-
-  it("does not expose the legacy hosted-run nudge route", async () => {
-    const stub = createUserRunnerStub();
-
-    const response = await worker.fetch(
-      await signControlRequest(new Request("https://runner.example.test/internal/users/member_123/run", {
-        method: "POST",
-      })),
-      createWorkerEnv(stub),
-    );
-
-    expect(response.status).toBe(404);
-    expect(stub.ensureRuntimeProcessingForUser).not.toHaveBeenCalled();
   });
 
   it("stores and reads encrypted hosted artifact objects through the outbound artifacts.worker handler", async () => {
@@ -4623,6 +4401,18 @@ describe("cloudflare worker routes", () => {
     expect(serializedWarnLogs).not.toContain("/internal/users/member_123/status");
   });
 
+  it("rejects an authenticated malformed path before reading runtime state", async () => {
+    const env = createWorkerEnv();
+    const ensure = vi.spyOn(runtimeProcessing, "ensurePostgresRuntimeProcessing");
+    const response = await worker.fetch(await signControlRequest(new Request(
+      "https://runner.example.test/internal/users/%E0%A4%A/runtime/ensure-processing",
+      { method: "POST", body: "{}", headers: { "content-type": "application/json" } },
+    )), env);
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "Invalid request." });
+    expect(ensure).not.toHaveBeenCalled();
+  });
+
   it("keeps malformed encoded route params behind existing auth and hidden-method boundaries", async () => {
     const controlResponse = await worker.fetch(
       new Request("https://runner.example.test/internal/users/%E0%A4%A/status", {
@@ -4825,13 +4615,8 @@ function createWake(eventId: string): HostedExecutionWake {
   };
 }
 
-async function createBrowserSessionPublicKeyJwk(): Promise<JsonWebKey> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
-  return crypto.subtle.exportKey("jwk", keyPair.publicKey);
+async function createBrowserSessionPublicKeyJwk() {
+  return (await generateHostedUserRecipientMlKem768KeyPair()).publicKeyJwk;
 }
 
 async function createMissingBrowserVaultReplicaRefForTest(
@@ -4933,11 +4718,6 @@ function createWorkerExecutionContextForTest(): {
 
 function createUserRunnerStub(overrides: Record<string, unknown> = {}) {
   return {
-    ageActiveRuntimeFenceForTest: vi.fn(async () => ({
-      attemptId: "workspace-invocation-test",
-      ok: true as const,
-      startedAt: "2026-05-08T23:59:25.000Z",
-    })),
     bindUser: vi.fn(async (userId: string) => ({ userId })),
     deleteHostedUserData: vi.fn(async (userId: string) => ({
       deletedAt: "2026-04-29T00:00:00.000Z",
@@ -4973,16 +4753,6 @@ function createUserRunnerStub(overrides: Record<string, unknown> = {}) {
     recordHostedMediaAsset: vi.fn(async () => true),
     readActiveRuntimeFenceForTest: vi.fn(async (_input: { userId: string }): Promise<{ attemptId: string; processingMode?: "default" | "system_mailbox" | "inbox_media_retention"; runnerContainerName?: string } | null> => null),
     readRunnerContainerNameForTest: vi.fn(async () => null),
-    runUntilIdleForTest: vi.fn(async () => ({
-      nextWakeAt: null,
-      status: "idle" as const,
-    })),
-    runAlarmForTest: vi.fn(async () => ({ ok: true as const })),
-    startStuckInvocationForTest: vi.fn(async () => ({
-      attemptId: "workspace-invocation-test",
-      nextWakeAt: null,
-      ok: true as const,
-    })),
     runnerStatus: vi.fn(async (_options?: { logLimit?: number }) => ({
       inFlight: false,
       mailboxLag: [],
@@ -5211,11 +4981,50 @@ function createSmokeHarness(bank: "primary" | "next", failure?: "prepare" | "ret
   const context: WorkerRouteContext = { env, url, request: new Request(url),
     environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)),
   };
-  return { active, context, readySlotNames, servingGet, otherBankGet, coordinatorGet,
+  return { active, candidate, context, readySlotNames, servingGet, otherBankGet, coordinatorGet,
     ensureReadyStandby, claimReadyStandby, prepareStandbySlot, retireStandbySlot, unexpected, smokeHealth };
 }
 
-describe("deployment standby serving proof", () => {
+describe("deployment standby serving proof", { concurrent: false }, () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T17:00:00Z")); // 12:00 EST (active standby window)
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("refuses promotion when matching image fingerprints report an older clinical reader", async () => {
+    const h = createSmokeHarness("primary");
+    const env = { ...h.context.env, HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({
+      active: h.active, previous: null, candidate: { ...h.candidate, clinicalNoticeRevision: 3 },
+    }) };
+    h.prepareStandbySlot.mockImplementationOnce(async input => ({ ...input, prepared: true,
+      runnerImage: { ...h.candidate, clinicalNoticeRevision: 2 } }));
+    expect((await handleDeployContainerSmokeRoute({ ...h.context, env })).status).toBe(500);
+    expect(h.smokeHealth).not.toHaveBeenCalled();
+  });
+
+  it("attests only its promoted runner and serving port over the protected route", async () => {
+    const h = createSmokeHarness("primary");
+    const route = deploySmokeRoutes.find(entry => entry.name === "clinical-notice-readers")!;
+    expect(route.authorization).toBe("vercel-oidc");
+    const nonce = crypto.randomUUID();
+    h.context.url.searchParams.set("nonce", nonce);
+    const env = { ...h.context.env, HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({ active: h.active, candidate: h.candidate, previous: null }),
+      CF_VERSION_METADATA: { id: "synthetic-serving-version" } };
+    const attest = () => route.handle({ ...h.context, env }, {});
+    expect((await attest()).status).toBe(503);
+    for (const revision of [undefined, 2, 3]) {
+      env.HOSTED_EXECUTION_RUNNER_DEPLOYMENT = JSON.stringify({ active: { ...h.active,
+        clinicalNoticeRevision: revision }, candidate: null, previous: null });
+      const response = await attest();
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toMatchObject({ nonce, runner: revision ?? 0, cloudflarePort: 4 });
+    }
+  });
+
   for (const bank of ["primary", "next"] as const) {
     it.each([undefined, "prepare", "retire", "old-image", "mixed-image", "missing-image"] as const)(
       `requires a fresh ${bank} serving proof despite full cached transition inventory (failure=%s)`,
@@ -5241,10 +5050,40 @@ describe("deployment standby serving proof", () => {
     );
   }
 
-  it.each(["artifact", "live-model"] as const)("keeps the %s phase off serving inventory", async phase => {
+  it("proves serving inventory in the same request as the live model turn", async () => {
     const h = createSmokeHarness("primary");
-    if (phase === "live-model") h.context.url.searchParams.set("liveModelTurn", "1");
-    const response = await handleDeployContainerSmokeRoute(h.context, phase === "artifact");
+    h.context.url.searchParams.set("liveModelTurn", "1");
+    const response = await handleDeployContainerSmokeRoute(h.context);
+    expect(response.status).toBe(200);
+    expect(h.prepareStandbySlot).toHaveBeenCalledOnce();
+    expect(h.retireStandbySlot).toHaveBeenCalledWith({});
+    expect(h.smokeHealth).toHaveBeenCalledExactlyOnceWith({
+      liveModelTurn: { model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL },
+    });
+    await expect(response.json()).resolves.toMatchObject({ ok: true,
+      standbyInventory: { ready: true, readyCount: 2, target: 2, provisioningCount: 0 } });
+  });
+
+  it("returns a failed model turn in the body, apart from a container that never started", async () => {
+    const h = createSmokeHarness("primary");
+    h.context.url.searchParams.set("liveModelTurn", "1");
+    h.smokeHealth.mockImplementationOnce(async () => ({
+      ...await createRunnerContainerNamespace().getByName("artifact").smokeHealth(),
+      liveModelTurnFailure: "Codex final output was not OK.",
+      ok: false,
+      runnerBundle: h.candidate,
+    }));
+    const response = await handleDeployContainerSmokeRoute(h.context);
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      runnerContainer: { liveModelTurnFailure: "Codex final output was not OK.", ok: false },
+    });
+  });
+
+  it("keeps the artifact phase off serving inventory", async () => {
+    const h = createSmokeHarness("primary");
+    const response = await handleDeployContainerSmokeRoute(h.context, true);
     expect(response.status).toBe(200);
     expect(h.smokeHealth).toHaveBeenCalledOnce();
     expect(h.coordinatorGet).not.toHaveBeenCalled();

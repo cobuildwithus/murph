@@ -1,6 +1,33 @@
 import { describe, expect, it } from 'vitest'
 
-import { executeAutomationDynamicTool } from '../src/assistant-codex/dynamic-tools/automation.js'
+import { executeAutomationDynamicTool, MURPH_AUTOMATION_INSPECT_TOOL, MURPH_AUTOMATION_TOOL, readAutomationDynamicToolRequest } from '../src/assistant-codex/dynamic-tools/automation.js'
+
+import { compileToolInputSchema } from './support/tool-input-schema-validation.ts'
+import { resolveMurphDynamicTools } from '../src/assistant-codex/dynamic-tool-catalog.ts'
+
+describe('lightweight automation inspection contract', () => {
+  const validate = compileToolInputSchema(MURPH_AUTOMATION_INSPECT_TOOL.inputSchema)
+  it.each([
+    { action: 'inspect', lookup: 'automation_synthetic' },
+    { action: 'inspect', lookup: 'automation_synthetic', view: 'model_review' },
+    { action: 'inspect_models', lookups: ['automation_synthetic'] },
+  ])('preserves canonical read semantics for $action', (arguments_) => {
+    expect(validate(arguments_)).toBe(true)
+    const original = readAutomationDynamicToolRequest({ tool: 'automation', arguments: arguments_ })
+    expect(readAutomationDynamicToolRequest({ tool: 'automation_inspect', arguments: arguments_ })).toEqual(original)
+  })
+  it.each(['save', 'patch', 'reconcile', 'attach_follow_up', 'save_onboarding_first_personal_read'])('rejects mutation action %s at the runtime boundary', (action) => {
+    const arguments_ = { action, lookup: 'automation_synthetic', title: 'Synthetic', instructions: 'Synthetic' }
+    expect(validate(arguments_)).toBe(false)
+    expect(readAutomationDynamicToolRequest({ tool: 'automation_inspect', arguments: arguments_ })?.kind).toBe('invalid-automation-arguments')
+  })
+  it('uses the existing availability boundary and a much smaller complete schema', () => {
+    expect(resolveMurphDynamicTools({ automationAvailable: false }).some((tool) => tool.name === 'automation_inspect')).toBe(false)
+    expect(resolveMurphDynamicTools({ automationAvailable: true }).some((tool) => tool.name === 'automation_inspect')).toBe(true)
+    expect(MURPH_AUTOMATION_INSPECT_TOOL.deferLoading).toBe(true)
+    expect(JSON.stringify(MURPH_AUTOMATION_INSPECT_TOOL).length).toBeLessThan(JSON.stringify(MURPH_AUTOMATION_TOOL).length / 4)
+  })
+})
 
 describe('automation definition inspection', () => {
   it.each([
@@ -10,7 +37,7 @@ describe('automation definition inspection', () => {
   ] as const)('preserves bounded inspection: %s', async (_label, instructions, success) => {
     const request = { action: 'inspect' as const, lookup: 'automation_synthetic' }
     const definition = {
-      assistantTargetOverride: { model: 'gpt-6.1-sol', reasoningEffort: 'medium' } as const,
+      assistantTargetOverride: { model: 'gpt-6.2-sol', reasoningEffort: 'medium' } as const,
       managed: false,
       instructions,
       title: 'Afternoon movement',
@@ -55,6 +82,32 @@ describe('automation definition inspection', () => {
   })
 })
 
+describe('host-managed full inspection', () => {
+  it.each([true, false])('omits only code-owned instructions (managed=%s)', async (managed) => {
+    const instructions = 'Code-owned routine policy. '.repeat(700)
+    const executionInspection = { status: 'available' as const, current: { phase: 'idle' as const },
+      recentRuns: [], nextStep: 'Explain.', interpretation: 'Retained.' }
+    const result = await executeAutomationDynamicTool({
+      automationTool: { async request() { return {
+        action: 'inspect', automationId: 'automation_synthetic', managed, contextReferences: [],
+        assistantTargetOverride: { model: 'gpt-6.2-sol' }, instructions, title: 'Synthetic routine',
+        executionInspection, effectiveTimeZone: 'UTC', lookupId: 'synthetic',
+        occurrenceProjection: { status: 'resolved', nextOccurrenceAt: null }, routeBinding: 'preserved',
+        schedule: { kind: 'dailyLocal', localTime: '08:00' }, status: 'active', updatedAt: '2030-01-15T10:01:00.000Z',
+      } } },
+      request: { kind: 'automation', request: { action: 'inspect', lookup: 'automation_synthetic' } },
+    })
+    const payload = JSON.parse(result.rpcResult.contentItems[0]!.text)
+    // Managed instructions are reseeded by host maintenance, so no edit flow reads them.
+    expect(payload).toMatchObject({ automationId: 'automation_synthetic', managed, contextReferences: [],
+      executionInspection, updatedAt: '2030-01-15T10:01:00.000Z',
+      ...(managed ? { instructionsOmitted: 'managed_model_preserved' } : { instructions }) })
+    expect(payload).toHaveProperty(managed ? 'instructionsOmitted' : 'instructions')
+    expect(payload).not.toHaveProperty(managed ? 'instructions' : 'instructionsOmitted')
+    expect(payload).not.toHaveProperty('routeBinding')
+  })
+})
+
 describe('automation model patch readback', () => {
   it('returns canonical model and managed ownership after a versioned patch', async () => {
     const selected = { model: 'gpt-6-luna', reasoningEffort: 'high' } as const
@@ -71,9 +124,14 @@ describe('automation model patch readback', () => {
     })
     expect(result.rpcResult.success).toBe(true)
     expect(result.automationSaveReplayed).toBeUndefined()
-    expect(JSON.parse(result.rpcResult.contentItems[0]!.text)).toMatchObject({
-      assistantTargetOverride: selected, managed: false, updatedAt: '2030-01-15T10:01:00.000Z',
+    const readback = JSON.parse(result.rpcResult.contentItems[0]!.text)
+    expect(readback).toMatchObject({
+      assistantTargetOverride: selected, updatedAt: '2030-01-15T10:01:00.000Z',
     })
+    // An ordinary record, a preserved route, and no creation are the patch defaults.
+    for (const omitted of ['managed', 'created', 'routeBinding', 'contextReferences']) {
+      expect(readback).not.toHaveProperty(omitted)
+    }
   })
 })
 

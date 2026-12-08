@@ -5,6 +5,10 @@ import {
 
 import type { HostedMemberChannelBarrierTiming } from "./delivery-latency-trace.ts";
 import { HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS } from "./workspace-system-work.ts";
+import {
+  isHostedClinicalEnrichmentWakeItem,
+  isHostedClinicalSyncWakeItem,
+} from "./clinical-enrichment-wake.ts";
 import { isHostedManualMealPhotoWake } from "./meal-photo-import.ts";
 import { createHash } from "node:crypto";
 
@@ -46,6 +50,7 @@ import {
   getAssistantCronStatus,
   isCanonicalOnboardingFirstPersonalReadAutomationSaveRequest,
   readAssistantOnboardingState,
+  readHostedMailboxAssistantInputItemDetails,
   recordHostedMailboxAssistantInputItem,
   readAssistantInputEvent,
   readAssistantOutboxIntent,
@@ -153,10 +158,7 @@ import {
 import {
   runHostedAssistantAutomationLane,
 } from "./maintenance.ts";
-import {
-  isHostedDeviceSyncMaintenanceModuleLoadError,
-  loadHostedDeviceSyncMaintenanceModule,
-} from "./device-sync-maintenance-import.ts";
+import { resolveHostedDeviceSyncNextWakeAt } from "./device-sync-wake-projection.ts";
 import {
   buildHostedDeviceSyncStatusPrompt,
   type HostedDeviceSyncStatusPromptReconnectTarget,
@@ -187,6 +189,7 @@ import { normalizeHostedFutureWakeAt } from "./wake-time.ts";
 import {
   prepareHostedSystemMailboxItemForCheckpoint,
   recordHostedSystemMailboxItemAfterCheckpoint,
+  recordHostedMemberActionBatch,
   resolveHostedDeviceSyncCompletionRecordInput,
   resolveHostedSystemMailboxNextWakeAt,
   resolveHostedSystemMailboxNextWakeCandidate,
@@ -286,7 +289,7 @@ const HOSTED_RUNTIME_ALLOWED_LOG_KEY_NAMES = new Set([
   "automationPromptPreparationMs",
   "localPathPreview",
 ]);
-const HOSTED_ASSISTANT_AUTOMATION_DETAIL_MAX_KEYS = 40;
+const HOSTED_ASSISTANT_AUTOMATION_DETAIL_MAX_KEYS = 64;
 const HOSTED_ASSISTANT_CRON_STATUS_RETRY_DELAY_MS = 30_000;
 const HOSTED_ASSISTANT_CRON_STATUS_YIELD_POLL_MS = 100;
 const ASSISTANT_AUTOMATION_DELIVERY_AUTHORITY_STALE =
@@ -376,6 +379,8 @@ const HOSTED_MEMBER_PREFERENCE_PRE_PLANNING_MAX_ITEMS = 10;
 export interface HostedWorkspaceRuntimeAssistantPhaseInput
   extends HostedWorkspaceRunnerAssistantPhaseInput {
   foregroundCausalOnly?: boolean;
+  initialAssistantBootstrap?: import("@murphai/operator-config/hosted-assistant-config").HostedAssistantBootstrapResult | null;
+  initialAssistantDefaultTarget?: import("@murphai/operator-config/assistant-backend").AssistantModelTarget | null;
   deviceSyncMessagingReturnTarget?: HostedRuntimeDeviceSyncMessagingReturnTarget | null;
   request: HostedAssistantWorkspaceRuntimeJobInput["request"];
   restored: HostedRestoredExecutionContext;
@@ -418,12 +423,25 @@ async function resolveHostedAssistantInputIdsTurnCommitLinqContexts(input: {
   memberId: string;
   vaultRoot: string;
 }): Promise<HostedAssistantLinqDeliveryContext[]> {
-  const contexts: HostedAssistantLinqDeliveryContext[] = [];
-  for (const inputId of input.inputIds) {
-    const event = await readAssistantInputEvent({
-      inputId,
+  if (input.inputIds.length === 0) {
+    return [];
+  }
+  const [events, mailboxItemDetails] = await Promise.all([
+    Promise.all(input.inputIds.map((inputId) =>
+      readAssistantInputEvent({
+        inputId,
+        vault: input.vaultRoot,
+      })
+    )),
+    readHostedMailboxAssistantInputItemDetails({
+      inputIds: input.inputIds,
       vault: input.vaultRoot,
-    });
+    }).catch(() => new Map<string, { mailboxItemId: string }>()),
+  ]);
+  const contexts: HostedAssistantLinqDeliveryContext[] = [];
+  for (let index = 0; index < input.inputIds.length; index += 1) {
+    const inputId = input.inputIds[index]!;
+    const event = events[index];
     if (!event) {
       throw new AssistantActiveTurnInputUnavailableError(
         "Accepted assistant input authority is temporarily unavailable.",
@@ -437,6 +455,7 @@ async function resolveHostedAssistantInputIdsTurnCommitLinqContexts(input: {
     }
     const context = readHostedAssistantInputLinqDeliveryContext({
       event,
+      mailboxItemId: mailboxItemDetails.get(inputId)?.mailboxItemId ?? null,
       memberId: input.memberId,
     });
     if (!context) {
@@ -495,6 +514,9 @@ function readHostedInitialAssistantInputIds(
     ?? [];
 }
 
+type HostedAssistantOperationEvent = Pick<AssistantInputEventRecord,
+  "inputId" | "conversation" | "replyTarget" | "sourceMetadata">;
+
 function createHostedAssistantAutomationOperationScope(
   input: HostedWorkspaceRuntimeAssistantPhaseInput,
 ): AssistantAutomationOperationScope {
@@ -502,6 +524,7 @@ function createHostedAssistantAutomationOperationScope(
     async runAutoReplyGroup<T>(scopeInput: {
       executionContext: AssistantExecutionContext;
       inputIds: readonly string[];
+      inputEvents?: readonly HostedAssistantOperationEvent[];
       operation(
         executionContext: AssistantExecutionContext,
         turnEnvironment: AssistantTurnEnvironment | null,
@@ -513,6 +536,7 @@ function createHostedAssistantAutomationOperationScope(
     }): Promise<T> {
       const durableContext = await resolveHostedAssistantInputIdsOperationContext({
         inputIds: scopeInput.inputIds,
+        inputEvents: scopeInput.inputEvents,
         memberId: input.request.userId,
         vaultRoot: input.restored.vaultRoot,
       });
@@ -552,6 +576,7 @@ function createHostedAssistantAutomationOperationScope(
 }
 
 async function resolveHostedAssistantInputIdsOperationContext(input: {
+  inputEvents?: readonly HostedAssistantOperationEvent[];
   inputIds: readonly string[];
   memberId: string;
   vaultRoot: string;
@@ -568,9 +593,10 @@ async function resolveHostedAssistantInputIdsOperationContext(input: {
   if (input.inputIds.length === 0) {
     return { linqDeliveryContexts, linqService: null, route: null, telegramSenderHandles };
   }
+  const events = new Map(input.inputEvents?.map((event) => [event.inputId, event]));
   for (const inputId of input.inputIds) {
     try {
-      const event = await readAssistantInputEvent({
+      const event = events.get(inputId) ?? await readAssistantInputEvent({
         inputId,
         vault: input.vaultRoot,
       });
@@ -628,7 +654,7 @@ async function resolveHostedAssistantInputIdsOperationContext(input: {
 }
 
 function readHostedAssistantInputUsageReferralLinqService(
-  event: AssistantInputEventRecord | null,
+  event: HostedAssistantOperationEvent | null,
 ): HostedUsageReferralLinqService | null {
   const sourceMetadata = event?.sourceMetadata;
   if (
@@ -665,7 +691,7 @@ function resolveUnambiguousHostedUsageReferralLinqService(
  * source channel agreeing with the reply target.
  */
 function readHostedAssistantInputTelegramGroupSenderHandle(
-  event: AssistantInputEventRecord | null,
+  event: HostedAssistantOperationEvent | null,
 ): string | null {
   const sourceMetadata = event?.sourceMetadata;
   if (
@@ -681,7 +707,8 @@ function readHostedAssistantInputTelegramGroupSenderHandle(
 }
 
 function readHostedAssistantInputLinqDeliveryContext(input: {
-  event: AssistantInputEventRecord | null;
+  event: HostedAssistantOperationEvent | null;
+  mailboxItemId?: string | null;
   memberId: string;
 }): HostedAssistantLinqDeliveryContext | null {
   const event = input.event;
@@ -712,10 +739,12 @@ function readHostedAssistantInputLinqDeliveryContext(input: {
   if (!threadId) {
     return null;
   }
+  const mailboxItemId = normalizeAssistantRouteString(input.mailboxItemId);
   return {
     directRecipientPhoneNumber:
       normalizeAssistantRouteString(sourceMetadata.senderHandle),
     fromPhoneNumber: null,
+    ...(mailboxItemId ? { mailboxItemId } : {}),
     replyToMessageId: normalizeAssistantRouteString(replyTarget.messageId),
     // Only a group thread carries external thread-route authority. Leaving it
     // null for a direct conversation keeps the group resolvers structurally
@@ -960,24 +989,84 @@ type MemberNotificationRouteResolver = (
 
 function saveHostedAutomation(
   writeFields: Omit<UpsertAutomationInput, "automationId" | "createOnly" | "slug">,
-  automationId: string | undefined,
-  slug: string | undefined,
+  request: Pick<UpsertAutomationInput, "automationId" | "slug" | "requestedAt">,
   acceptedInputIds: readonly string[] | undefined,
   claimedAutomationIds: Set<string>,
 ): Promise<Pick<UpsertAutomationResult, "created" | "record">> {
+  const { automationId, slug } = request;
+  // Onboarding sets its own due time from the completion transition.
+  const requestedAt = automationId === MURPH_ONBOARDING_FIRST_PERSONAL_READ_AUTOMATION_ID
+    ? undefined : request.requestedAt ?? new Date().toISOString();
   if (!automationId && !slug && acceptedInputIds?.length) {
     return createAutomationForInputs({
       ...writeFields,
+      requestedAt,
       acceptedInputIds,
       claimedAutomationIds,
     });
   }
   return upsertAutomation({
     ...writeFields,
+    requestedAt,
     ...(automationId ? { automationId } : {}),
     ...(slug ? { slug } : {}),
     createOnly: true,
   });
+}
+
+function buildHostedMemberNotificationRouteResolverField(
+  effectsPort: Pick<
+    HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"],
+    | "resolveMemberDirectThreadNotificationRoute"
+    | "resolveMemberDirectThreadNotificationRoutes"
+    | "resolveMemberNotificationRoute"
+  >,
+): Pick<
+  NonNullable<AssistantExecutionContext["hosted"]>,
+  "resolveMemberNotificationRoute" | "resolveMemberNotificationRoutes"
+> {
+  const resolveDirectThreads = effectsPort.resolveMemberDirectThreadNotificationRoutes;
+  const resolveDirectThread = effectsPort.resolveMemberDirectThreadNotificationRoute;
+  const resolveMemberRoute = effectsPort.resolveMemberNotificationRoute;
+  if (!resolveDirectThreads && !resolveDirectThread && !resolveMemberRoute) {
+    return {};
+  }
+  const resolveMemberNotificationRoutes = async (context?: {
+    signal?: AbortSignal | null;
+  }) => {
+    const rawRoutes = resolveDirectThreads
+      ? await resolveDirectThreads(context)
+      : resolveDirectThread
+        ? [await resolveDirectThread(context)]
+        : [await resolveMemberRoute?.(context)];
+    if (
+      !resolveDirectThreads
+      && !resolveDirectThread
+      && rawRoutes.some((route) => route?.delivery.kind === "participant")
+    ) {
+      throw Object.assign(
+        new VaultCliError(
+          "ASSISTANT_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+          "Hosted member direct thread route could not be verified from a participant-only destination.",
+        ),
+        { retryable: true },
+      );
+    }
+    return rawRoutes.flatMap((route) =>
+      route
+      && route.threadIsDirect === true
+      && route.delivery.kind === "thread"
+      && (route.channel === "linq" || route.channel === "telegram")
+        ? [automationRouteSchema.parse(buildHostedNotificationAutomationRoute(route))]
+        : [],
+    );
+  };
+  return {
+    resolveMemberNotificationRoute: async (context?: {
+      signal?: AbortSignal | null;
+    }) => (await resolveMemberNotificationRoutes(context))[0] ?? null,
+    resolveMemberNotificationRoutes,
+  };
 }
 
 function createHostedAssistantAutomationTool(input: {
@@ -1129,8 +1218,7 @@ function createHostedAssistantAutomationTool(input: {
         };
         const result = await saveHostedAutomation(
           writeFields,
-          request.automationId,
-          request.slug,
+          request,
           context?.acceptedInputIds,
           claimedAutomationIds,
         );
@@ -1199,6 +1287,7 @@ function createHostedAssistantAutomationTool(input: {
           ? {}
           : { plannedOccurrenceOffsetMs: request.plannedOccurrenceOffsetMs }),
         lookup: request.lookup,
+        resumeAt: request.resumeAt,
         ...(request.retargetToCurrentConversation === true
           ? { route }
           : {}),
@@ -1629,6 +1718,9 @@ function buildHostedPhaseOptionalTools(
             input.runtime.platform.assistantPersonalizationToolPort,
         }
       : {}),
+    ...(input.runtime.platform.groupToolPort
+      ? { myGameRemindersTool: input.runtime.platform.groupToolPort }
+      : {}),
     ...(input.runtime.platform.usageDiagnosticsPort
       ? { usageDiagnostics: input.runtime.platform.usageDiagnosticsPort }
       : {}),
@@ -1794,8 +1886,12 @@ export async function runHostedWorkspaceAssistantPhase(
             signal: channelAbortController.signal,
           });
         },
+        ...buildHostedBestEffortDiagnosticScheduler(
+          input.trackLocalWorkspaceMutationCompletion,
+        ),
         assistantConfigurationTool:
           input.runtime.platform.assistantConfigurationToolPort ?? null,
+        customConnections: input.runtime.platform.customConnections,
         connectedApps: input.runtime.platform.connectedApps ?? null,
         ...(clinicalRecordsConnectLinkTool ? { clinicalRecordsConnectLinkTool } : {}),
         physicalNotes: input.runtime.platform.physicalNotes ?? null,
@@ -1826,6 +1922,7 @@ export async function runHostedWorkspaceAssistantPhase(
           wake,
         }),
         channelTypingDependencies: createHostedAssistantChannelTypingDependencies({
+          effectsPort: input.runtime.platform.effectsPort,
           forwardedEnv: input.runtime.forwardedEnv,
           latencyTraceContext: initialLinqLatencyTraceContext,
           linqDeliveryContexts: initialLinqDeliveryContexts,
@@ -1889,6 +1986,9 @@ export async function runHostedWorkspaceAssistantPhase(
           }),
         providerFetch: input.runtime.platform.providerFetch ?? null,
         publicInternetFetch: input.runtime.platform.publicInternetFetch ?? null,
+        ...buildHostedMemberNotificationRouteResolverField(
+          input.runtime.platform.effectsPort,
+        ),
         resolveScheduledExternalThreadRoute: async ({
           channel,
           signal,
@@ -1919,6 +2019,7 @@ export async function runHostedWorkspaceAssistantPhase(
           return { ...authority, threadIsDirect: result.threadIsDirect };
         },
         resolveScheduledLinqRoute: async ({
+          idempotencyKey,
           fromPhoneNumber,
           homeRouteFallbackAllowed,
           signal,
@@ -1936,6 +2037,7 @@ export async function runHostedWorkspaceAssistantPhase(
           }
           const authority = await assertEngagement({
             authorityCheckOnly: true,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
             ...(fromPhoneNumber ? { fromPhoneNumber } : {}),
             homeRouteFallbackAllowed,
             target,
@@ -1957,6 +2059,7 @@ export async function runHostedWorkspaceAssistantPhase(
             resolvedRoute.conversationThreadId?.trim() ?? "";
           return {
             ...(conversationThreadId ? { conversationThreadId } : {}),
+            ...(authority.clinicalReplyAuthorized === true ? { clinicalReplyAuthorized: true } : {}),
             ...(authority.deliveryBlockCode
               ? { deliveryBlockCode: authority.deliveryBlockCode }
               : {}),
@@ -1971,10 +2074,7 @@ export async function runHostedWorkspaceAssistantPhase(
         userEnvKeys: Object.keys(input.runtime.userEnv),
       },
     },
-    {
-      homeDirectory: input.restored.operatorHomeRoot,
-      runtimeEnv: input.runtimeEnv,
-    },
+    buildHostedExecutionDefaultTargetOptions(input),
   );
   const executionTargetHydrateMs = elapsedSince(executionTargetHydrateStartedAt);
   const automationOperationScope = createHostedAssistantAutomationOperationScope(input);
@@ -2023,8 +2123,9 @@ export async function runHostedWorkspaceAssistantPhase(
         systemMailboxResult: systemMailboxMaintenance.result,
       });
     }
-    const managedAutomationsResult = hasFreshConversationInput
-      || systemMailboxMaintenance.pendingAssistantInputWakeAt !== null
+    // Dispatch queued output before preparing another background decision.
+    const managedAutomationsResult = hasAssistantInputAtPassStart
+      || hasPostCheckpointAssistantDelivery(systemMailboxMaintenance.result)
       ? null
       : mergeHostedAssistantPhaseResults(
           await applyHostedManagedAutomationsBestEffort({
@@ -2172,9 +2273,7 @@ export async function runHostedWorkspaceAssistantPhase(
         wake,
         buildHostedAssistantAutomationBootstrapEnv(input),
         input.runtime.resolvedConfig,
-        {
-          operatorHomeRoot: input.restored.operatorHomeRoot,
-        },
+        buildHostedAutomationBootstrapOptions(input),
       );
       if (!assistantAutomationScheduleTrackingStarted) {
         input.clearAssistantAutomationScheduleChanged?.();
@@ -2398,19 +2497,18 @@ export async function runHostedWorkspaceAssistantPhase(
     const preForegroundTiming: HostedAssistantPreForegroundTiming = {
       turnTimingPreForegroundPreludeMs: deviceWakeProjectionStartedAt - postAutomationStartedAt,
     };
-    const deviceSyncFollowUpWake = await resolveHostedDeviceSyncFollowUpWake({
+    const deviceSyncFollowUpWake = resolveHostedDeviceSyncFollowUpWake({
       input,
       pendingAssistantInputWakeAt: systemMailboxMaintenance.pendingAssistantInputWakeAt,
-      timing: preForegroundTiming,
     });
     preForegroundTiming.turnTimingDeviceWakeProjectionMs =
       performance.now() - deviceWakeProjectionStartedAt;
-    const systemMailboxWakeStartedAt = performance.now();
+    const systemMailboxWakeProjectionStartedAt = performance.now();
     const systemMailboxWake = await resolveHostedSystemMailboxNextWakeCandidate({
       vaultRoot: input.restored.vaultRoot,
     });
     preForegroundTiming.turnTimingSystemMailboxWakeProjectionMs =
-      performance.now() - systemMailboxWakeStartedAt;
+      performance.now() - systemMailboxWakeProjectionStartedAt;
     const systemMailboxWakeAt = systemMailboxWake.at;
     const initialProviderCleanupCheckpoint =
       deferredPendingSystemMailboxMaintenance?.initialProviderCleanupCheckpoint
@@ -2431,12 +2529,13 @@ export async function runHostedWorkspaceAssistantPhase(
     });
     preForegroundTiming.turnTimingProviderCleanupPlanningMs =
       performance.now() - providerCleanupPlanningStartedAt;
-    const providerCleanupOwnedByPostCheckpointDelivery =
-      postCheckpointDeliveryResultOwnsProviderCleanup(continuingSystemMailboxResult);
     const currentLinqDeliveryContexts = resolveHostedCurrentLinqDeliveryContexts(
       input,
       initialLinqDeliveryContexts,
     );
+    // Maintenance validates this selected-input deadline; aggregate wakes never
+    // acquire retry authority merely by sharing the assistant wake reason.
+    const invocationLocalAssistantWakeAt = assistantMetrics.assistantAutomationSelectedInputWakeAt;
     if (foregroundAssistantPass) {
       const foregroundCronReconciliationWake =
         input.assistantAutomationScheduleChanged?.() === true
@@ -2488,7 +2587,7 @@ export async function runHostedWorkspaceAssistantPhase(
       }
       const foregroundResult = withFreshHostedManagedAutomationsAfterCheckpoint({
         input,
-        result: mergeContinuingSystemMailboxResult(foregroundAssistantResult),
+        result: mergeContinuingSystemMailboxResult({ ...foregroundAssistantResult, invocationLocalAssistantWakeAt }),
       });
       const result = withPostForegroundMemberMaintenanceAfterCheckpoint({
         executionContext,
@@ -2509,6 +2608,8 @@ export async function runHostedWorkspaceAssistantPhase(
       }
       return result;
     }
+    const providerCleanupOwnedByPostCheckpointDelivery =
+      hasPostCheckpointAssistantDelivery(continuingSystemMailboxResult);
     const assistantCronWakeAfterPass =
       shouldResolveHostedAssistantCronWakeAfterAssistantPass({
         assistantMetrics,
@@ -2552,6 +2653,13 @@ export async function runHostedWorkspaceAssistantPhase(
           vaultRoot: input.restored.vaultRoot,
         })
       : null;
+    const assistantAutomationWakeIsAutonomous = hostedAssistantAutomationWakeIsAutonomous({
+      wakeAt: assistantNextWakeAt,
+      autonomousAt: assistantMetrics.assistantAutomationAutonomousNextWakeAt,
+      selectedInputAt: assistantMetrics.assistantAutomationSelectedInputWakeAt,
+      routingAt: assistantMetrics.assistantAutomationRoutingNextWakeAt,
+      outboxAt: outboxWakeAt,
+    });
     const providerCleanupScheduledWakeAt = deliveryEffects.length === 0
       ? await resolveHostedProviderCleanupScheduledWakeAt({
           nowMs: resolveHostedAssistantPhaseNowMs(input),
@@ -2591,7 +2699,8 @@ export async function runHostedWorkspaceAssistantPhase(
       nextWake = createHostedRuntimeWakeCandidate(postDelivery.nextWakeAt, postDelivery.nextWakeReason);
     } else {
       nextWake = selectHostedRuntimeWakeCandidate([
-        createHostedRuntimeWakeCandidate(assistantNextWakeAt, assistantNextWakeReason),
+        createHostedRuntimeWakeCandidate(assistantNextWakeAt, assistantNextWakeReason,
+          assistantAutomationWakeIsAutonomous),
         assistantCronWakeAfterPassCandidate,
         deviceSyncFollowUpWake,
         createHostedRuntimeWakeCandidate(
@@ -2602,6 +2711,7 @@ export async function runHostedWorkspaceAssistantPhase(
         createHostedRuntimeWakeCandidate(
           providerCleanupScheduledWakeAt,
           HOSTED_ASSISTANT_WAKE_REASON,
+          true,
         ),
       ]);
     }
@@ -2654,7 +2764,9 @@ export async function runHostedWorkspaceAssistantPhase(
       return await withHostedAutoReplyRouteMaintenanceAfterDelivery({
         input,
         result: mergeContinuingSystemMailboxResult({
+          invocationLocalAssistantWakeAt,
           ...(nextWakeAt ? { nextWakeAt } : {}),
+          nextWakeAutonomous: nextWake.autonomous,
           ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
             ? { nextWakeReason: nextWake.reason }
             : {}),
@@ -2665,6 +2777,7 @@ export async function runHostedWorkspaceAssistantPhase(
     }
 
     const result = mergeContinuingSystemMailboxResult({
+      invocationLocalAssistantWakeAt,
       // Inline delivery retains the same selected-input continuation as the
       // former post-phase delivery work, without keeping a callback alive.
       ...(postDelivery ? { afterCheckpointKeepsForegroundImportLoop: true as const } : {}),
@@ -2728,6 +2841,7 @@ export async function runHostedWorkspaceAssistantPhase(
               wakeStateProgressed,
             }),
       nextWakeAt,
+      nextWakeAutonomous: nextWake.autonomous,
       ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
         ? { nextWakeReason: nextWake.reason }
         : {}),
@@ -3529,7 +3643,7 @@ function withHostedRuntimeProjectionCheckpointRequest(input: {
     : input.result;
 }
 
-function postCheckpointDeliveryResultOwnsProviderCleanup(
+function hasPostCheckpointAssistantDelivery(
   result: HostedWorkspaceRunnerAssistantPhaseResult | null,
 ): boolean {
   return result?.checkpointReason === "outbox_sending";
@@ -3549,10 +3663,12 @@ function mergeContinuingSystemMailboxAssistantPhaseResult(input: {
     createHostedRuntimeWakeCandidate(
       input.systemMailboxResult.nextWakeAt ?? null,
       input.systemMailboxResult.nextWakeReason ?? "assistant",
+      input.systemMailboxResult.nextWakeAutonomous === true,
     ),
     createHostedRuntimeWakeCandidate(
       input.assistantResult.nextWakeAt ?? null,
       input.assistantResult.nextWakeReason ?? "assistant",
+      input.assistantResult.nextWakeAutonomous === true,
     ),
   ]);
   const redactedStatus = mergeHostedRuntimeRedactedStatus(
@@ -3611,70 +3727,39 @@ function mergeContinuingSystemMailboxAssistantPhaseResult(input: {
   const foregroundReplyFailed = input.assistantResult.foregroundReplyFailed;
   const invocationLocalAssistantWakeAt =
     input.assistantResult.invocationLocalAssistantWakeAt ?? null;
-  if (progressedResult) {
-    return withHostedRuntimeProjectionCheckpointRequest({
-      requested: hostedRuntimeProjectionCheckpointWasRequested([
-        input.systemMailboxResult,
-        input.assistantResult,
-      ]),
-      result: {
-        ...(afterCheckpoint ? { afterCheckpoint } : {}),
-        ...(afterDurableCheckpoint ? { afterDurableCheckpoint } : {}),
-        ...(browserVaultReplicaRefreshRequested
-          ? { browserVaultReplicaRefreshRequested: true }
-          : {}),
-        ...(afterCheckpointKeepsForegroundImportLoop
-          ? { afterCheckpointKeepsForegroundImportLoop: true }
-          : {}),
-        checkpointReason: progressedResult.checkpointReason,
-        ...(foregroundReplyFailed === undefined
-          ? {}
-          : { foregroundReplyFailed }),
-        ...(foregroundPrioritySystemCompletionProcessed
-          ? { foregroundPrioritySystemCompletionProcessed: true }
-          : {}),
-        ...(invocationLocalAssistantWakeAt
-          ? { invocationLocalAssistantWakeAt }
-          : {}),
-        ...(systemMailboxProgressed
-          ? { systemMailboxProgressed: true as const }
-          : {}),
-        ...(hasNextWakeAt ? { nextWakeAt: nextWake.at } : {}),
-        ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
-          ? { nextWakeReason: nextWake.reason }
-          : {}),
-        progressed: true,
-        ...(redactedStatus ? { redactedStatus } : {}),
-      },
-    });
-  }
-
+  const common = {
+    preparedSystemMailboxItemId: input.assistantResult.preparedSystemMailboxItemId
+      ?? input.systemMailboxResult.preparedSystemMailboxItemId,
+    ...(browserVaultReplicaRefreshRequested
+      ? { browserVaultReplicaRefreshRequested: true as const }
+      : {}),
+    ...(foregroundReplyFailed === undefined ? {} : { foregroundReplyFailed }),
+    ...(foregroundPrioritySystemCompletionProcessed
+      ? { foregroundPrioritySystemCompletionProcessed: true as const }
+      : {}),
+    ...(invocationLocalAssistantWakeAt ? { invocationLocalAssistantWakeAt } : {}),
+    ...(systemMailboxProgressed ? { systemMailboxProgressed: true as const } : {}),
+    ...(hasNextWakeAt ? { nextWakeAt: nextWake.at } : {}),
+    nextWakeAutonomous: nextWake.autonomous,
+    ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
+      ? { nextWakeReason: nextWake.reason }
+      : {}),
+    ...(redactedStatus ? { redactedStatus } : {}),
+  };
   return withHostedRuntimeProjectionCheckpointRequest({
-    requested: hostedRuntimeProjectionCheckpointWasRequested([
-      input.systemMailboxResult,
-      input.assistantResult,
-    ]),
-    result: {
-      ...(browserVaultReplicaRefreshRequested
-        ? { browserVaultReplicaRefreshRequested: true }
-        : {}),
-      ...(foregroundReplyFailed === undefined ? {} : { foregroundReplyFailed }),
-      ...(foregroundPrioritySystemCompletionProcessed
-        ? { foregroundPrioritySystemCompletionProcessed: true }
-        : {}),
-      ...(invocationLocalAssistantWakeAt
-        ? { invocationLocalAssistantWakeAt }
-        : {}),
-      ...(systemMailboxProgressed
-        ? { systemMailboxProgressed: true as const }
-        : {}),
-      ...(hasNextWakeAt ? { nextWakeAt: nextWake.at } : {}),
-      ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
-        ? { nextWakeReason: nextWake.reason }
-        : {}),
-      progressed: false,
-      ...(redactedStatus ? { redactedStatus } : {}),
-    },
+    requested: hostedRuntimeProjectionCheckpointWasRequested(results),
+    result: progressedResult
+      ? {
+          ...common,
+          ...(afterCheckpoint ? { afterCheckpoint } : {}),
+          ...(afterDurableCheckpoint ? { afterDurableCheckpoint } : {}),
+          ...(afterCheckpointKeepsForegroundImportLoop
+            ? { afterCheckpointKeepsForegroundImportLoop: true }
+            : {}),
+          checkpointReason: progressedResult.checkpointReason,
+          progressed: true,
+        }
+      : { ...common, progressed: false },
   });
 }
 
@@ -3698,7 +3783,7 @@ async function finalizeHostedBackgroundMaintenanceResult(input: {
   const result = input.result;
   if (
     !providerCleanupPlan.requiresCheckpoint
-    || postCheckpointDeliveryResultOwnsProviderCleanup(result)
+    || hasPostCheckpointAssistantDelivery(result)
   ) {
     return result;
   }
@@ -3854,22 +3939,21 @@ interface DeferredHostedSystemMailboxPostCheckpointRecord {
   };
 }
 
-function shouldDeferHostedSystemMailboxRecordAfterDurableCheckpoint(
-  input: HostedSystemMailboxPendingItem,
-): boolean {
-  return input.postCheckpointRecord?.kind === "vault-share.projection";
-}
-
 function deferHostedSystemMailboxPostCheckpointRecord(input: Parameters<
   typeof recordHostedSystemMailboxItemAfterCheckpoint
 >[0] & {
   followUpWakeAt: string;
-}): DeferredHostedSystemMailboxPostCheckpointRecord {
-  const { followUpWakeAt, ...recordInput } = input;
+  batch?: readonly HostedSystemMailboxPendingItem[];
+}): DeferredHostedSystemMailboxPostCheckpointRecord | null {
+  const { followUpWakeAt, batch, ...recordInput } = input;
   const requiresVaultShareProjectionResult =
     recordInput.item.postCheckpointRecord?.kind === "vault-share.projection";
+  if (!batch && !requiresVaultShareProjectionResult) return null;
   const afterDurableCheckpoint: HostedWorkspaceDurableCheckpointEffect = Object.assign(
     async (context?: HostedWorkspaceDurableCheckpointEffectContext) => {
+      if (batch) {
+        return await recordHostedMemberActionBatch({ ...recordInput, items: batch, signal: context?.signal });
+      }
       const result = await recordHostedSystemMailboxItemAfterCheckpoint({
         ...recordInput,
         ...(requiresVaultShareProjectionResult && context?.vaultShareProjectionResult
@@ -3898,7 +3982,9 @@ function deferHostedSystemMailboxPostCheckpointRecord(input: Parameters<
             requiresFollowUpCheckpoint: true,
           },
         }
-      : {},
+      : {
+          checkpointStartByMs: Date.now(),
+        },
   );
   return {
     afterDurableCheckpoint,
@@ -4178,7 +4264,9 @@ function resolveHostedAssistantCronWakeCandidate(input: {
   state: HostedAssistantCronWakeState;
 }): HostedRuntimeWakeCandidate | null {
   if (input.state.available) {
-    return input.state.wake;
+    return input.state.wake?.at
+      ? { ...input.state.wake, autonomous: true }
+      : input.state.wake;
   }
 
   return createExistingHostedAssistantWorkspaceWakeCandidate(input.phaseInput);
@@ -4221,6 +4309,7 @@ function withHostedRuntimeWakeCandidate(input: {
     ? createHostedRuntimeWakeCandidate(
         input.result.nextWakeAt ?? null,
         input.result.nextWakeReason ?? "assistant",
+        input.result.nextWakeAutonomous === true,
       )
     : null;
   const nextWake = selectHostedRuntimeWakeCandidate([
@@ -4243,9 +4332,11 @@ function withHostedRuntimeWakeCandidate(input: {
   const result = { ...input.result };
   delete result.nextWakeAt;
   delete result.nextWakeReason;
+  delete result.nextWakeAutonomous;
   const nextResult: HostedWorkspaceRunnerAssistantPhaseResult = {
     ...result,
     ...(nextWake.at ? { nextWakeAt: nextWake.at } : {}),
+    nextWakeAutonomous: nextWake.autonomous,
     ...(nextWakeReason
       ? { nextWakeReason }
       : {}),
@@ -4383,6 +4474,20 @@ async function resolveHostedDefaultProcessingWakeState(input: {
   if (
     systemMailboxWake.executionClass === "default_owned"
     && hostedRuntimeWakeCandidateIsDue(systemMailboxWake, nowMs)
+  ) {
+    return createUnavailableHostedAssistantCronWakeState();
+  }
+  const systemMailboxState = await readHostedSystemMailboxState(
+    input.phaseInput.restored.vaultRoot,
+  );
+  // Default-owned clinical work claimed asynchronously by workspaceSystemWork
+  // runs with status "sending" while the foreground phase runs; keep the
+  // default wake alive instead of disproving it or handing off mid-sync.
+  if (
+    systemMailboxState.pending.some((item) =>
+      item.status === "sending"
+      && (isHostedClinicalSyncWakeItem(item) || isHostedClinicalEnrichmentWakeItem(item))
+    )
   ) {
     return createUnavailableHostedAssistantCronWakeState();
   }
@@ -4898,6 +5003,7 @@ async function runRequiredGroupRoomModelInitializationPhase(input: {
     continueAssistantLane: true,
     result: {
       checkpointReason: "system_mailbox_receipt",
+      preparedSystemMailboxItemId: preparation.itemId,
       progressed: true,
       redactedStatus: {
         hostedGroupRoomModelInitializationProcessed: 1,
@@ -4934,6 +5040,7 @@ function buildPrePlanningMemberPreferencesMailboxProcessedResult(input: {
   return {
     ...(afterCheckpoint ? { afterCheckpoint } : {}),
     checkpointReason: "system_mailbox_receipt",
+    preparedSystemMailboxItemId: input.preparation.itemId,
     progressed: true,
     redactedStatus: {
       hostedMemberPreferencesPrePlanningProcessed: input.processed,
@@ -5542,6 +5649,7 @@ async function runSystemMailboxMaintenancePhase(
     ?? (deferSystemMailboxPreparationForDelivery
       ? null
       : await prepareHostedSystemMailboxItemForCheckpoint({
+          batchMemberActions: !hasBackgroundSelection,
           ...(input.backgroundRouteActions
             ? { allowedRouteActions: input.backgroundRouteActions }
             : {}),
@@ -5635,6 +5743,7 @@ async function runSystemMailboxMaintenancePhase(
     shouldYieldAfterSystemMailboxPreparation,
     systemMailboxPreparation,
   });
+  const systemMailboxDeliveryOwnsThisPass = systemMailboxDeliveryEffects.length > 0;
   const foregroundCausalDeliveryOwnsThisPass =
     isForegroundCausalSystemMailboxPreparation(systemMailboxPreparation)
     && systemMailboxDeliveryEffectsForDispatch.length > 0;
@@ -5694,7 +5803,7 @@ async function runSystemMailboxMaintenancePhase(
   initialProviderCleanupCheckpoint = cleanupPlan.checkpoint;
   const deviceSyncFollowUpWake = phaseInput.foregroundCausalOnly === true
     ? null
-    : await resolveHostedDeviceSyncFollowUpWake({
+    : resolveHostedDeviceSyncFollowUpWake({
         input: phaseInput,
         pendingAssistantInputWakeAt,
       });
@@ -5752,8 +5861,8 @@ async function runSystemMailboxMaintenancePhase(
       : null,
   ]);
   const nextWakeAt = nextWake.at;
-  const shouldRecordSystemMailbox = systemMailboxPreparation.status === "processed"
-    || systemMailboxPreparation.status === "recording";
+  const preparedCount = countPreparedSystemMailboxItems(systemMailboxPreparation);
+  const shouldRecordSystemMailbox = preparedCount > 0;
   const browserVaultReplicaRefreshRequested =
     isBrowserVaultReplicaRefreshSystemMailboxPreparation(systemMailboxPreparation);
   const foregroundPrioritySystemCompletionProcessed =
@@ -5812,7 +5921,7 @@ async function runSystemMailboxMaintenancePhase(
       ? false
       : !modelFreeSystemMailboxOwnerDue
         && !modelFreeSystemMailboxSuccessorOwnerDue
-        && !foregroundCausalDeliveryOwnsThisPass
+        && !systemMailboxDeliveryOwnsThisPass
         && (
           foregroundCausalAttempted
           || foregroundCausalPreparationCompletedWithoutDelivery
@@ -5872,6 +5981,7 @@ async function runSystemMailboxMaintenancePhase(
         ? { nextWakeReason: nextWake.reason }
         : {}),
       progressed: true,
+      preparedSystemMailboxItemId: shouldRecordSystemMailbox ? systemMailboxPreparation.itemId : undefined,
       ...(systemMailboxProgressed ? { systemMailboxProgressed: true as const } : {}),
       redactedStatus: {
         ...buildHostedWorkspaceAssistantPhaseRedactedStatus({
@@ -5879,11 +5989,7 @@ async function runSystemMailboxMaintenancePhase(
           nextWakeAt,
           outboxTerminalizedSendingCount: 0,
           progressed: true,
-          systemMailboxPrepared:
-            systemMailboxPreparation.status === "retryable_failed"
-              || systemMailboxPreparation.status === "preempted"
-              ? 0
-              : 1,
+          systemMailboxPrepared: preparedCount,
           systemMailboxRetryableFailed:
             systemMailboxPreparation.status === "retryable_failed" ? 1 : 0,
         }),
@@ -5976,15 +6082,11 @@ async function runSystemMailboxPostCheckpointPhase(input: {
       runtime: input.input.runtime,
       vaultRoot: input.input.restored.vaultRoot,
     };
-    const deferredSystemMailboxRecord =
-      shouldDeferHostedSystemMailboxRecordAfterDurableCheckpoint(
-        input.systemMailboxPreparation.item,
-      )
-        ? deferHostedSystemMailboxPostCheckpointRecord({
-            ...statusCallbackInput,
-            followUpWakeAt: new Date(resolveHostedAssistantPhaseNowMs(input.input)).toISOString(),
-          })
-        : null;
+    const deferredSystemMailboxRecord = deferHostedSystemMailboxPostCheckpointRecord({
+      ...statusCallbackInput,
+      batch: input.systemMailboxPreparation.memberActionBatch,
+      followUpWakeAt: new Date(resolveHostedAssistantPhaseNowMs(input.input)).toISOString(),
+    });
     const clinicalOutcomeCancellation =
       input.systemMailboxPreparation.item.postCheckpointRecord?.kind
         === "clinical-records.outcome-recorded"
@@ -6142,8 +6244,30 @@ async function runSystemMailboxPostCheckpointPhase(input: {
 function deferHostedDeliveryUntilDurableCheckpoint(
   input: Parameters<typeof drainHostedPostCheckpointDelivery>[0],
 ): HostedWorkspaceDurableCheckpointEffect {
-  const effect: HostedWorkspaceDurableCheckpointEffect = async () => {
-    const postDelivery = await drainHostedPostCheckpointDelivery(input);
+  const effect: HostedWorkspaceDurableCheckpointEffect = async (context) => {
+    // A current-turn batch keeps its existing delivery priority. Scheduler
+    // notifications preempt background batches; phase cancellation applies to both.
+    const interruption = input.assistantDeliveryEffects.some((effect) =>
+      effect.deliveryPhase === "foreground_current_turn") ? null : context?.signal;
+    const signal = interruption
+      ? input.input.signal
+        ? AbortSignal.any([input.input.signal, interruption])
+        : interruption
+      : input.input.signal;
+    const postDelivery = await drainHostedPostCheckpointDelivery({
+      ...input,
+      input: {
+        ...input.input,
+        signal,
+        backgroundMaintenanceSignal: signal
+          ? input.input.backgroundMaintenanceSignal
+            ? AbortSignal.any([input.input.backgroundMaintenanceSignal, signal])
+            : signal
+          : input.input.backgroundMaintenanceSignal,
+      },
+      shouldYieldBackgroundDrain: () =>
+        signal?.aborted === true || input.shouldYieldBackgroundDrain?.() === true,
+    });
     return {
       nextWakeAt: postDelivery.nextWakeAt ?? null,
       nextWakeReason: postDelivery.nextWakeReason ?? null,
@@ -6278,13 +6402,6 @@ async function runForegroundAssistantReplyPhase(input: {
     assistantOutboxOnlyNextWakeAt:
       input.assistantMetrics.assistantAutomationOutboxOnlyNextWakeAt ?? null,
   });
-  const selectedInputWakeAt = resolveHostedAssistantAutomationNextWakeAt({
-    input: input.input,
-    nextWakeAt: input.assistantMetrics.assistantAutomationSelectedInputWakeAt ?? null,
-  });
-  const invocationLocalAssistantWake = selectedInputWakeAt
-    ? { invocationLocalAssistantWakeAt: selectedInputWakeAt }
-    : {};
 
   let nextWake: HostedRuntimeWakeCandidate;
   let postDelivery: HostedWorkspaceRunnerAssistantPhasePostCheckpoint | null = null;
@@ -6304,6 +6421,7 @@ async function runForegroundAssistantReplyPhase(input: {
       baseNextWake: deliveryBaseNextWake,
       checkpointReason: "outbox_receipt",
       canConsumeWorkspaceAssistantWake: true,
+      foregroundIntentIds: input.currentTurnDeliveryIntentIds,
       foregroundDeliveryPhaseStartedAtMonotonicMs:
         input.foregroundDeliveryPhaseStartedAtMonotonicMs,
       input: input.input,
@@ -6321,7 +6439,7 @@ async function runForegroundAssistantReplyPhase(input: {
       input.foregroundWorkspaceWake,
       input.skippedDeviceSyncWake,
       createHostedRuntimeWakeCandidate(
-        await resolveHostedAssistantOutboxNextWakeAt({ vaultRoot: input.input.restored.vaultRoot }),
+        await resolveHostedDeliveryWakeForPhase(input.input, input.currentTurnDeliveryIntentIds),
         HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
       ),
       input.systemMailboxWake,
@@ -6373,7 +6491,6 @@ async function runForegroundAssistantReplyPhase(input: {
   if (!progressed) {
     return {
       foregroundReplyFailed,
-      ...invocationLocalAssistantWake,
       ...(nextWakeAt ? { nextWakeAt } : {}),
       ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
         ? { nextWakeReason: nextWake.reason }
@@ -6397,7 +6514,6 @@ async function runForegroundAssistantReplyPhase(input: {
           wakeStateProgressed,
         }),
     foregroundReplyFailed,
-    ...invocationLocalAssistantWake,
     nextWakeAt,
     ...(shouldExposeHostedAssistantPhaseNextWakeReason(nextWake.reason)
       ? { nextWakeReason: nextWake.reason }
@@ -6541,6 +6657,18 @@ async function drainHostedDeliveryAfterRequiredPublication(
   }));
 }
 
+function resolveHostedDeliveryWakeForPhase(input: HostedWorkspaceRuntimeAssistantPhaseInput, foregroundIntentIds?: readonly string[]) {
+  const workspace = input.workspace;
+  // Only a full recovery drain can consume an unrelated persisted delivery deadline.
+  const persistedWakeAt = foregroundIntentIds && workspace?.nextDefaultProcessingWakeReason === HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON
+    ? workspace.nextDefaultProcessingWakeAt
+    : foregroundIntentIds && workspace?.nextWakeReason === HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON
+      ? workspace.nextWakeAt : null;
+  return resolveHostedAssistantOutboxNextWakeAt({
+    preferredIntentIds: foregroundIntentIds, persistedWakeAt, vaultRoot: input.restored.vaultRoot,
+  });
+}
+
 async function resolveHostedPostDeliveryNextWake(
   input: Parameters<typeof drainHostedPostCheckpointDelivery>[0],
   outcomes: readonly HostedAssistantDeliveryOutcome[],
@@ -6548,9 +6676,7 @@ async function resolveHostedPostDeliveryNextWake(
 ): Promise<HostedRuntimeWakeCandidate> {
   const postDeliveryPendingAssistantInputWakeAt =
     await resolvePendingAssistantInputWakeAt(input.input, { inspectOnly: true });
-  const postOutboxWakeAt = await resolveHostedAssistantOutboxNextWakeAt({
-    vaultRoot: input.input.restored.vaultRoot,
-  });
+  const postOutboxWakeAt = await resolveHostedDeliveryWakeForPhase(input.input, input.foregroundIntentIds);
   const dropConsumedWorkspaceAssistantWake = (
     candidate: HostedRuntimeWakeCandidate | null,
   ): HostedRuntimeWakeCandidate | null =>
@@ -6632,6 +6758,7 @@ async function drainHostedPostCheckpointDelivery(request: {
   baseNextWake: HostedRuntimeWakeCandidate;
   checkpointReason: HostedWorkspaceRunnerAssistantPhasePostCheckpoint["checkpointReason"];
   canConsumeWorkspaceAssistantWake: boolean;
+  foregroundIntentIds?: readonly string[];
   /** Present only for foreground dispatch; attribution only. */
   foregroundDeliveryPhaseStartedAtMonotonicMs?: number | null;
   input: HostedWorkspaceRuntimeAssistantPhaseInput;
@@ -7653,27 +7780,11 @@ function resolveSkippedDeviceSyncWake(input: {
   return null;
 }
 
-async function resolveHostedDeviceSyncFollowUpWake(input: {
+function resolveHostedDeviceSyncFollowUpWake(input: {
   input: HostedWorkspaceRuntimeAssistantPhaseInput;
   pendingAssistantInputWakeAt: string | null;
-  timing?: HostedAssistantPreForegroundTiming;
-}): Promise<HostedRuntimeWakeCandidate | null> {
-  let localDeviceSyncScheduledWake: HostedRuntimeWakeCandidate | null;
-  try {
-    localDeviceSyncScheduledWake = await resolveHostedLocalDeviceSyncScheduledWake(
-      input.input,
-      input.timing,
-    );
-  } catch (error) {
-    if (!isHostedDeviceSyncMaintenanceModuleLoadError(error)) {
-      throw error;
-    }
-    await writeHostedDeviceSyncFollowUpWakeProjectionModuleLoadFailureRuntimeLog({
-      error,
-      input: input.input,
-    });
-    return null;
-  }
+}): HostedRuntimeWakeCandidate | null {
+  let localDeviceSyncScheduledWake = resolveHostedLocalDeviceSyncScheduledWake(input.input);
   const skippedDeviceSyncWake = resolveSkippedDeviceSyncWake(input);
   if (
     skippedDeviceSyncWake?.at
@@ -7690,7 +7801,7 @@ async function resolveHostedDeviceSyncFollowUpWake(input: {
     skippedDeviceSyncWake,
   ]);
   return selectedDeviceSyncFollowUpWake.at
-    ? selectedDeviceSyncFollowUpWake
+    ? { ...selectedDeviceSyncFollowUpWake, autonomous: true }
     : null;
 }
 
@@ -7728,62 +7839,14 @@ function shouldRescheduleSkippedDeviceSyncWake(
   );
 }
 
-async function writeHostedDeviceSyncFollowUpWakeProjectionModuleLoadFailureRuntimeLog(input: {
-  error: unknown;
-  input: HostedWorkspaceRuntimeAssistantPhaseInput;
-}): Promise<void> {
-  const failure = buildHostedRuntimeFailureDiagnostics(
-    input.error,
-    "Hosted device-sync follow-up wake projection failed to load the maintenance module.",
-  );
-  const moduleLoadErrorCode = isHostedDeviceSyncMaintenanceModuleLoadError(input.error)
-    ? input.error.code
-    : null;
-  await writeHostedRuntimeLogBestEffort({
-    entry: {
-      ...buildHostedRuntimeLogContextFields({
-        attemptId: input.input.request.attemptId,
-        leaseGeneration: input.input.request.leaseGeneration,
-        workspaceVersion: input.input.request.workspaceVersion,
-      }),
-      component: "device-sync",
-      errorCode: moduleLoadErrorCode
-        ? toHostedRuntimeLogCode(moduleLoadErrorCode)
-        : failure.errorCode,
-      eventCode: "device-sync.module_load_failed",
-      level: "warn",
-      phase: "invoke",
-      redactedJson: {
-        ...failure.redactedJson,
-        errorMessagePresent: input.error instanceof Error
-          ? input.error.message.length > 0
-          : input.error !== null && input.error !== undefined,
-        followUpWakeProjection: true,
-        projectionPath: "follow-up-wake",
-      },
-    },
-    platform: input.input.runtime.platform,
-  });
-}
-
-async function resolveHostedLocalDeviceSyncScheduledWake(
+function resolveHostedLocalDeviceSyncScheduledWake(
   input: HostedWorkspaceRuntimeAssistantPhaseInput,
-  timing?: HostedAssistantPreForegroundTiming,
-): Promise<HostedRuntimeWakeCandidate | null> {
+): HostedRuntimeWakeCandidate | null {
   if (!hasHostedDeviceSyncRuntimeConfigured(input)) {
     return null;
   }
 
-  const moduleLoadStartedAt = performance.now();
-  let maintenance: Awaited<ReturnType<typeof loadHostedDeviceSyncMaintenanceModule>>;
-  try {
-    maintenance = await loadHostedDeviceSyncMaintenanceModule();
-  } finally {
-    if (timing) {
-      timing.turnTimingDeviceWakeModuleLoadMs = performance.now() - moduleLoadStartedAt;
-    }
-  }
-  const nextWakeAt = maintenance.resolveHostedDeviceSyncNextWakeAt({
+  const nextWakeAt = resolveHostedDeviceSyncNextWakeAt({
     deviceSyncConfig: input.runtime.resolvedConfig.deviceSync,
     platform: input.runtime.platform,
     vaultRoot: input.restored.vaultRoot,
@@ -8192,8 +8255,6 @@ function isAnchorHostedAssistantAutomationDetailKey(key: string): boolean {
 function isPreferredHostedAssistantAutomationDetailKey(key: string): boolean {
   return isAnchorHostedAssistantAutomationDetailKey(key)
     || key.startsWith("assistantNotification")
-    || key.startsWith("codexInvalidOutput")
-    || key.startsWith("codexResumeFailure")
     || key.startsWith("failure")
     || key.startsWith("routePlanning")
     || key.startsWith("turnTiming");
@@ -8282,7 +8343,7 @@ function normalizeHostedRuntimeRedactedLogObject(
   }
 
   const entries = Object.entries(value);
-  if (entries.length > 8) {
+  if (entries.length > 16) {
     return null;
   }
 
@@ -8908,7 +8969,13 @@ async function readHostedDeviceAccounts(
     ...(sourceProvider ? { sourceProviderSlug: sourceProvider } : {}),
   });
   return {
-    accounts: snapshot.connections.map(({ connection, localState }) => ({
+    accounts: snapshot.connections.map(({ connection, localState, sources }) => ({
+      sources: (sources ?? []).map((source) => ({
+        sourceProvider: source.sourceProviderSlug,
+        status: source.status,
+        firstSeenAt: source.firstSeenAt,
+        lastDataAt: source.lastDataAt,
+      })),
       accountId: connection.id,
       displayName: connection.displayName,
       lastErrorCode: localState.lastErrorCode,
@@ -8920,6 +8987,19 @@ async function readHostedDeviceAccounts(
     provider,
     sourceProvider,
   };
+}
+
+async function disconnectHostedDeviceAccount(
+  deviceSyncPort: NonNullable<HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["deviceSyncPort"]>,
+  connectionId: string,
+  acceptedInputAuthority: { assistantInputId: string } | undefined,
+  signal: AbortSignal | null,
+) {
+  if (!deviceSyncPort.disconnectAccount || !acceptedInputAuthority) {
+    throw new VaultCliError("device_disconnect_unavailable", "Device disconnection requires a private member request.");
+  }
+  const result = await deviceSyncPort.disconnectAccount({ connectionId, signal });
+  return { action: "disconnect" as const, ...result };
 }
 
 function resolveHostedWorkspaceDeviceTool(input: {
@@ -8941,6 +9021,10 @@ function resolveHostedWorkspaceDeviceTool(input: {
       }
       if (request.action === "list_accounts") {
         return readHostedDeviceAccounts(deviceSyncPort, request, signal);
+      }
+
+      if (request.action === "disconnect") {
+        return disconnectHostedDeviceAccount(deviceSyncPort, request.accountId, context?.acceptedInputAuthority, signal);
       }
 
       if (request.action === "reconcile") {
@@ -9070,12 +9154,11 @@ function resolveHostedDeviceToolConnectProvider(input: {
 function resolveHostedClinicalRecordsConnectLinkTool(
   port: HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["clinicalRecordsPort"],
 ): NonNullable<AssistantExecutionContext["hosted"]>["clinicalRecordsConnectLinkTool"] | undefined {
-  const createConnectLink = port?.createConnectLink?.bind(port);
-  if (!createConnectLink) {
+  if (!port?.createConnectLink) {
     return undefined;
   }
 
-  return { createConnectLink };
+  return { createConnectLink: port.createConnectLink.bind(port), searchDirectory: port.searchDirectory.bind(port) };
 }
 
 function shouldWriteHostedDeviceConnectContextLog(input: {
@@ -9224,6 +9307,20 @@ function assistantMetricsProgressed(
   );
 }
 
+function hostedAssistantAutomationWakeIsAutonomous(input: {
+  autonomousAt?: string | null;
+  outboxAt?: string | null;
+  routingAt?: string | null;
+  selectedInputAt?: string | null;
+  wakeAt: string | null;
+}): boolean {
+  return input.wakeAt !== null
+    && input.wakeAt === input.autonomousAt
+    && input.wakeAt !== input.selectedInputAt
+    && input.wakeAt !== input.routingAt
+    && input.wakeAt !== input.outboxAt;
+}
+
 function resolveHostedAssistantAutomationNextWakeReason(input: {
   assistantNextWakeAt: string | null;
   assistantOutboxOnlyNextWakeAt: string | null;
@@ -9280,6 +9377,11 @@ function resolveHostedAssistantTimerCheckpointReason(input: {
     return "provider_cleanup";
   }
   return "canonical_runtime_commit";
+}
+
+function countPreparedSystemMailboxItems(preparation: HostedSystemMailboxCheckpointPreparation): number {
+  if (preparation.status !== "processed" && preparation.status !== "recording") return 0;
+  return preparation.memberActionBatch?.length ?? 1;
 }
 
 function resolveHostedSystemMailboxCheckpointReason(input: {
@@ -9448,4 +9550,46 @@ function buildHostedWorkspaceAssistantPhaseRedactedStatus(input: {
 
 function elapsedSince(startedAt: number): number {
   return Math.max(0, Date.now() - startedAt);
+}
+
+function buildHostedBestEffortDiagnosticScheduler(
+  trackLocalWorkspaceMutationCompletion:
+    | ((completion: Promise<void> | null) => void)
+    | null
+    | undefined,
+): { scheduleBestEffortDiagnostic?: (task: Promise<void>) => void } {
+  if (!trackLocalWorkspaceMutationCompletion) {
+    return {};
+  }
+  return {
+    scheduleBestEffortDiagnostic: (task: Promise<void>) => {
+      trackLocalWorkspaceMutationCompletion(task);
+    },
+  };
+}
+
+function buildHostedExecutionDefaultTargetOptions(
+  input: HostedWorkspaceRuntimeAssistantPhaseInput,
+) {
+  return {
+    ...(input.initialAssistantBootstrap
+      ? { assistantBootstrap: input.initialAssistantBootstrap }
+      : {}),
+    homeDirectory: input.restored.operatorHomeRoot,
+    ...(input.initialAssistantDefaultTarget
+      ? { precomputedDefaultTarget: input.initialAssistantDefaultTarget }
+      : {}),
+    runtimeEnv: input.runtimeEnv,
+  };
+}
+
+function buildHostedAutomationBootstrapOptions(
+  input: HostedWorkspaceRuntimeAssistantPhaseInput,
+) {
+  return {
+    ...(input.initialAssistantBootstrap
+      ? { assistantBootstrap: input.initialAssistantBootstrap }
+      : {}),
+    operatorHomeRoot: input.restored.operatorHomeRoot,
+  };
 }

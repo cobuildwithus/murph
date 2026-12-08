@@ -1,3 +1,5 @@
+import { normalizeStoredAssistantModel } from "@murphai/contracts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type {
   HostedRuntimeAssistantConfigurationChanges,
   HostedRuntimeAssistantConfigurationControlRequest,
@@ -14,26 +16,40 @@ import {
   requireString,
 } from "./parsers/assertions.ts";
 
-export const HOSTED_ASSISTANT_LUNA_MODEL = "gpt-5.6-luna" as const;
-export const HOSTED_ASSISTANT_GPT_6_SOL_MODEL = "gpt-6-sol" as const;
 export const HOSTED_ASSISTANT_GPT_6_LUNA_MODEL = "gpt-6-luna" as const;
-export const HOSTED_ASSISTANT_GPT_61_SOL_MODEL = "gpt-6.1-sol" as const;
+export const HOSTED_ASSISTANT_SOL_MODEL = "gpt-6.2-sol" as const;
 export const HOSTED_ASSISTANT_TERRA_MODEL = "gpt-6.1-terra" as const;
 export const HOSTED_ASSISTANT_DEFAULT_MODEL = HOSTED_ASSISTANT_TERRA_MODEL;
 
-export const HOSTED_ASSISTANT_ASTRA_MODEL = "gpt-6-astra" as const;
+export const HOSTED_ASSISTANT_ASTRA_MODEL = "gpt-6.2-astra" as const;
 
 export const HOSTED_ASSISTANT_PRODUCT_MODELS = [
   HOSTED_ASSISTANT_TERRA_MODEL,
-  HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
-  HOSTED_ASSISTANT_GPT_6_SOL_MODEL,
+  HOSTED_ASSISTANT_SOL_MODEL,
   HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
-  HOSTED_ASSISTANT_LUNA_MODEL,
   HOSTED_ASSISTANT_ASTRA_MODEL,
 ] as const;
 
 export type HostedAssistantProductModel =
   (typeof HOSTED_ASSISTANT_PRODUCT_MODELS)[number];
+
+// These aliases belong to job execution. Stored and member-selectable models stay on the product list.
+export const HOSTED_FLEX_SOL_MODEL = "gpt-6.1-sol";
+export const HOSTED_FLEX_MODELS = [HOSTED_FLEX_SOL_MODEL, HOSTED_ASSISTANT_TERRA_MODEL] as const;
+const flexModelByPreference = {
+  [HOSTED_ASSISTANT_SOL_MODEL]: HOSTED_FLEX_SOL_MODEL,
+  [HOSTED_ASSISTANT_ASTRA_MODEL]: HOSTED_FLEX_SOL_MODEL,
+  [HOSTED_ASSISTANT_TERRA_MODEL]: HOSTED_ASSISTANT_TERRA_MODEL,
+  [HOSTED_ASSISTANT_GPT_6_LUNA_MODEL]: HOSTED_ASSISTANT_TERRA_MODEL,
+} as const satisfies Record<HostedAssistantProductModel, typeof HOSTED_FLEX_MODELS[number]>;
+
+export function resolveHostedFlexModel(model: string | null): typeof HOSTED_FLEX_MODELS[number] | null {
+  return isHostedAssistantProductModel(model) ? flexModelByPreference[model] : null;
+}
+
+export function hostedFlexModelCatalogPath(catalog: string): string {
+  return catalog.replace(/\.astra$/u, "") + ".flex";
+}
 
 export const HOSTED_ASSISTANT_OPENAI_PROVIDER = "openai" as const;
 export const HOSTED_ASSISTANT_DEFAULT_PROVIDER =
@@ -54,6 +70,10 @@ export function parseHostedAssistantModelOverride(
   value: unknown,
 ): HostedAssistantModelOverride | null {
   return isHostedAssistantProductModel(value) ? value : null;
+}
+
+export function parseStoredHostedAssistantModelOverride(value: unknown): HostedAssistantModelOverride | null {
+  return typeof value === "string" ? parseHostedAssistantModelOverride(normalizeStoredAssistantModel(value)) : null;
 }
 
 export const HOSTED_ASSISTANT_REASONING_EFFORTS = [
@@ -112,7 +132,7 @@ export function parseHostedRuntimeAssistantConfigurationToolRequest(
     return { action };
   }
   if (action !== "update") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration tool action is not supported.",
     );
   }
@@ -151,7 +171,7 @@ export function parseHostedRuntimeAssistantConfigurationControlRequest(
     return { action };
   }
   if (action !== "update") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration control action is not supported.",
     );
   }
@@ -171,7 +191,7 @@ export function parseHostedRuntimeAssistantConfigurationControlRequest(
     "Hosted runtime assistant configuration control assistantInputId",
   );
   if (!/^ain_[0-9a-f]{32}$/u.test(assistantInputId)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration control assistantInputId is invalid.",
     );
   }
@@ -199,7 +219,7 @@ function parseHostedRuntimeAssistantConfigurationChanges(
         );
   if (model === undefined) {
     if (reasoningEffort === undefined) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} update requires a model or reasoning effort.`,
       );
     }
@@ -240,7 +260,7 @@ export function parseHostedRuntimeAssistantConfigurationToolResponse(
     };
   }
   if (action !== "update") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration tool response action is not supported.",
     );
   }
@@ -253,7 +273,7 @@ export function parseHostedRuntimeAssistantConfigurationToolResponse(
     "Hosted runtime assistant configuration tool appliesAt",
   );
   if (appliesAt !== "next_turn") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration tool appliesAt is not supported.",
     );
   }
@@ -265,7 +285,7 @@ export function parseHostedRuntimeAssistantConfigurationToolResponse(
           "Hosted runtime assistant configuration tool requiredPlan",
         );
   if (requiredPlan !== null && requiredPlan !== "pulse" && requiredPlan !== "edge" && requiredPlan !== "max") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration tool requiredPlan is not supported.",
     );
   }
@@ -309,7 +329,7 @@ function parseHostedRuntimeAssistantConfigurationSnapshot(
     "Hosted runtime assistant configuration availableModels",
   ).filter((model) => model !== "gpt-5.6-sol").map((model) =>
     parseHostedRuntimeAssistantProductModel(
-      model,
+      parseStoredHostedAssistantModelOverride(model),
       "Hosted runtime assistant configuration available model",
     ),
   );
@@ -328,7 +348,7 @@ function parseHostedRuntimeAssistantConfigurationSnapshot(
   );
 
   return {
-    availableModels,
+    availableModels: [...new Set(availableModels)],
     availableReasoningEfforts,
     configurationAvailable,
     dormantSolPreference: requireBoolean(
@@ -336,7 +356,7 @@ function parseHostedRuntimeAssistantConfigurationSnapshot(
       "Hosted runtime assistant configuration dormantSolPreference",
     ),
     model: parseHostedRuntimeAssistantProductModel(
-      record.model === "gpt-5.6-sol" ? HOSTED_ASSISTANT_GPT_61_SOL_MODEL : record.model,
+      parseStoredHostedAssistantModelOverride(record.model),
       "Hosted runtime assistant configuration model",
     ),
     reasoningEffort: parseHostedRuntimeAssistantReasoningEffort(
@@ -355,7 +375,7 @@ function parseHostedRuntimeAssistantProductModel(
   label: string,
 ) {
   if (!isHostedAssistantProductModel(value)) {
-    throw new TypeError(`${label} is not supported.`);
+    throw new ContractValidationError(`${label} is not supported.`);
   }
   return value;
 }
@@ -365,7 +385,7 @@ function parseHostedRuntimeAssistantReasoningEffort(
   label: string,
 ) {
   if (!isHostedAssistantReasoningEffort(value)) {
-    throw new TypeError(`${label} is not supported.`);
+    throw new ContractValidationError(`${label} is not supported.`);
   }
   return value;
 }
@@ -383,7 +403,7 @@ function parseHostedRuntimeAssistantConfigurationUpdateStatus(
     status !== "updated" &&
     status !== "upgrade_required"
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime assistant configuration tool status is not supported.",
     );
   }

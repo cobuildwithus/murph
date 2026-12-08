@@ -1,3 +1,5 @@
+import { deployAdmissionProbes, type DeployAdmissionTier } from "./deploy-smoke-live-model.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { HOSTED_EXECUTION_DEFAULT_RUNNER_IDLE_TTL_MS } from "@murphai/hosted-execution/contracts";
 import type { HostedRuntimeOwnerCommand } from "@murphai/hosted-execution/runtime-owner";
 import type { HostedWorkspaceInvocationResult } from "@murphai/hosted-execution/runtime-control";
@@ -19,11 +21,6 @@ import {
   type HostedRuntimeFailurePhaseCode,
   type HostedWorkspaceInvocationProcessingMode,
 } from "@murphai/hosted-execution/runtime-control";
-import {
-  parseHostedVoiceControlResponse,
-  type HostedVoiceControlRequest,
-  type HostedVoiceControlResponse,
-} from "@murphai/hosted-execution";
 import { methodNotAllowed } from "./json.ts";
 import {
   HOSTED_RUNNER_OUTBOUND_BY_HOST,
@@ -47,6 +44,7 @@ import {
   type HostedRunnerRegion,
   type HostedRunnerSlotLifecycle,
   type HostedStandbySlotBinding,
+  HOSTED_STANDBY_LOCATION_HINT,
   type HostedStandbySlotCoordinatorState,
   type HostedStandbyCoordinatorNamespaceLike,
 } from "./standby-runner-contract.js";
@@ -63,7 +61,6 @@ import {
   type RunnerContainerColdWaitDirectCause,
 } from "./runner-container-error-codes.ts";
 import {
-  readHostedRunnerContainerIdentity,
   resolveHostedExecutionRunnerContainerName as resolveHostedExecutionRunnerContainerNameFromIdentity,
   type HostedRunnerContainerIdentitySource,
 } from "./hosted-runner-container-identity.js";
@@ -92,6 +89,8 @@ import { RunnerInvocationReceiptStore, type RunnerInvocationReceipt, type Runner
 const RUNNER_PORT = 8080;
 const RUNNER_PING_ENDPOINT = "container/health";
 const RUNNER_HEALTH_URL = "http://container/health";
+const RUNNER_HEALTH_WARM_CODEX_HEADER = "x-murph-warm-codex";
+const HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV = "HOSTED_CONTAINER_CPU_PROFILER_ENABLED";
 const RUNNER_EXECUTE_URL = "http://container/internal/workspace-invocation";
 const RUNNER_ABORT_WORKSPACE_INVOCATION_URL =
   "http://container/internal/workspace-invocation/abort";
@@ -118,6 +117,8 @@ const DEFAULT_RUNNER_ABORT_WORKSPACE_INVOCATION_TIMEOUT_MS = 1_000;
 const DEFAULT_RUNNER_ACTIVE_LIVENESS_TIMEOUT_MS = 1_000;
 const DEFAULT_RUNNER_RUNTIME_WAKE_TIMEOUT_MS = 5_000;
 const RUNNER_RECENT_READINESS_PROOF_MAX_AGE_MS = 5_000;
+// Media forwards one recap may make: four scenes and up to three takes of its song.
+const RECAP_MEDIA_REQUESTS = 7;
 const RUNNER_READINESS_ABORT_SETTLEMENT_TIMEOUT_MS = 5_000;
 export const RUNNER_CONTAINER_STARTUP_FAILURE_ELAPSED_MAX_MS = 60_000;
 const RUNNER_METADATA_RESPONSE_BODY_MAX_BYTES = 64 * 1024;
@@ -158,6 +159,13 @@ class HostedRunnerContainerBundleMismatchError extends Error {
   constructor() {
     super("Hosted runner container bundle fingerprint mismatch.");
     this.name = "HostedRunnerContainerBundleMismatchError";
+  }
+}
+
+class RunnerContainerActiveWorkError extends Error {
+  constructor() {
+    super("Hosted runner container health still reports active workspace work.");
+    this.name = "Error";
   }
 }
 
@@ -233,18 +241,23 @@ class RunnerContainerCleanupUnsettledError extends Error {
 }
 
 export interface HostedExecutionContainerInvokeRequest {
-  launch?: Pick<Extract<HostedRuntimeOwnerCommand, { operation: "prepare_launch" }>,
-    "providerEgressTokenHash" | "platformAiUsageAllowed">;
   job: HostedExecutionRunnerJobInput;
   orchestration?: HostedRuntimeOrchestrationLatencyDiagnostics | null;
   timeoutMs?: number | null;
   userId: string;
 }
 
+/** The slot submits these launch facts as `prepare_launch` before its receipt. */
+export interface HostedExecutionContainerSupervisedInvocationRequest extends HostedExecutionContainerInvokeRequest {
+  launch: Pick<Extract<HostedRuntimeOwnerCommand, { operation: "prepare_launch" }>,
+    "providerEgressTokenHash" | "platformAiUsageAllowed">;
+}
+
 type HostedExecutionContainerInvokeInput = HostedExecutionContainerInvokeRequest;
 
 export interface RunnerContainerEnsureReadyForProcessingInput {
   orchestrationAttemptId?: string;
+  processingMode?: HostedWorkspaceInvocationProcessingMode | null;
   timeoutMs: number;
   userId: string;
 }
@@ -272,8 +285,9 @@ interface RunnerContainerStartupFailureObservation {
 export type RunnerContainerEnsureReadyForProcessingResult =
   | {
       action?: "already_warm" | "started";
-      coldStartTiming?: RunnerContainerColdStartTiming;
       kind: "ready";
+      // Constant since #3532. Workers before this release read it to send
+      // `launch`; delete once the rollback floor passes this release.
       preparesSupervisedLaunch?: true;
     }
   | {
@@ -281,27 +295,9 @@ export type RunnerContainerEnsureReadyForProcessingResult =
       kind: "cleanup_unsettled";
     };
 
-export interface RunnerContainerColdStartTiming {
-  healthCheckFinishedAtEpochMs: number;
-  healthCheckStartedAtEpochMs: number;
-  lifecycleLockAcquiredAtEpochMs: number;
-  onStartAtEpochMs?: number;
-  portsReadyAtEpochMs: number;
-  processStartedAtEpochMs?: number;
-  readinessRequestedAtEpochMs: number;
-  readyObservedAtEpochMs: number;
-  serverListeningAtEpochMs?: number;
-  startIssuedAtEpochMs: number;
-  stateReadFinishedAtEpochMs: number;
-}
-
 type RunnerContainerEnsureReadyResult = {
   action: "already_warm" | "started";
   runnerBusy: boolean;
-  coldStartTiming?: Omit<
-    RunnerContainerColdStartTiming,
-    "lifecycleLockAcquiredAtEpochMs" | "readinessRequestedAtEpochMs"
-  >;
 };
 
 export interface RunnerContainerRuntimeCompletionRecordedInput {
@@ -311,8 +307,6 @@ export interface RunnerContainerRuntimeCompletionRecordedInput {
 }
 
 export interface HostedExecutionContainerStubLike extends Partial<HostedRunnerSlotLifecycle> {
-  controlVoice?(input: HostedVoiceControlRequest & { userId: string }): Promise<HostedVoiceControlResponse>;
-
   abortWorkspaceInvocation?(input: {
     attemptId: string;
     leaseGeneration: string;
@@ -324,13 +318,29 @@ export interface HostedExecutionContainerStubLike extends Partial<HostedRunnerSl
   ): Promise<RunnerContainerEnsureReadyForProcessingResult>;
   ensureProcessing?(input: RunnerContainerEnsureProcessingInput): Promise<RunnerContainerEnsureProcessingResult>;
   invoke(input: HostedExecutionContainerInvokeRequest): Promise<HostedExecutionRunnerJobResult>;
-  startSupervisedInvocation?(input: HostedExecutionContainerInvokeRequest): Promise<{ accepted: true }>;
+  bindReadyAndStartSupervisedInvocation?(input: {
+    claimId: string;
+    job: HostedExecutionContainerSupervisedInvocationRequest["job"];
+    launch: HostedExecutionContainerSupervisedInvocationRequest["launch"];
+    orchestration?: HostedExecutionContainerSupervisedInvocationRequest["orchestration"];
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindReadyAndStartResult>;
+  startSupervisedInvocation?(input: HostedExecutionContainerSupervisedInvocationRequest): Promise<{ accepted: true }>;
   // Keep result: older controllers read input.result, and the outbound route still validates it.
   recordSupervisedRuntimeCompletion?(input: { userId: string; attemptId: string; generation: string; result: HostedWorkspaceInvocationResult }): Promise<HostedRuntimeCompletionReceipt>;
   readSupervisedInvocation?(input: { userId: string }): Promise<RunnerInvocationReceipt | null>;
   beginRuntimeUsageSettlement?(input: { userId: string; attemptId: string; generation: string; reportId: string }): Promise<boolean>;
   finishRuntimeUsageSettlement?(input: { userId: string; attemptId: string; generation: string; reportId: string; allowed: boolean }): Promise<void>;
   readProviderAuthority?(): Promise<RunnerProviderAuthority | null>;
+  setRecapMediaScope?(input: { userId: string; attemptId: string; generation: string; eventId: string | null }): Promise<void>;
+  consumeRecapMediaRequest?(input: { userId: string; attemptId: string; generation: string }): Promise<boolean>;
+
   runtimeUsageSettlementAllowsProviders?(input: { userId: string; attemptId: string; generation: string }): Promise<boolean>;
   onRuntimeCompletionRecorded?(
     input: RunnerContainerRuntimeCompletionRecordedInput,
@@ -341,7 +351,10 @@ export interface HostedExecutionContainerStubLike extends Partial<HostedRunnerSl
 
 export interface HostedExecutionContainerNamespaceLike {
   get?(id: unknown): HostedExecutionContainerStubLike;
-  getByName(name: string): HostedExecutionContainerStubLike;
+  getByName(
+    name: string,
+    options?: import("./standby-runner-contract.ts").HostedStandbyNamespaceLocationOptions,
+  ): HostedExecutionContainerStubLike;
   idFromString?(id: string): unknown;
 }
 
@@ -370,8 +383,6 @@ type RunnerContainerCleanupOwnership =
   | "superseded";
 
 interface RunnerContainerCurrentStart {
-  issuedAtMs: number | null;
-  onStartAtMs: number | null;
   pendingOnStartObservation: boolean;
   pendingUntilMs: number | null;
   readyObservedBy: RunnerContainerReadinessObservation | null;
@@ -397,6 +408,7 @@ type RunnerContainerDestroyReason =
   | "invoke-completed"
   | "invoke-failure"
   | "readiness-failure"
+  | "standby-retire"
   | "warm-health-failed"
   | "warm-invalidated";
 
@@ -406,6 +418,34 @@ interface RunnerContainerDestroyRequestRecord {
   requestedAtMs: number;
   statusBeforeDestroy: string | null;
 }
+
+interface RunnerContainerSlotBindingInput {
+  claimId: string;
+  releaseId: string;
+  region: HostedRunnerRegion;
+  slotName: string;
+  userId: string;
+}
+
+type RunnerContainerCommittedSlotBinding = RunnerContainerSlotBindingInput & {
+  bound: true;
+};
+
+type RunnerContainerReadinessLifecycleOutcome =
+  | {
+      binding: RunnerContainerCommittedSlotBinding | null;
+      kind: "ready";
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+    }
+  | {
+      binding: RunnerContainerCommittedSlotBinding | null;
+      kind: "cleanup_unsettled";
+    }
+  | {
+      binding: RunnerContainerCommittedSlotBinding;
+      errorMessage: string;
+      kind: "readiness_failed";
+    };
 
 interface HostedExecutionContainerSmokeHealthResult {
   codexShell?: {
@@ -430,9 +470,13 @@ interface HostedExecutionContainerSmokeHealthResult {
   liveModelTurn?: {
     durationMs: number | null;
     egressGrantConsumed: boolean | null;
+    serviceTier?: DeployAdmissionTier;
     model: string | null;
     stdoutBytes: number | null;
   } | null;
+  admissionDigest?: string;
+  webModelTurns?: NonNullable<HostedExecutionContainerSmokeHealthResult["liveModelTurn"]>[];
+  liveModelTurnFailure?: string;
   ok: boolean;
   runnerBundle: {
     buildSkipped?: boolean;
@@ -452,9 +496,7 @@ interface HostedExecutionContainerSmokeHealthInput {
     presignedPutUrl: string;
     tlsCaCertificatePem?: string;
   };
-  liveModelTurn?: {
-    model: string;
-  };
+  liveModelTurn?: { model: string } | { webModelAdmission: true; previousDigest?: string; measure?: boolean };
 }
 
 interface RunnerContainerHealth {
@@ -661,6 +703,7 @@ export class RunnerContainer extends Container {
   // This discriminator is namespace identity, not a second lifecycle owner.
   protected readonly slotNamespace: "runner" | "standby" | "small" = "runner";
   private slotStore: RunnerSlotBindingStore | null = null;
+  private recapMedia: { attemptId: string; generation: string; eventId: string; active: boolean; count: number } | null = null;
   private invocationReceipts: RunnerInvocationReceiptStore | null = null;
   private readonly durableObjectName: string | null;
   private lifecycleLock: Promise<void> = Promise.resolve();
@@ -671,6 +714,9 @@ export class RunnerContainer extends Container {
   private lastActivityObservedAtMs: number | null = null;
   private lastActivityObservedStage: string | null = null;
   private lastDestroyRequest: RunnerContainerDestroyRequestRecord | null = null;
+  // Native destroy can settle before the SDK delivers onStop. Diagnostics only;
+  // lifecycle and wake fencing still clear at the native stop receipt.
+  private stoppedDestroyRequest: RunnerContainerDestroyRequestRecord | null = null;
   private recentReadinessProof: RunnerContainerReadinessProof | null = null;
   private stopGeneration = 0;
   private warmShellInvalidatedByUnsettledDestroy = false;
@@ -692,7 +738,7 @@ export class RunnerContainer extends Container {
     super(state as never, env as never);
     this.environment = env;
     this.durableObjectName = readRunnerDurableObjectName(state);
-    this.envVars = buildRunnerContainerEnvVars();
+    this.envVars = buildRunnerContainerEnvVars(env);
     const releaseId = readHostedStandbyReleaseId(env);
     if (releaseId) this.envVars.HOSTED_EXECUTION_WORKER_RELEASE_ID = releaseId;
     // Keep fail-fast validation now that the two defaults are independent.
@@ -710,7 +756,7 @@ export class RunnerContainer extends Container {
     recheck?: true;
   }): Promise<{
     prepared: true;
-    runnerImage: { bundleFingerprint: string; sourceFingerprint: string };
+    runnerImage: { bundleFingerprint: string; sourceFingerprint: string; clinicalNoticeRevision?: number };
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
@@ -749,7 +795,7 @@ export class RunnerContainer extends Container {
       await this.ensureContainerReady({
         timeoutMs: requireRunnerSlotRemainingTime(deadlineAtEpochMs),
         userId: "standby-unbound",
-      }, signal, { surfaceCleanupUnsettled: true });
+      }, signal, { surfaceCleanupUnsettled: true, warmCodex: true });
       const health = await this.readStandbyHealth(deadlineAtEpochMs);
       const runnerImage = this.assertPristineStandbyHealth(health, input);
       const after = store.read();
@@ -766,43 +812,125 @@ export class RunnerContainer extends Container {
     });
   }
 
-  async bindStandbySlot(input: {
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }): Promise<{
-    bound: true;
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }> {
+  private bindStandbySlotLocked(
+    input: RunnerContainerSlotBindingInput,
+  ): RunnerContainerCommittedSlotBinding {
+    const store = this.requireRunnerSlotStore();
+    if (this.slotNamespace !== "runner" && store.readOptional()?.state !== "bound") {
+      throw new Error("Legacy runner allocation is drain-only.");
+    }
+    const deployment = readHostedRunnerDeployment(this.environment);
+    if (deployment && input.releaseId !== deployment.active.id && store.readOptional()?.state !== "bound") {
+      throw new Error("Only the active runner release admits new member bindings.");
+    }
+    // Cold allocation is initialize-and-bind, not a pristine warm preflight.
+    // The immutable row is also the owner used by prepared inventory.
+    store.initialize(input);
+    const binding = store.bind(input);
+    return {
+      bound: true,
+      claimId: binding.claimId,
+      releaseId: binding.releaseId,
+      region: binding.region,
+      slotName: binding.slotName,
+      userId: binding.userId,
+    };
+  }
+
+  async bindStandbySlot(
+    input: RunnerContainerSlotBindingInput,
+  ): Promise<RunnerContainerCommittedSlotBinding> {
     this.assertRunnerSlotAllocationIdentity(input);
-    return await this.withLifecycleLock(async () => {
-      const store = this.requireRunnerSlotStore();
-      if (this.slotNamespace !== "runner" && store.readOptional()?.state !== "bound") {
-        throw new Error("Legacy runner allocation is drain-only.");
-      }
-      const deployment = readHostedRunnerDeployment(this.environment);
-      if (deployment && input.releaseId !== deployment.active.id && store.readOptional()?.state !== "bound") {
-        throw new Error("Only the active runner release admits new member bindings.");
-      }
-      // Cold allocation is initialize-and-bind, not a pristine warm preflight.
-      // The immutable row is also the owner used by prepared inventory.
-      store.initialize(input);
-      const binding = store.bind(input);
-      return {
-        bound: true,
-        claimId: binding.claimId,
-        releaseId: binding.releaseId,
-        region: binding.region,
-        slotName: binding.slotName,
-        userId: binding.userId,
-      };
+    return await this.withLifecycleLock(async () => this.bindStandbySlotLocked(input));
+  }
+
+  async bindReadyAndStartSupervisedInvocation(input: {
+    claimId: string;
+    job: HostedExecutionContainerSupervisedInvocationRequest["job"];
+    launch: HostedExecutionContainerSupervisedInvocationRequest["launch"];
+    orchestration?: HostedExecutionContainerSupervisedInvocationRequest["orchestration"];
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindReadyAndStartResult> {
+    const bound = await this.bindAndEnsureReadyForProcessing({
+      claimId: input.claimId,
+      orchestrationAttemptId: input.orchestrationAttemptId,
+      processingMode: input.processingMode,
+      releaseId: input.releaseId,
+      region: input.region,
+      slotName: input.slotName,
+      timeoutMs: input.timeoutMs,
+      userId: input.userId,
     });
+    if (bound.stage !== "ready" || bound.readiness.kind !== "ready") {
+      return bound;
+    }
+    const started = await this.startSupervisedInvocation({
+      job: input.job,
+      launch: input.launch,
+      orchestration: input.orchestration,
+      userId: input.userId,
+    });
+    return {
+      accepted: started.accepted,
+      binding: bound.binding,
+      readiness: bound.readiness,
+      stage: "started",
+    };
+  }
+
+  async bindAndEnsureReadyForProcessing(input: {
+    claimId: string;
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindAndReadyResult> {
+    this.assertRunnerSlotAllocationIdentity(input);
+    const outcome = await this.runReadinessLifecycleForProcessing({
+      readinessInput: {
+        orchestrationAttemptId: input.orchestrationAttemptId,
+        processingMode: input.processingMode,
+        timeoutMs: input.timeoutMs,
+        userId: input.userId,
+      },
+      slotBinding: {
+        claimId: input.claimId,
+        releaseId: input.releaseId,
+        region: input.region,
+        slotName: input.slotName,
+        userId: input.userId,
+      },
+    });
+    if (!outcome.binding) {
+      throw new Error("Hosted runner slot readiness completed without a committed binding.");
+    }
+    if (outcome.kind === "ready") {
+      return {
+        binding: outcome.binding,
+        readiness: outcome.readiness,
+        stage: "ready",
+      };
+    }
+    if (outcome.kind === "readiness_failed") {
+      return {
+        binding: outcome.binding,
+        errorMessage: outcome.errorMessage,
+        stage: "readiness_failed",
+      };
+    }
+    return {
+      binding: outcome.binding,
+      stage: "readiness_cleanup_unsettled",
+    };
   }
 
   async readStandbySlotBinding(): Promise<HostedStandbySlotBinding> {
@@ -890,12 +1018,14 @@ export class RunnerContainer extends Container {
       // this read from the retirement fence.
       claimId = binding.claimId === null ? undefined : claimId ?? binding.claimId;
     }
+    const destroyReason: RunnerContainerDestroyReason =
+      store.readOptional()?.state === "unbound" ? "standby-retire" : "destroy-instance";
     // Fence new member admissions synchronously, before the stop joins the
     // lifecycle queue. A failed/unknown native stop leaves this durable row retiring.
     if (store.beginRetirement(claimId === undefined ? {} : { claimId }) === "retired") {
       return { retired: true };
     }
-    await this.destroyRunnerInstance();
+    await this.destroyRunnerInstance(destroyReason);
     store.finishRetirement();
     return { retired: true };
   }
@@ -915,15 +1045,16 @@ export class RunnerContainer extends Container {
     return this.ctx.storage.sql ? this.requireRunnerSlotStore().readOptional() : null;
   }
 
-  private authorizeBoundUser(userId: string): void {
+  private authorizeBoundUser(userId: string): HostedStandbySlotBinding | null {
     const binding = this.readRunnerSlotBindingOptional();
     if (!binding && this.slotNamespace === "runner" && !isHostedRunnerTargetName(this.durableObjectName)) {
       // Old exact-member instances have no slot row and are drain-only callers.
-      return;
+      return null;
     }
     if (binding?.state !== "bound" || binding.userId !== requireRunnerSlotUserId(userId)) {
       throw new Error("Hosted standby slot is not bound to the runtime user.");
     }
+    return binding;
   }
 
   private assertRunnerSlotNamespace(slotName: string): void {
@@ -965,7 +1096,7 @@ export class RunnerContainer extends Container {
       releaseId: string;
       region: HostedRunnerRegion;
     },
-  ): { bundleFingerprint: string; sourceFingerprint: string } {
+  ): { bundleFingerprint: string; sourceFingerprint: string; clinicalNoticeRevision?: number } {
     // Pristine inventory still requires configured image identity. Admission of
     // complete image pairs belongs to the same owner as ordinary runner health.
     readRunnerSlotRequiredEnvironmentString(
@@ -1004,7 +1135,7 @@ export class RunnerContainer extends Container {
         `Hosted standby slot failed pristine readiness proof: ${failedChecks.join(", ")}.`,
       );
     }
-    return { bundleFingerprint, sourceFingerprint };
+    return { bundleFingerprint, sourceFingerprint, ...(typeof payload.clinicalNoticeRevision === "number" ? { clinicalNoticeRevision: payload.clinicalNoticeRevision } : {}) };
   }
 
   private async recordRuntimeFailureBeforeStop(request: { userId: string; attemptId: string; leaseGeneration: string }, error: unknown): Promise<void> {
@@ -1016,25 +1147,21 @@ export class RunnerContainer extends Container {
   }
 
   async startSupervisedInvocation(
-    payload: HostedExecutionContainerInvokeRequest,
+    payload: HostedExecutionContainerSupervisedInvocationRequest,
   ): Promise<{ accepted: true }> {
-    this.authorizeBoundUser(payload.userId);
+    const target = this.authorizeBoundUser(payload.userId);
     const parsed = parseHostedExecutionContainerInvokeInput(payload);
     const request = parsed.job.request;
     if (request.userId !== payload.userId) throw new Error("Hosted runtime member mismatch.");
-    const target = this.requireRunnerSlotStore().read();
-    if (target.state !== "bound") throw new Error("Hosted runtime slot is not bound.");
+    if (target?.state !== "bound") throw new Error("Hosted runtime slot is not bound.");
     const identity = { attemptId: request.attemptId, generation: request.leaseGeneration };
     const authority = await commandHostedRuntimeOwner({
       source: this.environment, userId: payload.userId,
-      command: payload.launch
-        ? { ...payload.launch, operation: "prepare_launch", ...identity,
-            runnerContainerName: target.slotName, workspaceVersion: request.workspaceVersion,
-            processingMode: request.processingMode ?? "default" }
-        : { operation: "authorize_effect", ...identity, runnerContainerName: target.slotName, managedAi: false },
+      command: { ...payload.launch, operation: "prepare_launch", ...identity,
+        runnerContainerName: target.slotName, workspaceVersion: request.workspaceVersion,
+        processingMode: request.processingMode ?? "default" },
     });
-    if (authority.status !== (payload.launch ? "updated" : "authorized")
-      || authority.owner?.workspaceVersion !== request.workspaceVersion) {
+    if (authority.status !== "updated" || authority.owner?.workspaceVersion !== request.workspaceVersion) {
       throw new Error("Hosted runtime launch authority is stale.");
     }
     const receipts = this.requireInvocationReceiptStore();
@@ -1052,7 +1179,7 @@ export class RunnerContainer extends Container {
         generation: payload.job.request.leaseGeneration,
         settledRunnerContainerName: target.slotName,
       });
-      if (recorded) await this.onRuntimeCompletionRecorded({
+      if (recorded.completed) await this.onRuntimeCompletionRecorded({
         attemptId: payload.job.request.attemptId,
         leaseGeneration: payload.job.request.leaseGeneration,
         userId: payload.userId,
@@ -1076,8 +1203,8 @@ export class RunnerContainer extends Container {
     const completed = await recordHostedRuntimeOwnerCompletion({
       source: this.environment, userId: input.userId, attemptId: input.attemptId, generation: input.generation,
     });
-    if (completed) await this.onRuntimeCompletionRecorded({ userId: input.userId, attemptId: input.attemptId, leaseGeneration: input.generation });
-    return completed ? { completed: true } : { completed: false, reason: "canonical_completion_rejected" };
+    if (completed.completed) await this.onRuntimeCompletionRecorded({ userId: input.userId, attemptId: input.attemptId, leaseGeneration: input.generation });
+    return completed;
   }
 
   async readSupervisedInvocation(input: { userId: string }): Promise<RunnerInvocationReceipt | null> {
@@ -1101,6 +1228,31 @@ export class RunnerContainer extends Container {
     return this.requireInvocationReceiptStore().usageSettlementAllowsProviders(input);
   }
 
+  /** Only the Worker calls this after an authenticated Web authorization response. */
+  async setRecapMediaScope(input: { userId: string; attemptId: string; generation: string; eventId: string | null }): Promise<void> {
+    this.authorizeBoundUser(input.userId);
+    const invocation = this.requireInvocationReceiptStore().readProviderInvocation();
+    if (!invocation || invocation.attemptId !== input.attemptId || invocation.generation !== input.generation) return;
+    if (input.eventId === null) {
+      if (this.recapMedia?.attemptId === input.attemptId && this.recapMedia.generation === input.generation) this.recapMedia.active = false;
+    } else this.recapMedia = { attemptId: input.attemptId, generation: input.generation, eventId: input.eventId, active: true,
+      count: this.recapMedia?.eventId === input.eventId ? this.recapMedia.count : 0 };
+  }
+
+  async consumeRecapMediaRequest(input: { userId: string; attemptId: string; generation: string }): Promise<boolean> {
+    this.authorizeBoundUser(input.userId);
+    const invocation = this.requireInvocationReceiptStore().readProviderInvocation();
+    const scope = this.recapMedia;
+    if (!invocation || !scope?.active || invocation.attemptId !== input.attemptId || invocation.generation !== input.generation
+      || scope.attemptId !== input.attemptId || scope.generation !== input.generation || scope.count >= RECAP_MEDIA_REQUESTS) return false;
+    scope.count += 1;
+    return true;
+  }
+
+  private hasRecapMediaScope(invocation: { attemptId: string; generation: string }): boolean {
+    return this.recapMedia?.active === true && this.recapMedia.attemptId === invocation.attemptId && this.recapMedia.generation === invocation.generation;
+  }
+
   async readProviderAuthority(): Promise<RunnerProviderAuthority | null> {
     const binding = this.readRunnerSlotBindingOptional();
     if (!binding?.userId || (binding.state !== "bound" && binding.state !== "retiring")) return null;
@@ -1122,7 +1274,7 @@ export class RunnerContainer extends Container {
     const state = this.readRunnerSlotBindingOptional()?.state;
     if (state !== "bound" && state !== "retiring") return null;
     return invocation?.context ? { retiring: state === "retiring", userId: binding.userId, attemptId: invocation.attemptId,
-      generation: invocation.generation, ...invocation.context, settlementPending: invocation.settlementPending } : null;
+      generation: invocation.generation, ...invocation.context, recapMediaScoped: this.hasRecapMediaScope(invocation), settlementPending: invocation.settlementPending } : null;
   }
 
   private requireInvocationReceiptStore(): RunnerInvocationReceiptStore {
@@ -1228,6 +1380,7 @@ export class RunnerContainer extends Container {
     input: RunnerContainerRuntimeCompletionRecordedInput,
   ): Promise<void> {
     this.authorizeBoundUser(input.userId);
+    if (this.recapMedia?.attemptId === input.attemptId && this.recapMedia.generation === input.leaseGeneration) this.recapMedia.active = false;
     const pending = await this.withLifecycleLock(async () => {
       this.authorizeBoundUser(input.userId);
       const pending = this.pendingCompletionCleanup;
@@ -1252,10 +1405,12 @@ export class RunnerContainer extends Container {
       await this.retireStandbySlot(binding.claimId === null ? {} : { claimId: binding.claimId });
       return;
     }
-    await this.destroyRunnerInstance();
+    await this.destroyRunnerInstance("destroy-instance");
   }
 
-  private async destroyRunnerInstance(): Promise<void> {
+  private async destroyRunnerInstance(
+    reason: "destroy-instance" | "standby-retire" = "destroy-instance",
+  ): Promise<void> {
     this.noteContainerInteraction();
     this.pendingCompletionCleanup = null;
     this.recordedCompletionCleanup = null;
@@ -1276,7 +1431,7 @@ export class RunnerContainer extends Container {
     try {
       await this.withLifecycleLock(async () =>
         this.stopWarmContainer({
-          reason: "destroy-instance",
+          reason,
         })
       );
     } catch (error) {
@@ -1316,7 +1471,7 @@ export class RunnerContainer extends Container {
       } else {
         const activeInContainer = await this.readWorkspaceInvocationActiveFromHealth();
         if (activeInContainer) {
-          throw new Error("Hosted runner container health still reports active workspace work.");
+          throw new RunnerContainerActiveWorkError();
         }
       }
       return this.finishInactiveRuntimeFenceRead();
@@ -1356,8 +1511,20 @@ export class RunnerContainer extends Container {
     payload: RunnerContainerEnsureReadyForProcessingInput,
   ): Promise<RunnerContainerEnsureReadyForProcessingResult> {
     this.authorizeBoundUser(payload.userId);
+    const outcome = await this.runReadinessLifecycleForProcessing({
+      readinessInput: payload,
+    });
+    return outcome.kind === "ready"
+      ? outcome.readiness
+      : { kind: "cleanup_unsettled" };
+  }
+
+  private async runReadinessLifecycleForProcessing(params: {
+    readinessInput: RunnerContainerEnsureReadyForProcessingInput;
+    slotBinding?: RunnerContainerSlotBindingInput;
+  }): Promise<RunnerContainerReadinessLifecycleOutcome> {
     this.noteContainerInteraction();
-    const input = parseRunnerContainerEnsureReadyForProcessingInput(payload);
+    const input = parseRunnerContainerEnsureReadyForProcessingInput(params.readinessInput);
     const readinessRequestedAtEpochMs = Date.now();
     // Start the wall-clock deadline before lifecycle-lock admission. A queued
     // readiness request must not receive a fresh timeout after its caller-side
@@ -1365,17 +1532,25 @@ export class RunnerContainer extends Container {
     const readinessAbort = new AbortController();
     this.readinessOperations.add(readinessAbort);
     const readinessSignal = combineRunnerContainerAbortSignals(
-      readinessAbort.signal, AbortSignal.timeout(input.timeoutMs),
+      readinessAbort.signal,
+      AbortSignal.timeout(input.timeoutMs),
     );
     let lifecycleLockAcquired = false;
     let cleanupSettlementTimedOut = false;
+    let committedBinding: RunnerContainerCommittedSlotBinding | null = null;
     const startupFailureObservation: RunnerContainerStartupFailureObservation = {
       stage: "lifecycle_lock_or_state_read",
     };
     const readiness = this.withLifecycleLock(async () => {
-      this.authorizeBoundUser(input.userId);
-      lifecycleLockAcquired = true;
-      const lifecycleLockAcquiredAtEpochMs = Date.now();
+      if (params.slotBinding) {
+        lifecycleLockAcquired = true;
+        throwIfRunnerContainerOperationAborted(readinessSignal);
+        committedBinding = this.bindStandbySlotLocked(params.slotBinding);
+        this.authorizeBoundUser(input.userId);
+      } else {
+        this.authorizeBoundUser(input.userId);
+        lifecycleLockAcquired = true;
+      }
       throwIfRunnerContainerOperationAborted(readinessSignal);
       const logContext: RunnerContainerLogContext = {
         userId: input.userId,
@@ -1390,28 +1565,33 @@ export class RunnerContainer extends Container {
             {
               startupFailureObservation,
               surfaceCleanupUnsettled: true,
+              warmCodex: normalizeRunnerRuntimeProcessingMode(input.processingMode) === "default",
             },
           );
         } catch (error) {
           if (error instanceof RunnerContainerCleanupUnsettledError) {
-            return { kind: "cleanup_unsettled" as const };
+            return { binding: committedBinding, kind: "cleanup_unsettled" as const };
+          }
+          if (committedBinding && !readinessSignal.aborted) {
+            return {
+              binding: committedBinding,
+              errorMessage: error instanceof Error ? error.message : String(error),
+              kind: "readiness_failed" as const,
+            };
           }
           throw error;
         }
         if (readinessResult.runnerBusy) {
-          return { kind: "cleanup_unsettled" as const };
+          return { binding: committedBinding, kind: "cleanup_unsettled" as const };
         }
         return {
-          action: readinessResult.action,
-          ...(readinessResult.coldStartTiming === undefined ? {} : {
-            coldStartTiming: {
-              ...readinessResult.coldStartTiming,
-              lifecycleLockAcquiredAtEpochMs,
-              readinessRequestedAtEpochMs,
-            },
-          }),
+          binding: committedBinding,
           kind: "ready" as const,
-          preparesSupervisedLaunch: true as const,
+          readiness: {
+            action: readinessResult.action,
+            kind: "ready" as const,
+            preparesSupervisedLaunch: true as const,
+          },
         };
       } finally {
         if (this.currentLogContext === logContext) {
@@ -1457,8 +1637,8 @@ export class RunnerContainer extends Container {
         ...startupFailureObservation,
         timeoutMs: input.timeoutMs,
       });
-      if (cleanupSettlementTimedOut) {
-        return { kind: "cleanup_unsettled" };
+      if (cleanupSettlementTimedOut && (!params.slotBinding || committedBinding !== null)) {
+        return { binding: committedBinding, kind: "cleanup_unsettled" };
       }
       throw error;
     } finally {
@@ -1657,31 +1837,6 @@ export class RunnerContainer extends Container {
         };
       }
       throw error;
-    }
-  }
-
-  async controlVoice(input: HostedVoiceControlRequest & { userId: string }): Promise<HostedVoiceControlResponse> {
-    this.authorizeBoundUser(input.userId);
-    if (this.isPlatformContainerDefinitelyStopped()) return { kind: "unavailable" };
-    const active = this.readWorkspaceInvocationOperation();
-    if (this.workspaceInvocationNoPointerAbort || this.warmShellInvalidatedByUnsettledDestroy
-      || (active && (!runnerWorkspaceInvocationMatchesWake(active, input)
-        || active.abortController.signal.aborted))) return { kind: "unavailable" };
-    const stopGeneration = this.stopGeneration;
-    try {
-      // Direct TCP only: a control command must never start a stopped container.
-      const response = await this.ctx.container!.getTcpPort(RUNNER_PORT).fetch(
-        "http://container/internal/voice-control", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify(input), signal: AbortSignal.timeout(40_000),
-        },
-      );
-      if (stopGeneration !== this.stopGeneration) return { kind: "unavailable" };
-      if (!response.ok) return { kind: "unavailable" };
-      return parseHostedVoiceControlResponse(await response.json());
-    } catch {
-      // The native invocation retains the exact offer. A retry cannot create a second call.
-      return { kind: "not_ready" };
     }
   }
 
@@ -1984,6 +2139,13 @@ export class RunnerContainer extends Container {
     return isRunnerContainerStopped(status) && !this.isPlatformContainerDefinitelyRunning();
   }
 
+  private shouldSkipWarmHealthForStoppedContainer(status: string | null): boolean {
+    if (isRunnerContainerStopped(status)) {
+      return !(this.warmShellInvalidatedByUnsettledDestroy && this.isPlatformContainerDefinitelyRunning());
+    }
+    return this.isPlatformContainerDefinitelyStopped();
+  }
+
   async smokeHealth(input: HostedExecutionContainerSmokeHealthInput = {}): Promise<HostedExecutionContainerSmokeHealthResult> {
     this.noteContainerInteraction();
     return await this.withLifecycleLock(async () => {
@@ -2051,16 +2213,13 @@ export class RunnerContainer extends Container {
         const directR2PresignedPut = input.directR2PresignedPut
           ? await this.smokeDirectR2PresignedPut(readyTimeoutMs, input.directR2PresignedPut)
           : undefined;
-        let liveModelTurn: HostedExecutionContainerSmokeHealthResult["liveModelTurn"] | undefined;
-        if (input.liveModelTurn) {
-          liveModelTurn = await this.smokeLiveModelTurn(readyTimeoutMs, input.liveModelTurn);
-        }
+        const modelSmoke = await this.runRequestedModelSmoke(readyTimeoutMs, input.liveModelTurn);
 
         return {
           codexShell,
           ...(directR2PresignedPut === undefined ? {} : { directR2PresignedPut }),
-          ...(liveModelTurn === undefined ? {} : { liveModelTurn }),
-          ok: true,
+          ...modelSmoke,
+          ok: modelSmoke.liveModelTurnFailure === undefined,
           runnerBundle,
           service: typeof payload.service === "string" ? payload.service : null,
           status: response.status,
@@ -2123,9 +2282,42 @@ export class RunnerContainer extends Container {
     };
   }
 
+  private async runRequestedModelSmoke(
+    readyTimeoutMs: number,
+    input: HostedExecutionContainerSmokeHealthInput["liveModelTurn"],
+  ): Promise<Pick<HostedExecutionContainerSmokeHealthResult, "liveModelTurn" | "webModelTurns" | "admissionDigest" | "liveModelTurnFailure">> {
+    if (!input) return {};
+    try {
+      if ("model" in input) return { liveModelTurn: await this.smokeLiveModelTurn(readyTimeoutMs, input) };
+      const admissionDigest = input.measure ? await this.measureAdmissionDigest(readyTimeoutMs) : null;
+      const webModelTurns = [];
+      // Serial by design. Each model gets its own single-use egress fence.
+      for (const probe of deployAdmissionProbes(Boolean(admissionDigest && admissionDigest === input.previousDigest))) {
+        webModelTurns.push(await this.smokeLiveModelTurn(readyTimeoutMs, probe));
+      }
+      return { webModelTurns, ...(admissionDigest ? { admissionDigest } : {}) };
+    } catch (error) {
+      // Startup and version skew are retryable. A failed turn on the expected
+      // candidate is terminal and must arrive with its bundle provenance.
+      return { liveModelTurnFailure: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private async measureAdmissionDigest(readyTimeoutMs: number): Promise<string | null> {
+    try {
+      const signal = AbortSignal.timeout(Math.max(readyTimeoutMs, RUNNER_LIVE_MODEL_TURN_SMOKE_MIN_TIMEOUT_MS));
+      const response = await this.containerFetch(RUNNER_LIVE_MODEL_TURN_SMOKE_URL, {
+        method: "POST", headers: { "x-murph-smoke-contract": "measure" }, signal,
+      });
+      const result = await readRunnerContainerMetadataJsonObject(response, { signal });
+      if (response.ok && typeof result.digest === "string" && /^[a-f0-9]{64}$/u.test(result.digest)) return result.digest;
+    } catch { /* Unavailable evidence requires every live probe. */ }
+    return null;
+  }
+
   protected async smokeLiveModelTurn(
     _readyTimeoutMs: number,
-    _input: NonNullable<HostedExecutionContainerSmokeHealthInput["liveModelTurn"]>,
+    _input: { model: string; serviceTier?: DeployAdmissionTier },
   ): Promise<NonNullable<HostedExecutionContainerSmokeHealthResult["liveModelTurn"]>> {
     throw new Error(
       "Hosted runner live model turn smoke is only supported by deploy smoke containers.",
@@ -2471,6 +2663,11 @@ export class RunnerContainer extends Container {
       // pass before destruction; a concurrent successor may now own this slot.
       return false;
     } catch (error) {
+      if (error instanceof RunnerContainerActiveWorkError) {
+        // The child's completion callback still holds activeWorkCount; the
+        // pre-armed lifecycle alarm re-evaluates after it drains.
+        return false;
+      }
       this.logLifecycleCleanupFailure(
         "Hosted execution container could not verify runtime ownership during idle cleanup.",
         error,
@@ -2503,11 +2700,13 @@ export class RunnerContainer extends Container {
     this.reportStandbySlotStopped();
     const context = this.currentLogContext;
     const cleanExit = params.exitCode === 0;
-    const lifecycleDetails = this.buildLifecycleDiagnosticDetails();
+    const lifecycleDetails = this.buildLifecycleDiagnosticDetails(
+      this.lastDestroyRequest ?? this.stoppedDestroyRequest,
+    );
     const stopClassification = classifyRunnerContainerStop({
       activeWorkspaceInvocationPresent: this.workspaceInvocationOperations.length > 0,
       cleanExit,
-      destroyRequestPresent: this.lastDestroyRequest !== null,
+      destroyRequestPresent: lifecycleDetails.destroyRequestPresent === true,
       idleTtlDeltaMs: readNullableNumber(lifecycleDetails.idleTtlDeltaMs),
     });
     // onStop has no start identity. Preserve a bounded replacement start until
@@ -2519,6 +2718,16 @@ export class RunnerContainer extends Container {
       && this.currentContainerStart !== null
     )
       && this.recordCurrentContainerStopped();
+    this.stoppedDestroyRequest = null;
+    const expectedStop = cleanExit || (
+      params.exitCode === 137
+      && stopClassification === "requested-nonzero-stop"
+      && (lifecycleDetails.destroyRequestReason === "invoke-completed"
+        || lifecycleDetails.destroyRequestReason === "activity-expired"
+        || lifecycleDetails.destroyRequestReason === "deploy-smoke-cleanup"
+        || lifecycleDetails.destroyRequestReason === "deploy-smoke-recycle"
+        || lifecycleDetails.destroyRequestReason === "standby-retire")
+    );
     emitHostedExecutionStructuredLog({
       component: "container",
       details: {
@@ -2530,11 +2739,11 @@ export class RunnerContainer extends Container {
         stopClassification,
         stopReason: params.reason,
       },
-      level: cleanExit ? "info" : "warn",
-      message: cleanExit
+      level: expectedStop ? "info" : "warn",
+      message: expectedStop
         ? "Hosted execution container lifecycle hook reported stop."
         : "Hosted execution container lifecycle hook reported non-zero stop.",
-      phase: cleanExit ? "container.ready" : "failed",
+      phase: expectedStop ? "container.ready" : "failed",
       userId: context?.userId,
     });
   }
@@ -2564,7 +2773,9 @@ export class RunnerContainer extends Container {
       const binding = this.readRunnerSlotBindingOptional();
       const namespace = this.environment.STANDBY_COORDINATOR;
       if (!namespace || binding?.state !== "unbound" || binding.userId !== null) return;
-      await namespace.getByName(resolveHostedStandbyCoordinatorName(binding))
+      await namespace.getByName(resolveHostedStandbyCoordinatorName(binding), {
+        locationHint: HOSTED_STANDBY_LOCATION_HINT,
+      })
         .reportStandbySlotStopped({
           releaseId: binding.releaseId,
           region: binding.region,
@@ -3005,6 +3216,7 @@ export class RunnerContainer extends Container {
     options: {
       startupFailureObservation?: RunnerContainerStartupFailureObservation;
       surfaceCleanupUnsettled?: boolean;
+      warmCodex?: boolean;
     } = {},
   ): Promise<RunnerContainerEnsureReadyResult> {
     const readinessStartedAt = Date.now();
@@ -3014,13 +3226,12 @@ export class RunnerContainer extends Container {
       );
     }
     const initialState = await this.getState();
-    const stateReadFinishedAtEpochMs = Date.now();
     const status = readContainerStatus(initialState);
     const readyTimeoutMs = readRunnerReadyTimeoutMs(this.environment);
     const readinessBudgetMs = input.timeoutMs ?? readyTimeoutMs;
     throwIfRunnerContainerOperationAborted(operationAbortSignal);
 
-    if (isRunnerContainerStopped(status)) {
+    if (this.shouldSkipWarmHealthForStoppedContainer(status)) {
       this.recordCurrentContainerStopped();
       this.warmShellInvalidatedByUnsettledDestroy = false;
     } else if (this.warmShellInvalidatedByUnsettledDestroy) {
@@ -3096,6 +3307,7 @@ export class RunnerContainer extends Container {
           readinessTimeoutMs,
           this.environment,
           operationAbortSignal,
+          { warmCodex: options.warmCodex === true },
         );
         const readyStart = this.recordContainerReady(
           "cold-start-ready",
@@ -3203,7 +3415,6 @@ export class RunnerContainer extends Container {
       Math.max(1, readinessBudgetMs - (Date.now() - readinessStartedAt)),
       readyTimeoutMs,
     );
-    let coldStartTiming: RunnerContainerEnsureReadyResult["coldStartTiming"];
     let runnerBusy = false;
     const coldStartWaitStartedAtMs = Date.now();
     const startupAbortSignal = combineRunnerContainerAbortSignals(
@@ -3258,15 +3469,13 @@ export class RunnerContainer extends Container {
       if (options.startupFailureObservation) {
         options.startupFailureObservation.stage = "cold_health_or_finalization";
       }
-      const portsReadyAtEpochMs = Date.now();
-      const healthCheckStartedAtEpochMs = Date.now();
-      const healthStartupTiming = await assertRunnerHealthy(
+      const health = await assertRunnerHealthy(
         this,
         readinessTimeoutMs,
         this.environment,
         operationAbortSignal,
+        { warmCodex: options.warmCodex === true },
       );
-      const healthCheckFinishedAtEpochMs = Date.now();
       const readyStart = this.recordContainerReady(
         "cold-start-ready",
         undefined,
@@ -3277,28 +3486,8 @@ export class RunnerContainer extends Container {
           "Hosted runner container changed while cold readiness was recorded.",
         );
       }
-      runnerBusy = healthStartupTiming.runnerBusy;
+      runnerBusy = health.runnerBusy;
       this.recordRecentReadinessProof(input.userId, readyStart, runnerBusy);
-      const readyObservedAtEpochMs = Date.now();
-
-      coldStartTiming = {
-        healthCheckFinishedAtEpochMs,
-        healthCheckStartedAtEpochMs,
-        ...(currentStart.onStartAtMs === null ? {} : {
-          onStartAtEpochMs: currentStart.onStartAtMs,
-        }),
-        portsReadyAtEpochMs,
-        ...(healthStartupTiming.processStartedAtEpochMs === undefined ? {} : {
-          processStartedAtEpochMs: healthStartupTiming.processStartedAtEpochMs,
-        }),
-        readyObservedAtEpochMs,
-        ...(healthStartupTiming.serverListeningAtEpochMs === undefined ? {} : {
-          serverListeningAtEpochMs: healthStartupTiming.serverListeningAtEpochMs,
-        }),
-        startIssuedAtEpochMs:
-          currentStart.issuedAtMs ?? coldStartWaitStartedAtMs,
-        stateReadFinishedAtEpochMs,
-      };
     } catch (error) {
       if (this.currentContainerStart !== currentStart) {
         throw error;
@@ -3377,7 +3566,6 @@ export class RunnerContainer extends Container {
     return {
       action: "started",
       runnerBusy,
-      ...(coldStartTiming === undefined ? {} : { coldStartTiming }),
     };
   }
 
@@ -3787,9 +3975,7 @@ export class RunnerContainer extends Container {
     if (existing?.readyObservedBy === null) {
       return existing;
     }
-    return this.replaceCurrentContainerStart(startedAtMs, maxAgeMs, true, {
-      issuedAtMs: startedAtMs,
-    });
+    return this.replaceCurrentContainerStart(startedAtMs, maxAgeMs, true);
   }
 
   private recordContainerStartObserved(
@@ -3799,7 +3985,6 @@ export class RunnerContainer extends Container {
     const existing = this.currentContainerStart;
     if (existing?.pendingOnStartObservation) {
       existing.pendingOnStartObservation = false;
-      existing.onStartAtMs = startedAtMs;
       existing.startedAtMs = startedAtMs;
       if (existing.pendingUntilMs !== null) {
         existing.pendingUntilMs = startedAtMs + maxAgeMs;
@@ -3807,25 +3992,18 @@ export class RunnerContainer extends Container {
       this.recordContainerActivityObserved("onStart");
       this.lastActivityExpiryAtMs = null;
       this.lastDestroyRequest = null;
+      this.stoppedDestroyRequest = null;
       return existing;
     }
-    return this.replaceCurrentContainerStart(startedAtMs, maxAgeMs, false, {
-      onStartAtMs: startedAtMs,
-    });
+    return this.replaceCurrentContainerStart(startedAtMs, maxAgeMs, false);
   }
 
   private replaceCurrentContainerStart(
     startedAtMs: number,
     maxAgeMs: number,
     pendingOnStartObservation: boolean,
-    timing: {
-      issuedAtMs?: number;
-      onStartAtMs?: number;
-    } = {},
   ): RunnerContainerCurrentStart {
     const currentStart: RunnerContainerCurrentStart = {
-      issuedAtMs: timing.issuedAtMs ?? null,
-      onStartAtMs: timing.onStartAtMs ?? null,
       pendingOnStartObservation,
       pendingUntilMs: startedAtMs + maxAgeMs,
       readyObservedBy: null,
@@ -3837,6 +4015,7 @@ export class RunnerContainer extends Container {
     this.recordContainerActivityObserved("onStart");
     this.lastActivityExpiryAtMs = null;
     this.lastDestroyRequest = null;
+    this.stoppedDestroyRequest = null;
     return currentStart;
   }
 
@@ -3849,8 +4028,6 @@ export class RunnerContainer extends Container {
       return null;
     }
     const currentStart: RunnerContainerCurrentStart = expectedStart ?? {
-      issuedAtMs: null,
-      onStartAtMs: null,
       pendingOnStartObservation: false,
       pendingUntilMs: null,
       readyObservedBy: null,
@@ -3862,6 +4039,7 @@ export class RunnerContainer extends Container {
     this.recordContainerActivityObserved(observedBy);
     this.lastActivityExpiryAtMs = null;
     this.lastDestroyRequest = null;
+    this.stoppedDestroyRequest = null;
     return currentStart;
   }
 
@@ -3891,6 +4069,7 @@ export class RunnerContainer extends Container {
     this.lastActivityExpiryAtMs = null;
     this.lastActivityObservedAtMs = null;
     this.lastActivityObservedStage = null;
+    this.stoppedDestroyRequest = this.lastDestroyRequest;
     this.lastDestroyRequest = null;
     return true;
   }
@@ -3919,14 +4098,16 @@ export class RunnerContainer extends Container {
     });
   }
 
-  private buildLifecycleDiagnosticDetails(): HostedExecutionStructuredLogDetails {
+  private buildLifecycleDiagnosticDetails(
+    destroyRequest = this.lastDestroyRequest,
+  ): HostedExecutionStructuredLogDetails {
     const nowMs = Date.now();
     const runnerIdleTtlMs = readRunnerContainerIdleTtlMs(this.environment);
     const containerUptimeMs = readElapsedMs(
       this.currentContainerStart?.startedAtMs ?? null,
       nowMs,
     );
-    const destroyRequestAgeMs = readElapsedMs(this.lastDestroyRequest?.requestedAtMs ?? null, nowMs);
+    const destroyRequestAgeMs = readElapsedMs(destroyRequest?.requestedAtMs ?? null, nowMs);
     const lastActivityExpiryAgeMs = readElapsedMs(this.lastActivityExpiryAtMs, nowMs);
     const lastActivityObservedAgeMs = readElapsedMs(this.lastActivityObservedAtMs, nowMs);
 
@@ -3936,10 +4117,10 @@ export class RunnerContainer extends Container {
         ?? (this.currentContainerStart ? "onStart" : null),
       containerUptimeMs,
       destroyRequestAgeMs,
-      destroyRequestFailClosed: this.lastDestroyRequest?.failClosed ?? null,
-      destroyRequestPresent: this.lastDestroyRequest !== null,
-      destroyRequestReason: this.lastDestroyRequest?.reason ?? null,
-      destroyRequestStatusBeforeDestroy: this.lastDestroyRequest?.statusBeforeDestroy ?? null,
+      destroyRequestFailClosed: destroyRequest?.failClosed ?? null,
+      destroyRequestPresent: destroyRequest !== null,
+      destroyRequestReason: destroyRequest?.reason ?? null,
+      destroyRequestStatusBeforeDestroy: destroyRequest?.statusBeforeDestroy ?? null,
       idleTtlDeltaMs: lastActivityObservedAgeMs === null ? null : lastActivityObservedAgeMs - runnerIdleTtlMs,
       lastActivityExpiryAgeMs,
       lastActivityObservedAgeMs,
@@ -4075,6 +4256,7 @@ export class DeploySmokeRunnerContainer extends RunnerContainer {
     expiresAtMs: number;
     model: string;
     remainingRequests: number;
+    serviceTier?: DeployAdmissionTier;
   } | null = null;
 
   // Worker-side half of the deploy-smoke live model turn. The container runs
@@ -4084,7 +4266,7 @@ export class DeploySmokeRunnerContainer extends RunnerContainer {
   // The raw key never travels to the container and never appears in logs.
   protected override async smokeLiveModelTurn(
     readyTimeoutMs: number,
-    input: NonNullable<HostedExecutionContainerSmokeHealthInput["liveModelTurn"]>,
+    input: { model: string; serviceTier?: DeployAdmissionTier },
   ): Promise<NonNullable<HostedExecutionContainerSmokeHealthResult["liveModelTurn"]>> {
     const apiKey = this.environment.OPENAI_API_KEY;
     if (typeof apiKey !== "string" || apiKey.trim().length === 0) {
@@ -4100,12 +4282,17 @@ export class DeploySmokeRunnerContainer extends RunnerContainer {
     this.liveModelTurnSmokeFence = {
       expiresAtMs: Date.now() + smokeTimeoutMs,
       model: input.model,
+      serviceTier: input.serviceTier,
       remainingRequests: 1,
     };
     try {
       const response = await this.containerFetch(
         RUNNER_LIVE_MODEL_TURN_SMOKE_URL,
         {
+          headers: {
+            "x-murph-smoke-model": input.model,
+            ...(input.serviceTier ? { "x-murph-smoke-service-tier": input.serviceTier } : {}),
+          },
           method: "POST",
           signal: smokeSignal,
         },
@@ -4133,9 +4320,14 @@ export class DeploySmokeRunnerContainer extends RunnerContainer {
       return {
         durationMs: typeof result.durationMs === "number" ? result.durationMs : null,
         egressGrantConsumed,
+        ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
         model: typeof result.model === "string" ? result.model : null,
         stdoutBytes: typeof result.stdoutBytes === "number" ? result.stdoutBytes : null,
       };
+    } catch (error) {
+      if (!input.serviceTier) throw error;
+      const reason = error instanceof Error ? error.message : "unknown error";
+      throw new Error(`Candidate model admission failed for ${input.model}/${input.serviceTier}: ${reason}`, { cause: error });
     } finally {
       this.liveModelTurnSmokeFence = null;
     }
@@ -4147,6 +4339,7 @@ export class DeploySmokeRunnerContainer extends RunnerContainer {
   // fence so loops or unexpected retries cannot keep using the Worker key.
   async readDeploySmokeLiveModelTurnFence(): Promise<{
     active: boolean;
+    serviceTier?: DeployAdmissionTier;
     model?: string;
   }> {
     const fence = this.liveModelTurnSmokeFence;
@@ -4163,36 +4356,17 @@ export class DeploySmokeRunnerContainer extends RunnerContainer {
     return {
       active: true,
       model: fence.model,
+      ...(fence.serviceTier ? { serviceTier: fence.serviceTier } : {}),
     };
   }
 }
 
-registerHostedRunnerContainerOutboundInterception(RunnerContainer);
-registerHostedRunnerContainerOutboundInterception(NextRunnerContainer);
-registerHostedRunnerContainerOutboundInterception(DeploySmokeRunnerContainer);
-
-export function registerHostedRunnerContainerOutboundInterception(
-  containerClass: typeof RunnerContainer,
-): void {
-  const outboundByHostSetter = Object.getOwnPropertyDescriptor(Container, "outboundByHost")?.set;
-
-  // A static catch-all outbound handler makes Cloudflare Containers intercept all
-  // HTTPS destinations. Keep interception host-specific so direct R2 uploads stay
-  // on the container's internet path instead of the Worker request body path.
-  if (outboundByHostSetter) {
-    outboundByHostSetter.call(containerClass, HOSTED_RUNNER_OUTBOUND_BY_HOST);
-    return;
-  }
-
-  const legacyContainerClass = containerClass as typeof RunnerContainer & {
-    outboundByHost: typeof HOSTED_RUNNER_OUTBOUND_BY_HOST;
-  };
-  legacyContainerClass.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
-}
-
-export async function refreshHostedExecutionContainerBrowserVaultReplica(_input?: unknown): Promise<never> {
-  throw new Error("Hosted runner browser-vault refresh side path has been removed.");
-}
+// A static catch-all outbound handler makes Cloudflare Containers intercept all
+// HTTPS destinations. Keep interception host-specific so direct R2 uploads stay
+// on the container's internet path instead of the Worker request body path.
+RunnerContainer.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
+NextRunnerContainer.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
+DeploySmokeRunnerContainer.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
 
 async function raceRunnerContainerOperationAbort<T>(
   operation: Promise<T>,
@@ -4271,32 +4445,6 @@ function isRunnerContainerFatalReadinessError(error: unknown): boolean {
   return error instanceof HostedRunnerContainerArchitectureMismatchError
     || error instanceof HostedRunnerContainerBundleMismatchError
     || error instanceof HostedRunnerContainerPoisonedError;
-}
-
-async function waitForRunnerContainerOperationCompletion(
-  completion: Promise<void> | null,
-  timeoutMs: number,
-): Promise<boolean> {
-  if (!completion) {
-    return true;
-  }
-
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      completion.then(
-        () => true,
-        () => true,
-      ),
-      new Promise<false>((resolve) => {
-        timeoutId = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
-    }
-  }
 }
 
 function throwIfRunnerContainerOperationAborted(signal: AbortSignal): void {
@@ -4801,18 +4949,11 @@ export function resolveHostedExecutionRunnerContainerName(input: {
   return resolveHostedExecutionRunnerContainerNameFromIdentity(input);
 }
 
-export function resolveHostedExecutionRunnerUserIdFromContainerName(input: {
-  containerName: string;
-  source: RunnerContainerNameSource;
-}): string {
-  return readHostedRunnerContainerIdentity(input)?.userId ?? input.containerName.trim();
-}
-
 function assertRunnerContainerEnsureProcessingUserIds(
   input: RunnerContainerEnsureProcessingInput,
 ): void {
   if (input.activeRuntime && input.activeRuntime.userId !== input.userId) {
-    throw new TypeError("Hosted runner container ensureProcessing activeRuntime userId must match input userId.");
+    throw new ContractValidationError("Hosted runner container ensureProcessing activeRuntime userId must match input userId.");
   }
 
   if (!input.invoke) {
@@ -4820,12 +4961,12 @@ function assertRunnerContainerEnsureProcessingUserIds(
   }
 
   if (input.invoke.userId !== input.userId) {
-    throw new TypeError("Hosted runner container ensureProcessing invoke userId must match input userId.");
+    throw new ContractValidationError("Hosted runner container ensureProcessing invoke userId must match input userId.");
   }
 
   const jobUserId = readHostedExecutionRunnerJobUserId(input.invoke.job);
   if (jobUserId !== input.userId) {
-    throw new TypeError("Hosted runner container ensureProcessing job userId must match input userId.");
+    throw new ContractValidationError("Hosted runner container ensureProcessing job userId must match input userId.");
   }
 }
 
@@ -4850,6 +4991,11 @@ function parseRunnerContainerEnsureReadyForProcessingInput(
             "payload.orchestrationAttemptId",
           ),
         }),
+    ...(payload.processingMode === undefined || payload.processingMode === null
+      ? {}
+      : {
+          processingMode: normalizeRunnerRuntimeProcessingMode(payload.processingMode),
+        }),
     timeoutMs: readTimeoutMs(payload.timeoutMs, DEFAULT_RUNNER_READY_TIMEOUT_MS),
     userId: requireString(payload.userId, "payload.userId"),
   };
@@ -4868,7 +5014,7 @@ function parseHostedExecutionContainerInvokeInput(
   const jobUserId = readHostedExecutionRunnerJobUserId(job);
 
   if (userId !== jobUserId) {
-    throw new TypeError("Hosted runner container invoke userId must match workspace job userId.");
+    throw new ContractValidationError("Hosted runner container invoke userId must match workspace job userId.");
   }
 
   return {
@@ -4881,7 +5027,7 @@ function parseHostedExecutionContainerInvokeInput(
 
 function requireString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new TypeError(`${label} must be a non-empty string.`);
+    throw new ContractValidationError(`${label} must be a non-empty string.`);
   }
 
   return value;
@@ -4893,7 +5039,7 @@ function readTimeoutMs(value: unknown, fallback: number): number {
   }
 
   if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
-    throw new TypeError("timeoutMs must be a positive number.");
+    throw new ContractValidationError("timeoutMs must be a positive number.");
   }
 
   return Math.trunc(value);
@@ -4912,6 +5058,7 @@ async function assertRunnerHealthy(
   timeoutMs: number,
   environment: RunnerContainerEnvironmentSource,
   signal?: AbortSignal,
+  options: { warmCodex?: boolean } = {},
 ): Promise<RunnerContainerHealthMetadata> {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const abortSignal = signal
@@ -4920,6 +5067,7 @@ async function assertRunnerHealthy(
   let response: Response;
   try {
     response = await container.containerFetch(RUNNER_HEALTH_URL, {
+      ...(options.warmCodex ? { headers: { [RUNNER_HEALTH_WARM_CODEX_HEADER]: "1" } } : {}),
       method: "GET",
       signal: abortSignal,
     });
@@ -4961,13 +5109,11 @@ async function assertRunnerHealthy(
     });
   }
 
-  return readRunnerContainerHealthMetadata(payload);
+  return { runnerBusy: readRunnerContainerAdmissionBusy(payload) };
 }
 
 interface RunnerContainerHealthMetadata {
   runnerBusy: boolean;
-  processStartedAtEpochMs?: number;
-  serverListeningAtEpochMs?: number;
 }
 
 // activeJobCount includes finished jobs whose completion callback is still
@@ -4989,38 +5135,9 @@ function isRunnerContainerCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
-function readRunnerContainerHealthMetadata(
-  payload: Record<string, unknown>,
-): RunnerContainerHealthMetadata {
-  const processStartedAtEpochMs = readOptionalRunnerContainerEpochMs(
-    payload.processStartedAtEpochMs,
-  );
-  const serverListeningAtEpochMs = readOptionalRunnerContainerEpochMs(
-    payload.serverListeningAtEpochMs,
-  );
-  return {
-    runnerBusy: readRunnerContainerAdmissionBusy(payload),
-    ...(processStartedAtEpochMs === undefined ? {} : {
-      processStartedAtEpochMs,
-    }),
-    ...(serverListeningAtEpochMs === undefined ? {} : {
-      serverListeningAtEpochMs,
-    }),
-  };
-}
-
-function readOptionalRunnerContainerEpochMs(value: unknown): number | undefined {
-  return typeof value === "number"
-    && Number.isFinite(value)
-    && Number.isInteger(value)
-    && value >= 0
-    ? value
-    : undefined;
-}
-
 function readHostedRunnerExpectedBundleIdentity(
   environment: RunnerContainerEnvironmentSource,
-): { bundleFingerprint: string; sourceFingerprint: string } | null {
+): { bundleFingerprint: string; sourceFingerprint: string; clinicalNoticeRevision?: number } | null {
   const bundleFingerprint = readOptionalEnvironmentString(
     environment.HOSTED_EXECUTION_RUNNER_BUNDLE_FINGERPRINT,
   );
@@ -5192,7 +5309,7 @@ function isRunnerContainerStopped(status: string | null): boolean {
 }
 
 function isRunnerContainerRunning(status: string | null): boolean {
-  return status === "running";
+  return status === "running" || status === "healthy";
 }
 
 async function watchWorkspaceRequestContainerStop(input: {
@@ -5474,9 +5591,14 @@ function buildRunnerContainerProcessingFailure(
   };
 }
 
-function buildRunnerContainerEnvVars(): Record<string, string> {
+function buildRunnerContainerEnvVars(
+  env?: RunnerContainerEnvironmentSource,
+): Record<string, string> {
+  const profilerRaw = env?.[HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV];
+  const profilerEnabled = typeof profilerRaw === "string" && profilerRaw.trim() === "1";
   return {
     ...BASE_RUNNER_CONTAINER_ENV_VARS,
+    ...(profilerEnabled ? { [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "1" } : {}),
   };
 }
 
@@ -5585,7 +5707,7 @@ function readHostedExecutionErrorNameForCode(code: string | null): string | null
 
 function requireRunnerSlotTimeout(value: number): number {
   if (!Number.isSafeInteger(value) || value <= 0 || value > 120_000) {
-    throw new TypeError("Hosted standby readiness timeout is invalid.");
+    throw new ContractValidationError("Hosted standby readiness timeout is invalid.");
   }
   return value;
 }

@@ -11,6 +11,9 @@ import {
 } from "./shared.ts";
 import { compareByOccurredAtDescThenId } from "./comparators.ts";
 
+// Only `immunization` events project to a record.
+const IMMUNIZATION_EVENT_SOURCE = { eventKinds: ["immunization"] } as const;
+
 export interface ImmunizationQueryRecord {
   id: string;
   kind: "immunization";
@@ -74,42 +77,6 @@ function immunizationRecordFromEventEntity(
     relativePath: entity.path,
     data,
   };
-}
-
-export function toImmunizationRecord(
-  value: unknown,
-  relativePath: string,
-): ImmunizationQueryRecord | null {
-  const data = asObject(value);
-  if (!data) {
-    return null;
-  }
-
-  return immunizationRecordFromEventEntity({
-    entityId: firstString(data, ["id"]) ?? "",
-    primaryLookupId: firstString(data, ["id"]) ?? "",
-    lookupIds: [firstString(data, ["id"]) ?? ""].filter(Boolean),
-    family: "event",
-    recordClass: "ledger",
-    kind: firstString(data, ["kind"]) ?? "",
-    status: null,
-    occurredAt: firstString(data, ["occurredAt"]),
-    date: firstString(data, ["dayKey"]),
-    path: relativePath,
-    title: firstString(data, ["title"]),
-    body: firstString(data, ["note"]),
-    attributes: data,
-    frontmatter: null,
-    links: [],
-    relatedIds: Array.isArray(data.relatedIds)
-      ? data.relatedIds.filter((entry): entry is string => typeof entry === "string")
-      : [],
-    stream: null,
-    experimentSlug: null,
-    tags: Array.isArray(data.tags)
-      ? data.tags.filter((entry): entry is string => typeof entry === "string")
-      : [],
-  });
 }
 
 export function compareImmunizations(
@@ -180,7 +147,7 @@ export async function readImmunization(
   eventId: string,
 ): Promise<ImmunizationQueryRecord | null> {
   const records = selectProjectedImmunizations(
-    await readCanonicalEntityFamilySource(vaultRoot, "event"),
+    await readCanonicalEntityFamilySource(vaultRoot, "event", IMMUNIZATION_EVENT_SOURCE),
   );
   return records.find((record) => record.id === eventId) ?? null;
 }
@@ -190,7 +157,7 @@ export async function showImmunization(
   lookup: string,
 ): Promise<ImmunizationQueryRecord | null> {
   const records = selectProjectedImmunizations(
-    await readCanonicalEntityFamilySource(vaultRoot, "event"),
+    await readCanonicalEntityFamilySource(vaultRoot, "event", IMMUNIZATION_EVENT_SOURCE),
   );
   return (
     records.find((record) =>

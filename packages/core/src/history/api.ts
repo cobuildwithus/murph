@@ -1,3 +1,6 @@
+import { readClinicalPresentationAliases } from "../clinical-presentation.ts";
+import { readClinicalAvailabilitySuppression } from "../clinical-change-receipts.ts";
+import { clinicalRefKey } from "../clinical-proof-types.ts";
 import {
   BLOOD_TEST_CATEGORY,
   BLOOD_TEST_FASTING_STATUSES,
@@ -138,6 +141,7 @@ export interface CanonicalEventAvailabilitySummary {
   latestBloodTestOccurredAt: string | null;
   latestBodyMeasurementDayKey: string | null;
   latestBodyMeasurementOccurredAt: string | null;
+  latestOtherTestOccurredAt: string | null;
 }
 
 const CANONICAL_BODY_MEASUREMENT_METRIC_KEYS = new Set([
@@ -1320,7 +1324,9 @@ export async function listHistoryEvents({
   const records: HistoryEventRecord[] = [];
   const latestEntries = collapseEventSpineEntries(await loadStoredHistoryEntries(vaultRoot));
 
+  const aliases = await readClinicalPresentationAliases(vaultRoot);
   for (const { record } of latestEntries) {
+    if (aliases.has(record.id)) continue;
     if (kindFilter && !kindFilter.has(record.kind)) {
       continue;
     }
@@ -1360,6 +1366,7 @@ export async function readCanonicalEventAvailabilityInterruptible(
   }
 
   const latestByEventId = new Map<string, StoredAvailabilityEventEntry>();
+  const appleIds = new Map<string, Set<string>>();
   for (const relativePath of walked.relativePaths) {
     const read = await visitEventLedgerShardRecordsInterruptible({
       relativePath,
@@ -1385,6 +1392,7 @@ export async function readCanonicalEventAvailabilityInterruptible(
           }
           return;
         }
+        trackAppleAvailabilityParent(appleIds, shardRecord.externalRef, candidate.record.id);
 
         const current = latestByEventId.get(candidate.record.id);
         if (!current || compareEventSpineEntries(current, candidate) < 0) {
@@ -1402,11 +1410,14 @@ export async function readCanonicalEventAvailabilityInterruptible(
   let latestBloodTestOccurredAt: string | null = null;
   let latestBodyMeasurementDayKey: string | null = null;
   let latestBodyMeasurementOccurredAt: string | null = null;
+  let latestOtherTestOccurredAt: string | null = null;
+  const suppressed = await readClinicalAvailabilitySuppression(input.vaultRoot, appleIds, shouldContinue);
+  if (!suppressed) return interruptedCanonicalEventAvailability();
   for (const candidate of latestByEventId.values()) {
     if (!shouldContinue()) {
       return interruptedCanonicalEventAvailability();
     }
-    if (candidate.value === null || isDeletedEventSpineRecord(candidate.record)) {
+    if (suppressed.has(candidate.record.id) || candidate.value === null || isDeletedEventSpineRecord(candidate.record)) {
       continue;
     }
 
@@ -1442,15 +1453,12 @@ export async function readCanonicalEventAvailabilityInterruptible(
       }
     }
 
-    if (
-      record.kind === "test"
-      && isBloodTestHistoryRecord(record)
-      && (
-        latestBloodTestOccurredAt === null
-        || record.occurredAt > latestBloodTestOccurredAt
-      )
-    ) {
-      latestBloodTestOccurredAt = record.occurredAt;
+    if (record.kind === "test") {
+      if (isBloodTestHistoryRecord(record)) {
+        latestBloodTestOccurredAt = laterOccurredAt(latestBloodTestOccurredAt, record.occurredAt);
+      } else {
+        latestOtherTestOccurredAt = laterOccurredAt(latestOtherTestOccurredAt, record.occurredAt);
+      }
     }
     if (
       canonicalEventContainsBodyMeasurement(record, providerBodyObservation)
@@ -1485,7 +1493,12 @@ export async function readCanonicalEventAvailabilityInterruptible(
     latestBloodTestOccurredAt,
     latestBodyMeasurementDayKey,
     latestBodyMeasurementOccurredAt,
+    latestOtherTestOccurredAt,
   };
+}
+
+function laterOccurredAt(current: string | null, candidate: string): string {
+  return current === null || candidate > current ? candidate : current;
 }
 
 function canonicalEventContainsBodyMeasurement(
@@ -1522,14 +1535,6 @@ function canonicalEventContainsBodyMeasurement(
   return false;
 }
 
-function isReadableCanonicalBodyMeasurement(
-  metric: string,
-  value: number,
-  unit: string | null | undefined,
-): boolean {
-  return readableCanonicalBodyMeasurementMetricKey(metric, value, unit) !== null;
-}
-
 function readableCanonicalBodyMeasurementMetricKey(
   metric: string,
   value: number,
@@ -1554,6 +1559,15 @@ function isLaterCanonicalAvailabilityEvent(
       occurredAt === latestOccurredAt
       && (latestDayKey === null || dayKey > latestDayKey)
     );
+}
+
+function trackAppleAvailabilityParent(ids: Map<string, Set<string>>, ref: unknown, eventId: string) {
+  if (!isPlainRecord(ref) || typeof ref.system !== "string" || !ref.system.startsWith("apple-health-fhir-")
+    || ref.facet != null || typeof ref.resourceType !== "string" || typeof ref.resourceId !== "string") return;
+  const lineage = clinicalRefKey({ system: ref.system, resourceType: ref.resourceType, resourceId: ref.resourceId });
+  const events = ids.get(lineage) ?? new Set<string>();
+  events.add(eventId);
+  ids.set(lineage, events);
 }
 
 function parseStoredAvailabilityEventEntry(
@@ -1737,6 +1751,7 @@ function interruptedCanonicalEventAvailability(): CanonicalEventAvailabilitySumm
     latestBloodTestOccurredAt: null,
     latestBodyMeasurementDayKey: null,
     latestBodyMeasurementOccurredAt: null,
+    latestOtherTestOccurredAt: null,
   };
 }
 
@@ -1750,8 +1765,10 @@ export async function readHistoryEvent({
     throw new VaultError("VAULT_INVALID_INPUT", "eventId is required.");
   }
 
+  const aliases = await readClinicalPresentationAliases(vaultRoot);
+  const target = aliases.has(normalizedEventId) ? aliases.get(normalizedEventId) : normalizedEventId;
   const latestEntry = collapseEventSpineEntries(await loadStoredHistoryEntries(vaultRoot)).find(
-    ({ record }) => record.id === normalizedEventId,
+    ({ record }) => record.id === target,
   );
 
   if (latestEntry) {

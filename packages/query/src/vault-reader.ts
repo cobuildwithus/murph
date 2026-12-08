@@ -1,3 +1,4 @@
+import { timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 import type { VaultReadModel } from "./read-model.ts";
 import { createVaultReadModel } from "./read-model.ts";
 import { isDefaultProjectedQueryEntity } from "./query-visibility.ts";
@@ -17,7 +18,7 @@ export async function readVault(vaultRoot: string): Promise<VaultReadModel> {
 export async function readVaultTolerant(
   vaultRoot: string,
 ): Promise<VaultReadModel> {
-  const snapshot = await readVaultSourceTolerant(vaultRoot);
+  const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceTolerant(vaultRoot));
 
   return createVaultReadModel({
     vaultRoot,
@@ -33,7 +34,7 @@ export async function readVaultTolerant(
 export async function readVaultRawTolerant(
   vaultRoot: string,
 ): Promise<VaultReadModel> {
-  const snapshot = await readVaultSourceTolerant(vaultRoot);
+  const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceTolerant(vaultRoot, { rawEvents: true }));
 
   return createVaultReadModel({
     vaultRoot,

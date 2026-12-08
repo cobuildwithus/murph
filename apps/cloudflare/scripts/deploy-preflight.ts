@@ -2,6 +2,14 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
 import {
+  parseCallbackKeyJsonObject,
+  parseCallbackPublicKeyring,
+  parseCallbackVerificationKey,
+  parsePrivateCallbackSigningJwk,
+  readCallbackVerificationKeyring,
+  toPublicCallbackSigningJwk,
+} from "@murphai/hosted-execution/auth";
+import {
   HOSTED_AI_USAGE_ALLOWANCE_ACCEPTED_MODEL_IDS,
   HOSTED_RUNTIME_PRIVATE_MEDIA_DELIVERY_ORIGIN,
   isHostedAiUsageAllowancePricedModelId,
@@ -11,6 +19,7 @@ import {
 } from "@murphai/hosted-execution/env";
 import {
   assertHostedCryptoStandbyKeyringJsons,
+  assertWorkerBindingSize,
 } from "@murphai/runtime-state";
 
 import { CONTAINER_ROLLOUT_MODE_ERROR, readContainerRolloutMode } from "./container-rollout-policy.ts";
@@ -89,7 +98,6 @@ const REQUIRED_PRODUCTION_DEPLOY_WORKER_ENV_NAMES = [
   "HOSTED_DATABASE_ALERT_PLANETSCALE_DATABASE_NAME",
   "HOSTED_DATABASE_ALERT_PLANETSCALE_ORGANIZATION",
   "HOSTED_DATABASE_ALERT_LINQ_CHAT_ID",
-  "HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID",
   "HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN",
   "HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN_ID",
   "LINQ_API_TOKEN",
@@ -469,13 +477,45 @@ function appendHostedCryptoKeyringInvariantErrors(
   errors: string[],
 ): void {
   try {
+    assertWorkerBindingSize(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON,
+      "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON",
+    );
+    const callbackPrivateJwkJson = normalizeOptionalString(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK,
+    );
+    const callbackPublicKeyringJson = normalizeOptionalString(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON,
+    );
+    if (callbackPrivateJwkJson) {
+      const currentKey = parseCallbackVerificationKey(
+        toPublicCallbackSigningJwk(parsePrivateCallbackSigningJwk(callbackPrivateJwkJson)),
+        "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
+      );
+      readCallbackVerificationKeyring(
+        normalizeOptionalString(source.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID) ?? "v1",
+        currentKey,
+        callbackPublicKeyringJson,
+      );
+    } else if (callbackPublicKeyringJson) {
+      parseCallbackPublicKeyring(
+        parseCallbackKeyJsonObject(
+          callbackPublicKeyringJson,
+          "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON",
+        ),
+      );
+    }
     assertHostedCryptoStandbyKeyringJsons({
       activeAuthorityKeyVersionName:
         source.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
       activeCloudflareRecipientKeyId:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+      authoritySignPublicKeyPem: source.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
       authorityVerifyKeyringJson:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+      authorityVerifyKeyringJson2:
+        source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+      cloudflarePrivateJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
     });

@@ -1,6 +1,5 @@
 import type { EventRecord } from '@murphai/contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
-import { isDefaultProjectedEventRecord } from '@murphai/query/query-visibility'
 import { timeCliPhase } from '@murphai/runtime-state/node/cli-timing'
 
 import { toExactEventQueryRecord } from '../commands/query-record-command-helpers.js'
@@ -8,25 +7,7 @@ import type { QueryCanonicalEntity } from '../query-runtime.js'
 import { loadRuntimeModule } from '../runtime-import.js'
 import { toVaultCliError } from './vault-usecase-helpers.js'
 
-interface ExactEventCoreRuntime {
-  readEvent(input: {
-    vaultRoot: string
-    eventId: string
-  }): Promise<{
-    eventId: string
-    ledgerFile: string
-    event: EventRecord
-  }>
-  readOwnedEvent(input: {
-    vaultRoot: string
-    kind: 'document' | 'meal'
-    ownerId: string
-  }): Promise<{
-    eventId: string
-    ledgerFile: string
-    event: EventRecord
-  }>
-}
+type ExactEventCoreRuntime = typeof import('@murphai/core/event-read')
 
 const storedEventReadErrorMappings = {
   EVENT_CONTRACT_INVALID: {
@@ -61,7 +42,24 @@ export function isExactEventLookup(lookup: string): boolean {
   return /^evt_[0-9A-Za-z]+$/u.test(lookup.trim())
 }
 
-export async function readExactEventRecord(input: {
+/** Normal display may resolve the old Apple id. Core mutation readers always use the requested id. */
+export async function readExactEventRecord(input: Parameters<typeof readPhysicalEventRecord>[0]): Promise<ExactEventRecord> {
+  const { readClinicalPresentationAliases } = await import('@murphai/core/clinical-event-read')
+  const aliases = await readClinicalPresentationAliases(input.vault)
+  const id = input.lookup.trim()
+  const target = aliases.has(id) ? aliases.get(id) : id
+  if (!target) throw notFound(input.entityLabel, id)
+  const exact = await readPhysicalEventRecord({ ...input, lookup: target })
+  const appleIds = [...aliases].filter(([, direct]) => direct === target).map(([apple]) => apple)
+  if (appleIds.length) {
+    exact.record.attributes = { ...exact.record.attributes, clinicalSources: [
+      { source: 'direct', eventId: target }, ...appleIds.map(eventId => ({ source: 'apple-health-fhir', eventId })),
+    ] }
+  }
+  return exact
+}
+
+export async function readPhysicalEventRecord(input: {
   vault: string
   lookup: string
   entityLabel: string
@@ -72,6 +70,7 @@ export async function readExactEventRecord(input: {
     throw notFound(input.entityLabel, input.lookup)
   }
 
+  const { isDefaultProjectedEventRecord } = await import('@murphai/query/query-visibility')
   const core = await timeCliPhase('event-core-load', () => loadRuntimeModule<ExactEventCoreRuntime>('@murphai/core/event-read'))
   try {
     const exact = await core.readEvent({ vaultRoot: input.vault, eventId })

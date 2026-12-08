@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -16,24 +16,94 @@ afterEach(() => {
 });
 
 describe("workspace snapshot selected-entry interruption", () => {
-  it("stops preflight after an in-flight path-segment lstat returns and cleans temporary output", async () => {
-    const tempRoot = await mkdtemp(path.join(tmpdir(), "workspace-preflight-interruption-test-"));
+  it("archives from plan-time stats with a single post-archive lstat walk", async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), "workspace-single-walk-test-"));
     const durableRoot = path.join(tempRoot, "durable");
     const vaultRoot = path.join(durableRoot, "vault");
     const firstFilePath = path.join(vaultRoot, "first.md");
     const secondFilePath = path.join(vaultRoot, "second.md");
     const outputDir = path.join(tempRoot, "scratch");
-    const entered = createDeferred();
-    const release = createDeferred();
     const visitedPaths: string[] = [];
-    const abortController = new AbortController();
-    const abortReason = new Error("foreground wake interrupted selected-entry preflight");
     const dataKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
 
     try {
       await mkdir(vaultRoot, { recursive: true });
       await writeFile(firstFilePath, "first\n", "utf8");
       await writeFile(secondFilePath, "second\n", "utf8");
+      const [firstStats, secondStats] = await Promise.all([stat(firstFilePath), stat(secondFilePath)]);
+
+      vi.doMock("node:fs/promises", async () => {
+        const actual = await vi.importActual<typeof import("node:fs/promises")>(
+          "node:fs/promises",
+        );
+        return {
+          ...actual,
+          lstat: async (targetPath: string) => {
+            visitedPaths.push(targetPath);
+            return await actual.lstat(targetPath);
+          },
+        };
+      });
+      const { createEncryptedWorkspaceSnapshotFile } = await import(
+        "../src/workspace-snapshot-local.ts"
+      );
+
+      const encrypted = await createEncryptedWorkspaceSnapshotFile({
+        aad: buildHostedWorkspaceSnapshotV2Aad({
+          objectKey: "users/hsn_test/workspace-snapshots/single-walk.snapshot.enc",
+          snapshotId: "snapshot_single_walk",
+          userId: "member_123",
+        }),
+        archiveEntries: [
+          {
+            absolutePath: firstFilePath,
+            archivePath: "vault/first.md",
+            kind: "file",
+            mtimeMs: firstStats.mtimeMs,
+            size: firstStats.size,
+          },
+          {
+            absolutePath: secondFilePath,
+            archivePath: "vault/second.md",
+            kind: "file",
+            mtimeMs: secondStats.mtimeMs,
+            size: secondStats.size,
+          },
+        ],
+        dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
+        durableRoot,
+        ivBase64: Buffer.from(Uint8Array.from({ length: 12 }, (_, index) => index + 10))
+          .toString("base64url"),
+        maxEncryptedBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
+        outputDir,
+      });
+
+      expect(encrypted.fileCount).toBe(2);
+      // No preflight walk: shared ancestors are read once, after archiving.
+      expect(visitedPaths).toEqual([vaultRoot, firstFilePath, secondFilePath]);
+    } finally {
+      dataKey.fill(0);
+      await rm(tempRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("stops postflight after an in-flight path-segment lstat returns and cleans the archive", async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), "workspace-postflight-interruption-test-"));
+    const durableRoot = path.join(tempRoot, "durable");
+    const vaultRoot = path.join(durableRoot, "vault");
+    const filePath = path.join(vaultRoot, "entry.md");
+    const outputDir = path.join(tempRoot, "scratch");
+    const entered = createDeferred();
+    const release = createDeferred();
+    const visitedPaths: string[] = [];
+    const abortController = new AbortController();
+    const abortReason = new Error("foreground wake interrupted selected-entry postflight");
+    const dataKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
+
+    try {
+      await mkdir(vaultRoot, { recursive: true });
+      await writeFile(filePath, "entry\n", "utf8");
+      const fileStats = await stat(filePath);
 
       vi.doMock("node:fs/promises", async () => {
         const actual = await vi.importActual<typeof import("node:fs/promises")>(
@@ -58,84 +128,6 @@ describe("workspace snapshot selected-entry interruption", () => {
 
       const construction = createEncryptedWorkspaceSnapshotFile({
         aad: buildHostedWorkspaceSnapshotV2Aad({
-          objectKey: "users/hsn_test/workspace-snapshots/interrupted.snapshot.enc",
-          snapshotId: "snapshot_interrupted_preflight",
-          userId: "member_123",
-        }),
-        archiveEntries: [
-          {
-            absolutePath: firstFilePath,
-            archivePath: "vault/first.md",
-            kind: "file",
-          },
-          {
-            absolutePath: secondFilePath,
-            archivePath: "vault/second.md",
-            kind: "file",
-          },
-        ],
-        dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
-        durableRoot,
-        ivBase64: Buffer.from(Uint8Array.from({ length: 12 }, (_, index) => index + 10))
-          .toString("base64url"),
-        maxEncryptedBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-        outputDir,
-        signal: abortController.signal,
-      });
-      await entered.promise;
-      abortController.abort(abortReason);
-      release.resolve();
-
-      await expect(construction).rejects.toBe(abortReason);
-      expect(visitedPaths).toEqual([vaultRoot]);
-      await expect(readdir(outputDir)).resolves.toEqual([]);
-    } finally {
-      release.resolve();
-      dataKey.fill(0);
-      await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
-  it("stops postflight after an in-flight path-segment lstat returns and cleans the archive", async () => {
-    const tempRoot = await mkdtemp(path.join(tmpdir(), "workspace-postflight-interruption-test-"));
-    const durableRoot = path.join(tempRoot, "durable");
-    const vaultRoot = path.join(durableRoot, "vault");
-    const filePath = path.join(vaultRoot, "entry.md");
-    const outputDir = path.join(tempRoot, "scratch");
-    const entered = createDeferred();
-    const release = createDeferred();
-    const visitedPaths: string[] = [];
-    const abortController = new AbortController();
-    const abortReason = new Error("foreground wake interrupted selected-entry postflight");
-    const dataKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
-
-    try {
-      await mkdir(vaultRoot, { recursive: true });
-      await writeFile(filePath, "entry\n", "utf8");
-
-      vi.doMock("node:fs/promises", async () => {
-        const actual = await vi.importActual<typeof import("node:fs/promises")>(
-          "node:fs/promises",
-        );
-        return {
-          ...actual,
-          lstat: async (targetPath: string) => {
-            visitedPaths.push(targetPath);
-            const stats = await actual.lstat(targetPath);
-            if (visitedPaths.length === 3) {
-              entered.resolve();
-              await release.promise;
-            }
-            return stats;
-          },
-        };
-      });
-      const { createEncryptedWorkspaceSnapshotFile } = await import(
-        "../src/workspace-snapshot-local.ts"
-      );
-
-      const construction = createEncryptedWorkspaceSnapshotFile({
-        aad: buildHostedWorkspaceSnapshotV2Aad({
           objectKey: "users/hsn_test/workspace-snapshots/postflight.snapshot.enc",
           snapshotId: "snapshot_interrupted_postflight",
           userId: "member_123",
@@ -144,6 +136,8 @@ describe("workspace snapshot selected-entry interruption", () => {
           absolutePath: filePath,
           archivePath: "vault/entry.md",
           kind: "file",
+          mtimeMs: fileStats.mtimeMs,
+          size: fileStats.size,
         }],
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
         durableRoot,
@@ -158,7 +152,7 @@ describe("workspace snapshot selected-entry interruption", () => {
       release.resolve();
 
       await expect(construction).rejects.toBe(abortReason);
-      expect(visitedPaths).toEqual([vaultRoot, filePath, vaultRoot]);
+      expect(visitedPaths).toEqual([vaultRoot]);
       await expect(readdir(outputDir)).resolves.toEqual([]);
     } finally {
       release.resolve();

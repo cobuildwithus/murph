@@ -1,9 +1,12 @@
+import { HOSTED_CUSTOM_CONNECTIONS_MANIFEST_PATH } from "@murphai/hosted-execution";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { HOSTED_RUNTIME_POLL_TOOL_PATH } from "@murphai/hosted-execution/routes";
 import {
   HOSTED_CONNECTED_APPS_PATH,
 } from "@murphai/hosted-execution/connected-apps";
 import {
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH,
@@ -27,6 +30,7 @@ import {
   HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_DIRTY_ACK_PATH,
   HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_DIRTY_PENDING_PATH,
   HOSTED_EXECUTION_DEVICE_SYNC_NO_DATA_OUTREACH_PATH,
+  HOSTED_EXECUTION_DEVICE_SYNC_DISCONNECT_PATH,
   HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_SNAPSHOT_PATH,
   HOSTED_EXECUTION_DEVICE_SYNC_RECONCILE_PATH,
 } from "@murphai/device-syncd/hosted-runtime";
@@ -55,7 +59,6 @@ import {
   HOSTED_RUNTIME_LINQ_EGRESS_ENGAGEMENT_PATH,
   HOSTED_RUNTIME_LOG_PATH,
   HOSTED_RUNTIME_MAILBOX_FETCH_PATH,
-  HOSTED_RUNTIME_VOICE_INPUT_PATH,
   HOSTED_RUNTIME_MAILBOX_PAYLOAD_FETCH_PATH,
   HOSTED_RUNTIME_MEMBER_ACTION_OUTCOME_PATH,
   HOSTED_RUNTIME_OUTBOUND_MESSAGE_VOLUME_RECEIPT_PATH,
@@ -169,6 +172,10 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
     "clinical_records_connect_link",
     HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
   ),
+  clinicalRecordsDirectorySearch: defineHostedRunnerWebControlPostRoute(
+    "clinical_records_directory_search",
+    HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
+  ),
   clinicalRecordsFetchDocument: defineHostedRunnerWebControlPostRoute(
     "clinical_records_fetch_document",
     HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH,
@@ -177,6 +184,8 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
     "clinical_records_fetch_page",
     HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
   ),
+  appleClinicalRead: defineHostedRunnerWebControlPostRoute("apple_clinical_read", "/api/internal/clinical-records/runtime/apple-batches/read"),
+  appleClinicalAck: defineHostedRunnerWebControlPostRoute("apple_clinical_ack", "/api/internal/clinical-records/runtime/apple-batches/ack"),
   clinicalRecordsReadRun: defineHostedRunnerWebControlPostRoute(
     "clinical_records_read_run",
     HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH,
@@ -184,6 +193,10 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
   clinicalRecordsRecordOutcome: defineHostedRunnerWebControlPostRoute(
     "clinical_records_record_outcome",
     HOSTED_CLINICAL_RECORDS_RUNTIME_RECORD_OUTCOME_PATH,
+  ),
+  customConnectionsManifest: defineHostedRunnerWebControlPostRoute(
+    "custom_connections_manifest",
+    HOSTED_CUSTOM_CONNECTIONS_MANIFEST_PATH,
   ),
   connectedApps: defineHostedRunnerWebControlPostRoute(
     "connected_apps",
@@ -212,6 +225,10 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
   deviceSyncReconcile: defineHostedRunnerWebControlPostRoute(
     "device_sync_reconcile",
     HOSTED_EXECUTION_DEVICE_SYNC_RECONCILE_PATH,
+  ),
+  deviceSyncDisconnect: defineHostedRunnerWebControlPostRoute(
+    "device_sync_disconnect",
+    HOSTED_EXECUTION_DEVICE_SYNC_DISCONNECT_PATH,
   ),
   deviceSyncRuntimeApply: defineHostedRunnerWebControlPostRoute(
     "device_sync_runtime_apply",
@@ -254,10 +271,6 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
     "mailbox_fetch",
     HOSTED_RUNTIME_MAILBOX_FETCH_PATH,
   ),
-  voiceInput: defineHostedRunnerWebControlPostRoute(
-    "voice_input",
-    HOSTED_RUNTIME_VOICE_INPUT_PATH,
-  ),
   mailboxPayloadFetch: defineHostedRunnerWebControlPostRoute(
     "mailbox_payload_fetch",
     HOSTED_RUNTIME_MAILBOX_PAYLOAD_FETCH_PATH,
@@ -298,6 +311,7 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
     "physical_note_send",
     HOSTED_PHYSICAL_NOTES_PATH,
   ),
+
   imageGenerationAccess: defineHostedRunnerWebControlPostRoute(
     "image_generation_access",
     HOSTED_RUNTIME_IMAGE_GENERATION_ACCESS_PATH,
@@ -448,7 +462,7 @@ export function createHostedRunnerDeviceSyncConnectLinkRoute(
 ): HostedRunnerWebControlRoute {
   const route = readHostedRunnerWebControlRoute(pathAndSearch);
   if (!HOSTED_DEVICE_SYNC_CONNECT_LINK_PATH.test(route.pathname)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime device-sync connect-link route is invalid.",
     );
   }
@@ -456,39 +470,6 @@ export function createHostedRunnerDeviceSyncConnectLinkRoute(
     method: "POST",
     operation: "device_sync_connect_link",
     path: route.pathAndSearch,
-  });
-}
-
-export function isAllowedHostedRunnerWebControlPath(path: string): boolean {
-  return isAllowedHostedRunnerWebControlRequest({
-    method: "GET",
-    path,
-  }) || isAllowedHostedRunnerWebControlRequest({
-    method: "POST",
-    path,
-  });
-}
-
-export function isAllowedHostedRunnerWebControlRequest(input: {
-  method: string;
-  path: string;
-}): boolean {
-  return readHostedRunnerWebControlPolicy(input).allowed;
-}
-
-export function assertAllowedHostedRunnerWebControlRequest(input: {
-  method: string;
-  path: string;
-}): void {
-  const policy = readHostedRunnerWebControlPolicy(input);
-  if (policy.allowed) {
-    return;
-  }
-
-  throw new HostedWebControlRouteNotAllowlistedError({
-    method: input.method,
-    operation: policy.operation,
-    path: input.path,
   });
 }
 
@@ -578,7 +559,7 @@ export function readHostedRunnerWebControlRoute(path: string): {
   const base = new URL("https://hosted-runtime.invalid/");
   const url = new URL(path, base);
   if (url.origin !== base.origin) {
-    throw new TypeError("Hosted runtime web-control route must be relative.");
+    throw new ContractValidationError("Hosted runtime web-control route must be relative.");
   }
 
   return {

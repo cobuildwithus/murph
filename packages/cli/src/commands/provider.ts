@@ -1,11 +1,11 @@
 import { Cli, z } from 'incur'
 import {
-  listItemSchema,
   pathSchema,
-  showResultSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import type { VaultServices } from '@murphai/vault-usecases'
-import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import {
   deleteProviderRecord,
   editProviderRecord,
@@ -23,6 +23,10 @@ import {
   stringArrayOption,
   stringOption,
 } from './record-mutation-command-helpers.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const providerIdSchema = z
   .string()
@@ -70,7 +74,7 @@ const providerListResultSchema = z.object({
     status: providerStatusSchema.nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listItemSchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -210,13 +214,13 @@ export function registerProviderCommands(
       description: 'Show one provider by canonical id or slug.',
       argName: 'id',
       argSchema: z.string().min(1).describe('Provider id or slug to show.'),
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return services.query.showProvider({
+        return projectRecordShowResult(await services.query.showProvider({
           lookup: input.id,
           vault: input.vault,
           requestId: input.requestId,
-        })
+        }))
       },
     },
     list: {
@@ -224,12 +228,12 @@ export function registerProviderCommands(
       output: providerListResultSchema,
       statusOption: providerStatusSchema.optional(),
       async run(input) {
-        return services.query.listProviders({
+        return projectRecordListResult(await services.query.listProviders({
           vault: input.vault,
           requestId: input.requestId,
           status: input.status,
           limit: input.limit ?? 10,
-        })
+        }))
       },
     },
     additionalCommands: [

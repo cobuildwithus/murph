@@ -12,6 +12,8 @@ Adding a new wearable provider? Pair the importer work with the transport half d
 - Clinical FHIR planning is available only from `@murphai/importers/clinical-records`; it stays off the broad importer root and hosted cold-start path until a clinical intake owner wires that explicit seam.
 - No OCR, transcription, or structured lab parsing is performed in the baseline.
 
+Sample imports accept explicit column, delimiter and unit options; no mutable preset registry is retained.
+
 The sample and workout CSV planners share `src/csv-parsing.ts` for delimited
 rows and flexible timestamp parsing. The sample planner owns file loading,
 vault timezone discovery, and sample inference; the workout planner owns
@@ -23,6 +25,8 @@ provider dialects, unit gates, and source-session identity. The public
 `createImporters()` and `prepareDeviceProviderSnapshotImport()` ship with built-in adapters for `whoop`, `oura`, and `strava`. Garmin data is supported exclusively through the `junction` provider.
 
 Provider transport stays separate from normalization. Each adapter accepts one provider snapshot, preserves only provider evidence that is needed for replay or product facts, and promotes fields that fit the current canonical device batch surface. High-frequency provider telemetry should be reduced in memory to compact display-grade events or metric facts instead of being persisted as full sample arrays.
+
+In source-scoped Junction sparse calendar repairs, a row with valid source and day provenance but an unnormalizable value follows the sparse reader's existing skip policy. A bounded, countable warning records the reason, known provider, coarse source type, unit kind, and value-range bucket; other validation failures still retain the repair for retry. Junction labels caffeine in grams while the Apple Health uploader sends milligrams. Individual caffeine entries above 2 and through 2000 are interpreted as milligrams; 0..2 keeps its existing grams interpretation because that band remains ambiguous. The daily aggregate sums these normalized entries, not a separately converted daily total.
 
 Junction keeps its existing daily timeseries summaries as the compatibility surface. For `glucose`, `blood_oxygen`, and `stress_level`, the importer also derives one deterministic 24-hour feature envelope and one measurement of scalar facts per source/day; coverage and episode durations are explicitly estimated from capped gaps between discrete readings. Only rows with a provider-supplied clock enter temporal derivation. Date-only rows remain in the established daily aggregates and produce a zero-coverage envelope with no invented hourly, overnight, rate, peak, or episode facts, so a later complete date-only response clears older temporal projections. Dense reconcile and direct-resource jobs both use the closed-calendar-day importer, so there is no precise-window path that can publish a partial day under a complete-day identity. Each scheduled reconcile refreshes the latest globally closed provider date for the six fidelity resources, while the existing account UTC-day gate retains the broader seven-day correction sweep across every configured timeseries resource. For sparse `caffeine`, `water`, and `mindfulness_minutes`, every admitted interval becomes one exact-start measurement with start/end qualifiers and compact per-record evidence. Precise direct-resource snapshots return bounded source/day correction targets in the canonical import receipt, and successful canonical import atomically persists one deduplicated resource continuation for each closed target through the existing device-job queue. Those retained jobs survive retry exhaustion and expired leases until a successful canonical calendar import; a later matching obligation renews the same row rather than replacing it. The calendar path is the sole writer of retained daily sums, so UTC-normalized execution windows cannot select the wrong provider date and an early partial set cannot freeze or block later records. Date-only transport preserves the provider-local calendar response instead of trimming it to UTC, and calendar-day imports wait until the date has closed even at UTC-12 before publishing, so a non-UTC source day stays complete. Daily sums and dense feature envelopes are unversioned complete-set facts: child-row revisions do not order the collection, serialized calendar imports reconcile complete-set growth or removal through the canonical event spine, and exact replays collapse. An ordinary empty provider collection emits no aggregate fact. A source-scoped sparse calendar repair treats HTTP 200 with an empty collection as an authoritative zero sum through that same event identity, clearing a displaced retained total; optional or unavailable endpoints remain retryable and do not claim success. Stable sparse intervals retain their explicit provider revisions; one versioned interval may migrate an earlier unversioned baseline, after which stale, changed unversioned, or equal-revision conflicting interval bodies fail closed. ID-less records keep semantic tuple identity. Both paths are bounded before persistence and never retain raw dense sample arrays.
 
@@ -39,11 +43,10 @@ If a provider adapter returns a non-empty snapshot without any provider-owned ra
 
 Built-in providers now share one descriptor surface in `device-providers/provider-descriptors.ts`. That descriptor is the single source for provider key, transport modes, OAuth paths/scopes, webhook support, default sync windows, metric families, and source-priority hints, so importers and `device-syncd` no longer drift on provider metadata.
 
-Junction's `device-providers/junction-canonical-coverage.ts` owns accepted-event
-coverage, provider-day finalization, and migration fence admission. The snapshot
-import bridge derives coverage from the canonical writer's returned events.
-Normalization applies the fence to its original event array before finalizing
-authoritative sets; device-sync continues to own persisted migration progress.
+Junction's `device-providers/junction-canonical-coverage.ts` derives accepted
+source/resource receipts from the canonical writer's returned events. These
+receipts drive device-sync import signals. Source admission and lifecycle state
+remain with device-sync; overlapping sources keep separate canonical base facts.
 
 The iOS companion's direct WHOOP overnight-HRV path is a deliberately narrower
 Junction-account ingress rather than a fourth transport provider. It accepts

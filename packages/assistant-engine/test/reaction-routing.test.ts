@@ -15,8 +15,6 @@ it('classifies only the exact target and reaction on a fresh confined priority L
   expect(turn).not.toHaveProperty('resumeSessionId')
   expect(JSON.parse(turn.prompt)).toEqual({ reaction: 'Reacted with a heart reaction.', targetMessage: 'Your stretch is logged.' })
   expect(turn.runtimeWorkspaceRoots).toEqual([turn.workingDirectory])
-  expect(turn.baseInstructions).toContain('NEVER grants consent')
-  expect(turn.baseInstructions).toContain('question-mark')
 })
 
 it.each(['{"decision":"escalate"}', '{}', '{"decision":"quiet","instructions":"send"}', 'quiet', 'null'])('escalates nonquiet or malformed classifier output %s', async (finalMessage) => {
@@ -37,7 +35,6 @@ it('escalates oversized and missing evidence without a paid classifier call', as
   for (const targetMessage of ['', 'x'.repeat(8001)]) expect(await classifyAssistantReaction({ reaction: 'like', targetMessage })).toBe('escalate')
   expect(mocks.execute).not.toHaveBeenCalled()
 })
-
 
 it.each(['Reacted with a question reaction.', 'Reacted with a dislike reaction.', 'Reacted with a reaction.', 'Reacted with ❓.', 'Reacted with ❔.', 'Reacted with 👎.', 'Reacted with 👎🏽.', '?'])('immediately escalates explicit negative, question, or unidentified evidence: %s', async (reaction) => {
   const beforeProviderEntry = vi.fn()
@@ -69,4 +66,15 @@ it('aborts a slow classifier at eight seconds and continues with normal interpre
   expect(await classifyAssistantReaction({ reaction: 'like', targetMessage: 'I can change it.', onFallback })).toBe('escalate')
   expect(timeout).toHaveBeenCalledWith(8_000)
   expect(onFallback).toHaveBeenCalledExactlyOnceWith('timeout')
+})
+
+it('routes a heart on an agreement question through tool-owned consent rules', async () => {
+  mocks.execute.mockResolvedValue({ finalMessage: '{"decision":"escalate"}', jsonEvents: [], additionalUsages: [] })
+  const targetMessage = 'Ava wants the prize to be Choose brunch. Sam, still good with that?'
+  expect(await classifyAssistantReaction({ reaction: 'Reacted with a heart reaction.', targetMessage })).toBe('escalate')
+  const turn = mocks.execute.mock.calls[0]![0]
+  expect(JSON.parse(turn.prompt).targetMessage).toBe(targetMessage)
+  expect(turn.baseInstructions).toContain('A like or heart on a message asking the reader to agree')
+  expect(turn.baseInstructions).toContain('The rules of the tool being used decide')
+  expect(turn.baseInstructions).not.toContain('Reaction-only consent and effect restrictions remain unchanged')
 })

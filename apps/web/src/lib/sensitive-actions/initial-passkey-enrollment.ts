@@ -4,6 +4,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
 import { hostedAuthTransactionAdapter } from "../better-auth/adapter";
 import { prepareHostedBoundLogin } from "../better-auth/bound-reauthentication";
+import { readHostedPrimaryAuthenticationFactor, type HostedPrimaryAuthenticationFactor } from "../better-auth/primary-factor";
 import { assertHostedBetterAuthIssuanceEnabled } from "../better-auth/config";
 import { credentialRecordOptions } from "../better-auth/credential-change";
 import { prepareHostedAuthSessionSet } from "../better-auth/session-limit";
@@ -11,25 +12,27 @@ import { runWithFreshHostedDomainRootUnwrapCache, runWithHostedDomainRootProvide
 import { assertHostedAppSessionCurrentTx, type HostedAppSession } from "../hosted-onboarding/app-session";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { lockHostedMemberRow, HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
-import { resolveHostedPublicOrigin } from "../hosted-web/public-url";
-import { prepareApprovalPasskeyWrite } from "./passkey-store";
+import { prepareApprovalPasskeyWrite, readApprovalPasskeyState } from "./passkey-store";
+import { approvalPasskeyStatus, readHostedSecureApprovalStatus } from "./secure-approval-status";
 import { requireApprovalPasskeyEnrollmentEnabled } from "./passkey-rollout";
-import { isSensitiveActionToken } from "./shared";
-import { buildSensitiveActionMessage, consumeSensitiveActionChallengeTx, createSensitiveActionChallengeMaterial } from "./server";
+import { isSensitiveActionToken, type HostedSecureApprovalStatus } from "./shared";
+import { buildSensitiveActionMessage, consumeSensitiveActionChallengeTx, createSensitiveActionChallengeMaterial, requireSensitiveActionOrigin } from "./server";
 import { approvalPasskeyRegistrationOptions, verifyApprovalPasskeyRegistration } from "./webauthn";
 
 export const INITIAL_APPROVAL_ENROLLMENT_KIND = "approval.passkey.initial-enrollment";
 type Input = { prisma: PrismaClient; request: Request; session: HostedAppSession };
-type Client = PrismaClient | Prisma.TransactionClient;
 
-// Any aggregate excludes repair, even when corrupt, empty or unreadable. Never
-// infer a lost factor from an assertion error or a client report.
-export async function isInitialApprovalEnrollmentEligible(prisma: Client, session: HostedAppSession): Promise<boolean> {
-  const [user, approval] = await Promise.all([
-    prisma.hostedAuthRecord.findUnique({ where: { model_id: { model: "user", id: session.member.id } }, select: { memberId: true } }),
-    prisma.hostedMemberApprovalCredentials.findUnique({ where: { memberId: session.member.id }, select: { memberId: true } }),
-  ]);
-  return Boolean(user?.memberId === session.member.id && approval === null);
+export async function isInitialApprovalEnrollmentEligible(prisma: PrismaClient, session: HostedAppSession, status?: HostedSecureApprovalStatus): Promise<boolean> {
+  const memberId = session.member.id;
+  const approval = status ?? await readHostedSecureApprovalStatus({ memberId, prisma });
+  return approval.method === "initial" && hasEnrollmentUser(prisma, memberId);
+}
+
+async function hasEnrollmentUser(prisma: Prisma.TransactionClient, memberId: string): Promise<boolean> {
+  const user = await prisma.hostedAuthRecord.findUnique({
+    where: { model_id: { model: "user", id: memberId } }, select: { memberId: true },
+  });
+  return user?.memberId === memberId;
 }
 
 function requireFreshPrimary(session: HostedAppSession, credentialsChangedAt?: unknown) {
@@ -38,25 +41,35 @@ function requireFreshPrimary(session: HostedAppSession, credentialsChangedAt?: u
   const age = Date.now() - (session.primaryAuthenticatedAt?.getTime() ?? Number.NaN);
   if (!session.authProof || !Number.isFinite(age) || age < 0 || age > 5 * 60_000
     || (credentialsChangedAt instanceof Date && credentialsChangedAt > session.primaryAuthenticatedAt!)) {
-    throw hostedOnboardingError({ code: "SENSITIVE_ACTION_FRESH_LOGIN_REQUIRED", httpStatus: 403,
-      message: "Sign in again with a method already linked to this account, then add your Murph passkey." });
+    throw freshPhoneOrTelegramRequired();
   }
+}
+
+// The assistant can read a connected inbox, so an email code alone never
+// establishes the first passkey: the fresh sign-in must be by phone or Telegram.
+// Missing or unrecognized factor evidence (older sessions) is ineligible.
+function requirePhoneOrTelegram(factor: HostedPrimaryAuthenticationFactor | null) {
+  if (factor !== "phone" && factor !== "telegram") throw freshPhoneOrTelegramRequired();
 }
 
 async function prepareRepair(input: Input) {
   // Check the non-replaceable boundary before asking for a different factor.
-  if (!await isInitialApprovalEnrollmentEligible(input.prisma, input.session)) throw changed();
+  const state = await readApprovalPasskeyState({ memberId: input.session.member.id, prisma: input.prisma })
+    .catch(() => { throw changed(); });
+  if (!await isInitialApprovalEnrollmentEligible(input.prisma, input.session, approvalPasskeyStatus(state))) throw changed();
   requireFreshPrimary(input.session);
   const bound = await prepareHostedBoundLogin(input.prisma, input.session.member.id);
+  const factor = await readHostedPrimaryAuthenticationFactor(input.prisma, input.session.sessionId);
+  requirePhoneOrTelegram(factor);
   requireFreshPrimary(input.session, bound.current.user.credentialsChangedAt);
-  const origin = resolveHostedPublicOrigin();
-  if (!origin) throw new Error("Hosted approval origin is not configured.");
+  const origin = requireSensitiveActionOrigin();
   const bindingHash = digest(JSON.stringify([
-    "murph-initial-approval-enrollment-v1", input.session.member.id, input.session.sessionId,
-    input.session.primaryAuthenticatedAt!.toISOString(), bound.fingerprint,
+    "murph-initial-approval-enrollment-v2", input.session.member.id, input.session.sessionId,
+    input.session.primaryAuthenticatedAt!.toISOString(), factor, bound.fingerprint,
+    ...(state.encrypted === null ? [] : [state.encrypted]),
   ]));
   const sessions = await prepareHostedAuthSessionSet(input.prisma, input.session.member.id);
-  return { bound, origin, bindingHash, sessions };
+  return { bound, origin, bindingHash, factor, sessions, state };
 }
 
 async function assertRepairCurrentTx(input: Input, prepared: Awaited<ReturnType<typeof prepareRepair>>, tx: Prisma.TransactionClient) {
@@ -64,9 +77,15 @@ async function assertRepairCurrentTx(input: Input, prepared: Awaited<ReturnType<
   await assertHostedAppSessionCurrentTx({ memberId: input.session.member.id, prisma: tx,
     request: input.request, sessionId: input.session.sessionId, authProof: input.session.authProof });
   requireFreshPrimary(input.session);
+  requirePhoneOrTelegram(prepared.factor);
   await prepared.bound.assertCurrentTx(tx);
   await prepared.sessions.assertCurrentTx(tx);
-  if (!await isInitialApprovalEnrollmentEligible(tx, input.session)) throw changed();
+  if (!await hasEnrollmentUser(tx, input.session.member.id)) throw changed();
+  const current = await tx.hostedMemberApprovalCredentials.findUnique({
+    where: { memberId: prepared.state.memberId }, select: { credentialsEncrypted: true, recoveryHashEncrypted: true },
+  });
+  if ((current?.credentialsEncrypted ?? null) !== prepared.state.encrypted
+    || (current && current.recoveryHashEncrypted !== null)) throw changed();
 }
 
 export async function createInitialApprovalEnrollmentOptions(input: Input) {
@@ -106,8 +125,9 @@ export async function registerInitialApprovalEnrollment(input: Input & { token: 
       .catch(() => { throw hostedOnboardingError({ code: "SENSITIVE_ACTION_REGISTRATION_INVALID", httpStatus: 403,
         message: "Your passkey could not be verified. Please try again." }); });
     const memberId = input.session.member.id;
+    if (prepared.state.credentials.some(({ id }) => id === credential.id)) throw changed();
     const credentialWrite = await prepareApprovalPasskeyWrite({ credentials: [credential], prisma: input.prisma,
-      state: { memberId, credentials: [], encrypted: null } });
+      state: prepared.state });
     const options = credentialRecordOptions(input.prisma);
     await input.prisma.$transaction((tx) => runWithHostedDomainRootProviderCallsDisabled(async () => {
       await assertRepairCurrentTx(input, prepared, tx);
@@ -129,5 +149,7 @@ export async function registerInitialApprovalEnrollment(input: Input & { token: 
 }
 
 function digest(value: string) { return createHash("sha256").update(value).digest("hex"); }
+function freshPhoneOrTelegramRequired() { return hostedOnboardingError({ code: "SENSITIVE_ACTION_FRESH_LOGIN_REQUIRED", httpStatus: 403,
+  message: "Sign in with your phone or Telegram, then add your Murph passkey." }); }
 function changed() { return hostedOnboardingError({ code: "SENSITIVE_ACTION_CREDENTIALS_CHANGED", httpStatus: 409,
-  message: "Passkey setup changed or expired. Try again; an existing Murph passkey cannot be replaced this way." }); }
+  message: "Passkey setup changed or expired. Check your passkey in Settings and try again." }); }

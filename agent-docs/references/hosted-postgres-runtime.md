@@ -10,7 +10,7 @@ legacy namespace selection, discovery, materialization or import is executable.
 
 The production migration and authorized UserRunner namespace deletion completed
 on 2026-09-17; its immutable execution record is
-[the completed cutover plan](../exec-plans/completed/2026-09-15-rolling-runtime-cutover.md).
+[the completed cutover plan](https://github.com/cobuildwithus/murph/blob/43ec85db6452b2ff46cc0f6c3815d577537341fd/agent-docs/exec-plans/completed/2026-09-15-rolling-runtime-cutover.md).
 The owner confirmed terminal fleet and import state on 2026-11-02. Keep ordered
 Wrangler class migrations, including the original creation and `v10` deletion.
 This removal does not delete another environment's namespace or storage.
@@ -58,74 +58,49 @@ owned by resource cleanup; deleting the importer does not delete their cleanup.
 Native DO receipt/provider-context compatibility is independent of the finished
 legacy-to-Postgres campaign and remains intact.
 
-### Deferred schema contract cleanup
+### Runtime schema contract cleanup
 
-No schema object is dropped in this release. No dedicated enum exists. All
-column defaults and NOT NULL constraints remain. Retained objects are:
+The runtime cutover campaign has finished. The current Prisma client no longer
+exposes its inventory models, owner migration fields or account-cleanup enrollment
+cursor, and owner creation no longer writes a migration phase. These values grant
+no current runtime authority.
 
-- `hosted_runtime_cutover`, all columns (`id`, `phase`, `namespace_id`,
-  `worker_version`, `inventory_after`, `inventory_hash`, `inventory_count`,
-  `inventory_sealed_at`, `selected_object_id`, `namespace_probe_id`,
-  `discovery_completed_at`, `creation_closed_at`, `activated_at`, `updated_at`),
-  its primary key and `hosted_runtime_cutover_id_check` /
-  `hosted_runtime_cutover_phase_check` constraints.
-- `hosted_runtime_legacy_import`, all columns (`object_id`, `inventory_class`,
-  `admitted_user_id`, `user_id`, `generation`, `next_cursor`, `last_cursor`,
-  `last_hash`, `completed_at`), its primary key, unique indexes
-  `hosted_runtime_legacy_import_user_id_key` and
-  `hosted_runtime_legacy_import_admitted_user_id_key`, indexes
-  `hosted_runtime_legacy_import_completed_at_object_id_idx` and
-  `hosted_runtime_legacy_import_inventory_class_object_id_idx`, and
-  `hosted_runtime_legacy_import_inventory_class_check`.
-- `hosted_runtime_owner.migration_phase` and `.migration_id`, index
-  `hosted_runtime_owner_migration_phase_user_id_idx`, and constraint
-  `hosted_runtime_owner_migration_phase_check`. Current creation still writes
-  constant `postgres` to preserve the historical diagnostic value; the existing
-  database default is `legacy`. These fields grant no authority.
-- `hosted_account_deletion_cleanup.runtime_migration_next_index` and index
-  `hosted_cleanup_runtime_enrollment_idx`.
-- Triggers `hosted_runtime_member_enrollment` and
-  `hosted_runtime_deleted_member_enrollment` on `hosted_member`, with functions
-  `enroll_hosted_runtime_member()` and `retain_hosted_runtime_member_for_migration()`;
-  trigger `hosted_account_deletion_cleanup_runtime_enrollment_delete_guard` and
-  function `prevent_unenrolled_runtime_cleanup_receipt_delete()`. They still take
-  a short shared gate read lock and require its row for member creation/deletion;
-  at production's terminal phase they do not enroll owners or block cleanup.
-  Preserve that table and singleton until these triggers are removed.
-- Eight `hosted_ai_usage` columns: `stripe_meter_source`, `stripe_meter_status`,
-  `stripe_meter_attempt_count`, `stripe_meter_last_attempted_at`,
-  `stripe_meter_next_attempt_at`, `stripe_metered_at`, `stripe_meter_identifier`,
-  `stripe_meter_error`; index `hosted_ai_usage_stripe_meter_due_idx`. Source,
-  status and attempts already default to `murph`, `skipped`, and zero; the other
-  columns allow null. No new default or compatibility write is necessary.
+Physical schema cleanup is deferred. Deployment-pinned Vercel workflows can
+resume with an older generated Prisma client after ordinary functions drain.
+The current Web alias and a bounded function drain do not establish that every
+older workflow has settled. Keep the two campaign tables, the owner migration
+fields, the account-cleanup enrollment cursor, and all three historical enrollment
+triggers/functions until their runnable client floor is proved. The terminal
+campaign singleton remains necessary while those triggers exist; at `postgres`
+they do not enroll owners or block cleanup.
 
-Follow-up is a separate contract release under
-[Hosted Web Contract Migrations](../../apps/web/prisma/contract-migrations/README.md).
-First remove these Prisma models/fields/index declarations and the owner creation
-constant, regenerate the client, and deploy that switched Web reader/writer.
-Confirm Web, Worker and warm runner convergence and no supported rollback reader
-needs them. Add a timestamped `contract-migrations/<id>/migration.sql` in that
-later release, never a destructive predeploy Prisma migration. Drop the three
-triggers, then their functions, then obsolete indexes/constraints/columns and the
-two entire tables; preserve every live owner/resource/usage/allowance object.
-Use explicit idempotent drops, not CASCADE. Do not alter historical migration SQL.
+The actual-history PostgreSQL regression applies all historical migrations and
+proves current runtime admission, member creation/deletion and encrypted cleanup
+with the switched client against this retained physical schema. Exact owner
+generation and physical targets, pending PUT drains, and the live runtime-log and
+Temporal deletion guards are preserved.
 
-The existing workflow proves the exact current-main production deployment and
-all aliases, waits the configured prior-function drain (300 seconds by default,
-maximum 600), and repeats deployment proof before SQL. Its runner uses the
-`hosted_web_contract_migrations` advisory transaction lock, 5-second lock timeout,
-30-second statement timeout and checksum ledger `_hosted_web_contract_migration`.
-A lock failure is retried through that workflow, never local production SQL.
-After cleanup, the switched schema/client release is the rollback floor; restoring
-an older reader requires re-expansion or a forward fix. No follow-up SQL is
-included in this removal.
+A later [Hosted Web Contract Migration](../../apps/web/prisma/contract-migrations/README.md)
+may remove the three enrollment triggers first, then their functions, obsolete
+indexes/constraints/columns and the two campaign tables. Require an explicit
+inventory and settled floor for deployment-pinned workflows and every supported
+rollback reader first. Then use the existing exact-deployment/alias proof and
+prior-function drain workflow with its short lock/statement timeouts and checksum
+ledger. Use explicit idempotent drops without CASCADE; never alter historical
+migration SQL or run destructive cleanup as a predeploy migration. No physical
+drop SQL is included here. After eventual cleanup, older clients require schema
+re-expansion or a forward fix.
+
+The eight retired `hosted_ai_usage` Stripe-meter columns and their due index are
+an independent billing-owned contract cleanup. Runtime cleanup does not remove
+those columns or any live financial fact.
 
 ## Local initialization and fault controls
 
 Fresh local runtime admission needs no application cutover initialization script.
-Historical SQL migrations still create a singleton required by their retained
-member triggers; keep it until contract cleanup. Prisma db-push environments
-without those triggers need no singleton. Local E2E stale-attempt injection still requires an idle member
+Historical SQL migrations create a singleton required by their member triggers;
+keep it until the postdeploy contract cleanup removes both. Prisma db-push
+environments without those triggers need no singleton. Local E2E stale-attempt injection still requires an idle member
 in a guarded loopback `murph_e2e_*` database, preserves the physical target and
 increments generation. Test nudges use ordinary ensure-processing admission;
 legacy alarm and run-until-idle controls remain unavailable.
@@ -148,7 +123,94 @@ this version or newer while the new Worker runs. The media command owner removes
 legacy `read` after older Worker versions are drained and excluded from rollback.
 Warm containers keep their existing media HTTP protocol unchanged.
 
+Fresh `claim` commands may also request optional read-only start inputs
+(`includeWorkspace` and `includeRuntimeCryptoContext` on crypto cache miss) when
+sufficient Worker callback budget remains. After the claim transaction commits,
+Web runs the merged workspace/member read (opting into invocation-scoped
+`customConnections` mount identity only for fresh committed `claim` responses,
+while ordinary unfenced `/api/internal/hosted-workspace` reads omit it, plus
+active family-sponsorship billing fields for in-memory usage-gate projection)
+and runtime crypto context read in
+parallel outside the transaction under a bounded timeout and response-size guard,
+retaining any enrichment input that already settled before the deadline and
+omitting only timed-out, failed, or oversized optional extensions so a committed
+claim is never delayed or dropped. The Worker honors bundled start inputs only
+from its own fresh canonical `claim` response (never from a caller-supplied
+admission snapshot), parses `workspaceRead` (forwarding any preloaded
+`customConnections` onto the container invocation job with fallback to
+`/api/internal/custom-connections/manifest`) and verifies `runtimeCryptoContext`
+at the consumer with fallback to `/api/internal/hosted-workspace` and
+`/api/internal/hosted-runtime/crypto-context`, and starts target-independent R2
+secrets and snapshot-restore preparation immediately so they overlap with standby
+allocation, target selection, slot binding, and container readiness. Fresh slot
+starts combine slot binding and container readiness into one
+`bindAndEnsureReadyForProcessing` Durable Object RPC under a single lifecycle
+lock (returning typed `ready`, `readiness_cleanup_unsettled`, or
+`readiness_failed` outcomes that preserve in-place retirement on owned-start
+readiness failures), and warm standby hits whose preparation inputs are already
+ready combine bind, readiness, and supervised launch into one
+`bindReadyAndStartSupervisedInvocation` RPC (preserving in-process
+`prepare_launch`, durable receipt registration, and typed non-ready stages),
+with mixed-version fallback to `bindAndEnsureReadyForProcessing` or
+`bindStandbySlot` + `ensureReadyForProcessing` + `startSupervisedInvocation`
+when a rolling receiver does not implement the composite methods. Unified
+runner slot and per-release standby coordinator lookups pass the existing
+best-effort `enam` `locationHint` on first creation while preserving global
+slot naming and eligibility. Older Web
+releases ignore the optional request flags and older Workers never send them, so
+Web and Worker remain deployable in either order.
+
 ## Claim, launch, completion, and recovery
+
+When a personal member's physical target retires, Web checks 60 days of
+inactivity in the same transaction that releases the target. Warm completion
+keeps the assignment. Stale retirement notices cannot change dormancy.
+Dormancy blocks every processing mode, including retention. Shared rooms have
+their own lifecycle. Billing, consent and suspension retain their separate gates.
+
+A fresh accepted member message clears dormancy. Verified replies to personal
+email aliases count as messages. After sign-in, authenticated browser use or a
+foreground companion heartbeat, Web clears the exact shutdown marker and
+appends its access-restoration maintenance item in one transaction. The
+post-commit signal wakes the scheduler. The mailbox handoff sweep retries
+undelivered signals and excludes parked accounts before its batch limit.
+An attributed group message stays in the group mailbox. The webhook restores
+the sender’s personal scheduler separately using the same shutdown marker.
+Background heartbeats and system mailbox items leave dormancy alone.
+Scheduled and deferred device wakes skip parked runtimes before their batch
+limits, leaving due work intact. Runtime-progress and device-import alerts
+exclude intentionally parked runtimes; the same work is eligible for probes and
+monitoring after return.
+Accepted conversation receipts keep message replay from renewing activity.
+Existing accounts also use retained conversation, inbound Linq, foreground
+companion and session evidence. Expired or deleted historical browser sessions
+can leave an earlier visit unknown. Rollout requires the additive primary
+database migration before Web. Workers use their existing admission protocol.
+
+Fresh runtime attempts consume one per-member start-budget unit in the existing
+claim transaction, including attempts that fail before execution. The owner row's
+nullable `start_debt_until` holds the debt; existing claims, release, retirement
+and target-retired updates never charge or clear it. With interval three minutes,
+burst twelve and allowance `(burst - 1) * interval`, claim computes
+`tat = max(start_debt_until ?? now, now)` under the existing locks. It blocks when
+`tat > now + allowance`, returning `start_budget` and ISO `retryAt = tat - allowance`
+without writing. Otherwise its existing write stores `tat + interval`. `now` is
+the application time sampled after the member lock; host clock skew shifts the
+allowance by that skew. No extra read, transaction or external call is added.
+
+The Worker returns `retry_later` with reason `start_budget_exhausted` at that time,
+falling back to one interval for missing or unreadable times. All processing modes
+share the budget. A retired-target successor is another charged attempt. This
+limits minted attempts, not loop lifetime, all container boots or claim-call
+traffic: signals and other scheduler deadlines can re-ask before `retryAt`.
+New messages and other work needing a fresh attempt wait together; deletion,
+consent withdrawal, retirement, upload draining and completion do not claim.
+
+Deploy the compatible Worker first, then the additive nullable-column migration,
+then enforcing Web. The limit holds after older Web claim servers drain; older
+Web does not charge. Older Workers drop the unknown reason and retry after three
+seconds without minting attempts. Web rollback removes enforcement and leaves
+the column. No backfill, index, flag or Temporal workflow change is needed.
 
 Runtime admission keeps the member lock before one composed eligibility read
 (suspension, explicit consent withdrawal, and canonical direct or sponsored
@@ -241,9 +303,21 @@ Input preparation and native readiness overlap. The native slot submits the
 existing `prepare_launch` command immediately before registering its durable
 invocation receipt. That transaction binds invocation facts and verifies fresh
 Web authority together; startup does not make a second `authorize_effect` call.
-The existing readiness response advertises this capability. During mixed
-Worker/controller deployments, callers of older controllers still prepare through
-Web before the controller's authorization call; older callers remain supported.
+The Worker always sends the launch facts, and Web's `prepare_launch` parser
+rejects a start without them. Readiness still returns the constant
+`preparesSupervisedLaunch: true` for Workers older than this release, which read
+it before sending launch facts; delete it once the rollback floor passes them.
+A retained target whose resolver proves exact terminal retirement uses the existing
+`target_retired` command instead of `retire` then `release`. Native destruction
+settles under the slot's lifecycle lock before its binding becomes `retired`;
+the slot cannot rebind. Web locks the owner, clears only a matching target and
+drains that owner's replica PUTs. A newer attempt still assigned that retired
+slot is also unusable; a successor assigned another target is untouched.
+Both updated and stale responses return to fresh `claim` in the same bounded
+admission loop. Recovery takes two owner requests instead of three; uncertain
+responses retry through canonical admission. Explicit resolver retirement sends
+no notice itself; independent idle cleanup sends an asynchronous notice that
+may race this command. Existing Web already accepts it, so no deploy order changes.
 Provider effects read their native controller receipt and binding.
 Registered/completed receipts survive activation loss. A duplicate registration
 cannot execute the attempt twice. An uncertain launch or stop retains the exact
@@ -265,6 +339,16 @@ preemption can discard partial background cold-start work in that case.
 While a system-mailbox starting fence remains, foreground rechecks after at most
 one second. Other startup waits keep the 30-second startup deadline. Expiry starts ordinary exact
 retirement proof; it does not establish stoppedness or release authority.
+A foreground start whose native readiness rejects before launch does not wait
+for that deadline, provided the command made the claim itself: the same command
+enters exact retirement, and after confirmed stop and release it re-admits on a
+fresh target. Nothing preempts a foreground claim, only one command receives
+it, and no invocation exists yet, so the rejection is that command's own
+failure. A supplied claimed snapshot keeps the deadline because a second command
+holding the same snapshot may have launched. So do a readiness deadline, a busy
+result, a failed preparation or launch, and every background start, because
+their start may still be in flight or deliberately cancelled by foreground
+priority.
 Deploy cancellation-capable Cloudflare before the Web claim change. Old Web keeps
 the startup fence until launch or expiry; old Cloudflare still retires safely but
 can wait for preparation before stopping. Existing state and RPC shapes remain
@@ -276,6 +360,13 @@ receipt and either a settled native invocation or an inactive runtime fence
 proved during reconciliation. Successful release retains the member's
 warm target. Failed or ambiguous retirement requires exact native stop proof
 before clearing its assignment. Bound slots never return to shared inventory.
+Rejected completion commands return the already-locked owner snapshot. The
+callback uses that snapshot to classify a released, completed generation or a
+newer generation as obsolete, including when release races its routing read.
+Only those proven obsolete callbacks log at info; unknown or cold-retirement
+rejections remain warnings. The receipt remains `completed: false` and grants
+no cleanup or delivery authority. Older Web responses omit the snapshot and
+retain the warning; either deployment order is compatible.
 Without a completed native invocation receipt, idle cleanup first checks native
 status, active jobs, and the trusted conversation receipt deadline. Those local
 vetoes need no owner callback; a future receipt deadline schedules cleanup directly
@@ -620,6 +711,9 @@ The request-local Postgres ensure path emits the same detached
 outcome, elapsed time, observed fence and a finite retry reason. Telemetry cannot
 delay the control response or change its result; orchestration correlation uses
 the existing domain-separated hash rather than retaining the raw attempt ID.
+Waiting for an existing starting fence logs at info when the command observed
+no failed operation. Failed steps, uncertain wakes and other retry reasons
+retain warning summaries; the retry timing and ownership rules are unchanged.
 
 Runtime log uploads still authenticate the signed callback, consume its nonce,
 and check runtime ownership. When that admission rejects a stale owner with
@@ -646,6 +740,7 @@ Web callback. Native readiness retains its 15-second bound inside the command;
 Web owner callbacks retain their shorter per-request bound. An expired command
 preserves uncertain ownership and cannot launch a detached successor.
 
-After exact native retirement and an acknowledged canonical release, processing
+After exact native retirement and an acknowledged canonical release or
+exact-target retirement command, processing
 uses the existing bounded admission loop immediately. Failed or uncertain
 retirement/release still retries; elapsed time alone never proves stoppedness.

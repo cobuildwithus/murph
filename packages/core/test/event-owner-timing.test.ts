@@ -180,11 +180,12 @@ test("meal scan totals separate actual source, path, read, decode, parse and sel
       await measured.done;
       // Listing includes its existing access/containment work; every physical
       // resolution checks three formats. Decode and parsing never include reads.
-      checkReport(measured.reports, vaultRoot, "ok", 142, 139);
+      // The archived row that holds neither the owner nor the event id is not parsed.
+      checkReport(measured.reports, vaultRoot, "ok", 131, 128);
       const phases = measured.reports[0]!.commands[0]!.phases;
       for (const [pass, totals] of [
-        ["candidates", [34, 9, 15, 14, 44, 26]],
-        ["revisions", [18, 9, 15, 14, 44, 39]],
+        ["candidates", [34, 9, 15, 14, 33, 26]],
+        ["revisions", [18, 9, 15, 14, 33, 39]],
       ] as const) {
         assert.deepEqual(phases.filter((phase) => phase.phase.startsWith(`event-owner-${pass}-`))
           .map((phase) => [phase.phase, phase.count, phase.sumUs, phase.maxUs]),
@@ -325,5 +326,54 @@ test.each([
       await assert.rejects(measured.done, { code });
       checkReport(measured.reports, vaultRoot, "error", 24, revisions ? 13 : undefined);
     });
+  });
+});
+
+test("owner lookup skips unchanged revision shards, revisits newly discovered IDs, and rescans modified shards", async () => {
+  await withVault(async (vaultRoot) => {
+    const laterOwner = deterministicContractId("evt", "synthetic-other-candidate");
+    await writeShard(vaultRoot, 3, [meal(1, 3)]);
+    await writeShard(vaultRoot, 2, [unrelated], "gzip");
+    await writeShard(vaultRoot, 1, [unrelated], "brotli");
+    const readFile = vi.spyOn(fs, "readFile");
+    try {
+      const lookup = () => readOwnedEvent({ vaultRoot, ownerId, kind: "meal" });
+      assert.equal((await lookup()).eventId, eventId);
+      assert.deepEqual(
+        readFile.mock.calls
+          .map(([target]) => path.relative(vaultRoot, String(target)).split(path.sep).join("/"))
+          .filter((relativePath) => relativePath.startsWith("ledger/events/")),
+        [shard(3), `${shard(2)}.gz`, `${shard(1)}.br`, shard(3)],
+      );
+      // Month two lacks the first candidate, but reassigns a candidate whose
+      // original owner is discovered in month one.
+      await writeShard(vaultRoot, 2, [{ ...meal(2, 2, oldOwnerId), id: laterOwner }], "gzip");
+      await writeShard(vaultRoot, 1, [{ ...meal(1), id: laterOwner }], "brotli");
+      assert.equal((await lookup()).eventId, eventId);
+    } finally { readFile.mockRestore(); }
+  });
+
+  // Concurrent correction race: event A originally owned ownerId in month 1,
+  // relinquished it in month 2 (backdated), and event B claimed ownerId in month 3.
+  await withVault(async (vaultRoot) => {
+    const concurrentOwner = deterministicContractId("meal", "synthetic-concurrent-owner");
+    const eventA = deterministicContractId("evt", "synthetic-concurrent-a");
+    const eventB = deterministicContractId("evt", "synthetic-concurrent-b");
+    await writeShard(vaultRoot, 3, [{ ...meal(1, 3, concurrentOwner), id: eventB }]);
+    await writeShard(vaultRoot, 2, [unrelated]);
+    await writeShard(vaultRoot, 1, [{ ...meal(1, 1, concurrentOwner), id: eventA }]);
+    const realRead = storage.readEventLedgerShardRecords;
+    let mutated = false;
+    const hook = vi.spyOn(storage, "readEventLedgerShardRecords").mockImplementation(async (input) => {
+      const result = await realRead(input);
+      if (!mutated && input.relativePath === shard(2) && input.probe) {
+        mutated = true;
+        await writeShard(vaultRoot, 2, [unrelated, { ...meal(2, 2, oldOwnerId), id: eventA }]);
+      }
+      return result;
+    });
+    try {
+      assert.equal((await readOwnedEvent({ vaultRoot, ownerId: concurrentOwner, kind: "meal" })).eventId, eventB);
+    } finally { hook.mockRestore(); }
   });
 });

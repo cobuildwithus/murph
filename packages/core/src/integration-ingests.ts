@@ -1,5 +1,6 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { type Stats, createReadStream, createWriteStream } from "node:fs";
 import { appendFile, lstat, open as openFile, readFile, stat, unlink } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Readable, Transform } from "node:stream";
@@ -12,6 +13,16 @@ import {
 
 import { HostedColdHistoryUnavailableError } from "@murphai/runtime-state/node";
 import { materializeIntegrationIngestHistory, thawIntegrationIngestHistoryForAppend } from "./integration-ingest-cold-storage.ts";
+import {
+  addIntegrationIngestInventoryRow,
+  findIntegrationIngestInventory,
+  invalidateIntegrationIngestInventory,
+  readIngestFileFence,
+  readPlainIngestRows,
+  retainIntegrationIngestInventory,
+  type IntegrationIngestInventory,
+  type IngestRowRange,
+} from "./integration-ingest-inventory.ts";
 
 import {
   integrationIngestReceiptSchema,
@@ -41,7 +52,7 @@ import { VaultError } from "./errors.ts";
 import { isErrnoException } from "./types.ts";
 import { pathExists, walkVaultFiles } from "./fs.ts";
 import { toMonthlyShardRelativePath } from "./jsonl.ts";
-import { withCanonicalWriteLock } from "./operations/canonical-write-lock.ts";
+import { assertCanonicalWriteLockScope, withCanonicalWriteLock } from "./operations/canonical-write-lock.ts";
 import { resolveVaultPath } from "./path-safety.ts";
 
 export const MAX_INTEGRATION_INGEST_PARTS = 10_000;
@@ -50,11 +61,11 @@ export const MAX_INTEGRATION_INGEST_BYTES = 100 * 1024 * 1024;
 export const MAX_INTEGRATION_INGEST_JOURNAL_ROW_BYTES = 128 * 1024 * 1024;
 export const MAX_INTEGRATION_INGEST_ZIP_ARCHIVE_BYTES = 128 * 1024 * 1024;
 export const MAX_INTEGRATION_INGEST_ZIP_ENTRY_BYTES = 256 * 1024 * 1024;
-const INTEGRATION_INGEST_NOVELTY_MAX_SCAN_BYTES = 8 * 1024 * 1024;
-const INTEGRATION_INGEST_NOVELTY_MAX_SCAN_ROWS = 64;
-const INTEGRATION_INGEST_NOVELTY_SCAN_CHUNK_BYTES = 64 * 1024;
+const INTEGRATION_INGEST_TAIL_PARSE_ROWS = 64;
+const INTEGRATION_INGEST_TAIL_MAX_SCAN_BYTES = 8 * 1024 * 1024;
+const INTEGRATION_INGEST_TAIL_SCAN_CHUNK_BYTES = 64 * 1024;
 const INTEGRATION_INGEST_APPEND_PLAN_AUTHORITY = Symbol("integration-ingest-append-plan-authority");
-const INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY = Symbol("integration-ingest-id-inspection-authority");
+const INTEGRATION_INGEST_INSPECTION_AUTHORITY = Symbol("integration-ingest-inspection-authority");
 
 export interface BuildIntegrationEvidencePartInput {
   role: string;
@@ -78,7 +89,6 @@ export interface BuildIntegrationIngestRecordInput {
   sampleIdsComplete: boolean;
   eventCount: number;
   sampleCount: number;
-  publication?: IntegrationIngestRecord["publication"];
   provenance?: Record<string, unknown>;
 }
 
@@ -94,16 +104,23 @@ export interface BuildIntegrationIngestAppendPlanOptions {
   allowArchivedShardAmendments?: boolean;
 }
 
-export interface IntegrationIngestIdInspection {
-  readonly [INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY]: true;
+export interface IntegrationIngestInspection {
+  readonly [INTEGRATION_INGEST_INSPECTION_AUTHORITY]: true;
   archivedLogicalPaths: ReadonlySet<string>;
   entriesById: ReadonlyMap<string, IntegrationIngestRecord>;
   failOpenAppendAllowed: boolean;
   historyComplete: boolean;
+  inventoryCacheHit: boolean;
   invalidIds: ReadonlySet<string>;
   logicalPath: string;
   requestedIds: ReadonlySet<string>;
+  observedIds: Pick<ReadonlySet<string>, "has">;
   unsafe: boolean;
+  readError?: unknown;
+  selectNovelEvidence(outputs?: IntegrationIngestEvidenceOutputs): NovelIntegrationIngestEvidenceSelection;
+  inspectEvidence(outputs: IntegrationIngestEvidenceOutputs, retainedRoles?: ReadonlySet<string>, requireExactNovelty?: boolean): Promise<NovelIntegrationIngestEvidenceSelection>;
+  inspectIds(ids: readonly string[]): Promise<IntegrationIngestInspection>;
+  recordCommittedAppend(payloads: ReadonlyMap<string, string>): Promise<void>;
 }
 
 export interface ArchivedIntegrationIngestShardText {
@@ -115,11 +132,12 @@ export interface ArchivedIntegrationIngestShardContentReceipt {
   sha256: string;
 }
 
-// Active months stay cheap to append until their plain evidence reaches this size.
-const ACTIVE_INTEGRATION_INGEST_ARCHIVE_MIN_BYTES = 4 * 1024 * 1024;
+// Device reconciles date receipts by source time and reach back up to 14 days.
+// Appending to a compressed month rewrites it, so a month stays plain until
+// routine reconciles can no longer reach it. Snapshots compress it either way.
+const INTEGRATION_INGEST_ARCHIVE_DELAY_MS = 16 * 24 * 60 * 60 * 1000;
 
 export interface ArchiveClosedIntegrationIngestShardsInput {
-  archiveCurrentMonth?: boolean;
   now?: Date;
   signal?: AbortSignal | null;
   vaultRoot: string;
@@ -180,13 +198,15 @@ export interface StoredIntegrationIngestEntry {
   record: IntegrationIngestRecord;
 }
 
-export interface SelectNovelIntegrationIngestEvidenceInput {
-  vaultRoot: string;
+export interface IntegrationIngestEvidenceInput {
   provider: string;
   accountId?: string;
-  importedAt: string;
   parts: readonly IntegrationEvidencePart[];
   receipt?: IntegrationIngestReceipt;
+}
+
+export interface IntegrationIngestEvidenceOutputs {
+  includeReceipt?: boolean;
   eventIdsByRole?: ReadonlyMap<string, ReadonlySet<string>>;
   sampleIds?: ReadonlySet<string>;
 }
@@ -236,9 +256,9 @@ interface ZipCentralDirectoryEntry {
   uncompressedSize: number;
 }
 
-type IntegrationIngestNoveltyTailDecision = "continue" | "complete" | "unsafe";
+type IntegrationIngestTailDecision = "continue" | "complete" | "unsafe";
 
-interface IntegrationIngestNoveltyTailScanResult {
+interface IntegrationIngestTailScanResult {
   historyComplete: boolean;
   selectionComplete: boolean;
   unsafe: boolean;
@@ -363,7 +383,6 @@ export function buildIntegrationIngestRecord(
       eventCount: input.eventCount,
       sampleCount: input.sampleCount,
     },
-    ...(input.publication ? { publication: input.publication } : {}),
     ...(input.provenance && Object.keys(input.provenance).length > 0
       ? { provenance: input.provenance }
       : {}),
@@ -520,10 +539,46 @@ function rawIntegrationIngestCouldProveNovelty(input: {
     ) === input.requestedReceiptFingerprint;
 }
 
-async function scanIntegrationIngestNoveltyTail(
+// Validate the newest rows before filtering older bytes by delivery or payload.
+// A generic receipt can match any row, so parse until it is proved.
+function createIntegrationIngestRowReader(input: {
+  requestedIds: ReadonlySet<string>;
+  parts: readonly IntegrationEvidencePart[];
+  receipt: IntegrationIngestReceipt | undefined;
+  receiptRequiresPayloadIdentity: boolean;
+  receiptUnproven: () => boolean;
+  onSkippedRow: () => void;
+  visit: (raw: unknown) => IntegrationIngestTailDecision;
+}): (line: Buffer) => IntegrationIngestTailDecision {
+  const payloadHashes = input.parts.map((part) => part.sha256);
+  if (input.receiptRequiresPayloadIdentity && input.receipt) {
+    payloadHashes.push(input.receipt.payloadHash);
+  }
+  const needles = [...new Set([...payloadHashes, ...input.requestedIds])].map((value) => Buffer.from(value, "utf8"));
+  const parseEveryRow = (): boolean => !input.receiptRequiresPayloadIdentity && input.receiptUnproven();
+
+  let rowsRead = 0;
+  return (line) => {
+    rowsRead += 1;
+    if (rowsRead > INTEGRATION_INGEST_TAIL_PARSE_ROWS
+      && !parseEveryRow() && !needles.some((needle) => line.includes(needle))) {
+      input.onSkippedRow();
+      return "continue";
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line.toString("utf8"));
+    } catch {
+      return "unsafe";
+    }
+    return input.visit(raw);
+  };
+}
+
+async function scanIntegrationIngestTail(
   absolutePath: string,
-  visitLine: (line: string) => IntegrationIngestNoveltyTailDecision,
-): Promise<IntegrationIngestNoveltyTailScanResult> {
+  visitLine: (line: Buffer) => IntegrationIngestTailDecision,
+): Promise<IntegrationIngestTailScanResult> {
   const handle = await openFile(absolutePath, "r");
 
   try {
@@ -540,16 +595,16 @@ async function scanIntegrationIngestNoveltyTail(
     let lineSuffixChunks: Buffer[] = [];
     let position = fileStat.size;
     let rowsVisited = 0;
-    let scanByteLimit = INTEGRATION_INGEST_NOVELTY_MAX_SCAN_BYTES;
+    let scanByteLimit = INTEGRATION_INGEST_TAIL_MAX_SCAN_BYTES;
     let completingOversizedTailRow = false;
     let strippedTrailingNewline = false;
 
-    const visit = (lineBytes: Buffer): IntegrationIngestNoveltyTailScanResult | null => {
+    const visit = (lineBytes: Buffer): IntegrationIngestTailScanResult | null => {
       rowsVisited += 1;
       if (lineBytes.length === 0) {
         return null;
       }
-      const decision = visitLine(lineBytes.toString("utf8"));
+      const decision = visitLine(lineBytes);
       if (decision === "complete") {
         return {
           historyComplete: false,
@@ -570,11 +625,10 @@ async function scanIntegrationIngestNoveltyTail(
     while (
       position > 0
       && bytesReadTotal < scanByteLimit
-      && rowsVisited < INTEGRATION_INGEST_NOVELTY_MAX_SCAN_ROWS
     ) {
       const readSize = Math.min(
         position,
-        INTEGRATION_INGEST_NOVELTY_SCAN_CHUNK_BYTES,
+        INTEGRATION_INGEST_TAIL_SCAN_CHUNK_BYTES,
         scanByteLimit - bytesReadTotal,
       );
       const chunk = Buffer.allocUnsafe(readSize);
@@ -603,10 +657,7 @@ async function scanIntegrationIngestNoveltyTail(
         strippedTrailingNewline = true;
       }
 
-      while (
-        segmentEnd > 0
-        && rowsVisited < INTEGRATION_INGEST_NOVELTY_MAX_SCAN_ROWS
-      ) {
+      while (segmentEnd > 0) {
         const newlineIndex = chunk.lastIndexOf(0x0a, segmentEnd - 1);
         if (newlineIndex < 0) {
           break;
@@ -634,13 +685,6 @@ async function scanIntegrationIngestNoveltyTail(
         segmentEnd = newlineIndex;
       }
 
-      if (rowsVisited >= INTEGRATION_INGEST_NOVELTY_MAX_SCAN_ROWS) {
-        return {
-          historyComplete: position === 0 && segmentEnd === 0 && lineSuffixChunks.length === 0,
-          selectionComplete: false,
-          unsafe: false,
-        };
-      }
       if (segmentEnd > 0) {
         lineSuffixChunks.unshift(chunk.subarray(0, segmentEnd));
       }
@@ -648,11 +692,9 @@ async function scanIntegrationIngestNoveltyTail(
         position > 0
         && rowsVisited === 0
         && bytesReadTotal >= scanByteLimit
-        && scanByteLimit === INTEGRATION_INGEST_NOVELTY_MAX_SCAN_BYTES
+        && scanByteLimit === INTEGRATION_INGEST_TAIL_MAX_SCAN_BYTES
       ) {
-        // The ordinary tail budget ended inside the newest row. Finish only
-        // that row so a bounded fail-open copy can prove the next replay, but
-        // never use the extension to traverse older out-of-budget history.
+        // Finish only the newest oversized row before falling back to a scan.
         completingOversizedTailRow = true;
         scanByteLimit = MAX_INTEGRATION_INGEST_JOURNAL_ROW_BYTES + 1;
       }
@@ -661,7 +703,6 @@ async function scanIntegrationIngestNoveltyTail(
     if (
       position === 0
       && lineSuffixChunks.length > 0
-      && rowsVisited < INTEGRATION_INGEST_NOVELTY_MAX_SCAN_ROWS
     ) {
       const firstLineChunk = lineSuffixChunks[0];
       const lineBytes = lineSuffixChunks.length === 1 && firstLineChunk
@@ -691,357 +732,453 @@ async function scanIntegrationIngestNoveltyTail(
   }
 }
 
-export async function inspectIntegrationIngestIdsForImportedAt(
+function ingestInventoryEvidenceScope(provider: unknown, accountId: unknown): string {
+  return JSON.stringify([provider, accountId ?? null]);
+}
+
+function ingestInventoryEvidenceKeys(raw: Record<string, unknown>): string[] {
+  // Part and receipt fingerprints are JSON tuples of distinct lengths (4, 8, 10).
+  const keys: string[] = [];
+  for (const part of Array.isArray(raw.parts) ? raw.parts : []) {
+    const fingerprint = rawIntegrationEvidenceFingerprint(part);
+    if (fingerprint !== null) keys.push(fingerprint);
+  }
+  for (const includePayloadIdentity of [false, true]) {
+    const fingerprint = rawIntegrationIngestReceiptFingerprint(raw.receipt, includePayloadIdentity);
+    if (fingerprint !== null) keys.push(fingerprint);
+  }
+  return keys;
+}
+
+async function advanceIntegrationIngestInventory(
+  inventory: IntegrationIngestInventory,
+  payloads: ReadonlyMap<string, string>,
+): Promise<void> {
+  const payload = payloads.get(inventory.logicalPath);
+  if (!payload) return;
+  invalidateIntegrationIngestInventory(inventory.vaultRoot);
+  try {
+    const fence = await readIngestFileFence(inventory.vaultRoot, inventory.logicalPath);
+    if ((inventory.fence.missing
+      ? !fence.identity.startsWith(`${inventory.fence.identity}\0`)
+      : fence.identity !== inventory.fence.identity)
+      || fence.byteLength !== inventory.fence.byteLength + Buffer.byteLength(payload)
+      || !payload.endsWith("\n")) return;
+    let offset = inventory.fence.byteLength;
+    for (const line of payload.slice(0, -1).split("\n")) {
+      const raw: unknown = JSON.parse(line);
+      const length = Buffer.byteLength(line);
+      if (!indexInspectedIngestRow(inventory, raw, { offset, length })) return;
+      offset += length + 1;
+    }
+    inventory.fence = fence;
+    retainIntegrationIngestInventory(inventory);
+  } catch {
+    // Publication already succeeded. A disposable cache must not fail the import.
+  }
+}
+
+async function prepareIntegrationIngestInventory(
+  vaultRoot: string,
+  logicalPath: string,
+  sources: readonly IntegrationIngestRowSource[],
+  enabled: boolean,
+): Promise<{ inventory?: IntegrationIngestInventory; candidate?: IntegrationIngestInventory }> {
+  if (!enabled) return {};
+  if (sources.length > 1 || (sources.length === 1 && sources[0]?.kind !== "jsonl")) {
+    invalidateIntegrationIngestInventory(vaultRoot);
+    return {};
+  }
+  try {
+    const fence = await readIngestFileFence(vaultRoot, logicalPath);
+    return {
+      inventory: findIntegrationIngestInventory(vaultRoot, logicalPath, fence),
+      candidate: { vaultRoot, logicalPath, fence, byId: new Map(), byEvidence: new Map(), rowCount: 0, referenceCount: 0 },
+    };
+  } catch {
+    invalidateIntegrationIngestInventory(vaultRoot);
+    return {};
+  }
+}
+
+async function retainInspectedInventory(candidate: IntegrationIngestInventory | undefined): Promise<IntegrationIngestInventory | undefined> {
+  if (!candidate) return undefined;
+  try {
+    const fence = await readIngestFileFence(candidate.vaultRoot, candidate.logicalPath);
+    if (fence.fingerprint === candidate.fence.fingerprint) {
+      retainIntegrationIngestInventory(candidate);
+      return candidate;
+    }
+  } catch {
+    // Metadata read failures disable reuse; canonical inspection is still valid.
+  }
+  invalidateIntegrationIngestInventory(candidate.vaultRoot);
+  return undefined;
+}
+
+function indexInspectedIngestRow(
+  candidate: IntegrationIngestInventory,
+  raw: unknown,
+  range: IngestRowRange,
+): string[] | undefined {
+  // These are candidate offsets only. visitRaw validates requested IDs and
+  // matching evidence on both the full scan and subsequent offset reads.
+  if (!isRecord(raw) || typeof raw.id !== "string") return undefined;
+  const keys = ingestInventoryEvidenceKeys(raw);
+  return addIntegrationIngestInventoryRow(
+    candidate, raw.id, range, ingestInventoryEvidenceScope(raw.provider, raw.accountId), keys,
+  ) ? keys : undefined;
+}
+
+async function inspectPlainIngestRows(
+  vaultRoot: string,
+  source: IntegrationIngestRowSource,
+  requestedIds: ReadonlySet<string>,
+  invalidIds: Set<string>,
+  visitRaw: (raw: unknown, evidenceKeys?: readonly string[]) => void,
+  candidate: IntegrationIngestInventory | undefined,
+): Promise<{ candidate: IntegrationIngestInventory | undefined; malformedHistory: boolean }> {
+  let malformedHistory = false;
+  await readPlainIngestRows(
+    resolveVaultPath(vaultRoot, source.sourcePath).absolutePath, MAX_INTEGRATION_INGEST_JOURNAL_ROW_BYTES,
+    ({ line: bytes, range, terminated }) => {
+      const line = bytes.toString("utf8");
+      if (!terminated) candidate = undefined;
+      if (line.length === 0 || line === "\r") return;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(line);
+      } catch {
+        malformedHistory = true;
+        candidate = undefined;
+        for (const id of requestedIds) {
+          if (line.includes(JSON.stringify(id))) invalidIds.add(id);
+        }
+        return;
+      }
+      const evidenceKeys = candidate ? indexInspectedIngestRow(candidate, raw, range) : undefined;
+      if (!evidenceKeys) candidate = undefined;
+      visitRaw(raw, evidenceKeys);
+    },
+  );
+  return { candidate, malformedHistory };
+}
+
+export async function inspectIntegrationIngestHistory(
   vaultRoot: string,
   importedAt: string,
   requestedIds: ReadonlySet<string>,
-  options: { fullScan?: boolean } = {},
-): Promise<IntegrationIngestIdInspection> {
+  options: {
+    evidence?: IntegrationIngestEvidenceInput;
+    canUseTail?: (inspection: IntegrationIngestInspection) => boolean;
+    useInventory?: boolean;
+    deferEvidence?: boolean;
+  } = {},
+): Promise<IntegrationIngestInspection> {
+  if (options.useInventory) assertCanonicalWriteLockScope(vaultRoot);
+  const inspectedIds = new Set(requestedIds);
+  requestedIds = inspectedIds;
   const logicalPath = integrationIngestShardPath(importedAt);
   const sources = await listIntegrationIngestRowSourcesForLogicalPaths(vaultRoot, [logicalPath]);
   const source = sources.length === 1 ? sources[0] : undefined;
-  const archivedLogicalPaths = new Set(
-    sources.filter((candidate) => candidate.kind !== "jsonl").map((candidate) => candidate.logicalPath),
-  );
-  const entriesById = new Map<string, IntegrationIngestRecord>();
-  const invalidIds = new Set<string>();
-  let unsafe = sources.length > 1;
-
-  const visitRaw = (raw: unknown, sourcePath: string): void => {
-    if (!isRecord(raw) || typeof raw.id !== "string" || !requestedIds.has(raw.id)) {
-      return;
-    }
-    try {
-      const record = parseIntegrationIngestRecord(raw, sourcePath);
-      assertIntegrationIngestShard(record.id, record.importedAt, logicalPath);
-      assertIntegrationIngestRecordIntegrity(record);
-      if (entriesById.has(record.id)) {
-        unsafe = true;
-        return;
-      }
-      entriesById.set(record.id, record);
-    } catch {
-      invalidIds.add(raw.id);
-    }
-  };
-
-  if (!source) {
-    return {
-      [INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY]: true,
-      archivedLogicalPaths,
-      entriesById,
-      failOpenAppendAllowed: false,
-      historyComplete: !unsafe,
-      invalidIds,
-      logicalPath,
-      requestedIds: new Set(requestedIds),
-      unsafe,
-    };
-  }
-
-  if (options.fullScan && source.kind === "jsonl") {
-    let malformedHistory = false;
-    let readFailed = false;
-    let structurallyUnsafe = false;
-    try {
-      const lines = createInterface({
-        input: await openIntegrationIngestLineStream(vaultRoot, source),
-        crlfDelay: Infinity,
-      });
-      for await (const line of lines) {
-        if (line.length === 0) {
-          continue;
-        }
-        if (Buffer.byteLength(line, "utf8") > MAX_INTEGRATION_INGEST_JOURNAL_ROW_BYTES) {
-          structurallyUnsafe = true;
-          break;
-        }
-        let raw: unknown;
-        try {
-          raw = JSON.parse(line);
-        } catch {
-          malformedHistory = true;
-          for (const requestedId of requestedIds) {
-            if (line.includes(JSON.stringify(requestedId))) {
-              invalidIds.add(requestedId);
-            }
-          }
-          continue;
-        }
-        visitRaw(raw, source.sourcePath);
-        if (unsafe) {
-          break;
-        }
-      }
-    } catch {
-      readFailed = true;
-    }
-    const failOpenAppendAllowed = malformedHistory
-      && !unsafe
-      && !readFailed
-      && !structurallyUnsafe
-      && invalidIds.size === 0;
-    unsafe = unsafe || malformedHistory || readFailed || structurallyUnsafe;
-    return {
-      [INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY]: true,
-      archivedLogicalPaths,
-      entriesById,
-      failOpenAppendAllowed,
-      historyComplete: !unsafe,
-      invalidIds,
-      logicalPath,
-      requestedIds: new Set(requestedIds),
-      unsafe,
-    };
-  }
-
-  if (options.fullScan || source.kind !== "jsonl") {
-    try {
-      for await (const row of readIntegrationIngestJsonlRows(vaultRoot, [source])) {
-        visitRaw(row.raw, row.sourcePath);
-      }
-    } catch {
-      unsafe = true;
-    }
-    return {
-      [INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY]: true,
-      archivedLogicalPaths,
-      entriesById,
-      failOpenAppendAllowed: false,
-      historyComplete: !unsafe,
-      invalidIds,
-      logicalPath,
-      requestedIds: new Set(requestedIds),
-      unsafe,
-    };
-  }
-
-  const absolutePath = resolveVaultPath(vaultRoot, source.sourcePath).absolutePath;
-  let scan: IntegrationIngestNoveltyTailScanResult;
-  try {
-    scan = await scanIntegrationIngestNoveltyTail(absolutePath, (line) => {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(line);
-      } catch {
-        return "unsafe";
-      }
-      visitRaw(raw, source.sourcePath);
-      if (unsafe) {
-        return "unsafe";
-      }
-      return entriesById.size > 0 ? "complete" : "continue";
-    });
-  } catch {
-    scan = { historyComplete: false, selectionComplete: false, unsafe: true };
-  }
-  return {
-    [INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY]: true,
-    archivedLogicalPaths,
-    entriesById,
-    failOpenAppendAllowed: false,
-    historyComplete: scan.historyComplete,
-    invalidIds,
-    logicalPath,
-    requestedIds: new Set(requestedIds),
-    unsafe: scan.unsafe || unsafe,
-  };
-}
-
-/**
- * Selects evidence whose provider/account/role/content identity has not already
- * been retained. This is a storage optimization, so damaged historical rows
- * fail open: only a valid, integrity-checked row may prove that incoming
- * evidence is redundant.
- */
-export async function selectNovelIntegrationIngestEvidence(
-  input: SelectNovelIntegrationIngestEvidenceInput,
-): Promise<NovelIntegrationIngestEvidenceSelection> {
-  if (!input.accountId) {
-    return {
-      parts: [...input.parts],
-      receiptIsNovel: input.receipt !== undefined,
-    };
-  }
-
-  const requestedFingerprints = new Set(input.parts.map(integrationEvidenceFingerprint));
+  const evidence = options.evidence;
+  const parts = evidence?.parts ?? [];
+  const requestedFingerprints = new Set(parts.map(integrationEvidenceFingerprint));
   const existingFingerprints = new Set<string>();
-  const requestedEventIdsByFingerprint = new Map<string, ReadonlySet<string>>(
-    input.parts.map((part) => [
-      integrationEvidenceFingerprint(part),
-      input.eventIdsByRole?.get(part.role) ?? new Set<string>(),
-    ]),
-  );
   const existingEventLinks = new Set<string>();
   const existingSampleLinks = new Set<string>();
-  const receiptRequiresPayloadIdentity = input.parts.length === 0;
-  const requestedReceiptFingerprint = input.receipt
-    ? integrationIngestReceiptFingerprint(input.receipt, receiptRequiresPayloadIdentity)
+  const receiptRequiresPayloadIdentity = parts.length === 0;
+  const requestedReceiptFingerprint = evidence?.receipt
+    ? integrationIngestReceiptFingerprint(evidence.receipt, receiptRequiresPayloadIdentity)
     : null;
   let receiptIsNovel = requestedReceiptFingerprint !== null;
-  const failOpenSelection = (): NovelIntegrationIngestEvidenceSelection => ({
-    parts: [...input.parts],
-    receiptIsNovel: requestedReceiptFingerprint !== null,
-  });
-  const buildSelection = (): NovelIntegrationIngestEvidenceSelection => ({
-    parts: input.parts.filter((part) =>
-      !existingFingerprints.has(integrationEvidenceFingerprint(part))
-      || [...(input.eventIdsByRole?.get(part.role) ?? [])].some((eventId) =>
-        !existingEventLinks.has(`${integrationEvidenceFingerprint(part)}\u0000${eventId}`)
-      )
-      || [...(input.sampleIds ?? [])].some((sampleId) =>
-        !existingSampleLinks.has(`${integrationEvidenceFingerprint(part)}\u0000${sampleId}`)
-      )
+  let evidenceUnsafe = false;
+  const entriesById = new Map<string, IntegrationIngestRecord>();
+  const invalidIds = new Set<string>();
+  const observedIds = new Set<string>();
+  let inventory: IntegrationIngestInventory | undefined;
+  let inventoryCandidate: IntegrationIngestInventory | undefined;
+  const inspection: IntegrationIngestInspection = {
+    [INTEGRATION_INGEST_INSPECTION_AUTHORITY]: true,
+    archivedLogicalPaths: new Set(
+      sources.filter((candidate) => candidate.kind !== "jsonl").map((candidate) => candidate.logicalPath),
     ),
-    receiptIsNovel,
-  });
-  const selectionIsComplete = (): boolean =>
-    existingFingerprints.size === requestedFingerprints.size
-    && [...requestedEventIdsByFingerprint.entries()].every(([fingerprint, eventIds]) =>
-      [...eventIds].every((eventId) => existingEventLinks.has(`${fingerprint}\u0000${eventId}`))
-    )
-    && [...requestedFingerprints].every((fingerprint) =>
-      [...(input.sampleIds ?? [])].every((sampleId) =>
-        existingSampleLinks.has(`${fingerprint}\u0000${sampleId}`)
-      )
-    )
-    && !receiptIsNovel;
-
-  if (requestedFingerprints.size === 0 && !receiptIsNovel) {
-    return { parts: [], receiptIsNovel: false };
-  }
-
-  let sources: IntegrationIngestRowSource[];
-  try {
-    sources = await listIntegrationIngestRowSourcesForLogicalPaths(
-      input.vaultRoot,
-      [integrationIngestShardPath(input.importedAt)],
-    );
-  } catch (error) {
-    if (error instanceof HostedColdHistoryUnavailableError) throw error;
-    return failOpenSelection();
-  }
-
-  const source = sources.length === 1 ? sources[0] : undefined;
+    entriesById,
+    failOpenAppendAllowed: false,
+    historyComplete: sources.length === 0,
+    inventoryCacheHit: false,
+    invalidIds,
+    logicalPath,
+    observedIds,
+    requestedIds: inspectedIds,
+    unsafe: sources.length > 1,
+    inspectIds: async (ids) => {
+      const missing = ids.filter((id) => !requestedIds.has(id));
+      if (missing.length === 0) return inspection;
+      if (inventory) {
+        for (const id of missing) inspectedIds.add(id);
+        try {
+          await readInventoryCandidates(missing, []);
+          if (!missing.some((id) => invalidIds.has(id))) return inspection;
+        } catch {
+          // A duplicate, invalid row or changed fence needs the established scan.
+        }
+      } else if (inspection.historyComplete && missing.every((id) => !observedIds.has(id))) {
+        return inspection;
+      }
+      invalidateIntegrationIngestInventory(vaultRoot);
+      return inspectIntegrationIngestHistory(vaultRoot, importedAt, new Set([...requestedIds, ...ids]), {
+        evidence: options.evidence,
+      });
+    },
+    recordCommittedAppend: async (payloads) => {
+      if (inventory) await advanceIntegrationIngestInventory(inventory, payloads);
+    },
+    inspectEvidence: async (outputs, retainedRoles = new Set(), requireExactNovelty = false) => {
+      if (requireExactNovelty) retainedRoles = new Set();
+      if (inspection.inventoryCacheHit && options.deferEvidence) {
+        try {
+          await readInventoryCandidates([], evidenceKeys(retainedRoles, outputs.includeReceipt !== false), () => {
+            const selection = inspection.selectNovelEvidence(outputs);
+            const keys = selection.parts.filter((part) => !retainedRoles.has(part.role)).map(integrationEvidenceFingerprint);
+            if (selection.receiptIsNovel && requestedReceiptFingerprint !== null) keys.push(requestedReceiptFingerprint);
+            return new Set(keys);
+          });
+        } catch {
+          // Optional evidence is retained when its indexed proof is uncertain.
+          evidenceUnsafe = true;
+          inventory = undefined;
+          inspection.inventoryCacheHit = false;
+          invalidateIntegrationIngestInventory(vaultRoot);
+        }
+      }
+      const selection = inspection.selectNovelEvidence(outputs);
+      const novelParts = new Set(selection.parts);
+      return {
+        ...selection,
+        parts: parts.filter((part) => retainedRoles.has(part.role) || novelParts.has(part)),
+      };
+    },
+    selectNovelEvidence: (outputs = {}) => {
+      const failOpen = !evidence?.accountId || inspection.unsafe || evidenceUnsafe;
+      return {
+        parts: failOpen ? [...parts] : parts.filter((part) => {
+          const fingerprint = integrationEvidenceFingerprint(part);
+          return !existingFingerprints.has(fingerprint)
+            || [...(outputs.eventIdsByRole?.get(part.role) ?? [])].some((id) =>
+              !existingEventLinks.has(`${fingerprint}\u0000${id}`)
+            )
+            || [...(outputs.sampleIds ?? [])].some((id) =>
+              !existingSampleLinks.has(`${fingerprint}\u0000${id}`)
+            );
+        }),
+        receiptIsNovel: outputs.includeReceipt !== false
+          && (failOpen ? requestedReceiptFingerprint !== null : receiptIsNovel),
+      };
+    },
+  };
+  ({ inventory, candidate: inventoryCandidate } = await prepareIntegrationIngestInventory(
+    vaultRoot, logicalPath, sources, options.useInventory === true,
+  ));
   if (!source) {
-    return failOpenSelection();
+    if (inventoryCandidate) {
+      inventory = inventoryCandidate;
+      retainIntegrationIngestInventory(inventory);
+    }
+    return inspection;
   }
-  const visitRaw = (
-    raw: unknown,
-    sourcePath: string,
-    logicalPath: string,
-  ): IntegrationIngestNoveltyTailDecision => {
-    if (!isRecord(raw) || raw.provider !== input.provider) {
-      return "continue";
-    }
-    const rawAccountId = typeof raw.accountId === "string" ? raw.accountId : undefined;
-    if ((rawAccountId ?? null) !== (input.accountId ?? null)) {
-      return "continue";
-    }
-    if (!rawIntegrationIngestCouldProveNovelty({
-      raw,
-      receiptRequiresPayloadIdentity,
-      requestedFingerprints,
-      requestedReceiptFingerprint,
-    })) {
-      return "continue";
-    }
 
+  const requestedInventoryEvidenceKeys = new Set(evidenceKeys(new Set(), true));
+  const visitRaw = (raw: unknown, indexedEvidenceKeys?: readonly string[]): void => {
+    if (!isRecord(raw) || typeof raw.id !== "string") return;
+    const requestedId = requestedIds.has(raw.id);
+    const provesEvidence = evidence !== undefined
+      && raw.provider === evidence.provider
+      && integrationIngestAccountMatches(raw, evidence.accountId)
+      && (indexedEvidenceKeys ? indexedEvidenceKeys.some((key) => requestedInventoryEvidenceKeys.has(key)) : rawIntegrationIngestCouldProveNovelty({
+        raw,
+        receiptRequiresPayloadIdentity,
+        requestedFingerprints,
+        requestedReceiptFingerprint,
+      }));
+    if (observedIds.has(raw.id)) {
+      invalidIds.add(raw.id);
+      if (requestedId) inspection.unsafe = true;
+    }
+    observedIds.add(raw.id);
+    if (!requestedId && !provesEvidence) return;
     let record: IntegrationIngestRecord;
     try {
-      record = parseIntegrationIngestRecord(raw, sourcePath);
-      assertIntegrationIngestShard(record.id, record.importedAt, logicalPath);
+      record = parseIntegrationIngestRecord(raw, source.sourcePath);
+      if (record.importedAt !== importedAt) assertIntegrationIngestShard(record.id, record.importedAt, logicalPath);
       assertIntegrationIngestRecordIntegrity(record);
     } catch {
-      return "unsafe";
+      invalidIds.add(raw.id);
+      if (provesEvidence) evidenceUnsafe = true;
+      return;
     }
-    if (!integrationIngestAccountMatches(record, input.accountId)) {
-      return "continue";
-    }
-
+    if (requestedId) entriesById.set(record.id, record);
+    if (!provesEvidence) return;
+    let allPartsMatch = true;
     for (const part of record.parts) {
       const fingerprint = integrationEvidenceFingerprint(part);
       if (!requestedFingerprints.has(fingerprint)) {
+        allPartsMatch = false;
         continue;
       }
       existingFingerprints.add(fingerprint);
-      const requestedEventIds = requestedEventIdsByFingerprint.get(fingerprint);
-      if (requestedEventIds && requestedEventIds.size > 0) {
-        for (const output of record.outputs.events) {
-          if (
-            requestedEventIds.has(output.id)
-            && output.roles.includes(part.role)
-          ) {
-            existingEventLinks.add(`${fingerprint}\u0000${output.id}`);
-          }
+      for (const output of record.outputs.events) {
+        if (output.roles.includes(part.role)) {
+          existingEventLinks.add(`${fingerprint}\u0000${output.id}`);
         }
       }
-      for (const sampleId of record.outputs.sampleIds) {
-        if (input.sampleIds?.has(sampleId)) {
-          existingSampleLinks.add(`${fingerprint}\u0000${sampleId}`);
-        }
+      for (const id of record.outputs.sampleIds) {
+        existingSampleLinks.add(`${fingerprint}\u0000${id}`);
       }
     }
-    if (
-      requestedReceiptFingerprint
-      && record.receipt
-      && integrationIngestReceiptFingerprint(
-        record.receipt,
-        receiptRequiresPayloadIdentity,
-      ) === requestedReceiptFingerprint
-    ) {
+    // Only a requested id or a possible append match needs its full record.
+    if (record.importedAt === importedAt && allPartsMatch) entriesById.set(record.id, record);
+    if (record.receipt && integrationIngestReceiptFingerprint(
+      record.receipt, receiptRequiresPayloadIdentity,
+    ) === requestedReceiptFingerprint) {
       receiptIsNovel = false;
     }
-
-    return selectionIsComplete() ? "complete" : "continue";
   };
 
-  if (source.kind !== "jsonl") {
-    let unsafe = false;
-    try {
-      for await (const row of readIntegrationIngestJsonlRows(input.vaultRoot, [source])) {
-        const decision = visitRaw(row.raw, row.sourcePath, row.relativePath);
-        if (decision === "unsafe") {
-          unsafe = true;
-        }
-      }
-    } catch {
-      return failOpenSelection();
+  async function readInventoryCandidates(
+    ids: Iterable<string>, evidenceKeys: readonly string[],
+    pendingEvidenceKeys: () => ReadonlySet<string> = () => new Set(evidenceKeys),
+  ): Promise<void> {
+    if (!inventory) return;
+    const currentFence = await readIngestFileFence(vaultRoot, logicalPath);
+    if (currentFence.fingerprint !== inventory.fence.fingerprint) throw new Error("Ingest inventory generation changed.");
+    const idRanges = new Set<IngestRowRange>();
+    for (const id of ids) {
+      const range = inventory.byId.get(id);
+      if (range) idRanges.add(range);
     }
-    return unsafe ? failOpenSelection() : buildSelection();
-  }
-
-  // Live shards use a bounded reverse-tail scan. Archived shards above use
-  // their already-bounded representation reader because an amendment remains
-  // archived and cannot create a future live-tail proof.
-  const absolutePath = resolveVaultPath(input.vaultRoot, source.sourcePath).absolutePath;
-  if (!(await pathExists(absolutePath))) {
-    return failOpenSelection();
-  }
-
-  let scan: IntegrationIngestNoveltyTailScanResult;
-  try {
-    scan = await scanIntegrationIngestNoveltyTail(absolutePath, (line) => {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(line);
-      } catch {
-        return "unsafe";
+    const ranges = new Map<IngestRowRange, string[]>([...idRanges].map((range) => [range, []]));
+    let pendingKeys = pendingEvidenceKeys();
+    const evidenceIndex = inventory.byEvidence.get(ingestInventoryEvidenceScope(evidence?.provider, evidence?.accountId));
+    for (const key of evidenceKeys) {
+      const matches = evidenceIndex?.get(key);
+      if (!matches || !pendingKeys.has(key)) continue;
+      for (const range of [matches].flat()) {
+        const keys = ranges.get(range) ?? [];
+        keys.push(key);
+        ranges.set(range, keys);
       }
-      return visitRaw(raw, source.sourcePath, source.logicalPath);
-    });
-  } catch {
-    return failOpenSelection();
+    }
+    if (ranges.size === 0) return;
+    const handle = await openFile(resolveVaultPath(vaultRoot, logicalPath).absolutePath, "r");
+    try {
+      // Missing/exhausted keys need no reads. A proof for one key must not keep
+      // its older rows in play while another key still lacks output links.
+      for (const [range, keys] of [...ranges].sort(([a], [b]) => b.offset - a.offset)) {
+        if (!idRanges.has(range) && !keys.some((key) => pendingKeys.has(key))) continue;
+        const bytes = Buffer.allocUnsafe(range.length);
+        const result = await handle.read(bytes, 0, bytes.length, range.offset);
+        if (result.bytesRead !== bytes.length) throw new Error("Incomplete ingest inventory read.");
+        const raw: unknown = JSON.parse(bytes.toString("utf8"));
+        if (!isRecord(raw) || typeof raw.id !== "string" || inventory.byId.get(raw.id) !== range) {
+          throw new Error("Invalid ingest inventory candidate.");
+        }
+        observedIds.delete(raw.id);
+        visitRaw(raw);
+        pendingKeys = pendingEvidenceKeys();
+      }
+    } finally {
+      await handle.close();
+    }
   }
 
-  if (scan.selectionComplete) {
-    return { parts: [], receiptIsNovel: false };
-  }
-  if (scan.unsafe || !scan.historyComplete) {
-    return failOpenSelection();
+  function evidenceKeys(retainedRoles: ReadonlySet<string>, includeReceipt: boolean): string[] {
+    const keys = parts.filter((part) => !retainedRoles.has(part.role)).map((part) =>
+      integrationEvidenceFingerprint(part));
+    if (includeReceipt && requestedReceiptFingerprint !== null) keys.push(
+      requestedReceiptFingerprint,
+    );
+    return keys;
   }
 
-  return buildSelection();
+  let inventoryRejected = false;
+  if (inventory) {
+    try {
+      await readInventoryCandidates(requestedIds, options.deferEvidence ? [] : evidenceKeys(new Set(), true));
+      if (invalidIds.size > 0) throw new Error("Invalid ingest ID requires a full inspection.");
+      inspection.observedIds = inventory.byId;
+      inspection.historyComplete = true;
+      inspection.inventoryCacheHit = true;
+      return inspection;
+    } catch {
+      invalidateIntegrationIngestInventory(vaultRoot);
+      inventory = undefined;
+      inventoryRejected = true;
+    }
+  }
+
+  const inspectTail = async (): Promise<boolean> => {
+    let skippedRows = false;
+    try {
+      const scan = await scanIntegrationIngestTail(
+        resolveVaultPath(vaultRoot, source.sourcePath).absolutePath,
+        createIntegrationIngestRowReader({
+          requestedIds,
+          parts,
+          receipt: evidence?.receipt,
+          receiptRequiresPayloadIdentity,
+          receiptUnproven: () => receiptIsNovel,
+          onSkippedRow: () => { skippedRows = true; },
+          visit: (raw) => {
+            visitRaw(raw);
+            if (inspection.unsafe) return "unsafe";
+            return options.canUseTail?.(inspection) ? "complete" : "continue";
+          },
+        }),
+      );
+      inspection.historyComplete = scan.historyComplete;
+      inspection.unsafe ||= scan.unsafe;
+      return scan.selectionComplete || (!options.useInventory && scan.historyComplete && !skippedRows && !inspection.unsafe);
+    } catch {
+      inspection.unsafe = true;
+      return false;
+    }
+  };
+  if (source.kind === "jsonl" && !inventoryRejected && await inspectTail()) return inspection;
+
+  // A full scan replaces both partial proofs and validates archive integrity.
+  entriesById.clear();
+  invalidIds.clear();
+  observedIds.clear();
+  existingFingerprints.clear();
+  existingEventLinks.clear();
+  existingSampleLinks.clear();
+  receiptIsNovel = requestedReceiptFingerprint !== null;
+  evidenceUnsafe = false;
+  inspection.unsafe = false;
+  let malformedHistory = false;
+  let readFailed = false;
+  try {
+    if (source.kind === "jsonl") {
+      ({ candidate: inventoryCandidate, malformedHistory } = await inspectPlainIngestRows(
+        vaultRoot, source, requestedIds, invalidIds, visitRaw, inventoryCandidate,
+      ));
+    } else {
+      for await (const row of readIntegrationIngestJsonlRows(vaultRoot, [source])) {
+        visitRaw(row.raw);
+      }
+    }
+  } catch (error) {
+    readFailed = true;
+    inspection.readError = error;
+  }
+  inspection.failOpenAppendAllowed = malformedHistory
+    && !inspection.unsafe && !readFailed
+    && ![...requestedIds].some((id) => invalidIds.has(id));
+  inspection.unsafe ||= malformedHistory || readFailed;
+  inspection.historyComplete = !inspection.unsafe;
+  if (inspection.historyComplete) inventory = await retainInspectedInventory(inventoryCandidate);
+  return inspection;
 }
 
 async function readIntegrationIngestEntriesFromSources(
@@ -1059,18 +1196,6 @@ async function readIntegrationIngestEntriesFromSources(
     entries.push({ relativePath, record });
   }
   return entries;
-}
-
-async function readIntegrationIngestEntriesByIdFromPaths(
-  vaultRoot: string,
-  paths: readonly string[],
-  ids: ReadonlySet<string>,
-): Promise<StoredIntegrationIngestEntry[]> {
-  return readIntegrationIngestEntriesByIdFromSources(
-    vaultRoot,
-    await listIntegrationIngestRowSourcesForLogicalPaths(vaultRoot, paths),
-    ids,
-  );
 }
 
 async function readIntegrationIngestEntriesByIdFromSources(
@@ -1142,15 +1267,16 @@ export async function buildIntegrationIngestAppendPlan(
 
 export function buildIntegrationIngestAppendPlanFromInspection(
   records: readonly IntegrationIngestRecord[],
-  inspection: IntegrationIngestIdInspection,
+  inspection: IntegrationIngestInspection,
   options: BuildIntegrationIngestAppendPlanOptions = {},
 ): IntegrationIngestAppendPlan {
-  if (inspection[INTEGRATION_INGEST_ID_INSPECTION_AUTHORITY] !== true) {
+  if (inspection[INTEGRATION_INGEST_INSPECTION_AUTHORITY] !== true) {
     throw new VaultError(
       "INTEGRATION_INGEST_INVALID",
       "Integration ingest inspection authority is invalid.",
     );
   }
+  if (inspection.readError) throw inspection.readError;
   const targetShardPaths = [
     ...new Set(records.map((record) => integrationIngestShardPath(record.importedAt))),
   ].sort();
@@ -1158,7 +1284,9 @@ export function buildIntegrationIngestAppendPlanFromInspection(
     (inspection.unsafe && !inspection.failOpenAppendAllowed)
     || targetShardPaths.length !== 1
     || targetShardPaths[0] !== inspection.logicalPath
-    || records.some((record) => !inspection.requestedIds.has(record.id))
+    || records.some((record) =>
+      !inspection.requestedIds.has(record.id) && !inspection.historyComplete
+    )
     || records.some((record) => inspection.invalidIds.has(record.id))
     || records.some((record) =>
       !inspection.historyComplete
@@ -1171,12 +1299,17 @@ export function buildIntegrationIngestAppendPlanFromInspection(
       "Integration ingest inspection does not authorize this append plan.",
     );
   }
-  const existingById = new Map(
-    [...inspection.entriesById].filter(([id]) => inspection.requestedIds.has(id)),
-  );
+  if (records.some((record) =>
+    inspection.observedIds.has(record.id) && !inspection.entriesById.has(record.id)
+  )) {
+    throw new VaultError(
+      "INTEGRATION_INGEST_ID_CONFLICT",
+      "Integration ingest id already belongs to a different delivery.",
+    );
+  }
   return buildIntegrationIngestAppendPlanFromExisting({
     archivedTargets: new Set(inspection.archivedLogicalPaths),
-    existingById,
+    existingById: inspection.entriesById,
     options,
     records,
     targetShardPaths,
@@ -1312,7 +1445,7 @@ export async function prepareLiveIntegrationIngestAppendPayload(
   let finalRowByteLength = 0;
   try {
     while (position > 0) {
-      const readLength = Math.min(INTEGRATION_INGEST_NOVELTY_SCAN_CHUNK_BYTES, position);
+      const readLength = Math.min(INTEGRATION_INGEST_TAIL_SCAN_CHUNK_BYTES, position);
       position -= readLength;
       const chunk = Buffer.allocUnsafe(readLength);
       const { bytesRead } = await handle.read(chunk, 0, readLength, position);
@@ -1370,8 +1503,9 @@ export async function archiveClosedIntegrationIngestShards(
     });
     const sources = (await listClosedIntegrationIngestShardSources(
       input.vaultRoot,
-      currentMonth,
-      input.archiveCurrentMonth === true,
+      resolveIntegrationIngestArchiveCurrentMonth(
+        new Date((input.now ?? new Date()).getTime() - INTEGRATION_INGEST_ARCHIVE_DELAY_MS),
+      ),
     )).filter((source) => source.kind !== "brotli");
     let archivedByteCount = 0;
     let archivedShardCount = 0;
@@ -1381,10 +1515,6 @@ export async function archiveClosedIntegrationIngestShards(
     for (const source of sources) {
       const { logicalPath } = source;
       input.signal?.throwIfAborted();
-      if (integrationIngestMonthKeyFromLogicalPath(logicalPath) === currentMonth) {
-        const stat = await lstat(resolveVaultPath(input.vaultRoot, source.sourcePath).absolutePath);
-        if (stat.size < ACTIVE_INTEGRATION_INGEST_ARCHIVE_MIN_BYTES) continue;
-      }
       const gzipPath = `${logicalPath}.gz`;
       const zipPath = `${logicalPath}.zip`;
       if (
@@ -1494,7 +1624,7 @@ export async function inspectArchivedIntegrationIngestShardAppend(
 function resolveIntegrationIngestArchiveCurrentMonth(now: Date | undefined): string {
   const resolved = now ?? new Date();
   if (!Number.isFinite(resolved.getTime())) {
-    throw new TypeError("Integration ingest archive time must be a valid Date.");
+    throw new ContractValidationError("Integration ingest archive time must be a valid Date.");
   }
   return resolved.toISOString().slice(0, 7);
 }
@@ -1709,8 +1839,8 @@ async function archiveClosedIntegrationIngestShardLocked(input: {
 }
 
 function assertIntegrationIngestArchiveSourceUnchanged(
-  before: Awaited<ReturnType<typeof stat>>,
-  after: Awaited<ReturnType<typeof stat>>,
+  before: Stats,
+  after: Stats,
   relativePath: string,
 ): void {
   if (
@@ -2002,22 +2132,16 @@ export async function appendArchivedIntegrationIngestShard({
   }
 
   if (isShardCompression(source.kind)) {
-    try {
-      await rewriteCompressedIntegrationIngestArchive({
-        appendPayload: Buffer.from(appendPayload, "utf8"),
-        source,
-        vaultRoot,
-      });
-    } catch (error) {
-      if (!(error instanceof VaultError) || error.code !== "INTEGRATION_INGEST_ARCHIVE_TOO_LARGE") throw error;
-      await restorePlainIntegrationIngestShard(vaultRoot, source, validatedBase);
-      const target = resolveVaultPath(vaultRoot, targetRelativePath);
-      await applyJsonlAppendTarget({
-        target,
-        readPayload: async () => appendPayload,
-        appendPayload: (chunk) => appendFile(target.absolutePath, chunk, "utf8"),
-      });
-    }
+    // Rewriting the archive costs a full decompress, validation and recompress
+    // per append. Restore the verified plain base once; later appends are plain
+    // and idle maintenance archives the month again once it is out of reach.
+    await restorePlainIntegrationIngestShard(vaultRoot, source, validatedBase);
+    const target = resolveVaultPath(vaultRoot, targetRelativePath);
+    await applyJsonlAppendTarget({
+      target,
+      readPayload: async () => appendPayload,
+      appendPayload: (chunk) => appendFile(target.absolutePath, chunk, "utf8"),
+    });
   } else {
     const baseContent = await readIntegrationIngestSourceText(vaultRoot, source);
     await writeIntegrationIngestArchiveText(vaultRoot, source, `${baseContent}${appendPayload}`);
@@ -2083,7 +2207,7 @@ export async function truncateArchivedIntegrationIngestShard({
     return;
   }
   if (isShardCompression(source.kind)) {
-    await rewriteCompressedIntegrationIngestArchive({
+    await truncateCompressedIntegrationIngestArchive({
       source,
       truncateByteLength: expectedBaseByteLength,
       vaultRoot,
@@ -2433,10 +2557,10 @@ async function writeIntegrationIngestArchiveText(
   );
 }
 
-async function rewriteCompressedIntegrationIngestArchive(input: {
-  appendPayload?: Buffer;
+// Rolls back an uncommitted tail that is already inside the archive.
+async function truncateCompressedIntegrationIngestArchive(input: {
   source: IntegrationIngestRowSource;
-  truncateByteLength?: number;
+  truncateByteLength: number;
   vaultRoot: string;
 }): Promise<void> {
   if (!isShardCompression(input.source.kind)) {
@@ -2446,16 +2570,13 @@ async function rewriteCompressedIntegrationIngestArchive(input: {
       { relativePath: input.source.sourcePath },
     );
   }
-  if (input.appendPayload && input.truncateByteLength !== undefined) {
-    throw new TypeError("Compressed integration ingest rewrite cannot append and truncate together.");
-  }
 
   const archivePath = resolveVaultPath(input.vaultRoot, input.source.sourcePath).absolutePath;
   await prepareFileAtomic(archivePath, async (tempAbsolutePath) => {
     const outputHash = createHash("sha256");
     let outputByteLength = 0;
     const outputChunks = async function* (): AsyncGenerator<Buffer> {
-      let remaining = input.truncateByteLength ?? Number.POSITIVE_INFINITY;
+      let remaining = input.truncateByteLength;
       for await (const chunk of readBoundedCompressedIntegrationIngestChunks(
         archivePath,
         input.source.sourcePath,
@@ -2463,9 +2584,7 @@ async function rewriteCompressedIntegrationIngestArchive(input: {
         if (remaining <= 0) {
           break;
         }
-        const output = Number.isFinite(remaining)
-          ? chunk.subarray(0, Math.min(chunk.byteLength, remaining))
-          : chunk;
+        const output = chunk.subarray(0, Math.min(chunk.byteLength, remaining));
         if (output.byteLength > 0) {
           outputHash.update(output);
           outputByteLength += output.byteLength;
@@ -2473,24 +2592,12 @@ async function rewriteCompressedIntegrationIngestArchive(input: {
           yield output;
         }
       }
-      if (Number.isFinite(remaining) && remaining !== 0) {
+      if (remaining !== 0) {
         throw new VaultError(
           "INTEGRATION_INGEST_ARCHIVE_BASE_MISMATCH",
           `Integration ingest archive "${input.source.sourcePath}" is smaller than the rollback base.`,
           { relativePath: input.source.sourcePath },
         );
-      }
-      if (input.appendPayload && input.appendPayload.byteLength > 0) {
-        outputHash.update(input.appendPayload);
-        outputByteLength += input.appendPayload.byteLength;
-        if (outputByteLength > MAX_INTEGRATION_INGEST_ZIP_ENTRY_BYTES) {
-          throw new VaultError(
-            "INTEGRATION_INGEST_ARCHIVE_TOO_LARGE",
-            `Integration ingest archive "${input.source.sourcePath}" exceeds the ${MAX_INTEGRATION_INGEST_ZIP_ENTRY_BYTES}-byte uncompressed size limit.`,
-            { byteSize: outputByteLength, relativePath: input.source.sourcePath },
-          );
-        }
-        yield input.appendPayload;
       }
     };
 

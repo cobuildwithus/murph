@@ -1,15 +1,13 @@
+import { generateKeyPairSync } from "node:crypto";
 import assert from "node:assert/strict";
 
 import { expect, test } from "vitest";
 
 import { getHostedWebCryptoConfig } from "../src/lib/hosted-crypto/env";
 
-const PUBLIC_JWK = {
-  crv: "P-256",
-  kty: "EC",
-  x: "x-coordinate",
-  y: "y-coordinate",
-};
+const PUBLIC_JWK = generateKeyPairSync("ml-kem-768").publicKey.export({ format: "jwk" });
+const authorityPem = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "pem", type: "spki" }).toString().trim();
+const oldPem = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "pem", type: "spki" }).toString().trim();
 
 const BASE_ENV: Record<string, string> = {
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "cf-key-v1",
@@ -18,7 +16,7 @@ const BASE_ENV: Record<string, string> = {
   HOSTED_CRYPTO_ENV: "test",
   HOSTED_CRYPTO_GCP_ACCESS_TOKEN: "local-dev-token",
   HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
-  HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: "-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----",
+  HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: authorityPem,
   HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME: "projects/test/locations/global/keyRings/ring/cryptoKeys/wrap",
 };
 
@@ -30,7 +28,7 @@ test("hosted crypto env accepts public recipient keys without requiring WIF when
   assert.equal(config.recoveryPublicJwk, null);
   assert.equal(
     config.authoritySignPublicKeyPem,
-    "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----",
+    authorityPem,
   );
 });
 
@@ -38,7 +36,7 @@ test("hosted crypto env accepts verify and recipient public keyrings", () => {
   const config = getHostedWebCryptoConfig(buildEnv({
     HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
       "projects/test/old-authority": {
-        publicKeyPem: "-----BEGIN PUBLIC KEY-----\\nold\\n-----END PUBLIC KEY-----",
+        publicKeyPem: oldPem,
         status: "verify_only",
       },
     }),
@@ -55,9 +53,30 @@ test("hosted crypto env accepts verify and recipient public keyrings", () => {
   assert.equal(config.cloudflareAutomationRecipientKeyId, "cf-key-v2");
   assert.equal(
     config.authorityVerifyKeyring["projects/test/old-authority"]?.publicKeyPem,
-    "-----BEGIN PUBLIC KEY-----\nold\n-----END PUBLIC KEY-----",
+    oldPem,
   );
   assert.equal(config.cloudflareAutomationPublicKeyring["cf-key-v1"]?.status, "disabled");
+});
+
+test.each([
+  ["TEE_RUNTIME", "tee-runtime-attested"], ["RECOVERY", "recovery-offline"],
+])("loads active and previous keys in the optional %s recipient ring", (prefix, recipient) => {
+  const kem = generateKeyPairSync("ml-kem-768");
+  for (const [active, standby] of [[kem.publicKey.export({ format: "jwk" }), PUBLIC_JWK],
+    [PUBLIC_JWK, kem.publicKey.export({ format: "jwk" })]]) {
+    const ringName = `HOSTED_CRYPTO_${prefix}_PUBLIC_KEYRING_JSON`;
+    const env = buildEnv({
+      [`HOSTED_CRYPTO_${prefix}_KEY_ID`]: "current",
+      [`HOSTED_CRYPTO_${prefix}_PUBLIC_JWK`]: JSON.stringify(active),
+      ...(prefix === "TEE_RUNTIME" ? { HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID: "policy" } : {}),
+      [ringName]: JSON.stringify({ previous: { publicJwk: standby, recipient, status: "disabled" } }),
+    });
+    const cfg = getHostedWebCryptoConfig(env);
+    expect(prefix === "TEE_RUNTIME" ? cfg.teeRuntimePublicJwk : cfg.recoveryPublicJwk).toEqual(active);
+    expect(() => getHostedWebCryptoConfig({ ...env, [ringName]: JSON.stringify({
+      previous: { publicJwk: { ...standby, priv: "" }, recipient, status: "disabled" },
+    }) })).toThrow(/unexpected field/);
+  }
 });
 
 test("hosted crypto env rejects private components in public recipient keys", () => {
@@ -69,7 +88,7 @@ test("hosted crypto env rejects private components in public recipient keys", ()
         d: "private-material",
       }),
     }),
-  ).toThrow(/must be a public P-256 EC JWK/u);
+  ).toThrow(/must not include private key material/u);
 
   expect(() =>
     getHostedWebCryptoConfig({
@@ -80,7 +99,7 @@ test("hosted crypto env rejects private components in public recipient keys", ()
         d: "private-material",
       }),
     }),
-  ).toThrow(/must be a public P-256 EC JWK/u);
+  ).toThrow(/must not include private key material/u);
 });
 
 test("hosted crypto env rejects partial optional recipient configuration", () => {

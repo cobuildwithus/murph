@@ -11,13 +11,11 @@ import {
   type AssistantResponseMedia,
 } from '@murphai/operator-config/assistant-cli-contracts'
 
-import type { ConversationRef } from '../src/assistant/conversation-ref.ts'
 import { ASSISTANT_CHANNEL_ADAPTERS } from '../src/assistant/channels/descriptors.ts'
 import { sendLinqMessage } from '../src/assistant/channels/runtime.ts'
 import {
   createAssistantBindingDelivery,
   createAssistantChannelAdapter,
-  inferBindingDeliveryForChannel,
   normalizeOptionalText,
   readDeliveredProviderMessageId,
   readDeliveredProviderThreadId,
@@ -25,7 +23,6 @@ import {
   resolveDeliveryCandidates,
   resolveRequiredDeliveryCandidate,
 } from '../src/assistant/channels/helpers.ts'
-import { inferAssistantBindingDelivery } from '../src/assistant/channels/registry.ts'
 import type {
   AssistantChannelActivityHandle,
   AssistantChannelDependencies,
@@ -92,190 +89,6 @@ describe('channel helper seams', () => {
       expect(error.code).toBe('ASSISTANT_CHANNEL_TARGET_REQUIRED')
       expect(error.message).toBe('target required')
     }
-  })
-
-  it('resolves explicit and inferred binding delivery through the gateway-owned channel helper', () => {
-    const conversation = createConversation({
-      directness: 'direct',
-      participantId: 'participant-1',
-      threadId: 'thread-1',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'telegram',
-        conversation,
-        deliveryKind: 'thread',
-        deliveryTarget: '  explicit-thread  ',
-      }),
-    ).toEqual({
-      kind: 'thread',
-      target: 'explicit-thread',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'telegram',
-        conversation,
-        deliveryKind: 'thread',
-        deliveryTarget: '   ',
-      }),
-    ).toEqual({
-      kind: 'thread',
-      target: 'thread-1',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'telegram',
-        conversation,
-        deliveryKind: 'participant',
-        deliveryTarget: '  explicit-participant  ',
-      }),
-    ).toEqual({
-      kind: 'participant',
-      target: 'explicit-participant',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'telegram',
-        conversation,
-      }),
-    ).toEqual({
-      kind: 'thread',
-      target: 'thread-1',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'telegram',
-        conversation: createConversation({
-          participantId: 'participant-2',
-          threadId: null,
-        }),
-      }),
-    ).toEqual({
-      kind: 'participant',
-      target: 'participant-2',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'linq',
-        conversation: createConversation({
-          participantId: 'participant-2',
-          threadId: null,
-        }),
-      }),
-    ).toBeNull()
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'linq',
-        conversation: createConversation({
-          participantId: 'participant-2',
-          threadId: null,
-        }),
-        deliveryKind: 'participant',
-      }),
-    ).toEqual({
-      kind: 'participant',
-      target: 'participant-2',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'custom-channel',
-        conversation: createConversation({
-          directness: 'group',
-          participantId: 'participant-3',
-          threadId: 'thread-3',
-        }),
-      }),
-    ).toEqual({
-      kind: 'thread',
-      target: 'thread-3',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'custom-channel',
-        conversation: createConversation({
-          directness: 'direct',
-          participantId: 'participant-4',
-          threadId: 'thread-4',
-        }),
-      }),
-    ).toEqual({
-      kind: 'participant',
-      target: 'participant-4',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'custom-channel',
-        conversation: createConversation({
-          directness: 'direct',
-          participantId: null,
-          threadId: 'thread-5',
-        }),
-      }),
-    ).toEqual({
-      kind: 'thread',
-      target: 'thread-5',
-    })
-
-    expect(
-      inferBindingDeliveryForChannel({
-        channel: 'custom-channel',
-        conversation: createConversation({
-          directness: 'direct',
-          participantId: null,
-          threadId: null,
-        }),
-      }),
-    ).toBeNull()
-  })
-
-  it('uses channel-specific inference rules and unknown-channel fallback delivery', () => {
-    const participantOnlyConversation = createConversation({
-      channel: 'telegram',
-      participantId: 'participant-9',
-      threadId: null,
-    })
-
-    expect(
-      inferAssistantBindingDelivery({
-        channel: 'telegram',
-        conversation: participantOnlyConversation,
-      }),
-    ).toEqual({
-      kind: 'participant',
-      target: 'participant-9',
-    })
-
-    expect(
-      inferAssistantBindingDelivery({
-        channel: 'linq',
-        conversation: participantOnlyConversation,
-      }),
-    ).toBeNull()
-
-    expect(
-      inferAssistantBindingDelivery({
-        channel: 'unknown-channel',
-        conversation: createConversation({
-          channel: null,
-          directness: 'group',
-          participantId: 'participant-10',
-          threadId: 'thread-10',
-        }),
-      }),
-    ).toEqual({
-      kind: 'thread',
-      target: 'thread-10',
-    })
   })
 
   it('normalizes optional text and delivered identifiers from adapter responses', () => {
@@ -1088,6 +901,229 @@ describe('channel helper seams', () => {
     expect(telegramFetch).toHaveBeenCalledTimes(1)
   })
 
+  it('replaces optimistic song text with subscription guidance when Telegram song generation returns MURPH_MUSIC_SUBSCRIPTION_REQUIRED', async () => {
+    const sendTelegram = vi.fn().mockResolvedValue({
+      providerMessageId: 'telegram-subscription-notice',
+      target: 'telegram-chat',
+    })
+    const telegramFetch = vi.fn<typeof fetch>(async () =>
+      Response.json(
+        {
+          detail: {
+            code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+            message: 'Song generation requires a subscription.',
+            status: 'subscription_required',
+          },
+        },
+        { status: 403 },
+      ),
+    )
+
+    const delivery = await ASSISTANT_CHANNEL_ADAPTERS.telegram.send(
+      {
+        actorId: null,
+        bindingDelivery: createAssistantBindingDelivery('thread', 'telegram-chat'),
+        explicitTarget: null,
+        idempotencyKey: 'telegram-song-subscription-required',
+        identityId: null,
+        media: [
+          createVoiceMemoMedia({
+            filename: 'requested-song.mp3',
+            transcript: null,
+            transport: {
+              generation: {
+                durationMs: 18_000,
+                forceInstrumental: false,
+                kind: 'elevenlabs_music',
+                modelId: assistantVoiceMemoMusicModelId,
+                outputFormat: assistantVoiceMemoMusicOutputFormat,
+                prompt: 'A warm original song.',
+              },
+              kind: 'telegram_generation',
+            },
+          }),
+        ],
+        message: 'Here is your custom song!',
+        replyToMessageId: null,
+      },
+      {
+        sendTelegram,
+        telegramVoiceMemoRuntime: {
+          env: {
+            ELEVENLABS_API_KEY: 'elevenlabs-key',
+            TELEGRAM_API_BASE_URL: 'https://telegram.test',
+            TELEGRAM_BOT_TOKEN: 'bot-token',
+          },
+          fetchImplementation: telegramFetch,
+        },
+      },
+    )
+
+    expect(sendTelegram).toHaveBeenCalledOnce()
+    expect(sendTelegram).toHaveBeenCalledWith({
+      idempotencyKey: 'telegram-song-subscription-required',
+      message: expect.stringContaining('https://www.withmurph.ai/settings#subscription'),
+      replyToMessageId: null,
+      target: 'telegram-chat',
+    })
+    expect(sendTelegram.mock.calls[0]?.[0]?.message).not.toContain('Here is your custom song!')
+    expect(delivery).toMatchObject({
+      providerMessageId: 'telegram-subscription-notice',
+      target: 'telegram-chat',
+      targetKind: 'thread',
+    })
+  })
+
+  it('uses group funding copy on Telegram group chats when song generation returns MURPH_MUSIC_SUBSCRIPTION_REQUIRED', async () => {
+    const sendTelegram = vi.fn().mockResolvedValue({
+      providerMessageId: 'telegram-group-subscription-notice',
+      target: 'telegram-group-chat',
+    })
+    const telegramFetch = vi.fn<typeof fetch>(async () =>
+      Response.json(
+        {
+          detail: {
+            code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+            message: 'Song generation requires a subscription.',
+            status: 'subscription_required',
+          },
+        },
+        { status: 403 },
+      ),
+    )
+
+    await ASSISTANT_CHANNEL_ADAPTERS.telegram.send(
+      {
+        actorId: null,
+        bindingDelivery: createAssistantBindingDelivery('thread', 'telegram-group-chat'),
+        explicitTarget: null,
+        idempotencyKey: 'telegram-group-song-sub-required',
+        identityId: null,
+        media: [
+          createVoiceMemoMedia({
+            filename: 'requested-song.mp3',
+            transcript: null,
+            transport: {
+              generation: {
+                durationMs: 18_000,
+                forceInstrumental: false,
+                kind: 'elevenlabs_music',
+                modelId: assistantVoiceMemoMusicModelId,
+                outputFormat: assistantVoiceMemoMusicOutputFormat,
+                prompt: 'A warm original song.',
+              },
+              kind: 'telegram_generation',
+            },
+          }),
+        ],
+        message: 'Here is your custom song!',
+        replyToMessageId: null,
+        threadIsDirect: false,
+      },
+      {
+        sendTelegram,
+        telegramVoiceMemoRuntime: {
+          env: {
+            ELEVENLABS_API_KEY: 'elevenlabs-key',
+            TELEGRAM_API_BASE_URL: 'https://telegram.test',
+            TELEGRAM_BOT_TOKEN: 'bot-token',
+          },
+          fetchImplementation: telegramFetch,
+        },
+      },
+    )
+
+    expect(sendTelegram).toHaveBeenCalledOnce()
+    expect(sendTelegram.mock.calls[0]?.[0]?.message).toContain('paid group funding')
+    expect(sendTelegram.mock.calls[0]?.[0]?.message).not.toContain('Starter text chat')
+  })
+
+  it.each([
+    [
+      '503 MURPH_MUSIC_ACCESS_UNAVAILABLE',
+      () =>
+        Response.json(
+          {
+            detail: {
+              code: 'MURPH_MUSIC_ACCESS_UNAVAILABLE',
+              message: 'Song generation access could not be confirmed.',
+              status: 'access_unavailable',
+            },
+          },
+          { status: 503 },
+        ),
+      true,
+    ],
+    [
+      '402 HOSTED_PLATFORM_AI_USAGE_DENIED',
+      () =>
+        Response.json(
+          {
+            error: {
+              code: 'HOSTED_PLATFORM_AI_USAGE_DENIED',
+              message: 'Platform AI usage is unavailable.',
+            },
+          },
+          { status: 402 },
+        ),
+      false,
+    ],
+  ] as const)(
+    'propagates %s without leaking optimistic Telegram song text',
+    async (_label, buildResponse, expectedRetryable) => {
+      const sendTelegram = vi.fn()
+      const telegramFetch = vi.fn<typeof fetch>(async () => buildResponse())
+
+      await expect(
+        ASSISTANT_CHANNEL_ADAPTERS.telegram.send(
+          {
+            actorId: null,
+            bindingDelivery: createAssistantBindingDelivery('thread', 'telegram-chat'),
+            explicitTarget: null,
+            idempotencyKey: 'telegram-song-access-error',
+            identityId: null,
+            media: [
+              createVoiceMemoMedia({
+                filename: 'requested-song.mp3',
+                transcript: null,
+                transport: {
+                  generation: {
+                    durationMs: 18_000,
+                    forceInstrumental: false,
+                    kind: 'elevenlabs_music',
+                    modelId: assistantVoiceMemoMusicModelId,
+                    outputFormat: assistantVoiceMemoMusicOutputFormat,
+                    prompt: 'A warm original song.',
+                  },
+                  kind: 'telegram_generation',
+                },
+              }),
+            ],
+            message: 'Here is your custom song!',
+            replyToMessageId: null,
+          },
+          {
+            sendTelegram,
+            telegramVoiceMemoRuntime: {
+              env: {
+                ELEVENLABS_API_KEY: 'elevenlabs-key',
+                TELEGRAM_API_BASE_URL: 'https://telegram.test',
+                TELEGRAM_BOT_TOKEN: 'bot-token',
+              },
+              fetchImplementation: telegramFetch,
+            },
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'ELEVENLABS_API_REQUEST_FAILED',
+        context: {
+          retryable: expectedRetryable,
+        },
+      })
+      expect(sendTelegram).not.toHaveBeenCalled()
+    },
+  )
+
   it('falls back to the voice transcript after Telegram accepts text but rejects audio', async () => {
     const sendTelegram = vi.fn()
       .mockResolvedValueOnce({
@@ -1865,6 +1901,20 @@ describe('channel helper seams', () => {
     })
   })
 
+  it('keeps native clinical voice and discards a transcript after an unconfirmed provider handoff', async () => {
+    const target = 'synthetic-direct'
+    const sendLinqVoiceMemo = vi.fn().mockRejectedValue(Object.assign(new VaultCliError(
+      'ASSISTANT_DELIVERY_CONFIRMATION_PENDING', 'Synthetic uncertain handoff.'), { deliveryMayHaveSucceeded: true }))
+    const sendLinq = vi.fn()
+    await expect(ASSISTANT_CHANNEL_ADAPTERS.linq.send({
+      actorId: null, bindingDelivery: createAssistantBindingDelivery('thread', target), explicitTarget: null,
+      idempotencyKey: 'clinical-change:v1:synthetic:detail:turn_' + 'a'.repeat(32), identityId: null,
+      media: [createVoiceMemoMedia({ transcript: 'Synthetic audio caption.' })], message: '', replyToMessageId: null,
+    }, { sendLinqVoiceMemo, sendLinq })).rejects.toMatchObject({ deliveryMayHaveSucceeded: true })
+    expect(sendLinqVoiceMemo).toHaveBeenCalledOnce()
+    expect(sendLinq).not.toHaveBeenCalled()
+  })
+
   it('marks Linq media-only voice memo transport failures as ambiguous delivery', async () => {
     const sendLinqVoiceMemo = vi.fn().mockRejectedValue(
       new VaultCliError(
@@ -1906,15 +1956,6 @@ describe('channel helper seams', () => {
     })
   })
 })
-
-function createConversation(
-  input: Partial<ConversationRef>,
-): ConversationRef {
-  return {
-    directness: 'direct',
-    ...input,
-  }
-}
 
 function createTypingHandle(): AssistantChannelActivityHandle {
   return {

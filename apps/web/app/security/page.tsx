@@ -536,6 +536,10 @@ function EncryptionSection() {
               the job, and discards the workspace. The crypto card below
               is for technical readers.
             </p>
+            <p className="mt-4 max-w-[44ch] text-[0.9375rem] leading-[1.65] text-pretty text-[#635a48] sm:text-[1rem]">
+              Cloudflare stores, resizes, and can read health post photos, run paintings, your medal photo, and the medal pictures made from it.
+              Murph checks that each viewer has permission to see the image before issuing a link that works for up to five minutes.
+            </p>
             <div className="mt-8 rounded-2xl border border-[#c4a882]/25 bg-[#fffcf6] p-5">
               <p className="font-mono text-[10px] font-medium tracking-[0.12em] text-[#5a6e32] uppercase">
                 For the technical reader

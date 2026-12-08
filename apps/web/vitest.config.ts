@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { defineProject } from "vitest/config";
 
-import { resolveMurphVitestConcurrency } from "../../config/vitest-parallelism.js";
+import { resolveMurphAppVitestMaxWorkers, resolveMurphVitestConcurrency } from "../../config/vitest-parallelism.js";
 import { murphVitestNoTimeouts } from "../../config/vitest-timeouts.js";
 import { murphVitestTempGlobalSetup } from "../../config/vitest-temp-lifecycle.js";
 
@@ -16,6 +16,7 @@ const appDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(appDir, "../..");
 
 export default defineProject({
+  root: repoRoot,
   resolve: {
     alias: [
       {
@@ -24,6 +25,10 @@ export default defineProject({
       },
       ...createVitestWorkspaceRuntimeAliases({
         ...resolveHostedWebWorkspaceSourceEntries(appDir),
+        // The clinical connector fixture runs the mailbox owner in this Vitest project.
+        "@murphai/assistant-engine": path.resolve(repoRoot, "packages/assistant-engine/src/index.ts"),
+        "@murphai/inbox-services": path.resolve(repoRoot, "packages/inbox-services/src/index.ts"),
+        "@murphai/recap-video": path.resolve(repoRoot, "packages/recap-video/src/index.ts"),
         "@murphai/vault-usecases": path.resolve(repoRoot, "packages/vault-usecases/package.json"),
       }),
     ],
@@ -34,7 +39,15 @@ export default defineProject({
     environment: "node",
     globalSetup: [murphVitestTempGlobalSetup],
     ...resolveMurphVitestConcurrency(),
-    include: ["apps/web/test/**/*.test.ts", "apps/web/test/**/*.test.tsx"],
+    maxWorkers: resolveMurphAppVitestMaxWorkers(),
+    include: [
+      "apps/web/test/**/*.test.ts",
+      "apps/web/test/**/*.test.tsx",
+      "apps/web/src/lib/health-wins/**/*.test.ts",
+      "apps/web/src/lib/health-time/**/*.test.ts",
+      "apps/web/src/lib/health-you/**/*.test.ts",
+      "apps/web/src/lib/health-profile/**/*.test.ts",
+    ],
     setupFiles: [path.join(appDir, "test", "setup-env.ts")],
   },
 });

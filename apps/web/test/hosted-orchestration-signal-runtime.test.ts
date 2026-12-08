@@ -39,6 +39,7 @@ const mocks = vi.hoisted(() => {
       },
       kind: "prisma",
     },
+    readGameChatAllowanceBorrowers: vi.fn(),
     readHostedMailboxItemCheckpointById: vi.fn(),
     resolveHostedRuntimeAiUsageGate: vi.fn(),
     signalWithStart: vi.fn(),
@@ -56,6 +57,7 @@ vi.mock("@/src/lib/hosted-onboarding/member-access", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/src/lib/hosted-onboarding/member-access")>();
   return {
     ...actual,
+    readGameChatAllowanceBorrowers: mocks.readGameChatAllowanceBorrowers,
     readActiveHostedMemberAccess: async (
       input: Parameters<typeof actual.readActiveHostedMemberAccess>[0],
     ) => await actual.readActiveHostedMemberAccessState(input) !== null,
@@ -81,6 +83,7 @@ vi.mock("@/src/lib/hosted-orchestration/runtime-usage-decision", () => ({
 }));
 
 import {
+  signalHostedAllowanceRuntimeRecheck,
   signalHostedBrowserVaultRefreshRuntime,
   signalHostedDeviceSyncMailboxRuntime,
   signalHostedMailboxAppendRuntime,
@@ -99,6 +102,7 @@ describe("hosted runtime Temporal signaling", () => {
     mocks.ensureHostedWorkspace.mockResolvedValue(buildHostedWorkspaceRecord());
     mocks.hostedMemberFindUnique.mockResolvedValue(buildActiveMemberRecord());
     mocks.hostedThreadContainerParticipantFindFirst.mockResolvedValue(null);
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue([]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
       status: "allowed",
     });
@@ -368,6 +372,84 @@ describe("hosted runtime Temporal signaling", () => {
       abortSignal,
       expect.any(Function),
     );
+  });
+
+  it("rechecks each room borrowing the member's allowance once, alongside the member", async () => {
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a", "room_borrow_b"]);
+    const abortSignal = new AbortController().signal;
+
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      abortSignal,
+      client: buildClient(),
+      userId: "member_123",
+    })).resolves.toEqual({
+      signalAccepted: true,
+      workflowId: "hosted-user-runtime:member_123",
+    });
+
+    expect(mocks.readGameChatAllowanceBorrowers).toHaveBeenCalledWith({
+      beneficiaryMemberId: "member_123",
+      prisma: mocks.prisma,
+    });
+    expect(signaledWorkflowIds().sort()).toEqual([
+      "hosted-user-runtime:member_123",
+      "hosted-user-runtime:room_borrow_a",
+      "hosted-user-runtime:room_borrow_b",
+    ]);
+    for (const [, options] of mocks.signalWithStart.mock.calls) {
+      expect(options.signalArgs).toEqual([{ kind: "runtime_recheck_requested" }]);
+    }
+    expect(mocks.withAbortSignal).toHaveBeenCalledTimes(3);
+    expect(mocks.ensureHostedWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("rechecks borrowing rooms without rereading their access, and still reports the member's own inactive access", async () => {
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a"]);
+    mocks.hostedMemberFindUnique.mockResolvedValue(null);
+
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      client: buildClient(),
+      userId: "member_123",
+    })).rejects.toMatchObject({ code: "HOSTED_RUNTIME_USER_INACTIVE" });
+
+    expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:room_borrow_a"]);
+    expect(mocks.hostedMemberFindUnique).toHaveBeenCalledOnce();
+  });
+
+  it("still signals every other room and the member when one borrowing room fails, then keeps that failure retryable", async () => {
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a", "room_borrow_b"]);
+    failSignalFor("hosted-user-runtime:room_borrow_a", new Error("Temporal unavailable"));
+
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      client: buildClient(),
+      userId: "member_123",
+    })).rejects.toThrow("Temporal unavailable");
+    expect(signaledWorkflowIds().sort()).toEqual([
+      "hosted-user-runtime:member_123",
+      "hosted-user-runtime:room_borrow_a",
+      "hosted-user-runtime:room_borrow_b",
+    ]);
+
+    mocks.signalWithStart.mockClear();
+    mocks.readGameChatAllowanceBorrowers.mockRejectedValueOnce(new Error("Database unavailable"));
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      client: buildClient(),
+      userId: "member_123",
+    })).rejects.toThrow("Database unavailable");
+    expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:member_123"]);
+  });
+
+  it("keeps a borrowing room's failure retryable when the credited member itself is inactive", async () => {
+    // Stripe completes an event on the member's inactive error, so the
+    // borrower's failure must be the one the caller sees.
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a"]);
+    mocks.hostedMemberFindUnique.mockResolvedValue(null);
+    failSignalFor("hosted-user-runtime:room_borrow_a", new Error("Temporal unavailable"));
+
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      client: buildClient(),
+      userId: "member_123",
+    })).rejects.toThrow("Temporal unavailable");
   });
 
   it("signals exact runtime owner releases without upserting workspace", async () => {
@@ -1048,6 +1130,16 @@ describe("hosted runtime Temporal signaling", () => {
   });
 });
 
+function failSignalFor(workflowId: string, error: Error) {
+  mocks.signalWithStart.mockImplementation(async (_type, options) => {
+    if (options.workflowId === workflowId) throw error;
+  });
+}
+
+function signaledWorkflowIds(): string[] {
+  return mocks.signalWithStart.mock.calls.map(([, options]) => options.workflowId);
+}
+
 function buildClient() {
   return {
     async withDeadline<R>(_deadline: number, operation: () => Promise<R>): Promise<R> {
@@ -1088,7 +1180,7 @@ function expectHostedRuntimeActiveAccessRead(
   expect(findUnique).toHaveBeenCalledWith({
     select: {
       accountGroupMemberships: hostedSponsorAccessMembershipSelect,
-
+      accountGroupsOwned: { select: { billingStatus: true, suspendedAt: true } },
       billingStatus: true,
       suspendedAt: true,
       threadContainer: {

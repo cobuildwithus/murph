@@ -1,6 +1,6 @@
 # Journal
 
-Last verified: 2026-10-19
+Last verified: 2026-11-17
 
 ## Product boundary
 
@@ -91,6 +91,8 @@ factor.
 Automatic capture always writes to the member's private Journal. An
 authenticated group can propose a clear fact about its sender after the member
 accepts one private global choice. Unclear facts get one private question. A
+private question that cannot reach the member within 24 hours, for example
+while their access is paused, is dropped instead of arriving late. A
 member can exclude one group or all groups. The group never receives private
 Journal data.
 
@@ -105,7 +107,9 @@ baseline/notice markers. No heads-up message is sent and no extra day is require
 Global/provider/category opt-outs and source mappings survive migration. Opt-outs remove matching
 upcoming context without disconnecting the account or deleting Journal history.
 
-One managed pass runs at 08:00 local time. It reads a fourteen-day calendar window,
+One managed pass runs at a stable per-vault minute from 08:00 through 08:29 local
+time. Active records reconcile to that slot; a consumed morning occurrence is
+not repeated when its slot changes later that day. It reads a fourteen-day calendar window,
 using exact UTC boundaries from the cron host, and reconciles known ongoing and
 future plans outside that discovery window by their source identities. It retains
 training, matches, races, sauna, recovery, long travel, flights, and outdoor plans,
@@ -133,7 +137,7 @@ logistics-only checks while preserving explicit requests and uncertain cases.
 Useful plans remain saved silently; there is at most one useful follow-up per
 event or trip and no default end-plus-one-hour question.
 
-The morning pass uses `gpt-6.1-sol` with low reasoning effort for contextual
+The morning pass uses `gpt-6.2-sol` with low reasoning effort for contextual
 reconciliation of existing reminders as well as connected plans. Cron admits it
 even when there is no connected-context ledger or connected account, because
 member-supplied facts can still require reminder repairs. The skill checks saved
@@ -169,8 +173,11 @@ The ledger's first body line contains only compact JSON controls; its source
 mappings follow under `## Sources` in the same document. History growth cannot
 exhaust the bounded control read. Compact legacy JSON remains readable and the
 normal capture pass separates legacy mappings without discarding them. A
-successful account disconnect updates this same ledger immediately using the
-returned exact account ID and the Knowledge writer's revision check.
+successful assistant-initiated disconnect updates this same ledger immediately
+using the returned exact account ID and the Knowledge writer's revision check.
+A removal from companion Settings revokes provider access. Saved plans for that
+account can still enter upcoming context until the next successful morning
+inventory reconciliation removes its ID from the ledger.
 
 The snapshot reader performs a bounded local read (128 KiB) and injects at most
 8 KiB of upcoming navigation and details. Projection work runs in the existing
@@ -221,7 +228,8 @@ main sleep. With an explicit main sleep, a short unlabeled session stays a nap.
 A long duplicate stays with main sleep instead of becoming a nap.
 
 Repeated activities of the same kind on one day become one display event. The
-event keeps all source sessions and shows their combined time. Journal hides static profile
+event keeps all source sessions and sums the known durations; a workout logged
+without a duration adds nothing, so `activityMinutes` stays a number. Journal hides static profile
 records and total-sleep metrics already represented by a sleep session. When
 two providers expose the same daily score, Journal uses the provider's product
 term, such as Oura Readiness or Whoop Recovery, without showing a duplicate.

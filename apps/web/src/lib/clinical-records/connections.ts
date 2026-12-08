@@ -1,5 +1,8 @@
 import "server-only";
 
+import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
+import type { HostedAppSession } from "../hosted-onboarding/app-session";
+import { classifyClinicalRun, lifecycleRunSelect } from "./run-lifecycle";
 import { CLEAR_CLINICAL_PERSISTENT_ACCESS } from "./persistent-access";
 
 import { Prisma } from "@prisma/client";
@@ -11,6 +14,7 @@ import { requireHostedAppSessionFromRequest } from "../hosted-onboarding/app-ses
 import { getPrisma } from "../prisma";
 import {
   CLINICAL_RECORD_CONNECTION_STATUSES,
+  CLINICAL_RECORD_OPEN_RUN_STATUSES,
   CLINICAL_RECORD_RUN_STATUSES,
   type ClinicalRecordConnectionContract,
 } from "./client-contracts";
@@ -40,14 +44,7 @@ export async function listClinicalRecordConnectionsForMember(
       retrievalGeneration: true,
       retrievalRuns: {
         orderBy: [{ generation: "desc" }],
-        select: {
-          completedAt: true,
-          id: true,
-          importedCount: true,
-          outcomeCountsJson: true,
-          reviewCount: true,
-          status: true,
-        },
+        select: lifecycleRunSelect,
         take: 1,
       },
       sourceSystem: true,
@@ -58,11 +55,9 @@ export async function listClinicalRecordConnectionsForMember(
   });
   return connections.map((connection) => {
     const latestRun = connection.retrievalRuns[0] ?? null;
+    const lifecycle = classifyClinicalRun(latestRun ?? undefined, new Date());
     return {
-      canImport: Boolean(
-        latestRun?.completedAt &&
-          (latestRun.status !== "needs_reauth" || latestRun.outcomeCountsJson !== null),
-      ),
+      canImport: lifecycle !== "awaiting_counts" && lifecycle !== "unknown",
       connectedAt: connection.connectedAt.toISOString(),
       connectionId: connection.id,
       displayName: connection.displayName,
@@ -73,16 +68,16 @@ export async function listClinicalRecordConnectionsForMember(
       latestRun: latestRun
         ? {
             completedAt: latestRun.completedAt?.toISOString() ?? null,
-            importedCount: latestRun.importedCount,
+            importedCount: outcomeCount(latestRun.outcomeCountsJson, "createdCount"),
             labResultCount: outcomeCount(latestRun.outcomeCountsJson, "labResultCount"),
             skippedExistingCount: outcomeCount(latestRun.outcomeCountsJson, "skippedExistingCount"),
-            reviewCount: latestRun.reviewCount,
+            reviewCount: outcomeCount(latestRun.outcomeCountsJson, "reviewDecisionCount"),
             runId: latestRun.id,
             status: requireKnownStatus(latestRun.status, CLINICAL_RECORD_RUN_STATUSES, "run"),
           }
         : null,
       providerDirectoryEntryId: connection.providerDirectoryEntryId,
-      sourceSystem: requireEpicSourceSystem(connection.sourceSystem),
+      sourceSystem: connection.sourceSystem,
       status: requireKnownStatus(
         connection.status,
         CLINICAL_RECORD_CONNECTION_STATUSES,
@@ -99,9 +94,16 @@ export async function disconnectClinicalRecordConnection(input: {
 }): Promise<{ connectionId: string; status: "disconnected" }> {
   assertHostedOnboardingMutationOrigin(input.request);
   const auth = await requireHostedAppSessionFromRequest(input.request);
+  return disconnectClinicalSource(auth, input);
+}
+
+export async function disconnectClinicalSource(auth: HostedAppSession | HostedNativeMemberAuth, input: {
+  connectionId: string; now?: Date;
+}) {
   const now = input.now ?? new Date();
   return getPrisma().$transaction(async (tx) => {
     await lockHostedMemberRow(tx, auth.member.id);
+    if ("credential" in auth) await assertHostedNativeMemberAuthCurrentTx(auth, tx);
     const connection = await tx.clinicalRecordConnection.findFirst({
       select: { providerDirectoryEntryId: true },
       where: { id: input.connectionId, memberId: auth.member.id },
@@ -134,7 +136,7 @@ export async function disconnectClinicalRecordConnection(input: {
         connectionId: input.connectionId,
         memberId: auth.member.id,
         OR: [
-          { completedAt: null, status: { in: ["queued", "retrieving", "importing"] } },
+          { completedAt: null, status: { in: [...CLINICAL_RECORD_OPEN_RUN_STATUSES] } },
           { status: "needs_reauth", outcomeCountsJson: { equals: Prisma.DbNull } },
         ],
       },
@@ -157,13 +159,6 @@ function requireKnownStatus<Status extends string>(
   const match = allowed.find((candidate) => candidate === value);
   if (!match) throw new TypeError(`Stored Clinical Records ${label} status is invalid.`);
   return match;
-}
-
-function requireEpicSourceSystem(value: string): "epic-fhir" {
-  if (value !== "epic-fhir") {
-    throw new TypeError("Stored Clinical Records source system is invalid.");
-  }
-  return value;
 }
 
 function connectionNotFoundError() {

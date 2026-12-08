@@ -23,7 +23,6 @@ import {
   pathSchema,
 } from './primitive-schemas.js'
 import {
-  assistantCodexModelProviderWireApiValues,
   assistantExecutionDriverValues,
   assistantResumeKindValues,
   buildCodexAssistantContinuityFingerprint,
@@ -245,18 +244,6 @@ export const assistantHeadersSchema = z.record(
   z.string(),
 )
 
-export const assistantCodexModelProviderConfigSchema = z
-  .object({
-    id: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]*$/u),
-    name: z.string().min(1),
-    baseUrl: z.string().url(),
-    envKey: z.string().min(1),
-    failureHint: z.string().min(1).optional(),
-    supportsWebSockets: z.boolean().optional(),
-    wireApi: z.enum(assistantCodexModelProviderWireApiValues),
-  })
-  .strict()
-
 const assistantOpenAiModelProviderSchema = z.string().min(1).refine(
   isCodexReservedModelProviderId,
   'Assistant models must use OpenAI.',
@@ -322,15 +309,6 @@ export const assistantProviderSessionOptionsSchema = z.object({
   resumeKind: z.enum(assistantResumeKindValues).nullable(),
   headers: assistantHeadersSchema.nullable().optional(),
 })
-
-export const assistantSessionSecretsSchema = z
-  .object({
-    schema: z.literal('murph.assistant-session-secrets.v1'),
-    sessionId: assistantSessionIdSchema,
-    updatedAt: isoTimestampSchema,
-    providerHeaders: assistantHeadersSchema.nullable().default(null),
-  })
-  .strict()
 
 export const assistantAliasStoreSchema = z
   .object({
@@ -605,7 +583,7 @@ export const assistantTranscriptEntrySchema = z.object({
   contentReceivedAt: isoTimestampSchema.optional(),
   // Stamped when message-content retention has cleared this entry's text. The
   // transcript is the only durable copy of an inbound message that never
-  // produced an inbox capture, so it carries the same 14-day deadline as the
+  // produced an inbox capture, so it carries the same 30-day deadline as the
   // capture ledger. Optional and additive: entries written before retention
   // existed stay valid, and its absence means the text is genuinely empty
   // rather than expired.
@@ -712,6 +690,32 @@ export const assistantInputCursorSchema = z
   })
   .strict()
 
+/**
+ * A recap video the outbox may attach to its message's first send: the identity
+ * Web accepted for the recap, and the one decision the sender persists before its
+ * first message request: the line with this prepared attachment, or the line
+ * alone. It names no file: the sender derives the host's own path from the
+ * identity, since the model's shell can edit an intent. Any other shape is
+ * dropped, so the message is sent as its text alone and an optional video never
+ * costs it.
+ * The identity fields are `recapVideoIdentitySchema`'s, restated here so this
+ * widely loaded module does not pull in the recap contracts.
+ */
+export const assistantOutboxRecapVideoSchema = z
+  .object({
+    generationId: z.string().min(1).max(128),
+    hash: z.string().regex(/^[a-f0-9]{64}$/u),
+    byteLength: z.number().int().positive().max(8_000_000),
+    form: z.enum(['attachment', 'line']).optional(),
+    attachmentId: z.string().min(1).max(256).optional(),
+  })
+  .strict()
+  .refine(
+    (video) => (video.form === 'attachment') === (video.attachmentId !== undefined),
+    'A recap video attachment names its prepared attachment, and only then.',
+  )
+export type AssistantOutboxRecapVideo = z.infer<typeof assistantOutboxRecapVideoSchema>
+
 export const assistantOutboxIntentSchema = z
   .object({
     schema: z.literal('murph.assistant-outbox-intent.v1'),
@@ -793,6 +797,7 @@ export const assistantOutboxIntentSchema = z
       .max(ASSISTANT_ANSWERED_MAILBOX_ITEM_ID_LIMIT)
       .default([]),
     preparedDispatchToken: z.string().min(1).nullable().default(null),
+    recapVideo: assistantOutboxRecapVideoSchema.optional().catch(undefined),
     lastError: assistantDeliveryErrorSchema.nullable(),
   })
   .strict()
@@ -1205,6 +1210,8 @@ export const assistantCronJobSchema = z
     schedule: assistantCronScheduleSchema,
     target: assistantCronTargetSchema,
     scheduledLog: assistantCronScheduledLogSchema.optional(),
+    clinicalChange: z.object({ runId: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/u),
+      receiptRef: z.string().regex(/^[a-f0-9]{64}$/u) }).strict().optional(),
     createdAt: isoTimestampSchema,
     updatedAt: isoTimestampSchema,
     state: assistantCronJobStateSchema,
@@ -1224,9 +1231,18 @@ function normalizeAssistantCronRunRecordInput(value: unknown): unknown {
     ? record.outcome.trim()
     : ''
   if (outcome.length > 0) {
+    const reason = normalizeAssistantCronRunReason(record.reason, outcome)
     return {
       ...record,
-      reason: normalizeAssistantCronRunReason(record.reason, outcome),
+      reason,
+      status: record.status === undefined
+        ? outcome === 'failed' ? 'failed'
+          : outcome === 'delivered' ? 'succeeded'
+          : outcome === 'no_op'
+            && reason !== 'background_maintenance_non_replayable_work'
+            && reason !== 'legacy_no_op' ? 'succeeded'
+          : 'skipped'
+        : record.status,
     }
   }
 
@@ -1520,9 +1536,6 @@ export type AssistantMessageReaction = z.infer<
 export type AssistantOutboxOperation = z.infer<
   typeof assistantOutboxOperationSchema
 >
-export type AssistantCodexModelProviderConfig = z.infer<
-  typeof assistantCodexModelProviderConfigSchema
->
 export type AssistantModelTarget = z.infer<typeof assistantModelTargetSchema>
 export type AssistantSessionResumeState = CodexResumeState
 type AssistantPersistedSessionRecord = z.infer<typeof assistantPersistedSessionSchema>
@@ -1622,7 +1635,6 @@ export type AssistantStatusOutboxSummary = z.infer<
   typeof assistantStatusOutboxSummarySchema
 >
 
-export type AssistantSessionSecrets = z.infer<typeof assistantSessionSecretsSchema>
 export type AssistantInputCursor = z.infer<typeof assistantInputCursorSchema>
 export type AssistantAutomationState = z.infer<
   typeof assistantAutomationStateSchema

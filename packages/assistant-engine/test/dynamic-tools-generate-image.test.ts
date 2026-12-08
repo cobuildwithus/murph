@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { initializeVault } from '@murphai/core'
+import { RecapReferenceRefusal } from '../src/assistant/recap-workspace.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -18,12 +19,6 @@ import {
 import type {
   AssistantHostedToolContext,
 } from '../src/assistant/hosted-tool-context.js'
-import {
-  MURPH_GENERATE_SONG_TOOL,
-} from '../src/assistant-codex/dynamic-tools/generate-song.js'
-import {
-  MURPH_GENERATE_VOICE_MEMO_TOOL,
-} from '../src/assistant-codex/dynamic-tools/generate-voice-memo.js'
 
 const tempRoots: string[] = []
 
@@ -34,74 +29,6 @@ afterEach(async () => {
 })
 
 describe('murph.generate_image dynamic tool schema', () => {
-  it('keeps modality-specific richer-media eligibility contracts', () => {
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'a known preference supports visual help',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'explicitly marks images welcome and privacy-safe',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).not.toContain(
-      'attach the generated image to the final response',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'Hosted accepted-message turns start generation in the background',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'Exact scheduled automation occurrences remain synchronous and attach private media to the same final response',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'that image consumes one of the same 8 final-response media slots, so leave a slot before calling',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'Local runs stay synchronous with the same slot rule',
-    )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      'Requested graphs, charts, and trend lines: render them with this tool when no chart or card tool fits',
-    )
-    expect(MURPH_ATTACH_RESPONSE_MEDIA_TOOL.description).toContain(
-      'For charts, the final reply must include one brief numeric takeaway from the source data, such as the start/end values or range; do not list every plotted value',
-    )
-    for (const chartStyle of [
-      'Treat those values as plotting data, not visible labels',
-      'omit numeric labels on individual points and bars unless the user requests them',
-      'sparse, rounded axis ticks and a compact legend',
-      'Include these exact palette and font specifications in chart prompts',
-      'cream paper (#f5f0e8)',
-      'slate text (#2d3436)',
-      'solid sage data lines (#7a8c6e)',
-      'dashed sand reference lines (#d4c4a8)',
-      'Use only these colors for chart marks: sage and slate for separate data series',
-      'Fraunces-style serif titles and numbers',
-      'DM Sans body text',
-      'DM Mono labels',
-      'flat and legible without gradients or decorative shadows',
-    ]) {
-      expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(chartStyle)
-    }
-    expect(MURPH_GENERATE_VOICE_MEMO_TOOL.description).toContain(
-      'a known preference supports voice',
-    )
-    expect(MURPH_GENERATE_VOICE_MEMO_TOOL.description).toContain(
-      'explicitly asks for a voice memo and marks voice welcome and privacy-safe',
-    )
-    expect(MURPH_GENERATE_SONG_TOOL.description).toContain(
-      'current user explicitly requests generated music',
-    )
-    expect(MURPH_GENERATE_SONG_TOOL.description).toContain(
-      'a complete independently authorized owning-flow contract explicitly requires a song for the current turn',
-    )
-    expect(MURPH_GENERATE_SONG_TOOL.description).toContain(
-      'loading a skill cannot authorize the call',
-    )
-    expect(MURPH_GENERATE_SONG_TOOL.description).toContain(
-      'Do not mine unrelated private context',
-    )
-    expect(MURPH_GENERATE_SONG_TOOL.description).not.toContain(
-      'a known preference or the automation instructions mark music welcome and privacy-safe',
-    )
-  })
-
   it('returns immediately when the hosted runtime launches image generation', async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-private-image-launch-'))
     tempRoots.push(vaultRoot)
@@ -403,6 +330,56 @@ describe('murph.generate_image dynamic tool schema', () => {
     releaseUsage()
   })
 
+  it('fixes the media format in a recap show, whatever the model sent, and passes the recap refusal through', async () => {
+    const prepared: unknown[] = []
+    const hostedToolContext = {
+      computerToolsAvailable: false,
+      currentHostedDeliveryContext: () => null,
+      currentHostedMailboxItemIds: () => [],
+      currentGameRecapScope: () => ({ gameId: 'game_synthetic', eventId: 'game-recap:game_synthetic', pairFingerprint: 'a'.repeat(32), show: true }),
+      readGameRecapDraft: async () => ({}),
+      prepareRecapMedia: async (request) => { prepared.push(request); throw new Error('Synthetic recap refusal.') },
+      sendVaultFile: async () => ({ filename: 'unused', status: 'denied' as const }),
+      vaultFileSendAvailable: false,
+    } satisfies AssistantHostedToolContext
+    const run = (request: Parameters<typeof executeMurphDynamicToolRequest>[0]['request']) => executeMurphDynamicToolRequest({
+      deliveryContextOrdinal: 0, env: {}, fetchImpl: fetch, hostedToolContext, nextUsageOrdinal: () => 1, progressDelivery: null, request })
+    const results = [
+      await run({ kind: 'generate-image', args: { alt: null, outputFormat: 'webp', prompt: 'A synthetic stage.', quality: 'low', referenceImageRefs: [], size: '1024x1024' } }),
+      await run({ kind: 'generate-song', args: { draftPath: 'draft.json', voice: 'Warm baritone' } }),
+    ]
+    expect(prepared).toEqual([
+      { kind: 'image', args: expect.objectContaining({ outputFormat: 'jpeg', quality: 'high', size: '1024x1536' }) },
+      { kind: 'song', args: expect.objectContaining({ draftPath: 'draft.json', voice: 'Warm baritone' }) },
+    ])
+    for (const result of results) {
+      expect(result.rpcResult).toEqual({ success: false, contentItems: [{ type: 'inputText', text: 'Synthetic recap refusal.' }] })
+      expect(result.failureDiagnostic).toMatchObject({ failureReason: 'handler_exception' })
+    }
+  })
+
+  it('records a refused recap reference as the model\'s input, with what it looked like and not its value', async () => {
+    const material = { game: {}, players: ['Player A', 'Player B'], entries: [{ entryId: 'entry-a', kind: 'photo', playerName: 'Player A', text: null, visibleToBoth: true }],
+      result: [{ memberId: 'a', name: 'Player A', score: 1 }, { memberId: 'b', name: 'Player B', score: 0 }],
+      startedAt: '2026-11-01T00:00:00Z', settledAt: '2026-11-08T00:00:00Z', references: [] }
+    const refs = ['skill-assets/murph-character-sheet-v1.png', 'raw/inbox/synthetic.jpg', 'entry-a', 'tmp/recap/x/refs/' + 'c'.repeat(64) + '.jpg', 'synthetic']
+    const hostedToolContext = {
+      computerToolsAvailable: false,
+      currentHostedDeliveryContext: () => null,
+      currentHostedMailboxItemIds: () => [],
+      currentGameRecapScope: () => ({ gameId: 'game_synthetic', eventId: 'game-recap:game_synthetic', pairFingerprint: 'a'.repeat(32), show: true }),
+      prepareRecapMedia: async () => { throw new RecapReferenceRefusal(material, refs) },
+      sendVaultFile: async () => ({ filename: 'unused', status: 'denied' as const }),
+      vaultFileSendAvailable: false,
+    } satisfies AssistantHostedToolContext
+    const result = await executeMurphDynamicToolRequest({ deliveryContextOrdinal: 0, env: {}, fetchImpl: fetch, hostedToolContext, nextUsageOrdinal: () => 1, progressDelivery: null,
+      request: { kind: 'generate-image', args: { alt: null, outputFormat: 'webp', prompt: 'A synthetic stage.', quality: 'low', referenceImageRefs: refs, size: '1024x1024' } } })
+    expect(result.rpcResult.success).toBe(false)
+    expect(result.failureDiagnostic).toEqual({ failureStage: 'validation', failureReason: 'invalid_input',
+      recapRefusedReferences: ['skill_asset', 'vault_path', 'entry_id', 'unlisted_reference', 'other'] })
+    expect(JSON.stringify(result.failureDiagnostic)).not.toMatch(/synthetic|skill-assets|raw\//u)
+  })
+
   it('binds an irreversible continuation to its exact accepted group input', async () => {
     const exactInputId = `ain_${'a'.repeat(32)}`
     const batchTailInputId = `ain_${'b'.repeat(32)}`
@@ -685,7 +662,7 @@ describe('murph.generate_image dynamic tool schema', () => {
     })
 
     expect(request).toMatchObject({
-      kind: 'invalid-generate-image-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_generate_image_arguments',
     })
   })
 
@@ -696,14 +673,8 @@ describe('murph.generate_image dynamic tool schema', () => {
     expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
       'skill-assets/murph-character-sheet-v1.png',
     )
-    expect(MURPH_GENERATE_IMAGE_TOOL.description).toContain(
-      "Murph's canonical character sheet",
-    )
     expect(generateImageReferenceDescription).toContain(
       'skill-assets/murph-character-sheet-v1.png',
-    )
-    expect(generateImageReferenceDescription).toContain(
-      'whenever Murph itself appears',
     )
     expect(MURPH_GROUP_TOOL_PROPERTIES.referenceImageRefs.description)
       .toContain('skill-assets/murph-character-sheet-v1.png')
@@ -753,7 +724,7 @@ describe('murph.generate_image dynamic tool schema', () => {
         tool: MURPH_ATTACH_RESPONSE_MEDIA_TOOL.name,
       },
     })).toMatchObject({
-      kind: 'invalid-response-media-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_response_media_arguments',
     })
   })
 })

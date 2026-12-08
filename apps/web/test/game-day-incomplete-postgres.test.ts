@@ -69,7 +69,61 @@ describe.skipIf(!enabled)("self-reported game days against PostgreSQL", () => {
     expect((await readGame(f.gameId, f.a))?.players.find((p) => p.isMe)?.score).toBe(1);
   });
 
-  it("refuses future, pre-game, unbound, outsider and settled mutations", async () => {
+  it("counts a missed day as one post in the speaker's own words, once, and lets them take it back", async () => {
+    const f = await setup(), db = getPrisma();
+    await f.post(f.b);
+    const words = "Read chapter nine on the train";
+    const count = (date = f.yesterday, actor = f.a, chat = f.room, extra = {}) => f.correct(false, date, actor, chat, { credit: true, text: `  ${words} `, ...extra });
+    // Until they say what the post should read, the day is countable but nothing is written.
+    expect(await count(f.yesterday, f.a, f.room, { text: undefined })).toMatchObject({ ok: true, dayOutcome: { status: "words_needed" } });
+    expect(await db.gameEntry.count({ where: { gameId: f.gameId, memberId: f.a } })).toBe(0);
+    const results = await Promise.all([count(), count()]);
+    expect(results.map((r) => r.ok && r.dayOutcome?.status).sort()).toEqual(["already_complete", "credited"]);
+    const entries = await db.gameEntry.findMany({ where: { gameId: f.gameId, memberId: f.a } });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ dayIndex: 0, attempt: 1, kind: "words", incomplete: null, withdrawnAt: null, mediaKeys: [] });
+    expect(await db.gameEvent.findMany({ where: { gameId: f.gameId, type: "day_credited" }, select: { actor: true, payload: true } })).toEqual([{ actor: f.a, payload: { v: 1, dayIndex: 0, entryId: entries[0].id } }]);
+    expect(await db.gameEvent.count({ where: { gameId: f.gameId, actor: f.a, type: "posted" } })).toBe(0);
+    const mine = await readGame(f.gameId, f.a), partner = await readGame(f.gameId, f.b);
+    expect(mine?.days[0].mine).toMatchObject({ entryId: entries[0].id, kind: "words", text: words });
+    expect(partner?.days[0].others[0].entry).toMatchObject({ entryId: entries[0].id, kind: "words", text: words });
+    expect(mine?.players.find((p) => p.isMe)).toMatchObject({ score: 1 });
+    // It is their post now: the same two corrections take it back and return it without a second post.
+    expect(await f.correct()).toMatchObject({ ok: true, dayOutcome: { status: "marked_incomplete" } });
+    expect(await count()).toMatchObject({ ok: true, dayOutcome: { status: "restored" } });
+    expect(await db.gameEntry.count({ where: { gameId: f.gameId, memberId: f.a } })).toBe(1);
+  });
+
+  it("counts today as the same words post the app takes", async () => {
+    const f = await setup(), db = getPrisma();
+    const count = (extra = {}) => f.correct(false, f.today, f.a, f.room, { credit: true, text: "Read a chapter before bed", ...extra });
+    expect(await count({ text: undefined })).toMatchObject({ ok: true, dayOutcome: { status: "words_needed" } });
+    expect(await db.gameEntry.count({ where: { gameId: f.gameId, memberId: f.a } })).toBe(0);
+    expect(await count()).toMatchObject({ ok: true, dayOutcome: { status: "credited" } });
+    const [entry] = await db.gameEntry.findMany({ where: { gameId: f.gameId, memberId: f.a } });
+    expect(entry).toMatchObject({ dayIndex: 1, attempt: 1, kind: "words", incomplete: null, withdrawnAt: null });
+    expect((await readGame(f.gameId, f.a))?.days[1].mine).toMatchObject({ entryId: entry.id, kind: "words", text: "Read a chapter before bed" });
+    expect(await count()).toMatchObject({ ok: true, dayOutcome: { status: "already_complete" } });
+  });
+
+  it("never counts another player's day or a day outside the game's own chat", async () => {
+    const f = await setup(), db = getPrisma();
+    const count = (date = f.yesterday, actor = f.a, chat = f.room, extra = {}) => f.correct(false, date, actor, chat, { credit: true, text: "Read a chapter", ...extra });
+    // The words follow the same rules as any written check-in: one short line, and nothing the game refuses.
+    for (const text of ["two\nlines", "x".repeat(141), "   "]) expect(await count(f.yesterday, f.a, f.room, { text })).toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
+    expect(await count(f.yesterday, f.a, f.room, { text: "Read a chapter, go die" })).toMatchObject({ ok: false, error: { code: "CONTENT_NOT_ALLOWED" } });
+    expect((await count(f.yesterday, f.a, f.room, { memberId: f.b })).ok).toBe(false);
+    expect(await count(f.yesterday, f.a, f.b)).toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
+    expect(await runGameCommand({ actorMemberId: f.a, command: { type: "setDayCompletion", gameId: f.gameId, date: f.yesterday, incomplete: false, credit: true } })).toMatchObject({ ok: false });
+    expect((await f.correct(true, f.yesterday, f.a, f.room, { credit: true })).ok).toBe(false);
+    expect((await f.correct(false, f.yesterday, f.a, f.room, { text: "Read a chapter" })).ok).toBe(false);
+    expect(await db.gameEntry.count({ where: { gameId: f.gameId } })).toBe(0);
+    // The end of the game does not close it at once: game-settled-correction-postgres covers the 7 days after.
+    await devSettleNow(f.gameId, f.a);
+    expect(await count()).toMatchObject({ ok: true, dayOutcome: { status: "credited" } });
+  });
+
+  it("refuses future, pre-game, unbound and outsider mutations, and a game that ended more than 7 days ago", async () => {
     const f = await setup();
     await f.post();
     for (const date of [addDays(f.today, 1), addDays(f.yesterday, -1)]) expect(await f.correct(true, date)).toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
@@ -77,6 +131,7 @@ describe.skipIf(!enabled)("self-reported game days against PostgreSQL", () => {
     expect(await f.correct(true, f.yesterday, f.room)).toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
     expect(await runGameCommand({ actorMemberId: f.a, command: { type: "setDayCompletion", gameId: f.gameId, date: f.yesterday, incomplete: true } })).toMatchObject({ ok: false });
     await devSettleNow(f.gameId, f.a);
+    await getPrisma().game.update({ where: { id: f.gameId }, data: { settledAt: new Date(Date.now() - 8 * 86_400_000) } });
     expect(await f.correct()).toMatchObject({ ok: false, error: { code: "GAME_NOT_LIVE" } });
     expect(await f.correct(false)).toMatchObject({ ok: false, error: { code: "GAME_NOT_LIVE" } });
   });

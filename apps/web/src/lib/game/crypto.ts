@@ -5,6 +5,7 @@ import {
   openHostedUserSecureBoxStrings,
   sealHostedUserSecureBoxBytes,
   sealHostedUserSecureBoxString,
+  sealHostedUserSecureBoxStrings,
 } from "../hosted-crypto/secure-box";
 
 /**
@@ -32,14 +33,31 @@ export async function sealGameText(target: GameSealTarget, value: string | null 
   return sealHostedUserSecureBoxString({ aad: aad(target), lane: LANE, scope: SCOPE, userId: target.memberId, value });
 }
 
+/** Seal the present fields with one owner root and keep absent fields in position. */
+export async function sealGameTexts(memberId: string, fields: readonly (Omit<GameSealTarget, "memberId"> & { value: string | null | undefined })[]) {
+  const values = await sealHostedUserSecureBoxStrings({ lane: LANE, userId: memberId,
+    entries: fields.flatMap(field => field.value == null ? [] : [{ aad: aad({ ...field, memberId }), scope: SCOPE, value: field.value }]),
+  });
+  let index = 0;
+  return fields.map(field => field.value == null ? null : values[index++]);
+}
+
+/** `return-null` reads an unreadable stored value as null; a key or provider failure still fails the batch. */
 export async function openGameTexts(
   entries: ReadonlyArray<GameSealTarget & { value: string | null | undefined }>,
+  signal?: AbortSignal,
+  invalidValue?: "return-null",
 ): Promise<Array<string | null>> {
+  signal?.throwIfAborted();
   if (entries.length === 0) return [];
-  return openHostedUserSecureBoxStrings({
+  const values = await openHostedUserSecureBoxStrings({
     entries: entries.map((entry) => ({ aad: aad(entry), scope: SCOPE, userId: entry.memberId, value: entry.value })),
     lane: LANE,
+    signal,
+    invalidValue,
   });
+  signal?.throwIfAborted();
+  return values;
 }
 
 /** A photo is sealed under its uploader's key and bound to its own content key. */

@@ -1,5 +1,5 @@
 import { constants as fsConstants } from 'node:fs'
-import { access, writeFile } from 'node:fs/promises'
+import { access, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -30,12 +30,10 @@ export interface CodexAppServerPreparedImageInput {
 }
 
 const CODEX_ORIGINAL_IMAGE_DETAIL_MODELS = new Set<string>([
-  'gpt-5.6-luna',
   'gpt-6.1-terra',
-  'gpt-6.1-sol',
-  'gpt-6-sol',
+  'gpt-6.2-sol',
   'gpt-6-luna',
-  'gpt-6-astra',
+  'gpt-6.2-astra',
 ])
 const CODEX_ORIGINAL_IMAGE_DETAIL_PROVIDER_IDS = new Set<string>([
   HOSTED_CHATGPT_OPENAI_CODEX_MODEL_PROVIDER_ID,
@@ -53,7 +51,14 @@ export function extractCodexAppServerUserMessageImages(
   return images.length > 0 ? images : undefined
 }
 
+const GROUP_SINGLE_IMAGE_MAX_EDGE = 1024
+const GROUP_GALLERY_IMAGE_MAX_EDGE = 768
+const GROUP_IMAGE_DOWNSCALE_BYTE_THRESHOLD = 250_000
+const GROUP_IMAGE_JPEG_QUALITY = 82
+const GROUP_IMAGE_MAX_INPUT_PIXELS = 100_000_000
+
 export function normalizeCodexAppServerImageDetails(input: {
+  groupConversation?: boolean | null
   images?: readonly CodexAppServerImageInput[] | null
   model?: string | null
   modelProvider?: string | null
@@ -65,6 +70,7 @@ export function normalizeCodexAppServerImageDetails(input: {
   }
 
   const originalDetailSupported =
+    input.groupConversation !== true &&
     input.turnKind === 'initial' &&
     images.length === 1 &&
     CODEX_ORIGINAL_IMAGE_DETAIL_MODELS.has(
@@ -82,16 +88,23 @@ export function normalizeCodexAppServerImageDetails(input: {
 }
 
 export async function materializeCodexImages(input: {
+  groupConversation?: boolean | null
   images?: readonly CodexAppServerImageInput[] | null
   tempRoot: string
 }): Promise<CodexAppServerPreparedImageInput[]> {
   const imageInputs = input.images ?? []
   const preparedImages: CodexAppServerPreparedImageInput[] = []
+  const groupMaxEdge = input.groupConversation === true
+    ? imageInputs.length > 1
+      ? GROUP_GALLERY_IMAGE_MAX_EDGE
+      : GROUP_SINGLE_IMAGE_MAX_EDGE
+    : null
 
   for (const [index, image] of imageInputs.entries()) {
     preparedImages.push({
       ...(image.detail ? { detail: image.detail } : {}),
       path: await materializeCodexImagePath({
+        groupMaxEdge,
         image,
         index,
         tempRoot: input.tempRoot,
@@ -185,6 +198,7 @@ function decodeCodexDataUrlToBytes(dataUrl: string): Uint8Array {
 }
 
 async function materializeCodexImagePath(input: {
+  groupMaxEdge: number | null
   image: CodexAppServerImageInput
   index: number
   tempRoot: string
@@ -192,7 +206,25 @@ async function materializeCodexImagePath(input: {
   const inferredMimeType = normalizeNullableString(input.image.mimeType)
   const normalizedPath = normalizeNullableString(input.image.path)
   if (normalizedPath) {
-    return resolveReadableCodexImagePath(normalizedPath)
+    const resolvedPath = await resolveReadableCodexImagePath(normalizedPath)
+    if (input.groupMaxEdge !== null) {
+      const sourceBytes = await readFile(resolvedPath).catch(() => null)
+      if (sourceBytes) {
+        const downscaled = await maybeDownscaleGroupCodexImageBytes({
+          bytes: sourceBytes,
+          maxEdge: input.groupMaxEdge,
+        })
+        if (downscaled) {
+          return writeCodexImageBytes({
+            bytes: downscaled,
+            index: input.index,
+            mimeType: 'image/jpeg',
+            tempRoot: input.tempRoot,
+          })
+        }
+      }
+    }
+    return resolvedPath
   }
 
   const bytes = input.image.bytes
@@ -203,12 +235,54 @@ async function materializeCodexImagePath(input: {
     )
   }
 
+  const rawBuffer = Buffer.from(bytes)
+  const downscaled = input.groupMaxEdge !== null
+    ? await maybeDownscaleGroupCodexImageBytes({
+        bytes: rawBuffer,
+        maxEdge: input.groupMaxEdge,
+      })
+    : null
   return writeCodexImageBytes({
-    bytes: Buffer.from(bytes),
+    bytes: downscaled ?? rawBuffer,
     index: input.index,
-    mimeType: inferredMimeType,
+    mimeType: downscaled ? 'image/jpeg' : inferredMimeType,
     tempRoot: input.tempRoot,
   })
+}
+
+async function maybeDownscaleGroupCodexImageBytes(input: {
+  bytes: Buffer
+  maxEdge: number
+}): Promise<Buffer | null> {
+  try {
+    const { default: sharp } = await import('sharp')
+    const pipeline = sharp(input.bytes, {
+      limitInputPixels: GROUP_IMAGE_MAX_INPUT_PIXELS,
+    })
+    const metadata = await pipeline.metadata()
+    const width = metadata.width ?? 0
+    const height = metadata.height ?? 0
+    const exceedsDimensions = width > input.maxEdge || height > input.maxEdge
+    const exceedsBytes = input.bytes.byteLength > GROUP_IMAGE_DOWNSCALE_BYTE_THRESHOLD
+    if (!exceedsDimensions && !exceedsBytes) {
+      return null
+    }
+    return await sharp(input.bytes, {
+      limitInputPixels: GROUP_IMAGE_MAX_INPUT_PIXELS,
+    })
+      .rotate()
+      .resize({
+        fit: 'inside',
+        height: input.maxEdge,
+        width: input.maxEdge,
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality: GROUP_IMAGE_JPEG_QUALITY })
+      .toBuffer()
+  } catch {
+    // Fail open to the original image bytes on unsupported formats or synthetic test buffers.
+    return null
+  }
 }
 
 async function writeCodexImageBytes(input: {

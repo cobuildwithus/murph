@@ -1,4 +1,5 @@
 import { type HostedBillingStatus, Prisma, type PrismaClient } from "@prisma/client";
+import { revokeCustomConnectionsBestEffort } from "../custom-connections/service";
 
 import { sanitizeHostedRuntimeErrorCode } from "@murphai/device-syncd/hosted-runtime";
 import { isDeviceSyncError } from "@murphai/device-syncd/errors";
@@ -13,7 +14,7 @@ import { createHostedDeviceSyncRegistry } from "../device-sync/providers";
 import { ComputerUseService } from "../computer-use/service";
 import { PrismaComputerUseStore } from "../computer-use/store";
 import {
-  ComposioConnectedAppsRequestError,
+  isNonBlockingComposioRevokeError,
   createComposioConnectedAppsClient,
   type ComposioConnectedAccount,
 } from "../connected-apps/composio";
@@ -103,6 +104,9 @@ import {
   type PreparedHostedAccountDeletionCleanup,
 } from "./account-deletion-cleanup";
 import { sha256Hex } from "../primitives";
+import { deleteHealthAttachmentsForAccount } from "../health-wins/media";
+import { deleteProgressPicsForAccount } from "../game/progress/pics";
+import { deleteProgressSharesForAccount, deleteSharePhotosForAccount } from "../game/progress/share-cleanup";
 import { applyGameAccountDeletionTx, prepareGameAccountDeletion } from "../game/account-deletion";
 
 export type {
@@ -137,10 +141,126 @@ export interface HostedAccountDataStoreCoverageEntry {
 
 export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
   {
+    slug: "prisma.health_activity",
+    label: "Recorded health activities",
+    deletion: "live-delete",
+    note: "Deleting the member cascades their sealed activity summaries. Approved Settings exports include their retained summaries, including after health consent withdrawal.",
+  },
+  {
+    slug: "prisma.health_post",
+    label: "Health feed posts",
+    deletion: "live-delete",
+    note: "Deleting the author cascades their posts, including sealed captions, frozen cards and any legacy inline paintings. Payoff cards include both players’ profile names, scores and stake. Deleting the game preserves the post’s game scope and restricts access to its author.",
+  },
+  {
+    slug: "prisma.health_post_comment",
+    label: "Health feed comments",
+    deletion: "live-delete",
+    note: "Deleting the author or the parent post cascades the comment and its replay tombstone. Deleting a private reply’s recipient also cascades the reply.",
+  },
+  {
+    slug: "prisma.health_profile_pin", label: "Health profile pins", deletion: "live-delete",
+    note: "Settings exports frozen milestones and live selectors. Deleting the owner cascades every pin.",
+  },
+  {
+    slug: "prisma.health_working_on", label: "Working on selections", deletion: "live-delete",
+    note: "Settings exports ordered factors and start dates. Deleting the owner removes their selections and attached cheers.",
+  },
+  {
+    slug: "prisma.health_working_on_cheer", label: "Working on cheers", deletion: "live-delete",
+    note: "Settings exports outgoing cheers. Removing the selection or deleting either member removes its cheer.",
+  },
+  {
+    slug: "prisma.health_post_cheer",
+    label: "Health feed cheers",
+    deletion: "live-delete",
+    note: "Deleting the cheering member or the parent post cascades the cheer.",
+  },
+  {
+    slug: "prisma.health_feed_hide",
+    label: "Health feed hides",
+    deletion: "live-delete",
+    note: "A hide cascades when either member leaves.",
+  },
+  {
+    slug: "prisma.health_time_entry", label: "Time earned", deletion: "live-delete",
+    note: "Settings exports occurrences and week seals in admission order and omits derived pricing pins. Account deletion cascades all three kinds.",
+  },
+  {
+    slug: "prisma.health_commitment", label: "Health weekly goals", deletion: "live-delete",
+    note: "Settings exports each goal, its start and end dates and the days marked done. Deleting the member cascades them.",
+  },
+  {
+    slug: "prisma.health_commitment_day", label: "Health weekly goal days", deletion: "live-delete",
+    note: "Exported with its goal. Deleting the goal or the member cascades the dates.",
+  },
+  {
+    slug: "prisma.health_idea_snooze", label: "Health ideas put off", deletion: "live-delete",
+    note: "Settings exports which ideas are hidden and until when. Deleting the member cascades them.",
+  },
+  {
+    slug: "prisma.health_commitment_reminder", label: "Weekly goal texts", deletion: "live-delete",
+    note: "Settings exports whether texts are on. Deleting the member cascades the schedule.",
+  },
+  {
+    slug: "prisma.health_age_notice", label: "Age readiness text", deletion: "live-delete",
+    note: "Deleting the member cascades the one-time notification schedule. It contains no estimate.",
+  },
+  {
+    slug: "prisma.health_you_cache",
+    label: "Private You view cache",
+    deletion: "live-delete",
+    note: "Deleting the member cascades their sealed derived views. Canonical measurements remain in the vault export.",
+  },
+  {
+    slug: "prisma.health_age_week", label: "Weekly age history", deletion: "live-delete",
+    note: "Deleting the member cascades the sealed age Murph showed each week. Canonical measurements remain in the vault export.",
+  },
+  {
+    slug: "prisma.health_notification_read", label: "Health notifications read through", deletion: "live-delete",
+    note: "Settings exports the read timestamp. Deleting the member cascades the timestamp.",
+  },
+  {
+    slug: "prisma.health_win_set",
+    label: "Health win suggestions",
+    deletion: "live-delete",
+    note: "Deleting the member cascades their daily sealed candidate sets.",
+  },
+  {
+    slug: "prisma.health_win_nudge",
+    label: "Health win text history",
+    deletion: "live-delete",
+    note: "Deleting the member cascades the opaque achievement digests and scheduling metadata. Settings exports omit this operational state.",
+  },
+  {
+    slug: "prisma.health_post_attachment",
+    label: "Health post photos and run paintings",
+    deletion: "live-delete",
+    note: "After account suspension, purges photos and paintings from private Cloudflare Images and legacy photos from Progress storage. Each attachment keeps its locators until cleanup succeeds, before member rows or keys are removed.",
+  },
+  {
+    slug: "prisma.game_progress_share",
+    label: "Private Progress share pictures",
+    deletion: "live-delete",
+    note: "After suspension, retires share rows and purges generated pictures from private Cloudflare Images and legacy Progress storage before member rows cascade. Failed cleanup retains identities and blocks deletion. The approved account export includes share attempt metadata and ready JPEGs and omits storage keys and private prompts.",
+  },
+  {
+    slug: "prisma.game_progress_share_photo",
+    label: "Private medal photo copies",
+    deletion: "live-delete",
+    note: "After suspension, retires every medal photo and purges private Cloudflare Images and legacy Progress storage before member rows cascade. Failed cleanup keeps the row and blocks deletion. The approved account export includes the current copy's JPEG and omits storage keys.",
+  },
+  {
     slug: "prisma.hosted_member",
     label: "Prisma hosted member record",
     deletion: "live-delete",
     note: "Deletes the member row after child stores are explicitly deleted; Prisma cascade remains a safety net.",
+  },
+  {
+    slug: "prisma.hosted_account_deletion_request",
+    label: "Confirmed account deletion",
+    deletion: "live-delete",
+    note: "Holds the member ID and next retry time until member deletion removes the request by cascade.",
   },
   {
     slug: "prisma.hosted_sensitive_action_challenge",
@@ -159,6 +279,24 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     label: "Short-lived group roster attribution evidence",
     deletion: "documented-retention",
     note: "Global blinded roster evidence is not member-owned authority, is omitted from user exports, and expires no later than 14 days after its latest observation.",
+  },
+  {
+    slug: "prisma.hosted_linq_group_sighting",
+    label: "Global Linq group sightings",
+    deletion: "documented-retention",
+    note: "Independently retained global blinded evidence, omitted from member exports. Expires after 90 days without observation once no handle rows remain; prior-key evidence is deleted on rotation.",
+  },
+  {
+    slug: "prisma.hosted_linq_group_handle",
+    label: "Global Linq group handle evidence",
+    deletion: "documented-retention",
+    note: "Independently retained global blinded evidence, omitted from member exports. Each handle expires 90 days after its own last observation; prior-key evidence is deleted on rotation.",
+  },
+  {
+    slug: "prisma.hosted_linq_handle_block",
+    label: "Global Linq handle blocks",
+    deletion: "documented-retention",
+    note: "Independently retained global ingress policy, omitted from member exports. Blocks do not expire; protected contacts rotate before key retirement and are removed only by an operator.",
   },
   {
     slug: "prisma.hosted_address_book_projection",
@@ -201,6 +339,12 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     label: "Local Stripe billing references",
     deletion: "local-reference-delete",
     note: "Confirmed export includes local Stripe customer/subscription references. The Stripe subscription and customer themselves are canceled/deleted by the vendor-account deletion step.",
+  },
+  {
+    slug: "prisma.hosted_member_accepted_subscription",
+    label: "Historical Stripe subscription acceptance receipts",
+    deletion: "local-reference-delete",
+    note: "Retains encrypted accepted subscription identities to prevent historical payments being treated as losing Checkouts. Account deletion removes receipts and reports the deleted row count; export omits historical subscription identifiers.",
   },
   {
     slug: "prisma.hosted_member_subscription_checkout",
@@ -473,6 +617,24 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "Deletes bounded operational replay metadata, including capture-key and envelope hashes, before device connection rows; receipts expire after 30 days and are capped at 1,024 per connection.",
   },
   {
+    slug: "prisma.hosted_mcp_connection",
+    label: "Custom connections and their sign-in tokens",
+    deletion: "live-delete",
+    note: "Best-effort revocation at each service runs first; connection rows and their encrypted tokens are deleted with the member.",
+  },
+  {
+    slug: "prisma.hosted_mcp_pending_authorization",
+    label: "Custom connection sign-ins in progress",
+    deletion: "live-delete",
+    note: "Encrypted ten-minute sign-in state is deleted with the member; expired rows are also removed by retention cleanup.",
+  },
+  {
+    slug: "prisma.hosted_mcp_action_request",
+    label: "Changes Murph asked to make in MCP servers",
+    deletion: "live-delete",
+    note: "Each request's encrypted inputs and result are deleted with the member or the connection; retention cleanup removes requests older than 30 days.",
+  },
+  {
     slug: "prisma.hosted_connected_apps_session",
     label: "Connected-app Tool Router sessions",
     deletion: "live-delete",
@@ -483,6 +645,24 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     label: "Connected-app connection intents",
     deletion: "live-delete",
     note: "Deletes short-lived connected-app connection claims and account ids after provider revocation has been attempted.",
+  },
+  {
+    slug: "prisma.apple_clinical_chart",
+    label: "Apple Health chart count",
+    deletion: "live-delete",
+    note: "Deletes the keyed chart identities used to count connected charts.",
+  },
+  {
+    slug: "prisma.apple_clinical_batch",
+    label: "Apple Health clinical batch receipts",
+    deletion: "live-delete",
+    note: "Deletes upload reservations and receipts. Encrypted staging objects are erased with the member storage prefix.",
+  },
+  {
+    slug: "prisma.apple_clinical_enrollment",
+    label: "Apple Health clinical enrollment",
+    deletion: "live-delete",
+    note: "Deletes the active clinical enrollment and Medical records list activity.",
   },
   {
     slug: "prisma.clinical_record_connect_intent",
@@ -563,6 +743,12 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "Deletes the Apple push token, installation id, environment, and alert preference used for the member's companion app and game notifications. Browser-vault export omits the route and token.",
   },
   {
+    slug: "prisma.apple_health_reopen_push",
+    label: "Apple Health reopen reminder receipts",
+    deletion: "live-delete",
+    note: "Deletes the record of each \"Open Murph\" push sent after the phone stopped delivering Apple Health data: the time data last arrived, the schedule step, the outcome, and when. Rows hold no health values or message content.",
+  },
+  {
     slug: "prisma.device_browser_assertion_nonce",
     label: "Device browser assertion nonces",
     deletion: "live-delete",
@@ -609,6 +795,12 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     label: "Composio connected-app provider revocation",
     deletion: "best-effort-delete",
     note: "Lists connected accounts owned by the hosted member and calls Composio provider revocation before local ownership state is deleted.",
+  },
+  {
+    slug: "providers.custom_connections",
+    label: "Custom connection revocation",
+    deletion: "best-effort-delete",
+    note: "Asks each connected service to revoke Murph's token where it publishes a revocation endpoint, within ten seconds; local deletion never waits on or depends on the answer.",
   },
   {
     slug: "providers.linq_telegram_email_messages",
@@ -850,6 +1042,30 @@ export async function deleteHostedLinqProductionCanaryAccountData(input: {
   return deleteHostedAccountDataInternal({ ...input, exitFeedback: null, retainRuntimeDiagnostics: true });
 }
 
+// Both the browser route and the retention invocation have a five-minute execution limit.
+const DELETION_RETRY_DELAY_MS = 10 * 60_000;
+
+/** Claim one confirmed request. A failed or interrupted attempt becomes due again. */
+export async function resumeConfirmedAccountDeletion(input: { prisma: PrismaClient; request: Request; now: Date }) {
+  const nextAttemptAt = new Date(input.now.getTime() + DELETION_RETRY_DELAY_MS);
+  const [claimed] = await input.prisma.$queryRaw<{ memberId: string }[]>`
+    UPDATE hosted_account_deletion_request SET next_attempt_at = ${nextAttemptAt}
+    WHERE member_id = (
+      SELECT r.member_id FROM hosted_account_deletion_request r
+      JOIN hosted_member m ON m.id = r.member_id
+      WHERE r.next_attempt_at <= ${input.now} AND m.suspended_at IS NOT NULL
+      ORDER BY r.next_attempt_at, r.member_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+    ) RETURNING member_id AS "memberId"
+  `;
+  if (!claimed) return "idle";
+  try {
+    await deleteHostedAccountData({ memberId: claimed.memberId, prisma: input.prisma, request: input.request });
+    return "completed";
+  } catch {
+    return "pending";
+  }
+}
+
 async function deleteHostedAccountDataInternal(input: {
   retainRuntimeDiagnostics: boolean;
   exitFeedback?: HostedAccountExitFeedback | null;
@@ -901,6 +1117,7 @@ async function deleteHostedAccountDataInternal(input: {
   const deletionMemberIds = await markHostedMembersSuspendedForAccountDeletion({
     now: deletionStartedAt,
     ownerMemberId: input.memberId,
+    resumeOnRetention: !input.retainRuntimeDiagnostics,
     prisma: input.prisma,
     providerAccessRemovalConfirmationToken:
       input.providerAccessRemovalConfirmationToken ?? null,
@@ -990,6 +1207,7 @@ async function deleteHostedAccountDataInternal(input: {
     now: deletionStartedAt,
     prisma: input.prisma,
   });
+  await revokeCustomConnectionsBestEffort({ memberId: input.memberId, prisma: input.prisma });
   const providerRevocations = [
     ...deviceProviderRevocations,
     ...connectedAppRevocations,
@@ -1013,6 +1231,11 @@ async function deleteHostedAccountDataInternal(input: {
       prisma: input.prisma,
     });
   }
+
+  await deleteHealthAttachmentsForAccount(deletionMemberIds, input.prisma);
+  await deleteProgressSharesForAccount(deletionMemberIds, input.prisma);
+  await deleteSharePhotosForAccount(deletionMemberIds, input.prisma);
+  await deleteProgressPicsForAccount(deletionMemberIds, input.prisma);
 
   const preparedHostedGroupIds = await listHostedAccountDeletionTargetGroupIds({
     memberIds: deletionMemberIds,
@@ -1558,6 +1781,7 @@ async function prepareHostedAccountDeletionExternalTargets(input: {
 }
 
 async function markHostedMembersSuspendedForAccountDeletion(input: {
+  resumeOnRetention: boolean;
   now: Date;
   ownerMemberId: string;
   prisma: PrismaClient;
@@ -1689,6 +1913,13 @@ async function markHostedMembersSuspendedForAccountDeletion(input: {
         id: buildStringInFilter(memberIds),
       },
     });
+    if (input.resumeOnRetention) {
+      const memberId = input.ownerMemberId;
+      const nextAttemptAt = new Date(input.now.getTime() + DELETION_RETRY_DELAY_MS);
+      await tx.hostedAccountDeletionRequest.upsert({
+        where: { memberId }, create: { memberId, nextAttemptAt }, update: { nextAttemptAt },
+      });
+    }
     // Suspension is the account-deletion authority fence for group replies.
     // A group-aware provider effect that already owns the drain finishes before
     // this commits. Every later preparation acquires it after commit and rejects
@@ -2618,6 +2849,12 @@ async function deleteHostedAccountPrismaRows(input: {
              )
           RETURNING 1
         ),
+        deleted_apple_clinical_chart AS (
+          DELETE FROM apple_clinical_chart WHERE enrollment_id IN (SELECT enrollment_id FROM apple_clinical_enrollment WHERE member_id IN (SELECT id FROM target_members)) RETURNING 1
+        ),
+        deleted_apple_clinical_batch AS (
+          DELETE FROM apple_clinical_batch WHERE member_id IN (SELECT id FROM target_members) RETURNING 1
+        ),
         deleted_clinical_retrieval_requests AS (
           DELETE FROM clinical_record_retrieval_request AS request
           WHERE request.member_id IN (SELECT id FROM target_members)
@@ -2700,6 +2937,8 @@ async function deleteHostedAccountPrismaRows(input: {
             AS "prisma.hosted_group_current_sender_clarification",
           (SELECT count(*) FROM deleted_thread_routes)
             AS "prisma.hosted_thread_route",
+          (SELECT count(*) FROM deleted_apple_clinical_chart) AS "prisma.apple_clinical_chart",
+          (SELECT count(*) FROM deleted_apple_clinical_batch) AS "prisma.apple_clinical_batch",
           (SELECT count(*) FROM deleted_clinical_retrieval_requests)
             AS "prisma.clinical_record_retrieval_request",
           (SELECT count(*) FROM deleted_device_webhook_traces)
@@ -2991,6 +3230,11 @@ async function deleteHostedAccountPrismaRows(input: {
           WHERE email_authorization.member_id IN (SELECT id FROM target_members)
           RETURNING 1
         ),
+        deleted_accepted_subscriptions AS (
+          DELETE FROM hosted_member_accepted_subscription AS accepted
+          WHERE accepted.member_id IN (SELECT id FROM target_members)
+          RETURNING 1
+        ),
         deleted_subscription_checkouts AS (
           DELETE FROM hosted_member_subscription_checkout AS checkout
           WHERE checkout.member_id IN (SELECT id FROM target_members)
@@ -3057,6 +3301,9 @@ async function deleteHostedAccountPrismaRows(input: {
           WHERE intent.member_id IN (SELECT id FROM target_members)
           RETURNING 1
         ),
+        deleted_apple_clinical_enrollment AS (
+          DELETE FROM apple_clinical_enrollment WHERE member_id IN (SELECT id FROM target_members) RETURNING 1
+        ),
         deleted_clinical_connections AS (
           DELETE FROM clinical_record_connection AS connection
           WHERE connection.member_id IN (SELECT id FROM target_members)
@@ -3085,6 +3332,11 @@ async function deleteHostedAccountPrismaRows(input: {
         deleted_companion_push_routes AS (
           DELETE FROM companion_push_route AS route
           WHERE route.user_id IN (SELECT id FROM target_members)
+          RETURNING 1
+        ),
+        deleted_apple_health_reopen_pushes AS (
+          DELETE FROM apple_health_reopen_push AS reopen_push
+          WHERE reopen_push.user_id IN (SELECT id FROM target_members)
           RETURNING 1
         )
         SELECT
@@ -3120,6 +3372,8 @@ async function deleteHostedAccountPrismaRows(input: {
             AS "prisma.hosted_email_public_bootstrap_attempt",
           (SELECT count(*) FROM deleted_member_email_authorizations)
             AS "prisma.hosted_member_email_authorization",
+          (SELECT count(*) FROM deleted_accepted_subscriptions)
+            AS "prisma.hosted_member_accepted_subscription",
           (SELECT count(*) FROM deleted_subscription_checkouts)
             AS "prisma.hosted_member_subscription_checkout",
           (SELECT count(*) FROM deleted_member_billing_refs)
@@ -3146,6 +3400,7 @@ async function deleteHostedAccountPrismaRows(input: {
             AS "prisma.clinical_record_oauth_session",
           (SELECT count(*) FROM deleted_clinical_connect_intents)
             AS "prisma.clinical_record_connect_intent",
+          (SELECT count(*) FROM deleted_apple_clinical_enrollment) AS "prisma.apple_clinical_enrollment",
           (SELECT count(*) FROM deleted_clinical_connections)
             AS "prisma.clinical_record_connection",
           (SELECT count(*) FROM deleted_device_connect_intents)
@@ -3157,7 +3412,9 @@ async function deleteHostedAccountPrismaRows(input: {
           (SELECT count(*) FROM deleted_web_internal_nonces)
             AS "prisma.hosted_web_internal_request_nonce",
           (SELECT count(*) FROM deleted_companion_push_routes)
-            AS "prisma.companion_push_route"
+            AS "prisma.companion_push_route",
+          (SELECT count(*) FROM deleted_apple_health_reopen_pushes)
+            AS "prisma.apple_health_reopen_push"
       `,
     ),
   );
@@ -3642,11 +3899,6 @@ function isComposioAccountDeletable(account: ComposioConnectedAccount): boolean 
 
 function isComposioAccountRevokable(account: ComposioConnectedAccount): boolean {
   return account.status.toUpperCase() === "ACTIVE";
-}
-
-function isNonBlockingComposioRevokeError(error: unknown): boolean {
-  return error instanceof ComposioConnectedAppsRequestError
-    && (error.status === 400 || error.status === 409);
 }
 
 function formatConnectedAppProviderLabel(account: ComposioConnectedAccount): string {

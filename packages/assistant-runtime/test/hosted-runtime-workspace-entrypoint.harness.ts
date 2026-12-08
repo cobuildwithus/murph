@@ -88,11 +88,8 @@ import {
 import {
   resolveAssistantStatePaths,
   sha256HostedBundleHex,
-  createHostedPortableWorkspaceManifestFromBundle,
   listPendingAssistantRuntimeIssueRecords,
   restoreHostedBundleRoots,
-  restoreHostedExecutionContext,
-  snapshotHostedPortableWorkspaceDelta,
   snapshotHostedBundleRoots,
   writePendingAssistantRuntimeIssueRecord,
   writeHostedBundleTextFile,
@@ -194,6 +191,7 @@ type HostedWorkspaceEntrypointMockName =
   | "executeOperatorDiagnostic"
   | "executeReadOnlyAssistantAsk"
   | "hasCompleteAssistantAutoReplyDeliveryTerminalEvidence"
+  | "inspectHostedPendingAssistantInputWakeCandidate"
   | "maintainAssistantAutoReplyRouteState"
   | "prepareHostedAssistantDeliveryEffectsForDispatch"
   | "prepareHostedCodexAssistantProcess"
@@ -201,7 +199,6 @@ type HostedWorkspaceEntrypointMockName =
   | "refreshHostedBrowserVaultReplicaFromRuntime"
   | "runAssistantAutomationPass"
   | "runHostedIdleCheckpointMaintenance"
-  | "snapshotHostedPortableWorkspaceDelta"
   | "summarizeWearableSleepRuntime";
 
 type HostedWorkspaceEntrypointMocks = {
@@ -216,6 +213,9 @@ type HostedWorkspaceEntrypointMocks = {
     | null;
   actualHasCompleteAssistantAutoReplyDeliveryTerminalEvidence:
     | HasCompleteAssistantAutoReplyDeliveryTerminalEvidence
+    | null;
+  actualInspectHostedPendingAssistantInputWakeCandidate:
+    | ((input: { vaultRoot: string }) => Promise<{ hasCandidate: boolean; indexComplete: boolean }>)
     | null;
   actualPrepareHostedAssistantDeliveryEffectsForDispatch:
     | PrepareHostedAssistantDeliveryEffectsForDispatch
@@ -238,6 +238,9 @@ const mocks: HostedWorkspaceEntrypointMocks = vi.hoisted(() => ({
   }) => Promise<string[]>),
   actualHasCompleteAssistantAutoReplyDeliveryTerminalEvidence:
     null as HasCompleteAssistantAutoReplyDeliveryTerminalEvidence | null,
+  actualInspectHostedPendingAssistantInputWakeCandidate: null as null | ((input: {
+    vaultRoot: string;
+  }) => Promise<{ hasCandidate: boolean; indexComplete: boolean }>),
   actualRefreshHostedBrowserVaultReplicaFromRuntime:
     null as RefreshHostedBrowserVaultReplicaFromRuntime | null,
   actualPrepareHostedAssistantDeliveryEffectsForDispatch:
@@ -253,6 +256,7 @@ const mocks: HostedWorkspaceEntrypointMocks = vi.hoisted(() => ({
   executeReadOnlyAssistantAsk: vi.fn(),
   hasCompleteAssistantAutoReplyDeliveryTerminalEvidence:
     vi.fn<HasCompleteAssistantAutoReplyDeliveryTerminalEvidence>(),
+  inspectHostedPendingAssistantInputWakeCandidate: vi.fn(),
   maintainAssistantAutoReplyRouteState: vi.fn(async () => ({
     changed: false,
     trusted: true,
@@ -269,7 +273,6 @@ const mocks: HostedWorkspaceEntrypointMocks = vi.hoisted(() => ({
   runAssistantAutomationPass: vi.fn(),
   runHostedIdleCheckpointMaintenance: vi.fn(),
   summarizeWearableSleepRuntime: vi.fn(),
-  snapshotHostedPortableWorkspaceDelta: vi.fn(),
   cancelPendingWarmCodexPreinitialization: vi.fn(async () => undefined),
 }));
 
@@ -307,12 +310,18 @@ vi.mock("../src/hosted-runtime/pending-input-index.ts", async (importOriginal) =
   >();
   mocks.actualEnqueueHostedPendingAssistantInputId =
     actual.enqueueHostedPendingAssistantInputId;
+  mocks.actualInspectHostedPendingAssistantInputWakeCandidate =
+    actual.inspectHostedPendingAssistantInputWakeCandidate;
 
   return {
     ...actual,
     enqueueHostedPendingAssistantInputId:
       mocks.enqueueHostedPendingAssistantInputId.mockImplementation(
         actual.enqueueHostedPendingAssistantInputId,
+      ),
+    inspectHostedPendingAssistantInputWakeCandidate:
+      mocks.inspectHostedPendingAssistantInputWakeCandidate.mockImplementation(
+        actual.inspectHostedPendingAssistantInputWakeCandidate,
       ),
   };
 });
@@ -398,18 +407,6 @@ vi.mock("@murphai/query", async (importOriginal) => {
     summarizeWearableSleepRuntime:
       mocks.summarizeWearableSleepRuntime.mockImplementation(
         actual.summarizeWearableSleepRuntime,
-      ),
-  };
-});
-
-vi.mock("@murphai/runtime-state/node", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@murphai/runtime-state/node")>();
-
-  return {
-    ...actual,
-    snapshotHostedPortableWorkspaceDelta:
-      mocks.snapshotHostedPortableWorkspaceDelta.mockImplementation(
-        actual.snapshotHostedPortableWorkspaceDelta,
       ),
   };
 });
@@ -512,7 +509,6 @@ import {
   drainHostedRuntimeLogWritesBestEffort,
 } from "../src/hosted-runtime/runtime-logs.ts";
 import {
-  markHostedWorkspaceLiveRuntimeStateDirtyForSnapshotRefBestEffort,
   restoreHostedWorkspaceRuntimeJobWorkspace,
   writeHostedWorkspaceCleanCheckpointMarkerBestEffort,
 } from "../src/hosted-runtime/workspace-restore.ts";
@@ -953,11 +949,11 @@ function createPlatform(input: {
   > = {
     async request(request) {
       const snapshot: HostedRuntimeAssistantConfigurationSnapshot = {
-        availableModels: ["gpt-5.6-luna", "gpt-6-sol"],
+        availableModels: ["gpt-6-luna", "gpt-6.2-sol"],
         availableReasoningEfforts: ["low", "medium", "high", "xhigh"],
         configurationAvailable: true,
         dormantSolPreference: false,
-        model: "gpt-6-sol",
+        model: "gpt-6.2-sol",
         reasoningEffort: "low",
         solAvailable: false,
       };
@@ -1223,6 +1219,13 @@ async function createVaultSnapshotBundle(input: {
       {
         root: input.vaultRoot,
         rootKey: "vault",
+        // Match production vault snapshot exclusions so transient lock/temp
+        // directories cleaned up concurrently cannot cause scandir ENOENT.
+        shouldIncludeRelativePath: (relativePath) =>
+          relativePath !== ".runtime/locks"
+          && !relativePath.startsWith(".runtime/locks/")
+          && relativePath !== ".runtime/tmp"
+          && !relativePath.startsWith(".runtime/tmp/"),
       },
     ],
   });
@@ -2060,10 +2063,10 @@ function createAssistantUsageRecord(
     rawUsageJsonHash: null,
     reasoningTokens: null,
     reportingUserId: null,
-    requestedModel: "gpt-6-sol",
+    requestedModel: "gpt-6.2-sol",
     routeId: "primary",
     schema: ASSISTANT_USAGE_SCHEMA,
-    servedModel: "gpt-6-sol",
+    servedModel: "gpt-6.2-sol",
     sessionId: "asst_entrypoint_usage",
     surface: null,
     tokenPricingBasis: "standard",
@@ -2208,7 +2211,7 @@ function createSnapshotDeviceSyncPort(input: {
               externalAccountId: "synthetic-whoop-account",
               id: input.connectionId,
               metadata: {
-                junctionHistoricalBackfillStatus: "coverage_v3_complete",
+                junctionHistoricalBackfillStatus: "coverage_v4_complete",
                 junctionHistoricalBackfillWindowStart: "2026-04-26T00:00:00.000Z",
                 junctionHistoricalBackfillWindowEnd: "2026-04-27T00:00:00.000Z",
               },

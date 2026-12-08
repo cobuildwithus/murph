@@ -7,16 +7,6 @@ import {
 import {
   listConfiguredDeviceSyncPublicProviderDescriptors,
 } from "@murphai/device-syncd/public-provider-descriptors";
-import {
-  isDeviceSyncSourceHistoricalBackfillComplete,
-  isGoogleHealthFitbitMigrationLegacyCoverageReady,
-  isGoogleHealthFitbitMigrationLegacyTerminal,
-} from "@murphai/device-syncd/fitbit-migration";
-import {
-  JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG,
-  JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG,
-  normalizeJunctionProviderSlug,
-} from "@murphai/device-syncd/connect-config";
 
 import { getPrisma } from "../prisma";
 import { readHostedDeviceSyncEnvironment } from "./env";
@@ -27,6 +17,7 @@ import {
   toHostedBrowserDeviceSyncSidebarConnection,
   type HostedBrowserDeviceSyncConnection,
 } from "./public-connection";
+import { readStoredMetadata } from "./prisma-store/connection-records";
 import { PrismaHostedConnectionStore } from "./prisma-store/connections";
 import {
   PrismaHostedConnectionSourceStore,
@@ -79,13 +70,14 @@ export async function buildHostedDeviceSyncSidebarStatusResponse(input: {
 
 export async function buildHostedDeviceSyncSettingsSurfaceResponse(input: {
   connectTargets?: readonly HostedDeviceSyncSettingsConnectTarget[];
+  catalog?: boolean;
   memberId: string;
   publicBaseUrl: string | null;
 }): Promise<HostedDeviceSyncSettingsResponse> {
   return {
     generatedAt: new Date().toISOString(),
     ok: true,
-    sources: await buildHostedDeviceSyncSettingsSourcesForMember(input),
+    sources: input.catalog ? await buildHostedDeviceSyncSidebarSourcesForMember(input) : await buildHostedDeviceSyncSettingsSourcesForMember(input),
   };
 }
 
@@ -115,6 +107,8 @@ async function buildHostedDeviceSyncSettingsSourcesForMember(input: {
 }
 
 async function buildHostedDeviceSyncSidebarSourcesForMember(input: {
+  catalog?: boolean;
+  connectTargets?: readonly HostedDeviceSyncSettingsConnectTarget[];
   memberId: string;
   publicBaseUrl: string | null;
 }) {
@@ -125,7 +119,7 @@ async function buildHostedDeviceSyncSidebarSourcesForMember(input: {
       userId: input.memberId,
     },
     orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
-    ...hostedSidebarDeviceSyncConnectionRecordArgs,
+    select: { ...hostedSidebarDeviceSyncConnectionRecordArgs.select, ...(input.catalog && { metadataJson: true }) },
   });
   const connectionSources = await new PrismaHostedConnectionSourceStore(prisma)
     .listConnectionSourcesForConnections(
@@ -133,9 +127,11 @@ async function buildHostedDeviceSyncSidebarSourcesForMember(input: {
     );
 
   return buildSettingsSources({
-    browserConnections: connectionRecords.map((connection) =>
-      toHostedBrowserDeviceSyncSidebarConnection(connection, env.routingIndexKey)
-    ),
+    browserConnections: connectionRecords.map(connection => ({
+      ...toHostedBrowserDeviceSyncSidebarConnection(connection, env.routingIndexKey),
+      ...(input.catalog && { metadata: readStoredMetadata(connection.metadataJson) }),
+    })),
+    connectTargets: input.connectTargets,
     connectionSources,
     publicBaseUrl: input.publicBaseUrl,
     routingIndexKey: env.routingIndexKey,
@@ -153,47 +149,11 @@ function buildSettingsSources(input: {
     readConfiguredDeviceSyncProviderConfigs(process.env),
     { publicBaseUrl: input.publicBaseUrl },
   );
-  const fitbitMigrationCoverageByConnectionId = new Map<string, boolean>();
-  for (const connectionId of new Set(
-    input.connectionSources.map((source) => source.connectionId),
-  )) {
-    const connectionSources = input.connectionSources.filter(
-      (source) => source.connectionId === connectionId,
-    );
-    const legacy = connectionSources.find((source) =>
-      normalizeJunctionProviderSlug(source.sourceProviderSlug)
-        === JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG
-    );
-    const successor = connectionSources.find((source) =>
-      normalizeJunctionProviderSlug(source.sourceProviderSlug)
-        === JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG
-    );
-    fitbitMigrationCoverageByConnectionId.set(
-      connectionId,
-      Boolean(
-        legacy
-        && successor
-        && isGoogleHealthFitbitMigrationLegacyCoverageReady({
-          legacyAccessTerminal: isGoogleHealthFitbitMigrationLegacyTerminal(legacy),
-          legacyHistoricalBackfillComplete: isDeviceSyncSourceHistoricalBackfillComplete({
-            firstSeenAt: successor.firstSeenAt,
-            resourceAvailabilitySummary: legacy.resourceAvailabilitySummary,
-          }),
-          legacySummary: legacy.resourceAvailabilitySummary,
-          successorSummary: successor.resourceAvailabilitySummary,
-        }),
-      ),
-    );
-  }
   const sources = buildHostedDeviceSyncSettingsSources({
     connectionSources: input.connectionSources.map((source) =>
       toHostedBrowserDeviceSyncConnectionSource(
         source,
         createHostedBrowserConnectionId(input.routingIndexKey, source.connectionId),
-        {
-          fitbitMigrationCoverageReady:
-            fitbitMigrationCoverageByConnectionId.get(source.connectionId),
-        },
       )
     ),
     connections: input.browserConnections,

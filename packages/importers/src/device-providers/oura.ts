@@ -19,6 +19,7 @@ import {
   stringId,
   toIso,
   trimToLength,
+  eligibleWorkoutSource,
 } from "./shared-normalization.ts";
 
 import type {
@@ -492,7 +493,9 @@ function emitOuraSleep(
 ): void {
   const sleepId = stringId(sleep.id) ?? `sleep-${events.length + 1}`;
   const startAt = firstIso(sleep.bedtime_start, sleep.start_datetime, sleep.start_time, sleep.start);
-  const endAt = firstIso(sleep.bedtime_end, sleep.end_datetime, sleep.end_time, sleep.end);
+  const endTimes = [sleep.bedtime_end, sleep.end_datetime, sleep.end_time, sleep.end];
+  const endTime = endTimes.find(value => firstIso(value) !== undefined);
+  const endAt = firstIso(endTime);
   const recordedAt =
     firstIso(sleep.timestamp, sleep.updated_at, sleep.updatedAt, endAt, startAt) ?? importedAt;
   const occurredAt = startAt ?? recordedAt;
@@ -500,6 +503,7 @@ function emitOuraSleep(
     stringId(sleep.day),
     stringId(sleep.date),
     stringId(sleep.sleep_date),
+    endTime,
     endAt,
     recordedAt,
     occurredAt,
@@ -614,6 +618,12 @@ function emitOuraSession(
   }
 }
 
+function ouraWorkoutEvidence(workout: PlainObject) {
+  const eligible = eligibleWorkoutSource(workout);
+  const trustedSource = eligible && workout.source === "workout_heart_rate";
+  return { trustedSource, revokesWorkout: stringId(workout.id) && !eligible };
+}
+
 function emitOuraWorkout(
   events: DeviceEventPayload[],
   evidenceParts: DeviceEvidencePartPayload[],
@@ -621,7 +631,8 @@ function emitOuraWorkout(
   workout: PlainObject,
 ): void {
   const workoutId = stringId(workout.id) ?? `workout-${events.length + 1}`;
-  const startAt = firstIso(workout.start_datetime, workout.start_time, workout.start);
+  const startTime = [workout.start_datetime, workout.start_time, workout.start].find(value => firstIso(value) !== undefined);
+  const startAt = firstIso(startTime);
   const endAt = firstIso(workout.end_datetime, workout.end_time, workout.end);
   const recordedAt =
     firstIso(workout.timestamp, workout.updated_at, workout.updatedAt, endAt, startAt) ?? importedAt;
@@ -629,6 +640,7 @@ function emitOuraWorkout(
   const dayKey = firstDayKey(
     stringId(workout.day),
     stringId(workout.date),
+    startTime,
     occurredAt,
     recordedAt,
   );
@@ -644,7 +656,8 @@ function emitOuraWorkout(
 
   pushEvidencePart(evidenceParts, createEvidencePart(role, `workout-${workoutId}.json`, workout));
 
-  if (occurredAt && startAt && endAt && durationMinutes) {
+  const { trustedSource, revokesWorkout } = ouraWorkoutEvidence(workout);
+  if (occurredAt && ((startAt && endAt && durationMinutes) || revokesWorkout)) {
     events.push(
       stripUndefined({
         kind: "activity_session",
@@ -654,6 +667,8 @@ function emitOuraWorkout(
         source: "device",
         title: trimToLength(`Oura ${activityType}`, 160),
         evidenceRoles: [role],
+        ...(stringId(workout.id) && typeof workout.activity === "string" && trustedSource && { dataOrigin: { version: 1 as const,
+          sourceProviderSlug: "oura", sourceType: "ring", normalizerVersion: "oura-workout.v1" } }),
         externalRef: makeExternalRef("workout", workoutId, version),
         fields: stripUndefined({
           activityType,
@@ -662,6 +677,7 @@ function emitOuraWorkout(
           workout: {
             sourceApp: "oura",
             sourceWorkoutId: workoutId,
+            deviceWorkoutRevoked: revokesWorkout ? true : undefined,
             startedAt: startAt,
             endedAt: endAt,
             sessionNote: `Oura ${activityType}`,

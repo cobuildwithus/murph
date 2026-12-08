@@ -28,6 +28,16 @@ const dailymedLabel = {
   },
 }
 
+const compactCreatineLabel = {
+  servingSize: '1 scoop',
+  activeIngredients: [{ name: 'Creatine Monohydrate' }],
+}
+
+const compactDailymedLabel = {
+  servingSize: '1 bottle',
+  otherIngredients: 'Milk Protein',
+}
+
 describe('searchSupplementLabels', () => {
   it('calls the internal supplements API with the hosted provider credential', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
@@ -76,7 +86,7 @@ describe('searchSupplementLabels', () => {
           brand: 'Advanced Pharmaceutical Services',
           upc: null,
           offMarket: false,
-          label: dailymedLabel,
+          label: compactDailymedLabel,
         },
       ],
     })
@@ -86,6 +96,7 @@ describe('searchSupplementLabels', () => {
     assert.equal(requestUrl.searchParams.get('q'), 'creatine')
     assert.equal(requestUrl.searchParams.get('limit'), '2')
     assert.equal(requestUrl.searchParams.get('includeOffMarket'), 'true')
+    assert.equal(requestUrl.searchParams.get('compact'), 'true')
     const init = fetchMock.mock.calls[0]?.[1]
     const headers = init?.headers instanceof Headers
       ? Object.fromEntries(init.headers.entries())
@@ -132,7 +143,7 @@ describe('searchSupplementLabels', () => {
     assert.deepEqual(result, {
       source: 'murph-data-api',
       query: '82118',
-      limit: 5,
+      limit: 2,
       includeOffMarket: false,
       items: [
         {
@@ -143,7 +154,7 @@ describe('searchSupplementLabels', () => {
           brand: 'Example Brand',
           upc: '123456789012',
           offMarket: false,
-          label: creatineLabel,
+          label: compactCreatineLabel,
         },
       ],
     })
@@ -253,7 +264,8 @@ describe('searchSupplementLabels', () => {
 
     const requestUrl = new URL(String(fetchMock.mock.calls[0]?.[0]))
     assert.equal(requestUrl.searchParams.get('q'), 'brand: creatine')
-    assert.equal(requestUrl.searchParams.get('limit'), '5')
+    assert.equal(requestUrl.searchParams.get('limit'), '2')
+    assert.equal(requestUrl.searchParams.get('compact'), 'true')
     assert.equal(requestUrl.searchParams.has('id'), false)
   })
 
@@ -529,7 +541,7 @@ describe('searchSupplementLabelsBatch', () => {
               brand: null,
               upc: null,
               offMarket: false,
-              label: creatineLabel,
+              label: compactCreatineLabel,
             },
           ],
         },
@@ -544,7 +556,7 @@ describe('searchSupplementLabelsBatch', () => {
               brand: 'Blueprint',
               upc: null,
               offMarket: false,
-              label: dailymedLabel,
+              label: compactDailymedLabel,
             },
           ],
         },
@@ -562,6 +574,7 @@ describe('searchSupplementLabelsBatch', () => {
       queries: ['creatine', 'blueprint bryan johnson'],
       limit: 3,
       includeOffMarket: true,
+      compact: true,
     })
     const headers = init?.headers instanceof Headers
       ? Object.fromEntries(init.headers.entries())
@@ -580,12 +593,72 @@ describe('searchSupplementLabelsBatch', () => {
     )
   })
 
-  it('uses five matches per batch query by default', async () => {
+  it('uses one compact match per batch query by default and preserves full labels with fullLabel', async () => {
+    const rawBlotedItem = {
+      id: '82118',
+      dataOrigin: 'dsld',
+      dataOriginId: '82118',
+      name: 'Magnesium Glycinate',
+      brand: 'Example Labs',
+      upc: '123456789012',
+      offMarket: false,
+      label: {
+        servingSizes: [{ minQuantity: 2, maxQuantity: 2, unit: 'Capsules' }],
+        servingsPerContainer: '60',
+        ingredientRows: [
+          {
+            name: 'Magnesium',
+            quantity: [{ quantity: 200, unit: 'mg' }],
+            forms: [{ name: 'Magnesium Bisglycinate' }],
+          },
+        ],
+        otheringredients: { ingredients: [{ name: 'Hypromellose' }] },
+        statements: [
+          { type: 'FDA Disclaimer', notes: 'These statements have not been evaluated by the FDA.' },
+        ],
+        contacts: [{ text: '123 Distributor Way, Austin TX' }],
+      },
+      contaminants: {
+        status: 'known_product_tests' as const,
+        murphConcernLevel: 'low' as const,
+        alertCount: 0,
+        alerts: [],
+        observationCount: 1,
+        observations: [
+          {
+            contaminantKey: 'lead',
+            contaminantName: 'Lead',
+            result: {
+              operator: 'lt' as const,
+              value: 0.05,
+              unit: 'mcg',
+              basis: 'per_serving',
+              detectionLimit: { value: 0.01, unit: 'mcg' },
+            },
+            normalizedResult: { value: 0.05, unit: 'mcg', basis: 'per_serving' },
+            source: {
+              key: 'lab-1',
+              name: 'ConsumerLab',
+              url: 'https://example.org/report',
+              reportTitle: 'Full Report',
+              reportDate: '2026-01-15',
+            },
+            testedProduct: {
+              name: 'Magnesium Glycinate',
+              brand: 'Example Labs',
+              upc: '123456789012',
+              sourceProductId: '82118',
+              matchMethod: 'exact_upc' as const,
+            },
+          },
+        ],
+      },
+    }
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       results: [
         {
-          query: 'creatine',
-          items: [],
+          query: 'magnesium',
+          items: [rawBlotedItem],
         },
       ],
     }), {
@@ -595,9 +668,9 @@ describe('searchSupplementLabelsBatch', () => {
       status: 200,
     }))
 
-    const result = await searchSupplementLabelsBatch(
+    const compactResult = await searchSupplementLabelsBatch(
       {
-        queries: ['creatine'],
+        queries: ['magnesium'],
       },
       {
         env: hostedRuntimeEnv,
@@ -605,13 +678,41 @@ describe('searchSupplementLabelsBatch', () => {
       },
     )
 
-    assert.equal(result.limit, 5)
-    const init = fetchMock.mock.calls[0]?.[1]
-    assert.deepEqual(JSON.parse(String(init?.body)), {
-      queries: ['creatine'],
-      limit: 5,
+    assert.equal(compactResult.limit, 1)
+    assert.deepEqual(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)), {
+      queries: ['magnesium'],
+      limit: 1,
+      includeOffMarket: false,
+      compact: true,
+    })
+    const compactItem = compactResult.results[0]?.items[0]
+    assert.deepEqual(compactItem?.label, {
+      servingSize: '2 Capsules',
+      servingsPerContainer: '60',
+      activeIngredients: [
+        { name: 'Magnesium', amount: 200, unit: 'mg', form: 'Magnesium Bisglycinate' },
+      ],
+      otherIngredients: 'Hypromellose',
+    })
+    assert.equal('contaminants' in (compactItem ?? {}), false)
+    assert.equal(compactItem?.contaminantSummary?.observationCount, 1)
+
+    const fullResult = await searchSupplementLabelsBatch(
+      {
+        queries: ['magnesium'],
+        fullLabel: true,
+      },
+      {
+        env: hostedRuntimeEnv,
+        fetchImpl: fetchMock,
+      },
+    )
+    assert.deepEqual(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)), {
+      queries: ['magnesium'],
+      limit: 1,
       includeOffMarket: false,
     })
+    assert.deepEqual(fullResult.results[0]?.items[0], rawBlotedItem)
   })
 
   it('rejects oversized batch queries before calling the hosted API', async () => {

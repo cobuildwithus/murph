@@ -694,6 +694,14 @@ describe('executeGenerateImageTool', () => {
 })
 
 describe('murph.generate_image dynamic tool execution', () => {
+  it('defaults image settings without changing explicit choices, and takes no output mode from the model', () => {
+    const request = (settings: Record<string, string>) => readTestMurphDynamicToolRequest({ id: 24, method: 'item/tool/call',
+      params: { namespace: 'murph', tool: 'generate_image', arguments: { prompt: 'A synthetic paper stage.', ...settings } } })
+    expect(request({})).toMatchObject({ args: { quality: 'medium', size: '1024x1024' } })
+    expect(request({ quality: 'low', size: '1536x1024' })).toMatchObject({ args: { quality: 'low', size: '1536x1024' } })
+    expect(request({ output: 'file' })).toMatchObject({ kind: 'invalid-tool-arguments' })
+  })
+
   it('advertises finish_without_reply', () => {
     expect(listMurphDynamicToolNames()).toContain('murph.finish_without_reply')
   })
@@ -986,7 +994,7 @@ describe('murph.generate_image dynamic tool execution', () => {
     })
 
     expect(request).toMatchObject({
-      kind: 'invalid-generate-image-arguments',
+      kind: 'invalid-tool-arguments', errorCode: 'invalid_generate_image_arguments',
       validationDigest: {
         detailsSchema: 'murph.tool-call-validation-digest.v1',
         toolName: 'murph.generate_image',
@@ -999,7 +1007,7 @@ describe('murph.generate_image dynamic tool execution', () => {
         unknownKeyCount: 3,
       },
     })
-    if (!request || request.kind !== 'invalid-generate-image-arguments') {
+    if (!request || request.kind !== 'invalid-tool-arguments') {
       throw new Error('expected invalid generate image arguments')
     }
 

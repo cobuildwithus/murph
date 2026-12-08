@@ -51,7 +51,10 @@ import {
   prepareVerifiedWriteTarget,
   type ResolvedVaultPath,
 } from "../write-policy.ts";
-import { acquireCanonicalWriteLock } from "./canonical-write-lock.ts";
+import {
+  acquireCanonicalWriteLock,
+  withCanonicalWriteLockScope,
+} from "./canonical-write-lock.ts";
 
 import type { DateInput } from "../types.ts";
 
@@ -173,6 +176,8 @@ export class HostedCanonicalWriteOutcomeUnknownError extends Error {
 export interface HostedCanonicalWritePort {
   persistCanonicalWrite(input: HostedCanonicalWritePersistenceInput): Promise<void>;
   persistRuntimeState?(): Promise<void>;
+  startDiagnosticTiming?(): number | null;
+  recordDiagnosticTiming?(stage: "writeLockWait" | "localLedgerWrite" | "receiptBuild", elapsedMs: number): void;
 }
 
 const hostedCanonicalWritePortStorage = new AsyncLocalStorage<HostedCanonicalWritePort | null>();
@@ -207,11 +212,18 @@ interface CreateWriteBatchInput {
 
 interface RunCanonicalWriteInput<TResult> extends CreateWriteBatchInput {
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
   mutate: (context: { batch: WriteBatch; vaultRoot: string }) => Promise<TResult>;
 }
 
 interface CommitWriteBatchOptions {
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
+}
+
+/** Runs after staging and validation, immediately before the first durable commit write. */
+function invokeBeforeCommit(options: CommitWriteBatchOptions): void {
+  options.onBeforeCommit?.();
 }
 
 interface StageTextWriteOptions {
@@ -1950,9 +1962,14 @@ export async function runCanonicalWrite<TResult>({
   hostedCanonicalWritePort,
   hostedCanonicalWriteReceiptDirectory,
   assertCanContinue,
+  onBeforeCommit,
   mutate,
 }: RunCanonicalWriteInput<TResult>): Promise<TResult> {
   assertCanContinue?.();
+  const diagnosticPort = hostedCanonicalWritePort === undefined
+    ? resolveAmbientHostedCanonicalWritePort()
+    : hostedCanonicalWritePort;
+  const preparationStartedAt = diagnosticPort?.startDiagnosticTiming?.() ?? null;
   const batch = await WriteBatch.create({
     vaultRoot,
     operationType,
@@ -1976,7 +1993,13 @@ export async function runCanonicalWrite<TResult>({
     throw error;
   }
 
-  await batch.commit({ assertCanContinue });
+  if (preparationStartedAt !== null) {
+    diagnosticPort?.recordDiagnosticTiming?.(
+      "localLedgerWrite", performance.now() - preparationStartedAt,
+    );
+  }
+
+  await batch.commit({ assertCanContinue, onBeforeCommit });
   return result;
 }
 
@@ -2340,108 +2363,119 @@ export class WriteBatch {
     this.assertMutable();
     options.assertCanContinue?.();
     assertUniqueStageRelativePaths(this.record.actions);
-    const lock = await acquireCanonicalWriteLock(this.vaultRoot);
-    let hostedCanonicalWriteReceipt: HostedCanonicalWriteReceipt | null = null;
+    return await withCanonicalWriteLockScope(this.vaultRoot, async () => {
+      const lockWaitStartedAt = this.startDiagnosticTiming();
+      const lock = await acquireCanonicalWriteLock(this.vaultRoot);
+      this.finishDiagnosticTiming("writeLockWait", lockWaitStartedAt);
+      let hostedCanonicalWriteReceipt: HostedCanonicalWriteReceipt | null = null;
 
-    try {
       try {
-        this.record.status = "committing";
-        this.record.updatedAt = nowIso();
-        this.record.error = undefined;
-        await this.persist();
+        invokeBeforeCommit(options);
+        try {
+          const localWriteStartedAt = this.startDiagnosticTiming();
+          this.record.status = "committing";
+          this.record.updatedAt = nowIso();
+          this.record.error = undefined;
+          await this.persist();
 
-        for (const [index, action] of this.record.actions.entries()) {
-          options.assertCanContinue?.();
-          if (action.state === "applied" || action.state === "reused") {
-            continue;
+          for (const [index, action] of this.record.actions.entries()) {
+            options.assertCanContinue?.();
+            if (action.state === "applied" || action.state === "reused") {
+              continue;
+            }
+
+            await this.applyAction(index, action);
+            options.assertCanContinue?.();
           }
 
-          await this.applyAction(index, action);
           options.assertCanContinue?.();
-        }
-
-        options.assertCanContinue?.();
-        await this.persistGuardReceiptIfConfigured();
-        options.assertCanContinue?.();
-        const hostedCanonicalWritePersistenceInput =
-          await this.persistHostedCanonicalWriteReceiptIfConfigured();
-        hostedCanonicalWriteReceipt = hostedCanonicalWritePersistenceInput?.receipt ?? null;
-        this.record.status = "committed";
-        this.record.updatedAt = nowIso();
-        this.record.error = undefined;
-        await this.persist();
-        if (hostedCanonicalWritePersistenceInput) {
-          await this.persistHostedCanonicalWriteIfConfigured(hostedCanonicalWritePersistenceInput);
-        }
-      } catch (error) {
-        this.record.error = toStoredOperationError(error);
-        this.record.updatedAt = nowIso();
-        await this.persistBestEffort();
-        if (error instanceof HostedCanonicalWriteOutcomeUnknownError) {
-          throw error;
-        }
-
-        let rollbackFailed = false;
-        try {
-          await this.rollbackAppliedActions();
-          await this.cleanupGuardReceiptIfConfigured();
-          await this.cleanupHostedCanonicalWriteReceiptIfConfigured();
-        } catch (rollbackError) {
-          rollbackFailed = true;
-          this.record.status = "failed";
-          this.record.error = toStoredOperationError(rollbackError);
+          await this.persistGuardReceiptIfConfigured();
+          options.assertCanContinue?.();
+          const receiptBuildStartedAt = this.startDiagnosticTiming();
+          const hostedCanonicalWritePersistenceInput =
+            await this.persistHostedCanonicalWriteReceiptIfConfigured();
+          const receiptBuildElapsedMs = this.finishDiagnosticTiming("receiptBuild", receiptBuildStartedAt);
+          hostedCanonicalWriteReceipt = hostedCanonicalWritePersistenceInput?.receipt ?? null;
+          this.record.status = "committed";
+          this.record.updatedAt = nowIso();
+          this.record.error = undefined;
+          await this.persist();
+          this.finishDiagnosticTiming("localLedgerWrite", localWriteStartedAt, receiptBuildElapsedMs);
+          if (hostedCanonicalWritePersistenceInput) {
+            await this.persistHostedCanonicalWriteIfConfigured(hostedCanonicalWritePersistenceInput);
+          }
+        } catch (error) {
+          this.record.error = toStoredOperationError(error);
           this.record.updatedAt = nowIso();
           await this.persistBestEffort();
-        }
+          if (error instanceof HostedCanonicalWriteOutcomeUnknownError) {
+            throw error;
+          }
 
-        if (!rollbackFailed) {
-          const rollbackTriggerError = this.record.error;
-          this.record.status = "rolled_back";
-          this.record.updatedAt = nowIso();
-
+          let rollbackFailed = false;
           try {
-            // Never remove recovery evidence unless terminal state is durable.
-            await this.persist();
-            await this.cleanupTerminalArtifacts();
-          } catch {
-            this.record.error = rollbackTriggerError;
+            await this.rollbackAppliedActions();
+            await this.cleanupGuardReceiptIfConfigured();
+            await this.cleanupHostedCanonicalWriteReceiptIfConfigured();
+          } catch (rollbackError) {
+            rollbackFailed = true;
+            this.record.status = "failed";
+            this.record.error = toStoredOperationError(rollbackError);
             this.record.updatedAt = nowIso();
             await this.persistBestEffort();
           }
+
+          if (!rollbackFailed) {
+            const rollbackTriggerError = this.record.error;
+            this.record.status = "rolled_back";
+            this.record.updatedAt = nowIso();
+
+            try {
+              // Never remove recovery evidence unless terminal state is durable.
+              await this.persist();
+              await this.cleanupTerminalArtifacts();
+            } catch {
+              this.record.error = rollbackTriggerError;
+              this.record.updatedAt = nowIso();
+              await this.persistBestEffort();
+            }
+          }
+
+          throw error;
         }
 
-        throw error;
+        try {
+          await this.cleanupTerminalArtifacts();
+        } catch (error) {
+          this.record.error = toStoredOperationError(error);
+          this.record.updatedAt = nowIso();
+
+          await this.persistBestEffort();
+        }
+      } finally {
+        await lock?.release();
       }
 
-      try {
-        await this.cleanupTerminalArtifacts();
-      } catch (error) {
-        this.record.error = toStoredOperationError(error);
-        this.record.updatedAt = nowIso();
-
-        await this.persistBestEffort();
-      }
-    } finally {
-      await lock?.release();
-    }
-
-    return hostedCanonicalWriteReceipt;
+      return hostedCanonicalWriteReceipt;
+    });
   }
 
   async rollback(): Promise<void> {
     this.assertMutable();
-    const lock = await acquireCanonicalWriteLock(this.vaultRoot);
+    await withCanonicalWriteLockScope(this.vaultRoot, async () => {
+      const lock = await acquireCanonicalWriteLock(this.vaultRoot);
 
-    try {
-      await this.rollbackAppliedActions();
-      this.record.status = "rolled_back";
-      this.record.updatedAt = nowIso();
-      this.record.error = undefined;
-      await this.persist();
-      await this.cleanupTerminalArtifacts();
-    } finally {
-      await lock?.release();
-    }
+      try {
+        await this.rollbackAppliedActions();
+        this.record.status = "rolled_back";
+        this.record.updatedAt = nowIso();
+        this.record.error = undefined;
+        await this.persist();
+        await this.cleanupTerminalArtifacts();
+      } finally {
+        await lock?.release();
+      }
+    });
   }
 
   private assertMutable(): void {
@@ -2451,6 +2485,21 @@ export class WriteBatch {
         `Write batch "${this.operationId}" can no longer be modified after status "${this.record.status}".`,
       );
     }
+  }
+
+  private startDiagnosticTiming(): number | null {
+    return this.hostedCanonicalWritePort?.startDiagnosticTiming?.() ?? null;
+  }
+
+  private finishDiagnosticTiming(
+    stage: "writeLockWait" | "localLedgerWrite" | "receiptBuild",
+    startedAt: number | null,
+    excludedMs = 0,
+  ): number {
+    if (startedAt === null) return 0;
+    const elapsedMs = Math.max(0, performance.now() - startedAt - excludedMs);
+    this.hostedCanonicalWritePort?.recordDiagnosticTiming?.(stage, elapsedMs);
+    return elapsedMs;
   }
 
   private reserveStageArtifactRelativePath(extension: "jsonl" | "raw" | "txt"): string {

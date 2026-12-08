@@ -3,6 +3,7 @@
  * the main sqlite store can focus on account lifecycle rather than job state.
  */
 
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type { DatabaseSync } from "node:sqlite";
 
 import { COMPANION_HRV_RMSSD_RESOURCE } from "@murphai/contracts";
@@ -25,6 +26,7 @@ import {
 } from "../junction-historical-backfill-progress.ts";
 import { isJunctionRetainedAcceptedWorkJob } from "../junction-resources.ts";
 import {
+  DEFAULT_DEVICE_SYNC_JOB_MAX_ATTEMPTS,
   DEVICE_SYNC_CANONICAL_IMPORT_RECEIPT_LIMIT,
   JUNCTION_TEMPORAL_AUTHORITY_DEDUPE_PREFIX,
   type DeviceSyncCanonicalImportReceipt,
@@ -35,6 +37,8 @@ import {
 } from "../types.ts";
 
 export interface DeviceSyncEnqueueJobInput extends DeviceSyncJobInput {
+  /** Restore consumed attempts without changing the total maxAttempts ceiling. */
+  attempts?: number;
   provider: string;
   accountId: string;
 }
@@ -64,14 +68,12 @@ interface StoredJobRow {
 
 const EXPIRED_JOB_LEASE_ERROR_CODE = "LEASE_EXPIRED";
 const EXPIRED_JOB_LEASE_ERROR_MESSAGE = "Device sync job lease expired before completion.";
-const DEFAULT_DEVICE_SYNC_JOB_MAX_ATTEMPTS = 5;
 // Lease recovery and dedupe share the retained validation predicate. This does
 // not grant the credential-independent authority of accepted companion work.
 function retainedJunctionValidationSql(errorCode: string): string {
   return `
   provider = 'junction' and kind = 'resource' and (
-    (coalesce(json_extract(payload_json, '$.resource'), '') = 'blood_oxygen'
-      and coalesce(${errorCode}, '') = 'JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION')
+    coalesce(${errorCode}, '') = 'JUNCTION_CALENDAR_REFRESH_INCOMPLETE_NORMALIZATION'
     or (coalesce(json_extract(payload_json, '$.resource'), '') = 'electrocardiogram_voltage'
       and coalesce(${errorCode}, '') = 'JUNCTION_ECG_RECORDING_BINDING_INCOMPLETE')
   )
@@ -132,7 +134,7 @@ function requireJobRowString(
 ): string {
   const value = row[field];
   if (typeof value !== "string") {
-    throw new TypeError(`Expected device_job.${field} to be a string.`);
+    throw new ContractValidationError(`Expected device_job.${field} to be a string.`);
   }
   return value;
 }
@@ -143,7 +145,7 @@ function requireJobRowNumber(
 ): number {
   const value = row[field];
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new TypeError(`Expected device_job.${field} to be a number.`);
+    throw new ContractValidationError(`Expected device_job.${field} to be a number.`);
   }
   return value;
 }
@@ -154,7 +156,7 @@ function readJobRowNullableString(
 ): string | null {
   const value = row[field];
   if (value !== null && typeof value !== "string") {
-    throw new TypeError(`Expected device_job.${field} to be a string or null.`);
+    throw new ContractValidationError(`Expected device_job.${field} to be a string or null.`);
   }
   return value;
 }
@@ -167,7 +169,7 @@ function decodeStoredJobRow(row: Record<string, unknown>): StoredJobRow {
     && status !== "succeeded"
     && status !== "dead"
   ) {
-    throw new TypeError("Expected device_job.status to be a supported job status.");
+    throw new ContractValidationError("Expected device_job.status to be a supported job status.");
   }
 
   return {
@@ -293,7 +295,7 @@ export function findActiveDeviceSyncJobDedupeKeys(input: {
 }): ReadonlySet<string> {
   const dedupeKeys = [...new Set(input.dedupeKeys)];
   if (dedupeKeys.length > DEVICE_SYNC_ACTIVE_DEDUPE_KEY_LOOKUP_LIMIT) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Active device-sync dedupe lookup exceeds ${DEVICE_SYNC_ACTIVE_DEDUPE_KEY_LOOKUP_LIMIT} keys.`,
     );
   }
@@ -1295,7 +1297,7 @@ export function enqueueDeviceSyncJobInTransaction(
       status,
       created_at,
       updated_at
-    ) values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'queued', ?, ?)
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
   `).run(
     id,
     input.provider,
@@ -1304,6 +1306,7 @@ export function enqueueDeviceSyncJobInTransaction(
     stringifyJson(input.payload ?? {}),
     input.priority ?? 0,
     input.availableAt ?? now,
+    input.attempts ?? 0,
     input.maxAttempts ?? DEFAULT_DEVICE_SYNC_JOB_MAX_ATTEMPTS,
     input.dedupeKey ?? null,
     now,

@@ -1,21 +1,23 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { externalRefForFhir, hashClinicalFhirBaseUrl, hashClinicalFhirPatientId, type ClinicalDocumentExtractionOutput } from "@murphai/clinical-records";
+import type { ClinicalDocumentExtractionOutput } from "@murphai/clinical-records";
 import { initializeVault } from "@murphai/core";
 import { listCanonicalEntities, listMetricPoints } from "@murphai/query";
-import { importClinicalFhirSnapshot, minimizeClinicalDocumentImages } from "@murphai/vault-usecases/clinical-records";
-import { applyClinicalEnrichmentProposals, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, readClinicalEnrichmentStatus, readNextClinicalEnrichment } from "@murphai/vault-usecases/clinical-enrichment";
+import { minimizeClinicalDocumentImages } from "@murphai/vault-usecases/clinical-records";
+import { deferClinicalEnrichment, applyClinicalEnrichmentProposals, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "@murphai/vault-usecases/clinical-enrichment";
 import { describe, expect, it, vi } from "vitest";
 
-import { prepareClinicalEnrichmentDocument } from "../src/hosted-runtime/clinical-enrichment-document.ts";
-import { runOneHostedClinicalEnrichment, type HostedClinicalEnrichmentInput } from "../src/hosted-runtime/clinical-enrichment.ts";
-import { admitHostedClinicalEnrichmentWake, makeHostedClinicalEnrichmentWakeDue } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
+import { countClinicalEnrichmentDocumentPages, prepareClinicalEnrichmentDocument } from "../src/hosted-runtime/clinical-enrichment-document.ts";
+import { createHostedClinicalEnrichmentRunner, type HostedClinicalEnrichmentInput } from "../src/hosted-runtime/clinical-enrichment.ts";
+import { makeHostedClinicalEnrichmentWakeDue } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
 import { executeHostedClinicalEnrichmentWake } from "../src/hosted-runtime/events/clinical-enrichment.ts";
 import { readHostedSystemMailboxState, updateHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
 import { prepareHostedSystemMailboxItemForCheckpoint, type HostedSystemMailboxRuntime } from "../src/hosted-runtime/system-mailbox.ts";
+import { importClinicalEnrichmentSource, OCCURRED_AT, runCursorClinicalEnrichment, SOURCE_TEXT } from "./clinical-enrichment-source.fixture.ts";
 import { createHostedRuntimeResolvedConfig, createHostedRuntimeWorkspace } from "./hosted-runtime-test-helpers.ts";
 
 // Bootstrap/environment loading is unrelated to this deterministic data path.
@@ -27,8 +29,32 @@ vi.mock("../src/hosted-runtime/context.ts", () => ({
 }));
 
 const digest = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
-const OCCURRED_AT = "2020-03-12T12:00:00.000Z";
-const SOURCE_TEXT = "Synthetic laboratory report. Collected 2020-03-12T12:00:00Z. Serum glucose 90 mg/dL. Reference 70-99 mg/dL.";
+const hasPoppler = ["pdfinfo", "pdftoppm", "pdftotext"].every((command) => {
+  try { execFileSync(command, ["-v"], { stdio: "ignore" }); return true; }
+  catch { return false; }
+});
+
+// One synthetic text line per page; no patient fixture.
+function textPdf(lines: readonly string[]) {
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>",
+    `<< /Type /Pages /Kids [${lines.map((_, index) => `${4 + index * 2} 0 R`).join(" ")}] /Count ${lines.length} >>`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  for (const [index, line] of lines.entries()) {
+    const content = `BT /F1 12 Tf 40 740 Td (${line}) Tj ET`;
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + index * 2} 0 R >>`,
+      `<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream`);
+  }
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(Buffer.byteLength(pdf, "latin1"));
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = Buffer.byteLength(pdf, "latin1");
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
 const empty: ClinicalDocumentExtractionOutput = { status: "complete", records: [] };
 
 function runtime(): HostedSystemMailboxRuntime {
@@ -42,41 +68,24 @@ function runtime(): HostedSystemMailboxRuntime {
   };
 }
 
-async function importSource(vaultRoot: string, parent: { resourceType: "DocumentReference" | "DiagnosticReport"; status: string; revision?: string; omitClinicalDate?: boolean } = { resourceType: "DocumentReference", status: "current" }, document = { bytes: Buffer.from(SOURCE_TEXT), mediaType: "text/plain" }) {
-  const now = parent.revision ?? new Date().toISOString();
-  const fetchedAt = new Date(now).toISOString();
-  const bytes = document.bytes;
-  const sha256 = digest(bytes);
-  const resource = {
-    resourceType: parent.resourceType, id: "synthetic-lab-document", status: parent.status,
-    subject: { reference: "Patient/synthetic-patient" }, meta: { lastUpdated: now },
-    ...(!parent.omitClinicalDate ? { date: OCCURRED_AT } : {}), type: { text: "Synthetic lab report" },
-    ...(parent.resourceType === "DocumentReference"
-      ? { content: [{ attachment: { contentType: document.mediaType, url: "Binary/synthetic-lab-document" } }] }
-      : { code: { text: "Synthetic lab report" }, ...(!parent.omitClinicalDate ? { effectiveDateTime: OCCURRED_AT } : {}), presentedForm: [{ contentType: document.mediaType, url: "Binary/synthetic-lab-document" }] }),
-  };
-  const content = JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: [{ resource }] });
-  const imported = await importClinicalFhirSnapshot({
-    vaultRoot, connectionId: "synthetic-connection", retrievalJobId: `synthetic-retrieval-${digest(now).slice(0, 12)}`,
-    retrievalProtocol: "query-slices-v2", sourceSystem: "epic-fhir", fetchedAt,
-    fhirBaseUrlHash: hashClinicalFhirBaseUrl("https://ehr.example.test/fhir"),
-    patientIdHash: hashClinicalFhirPatientId("synthetic-patient"),
-    requestedScopes: [`patient/${parent.resourceType}.read`], grantedScopes: [`patient/${parent.resourceType}.read`],
-    retrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: parent.resourceType, coverage: "whole-family", queryFingerprint: "a".repeat(64) }],
-    completedRetrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole" }],
-    pages: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: parent.resourceType, content }],
-    documentAttachments: [{ parentPageSha256: digest(content), resourceType: parent.resourceType, resourceId: resource.id, attachmentIndex: 0, status: "downloaded", relativePath: `attachments/${sha256}.bin`, sha256, byteLength: bytes.length, mediaType: document.mediaType }],
-    attachments: [{ relativePath: `attachments/${sha256}.bin`, contentBase64: bytes.toString("base64") }],
-  });
-  const job = await enqueueClinicalEnrichment({ vaultRoot, manifestPath: imported.manifestPath, manifestSha256: imported.manifestSha256 });
-  await admitHostedClinicalEnrichmentWake({ vaultRoot, jobId: job.jobId, userId: "synthetic-member", occurredAt: fetchedAt });
-  const parentExternalRef = externalRefForFhir({ fhirBaseUrlHash: hashClinicalFhirBaseUrl("https://ehr.example.test/fhir"),
-    patientIdHash: hashClinicalFhirPatientId("synthetic-patient"), sourceSystem: "epic-fhir",
-    resourceType: parent.resourceType, resourceId: resource.id, version: now });
-  return { ...job, fetchedAt, manifestPath: imported.manifestPath, manifestSha256: imported.manifestSha256, parentExternalRef, rawRef: path.posix.join(path.posix.dirname(imported.manifestPath), `attachments/${sha256}.bin`), sha256 };
-}
-
 describe("clinical enrichment import-to-query flow", () => {
+  it("schedules a fresh cache wait after an extraction retry expires", async () => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-retry-deadline-");
+    try {
+      const { vaultRoot } = workspace;
+      await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
+      const { jobId } = await importClinicalEnrichmentSource(vaultRoot);
+      await deferClinicalEnrichment({ vaultRoot, jobId, reason: "Synthetic extraction retry", nextAttemptAt: OCCURRED_AT });
+      const selection = { vaultRoot, runtime: runtime(), runtimeEnv: {}, allowedRouteActions: ["apply-clinical-enrichment"] as const };
+      const before = Date.now();
+      const result = await prepareHostedSystemMailboxItemForCheckpoint(selection);
+      expect(result?.status).toBe("preempted");
+      const [item] = (await readHostedSystemMailboxState(vaultRoot)).pending;
+      expect(Date.parse(item!.nextAttemptAt!)).toBeGreaterThanOrEqual(before + 60_000);
+      expect(await prepareHostedSystemMailboxItemForCheckpoint(selection)).toBeNull();
+    } finally { await workspace.cleanup(); }
+  });
+
   it.each([false, true])("waits for source publication during image repair (previous repair: %s)", async (previousRepair) => {
     const workspace = await createHostedRuntimeWorkspace("clinical-enrichment-repair-");
     const { vaultRoot } = workspace;
@@ -90,7 +99,7 @@ describe("clinical enrichment import-to-query flow", () => {
     try {
       await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
       const html = `<p>${SOURCE_TEXT}</p><img src="data:image/png;base64,${firstImage.toString("base64")}"><img src="data:image/png;base64,${secondImage.toString("base64")}">`;
-      const job = await importSource(vaultRoot, { resourceType: "DocumentReference", status: "current" }, { bytes: Buffer.from(html), mediaType: "text/html" });
+      const job = await importClinicalEnrichmentSource(vaultRoot, { resourceType: "DocumentReference", status: "current" }, { bytes: Buffer.from(html), mediaType: "text/html" });
       const repairInput = { vaultRoot, manifestPath: job.manifestPath, manifestSha256: job.manifestSha256, attachmentRelativePath: path.posix.relative(path.posix.dirname(job.manifestPath), job.rawRef) };
       if (previousRepair) await minimizeClinicalDocumentImages({ ...repairInput, reviewedImageSha256s: [digest(firstImage)] });
       const work = await readNextClinicalEnrichment({ vaultRoot });
@@ -124,14 +133,14 @@ describe("clinical enrichment import-to-query flow", () => {
       const executeExtraction = vi.fn<NonNullable<HostedClinicalEnrichmentInput["executeExtraction"]>>(async (request) => {
         expect(request.source.sha256).toBe(retainedDigest);
         expect(request.extractedText).toBe(SOURCE_TEXT);
-        return request.family !== "labs" ? empty : { status: "complete", records: [{ dateBasis: "document", dateEvidence: "Collected 2020-03-12T12:00:00Z", payload: {
+        return { status: "complete", records: [{ dateBasis: "document", dateEvidence: "Collected 2020-03-12T12:00:00Z", payload: {
           kind: "test", occurredAt: OCCURRED_AT, title: "Synthetic glucose", note: null, testName: "Glucose", specimenType: "serum", resultStatus: "normal",
           results: [{ analyte: "Glucose", value: 90, unit: "mg/dL" }],
         } }] };
       });
-      const input: HostedClinicalEnrichmentInput = { abortSignal: new AbortController().signal, codexHome: null, env: {}, vaultRoot,
+      const input: HostedClinicalEnrichmentInput = { codexHome: null, env: {}, vaultRoot,
         memberId: "synthetic-member", resolveRuntimeAuthority: async () => "current", onStateMutation() {}, executeExtraction };
-      expect(await runOneHostedClinicalEnrichment(input)).toBe("settled");
+      expect(await runCursorClinicalEnrichment(input)).toBe("settled");
       // Retained image tags still leave visual coverage unresolved; supported text survives.
       expect(await applyClinicalEnrichmentProposals({ vaultRoot, jobId: job.jobId })).toMatchObject({ counts: { created: 1, held: 1 } });
       expect((await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).holdReasons)
@@ -144,17 +153,94 @@ describe("clinical enrichment import-to-query flow", () => {
     }
   });
 
+  it("drains a job's cached pages in order in one wake and keeps an interrupted drain due", async () => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-enrichment-drain-");
+    const { vaultRoot } = workspace;
+    try {
+      await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
+      const at = (page: number) => `2020-03-1${page}T12:00:00Z`;
+      const text = [1, 2, 3].map((page) => `Synthetic page ${page}. Collected ${at(page)}. Serum glucose ${90 + page} mg/dL.`.padEnd(11_000, ".")).join("");
+      const job = await importClinicalEnrichmentSource(vaultRoot, undefined, { bytes: Buffer.from(text), mediaType: "text/plain" });
+      const units = await planClinicalExtractionUnits({ vaultRoot, limit: 10,
+        countPages: (document) => countClinicalEnrichmentDocumentPages({ vaultRoot, ...document }) });
+      expect(units.map((unit) => unit.page)).toEqual([1, 2, 3]);
+      for (const unit of units) {
+        await saveClinicalExtraction({ vaultRoot, unit, totalPages: 3, outputs: { labs: { status: "complete", records: [{
+          dateBasis: "document", dateEvidence: `Collected ${at(unit.page)}`, payload: { kind: "test", occurredAt: at(unit.page), title: `Synthetic glucose ${unit.page}`,
+            note: null, testName: "Glucose", specimenType: "serum", resultStatus: "normal", results: [{ analyte: "Glucose", value: 90 + unit.page, unit: "mg/dL" }] } }] },
+        measurements: empty, history: empty } });
+      }
+      const wake = (await readHostedSystemMailboxState(vaultRoot)).pending[0]!.wake;
+      if (wake.kind !== "clinical-records.enrichment-requested") throw new Error("Expected the clinical wake.");
+      // A cooperative yield after the first page stops the drain but leaves the wake due now.
+      let steps = 0;
+      const interrupted = await executeHostedClinicalEnrichmentWake({ wake, vaultRoot, shouldYield: () => steps++ > 0 });
+      expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ counts: { pages: 1 } });
+      expect(Date.parse(interrupted.nextWakeAt ?? "")).toBeLessThanOrEqual(Date.now());
+      // The next wake applies the remaining cached pages back to back and finishes the job.
+      await executeHostedClinicalEnrichmentWake({ wake, vaultRoot });
+      expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "complete", counts: { pages: 3, created: 3 } });
+      expect((await listMetricPoints(vaultRoot, { limit: 10 })).map((point) => point.value).sort()).toEqual([91, 92, 93]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it.skipIf(!hasPoppler)("extracts a real three-page PDF in one grouped pass and applies each page", async () => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-enrichment-page-group-");
+    const { vaultRoot } = workspace;
+    const at = (page: number) => `2020-03-1${page}T12:00:00Z`;
+    const scratch: string[] = [];
+    const onError = vi.fn();
+    try {
+      await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
+      const lines = [1, 2, 3].map((page) => `Synthetic page ${page}. Collected ${at(page)}. Serum glucose ${90 + page} mg/dL.`);
+      const job = await importClinicalEnrichmentSource(vaultRoot, undefined, { bytes: textPdf(lines), mediaType: "application/pdf" });
+      const executeExtraction = vi.fn<NonNullable<HostedClinicalEnrichmentInput["executeExtraction"]>>(async (request) => {
+        const pages = request.renderedPages ?? [];
+        expect(pages.map(({ page }) => page)).toEqual([1, 2, 3]);
+        for (const page of pages) {
+          // Each page renders into its own scratch root, which the assignment binds.
+          expect((await readFile(page.path)).toString("ascii", 12, 16)).toBe("IHDR");
+          expect(request.scratchRoots?.some((root) => page.path.startsWith(`${root}${path.sep}`))).toBe(true);
+        }
+        scratch.push(...request.scratchRoots ?? []);
+        expect(request.extractedText).toBe(lines.map((line, index) => `--- page ${index + 1} ---\n${line}`).join("\n\n"));
+        return { status: "complete", records: pages.map(({ page }) => ({
+          dateBasis: "document" as const, dateEvidence: `Collected ${at(page)}`, page, payload: { kind: "test" as const, occurredAt: at(page), title: `Synthetic glucose ${page}`,
+            note: null, testName: "Glucose", specimenType: "serum", resultStatus: "normal" as const, results: [{ analyte: "Glucose", value: 90 + page, unit: "mg/dL" }] } })) };
+      });
+      const runner = createHostedClinicalEnrichmentRunner({ codexHome: null, env: {}, memberId: "synthetic-member", vaultRoot, onStateMutation() {}, onError, executeExtraction });
+      runner.kick();
+      // Real poppler rendering of three pages can outlast the default one-second wait.
+      await vi.waitFor(() => expect(executeExtraction).toHaveBeenCalledOnce(), { timeout: 30_000 });
+      await vi.waitFor(() => expect(runner.hasOwnedWork()).toBe(false), { timeout: 30_000 });
+      expect(onError).not.toHaveBeenCalled();
+      for (const root of scratch) await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+      // Every page has its own cache entry, so planning finds nothing left to extract.
+      expect(await planClinicalExtractionUnits({ vaultRoot, limit: 10, countPages: (document) => countClinicalEnrichmentDocumentPages({ vaultRoot, ...document }) })).toEqual([]);
+      const wake = (await readHostedSystemMailboxState(vaultRoot)).pending[0]!.wake;
+      if (wake.kind !== "clinical-records.enrichment-requested") throw new Error("Expected the clinical wake.");
+      await executeHostedClinicalEnrichmentWake({ wake, vaultRoot });
+      expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "complete", counts: { pages: 3, created: 3 } });
+      expect((await listMetricPoints(vaultRoot, { limit: 10 })).map((point) => point.value).sort()).toEqual([91, 92, 93]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
   it("applies prepared work when mailbox order differs from the extraction queue", async () => {
     const workspace = await createHostedRuntimeWorkspace("clinical-enrichment-queue-order-");
     const { vaultRoot } = workspace;
     try {
       await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
-      const prepared = await importSource(vaultRoot, {
+      const prepared = await importClinicalEnrichmentSource(vaultRoot, {
         resourceType: "DocumentReference", status: "current", revision: "2020-03-12T12:00:00.000Z",
       });
-      const waiting = await importSource(vaultRoot, {
+      // Distinct bytes: an identical document would reuse the ready job's extraction.
+      const waiting = await importClinicalEnrichmentSource(vaultRoot, {
         resourceType: "DiagnosticReport", status: "final", revision: "2020-03-13T12:00:00.000Z",
-      });
+      }, { bytes: Buffer.from(`${SOURCE_TEXT} Second report.`), mediaType: "text/plain" });
       // The queues have independent durable order: application can encounter
       // an unextracted job before the extractor's prepared head.
       await updateHostedSystemMailboxState(vaultRoot, state => ({ pending: [...state.pending].reverse() }));
@@ -180,8 +266,9 @@ describe("clinical enrichment import-to-query flow", () => {
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: prepared.jobId }))
         .toMatchObject({ counts: { created: 1, pages: 1 } });
       expect((await listMetricPoints(vaultRoot, { limit: 10 })).map(point => point.value)).toEqual([90]);
-      expect(await readNextClinicalEnrichment({ vaultRoot })).toEqual({ status: "advance", jobId: prepared.jobId });
-      expect(await readNextClinicalEnrichment({ vaultRoot })).toMatchObject({ jobId: waiting.jobId });
+      // The same drain finished the prepared job; the waiting job is next.
+      expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: prepared.jobId })).toMatchObject({ status: "complete" });
+      expect(await readNextClinicalEnrichment({ vaultRoot })).toMatchObject({ status: "extract", jobId: waiting.jobId });
     } finally { await workspace.cleanup(); }
   });
 
@@ -195,12 +282,12 @@ describe("clinical enrichment import-to-query flow", () => {
     const { vaultRoot } = workspace;
     try {
       await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
-      const job = await importSource(vaultRoot, parent);
+      const job = await importClinicalEnrichmentSource(vaultRoot, parent);
       const executeExtraction = vi.fn<NonNullable<HostedClinicalEnrichmentInput["executeExtraction"]>>(async (request) => {
         await request.beforeProviderEntry?.();
         expect(request.source.rawRef).toBe(job.rawRef);
         expect(request.extractedText).toBe(SOURCE_TEXT);
-        return request.family !== "labs" ? empty : {
+        return {
           status: "complete", records: [{ dateBasis: "document", dateEvidence: "Collected 2020-03-12T12:00:00Z", page: 1, payload: {
             kind: "test", occurredAt: OCCURRED_AT, title: "Synthetic serum glucose", note: null,
             testName: "Glucose", specimenType: "serum", resultStatus: "normal",
@@ -209,12 +296,12 @@ describe("clinical enrichment import-to-query flow", () => {
         };
       });
       const input: HostedClinicalEnrichmentInput = {
-        abortSignal: new AbortController().signal, codexHome: null, env: {}, vaultRoot,
+        codexHome: null, env: {}, vaultRoot,
         memberId: "synthetic-member", resolveRuntimeAuthority: async () => "current",
         onStateMutation() {}, async onWorkUpdated() {}, executeExtraction,
       };
-      expect(await runOneHostedClinicalEnrichment(input)).toBe("settled");
-      expect(executeExtraction).toHaveBeenCalledTimes(3);
+      expect(await runCursorClinicalEnrichment(input)).toBe("settled");
+      expect(executeExtraction).toHaveBeenCalledOnce();
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "prepared" });
       expect(await applyClinicalEnrichmentProposals({ vaultRoot, jobId: job.jobId })).toMatchObject({ counts: { created: 1 }, readback: { verifiedCount: 1 } });
       const tests = await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["test"], limit: 10 });
@@ -225,10 +312,10 @@ describe("clinical enrichment import-to-query flow", () => {
       });
       expect(tests[0]?.attributes.evidence).toEqual([expect.not.objectContaining({ page: expect.anything() })]);
       expect((await listMetricPoints(vaultRoot, { limit: 10 })).map((point) => point.value)).toEqual([90]);
-      expect(await runOneHostedClinicalEnrichment(input)).toBe("settled");
-      expect(await runOneHostedClinicalEnrichment(input)).toBe("idle");
+      expect(await runCursorClinicalEnrichment(input)).toBe("settled");
+      expect(await runCursorClinicalEnrichment(input)).toBe("idle");
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "complete", counts: { created: 1, documents: 1, pages: 1 } });
-      expect(executeExtraction).toHaveBeenCalledTimes(3);
+      expect(executeExtraction).toHaveBeenCalledOnce();
     } finally { await workspace.cleanup(); }
   });
 
@@ -259,8 +346,8 @@ describe("clinical enrichment import-to-query flow", () => {
     try {
       await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
       const activeStatus = resourceType === "DocumentReference" ? "current" : "final";
-      const old = await importSource(vaultRoot, { resourceType, status: activeStatus, revision: oldRevision, omitClinicalDate });
-      const prepare = async (job: Awaited<ReturnType<typeof importSource>>) => {
+      const old = await importClinicalEnrichmentSource(vaultRoot, { resourceType, status: activeStatus, revision: oldRevision, omitClinicalDate });
+      const prepare = async (job: Awaited<ReturnType<typeof importClinicalEnrichmentSource>>) => {
         expect(await readNextClinicalEnrichment({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "extract" });
         await persistClinicalEnrichmentProposals({ vaultRoot, jobId: job.jobId, sourceSha256: job.sha256, page: 1, totalPages: 1,
           outputs: { measurements: empty, history: empty, labs: { status: "complete", records: [{ dateBasis: "document", dateEvidence: "Collected 2020-03-12T12:00:00Z", payload: {
@@ -274,14 +361,14 @@ describe("clinical enrichment import-to-query flow", () => {
         await applyClinicalEnrichmentProposals({ vaultRoot, jobId: old.jobId });
         expect((await listMetricPoints(vaultRoot, { limit: 10 })).map((point) => point.value)).toEqual([90]);
       }
-      await importSource(vaultRoot, { resourceType, status: nextStatus, revision: nextRevision, omitClinicalDate });
+      await importClinicalEnrichmentSource(vaultRoot, { resourceType, status: nextStatus, revision: nextRevision, omitClinicalDate });
       expect(await listMetricPoints(vaultRoot, { limit: 10 })).toEqual([]);
       if (!applyBeforeWithdrawal) {
         expect((await applyClinicalEnrichmentProposals({ vaultRoot, jobId: old.jobId })).counts).toMatchObject({ created: 0, held: 1 });
         await readNextClinicalEnrichment({ vaultRoot, jobId: old.jobId });
         expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: old.jobId })).toMatchObject({ status: "blocked" });
       }
-      const restored = await importSource(vaultRoot, { resourceType, status: activeStatus, revision: restoredRevision, omitClinicalDate });
+      const restored = await importClinicalEnrichmentSource(vaultRoot, { resourceType, status: activeStatus, revision: restoredRevision, omitClinicalDate });
       // Identical bytes reuse proposals, but the restored parent owns publication.
       expect(await readNextClinicalEnrichment({ vaultRoot, jobId: restored.jobId })).toMatchObject({ status: "apply" });
       await applyClinicalEnrichmentProposals({ vaultRoot, jobId: restored.jobId });
@@ -298,15 +385,15 @@ describe("clinical enrichment import-to-query flow", () => {
     const { vaultRoot } = workspace;
     try {
       await initializeVault({ vaultRoot, timezone: "UTC", createdAt: new Date().toISOString() });
-      const job = await importSource(vaultRoot, parent);
+      const job = await importClinicalEnrichmentSource(vaultRoot, parent);
       const executeExtraction = vi.fn<NonNullable<HostedClinicalEnrichmentInput["executeExtraction"]>>(async () => empty);
       const input: HostedClinicalEnrichmentInput = {
-        abortSignal: new AbortController().signal, codexHome: null, env: {}, vaultRoot,
+        codexHome: null, env: {}, vaultRoot,
         memberId: "synthetic-member", resolveRuntimeAuthority: async () => "current",
         onStateMutation() {}, async onWorkUpdated() {}, executeExtraction,
       };
-      await runOneHostedClinicalEnrichment(input);
-      await runOneHostedClinicalEnrichment(input);
+      await runCursorClinicalEnrichment(input);
+      await runCursorClinicalEnrichment(input);
       expect(executeExtraction).not.toHaveBeenCalled();
       expect(await listMetricPoints(vaultRoot, { limit: 10 })).toEqual([]);
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "blocked" });
@@ -319,7 +406,7 @@ describe("clinical enrichment import-to-query flow", () => {
     const { vaultRoot } = workspace;
     try {
       await initializeVault({ vaultRoot, timezone: "UTC", createdAt: new Date().toISOString() });
-      const job = await importSource(vaultRoot);
+      const job = await importClinicalEnrichmentSource(vaultRoot);
       const selection = {
         allowedRouteActions: ["apply-clinical-enrichment"] as const,
         runtime: runtime(), runtimeEnv: {}, vaultRoot,
@@ -331,7 +418,7 @@ describe("clinical enrichment import-to-query flow", () => {
         await request.beforeProviderEntry?.();
         expect(request.source).toEqual({ rawRef: job.rawRef, sha256: job.sha256, mediaType: "text/plain", clinicalOccurredAt: OCCURRED_AT, recordedAt: job.fetchedAt });
         expect(request.extractedText).toBe(SOURCE_TEXT);
-        return request.family !== "labs" ? empty : {
+        return {
           status: "complete", records: [{ dateBasis: "document", dateEvidence: "Collected 2020-03-12T12:00:00Z", page: 1, excerpt: "Serum glucose 90 mg/dL.", payload: {
             kind: "test", occurredAt: OCCURRED_AT, title: "Synthetic serum glucose", note: null, testName: "Glucose",
             specimenType: "serum", resultStatus: "normal",
@@ -340,20 +427,20 @@ describe("clinical enrichment import-to-query flow", () => {
         };
       });
       const runnerInput: HostedClinicalEnrichmentInput = {
-        abortSignal: new AbortController().signal, codexHome: null, env: {}, vaultRoot,
+        codexHome: null, env: {}, vaultRoot,
         memberId: "synthetic-member", resolveRuntimeAuthority: async () => "current",
         onStateMutation() {},
         async onWorkUpdated(jobId) { await makeHostedClinicalEnrichmentWakeDue({ vaultRoot, jobId }); },
         executeExtraction,
       };
-      expect(await runOneHostedClinicalEnrichment(runnerInput)).toBe("settled");
-      expect(executeExtraction).toHaveBeenCalledTimes(3);
+      expect(await runCursorClinicalEnrichment(runnerInput)).toBe("settled");
+      expect(executeExtraction).toHaveBeenCalledOnce();
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "prepared" });
       expect(await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["test"], limit: 10 })).toEqual([]);
 
       // A new runner instance after restart finds frozen proposals without another model call.
-      expect(await runOneHostedClinicalEnrichment({ ...runnerInput, abortSignal: new AbortController().signal })).toBe("idle");
-      expect(executeExtraction).toHaveBeenCalledTimes(3);
+      expect(await runCursorClinicalEnrichment(runnerInput)).toBe("idle");
+      expect(executeExtraction).toHaveBeenCalledOnce();
       const queued = (await readHostedSystemMailboxState(vaultRoot)).pending[0]!;
       if (queued.wake.kind !== "clinical-records.enrichment-requested") throw new Error("Synthetic enrichment wake missing.");
       expect(await executeHostedClinicalEnrichmentWake({ vaultRoot, wake: queued.wake, shouldYield: () => true })).toMatchObject({ backgroundMaintenanceYielded: true });
@@ -361,8 +448,13 @@ describe("clinical enrichment import-to-query flow", () => {
       expect(await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["test"], limit: 10 })).toEqual([]);
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "prepared" });
 
-      // The actual mailbox handler performs the separate canonical write once foreground yields.
-      expect(await prepareHostedSystemMailboxItemForCheckpoint(selection)).toMatchObject({ status: "preempted" });
+      // The actual mailbox handler performs the separate canonical write once foreground
+      // yields, and its cursor drain finishes the one-page job in the same pass.
+      expect(await prepareHostedSystemMailboxItemForCheckpoint(selection)).toMatchObject({ status: "processed" });
+      // A replay after the private write recovers proof against the original run shard.
+      const changeRun = { runId: job.retrievalJobId, generation: 2 };
+      expect(await executeHostedClinicalEnrichmentWake({ vaultRoot, wake: { ...queued.wake, changeRun } }))
+        .toMatchObject({ postCheckpointRecord: { request: { kind: "change-receipt", ...changeRun } } });
       const tests = await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["test"], limit: 10 });
       expect(tests).toHaveLength(1);
       expect(tests[0]?.attributes).toMatchObject({
@@ -377,13 +469,11 @@ describe("clinical enrichment import-to-query flow", () => {
       })]));
       expect(digest(await readFile(path.join(vaultRoot, job.rawRef)))).toBe(job.sha256);
 
-      expect(await runOneHostedClinicalEnrichment(runnerInput)).toBe("settled");
-      expect(await runOneHostedClinicalEnrichment(runnerInput)).toBe("idle");
+      // The drain already finished the job and removed its pointer with the final apply.
+      expect(await runCursorClinicalEnrichment(runnerInput)).toBe("idle");
       expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({ status: "complete", counts: { created: 1, documents: 1, pages: 1 } });
-      await makeHostedClinicalEnrichmentWakeDue({ vaultRoot, jobId: job.jobId });
-      expect(await prepareHostedSystemMailboxItemForCheckpoint(selection)).toMatchObject({ status: "processed" });
       expect((await readHostedSystemMailboxState(vaultRoot)).pending).toEqual([]);
-      expect(executeExtraction).toHaveBeenCalledTimes(3);
+      expect(executeExtraction).toHaveBeenCalledOnce();
       expect(await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["test"], limit: 10 })).toHaveLength(1);
     } finally {
       await workspace.cleanup();

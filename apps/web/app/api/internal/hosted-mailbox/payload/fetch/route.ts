@@ -1,3 +1,4 @@
+import { parseInput } from "@murphai/hosted-execution/request-input";
 import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/src/lib/prisma";
 import { requireHostedRuntimeCallbackTx } from "@/src/lib/hosted-execution/runtime-owner";
@@ -8,7 +9,7 @@ import {
 } from "@murphai/hosted-execution/parsers";
 
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import {
   fetchHostedMailboxPayload,
@@ -23,8 +24,9 @@ import {
 } from "@/src/lib/hosted-mailbox/runtime-access";
 import {
   resolveHostedRuntimeAiUsageGate,
+  hostedRuntimeUsageMemberSelect,
 } from "@/src/lib/hosted-orchestration/runtime-usage-decision";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
 import {
   hostedOnboardingError,
@@ -42,15 +44,17 @@ type HostedRuntimeMailboxPayloadAiUsageItem = {
 };
 
 export const POST = withJsonError(async (request: Request) => {
-  const userId = await requireHostedCloudflareCallbackRequest(request, {
+  const { payload, userId } = await requireHostedCloudflareCallbackJsonRequest(request, {
     runtimeAuthority: "caller_transaction",
     maxBodyBytes: HOSTED_MAILBOX_PAYLOAD_FETCH_CALLBACK_BODY_LIMIT_BYTES,
   });
-  const body = parseHostedMailboxPayloadFetchRequest(await readOptionalJsonObject(request));
+  const body = parseInput(requireJsonObject(payload), parseHostedMailboxPayloadFetchRequest);
   const authority = readHostedRuntimeCallbackAuthority(request);
   const response = await getPrisma().$transaction(async (tx) => {
     await requireHostedRuntimeCallbackTx(tx, userId, authority ? { ...authority, userId } : null);
+    const memberState = await tx.hostedMember.findUnique({ where: { id: userId }, select: hostedRuntimeUsageMemberSelect });
     await requireHostedRuntimeMailboxActiveAccess(userId, {
+      memberState,
       prisma: tx,
       code: "HOSTED_RUNTIME_MAILBOX_PAYLOAD_USER_INACTIVE",
       message: "Hosted runtime mailbox payload access is not active.",
@@ -63,6 +67,7 @@ export const POST = withJsonError(async (request: Request) => {
     const item = mailboxItem?.id === body.mailboxItemId ? mailboxItem : null;
     await requireHostedRuntimeMailboxPayloadAiUsageAccess({
       item,
+      memberState: memberState ?? undefined,
       prisma: tx,
       userId,
     });
@@ -78,6 +83,7 @@ export const POST = withJsonError(async (request: Request) => {
 
 async function requireHostedRuntimeMailboxPayloadAiUsageAccess(input: {
   item: HostedRuntimeMailboxPayloadAiUsageItem | null;
+  memberState: Parameters<typeof resolveHostedRuntimeAiUsageGate>[0]["memberState"];
   prisma: Prisma.TransactionClient;
   userId: string;
 }): Promise<void> {
@@ -115,6 +121,7 @@ async function requireHostedRuntimeMailboxPayloadAiUsageAccess(input: {
 
   const gate = await resolveHostedRuntimeAiUsageGate({
     mode: "read_first",
+    memberState: input.memberState,
     prisma: input.prisma,
     userId: input.userId,
   });

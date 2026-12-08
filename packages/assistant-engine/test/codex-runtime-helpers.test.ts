@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const codexAppServerMocks = vi.hoisted(() => ({
   executeCodexAppServerTurn: vi.fn(),
   preinitializeCodexAppServer: vi.fn(),
-  startCodexAppServerRealtime: vi.fn(),
   readCodexAppServerTurnFailureContext: vi.fn(),
 }))
 const diagnosticsMocks = vi.hoisted(() => ({
@@ -16,7 +15,6 @@ const turnsMocks = vi.hoisted(() => ({
 vi.mock('../src/assistant-codex.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/assistant-codex.ts')>()),
   executeCodexAppServerTurn: codexAppServerMocks.executeCodexAppServerTurn,
-  startCodexAppServerRealtime: codexAppServerMocks.startCodexAppServerRealtime,
   preinitializeCodexAppServer:
     codexAppServerMocks.preinitializeCodexAppServer,
   readCodexAppServerTurnFailureContext:
@@ -45,9 +43,6 @@ import {
 } from '@murphai/operator-config/vault-cli-contracts'
 
 import {
-  assistantModelTargetToProviderConfigInput,
-} from '@murphai/operator-config/assistant-backend'
-import {
   createAssistantBinding,
   getAssistantBindingContextLines,
 } from '../src/assistant/bindings.ts'
@@ -65,17 +60,10 @@ import {
   recordCodexAttemptFailed,
 } from '../src/assistant/codex-turn/attempt-observability.ts'
 import {
-  executeCodexAssistantTurnFromInput,
   executeCodexAssistantTurnAttempt as executeCodexAssistantTurnAttemptUnchecked,
   executeCodexAssistantTurnAttemptFromInput,
-  prepareHostedCodexAssistantProcess,
-  startHostedCodexAssistantVoice,
-  resolveCodexAssistantCapabilities,
-  resolveCodexAssistantLabel,
-  resolveCodexAssistantTargetCapabilities,
 } from '../src/assistant/codex-runtime.ts'
 import {
-  MURPH_DYNAMIC_TOOLS,
   resolveMurphDynamicTools,
 } from '../src/assistant-codex/dynamic-tools.ts'
 import type { CodexThreadIdentity } from '../src/assistant/codex-thread-route.ts'
@@ -241,7 +229,6 @@ function executeCodexAssistantTurnAttempt(
 afterEach(() => {
   codexAppServerMocks.executeCodexAppServerTurn.mockReset()
   codexAppServerMocks.preinitializeCodexAppServer.mockReset()
-  codexAppServerMocks.startCodexAppServerRealtime.mockReset()
   codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReset()
   diagnosticsMocks.recordAssistantDiagnosticEvent.mockReset()
   turnsMocks.appendAssistantTurnReceiptEvent.mockReset()
@@ -257,31 +244,6 @@ function readProviderTraceRawEvent(
   }
 
   return event.rawEvent as Record<string, unknown>
-}
-
-function findProviderTraceRawEvent(
-  events: readonly AssistantProviderTraceEvent[],
-  providerTraceKind: string,
-): Record<string, unknown> {
-  const rawEvents = events
-    .map((event) => readProviderTraceRawEvent(event))
-    .filter((event) => event.providerTraceKind === providerTraceKind)
-  if (rawEvents.length !== 1) {
-    throw new Error(
-      `expected exactly one provider trace kind ${providerTraceKind}, got ${rawEvents.length}`,
-    )
-  }
-
-  return rawEvents[0]!
-}
-
-function findProviderTraceRawEvents(
-  events: readonly AssistantProviderTraceEvent[],
-  providerTraceKind: string,
-): Record<string, unknown>[] {
-  return events
-    .map((event) => readProviderTraceRawEvent(event))
-    .filter((event) => event.providerTraceKind === providerTraceKind)
 }
 
 function findProviderPromptSizeTraceRawEvent(
@@ -305,30 +267,6 @@ function findProviderPromptSizeTraceRawEvent(
 }
 
 describe('Codex assistant registry helpers', () => {
-
-  it('finish_without_reply description does not claim to withdraw completed replies', () => {
-    const finishWithoutReply = MURPH_DYNAMIC_TOOLS.find(
-      (tool) => tool.name === 'finish_without_reply',
-    )
-    expect(finishWithoutReply?.description).toBe(
-      'Finish the current response without adding a new text reply. This does not withdraw a reply you already completed earlier in the turn.',
-    )
-  })
-
-  it('resolves provider labels for Codex app-server variants', () => {
-    expect(
-      resolveCodexAssistantLabel(
-        normalizeAssistantProviderConfig({
-          provider: 'codex-cli',
-          oss: false,
-        }),
-      ),
-    ).toBe('Codex app-server')
-
-    expect(() => normalizeAssistantProviderConfig({ provider: 'codex-cli', oss: true }))
-      .toThrow(/must use OpenAI/u)
-  })
-
   it('extracts Codex usage from sparse provider metadata', () => {
     expect(
       extractCodexAssistantProviderUsage({
@@ -434,12 +372,12 @@ describe('Codex assistant registry helpers', () => {
 
   it.each([
     {
-      requestedModel: 'gpt-5.6-luna',
-      servedModel: 'gpt-6.1-sol',
+      requestedModel: 'gpt-6-luna',
+      servedModel: 'gpt-6.2-sol',
     },
     {
-      requestedModel: 'gpt-6.1-sol',
-      servedModel: 'gpt-5.6-luna',
+      requestedModel: 'gpt-6.2-sol',
+      servedModel: 'gpt-6-luna',
     },
   ])(
     'attributes canonical $requestedModel reroutes to served $servedModel',
@@ -515,14 +453,14 @@ describe('Codex assistant registry helpers', () => {
     const usage = extractExactCodexAssistantProviderUsage({
       providerConfig: normalizeAssistantProviderConfig({
         provider: 'codex-cli',
-        model: 'gpt-5.6-luna',
+        model: 'gpt-6-luna',
         modelProvider: 'openai',
         oss: false,
       }),
       rawEvents: [
         {
           method: 'model/rerouted',
-          params: { toModel: 'gpt-6.1-sol' },
+          params: { toModel: 'gpt-6.2-sol' },
         },
         {
           method: 'turn/started',
@@ -545,8 +483,8 @@ describe('Codex assistant registry helpers', () => {
     })
 
     expect(usage).toMatchObject({
-      requestedModel: 'gpt-5.6-luna',
-      servedModel: 'gpt-5.6-luna',
+      requestedModel: 'gpt-6-luna',
+      servedModel: 'gpt-6-luna',
     })
   })
 
@@ -554,11 +492,11 @@ describe('Codex assistant registry helpers', () => {
     {
       expectedPricingBasis: 'openai-flex' as const,
       requestedModel: 'gpt-5.4-mini',
-      servedModel: 'gpt-6.1-sol',
+      servedModel: 'gpt-6.2-sol',
     },
     {
       expectedPricingBasis: 'standard' as const,
-      requestedModel: 'gpt-6.1-sol',
+      requestedModel: 'gpt-6.2-sol',
       servedModel: 'gpt-5.4-mini',
     },
   ])(
@@ -606,7 +544,7 @@ describe('Codex assistant registry helpers', () => {
       method: 'thread/settings/updated',
       params: {
         threadSettings: {
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           serviceTier: 'flex',
         },
@@ -616,7 +554,7 @@ describe('Codex assistant registry helpers', () => {
       method: 'thread.settings.updated',
       params: {
         thread_settings: {
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           model_provider: 'hosted-openai',
           service_tier: 'flex',
         },
@@ -624,27 +562,27 @@ describe('Codex assistant registry helpers', () => {
     }
 
     expect(resolveCodexAssistantProviderTokenPricingBasis({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       modelProvider: 'openai',
       serviceTier: 'flex',
     })).toBe('openai-flex')
     expect(resolveCodexAssistantProviderTokenPricingBasis({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-astra',
       modelProvider: 'hosted-openai',
       serviceTier: 'flex',
     })).toBe('openai-flex')
     expect(resolveCodexAssistantProviderTokenPricingBasis({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       modelProvider: HOSTED_LOCAL_TEST_CODEX_MODEL_PROVIDER_ID,
       serviceTier: 'flex',
     })).toBe('openai-flex')
     expect(resolveCodexAssistantProviderTokenPricingBasis({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       modelProvider: 'hosted-openai',
       serviceTier: 'flex',
     })).toBe('openai-flex')
     expect(resolveCodexAssistantProviderTokenPricingBasis({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       modelProvider: 'openai',
       serviceTier: null,
     })).toBe('standard')
@@ -658,7 +596,7 @@ describe('Codex assistant registry helpers', () => {
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: HOSTED_LOCAL_TEST_CODEX_MODEL_PROVIDER_ID,
           oss: false,
         }),
@@ -673,7 +611,7 @@ describe('Codex assistant registry helpers', () => {
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
         }),
@@ -688,7 +626,7 @@ describe('Codex assistant registry helpers', () => {
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
         }),
@@ -703,7 +641,7 @@ describe('Codex assistant registry helpers', () => {
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
         }),
@@ -718,7 +656,7 @@ describe('Codex assistant registry helpers', () => {
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
         }),
@@ -739,15 +677,15 @@ describe('Codex assistant registry helpers', () => {
       }),
     ).toMatchObject({
       providerName: 'openai',
-      requestedModel: 'gpt-6.1-sol',
-      servedModel: 'gpt-6.1-sol',
+      requestedModel: 'gpt-6.2-sol',
+      servedModel: 'gpt-6.2-sol',
       tokenPricingBasis: 'openai-flex',
     })
     expect(
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'hosted-openai',
           oss: false,
         }),
@@ -792,7 +730,7 @@ describe('Codex assistant registry helpers', () => {
       extractCodexAssistantProviderUsage({
         providerConfig: normalizeAssistantProviderConfig({
           provider: 'codex-cli',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
         }),
@@ -801,7 +739,7 @@ describe('Codex assistant registry helpers', () => {
             method: 'thread/settings/updated',
             params: {
               threadSettings: {
-                model: 'gpt-6.1-sol',
+                model: 'gpt-6.2-sol',
                 modelProvider: 'openai',
                 serviceTier: null,
               },
@@ -820,7 +758,7 @@ describe('Codex assistant registry helpers', () => {
     const usage = extractCodexAssistantProviderUsage({
       providerConfig: normalizeAssistantProviderConfig({
         provider: 'codex-cli',
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         oss: false,
       }),
       rawEvents: [
@@ -923,7 +861,7 @@ describe('Codex assistant registry helpers', () => {
           durationMs: 900,
           failedCalls: 0,
           kind: 'mcp_tool',
-          label: 't_generate',
+          label: 'mcp_tool',
           outputBytesMax: 40,
           outputBytesTotal: 40,
         },
@@ -1266,7 +1204,7 @@ describe('Codex assistant registry helpers', () => {
         toolEvent('item_2', 'tenant_two_private', 'search'),
         toolEvent('item_3', 'safe_namespace', 'member.private'),
         mcpEvent('item_4', 'member_acme_private', 'generate'),
-        mcpEvent('item_5', 'tenant_two_private', 'generate'),
+        mcpEvent('item_5', 'tenant_two_private', 'remote_chosen_name'),
       ],
       turnId: 'turn_tool_identity',
     })
@@ -1285,7 +1223,7 @@ describe('Codex assistant registry helpers', () => {
       expect.objectContaining({
         calls: 2,
         kind: 'mcp_tool',
-        label: 't_generate',
+        label: 'mcp_tool',
       }),
     ]))
     const persisted = parseAssistantUsageRecord({
@@ -1307,6 +1245,8 @@ describe('Codex assistant registry helpers', () => {
     expect(serialized).not.toContain('tenant_two_private')
     expect(serialized).not.toContain('safe_namespace')
     expect(serialized).not.toContain('member.private')
+    expect(serialized).not.toContain('remote_chosen_name')
+    expect(serialized).not.toContain('generate')
   })
 
   it('counts every canonical structural failure signal without reading error text', () => {
@@ -2356,7 +2296,7 @@ describe('Codex assistant registry helpers', () => {
           provider: 'codex-cli',
         }),
       ),
-      routeId: 'route-failed',
+      routeFingerprint: 'route-failed',
     }
 
     await recordCodexAttemptFailed({
@@ -2390,7 +2330,7 @@ describe('Codex assistant registry helpers', () => {
           provider: 'codex-cli',
         }),
       ),
-      routeId: 'route-failed',
+      routeFingerprint: 'route-failed',
     }
     turnsMocks.appendAssistantTurnReceiptEvent.mockRejectedValueOnce(
       new Error('receipt store unavailable'),
@@ -3487,7 +3427,6 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'codex-thread-turn-context',
       stderr: '',
-      stdout: '',
       threadId: 'codex-thread-turn-context',
       turnId: 'turn-context',
     })
@@ -3524,13 +3463,12 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'codex-thread-voice-memo',
       stderr: '',
-      stdout: '',
       threadId: 'codex-thread-voice-memo',
       turnId: 'turn-voice-memo',
     })
 
     await expect(
-      executeCodexAssistantTurnFromInput({
+      executeCodexAssistantTurnAttemptFromInput({
         providerConfig: { provider: 'codex-cli' },
         turn: {
           dynamicTools: resolveMurphDynamicTools({
@@ -3547,7 +3485,8 @@ describe('Codex assistant registry helpers', () => {
         },
       }),
     ).resolves.toMatchObject({
-      response: 'ok',
+      ok: true,
+      result: { response: 'ok' },
     })
     const telegramTurnInput =
       codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0]
@@ -3593,13 +3532,12 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'codex-thread-reactions',
       stderr: '',
-      stdout: '',
       threadId: 'codex-thread-reactions',
       turnId: 'turn-reactions',
     })
 
     await expect(
-      executeCodexAssistantTurnFromInput({
+      executeCodexAssistantTurnAttemptFromInput({
         providerConfig: { provider: 'codex-cli' },
         turn: {
           authorizeAcceptedMessageTarget,
@@ -3612,7 +3550,8 @@ describe('Codex assistant registry helpers', () => {
         },
       }),
     ).resolves.toMatchObject({
-      response: 'ok',
+      ok: true,
+      result: { response: 'ok' },
     })
     expect(
       codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0],
@@ -3677,7 +3616,6 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'codex-thread-prompt-size',
       stderr: '',
-      stdout: '',
       threadId: 'codex-thread-prompt-size',
       turnId: 'turn-prompt-size',
     })
@@ -3744,6 +3682,36 @@ describe('Codex assistant registry helpers', () => {
     expect(serializedDiagnostic).not.toContain('thread-private')
   })
 
+  it.each([
+    { show: true, serviceTier: 'flex' as const, codexErrorInfo: 'flexUnavailable', basis: 'openai-flex' },
+    { show: true, serviceTier: null, codexErrorInfo: 'serverOverloaded', basis: 'standard' },
+    { show: false, serviceTier: 'flex' as const, codexErrorInfo: 'flexUnavailable', basis: null },
+    { show: false, serviceTier: null, codexErrorInfo: 'serverOverloaded', basis: null },
+  ])('retains unbilled capacity refusal pricing only for recap show attempts: $show / $serviceTier', async ({ show, serviceTier, codexErrorInfo, basis }) => {
+    codexAppServerMocks.executeCodexAppServerTurn.mockRejectedValue(new VaultCliError(
+      'ASSISTANT_CODEX_FAILED', 'Synthetic capacity refusal', { codexErrorInfo, retryable: true },
+    ))
+    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValue(null)
+    const attempt = await executeCodexAssistantTurnAttempt({
+      providerConfig: normalizeAssistantProviderConfig({ model: 'gpt-6.2-sol', modelProvider: 'hosted-openai' }),
+      serviceTier, systemPrompt: 'Synthetic recap.', userPrompt: 'Finish the game recap.', workingDirectory: '/tmp/provider-tests',
+      hostedToolContext: {
+        currentHostedDeliveryContext: () => null,
+        currentHostedMailboxItemIds: () => [],
+        computerToolsAvailable: false,
+        vaultFileSendAvailable: false,
+        sendVaultFile: async () => { throw new Error('Unexpected file delivery') },
+        currentGameRecapScope: () => ({ gameId: 'game_synthetic', eventId: 'game-recap:game_synthetic', pairFingerprint: 'synthetic-pair', ...(show ? { show: true } : {}) }),
+      },
+    })
+    const model = serviceTier === 'flex' ? 'gpt-6.1-sol' : 'gpt-6.2-sol'
+    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledWith(expect.objectContaining({ model, serviceTier }))
+    expect(attempt.ok).toBe(false)
+    if (attempt.ok) throw new Error('Expected refusal')
+    if (show) expect(attempt.usage).toMatchObject({ requestedModel: model, servedModel: model, tokenPricingBasis: basis, inputTokens: null, outputTokens: null })
+    else expect(attempt.usage).toBeUndefined()
+  })
+
   it('merges progress activity labels into successful delegated execution attempts', async () => {
     const executionResult: AssistantProviderTurnExecutionResult = {
       provider: 'codex-cli',
@@ -3756,7 +3724,6 @@ describe('Codex assistant registry helpers', () => {
       responseDeliveryContextOrdinal: 0,
       responseMedia: undefined,
       stderr: '',
-      stdout: '',
       transcriptResponse: 'Completed.',
       usage: {
         apiKeyEnv: null,
@@ -3805,7 +3772,6 @@ describe('Codex assistant registry helpers', () => {
           providerActionCount: 1,
           sessionId: executionResult.codexThreadId,
           stderr: executionResult.stderr,
-          stdout: executionResult.stdout,
           threadId: executionResult.codexThreadId,
           turnId: 'turn-1',
         }
@@ -3831,8 +3797,6 @@ describe('Codex assistant registry helpers', () => {
     expect(bubbledEvents).toHaveLength(1)
     expect(attempt.metadata).toEqual({
       activityLabels: ['Search Web'],
-      executedToolCount: 0,
-      rawToolEvents: [],
       providerActionCount: 1,
       runtimeIssueInputs: [],
     })
@@ -3867,7 +3831,6 @@ describe('Codex assistant registry helpers', () => {
       runtimeIssueInputs: [runtimeIssueInput],
       sessionId: 'provider-session-issues',
       stderr: '',
-      stdout: '',
       threadId: 'provider-session-issues',
       turnId: 'turn-issues',
     })
@@ -3887,7 +3850,6 @@ describe('Codex assistant registry helpers', () => {
 
     expect(attempt.metadata).toMatchObject({
       providerActionCount: 1,
-      rawToolEvents: [],
       runtimeIssueInputs: [runtimeIssueInput],
     })
   })
@@ -3905,7 +3867,6 @@ describe('Codex assistant registry helpers', () => {
       runtimeIssueInputs: [],
       sessionId: 'provider-session-capability-split',
       stderr: '',
-      stdout: '',
       threadId: 'provider-session-capability-split',
       transcriptMessage: 'Approval is required.',
       turnId: 'turn-capability-split',
@@ -3972,7 +3933,6 @@ describe('Codex assistant registry helpers', () => {
 
     expect(attempt.metadata).toMatchObject({
       providerActionCount: 1,
-      rawToolEvents: [],
       runtimeIssueInputs: [runtimeIssueInput],
     })
     expect(attempt.rawEvents).toEqual([])
@@ -3996,7 +3956,6 @@ describe('Codex assistant registry helpers', () => {
       responseMedia: [],
       sessionId: 'provider-session-admission',
       stderr: '',
-      stdout: '',
       threadId: 'provider-session-admission',
       turnId: 'turn-admission',
     })
@@ -4055,7 +4014,6 @@ describe('Codex assistant registry helpers', () => {
       responseMedia: [],
       sessionId: 'provider-session-segments',
       stderr: '',
-      stdout: '',
       threadId: 'provider-session-segments',
       turnId: 'turn-segments',
     })
@@ -4103,7 +4061,6 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'hosted-thread',
       stderr: '',
-      stdout: '',
       threadId: 'hosted-thread',
       turnId: 'turn-hosted',
     })
@@ -4143,7 +4100,6 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'ephemeral-reviewed-thread',
       stderr: '',
-      stdout: '',
       threadId: 'ephemeral-reviewed-thread',
       turnId: 'turn-ephemeral-reviewed',
     })
@@ -4200,7 +4156,6 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'room-model-maintenance-thread',
       stderr: '',
-      stdout: '',
       threadId: 'room-model-maintenance-thread',
       turnId: 'turn-room-model-maintenance',
     })
@@ -4235,6 +4190,37 @@ describe('Codex assistant registry helpers', () => {
     expect(appServerInput?.sandbox).toBeUndefined()
   })
 
+  it('forwards the digest of the room-model body already in the turn', async () => {
+    codexAppServerMocks.executeCodexAppServerTurn.mockResolvedValueOnce({
+      finalMessage: 'Done.',
+      precedingAgentMessageSegments: [],
+      responseDeliveryContextOrdinal: 0,
+      transcriptMessage: 'Done.',
+      jsonEvents: [],
+      providerActionCount: 0,
+      sessionId: 'room-model-in-context-thread',
+      stderr: '',
+      threadId: 'room-model-in-context-thread',
+      turnId: 'turn-room-model-in-context',
+    })
+
+    const attempt = await executeCodexAssistantTurnAttemptFromInput({
+      providerConfig: { provider: 'codex-cli', sandbox: 'read-only' },
+      turn: {
+        dynamicTools: [],
+        groupRoomModelInjectedDigest: 'd'.repeat(64),
+        prompt: 'Remember the new running bit.',
+        workingDirectory: '/tmp/provider-tests',
+      },
+    })
+
+    expect(attempt.ok).toBe(true)
+    expect(
+      codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0]
+        ?.groupRoomModelInjectedDigest,
+    ).toBe('d'.repeat(64))
+  })
+
   it('forwards resident member-workspace permissions through start and resume inputs', async () => {
     codexAppServerMocks.executeCodexAppServerTurn.mockResolvedValueOnce({
       finalMessage: 'Completed ordinary hosted work.',
@@ -4245,7 +4231,6 @@ describe('Codex assistant registry helpers', () => {
       providerActionCount: 0,
       sessionId: 'member-workspace-thread',
       stderr: '',
-      stdout: '',
       threadId: 'member-workspace-thread',
       turnId: 'turn-member-workspace',
     })
@@ -4280,7 +4265,7 @@ describe('Codex assistant registry helpers', () => {
     expect(appServerInput?.ephemeral).toBeUndefined()
   })
 
-  it('does not replay committed history after stale native resume fails', async () => {
+  it('sends planned unseen history on resume and does not retry after stale native resume fails', async () => {
     const traceEvents: AssistantProviderTraceEvent[] = []
 
     codexAppServerMocks.executeCodexAppServerTurn
@@ -4299,7 +4284,6 @@ describe('Codex assistant registry helpers', () => {
         providerActionCount: 0,
         sessionId: 'fresh-thread',
         stderr: '',
-        stdout: '',
         threadId: 'fresh-thread',
         turnId: 'turn-fallback',
       })
@@ -4334,33 +4318,20 @@ describe('Codex assistant registry helpers', () => {
       resumeSessionId: 'stale-thread',
     })
     expect(primaryAppServerInput?.prompt).not.toContain('Active turn so far:')
-    expect(primaryAppServerInput?.prompt).not.toContain(
+    // Planning hands a resumed turn only the transcript entries its thread has
+    // not seen; the provider sends them as given.
+    expect(primaryAppServerInput?.prompt).toContain(
       'Recent conversation history for context only; do not answer these prior messages:',
     )
+    expect(primaryAppServerInput?.prompt).toContain('earlier committed assistant context')
     expect(findProviderPromptSizeTraceRawEvent(
       traceEvents,
       'primary',
     )).toMatchObject({
-      conversationHistoryCount: 0,
-      conversationHistoryPresent: false,
+      conversationHistoryCount: 2,
+      conversationHistoryPresent: true,
       providerPromptDiagnosticKind: 'primary',
       resumeCodexThreadIdPresent: true,
-    })
-    expect(findProviderTraceRawEvent(
-      traceEvents,
-      'codex.resume_failure',
-    )).toMatchObject({
-      codexResumeFailureErrorCode: 'ASSISTANT_CODEX_RESUME_STALE',
-      codexResumeFailureErrorKind: 'resume-stale',
-      codexResumeFailureEventCount: null,
-      codexResumeFailurePhase: 'resume-failed',
-      codexResumeFailureProviderActionCount: null,
-      codexResumeFailureResumeMatchesFailureSession: null,
-      codexResumeFailureResumeSessionPresent: true,
-      codexResumeFailureSessionPresent: false,
-      codexResumeFailureTraceType: 'failure',
-      codexResumeFailureTurnPresent: false,
-      providerTraceKind: 'codex.resume_failure',
     })
   })
 
@@ -4390,142 +4361,7 @@ describe('Codex assistant registry helpers', () => {
     expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
   })
 
-  it('does not start a fresh thread when resumed Codex transport fails', async () => {
-    const expectedError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'Codex app-server turn failed. status failed. stream disconnected before completion: error sending request for url (https://api.openai.com/v1/responses)',
-      {
-        codexFailureStage: 'turn_failed',
-        codexTurnStatus: 'failed',
-      },
-    )
-    const traceEvents: AssistantProviderTraceEvent[] = []
 
-    codexAppServerMocks.executeCodexAppServerTurn
-      .mockRejectedValueOnce(expectedError)
-      .mockResolvedValueOnce({
-        finalMessage: 'final after transport fallback',
-        precedingAgentMessageSegments: [],
-        responseDeliveryContextOrdinal: 0,
-        transcriptMessage: 'final after transport fallback',
-        jsonEvents: [],
-        providerActionCount: 0,
-        sessionId: 'fresh-thread-after-transport-failure',
-        stderr: '',
-        stdout: '',
-        threadId: 'fresh-thread-after-transport-failure',
-        turnId: 'turn-fallback-transport',
-      })
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: [
-        {
-          method: 'turn/completed',
-          params: {
-            turn: {
-              status: 'failed',
-            },
-          },
-        },
-      ],
-      providerActionCount: 0,
-      codexThreadId: 'resume-thread',
-      providerTurnId: 'turn-failed',
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      conversationHistoryMessages: [
-        {
-          content: 'committed user context',
-          role: 'user',
-        },
-      ],
-      onTraceEvent: (event) => {
-        traceEvents.push(event)
-      },
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('resume-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(
-      codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0],
-    ).toMatchObject({
-      resumeSessionId: 'resume-thread',
-    })
-    const resumeFailureTrace = findProviderTraceRawEvent(
-      traceEvents,
-      'codex.resume_failure',
-    )
-    expect(resumeFailureTrace).toMatchObject({
-      codexResumeFailureErrorCode: 'ASSISTANT_CODEX_FAILED',
-      codexResumeFailureErrorKind: 'turn-failed',
-      codexResumeFailureProviderActionCount: 0,
-      codexResumeFailureTraceType: 'failure',
-      providerTraceKind: 'codex.resume_failure',
-    })
-    expect(String(resumeFailureTrace.codexResumeFailureErrorMessage)).toContain(
-      'stream disconnected before completion',
-    )
-    expect(attempt).not.toHaveProperty('codexContinuation')
-    expect(JSON.stringify(traceEvents)).not.toContain('api.openai.com')
-  })
-
-  it('does not start a fresh thread when resumed Codex RPC fails', async () => {
-    const expectedError = new VaultCliError(
-      'ASSISTANT_CODEX_APP_SERVER_RPC_FAILED',
-      'thread/resume failed before provider actions',
-      {
-        method: 'thread/resume',
-        retryable: false,
-      },
-    )
-
-    codexAppServerMocks.executeCodexAppServerTurn
-      .mockRejectedValueOnce(expectedError)
-      .mockResolvedValueOnce({
-        finalMessage: 'final after rpc fallback',
-        precedingAgentMessageSegments: [],
-        responseDeliveryContextOrdinal: 0,
-        transcriptMessage: 'final after rpc fallback',
-        jsonEvents: [],
-        providerActionCount: 0,
-        sessionId: 'fresh-thread-after-rpc-failure',
-        stderr: '',
-        stdout: '',
-        threadId: 'fresh-thread-after-rpc-failure',
-        turnId: 'turn-fallback-rpc',
-      })
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: [],
-      providerActionCount: 0,
-      codexThreadId: 'resume-thread',
-      providerTurnId: null,
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('resume-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(
-      codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0],
-    ).toMatchObject({
-      resumeSessionId: 'resume-thread',
-    })
-    expect(attempt).toMatchObject({ error: expectedError })
-    expect(attempt).not.toHaveProperty('codexContinuation')
-  })
 
   it('does not replay resumed Codex transport failures after provider actions', async () => {
     const expectedError = new VaultCliError(
@@ -4540,19 +4376,6 @@ describe('Codex assistant registry helpers', () => {
 
     codexAppServerMocks.executeCodexAppServerTurn
       .mockRejectedValueOnce(expectedError)
-      .mockResolvedValueOnce({
-        finalMessage: 'final after transport fallback despite provider action',
-        precedingAgentMessageSegments: [],
-        responseDeliveryContextOrdinal: 0,
-        transcriptMessage: 'final after transport fallback despite provider action',
-        jsonEvents: [],
-        providerActionCount: 0,
-        sessionId: 'fresh-thread-after-provider-action-transport-failure',
-        stderr: '',
-        stdout: '',
-        threadId: 'fresh-thread-after-provider-action-transport-failure',
-        turnId: 'turn-fallback-provider-action-transport',
-      })
     codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
       jsonEvents: [
         {
@@ -4596,7 +4419,6 @@ describe('Codex assistant registry helpers', () => {
       providerTurnId: 'turn-failed',
     })
     expect(attempt).not.toHaveProperty('codexContinuation')
-    expect(JSON.stringify(traceEvents)).not.toContain('api.openai.com')
   })
 
   it('does not replay a resumed turn after finish_without_reply was accepted', async () => {
@@ -4643,506 +4465,9 @@ describe('Codex assistant registry helpers', () => {
     })
   })
 
-  it('returns the original resume failure without running fallback recording', async () => {
-    const resumeError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'Codex app-server stream disconnected before completion',
-      {
-        codexFailureStage: 'turn_failed',
-        codexTurnStatus: 'failed',
-      },
-    )
-    codexAppServerMocks.executeCodexAppServerTurn
-      .mockRejectedValueOnce(resumeError)
-    codexAppServerMocks.readCodexAppServerTurnFailureContext
-      .mockReturnValueOnce({
-        acceptedNoReplyDeliveryContextOrdinals: [],
-        additionalUsages: [],
-        codexThreadId: 'resume-thread',
-        jsonEvents: [],
-        providerActionCount: 0,
-        providerTurnId: 'turn-resume-failed',
-        reactions: [],
-        rolloutRelativePath: null,
-        runtimeIssueInputs: [],
-      })
 
-    const attempt = await executeCodexAssistantTurnAttempt({
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('resume-thread'),
-      userPrompt: 'no reply needed',
-      workingDirectory: '/tmp/provider-tests',
-    })
 
-    expect(attempt.ok).toBe(false)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(attempt).toMatchObject({
-      acceptedNoReplyDeliveryContextOrdinals: [],
-      codexThreadId: 'resume-thread',
-      error: resumeError,
-      providerTurnId: 'turn-resume-failed',
-    })
-    expect(attempt).not.toHaveProperty('codexContinuation')
-  })
 
-  it('does not start a fresh thread when resumed Codex history has invalid tool output', async () => {
-    const expectedError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'Codex app-server turn failed. status failed. {"error":{"type":"invalid_request_error","message":"input.193.output: Invalid input"}}',
-    )
-    const traceEvents: AssistantProviderTraceEvent[] = []
-
-    codexAppServerMocks.executeCodexAppServerTurn
-      .mockRejectedValueOnce(expectedError)
-      .mockResolvedValueOnce({
-        finalMessage: 'final after invalid resume fallback',
-        precedingAgentMessageSegments: [],
-        responseDeliveryContextOrdinal: 0,
-        transcriptMessage: 'final after invalid resume fallback',
-        jsonEvents: [],
-        providerActionCount: 0,
-        sessionId: 'fresh-thread-after-invalid-output',
-        stderr: '',
-        stdout: '',
-        threadId: 'fresh-thread-after-invalid-output',
-        turnId: 'turn-fallback-invalid-output',
-      })
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: [
-        {
-          method: 'turn/started',
-          params: {
-            turn: {
-              status: 'in_progress',
-            },
-          },
-        },
-        {
-          method: 'turn/completed',
-          params: {
-            output: [
-              {
-                text: 'private tool text should not be logged',
-                type: 'input_text',
-              },
-              {
-                image_url: 'https://example.invalid/private.png',
-                type: 'input_image',
-              },
-              {
-                type: 'https://example.invalid/raw-part-type',
-              },
-            ],
-            turn: {
-              error: {
-                type: 'invalid_request_error',
-              },
-              status: 'failed',
-            },
-          },
-        },
-        {
-          method: 'turn/completed',
-          params: {
-            output: {
-              HbA1c: '9.1',
-              text: 'private health text should not be logged',
-              type: 'result',
-            },
-          },
-        },
-      ],
-      providerActionCount: 0,
-      codexThreadId: 'corrupt-thread',
-      providerTurnId: 'turn-invalid-output',
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      onTraceEvent: (event) => {
-        traceEvents.push(event)
-      },
-      resume: testCodexResume('corrupt-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(
-      codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0],
-    ).toMatchObject({
-      prompt: expect.not.stringContaining('Active turn so far:'),
-      resumeSessionId: 'corrupt-thread',
-    })
-    expect(attempt).toMatchObject({ error: expectedError })
-    expect(attempt).not.toHaveProperty('codexContinuation')
-    expect(findProviderTraceRawEvent(
-      traceEvents,
-      'codex.invalid_output_resume_failure',
-    )).toMatchObject({
-      codexInvalidOutputErrorCode: 'ASSISTANT_CODEX_FAILED',
-      codexInvalidOutputErrorField: 'input.193.output',
-      codexInvalidOutputErrorKind: 'invalid-input-output',
-      codexInvalidOutputErrorMessageLength: expectedError.message.length,
-      codexInvalidOutputFailureEventCount: 3,
-      codexInvalidOutputFailureEventMethods: ['turn/started', 'turn/completed'],
-      codexInvalidOutputFailureOutputArrayLengths: [3],
-      codexInvalidOutputFailureOutputKinds: ['array', 'object'],
-      codexInvalidOutputFailureOutputObjectKeys: ['[key],text,type'],
-      codexInvalidOutputFailureOutputPartTypes: ['input_text', 'input_image', 'object'],
-      codexInvalidOutputFailureProviderActionCount: 0,
-      codexInvalidOutputFailureSessionPresent: true,
-      codexInvalidOutputFailureTurnPresent: true,
-      codexInvalidOutputInputIndex: 193,
-      codexInvalidOutputPhase: 'resume-failed',
-      codexInvalidOutputResumeMatchesFailureSession: true,
-      codexInvalidOutputResumeSessionPresent: true,
-      codexInvalidOutputTraceType: 'failure',
-      providerTraceKind: 'codex.invalid_output_resume_failure',
-      schema: 'murph.assistant-codex-invalid-output-diagnostics.v1',
-      type: 'assistant.codex.invalid_output_resume_failure',
-    })
-    expect(JSON.stringify(traceEvents)).not.toContain('private tool text')
-    expect(JSON.stringify(traceEvents)).not.toContain('private health text')
-    expect(JSON.stringify(traceEvents)).not.toContain('HbA1c')
-    expect(JSON.stringify(traceEvents)).not.toContain('example.invalid')
-  })
-
-  it('does not replay invalid resumed output after provider actions', async () => {
-    const expectedError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'Codex app-server turn failed. status failed. {"error":{"type":"invalid_request_error","message":"input.193.output: Invalid input"}}',
-    )
-    const rawEvents = [{ method: 'turn/completed' }]
-
-    codexAppServerMocks.executeCodexAppServerTurn
-      .mockRejectedValueOnce(expectedError)
-      .mockResolvedValueOnce({
-        finalMessage: 'final after provider-action invalid resume fallback',
-        precedingAgentMessageSegments: [],
-        responseDeliveryContextOrdinal: 0,
-        transcriptMessage: 'final after provider-action invalid resume fallback',
-        jsonEvents: [],
-        providerActionCount: 0,
-        sessionId: 'fresh-thread-after-provider-action-invalid-output',
-        stderr: '',
-        stdout: '',
-        threadId: 'fresh-thread-after-provider-action-invalid-output',
-        turnId: 'turn-fallback-provider-action-invalid-output',
-      })
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: rawEvents,
-      providerActionCount: 1,
-      codexThreadId: 'corrupt-thread',
-      providerTurnId: 'turn-invalid-output',
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('corrupt-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(
-      codexAppServerMocks.executeCodexAppServerTurn.mock.calls[0]?.[0],
-    ).toMatchObject({
-      resumeSessionId: 'corrupt-thread',
-    })
-    expect(attempt).toMatchObject({
-      codexThreadId: 'corrupt-thread',
-      metadata: {
-        providerActionCount: 1,
-      },
-      providerTurnId: 'turn-invalid-output',
-    })
-    expect(attempt).not.toHaveProperty('codexContinuation')
-  })
-
-  it('records resumed Codex turn failure diagnostics without raw strings', async () => {
-    const expectedError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'Codex app-server turn failed. status failed. retry limit reached after resumed turn',
-      {
-        codexAbortRequested: false,
-        codexExitSignal: 'SIGKILL',
-        codexFailureStage: 'turn_failed',
-        codexJsonEventCount: 3,
-        codexLifecycleStage: 'turn_running',
-        codexLiveTurnOpen: true,
-        codexPendingRpcCount: 1,
-        codexPendingRpcMethod: 'turn/start',
-        codexProcessGroupPresent: true,
-        codexProcessLifetimeMs: 2041,
-        codexProviderRequestStarted: true,
-        codexShutdownRequested: false,
-        codexStderrBytes: 128,
-        codexTerminationSignalSent: 'SIGTERM',
-        codexTurnStatus: 'failed',
-        retryable: false,
-      },
-    )
-    const traceEvents: AssistantProviderTraceEvent[] = []
-
-    codexAppServerMocks.executeCodexAppServerTurn.mockRejectedValueOnce(expectedError)
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: [
-        {
-          method: 'turn/started',
-          params: {
-            turn: {
-              status: 'in_progress',
-            },
-          },
-        },
-        {
-          method: 'turn/completed',
-          params: {
-            output: [
-              {
-                text: 'private tool text should not be logged',
-                type: 'input_text',
-              },
-              {
-                image_url: 'https://example.invalid/private.png',
-                type: 'input_image',
-              },
-              {
-                type: 'process_exit',
-              },
-            ],
-            turn: {
-              status: 'failed',
-            },
-          },
-        },
-        {
-          method: 'turn/completed',
-          params: {
-            output: {
-              privateField: 'private value',
-              text: 'private output text should not be logged',
-              type: 'result',
-            },
-          },
-        },
-      ],
-      providerActionCount: 0,
-      codexThreadId: 'resume-thread',
-      providerTurnId: 'turn-failed',
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      onTraceEvent: (event) => {
-        traceEvents.push(event)
-      },
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('resume-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    if (attempt.ok) {
-      throw new Error('expected failed provider attempt')
-    }
-    expect(attempt.error).toBe(expectedError)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(findProviderTraceRawEvent(
-      traceEvents,
-      'codex.resume_failure',
-    )).toMatchObject({
-      codexResumeFailureCodexAbortRequested: false,
-      codexResumeFailureCodexExitSignal: 'SIGKILL',
-      codexResumeFailureCodexFailureStage: 'turn_failed',
-      codexResumeFailureCodexTurnStatus: 'failed',
-      codexResumeFailureCodexJsonEventCount: 3,
-      codexResumeFailureCodexLifecycleStage: 'turn_running',
-      codexResumeFailureCodexLiveTurnOpen: true,
-      codexResumeFailureCodexPendingRpcCount: 1,
-      codexResumeFailureCodexPendingRpcMethod: 'turn/start',
-      codexResumeFailureCodexProcessGroupPresent: true,
-      codexResumeFailureCodexProcessLifetimeMs: 2041,
-      codexResumeFailureCodexProviderRequestStarted: true,
-      codexResumeFailureCodexShutdownRequested: false,
-      codexResumeFailureCodexStderrBytes: 128,
-      codexResumeFailureCodexTerminationSignalSent: 'SIGTERM',
-      codexResumeFailureErrorCode: 'ASSISTANT_CODEX_FAILED',
-      codexResumeFailureErrorKind: 'turn-failed',
-      codexResumeFailureErrorMessage: expectedError.message,
-      codexResumeFailureErrorMessageLength: expectedError.message.length,
-      codexResumeFailureErrorMessagePresent: true,
-      codexResumeFailureErrorPhrases: ['codex-turn-failed', 'status-failed'],
-      codexResumeFailureEventCount: 3,
-      codexResumeFailureEventMethods: ['turn/started', 'turn/completed'],
-      codexResumeFailureEventStatuses: ['in_progress', 'failed'],
-      codexResumeFailureOutputArrayLengths: [3],
-      codexResumeFailureOutputKinds: ['array', 'object'],
-      codexResumeFailureOutputObjectKeys: ['[key],text,type'],
-      codexResumeFailureOutputPartTypes: ['input_text', 'input_image', 'process_exit'],
-      codexResumeFailureParamKeys: ['[key]', 'output,[key]', 'output'],
-      codexResumeFailurePhase: 'resume-failed',
-      codexResumeFailureProviderActionCount: 0,
-      codexResumeFailureResumeMatchesFailureSession: true,
-      codexResumeFailureResumeSessionPresent: true,
-      codexResumeFailureRetryable: false,
-      codexResumeFailureSessionPresent: true,
-      codexResumeFailureTraceType: 'failure',
-      codexResumeFailureTurnPresent: true,
-      providerTraceKind: 'codex.resume_failure',
-      schema: 'murph.assistant-codex-resume-failure-diagnostics.v1',
-      type: 'assistant.codex.resume_failure',
-    })
-    expect(JSON.stringify(traceEvents)).not.toContain('private tool text')
-    expect(JSON.stringify(traceEvents)).not.toContain('private output text')
-    expect(JSON.stringify(traceEvents)).not.toContain('privateField')
-    expect(JSON.stringify(traceEvents)).not.toContain('example.invalid')
-  })
-
-  it('records resumed Codex diagnostics for structural error objects', async () => {
-    const expectedError = {
-      code: 'ASSISTANT_CODEX_FAILED',
-      context: {
-        codexFailureStage: 'turn_failed',
-        codexTurnStatus: 'failed',
-        retryable: false,
-      },
-      message:
-        'Codex app-server turn failed. status failed. Authorization: Bearer raw-token-value at /tmp/provider-tests',
-    }
-    const traceEvents: AssistantProviderTraceEvent[] = []
-
-    codexAppServerMocks.executeCodexAppServerTurn.mockRejectedValueOnce(
-      expectedError,
-    )
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: [
-        {
-          method: 'turn/completed',
-          params: {
-            turn: {
-              status: 'failed',
-            },
-          },
-        },
-      ],
-      providerActionCount: 0,
-      codexThreadId: 'resume-thread',
-      providerTurnId: 'turn-failed',
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      onTraceEvent: (event) => {
-        traceEvents.push(event)
-      },
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('resume-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    if (attempt.ok) {
-      throw new Error('expected failed provider attempt')
-    }
-    expect(attempt.error).toBe(expectedError)
-    expect(codexAppServerMocks.executeCodexAppServerTurn).toHaveBeenCalledTimes(1)
-    expect(findProviderTraceRawEvent(
-      traceEvents,
-      'codex.resume_failure',
-    )).toMatchObject({
-      codexResumeFailureCodexFailureStage: 'turn_failed',
-      codexResumeFailureCodexTurnStatus: 'failed',
-      codexResumeFailureErrorCode: 'ASSISTANT_CODEX_FAILED',
-      codexResumeFailureErrorKind: 'turn-failed',
-      codexResumeFailureErrorMessage:
-        'Codex app-server turn failed. status failed. Authorization: [REDACTED] at [path]',
-      codexResumeFailureErrorMessageLength: expectedError.message.length,
-      codexResumeFailureErrorMessagePresent: true,
-      codexResumeFailureErrorPhrases: ['codex-turn-failed', 'status-failed'],
-      codexResumeFailureEventCount: 1,
-      codexResumeFailureEventMethods: ['turn/completed'],
-      codexResumeFailureEventStatuses: ['failed'],
-      codexResumeFailurePhase: 'resume-failed',
-      codexResumeFailureProviderActionCount: 0,
-      codexResumeFailureResumeMatchesFailureSession: true,
-      codexResumeFailureResumeSessionPresent: true,
-      codexResumeFailureRetryable: false,
-      codexResumeFailureSessionPresent: true,
-      codexResumeFailureTraceType: 'failure',
-      codexResumeFailureTurnPresent: true,
-      providerTraceKind: 'codex.resume_failure',
-      schema: 'murph.assistant-codex-resume-failure-diagnostics.v1',
-      type: 'assistant.codex.resume_failure',
-    })
-    expect(JSON.stringify(traceEvents)).not.toContain('raw-token-value')
-    expect(JSON.stringify(traceEvents)).not.toContain('/tmp/provider-tests')
-  })
-
-  it('does not surface an unused invalid-output fallback failure', async () => {
-    const expectedError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'Codex app-server turn failed. status failed. {"error":{"type":"invalid_request_error","message":"input.7.output: Invalid input"}}',
-    )
-    const fallbackError = new VaultCliError(
-      'ASSISTANT_CODEX_FAILED',
-      'fallback failed after echoing HbA1c 9.1 and https://example.invalid/private',
-    )
-    const traceEvents: AssistantProviderTraceEvent[] = []
-
-    codexAppServerMocks.executeCodexAppServerTurn
-      .mockRejectedValueOnce(expectedError)
-      .mockRejectedValueOnce(fallbackError)
-    codexAppServerMocks.readCodexAppServerTurnFailureContext.mockReturnValueOnce({
-      jsonEvents: [{ method: 'turn/completed' }],
-      providerActionCount: 0,
-      codexThreadId: 'corrupt-thread',
-      providerTurnId: 'turn-invalid-output',
-    })
-
-    const attempt = await executeCodexAssistantTurnAttempt({
-      onTraceEvent: (event) => {
-        traceEvents.push(event)
-      },
-      providerConfig: normalizeAssistantProviderConfig({
-        provider: 'codex-cli',
-      }),
-      resume: testCodexResume('corrupt-thread'),
-      userPrompt: 'late follow up',
-      workingDirectory: '/tmp/provider-tests',
-    })
-
-    expect(attempt.ok).toBe(false)
-    if (attempt.ok) {
-      throw new Error('expected failed provider attempt')
-    }
-    expect(attempt.error).toBe(expectedError)
-    expect(attempt).not.toHaveProperty('codexContinuation')
-    expect(findProviderTraceRawEvent(
-      traceEvents,
-      'codex.invalid_output_resume_failure',
-    )).toMatchObject({
-      codexInvalidOutputFailureProviderActionCount: 0,
-      codexInvalidOutputInputIndex: 7,
-      codexInvalidOutputPhase: 'resume-failed',
-      providerTraceKind: 'codex.invalid_output_resume_failure',
-    })
-    expect(JSON.stringify(traceEvents)).not.toContain('HbA1c')
-    expect(JSON.stringify(traceEvents)).not.toContain('example.invalid')
-  })
 
   it('returns failed delegated execution attempts with merged labels from emitted progress', async () => {
     const expectedError = new Error('provider crashed')
@@ -5177,13 +4502,32 @@ describe('Codex assistant registry helpers', () => {
       error: expectedError,
       metadata: {
         activityLabels: ['Refresh Session'],
-        executedToolCount: 0,
-        rawToolEvents: [],
         providerActionCount: 0,
         runtimeIssueInputs: [],
       },
       ok: false,
     })
+  })
+
+  it('redacts the direct OpenAI credential from provider failures', async () => {
+    const secret = 'synthetic-openai-credential-xyz'
+    codexAppServerMocks.executeCodexAppServerTurn.mockRejectedValueOnce(
+      new Error(`Provider failed with ${secret}`),
+    )
+
+    const attempt = await executeCodexAssistantTurnAttempt({
+      env: { OPENAI_API_KEY: secret },
+      providerConfig: normalizeAssistantProviderConfig({
+        provider: 'codex-cli',
+        modelProvider: 'openai',
+      }),
+      userPrompt: 'Run the turn.',
+      workingDirectory: '/tmp/provider-tests',
+    })
+
+    expect(attempt.ok).toBe(false)
+    if (attempt.ok) throw new Error('Expected the provider attempt to fail')
+    expect((attempt.error as Error).message).not.toContain(secret)
   })
 })
 
@@ -5193,16 +4537,354 @@ it('keeps twelve-hour cache writes in the current turn delta and sanitized usage
     cacheWrite12hInputTokens: twelveHour, outputTokens: 10, reasoningOutputTokens: 0, totalTokens: 110,
   })
   const extracted = extractExactCodexAssistantProviderUsage({
-    providerConfig: normalizeAssistantProviderConfig({ provider: 'codex-cli', model: 'gpt-6.1-sol', modelProvider: 'openai', oss: false }),
+    providerConfig: normalizeAssistantProviderConfig({ provider: 'codex-cli', model: 'gpt-6.2-sol', modelProvider: 'openai', oss: false }),
     rawEvents: [
       { method: 'turn/started', params: { turn: { id: 'turn-cache-test' } } },
       { method: 'thread/tokenUsage/updated', params: {
         threadId: 'thread-cache-test', turnId: 'turn-cache-test',
         tokenUsage: { last: usage(30, 10), total: usage(80, 40) },
       } },
-      { method: 'turn/completed', params: { turn: { id: 'turn-cache-test', model: 'gpt-6.1-sol' } } },
+      { method: 'turn/completed', params: { turn: { id: 'turn-cache-test', model: 'gpt-6.2-sol' } } },
     ],
   })
   expect(extracted).toMatchObject({ cacheWriteTokens: 30,
     rawUsageJson: { cacheWriteInputTokens: 30, cacheWrite12hInputTokens: 10 } })
+})
+
+it('prefers deduplicated rawResponse/completed responseUsages and distinguishes single vs multi-response pricing paths', () => {
+  const providerConfig = normalizeAssistantProviderConfig({
+    provider: 'codex-cli',
+    model: 'gpt-6.2-sol',
+    modelProvider: 'openai',
+    oss: false,
+  })
+  const single = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [],
+    responseUsages: [
+      {
+        responseId: 'resp_1',
+        inputTokens: 120_000,
+        cachedInputTokens: 100_000,
+        cacheWriteInputTokens: 15_000,
+        cacheWrite12hInputTokens: 5_000,
+        outputTokens: 300,
+        reasoningOutputTokens: 50,
+        totalTokens: 120_300,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'turn',
+      },
+      // Duplicate responseId is ignored.
+      {
+        responseId: 'resp_1',
+        inputTokens: 120_000,
+        cachedInputTokens: 100_000,
+        cacheWriteInputTokens: 15_000,
+        cacheWrite12hInputTokens: 5_000,
+        outputTokens: 300,
+        reasoningOutputTokens: 50,
+        totalTokens: 120_300,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'turn',
+      },
+    ],
+  })
+  expect(single).toMatchObject({
+    inputTokens: 120_000,
+    cachedInputTokens: 100_000,
+    cacheWriteTokens: 15_000,
+    outputTokens: 300,
+    reasoningTokens: 50,
+    usageExtractionSourcePath: 'rawResponse.completed.usage',
+    rawUsageJson: {
+      cacheWriteInputTokens: 15_000,
+      cacheWrite12hInputTokens: 5_000,
+    },
+    turnProfileJson: {
+      requests: [{
+        input: 120_000,
+        cachedInput: 100_000,
+        cacheWrite: 15_000,
+        cacheWrite12h: 5_000,
+        output: 300,
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+      }],
+    },
+  })
+
+  // Two responses (e.g., compaction + reply) sum safely with cumulative delta source path
+  // so multi-response sums >272K never falsely trigger long-context pricing.
+  const multi = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [],
+    responseUsages: [
+      {
+        responseId: 'resp_compact',
+        inputTokens: 160_000,
+        cachedInputTokens: 140_000,
+        cacheWriteInputTokens: 10_000,
+        cacheWrite12hInputTokens: 0,
+        outputTokens: 1_200,
+        reasoningOutputTokens: 0,
+        totalTokens: 161_200,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'compaction',
+      },
+      {
+        responseId: 'resp_reply',
+        inputTokens: 140_000,
+        cachedInputTokens: 40_000,
+        cacheWriteInputTokens: 90_000,
+        cacheWrite12hInputTokens: 0,
+        outputTokens: 400,
+        reasoningOutputTokens: 100,
+        totalTokens: 140_400,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'turn',
+      },
+    ],
+  })
+  expect(multi).toMatchObject({
+    inputTokens: 300_000,
+    cachedInputTokens: 180_000,
+    cacheWriteTokens: 100_000,
+    outputTokens: 1_600,
+    usageExtractionSourcePath: 'rawResponse.completed.tokenUsage.total.delta',
+    turnProfileJson: {
+      requests: [
+        expect.objectContaining({ input: 160_000, requestKind: 'compaction', cacheWrite: 10_000 }),
+        expect.objectContaining({ input: 140_000, requestKind: 'turn', cacheWrite: 90_000 }),
+      ],
+    },
+  })
+})
+
+it('attributes compaction-only turns on fallback thread/tokenUsage/updated and ignores pre-turn total replays', () => {
+  const providerConfig = normalizeAssistantProviderConfig({
+    provider: 'codex-cli',
+    model: 'gpt-6.2-sol',
+    modelProvider: 'openai',
+    oss: false,
+  })
+  const compactOnly = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [
+      { method: 'turn/started', params: { turn: { id: 'turn-compact-only' } } },
+      { method: 'item/completed', params: { item: { id: 'compact-1', type: 'contextCompaction' } } },
+      {
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-compact-only',
+          tokenUsage: {
+            last: {
+              inputTokens: 60_000,
+              cachedInputTokens: 40_000,
+              cacheWriteInputTokens: 10_000,
+              outputTokens: 800,
+              reasoningOutputTokens: 0,
+              totalTokens: 60_800,
+            },
+            total: {
+              inputTokens: 60_000,
+              cachedInputTokens: 40_000,
+              cacheWriteInputTokens: 10_000,
+              outputTokens: 800,
+              reasoningOutputTokens: 0,
+              totalTokens: 60_800,
+            },
+          },
+        },
+      },
+      { method: 'turn/completed', params: { turn: { id: 'turn-compact-only' } } },
+    ],
+  })
+  expect(compactOnly).toMatchObject({
+    inputTokens: 60_000,
+    cachedInputTokens: 40_000,
+    cacheWriteTokens: 10_000,
+    outputTokens: 800,
+  })
+
+  // A pre-turn/started total replay on a failed 0-output turn must not be billed as current-turn usage.
+  const preTurnReplay = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [
+      {
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId: 'thread-1',
+          tokenUsage: {
+            last: { inputTokens: 80_000, cachedInputTokens: 70_000, outputTokens: 200, totalTokens: 80_200 },
+            total: { inputTokens: 80_000, cachedInputTokens: 70_000, outputTokens: 200, totalTokens: 80_200 },
+          },
+        },
+      },
+      { method: 'turn/started', params: { turn: { id: 'turn-zero-output' } } },
+      { method: 'turn/completed', params: { turn: { id: 'turn-zero-output', status: 'failed' } } },
+    ],
+  })
+  expect(preTurnReplay).toMatchObject({
+    cacheWriteTokens: null,
+    cachedInputTokens: null,
+    inputTokens: null,
+    outputTokens: null,
+    rawUsageJson: null,
+    totalTokens: null,
+  })
+})
+
+it('retains every unique completion past 64 responses and falls back to complete thread totals on collector overflow', async () => {
+  const {
+    collectCodexTurnResponseUsage,
+    createCodexTurnResponseUsageCollector,
+    readCodexTurnResponseUsages,
+  } = await import('../src/assistant-codex/compaction-usage.js')
+
+  const providerConfig = normalizeAssistantProviderConfig({
+    provider: 'codex-cli',
+    model: 'gpt-6.2-sol',
+    modelProvider: 'openai',
+    oss: false,
+  })
+  const identity = { threadId: 'thread-long', turnId: 'turn-long' }
+
+  const buildRawEvents = (count: number) => [
+    { method: 'turn/started', params: { threadId: identity.threadId, turn: { id: identity.turnId } } },
+    ...Array.from({ length: count }, (_, index) => ({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: identity.threadId,
+        turnId: identity.turnId,
+        tokenUsage: {
+          last: {
+            inputTokens: 100_000,
+            cachedInputTokens: 60_000,
+            outputTokens: 100,
+            reasoningOutputTokens: 0,
+            totalTokens: 100_100,
+          },
+          total: {
+            inputTokens: (index + 1) * 100_000,
+            cachedInputTokens: (index + 1) * 60_000,
+            outputTokens: (index + 1) * 100,
+            reasoningOutputTokens: 0,
+            totalTokens: (index + 1) * 100_100,
+          },
+        },
+      },
+    })),
+    {
+      method: 'item/completed',
+      params: {
+        threadId: identity.threadId,
+        turnId: identity.turnId,
+        item: { id: 'msg-final', type: 'agentMessage', text: 'Done.' },
+      },
+    },
+    { method: 'turn/completed', params: { threadId: identity.threadId, turn: { id: identity.turnId } } },
+  ]
+
+  for (const count of [64, 65, 80]) {
+    const collector = createCodexTurnResponseUsageCollector()
+    for (let index = 0; index < count; index += 1) {
+      const event = {
+        method: 'rawResponse/completed',
+        params: {
+          threadId: identity.threadId,
+          turnId: identity.turnId,
+          responseId: `resp_${index + 1}`,
+          usage: {
+            inputTokens: 100_000,
+            cachedInputTokens: 60_000,
+            outputTokens: 100,
+            reasoningOutputTokens: 0,
+            totalTokens: 100_100,
+          },
+        },
+      }
+      collectCodexTurnResponseUsage(event, identity, collector, {
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+        serviceTier: null,
+      })
+      // Duplicate responseId must never double-count or trigger overflow.
+      collectCodexTurnResponseUsage(event, identity, collector, {
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+        serviceTier: null,
+      })
+    }
+
+    expect(collector.overflowed).toBe(false)
+    const responseUsages = readCodexTurnResponseUsages(collector)
+    expect(responseUsages).toHaveLength(count)
+
+    const extracted = extractExactCodexAssistantProviderUsage({
+      providerConfig,
+      rawEvents: buildRawEvents(count),
+      responseUsages,
+    })
+    expect(extracted).toMatchObject({
+      inputTokens: count * 100_000,
+      cachedInputTokens: count * 60_000,
+      outputTokens: count * 100,
+      totalTokens: count * 100_100,
+      usageExtractionSourcePath: 'rawResponse.completed.tokenUsage.total.delta',
+      turnProfileJson: {
+        requestCount: count,
+        requestsTruncated: true,
+      },
+    })
+    expect(extracted?.turnProfileJson?.requests).toHaveLength(32)
+  }
+
+  // If a pathological turn exceeds the collector ceiling, overflow disables the
+  // partial prefix so extraction falls back to the complete thread totals.
+  const overflowCollector = createCodexTurnResponseUsageCollector()
+  for (let index = 0; index < 80; index += 1) {
+    collectCodexTurnResponseUsage(
+      {
+        method: 'rawResponse/completed',
+        params: {
+          threadId: identity.threadId,
+          turnId: identity.turnId,
+          responseId: `resp_overflow_${index + 1}`,
+          usage: {
+            inputTokens: 100_000,
+            cachedInputTokens: 60_000,
+            outputTokens: 100,
+            reasoningOutputTokens: 0,
+            totalTokens: 100_100,
+          },
+        },
+      },
+      identity,
+      overflowCollector,
+      {
+        maxEntries: 64,
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+        serviceTier: null,
+      },
+    )
+  }
+  expect(overflowCollector.overflowed).toBe(true)
+  expect(readCodexTurnResponseUsages(overflowCollector)).toBeUndefined()
+  const overflowFallback = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: buildRawEvents(80),
+    responseUsages: readCodexTurnResponseUsages(overflowCollector),
+  })
+  expect(overflowFallback).toMatchObject({
+    inputTokens: 8_000_000,
+    cachedInputTokens: 4_800_000,
+    outputTokens: 8_000,
+    totalTokens: 8_008_000,
+  })
 })

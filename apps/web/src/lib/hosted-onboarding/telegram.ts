@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { parseInput } from "@murphai/hosted-execution/request-input";
 
 import {
   HOSTED_EXECUTION_TELEGRAM_MESSAGE_SCHEMA,
@@ -18,6 +19,7 @@ import {
 } from "@murphai/messaging-ingress/telegram-webhook-payload";
 
 import { hostedOnboardingError } from "./errors";
+import { readHostedTelegramBotUsername } from "./env";
 import { getHostedOnboardingEnvironment } from "./runtime";
 import { normalizeNullableString } from "./shared";
 import { normalizeHostedTelegramUsernameForLookup } from "./contact-privacy";
@@ -63,7 +65,7 @@ export function assertHostedTelegramWebhookSecret(secretToken: string | null): v
 }
 
 export function parseHostedTelegramWebhookUpdate(rawBody: string): TelegramUpdateLike {
-  return parseTelegramWebhookUpdate(rawBody);
+  return parseInput(rawBody, () => parseTelegramWebhookUpdate(rawBody));
 }
 
 export function buildHostedTelegramMessagePayload(
@@ -98,10 +100,10 @@ export function buildHostedTelegramMessagePayload(
 export async function summarizeHostedTelegramWebhook(
   update: TelegramUpdateLike,
 ): Promise<HostedTelegramWebhookSummary | null> {
-  const summary = summarizeTelegramUpdate({
+  const summary = parseInput(update, () => summarizeTelegramUpdate({
     inferBotUserIdFromMessage: true,
     update,
-  });
+  }));
 
   if (!summary) {
     return null;
@@ -167,7 +169,7 @@ export function buildHostedTelegramWebhookEventId(update: TelegramUpdateLike): s
 }
 
 export function buildHostedTelegramBotLink(start: string | null = null): string | null {
-  const username = normalizeNullableString(getHostedOnboardingEnvironment().telegramBotUsername);
+  const username = normalizeNullableString(readHostedTelegramBotUsername());
 
   if (!username) {
     return null;

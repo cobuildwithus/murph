@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   encodeHostedBundleBase64,
-  snapshotHostedExecutionContext,
+  snapshotHostedBundleRoots,
 } from "@murphai/runtime-state/node";
 
 import {
@@ -27,10 +27,11 @@ const SMOKE_BUNDLE_DIR = path.join(appDir, ".deploy", "runner-smoke-bundle");
 
 async function main(): Promise<void> {
   try {
-    const snapshot = await snapshotHostedExecutionContext({
-      vaultRoot: FIXTURE_VAULT_ROOT,
+    const snapshot = await snapshotHostedBundleRoots({
+      kind: "vault",
+      roots: [{ root: FIXTURE_VAULT_ROOT, rootKey: "vault" }],
     });
-    const bundle = encodeHostedBundleBase64(snapshot.bundle);
+    const bundle = encodeHostedBundleBase64(snapshot);
 
     if (!bundle) {
       throw new Error("Could not encode the hosted runner smoke fixture bundle.");
@@ -117,6 +118,16 @@ async function main(): Promise<void> {
     console.log(`pythonVersion=${result.pythonVersion}`);
     console.log(`ripgrepCommandDiscovered=${result.ripgrepCommandDiscovered}`);
     console.log(`ripgrepVersion=${result.ripgrepVersion}`);
+
+    // The recap video renderer as a recap starts it: the installed package, its native canvas
+    // and its own fonts, in this image. It must register those fonts and refuse a title they cannot draw.
+    const recapVideo = (await runDockerCommand([
+      "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--entrypoint", "node", IMAGE_TAG,
+      "--input-type=module", "-e",
+      "const { probeRecapVideoRenderer } = await import('@murphai/assistant-engine/recap-video-render'); process.stdout.write(await probeRecapVideoRenderer())",
+    ], "")).trim();
+    if (recapVideo !== "unsupported_text") throw new Error(`Recap video renderer probe answered ${JSON.stringify(recapVideo)}.`);
+    console.log(`recapVideoRendererProbe=${recapVideo}`);
   } finally {
     await rm(SMOKE_BUNDLE_DIR, { force: true, recursive: true });
     await removeHostedRunnerFinalImageBestEffort();

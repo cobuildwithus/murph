@@ -10,25 +10,19 @@ import {
   publicEventWriteKindSchema,
   type EventSource,
 } from '@murphai/contracts'
-import {
-  appendHistoryEvent,
-  loadVault,
-  PROCEDURE_STATUSES,
-} from '@murphai/core'
+import type { appendHistoryEvent } from '@murphai/core'
+import { PROCEDURE_STATUSES } from '@murphai/core/history/types'
 import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import {
-  listItemSchema,
   localDateSchema,
   occurredAtOptionSchema,
   pathSchema,
-  showResultSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
   slugSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
-import {
-  inputFileOptionSchema,
-  normalizeRepeatableFlagOption,
-  type JsonObject,
-} from '@murphai/vault-usecases'
+import { inputFileOptionSchema } from '@murphai/vault-usecases/json-input'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import {
   dedupeDeviceImportEventRecords,
   deleteEventRecord,
@@ -39,7 +33,7 @@ import {
 import {
   eventScaffoldKindSchema,
 } from '@murphai/vault-usecases/records'
-import type { VaultServices } from '@murphai/vault-usecases'
+import type { JsonObject, VaultServices } from '@murphai/vault-usecases'
 import { createLedgerEventEntityGroup } from './entity-command-groups.js'
 import {
   appendTypedSet,
@@ -50,6 +44,10 @@ import {
 } from './record-mutation-command-helpers.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { journalNotePresentationTags } from './journal-note-presentation.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 import {
   createPayloadSchemaCommand,
   registerFactoryCommand,
@@ -110,7 +108,7 @@ const eventListResultSchema = z.object({
     experiment: slugSchema.nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listItemSchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -386,6 +384,11 @@ function mapHistoryAddResult<TKind extends HistoryTypedEventKind>(input: {
   }
 }
 
+async function loadVaultTimeZone(vaultRoot: string) {
+  const { loadVault } = await import('@murphai/core')
+  return (await loadVault({ vaultRoot })).metadata.timezone
+}
+
 export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
   const event = createLedgerEventEntityGroup({
     commandName: 'event',
@@ -417,13 +420,13 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
       description: 'Show one canonical event by event id.',
       argName: 'id',
       argSchema: eventIdSchema.describe('Canonical event id such as evt_<ULID>.'),
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return services.query.showEvent({
+        return projectRecordShowResult(await services.query.showEvent({
           eventId: input.id,
           vault: input.vault,
           requestId: input.requestId,
-        })
+        }))
       },
     },
     list: {
@@ -459,7 +462,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
         .describe('Optional experiment slug filter for events linked to one experiment.'),
       output: eventListResultSchema,
       async run(input) {
-        return services.query.listEvents({
+        return projectRecordListResult(await services.query.listEvents({
           vault: input.vault,
           requestId: input.requestId,
           kind: input.kind,
@@ -468,7 +471,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
           tag: Array.isArray(input.tag) ? input.tag : undefined,
           experiment: input.experiment,
           limit: input.limit ?? 10,
-        })
+        }))
       },
     },
     additionalCommands: [
@@ -563,7 +566,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
       const planFields = buildJournalPlanPayloadFields(options)
       const title = deriveEventTitle(options.title, options.note)
       const timeZone = options.timeZone ?? (options.noteType?.startsWith('journal-') || options.timing || options.icon
-        ? (await loadVault({ vaultRoot: options.vault })).metadata.timezone
+        ? await loadVaultTimeZone(options.vault)
         : undefined)
       const payload = await buildCommonTypedEventPayload({
         kind: 'note',
@@ -617,7 +620,8 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
         .int()
         .min(0)
         .max(10)
-        .describe('Symptom severity on a 0-10 scale.'),
+        .optional()
+        .describe('Optional symptom severity on a 0-10 scale.'),
       bodyRegion: z
         .string()
         .trim()
@@ -650,7 +654,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
           tag: options.tag,
         })),
         symptom: options.symptom,
-        intensity: options.severity,
+        ...(options.severity !== undefined ? { intensity: options.severity } : {}),
         ...(bodyRegion ? { bodySite: bodyRegion } : {}),
       }
       const result = await upsertEventRecord({
@@ -735,8 +739,8 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
         .min(1)
         .max(160)
         .describe('Supplement name, such as magnesium glycinate.'),
-      dose: z.number().nonnegative().describe('Supplement dose amount.'),
-      unit: eventUnitSchema,
+      dose: z.number().nonnegative().optional().describe('Supplement dose amount. Provide --dose and --unit together when known.'),
+      unit: eventUnitSchema.optional().describe('Supplement dose unit. Provide --unit with --dose.'),
       occurredAt: occurredAtOptionSchema
         .optional()
         .describe('Optional occurrence timestamp in ISO 8601 form or YYYY-MM-DD form.'),
@@ -761,8 +765,8 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
           tag: options.tag,
         })),
         supplementName: options.supplementName,
-        dose: options.dose,
-        unit: options.unit,
+        ...(options.dose !== undefined ? { dose: options.dose } : {}),
+        ...(options.unit !== undefined ? { unit: options.unit } : {}),
       }
       const result = await upsertEventRecord({
         vault: options.vault,
@@ -790,8 +794,8 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
         .min(1)
         .max(160)
         .describe('Medication name, such as metformin.'),
-      dose: z.number().nonnegative().describe('Medication dose amount.'),
-      unit: eventUnitSchema,
+      dose: z.number().nonnegative().optional().describe('Medication dose amount. Provide --dose and --unit together when known.'),
+      unit: eventUnitSchema.optional().describe('Medication dose unit. Provide --unit with --dose.'),
       occurredAt: occurredAtOptionSchema
         .optional()
         .describe('Optional occurrence timestamp in ISO 8601 form or YYYY-MM-DD form.'),
@@ -816,8 +820,8 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
           tag: options.tag,
         })),
         medicationName: options.medicationName,
-        dose: options.dose,
-        unit: options.unit,
+        ...(options.dose !== undefined ? { dose: options.dose } : {}),
+        ...(options.unit !== undefined ? { unit: options.unit } : {}),
       }
       const result = await upsertEventRecord({
         vault: options.vault,
@@ -863,6 +867,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventEncounterAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `Encounter: ${options.encounterType}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,
@@ -914,6 +919,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventProcedureAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `Procedure: ${options.procedure}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,
@@ -970,6 +976,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventAdverseEffectAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `${options.effect} after ${options.substance}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,
@@ -1027,6 +1034,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventExposureAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `Exposure: ${options.substance}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,

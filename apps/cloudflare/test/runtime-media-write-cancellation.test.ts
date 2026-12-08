@@ -71,3 +71,56 @@ test.each(["record", "put", "delete"] as const)("already canceled %s makes no re
   await expect(store[operation]!(descriptor, { signal: AbortSignal.abort(new Error("Already canceled")) })).rejects.toThrow("Already canceled");
   await turn(); expect(fetchImpl).not.toHaveBeenCalled();
 });
+
+test("caller-aborted media PUT logs at info instead of warn, while transport failure logs at warn", async () => {
+  const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const cancel = new AbortController();
+    const reached = deferred<void>();
+    const abortingFetch = vi.fn<typeof fetch>(async (_input, init) => new Promise<Response>((_resolve, reject) => {
+      reached.resolve();
+      const abortError = new DOMException("This operation was aborted", "AbortError");
+      if (init?.signal?.aborted) {
+        reject(abortError);
+        return;
+      }
+      init?.signal?.addEventListener("abort", () => reject(abortError), { once: true });
+    }));
+    const store = createCloudflareMediaStore({ fetchImpl: abortingFetch, timeoutMs: 60_000 });
+    const pending = store.put(descriptor, { signal: cancel.signal });
+    await reached.promise;
+    cancel.abort();
+    await expect(pending).rejects.toThrow();
+    await vi.waitFor(() => {
+      const infoRecords = infoSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(infoRecords).toContainEqual(expect.objectContaining({
+        component: "hosted.runtime.media-store",
+        level: "info",
+        message: "Hosted runtime media upload cancelled by caller.",
+      }));
+    });
+    const warnRecordsAfterAbort = warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(warnRecordsAfterAbort).not.toContainEqual(expect.objectContaining({
+      level: "warn",
+      message: "Hosted runtime media upload failed before response.",
+    }));
+
+    infoSpy.mockClear();
+    warnSpy.mockClear();
+    const failingStore = createCloudflareMediaStore({
+      fetchImpl: vi.fn<typeof fetch>(async () => { throw new TypeError("fetch failed"); }),
+      timeoutMs: 60_000,
+    });
+    await expect(failingStore.put(descriptor)).rejects.toThrow();
+    const warnRecordsAfterFailure = warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(warnRecordsAfterFailure).toContainEqual(expect.objectContaining({
+      component: "hosted.runtime.media-store",
+      level: "warn",
+      message: "Hosted runtime media upload failed before response.",
+    }));
+  } finally {
+    infoSpy.mockRestore();
+    warnSpy.mockRestore();
+  }
+});

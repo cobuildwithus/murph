@@ -1,3 +1,5 @@
+import { readHostedExecutionSignatureHeaders } from "@murphai/hosted-execution/auth";
+import { CLINICAL_DAILY_NOTICE_REVISION } from "@murphai/hosted-execution/clinical-records-boundary";
 import { readHostedRunnerDeployment, scopeHostedRunnerReleaseEnvironment } from "../../hosted-runner-release.ts";
 import {
   deriveHostedExecutionErrorCode,
@@ -44,11 +46,12 @@ import {
 } from "../public-routes.ts";
 import {
   HOSTED_RUNNER_REGION,
+  HOSTED_STANDBY_LOCATION_HINT,
   HOSTED_STANDBY_READY_TIMEOUT_MS,
   createHostedRunnerSlotName,
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
   resolveHostedStandbyCoordinatorName,
   requireHostedRunnerSlotLifecycle,
 } from "../../standby-runner-contract.ts";
@@ -60,6 +63,22 @@ const TEMPORAL_WORKER_BINDING_ADMISSION_BODY_LIMIT_BYTES = 0;
 
 export const deploySmokeRoutes: readonly DeclarativeRoute<WorkerRouteContext>[] = [
   {
+    authorization: "vercel-oidc",
+    match: matchExactPath("/internal/clinical-notice-readers"),
+    methods: ["GET"],
+    name: "clinical-notice-readers",
+    handle(context) {
+      const deployment = readHostedRunnerDeployment(context.env);
+      const nonce = context.url.searchParams.get("nonce");
+      const version = readWorkerVersionId(context.env);
+      if (!version || !nonce || !/^[a-f0-9-]{36}$/u.test(nonce) || !deployment || deployment.candidate) {
+        return json({ ok: false }, 503);
+      }
+      return Response.json({ nonce, version, runner: deployment.active.clinicalNoticeRevision ?? 0,
+        cloudflarePort: CLINICAL_DAILY_NOTICE_REVISION }, { headers: { "cache-control": "no-store" } });
+    },
+  },
+  {
     authorization: "web-callback-signature",
     handle: handleTemporalWorkerBindingAdmissionRoute,
     match: matchExactPath("/internal/temporal-worker/binding-admission"),
@@ -70,7 +89,7 @@ export const deploySmokeRoutes: readonly DeclarativeRoute<WorkerRouteContext>[] 
   },
   {
     authorization: "web-callback-signature",
-    handle: (context) => handleDeployContainerSmokeRoute(context, true),
+    handle: handleDeployArtifactSmokeRoute,
     match: matchExactPath("/internal/deploy/artifact-smoke"),
     methods: ["POST"],
     name: "deploy-artifact-smoke",
@@ -93,12 +112,14 @@ export const deploySmokeRoutes: readonly DeclarativeRoute<WorkerRouteContext>[] 
 export function handleTemporalWorkerBindingAdmissionRoute(
   context: WorkerRouteContext,
 ): Response {
+  const { keyId: signingKeyId } = readHostedExecutionSignatureHeaders(context.request.headers);
+  if (!signingKeyId) return json({ error: "Unauthorized" }, 401);
   const admission = {
     bindingContractRevision: HOSTED_TEMPORAL_WORKER_BINDING_CONTRACT_REVISION,
     environment: "production",
     kind: HOSTED_TEMPORAL_WORKER_BINDING_ADMISSION_KIND,
     owner: "cloudflare",
-    signingKeyId: context.environment.webCallbackSigning.keyId,
+    signingKeyId,
   } satisfies HostedTemporalWorkerBindingAdmission;
   const response = json(admission);
   response.headers.set("cache-control", "no-store");
@@ -106,9 +127,21 @@ export function handleTemporalWorkerBindingAdmissionRoute(
   return response;
 }
 
+async function handleDeployArtifactSmokeRoute(context: WorkerRouteContext): Promise<Response> {
+  const version = readWorkerVersionId(context.env);
+  const expected = context.url.searchParams.get("workerVersion");
+  if (expected !== null && expected !== version) {
+    return json({ ok: false, error: "Candidate Worker has not reached this edge." }, 503);
+  }
+  const response = await handleDeployContainerSmokeRoute(context, true);
+  if (version) response.headers.set("x-murph-artifact-worker-version", version);
+  return response;
+}
+
 export async function handleDeployContainerSmokeRoute(
   context: WorkerRouteContext,
   artifactOnly = false,
+  resolveStandbyTarget?: (env: WorkerEnvironmentSource) => number,
 ): Promise<Response> {
   const directR2PresignedPut = context.url.searchParams.get("directR2PresignedPut") === "1";
   let liveModelTurnModel: string | null;
@@ -129,11 +162,12 @@ export async function handleDeployContainerSmokeRoute(
       ok: false,
     }, 400);
   }
-  // The initial smoke proves inventory before running the separate live-model
-  // phase. A later foreground claim must not invalidate that model-only probe.
-  const checkServing = !artifactOnly && liveModelTurnModel === null;
+  const checkServing = !artifactOnly;
   const standbyInventory = checkServing
-    ? await readDeployStandbyInventory(scopeHostedRunnerReleaseEnvironment(context.env, "candidate"))
+    ? await readDeployStandbyInventory(
+        scopeHostedRunnerReleaseEnvironment(context.env, "candidate"),
+        resolveStandbyTarget,
+      )
     : null;
   if (standbyInventory && !standbyInventory.ready) {
     return json({ ok: false, error: "Deploy standby inventory is not ready.", standbyInventory }, 503);
@@ -152,9 +186,14 @@ export async function handleDeployContainerSmokeRoute(
     if (checkServing) {
       await proveDeployRunnerTarget(context.env);
     }
+    const previousDigest = context.url.searchParams.get("admission");
+    const artifactModelTurn = {
+      webModelAdmission: true as const,
+      ...(previousDigest !== null ? { measure: true, previousDigest } : {}),
+    };
     result = await container.smokeHealth({
       ...(directR2Smoke ? { directR2PresignedPut: directR2Smoke.containerInput } : {}),
-      ...(liveModelTurnModel ? { liveModelTurn: { model: liveModelTurnModel } } : {}),
+      ...(liveModelTurnModel ? { liveModelTurn: artifactOnly ? artifactModelTurn : { model: liveModelTurnModel } } : {}),
     });
 
     if (directR2Smoke) {
@@ -206,6 +245,16 @@ export async function handleDeployContainerSmokeRoute(
     }
   }
 
+  if (result.liveModelTurnFailure !== undefined) {
+    emitHostedExecutionStructuredLog({
+      component: "cloudflare.worker",
+      error: new Error(result.liveModelTurnFailure),
+      level: "error",
+      message: "Deploy live model turn smoke failed.",
+      phase: "failed",
+    });
+  }
+
   return json({
     ok: result.ok === true,
     runnerContainer: result,
@@ -230,7 +279,8 @@ async function proveDeployRunnerTarget(env: WorkerEnvironmentSource): Promise<vo
       slotName,
       timeoutMs: HOSTED_STANDBY_READY_TIMEOUT_MS,
     });
-    if (proof.runnerImage?.bundleFingerprint !== release.bundleFingerprint
+    if ((release.clinicalNoticeRevision !== undefined && proof.runnerImage?.clinicalNoticeRevision !== release.clinicalNoticeRevision)
+      || proof.runnerImage?.bundleFingerprint !== release.bundleFingerprint
       || proof.runnerImage?.sourceFingerprint !== release.sourceFingerprint) {
       throw new Error("Deploy runner target image proof does not match the candidate.");
     }
@@ -239,7 +289,10 @@ async function proveDeployRunnerTarget(env: WorkerEnvironmentSource): Promise<vo
   }
 }
 
-async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
+async function readDeployStandbyInventory(
+  env: WorkerEnvironmentSource,
+  resolveStandbyTarget: (env: WorkerEnvironmentSource) => number = resolveHostedStandbyEffectiveTarget,
+) {
   if (readHostedStandbyMode(env) === "off") return null;
   const releaseId = readHostedStandbyReleaseId(env);
   const namespace = env.STANDBY_COORDINATOR;
@@ -248,7 +301,7 @@ async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
   }
   const coordinator = namespace.getByName(resolveHostedStandbyCoordinatorName({
     releaseId, region: HOSTED_RUNNER_REGION,
-  }));
+  }), { locationHint: HOSTED_STANDBY_LOCATION_HINT });
   if (!coordinator.readStandbyCoordinatorState) {
     throw new Error("Deploy standby inventory inspection is unavailable.");
   }
@@ -256,7 +309,7 @@ async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
   // This never claims a slot or invokes a member's runtime.
   await coordinator.ensureReadyStandby({ releaseId, region: HOSTED_RUNNER_REGION });
   const state = await coordinator.readStandbyCoordinatorState();
-  const target = readHostedStandbyTarget(env);
+  const target = resolveStandbyTarget(env);
   const readyCount = new Set(state.readySlotNames).size;
   const provisioningCount = state.provisioningSlotNames.length;
   const releaseMatches = state.releaseId === releaseId && state.region === HOSTED_RUNNER_REGION;

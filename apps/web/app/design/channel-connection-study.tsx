@@ -11,8 +11,8 @@ const account: HostedAccountSettingsSnapshot = {
     verifiedAt: "2026-01-01T00:00:00.000Z",
   },
   phone: { number: "+12025550123", verifiedAt: "2026-01-01T00:00:00.000Z" },
+  referralIdentityKey: "synthetic-channel-member",
   telegram: { telegramUserId: null },
-
 };
 const noAction = () => undefined;
 

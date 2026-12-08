@@ -1,7 +1,7 @@
 import { cleanupGameFixtures } from "./support/game-fixture-cleanup";
 import { linqRoster } from "./support/linq-roster";
 import { reviewGameReport } from "@/src/lib/game/report-review";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPrisma } from "@/src/lib/prisma";
 import { upsertHostedMemberEmailAuthorization } from "@/src/lib/hosted-onboarding/hosted-member-store";
@@ -9,18 +9,19 @@ import { upsertHostedMemberIdentity } from "@/src/lib/hosted-onboarding/hosted-m
 import { buildHostedMemberPhoneIdentityFields } from "@/src/lib/hosted-onboarding/member-identity-fields";
 import { createHostedEmailLookupKey, createHostedExternalThreadIdentityLookupKey } from "@/src/lib/hosted-onboarding/contact-privacy";
 import { areGameGroupsEnabled } from "@/src/lib/game/access";
+import { readGameMessageRecipient } from "@/src/lib/game/message-recipient";
 import { gameAudienceKeys, gameGroupLoreFingerprint } from "@/src/lib/game/audience";
 import { runGameCommand, readGame, readHome, readGameChatState, readGameRematchNotice, runGameChatUpdate, readGameRecapMaterial, sealGameRecap, authorizeMediaRead } from "@/src/lib/game/service";
 import { assertGameProposalDeliveryCurrentTx } from "@/src/lib/game/chat-delivery-authority";
 import { readGameChatFundingRooms } from "@/src/lib/game/chat-access";
 import { requestGameRecapRegeneration } from "@/src/lib/game/recap-regeneration";
 import { markGameChatGenerationQueuedTx, reserveGameChatLifecycleTx } from "@/src/lib/game/chat-lifecycle-receipt";
-import { readGameChatAudience, readGroupGameChatAuthority, readGroupGameNoticeAuthority } from "@/src/lib/game/chat-membership";
+import { bindPairGameChat, readGameChatAudience, readGameChatAuthority, readGroupGameNoticeAuthority } from "@/src/lib/game/chat-membership";
 import type { HostedExecutionConversationMessageWake } from "@murphai/hosted-execution/contracts";
 import type { HostedGameRecap, HostedGameUpdate } from "@murphai/hosted-execution/runtime-control";
 import { hostedGameChatStateSchema } from "@murphai/hosted-execution/runtime-control";
 import { openGameTexts } from "@/src/lib/game/crypto";
-import { parseStoredResult, canRedeemGroupTicket } from "@/src/lib/game/rules";
+import { parseStoredResult, parseStoredTerms, parseTermWords, canRedeemGroupTicket } from "@/src/lib/game/rules";
 import { dayStartInstant, gameLocalDate, GAME_GRACE_MS } from "@/src/lib/game/time";
 import { prepareGameAccountDeletion, applyGameAccountDeletionTx } from "@/src/lib/game/account-deletion";
 import type { GameCommand, GameTerms } from "@/src/lib/game/command";
@@ -58,10 +59,10 @@ vi.mock("@/src/lib/hosted-crypto/env", async () => {
   const { createHostedAuthorityVerifyKeyring } = await vi.importActual<typeof import("@murphai/runtime-state")>("@murphai/runtime-state");
   const { createHostedGcpKmsClientFromEnv } = await vi.importActual<typeof import("@/src/lib/hosted-crypto/gcp-kms")>("@/src/lib/hosted-crypto/gcp-kms");
   const authoritySignKeyVersionName = "projects/example/locations/global/keyRings/hosted/cryptoKeys/authority/cryptoKeyVersions/1";
-  const authorityKey = generateKeyPairSync("ec", { namedCurve: "prime256v1", privateKeyEncoding: { format: "jwk" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const authorityKey = generateKeyPairSync("ml-dsa-65", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
   const gcpKms = createHostedGcpKmsClientFromEnv({
     HOSTED_CRYPTO_ENV: "test", HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"), NODE_ENV: "test",
   });
   return {
@@ -138,7 +139,7 @@ async function parkOtherLifecycleReceipts(receiptId: string) {
   await db.hostedLinqDelivery.updateMany({ where: { source: "game_lifecycle", id: { not: receiptId }, status: { in: ["awaiting_generation", "generation_queued"] } },
     data: { retryAfterAt: new Date("9999-01-01T00:00:00Z") } });
 }
-afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.useRealTimers(); });
 afterAll(async () => {
   if (!enabled) return;
   // Delete the large synthetic entry fixture in one set before roster cascades.
@@ -171,6 +172,249 @@ describe("group admission switch and audience keys", () => {
 });
 
 describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
+  it.each([false, true])("matches every pending task to its player in a forwarded-link chat (override=%s)", async override => {
+    const starter = await person(), addressed = await person(), forwarded = await person();
+    const people = [starter, addressed, forwarded];
+    const game = await create(starter, [addressed]);
+    await ok(addressed.id, join(game.token));
+    await ok(forwarded.id, join(game.token));
+    const context = await groupContext(game.id, people);
+    const next = { ...terms, defaultTask: "Stretch", tasks: override ? [{ seat: 10, text: "Swim" }] : [] };
+    expect(await runGameCommand({ ...context, actorMemberId: starter.id, now: createdAt, command: {
+      type: "editTerms", gameId: game.id, expectedTermsVersion: 1, proposalId: randomUUID(), terms: next,
+    } })).toMatchObject({ ok: true });
+    const state = await readGameChatState(context.chatContainerMemberId, people.map(p => p.id));
+    const card = hostedGameChatStateSchema.parse(state).games.find(card => card.id === game.id)!;
+    const change = card.pendingChange?.change;
+    expect(change?.kind).toBe("edit");
+    for (const player of card.players) {
+      const expected = override && player.memberId === forwarded.id ? "Swim" : "Stretch";
+      expect(change?.kind === "edit" && change.tasks).toContainEqual({ seat: player.seat, text: expected });
+      expect(card.terms.tasks.some(task => task.seat === player.seat)).toBe(true);
+    }
+    expect((await readGame(game.id, forwarded.id, true))?.players.find(p => p.memberId === forwarded.id)?.seat).toBe(10);
+  });
+
+  it("shows complete streaks with bounded history previews", async () => {
+    const { game, people } = await majorityGame(4);
+    for (const player of people) for (let day = 0; day < terms.lengthDays!; day++) await entry(game.id, player.id, day);
+    await settle(game.id, people[0].id);
+    await db.game.update({ where: { id: game.id }, data: { devClockOffsetMs: BigInt(Date.parse("2030-04-02") - Date.now()) } });
+    const detail = await readGame(game.id, people[0].id, true);
+    const { readHistory } = await import("@/src/lib/game/service");
+    const history = (await readHistory(people[0].id, true)).groups?.[0].games[0];
+    expect(detail?.players.map(p => p.streak)).toEqual([10, 10, 10, 10]);
+    expect(history?.players.map(p => p.score)).toEqual([10, 10, 10, 10]);
+    expect(history?.players.map(p => p.streak)).toEqual([10, 10, 10, 10]);
+    expect(history?.previews).toHaveLength(6);
+  });
+
+  it("keeps a live invitation on Home without exposing player detail", async () => {
+    const [starter, joined, invited] = await Promise.all([person(), person(), person()]);
+    const game = await create(starter, [joined, invited]);
+    await ok(joined.id, join(game.token));
+    expect(await readGame(game.id, invited.id, true)).toBeNull();
+    expect((await readHome(invited.id, true)).groupInvitations).toContainEqual({ gameId: game.id, token: game.token });
+    await ok(invited.id, join(game.token));
+    expect((await readHome(invited.id, true)).groupInvitations).toEqual([]);
+  });
+
+  it("dismisses only the addressed member's Home invitation", async () => {
+    const [starter, invited, other] = await Promise.all([person(), person(), person()]);
+    const game = await create(starter, [other, invited]);
+    const dismiss = { type: "dismissInvite", gameId: game.id } as const;
+    expect(await run(starter.id, dismiss)).toMatchObject({ ok: false });
+    const { POST } = await import("@/app/api/game/v1/games/[id]/dismiss-invite/route");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await POST(await httpGame(invited.id, `/games/${game.id}/dismiss-invite`, "POST"), { params: Promise.resolve({ id: game.id }) });
+      expect(response.status).toBe(200);
+    }
+    expect((await readHome(invited.id, true)).games.some(view => view.id === game.id)).toBe(false);
+    await ok(other.id, join(game.token));
+    expect((await readHome(invited.id, true)).groupInvitations).toEqual([]);
+    await ok(invited.id, join(game.token));
+    expect((await gameRow(game.id)).players).toHaveLength(3);
+  });
+
+  it("explains the room requirement before a seated player edits", async () => {
+    const people = await Promise.all([person(), person(), person()]);
+    const g = await create(people[0], people.slice(1));
+    await ok(people[1].id, join(g.token)); await ok(people[2].id, join(g.token));
+    expect(await gameRow(g.id)).toMatchObject({ chatContainerMemberId: null });
+    expect(await readGame(g.id, people[1].id, true)).toMatchObject({ changeControls: { canEdit: false, canEditStakes: false, requiresGroupChat: true } });
+    expect(await run(people[1].id, { type: "editTerms", gameId: g.id, expectedTermsVersion: 1, proposalId: randomUUID(),
+      terms: { ...terms, stakes: [{ kind: "prize", item: "Choose a trail" }] } })).toMatchObject({ ok: false, status: 409, error: { code: "GAME_CHAT_REQUIRED" } });
+  });
+
+  it("allows the deciding prize vote while the last player can still play", async () => {
+    const zones = ["Pacific/Kiritimati", "Pacific/Honolulu", "UTC", "UTC"];
+    const people = await Promise.all(zones.map(zone => person(zone)));
+    await exactRoom(people);
+    const game = await create(people[0], people.slice(1));
+    for (let i = 1; i < people.length; i++) await ok(people[i].id, join(game.token, zones[i]));
+    const proposalId = randomUUID();
+    const send = (actor: number, command: GameCommand, time: string) => runGameCommand({
+      multiplayer: true, actorMemberId: people[actor].id, command, now: new Date(`2030-03-18T${time}:00Z`),
+    });
+    const ask: GameCommand = { type: "editTerms", gameId: game.id, proposalId, expectedTermsVersion: 1,
+      terms: { ...terms, stakes: [{ kind: "prize", item: "Choose the park" }] } };
+    const opened = await send(1, ask, "12:00");
+    expect(opened.ok ? "open" : opened.error.code).toBe("open");
+    const vote: GameCommand = { type: "respondChange", gameId: game.id, proposalId, decision: "approve" };
+    expect((await send(2, vote, "12:01")).ok).toBe(true);
+    const last = await send(3, vote, "14:00");
+    expect(last.ok ? "accepted" : last.error.code).toBe("accepted");
+    const row = await gameRow(game.id);
+    expect(row.status).toBe("live");
+    expect(row.pendingChange).toBeNull();
+    expect((await run(people[1].id, { type: "post", gameId: game.id, entryId: randomUUID(), kind: "words", mediaKeys: [], text: "Balance practice" },
+      new Date("2030-03-18T14:01:00Z"))).ok).toBe(true);
+  });
+
+  it("preserves the winning seat when deletion is the first action after the deadline", async () => {
+    const outcomes = [];
+    for (const readFirst of [true, false]) {
+      const people = await Promise.all([person(), person(), person(), person()]);
+      const game = await create(people[0], people.slice(1));
+      for (const player of people.slice(1)) await ok(player.id, join(game.token));
+      for (const [seat, total] of [3, 2, 1, 0].entries()) {
+        for (let day = 0; day < total; day++) await entry(game.id, people[seat].id, day);
+      }
+      // Reconstruct the same past calendar for both orderings without shifting the deletion clock.
+      await db.gamePlayer.updateMany({ where: { gameId: game.id }, data: {
+        dayOne: new Date("2022-06-01"), joinedAt: new Date("2022-05-31T12:00:00Z"),
+      } });
+      await db.game.update({ where: { id: game.id }, data: { startsOn: new Date("2022-06-01"), startedAt: new Date("2022-05-31T12:00:00Z") } });
+      for (let day = 0; day < 3; day++) await db.gameEntry.updateMany({ where: { gameId: game.id, dayIndex: day },
+        data: { receivedAt: new Date(Date.UTC(2022, 5, day + 1, 12)) } });
+      if (readFirst) await readGame(game.id, people[1].id, true);
+      const memberIds = [people[0].id];
+      const prepared = await prepareGameAccountDeletion({ memberIds, prisma: db });
+      await db.$transaction(tx => applyGameAccountDeletionTx({ memberIds, prepared, tx, now: new Date() }));
+      await db.hostedMember.delete({ where: { id: people[0].id } });
+      const view = await readGame(game.id, people[1].id, true);
+      outcomes.push({ winners: view?.result?.winnerSeats, score: view?.result?.scores.find(s => s.seat === 0)?.score,
+        recipients: (await gameRow(game.id)).tickets[0]?.owedToSeats });
+    }
+    expect(outcomes).toEqual([{ winners: [0], score: 3, recipients: [0] }, { winners: [0], score: 3, recipients: [0] }]);
+  });
+
+  it.each([0, 3])("preserves a vote opened after seat %i left when that account is erased", async departedSeat => {
+    const people = await Promise.all([person(), person(), person(), person()]);
+    await exactRoom([people[1], people[2], people[3], people[0]]);
+    const game = await create(people[0], people.slice(1));
+    for (const player of people.slice(1)) await ok(player.id, join(game.token));
+    await ok(people[departedSeat].id, { type: "leave", gameId: game.id });
+    const proposalId = randomUUID();
+    await ok(people[1].id, { type: "editTerms", gameId: game.id, proposalId, expectedTermsVersion: 1,
+      terms: { ...terms, stakes: [{ kind: "prize", item: "Choose the park" }] } });
+    await erase(people[departedSeat].id);
+    expect((await gameRow(game.id)).pendingChange).toMatchObject({ id: proposalId });
+    const decided = await ok(people[2].id, { type: "respondChange", gameId: game.id, proposalId, decision: "approve" });
+    expect(decided?.terms.stakes).toMatchObject([{ item: "Choose the park" }]);
+    expect(decided?.pendingChange).toBeNull();
+  });
+
+  it("preserves the invitation for survivors after the starter deletes", async () => {
+    const people = await Promise.all([person(), person(), person(), person()]);
+    const game = await create(people[0], people.slice(1));
+    for (const p of people.slice(1, 3)) await ok(p.id, join(game.token));
+    const linkFor = async (p: Person) => (await readGame(game.id, p.id, true))?.inviteToken === game.token;
+    expect(await Promise.all(people.slice(1, 3).map(linkFor))).toEqual([true, true]);
+    await erase(people[0].id);
+    expect(await Promise.all(people.slice(1, 3).map(linkFor))).toEqual([true, true]);
+    expect((await run(people[3].id, join(game.token))).ok).toBe(true);
+  });
+
+  it("shares the settled result with exactly the remaining players after the room owner deletes", async () => {
+    const owner = await person(), survivors = [await person(), await person()];
+    const room = await exactRoom([owner, ...survivors]);
+    const game = await create(owner, survivors);
+    for (const player of survivors) await ok(player.id, join(game.token));
+    await entry(game.id, owner.id, 0);
+    await settle(game.id, survivors[0].id);
+    const memberIds = [room, owner.id];
+    const prepared = await prepareGameAccountDeletion({ memberIds, prisma: db });
+    await db.$transaction(async tx => {
+      await applyGameAccountDeletionTx({ memberIds, prepared, tx, now: createdAt });
+      await tx.hostedThreadContainer.delete({ where: { memberId: room } });
+      await tx.hostedMember.deleteMany({ where: { id: { in: memberIds } } });
+    });
+    const replacement = await exactRoom(survivors);
+    const read = async () => (await readGameChatState(replacement, survivors.map(p => p.id))).games.find(card => card.id === game.id);
+    expect((await read())?.result?.scores).toContainEqual(expect.objectContaining({ memberId: "departed-seat-0", score: 1 }));
+    chatProof.rooms.set(replacement, [...survivors.map(p => p.email), "nora@example.test"]);
+    expect(await read()).toBeUndefined();
+    chatProof.rooms.set(replacement, survivors.map(p => p.email));
+    await db.gameEvent.updateMany({ where: { gameId: game.id, type: "player_left" },
+      data: { payload: { v: 1, seat: 0, calledOff: false } } });
+    expect(await read()).toBeUndefined();
+  });
+
+  it("preserves the anonymous winning score in the surviving chat", async () => {
+    const people = await Promise.all([person(), person(), person(), person()]);
+    const room = await exactRoom([...people.slice(1), people[0]]);
+    const game = await create(people[0], people.slice(1));
+    for (const p of people.slice(1)) await ok(p.id, join(game.token));
+    for (const [seat, total] of [3, 2, 1, 0].entries()) for (let day = 0; day < total; day++) await entry(game.id, people[seat].id, day);
+    await settle(game.id, people[1].id);
+    await erase(people[0].id);
+    chatProof.rooms.set(room, people.slice(1).map(p => p.email));
+    const app = await readGame(game.id, people[1].id, true);
+    expect(app?.result).toMatchObject({ winnerSeats: [0], outcome: "lost" });
+    const chat = (await readGameChatState(room, people.slice(1).map(p => p.id), people[1].id)).games.find(g => g.id === game.id);
+    expect(chat?.result?.scores.map(s => s.score).sort()).toEqual([0, 1, 2, 3]);
+    expect(chat?.result?.scores.find(s => s.seat === 0)?.memberId).not.toBe(people[0].id);
+    expect(chat?.result?.tickets[0].owedToSeats).toEqual([0]);
+  });
+
+  it("refuses a rematch in a changed room and allows it once the roster matches", async () => {
+    const { people, context, game } = await majorityGame(3);
+    const room = context.chatContainerMemberId;
+    const spectator = await person();
+    chatProof.rooms.set(room, [...people.map(p => p.email), spectator.email]);
+    await settle(game.id, people[0].id);
+    expect(await readGame(game.id, people[0].id, true)).toMatchObject({ status: "settled" });
+    const { POST } = await import("@/app/api/game/v1/games/route");
+    const childId = randomUUID();
+    const command = { type: "createGame" as const, gameId: childId, maxPlayers: 10 as const, previousGameId: game.id, terms };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await POST(await httpGame(people[0].id, "/games", "POST", command));
+      expect(response.status).toBe(409);
+      expect((await response.json()).error).toMatchObject({ code: "GAME_CHAT_CHANGED", retryable: false });
+    }
+    expect(await db.game.count({ where: { previousGameId: game.id } })).toBe(0);
+    chatProof.rooms.set(room, people.map(p => p.email));
+    expect((await POST(await httpGame(people[0].id, "/games", "POST", command))).status).toBe(200);
+  });
+
+  it("offers the composer when room discovery exceeds its budget", async () => {
+    const ava = await person();
+    const targets = ["Sam", "Maya"].map((firstName, index) => ({ seat: index + 1, firstName,
+      recipient: { kind: "email" as const, value: `${randomUUID()}@example.test` } }));
+    const command = { type: "createGame" as const, gameId: randomUUID(), maxPlayers: 10 as const, groupWord: "Balance",
+      invitees: targets, terms: { ...terms, startsOn: undefined } };
+    for (let i = 0; i < 20; i++) await exactRoom([ava, await person()]);
+    const { POST } = await import("@/app/api/game/v1/games/route");
+    expect((await POST(await httpGame(ava.id, "/games", "POST", command))).status).toBe(200);
+    await exactRoom([ava, await person()]);
+    const fresh = { ...command, gameId: randomUUID() };
+    const response = await POST(await httpGame(ava.id, "/games", "POST", fresh));
+    expect(response.status).toBe(200);
+    expect((await response.json()).game.composer.murphPhoneNumber).toBeTruthy();
+    expect((await gameRow(fresh.gameId)).chatContainerMemberId).toBeNull();
+  });
+
+  it.each([false, true])("refuses bearer admission to a group without member identities (retained seats: %s)", async (retained) => {
+    const starter = await person(), invited = await person(), stranger = await person();
+    const game = await create(starter, [invited]);
+    await db.gameInvitee.updateMany({ where: { gameId: game.id }, data: { memberId: null } });
+    if (retained) await db.gamePlayer.updateMany({ where: { gameId: game.id }, data: { memberId: null, leftAt: createdAt } });
+    else await db.gamePlayer.deleteMany({ where: { gameId: game.id } });
+    expect(await run(stranger.id, join(game.token))).toMatchObject({ ok: false, error: { code: "GAME_NOT_FOUND" } });
+    expect(await db.gamePlayer.count({ where: { gameId: game.id, memberId: stranger.id } })).toBe(0);
+  });
+
   it("preserves hidden invitation tasks through live editable round-trips and allows invited removal", async () => {
     const [starter, joined, invited] = await Promise.all([person(), person(), person()]);
     const ownTask = { seat: 2, text: "Read a chapter" };
@@ -182,6 +426,13 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     await ok(starter.id, { type: "editTerms", gameId: game.id, expectedTermsVersion: 1, terms });
     expect(await readInvitePreview(game.token, true, invited.id)).toMatchObject({ yourTask: terms.defaultTask });
     await ok(starter.id, { type: "editTerms", gameId: game.id, expectedTermsVersion: 2, terms: { ...terms, tasks: [ownTask] } });
+    const draft = await db.game.findUniqueOrThrow({ where: { id: game.id } });
+    expect(parseStoredTerms(draft.terms).versions).toHaveLength(1);
+    const [draftWords] = await openGameTexts([{ table: "game", field: "terms_words", rowId: game.id,
+      memberId: draft.wordsOwnerMemberId, value: draft.termsWordsEncrypted }]);
+    expect(parseTermWords(draftWords!).versions).toHaveLength(1);
+    expect(await runGameCommand({ actorMemberId: joined.id, multiplayer: true, command: join(game.token, "UTC", 1) }))
+      .toMatchObject({ ok: false, error: { code: "TERMS_CHANGED" } });
     await ok(joined.id, join(game.token, "UTC", 3));
     const context = await groupContext(game.id, [starter, joined, invited]);
     const before = await readGame(game.id, starter.id, true);
@@ -270,6 +521,9 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     expect(attempts.filter(result => !result.ok)).toMatchObject([{ error: { code: "TOO_MANY_GAMES" } }]);
     const rows = await db.game.findMany({ where: { createdBy: a.id }, select: { audienceKey: true } });
     expect(new Set(rows.map(row => row.audienceKey)).size).toBe(1);
+    const pair = await ok(a.id, { type: "createGame", gameId: randomUUID(), inviteeFirstName: "Leo",
+      terms: { ...terms, defaultTask: undefined, tasks: [{ seat: 0, text: "Walk" }, { seat: 1, text: "Walk" }] } });
+    expect(await run(b.id, join(pair!.inviteToken!))).toMatchObject({ ok: true, game: { status: "live" } });
     await expect(create(a, [b, b])).rejects.toThrow("INVALID_REQUEST");
     await expect(create(a, [a])).rejects.toThrow("INVALID_REQUEST");
   });
@@ -348,8 +602,24 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     expect(await db.gameEvent.findFirst({ where: { gameId: game.id, type: "change_expired" } })).toMatchObject({ payload: { proposalId, reason: "The start date locks once someone checks in." } });
   });
 
-  it("accepts a late day after 20:00 without resetting the calendar, including DST and zero-opportunity joins", async () => {
-    const a = await person("America/New_York"), b = await person("Pacific/Honolulu"), late = await person(), zero = await person();
+  it("keeps an addressed invitation open after westward travel before a profile refresh", async () => {
+    const starter = await person(), partner = await person("Pacific/Honolulu"), traveler = await person("Pacific/Kiritimati");
+    const game = await create(starter, [partner, traveler]);
+    await ok(partner.id, join(game.token, "Pacific/Honolulu"));
+    const now = dayStartInstant("2030-03-19", "Pacific/Kiritimati");
+    await db.game.update({ where: { id: game.id }, data: { devClockOffsetMs: BigInt(now.getTime() - Date.now()) } });
+    const { readInvitePreview } = await import("@/src/lib/game/service");
+    expect((await readHome(traveler.id, true)).groupInvitations).toContainEqual({ gameId: game.id, token: game.token });
+    expect((await readHome(traveler.id, true, undefined, "Pacific/Honolulu")).groupInvitations).toContainEqual({ gameId: game.id, token: game.token });
+    expect((await readHome(traveler.id, true, undefined, "Pacific/Kiritimati")).groupInvitations).toEqual([]);
+    expect(await readInvitePreview(game.token, true, traveler.id, "Pacific/Honolulu")).toMatchObject({ status: "open" });
+    await db.game.update({ where: { id: game.id }, data: { devClockOffsetMs: null } });
+    await ok(traveler.id, join(game.token, "Pacific/Honolulu"), now);
+    expect(await db.gamePlayer.findFirst({ where: { gameId: game.id, memberId: traveler.id } })).toMatchObject({ timeZone: "Pacific/Honolulu" });
+  });
+
+  it("accepts a late day after 20:00 without resetting the calendar, across DST and refuses joins without a playable day", async () => {
+    const a = await person("America/New_York"), b = await person("Pacific/Honolulu"), late = await person(), zero = await person("Pacific/Kiritimati");
     const game = await create(a, [b]);
     await ok(b.id, join(game.token, "Pacific/Honolulu"));
     const lateAt = new Date("2030-03-11T01:30:00Z"); // March 10, 21:30 after New York's DST transition.
@@ -357,13 +627,16 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     await ok(late.id, { type: "post", gameId: game.id, entryId: randomUUID(), kind: "words", mediaKeys: [], text: "Done" }, lateAt);
     expect(await db.gameEntry.findFirst({ where: { gameId: game.id, memberId: late.id }, select: { dayIndex: true } })).toEqual({ dayIndex: 1 });
     const ownEnd = dayStartInstant("2030-03-19", "Pacific/Kiritimati");
-    await ok(zero.id, join(game.token, "Pacific/Kiritimati"), ownEnd);
-    expect(await run(zero.id, { type: "post", gameId: game.id, entryId: randomUUID(), kind: "words", mediaKeys: [], text: "Done" }, ownEnd)).toMatchObject({ ok: false, error: { code: "DAY_CLOSED" } });
+    await db.game.update({ where: { id: game.id }, data: { devClockOffsetMs: BigInt(ownEnd.getTime() - Date.now()) } });
+    const { readInvitePreview } = await import("@/src/lib/game/service");
+    expect(await readInvitePreview(game.token, true, zero.id, "Pacific/Kiritimati")).toMatchObject({ status: "expired", noPlayableDay: true });
+    await db.game.update({ where: { id: game.id }, data: { devClockOffsetMs: null } });
+    expect(await run(zero.id, join(game.token, "Pacific/Kiritimati"), ownEnd)).toMatchObject({ ok: false, error: { code: "INVITE_EXPIRED" } });
     const row = await gameRow(game.id);
     expect(row.players.every(player => player.dayOne?.toISOString().slice(0, 10) === "2030-03-09")).toBe(true);
     expect(row.players.find(player => player.memberId === late.id)?.joinedAt).toEqual(lateAt);
     const result = parseStoredResult((await settle(game.id, a.id)).result);
-    expect(result.scores.find(score => score.memberId === zero.id)).toMatchObject({ score: 0, misses: 0, eligible: true });
+    expect(result.scores.some(score => score.memberId === zero.id)).toBe(false);
   });
 
   it("uses conditional final-day grace and never admits or leaves after settlement becomes due", async () => {
@@ -371,7 +644,10 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     const game = await create(a, [b]);
     await ok(b.id, join(game.token));
     const end = dayStartInstant("2030-03-19", "UTC");
-    await ok(c.id, join(game.token), new Date(end.getTime() + GAME_GRACE_MS - 1));
+    await ok(c.id, join(game.token), new Date(end.getTime() - 1));
+    expect(await run(d.id, join(game.token), new Date(end.getTime() + GAME_GRACE_MS - 1)))
+      .toMatchObject({ ok: false, error: { code: "INVITE_EXPIRED" } });
+    expect((await gameRow(game.id)).status).toBe("live");
     const atDue = new Date(end.getTime() + GAME_GRACE_MS);
     const race = await Promise.all([run(d.id, join(game.token), atDue), run(a.id, { type: "leave", gameId: game.id }, atDue)]);
     expect(race.every(result => !result.ok)).toBe(true);
@@ -497,11 +773,45 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     expect(await readGame(game.id, b.id, true)).not.toBeNull();
   });
 
+  it("names each group invitee in invitees, never in a one-on-one recipient", async () => {
+    const a = await person(), b = await person();
+    expect(await run(a.id, { type: "createGame", gameId: randomUUID(), maxPlayers: 10, groupWord: "Crew", terms,
+      invitees: [{ seat: 1, firstName: "Player", recipient: { kind: "email", value: b.email } }], inviteeRecipient: { kind: "email", value: b.email } }))
+      .toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
+  });
+
+  it("never counts a group as a one-on-one game: an invite to a group-mate is an open link with no number to text", async () => {
+    const a = await person(), b = await person();
+    for (const [p, phone] of [[a, "+15555550311"], [b, "+15555550312"]] as const) await db.$transaction(tx => upsertHostedMemberIdentity({
+      ...buildHostedMemberPhoneIdentityFields(phone), memberId: p.id, prisma: tx, phoneNumberVerifiedAt: createdAt, signupPhoneNumber: null }));
+    // A group of just the two of them, live.
+    const group = await create(a, [b]);
+    await ok(b.id, join(group.token));
+    expect((await gameRow(group.id)).status).toBe("live");
+    const pairTerms: GameTerms = { startsOn: terms.startsOn, lengthDays: 10, schedule: { count: 10 }, stakes: terms.stakes,
+      tasks: [{ seat: 0, text: "Walk" }, { seat: 1, text: "Walk" }] };
+    const invite = async () => (await ok(a.id, { type: "createGame", gameId: randomUUID(), inviteeFirstName: "Player", inviteeMemberId: b.id, terms: pairTerms }))!;
+    const inviteeOf = async (id: string) => (await db.gameInvitee.findUniqueOrThrow({ where: { gameId_seat: { gameId: id, seat: 1 } } })).memberId;
+
+    // Picked by who they are: the group isn't a one-on-one game, so it's an open link.
+    const open = await invite();
+    expect(await inviteeOf(open.id)).toBeNull();
+    // Even an invite addressed to them gets no number from the group.
+    await db.gameInvitee.update({ where: { gameId_seat: { gameId: open.id, seat: 1 } }, data: { memberId: b.id } });
+    expect(await readGameMessageRecipient(open.id, a.id)).toBeNull();
+
+    // Once they shake on a one-on-one game, it's addressed and texts them.
+    await ok(b.id, join(open.inviteToken!));
+    const again = await invite();
+    expect(await inviteeOf(again.id)).toBe(b.id);
+    expect(await readGameMessageRecipient(again.id, a.id)).toBe("+15555550312");
+  });
+
   it("rejects two different handles resolving to one person and reuses an audience through key rotation", async () => {
     const a = await person(), b = await person(), c = await person();
     const phone = "+12025550123";
     await db.$transaction(tx => upsertHostedMemberIdentity({ ...buildHostedMemberPhoneIdentityFields(phone), memberId: b.id, prisma: tx,
-      phoneNumberVerifiedAt: createdAt, signupPhoneCodeSendAttemptId: null, signupPhoneCodeSendAttemptStartedAt: null, signupPhoneCodeSentAt: null, signupPhoneNumber: null }));
+      phoneNumberVerifiedAt: createdAt, signupPhoneNumber: null }));
     expect(await run(a.id, { type: "createGame", gameId: randomUUID(), maxPlayers: 10, groupWord: "Crew", terms,
       invitees: [{ seat: 1, firstName: "Player", recipient: { kind: "email", value: b.email } }, { seat: 2, firstName: "Player", recipient: { kind: "phone", value: phone } }] }))
       .toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
@@ -522,10 +832,12 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
       .toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
     expect(await run(b.id, { type: "cancelInvite", gameId: game.id })).toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
     await ok(b.id, join(game.token));
+    expect((await gameRow(game.id)).invitees[0].recipientLookupKey).toBe(createHostedEmailLookupKey(b.email));
     expect(await run(a.id, { type: "proposeChange", gameId: game.id, proposalId: randomUUID(), expectedTermsVersion: 1, change: { kind: "start_now" } }))
-      .toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
+      .toMatchObject({ ok: false, error: { code: "GAME_CHAT_REQUIRED" } });
     await ok(a.id, { type: "cancelInvite", gameId: game.id });
     expect((await gameRow(game.id)).status).toBe("void");
+    expect((await gameRow(game.id)).invitees[0].recipientLookupKey).toBe(createHostedEmailLookupKey(b.email));
   });
 
   it("voids a waiting game when its starter leaves and refuses later acceptances", async () => {
@@ -631,6 +943,27 @@ describe.skipIf(!enabled)("group lifecycle PostgreSQL", () => {
     expect(await db.gameEvent.count({ where: { gameId: game.id, type: "settled" } })).toBe(1);
   });
 
+  it("keeps a settled group game's days closed: correcting a finished game is for pairs only", async () => {
+    const [a, b, c] = await Promise.all([person(), person(), person()]);
+    const game = await create(a, [b, c]); await ok(b.id, join(game.token)); await ok(c.id, join(game.token));
+    await entry(game.id, a.id, 0); await entry(game.id, b.id, 0);
+    const context = await groupContext(game.id, [a, b, c]);
+    const settled = await settle(game.id, a.id);
+    expect(settled.status).toBe("settled");
+    const soonAfter = new Date(settled.settledAt!.getTime() + 60_000);
+    // Inside the pair window, in the game's own chat, by its own players: counting and uncounting are both still refused.
+    for (const [actor, change] of [[c.id, { incomplete: false, credit: true as const, text: "Walked, forgot to post" }], [a.id, { incomplete: true }]] as const) {
+      expect(await runGameCommand({ ...context, actorMemberId: actor, now: soonAfter, command: { type: "setDayCompletion", gameId: game.id, date: "2030-03-09", ...change } }))
+        .toMatchObject({ ok: false, error: { code: "GAME_NOT_LIVE", message: "This game has ended." } });
+    }
+    const after = await gameRow(game.id);
+    expect(after.result).toEqual(settled.result);
+    expect(after.tickets).toEqual(settled.tickets);
+    expect(await db.gameEntry.count({ where: { gameId: game.id } })).toBe(2);
+    expect(await db.gameEntry.count({ where: { gameId: game.id, incomplete: true } })).toBe(0);
+    expect(await db.gameEvent.count({ where: { gameId: game.id, type: "result_corrected" } })).toBe(0);
+  });
+
   it("scrubs an unjoined group's invitation when that account deletes during play", async () => {
     const [a, b, invited] = await Promise.all([person(), person(), person()]);
     const game = await create(a, [b, invited]); await ok(b.id, join(game.token));
@@ -720,7 +1053,7 @@ describe.skipIf(!enabled)("multiplayer HTTP contract and privacy", () => {
     const { readInvitePreview } = await import("@/src/lib/game/service");
     expect(await readInvitePreview(game.token, true)).toMatchObject({ status: "open" });
     await entry(game.id, a.id, 9); await entry(game.id, b.id, 9);
-    expect(await readInvitePreview(game.token, true)).toEqual({ status: "used" });
+    expect(await readInvitePreview(game.token, true)).toBeNull();
   });
 
   it("projects authenticated own-profile preview names, addressed task, dayOne and the per-request Home switch", async () => {
@@ -739,7 +1072,6 @@ describe.skipIf(!enabled)("multiplayer HTTP contract and privacy", () => {
     expect(authenticated.preview).toMatchObject({ alreadyIn: { count: 1, firstNames: ["Bailey"], avatarUrl: null }, yourTask: "Walk in the park" });
     vi.stubEnv("MURPH_GAME_GROUPS_ENABLED", "false"); expect((await readHome(a.id, true)).canStartGroups).toBe(false);
     vi.stubEnv("MURPH_GAME_GROUPS_ENABLED", "true"); expect((await readHome(a.id, true)).canStartGroups).toBe(true);
-    vi.stubEnv("MURPH_GAME_MEMBER_ALLOWLIST", b.id); expect((await readHome(a.id, true)).canStartGroups).toBe(false);
     expect(await readHome(a.id)).not.toHaveProperty("canStartGroups");
   });
 });
@@ -751,7 +1083,7 @@ describe.skipIf(!enabled)("group daily claim concurrency", () => {
     const [a, b, c] = await Promise.all([person(), person(), person()]);
     const game = await create(a, [b, c]); await ok(b.id, join(game.token)); await ok(c.id, join(game.token));
     for (const person of [a, b, c]) await db.companionPushRoute.create({ data: {
-      userId: person.id, installationId: randomUUID(), token: "ab".repeat(32), topic: "ai.withmurph.app.dev",
+      userId: person.id, installationId: randomUUID(), token: randomBytes(32).toString("hex"), topic: "ai.withmurph.app.dev",
       environment: "development", alertsAllowed: true, gameSessionId: randomUUID(), updatedAt: createdAt,
     } });
     const post = (): GameCommand => ({ type: "post", gameId: game.id, entryId: randomUUID(), kind: "words", mediaKeys: [], text: "Done" });
@@ -779,6 +1111,8 @@ describe.skipIf(!enabled)("group privacy projections", () => {
     await ok(c.id, { type: "setProfile", firstName: "Casey" });
     await db.gameProfile.update({ where: { memberId: b.id }, data: { photoKey: photos[0] } });
     await db.gameProfile.update({ where: { memberId: c.id }, data: { photoKey: photos[1] } });
+    expect(await authorizeMediaRead(a.id, photos[0], false)).toBe(false);
+    expect(await authorizeMediaRead(a.id, photos[0], true)).toBe(true);
     await entry(game.id, a.id, 0); await entry(game.id, a.id, 1);
     const peerEntries: Array<{ id: string; mediaKeys: string[] }> = [];
     for (const person of [b, c]) {
@@ -915,7 +1249,7 @@ describe.skipIf(!enabled)("maximum-cardinality group projections", () => {
     expect(history.people[0].games[0].id).toBe(pair!.id);
     await measure("history", async () => withHistoryPhotoDeliveries(await readHistory(viewer.id, true), viewer.id));
     console.info(JSON.stringify(metrics));
-  });
+  }, 180_000); // Includes creating 182,500 entries for the maximum-size Home read.
 });
 
 
@@ -931,6 +1265,161 @@ async function exactRoom(people: Person[]) {
 }
 
 describe.skipIf(!enabled)("exact group chat and composer persistence", () => {
+  it.each([false, true])("keeps a bound pair's reads, commands, photos and inherited room with a bystander (registered: %s)", async registered => {
+    const people = [await person(), await person()];
+    const bystander = registered ? await person() : { id: "", email: "bystander@example.test" };
+    const room = await exactRoom(people);
+    const makePair = async () => {
+      const result = await runGameCommand({ actorMemberId: people[0].id, command: { type: "createGame", gameId: randomUUID(), inviteeFirstName: "Player",
+        terms: { ...terms, defaultTask: undefined, tasks: [{ seat: 0, text: "Pair walk" }, { seat: 1, text: "Pair read" }] } }, now: createdAt });
+      if (!result.ok || !result.game?.inviteToken) throw new Error("Pair fixture creation failed");
+      expect(await runGameCommand({ actorMemberId: people[1].id, command: join(result.game.inviteToken), now: createdAt })).toMatchObject({ ok: true });
+      return result.game.id;
+    };
+    const gameId = await makePair();
+    const players = people.map(p => p.id);
+    expect(await bindPairGameChat(gameId, players, room)).toBe(room);
+    chatProof.rooms.set(room, [...people.map(p => p.email), bystander.email]);
+    const audience = await readGameChatAudience(room);
+    expect(await readGameChatAuthority(await gameRow(gameId), room, audience)).not.toBeNull();
+    expect(await readGameChatFundingRooms({ memberIds: [room], now: new Date(), prisma: db })).toEqual(new Map([[room, room]]));
+    const { handleGameChatTool } = await import("@/src/lib/game/chat-tool");
+    const input = { memberId: room, multiplayer: true, runtimeIdentity: null };
+    const origin = { kind: "accepted_input" as const, assistantInputId: "ain_synthetic_open_room" };
+    // Mailbox age uses the application clock; game time still uses PostgreSQL's clock.
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2030-03-09T12:00:00Z"));
+    await db.game.update({ where: { id: gameId }, data: { devClockOffsetMs: BigInt(new Date("2030-03-09T12:00:01Z").getTime() - vi.getRealSystemTime()) } });
+    chatProof.sender = people[0].id; chatProof.wake = { ...leaverChatWake(room), occurredAt: new Date().toISOString() };
+    const read = await handleGameChatTool({ ...input, request: { action: "read_game", origin, includePlayers: true } });
+    expect(read).toMatchObject({ result: { status: "ok", state: { games: [{ id: gameId }], players: expect.any(Array) } } });
+    expect(read.result).not.toHaveProperty("loreFingerprint");
+    expect(read.result.state?.players?.map(p => p.memberId).sort()).toEqual([...players].sort());
+    const download = vi.spyOn(await import("@/src/lib/game/chat-photo-media"), "downloadGameChatPhoto").mockResolvedValue({ bytes: new Uint8Array([255, 216, 255]), contentType: "image/jpeg" });
+    const { mediaKeyPrefixFor } = await import("@/src/lib/game/access");
+    vi.spyOn(await import("@/src/lib/game/media"), "putGameMedia").mockResolvedValue(`${mediaKeyPrefixFor(people[0].id)}${"a".repeat(64)}.jpg`);
+    vi.spyOn(await import("@/src/lib/game/media"), "statGameMedia").mockResolvedValue({ byteLength: 3, contentType: "image/jpeg" });
+    const photo = { action: "game_photo" as const, origin, photo: { operation: "save" as const, gameId, sourceMessageRef: origin.assistantInputId, attachmentOrdinal: 1 } };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const saved = await handleGameChatTool({ ...input, request: photo });
+      expect(saved.result.error).toBeUndefined();
+      expect(saved).toMatchObject({ result: { status: "ok", photoOutcome: "saved" } });
+    }
+    expect(download).toHaveBeenCalledOnce();
+    expect(await db.gameEntry.count({ where: { gameId, memberId: people[0].id, kind: "photo" } })).toBe(1);
+    chatProof.sender = people[1].id;
+    await db.game.update({ where: { id: gameId }, data: { devClockOffsetMs: BigInt(new Date("2030-03-10T12:00:00Z").getTime() - vi.getRealSystemTime()) } });
+    chatProof.rooms.set(room, people.map(p => p.email));
+    const service = await import("@/src/lib/game/service");
+    const applyUpdate = service.runGameChatUpdate;
+    vi.spyOn(service, "runGameChatUpdate").mockImplementation(async input => {
+      const result = await applyUpdate(input);
+      chatProof.rooms.set(room, [...people.map(p => p.email), bystander.email]);
+      return result;
+    });
+    const command = { action: "update_game" as const, origin, update: { operation: "mark_complete" as const, gameId, date: "2030-03-09", text: "Read outside" } };
+    const changed = await handleGameChatTool({ ...input, request: command });
+    expect(changed.result.error).toBeUndefined();
+    expect(changed).toMatchObject({ result: { status: "ok", state: { games: [{ id: gameId }] } } });
+    expect(await handleGameChatTool({ ...input, request: command })).toMatchObject({ result: { status: "ok" } });
+    expect(await db.gameEvent.count({ where: { gameId, type: "day_credited" } })).toBe(1);
+    if (registered) {
+      chatProof.sender = bystander.id;
+      expect(await handleGameChatTool({ ...input, request: command })).toMatchObject({ result: { status: "rejected" } });
+      await db.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: new Date() } });
+      expect(await readGameChatAuthority(await gameRow(gameId), room, audience)).toBeNull();
+      await db.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: null } });
+      await db.gameBlock.create({ data: { blockerMemberId: bystander.id, blockedMemberId: players[0] } });
+      expect(await readGameChatAuthority(await gameRow(gameId), room, audience)).toBeNull();
+      await db.gameBlock.deleteMany({ where: { blockerMemberId: bystander.id } });
+    }
+    const inherited = await makePair();
+    expect(await bindPairGameChat(inherited, players, null)).toBe(room);
+    expect(await readGameChatAuthority(await gameRow(inherited), room)).not.toBeNull();
+    chatProof.rooms.set(room, [people[0].email, bystander.email]);
+    expect(await readGameChatAuthority(await gameRow(gameId), room)).toBeNull();
+  });
+
+  it.each([false, true])("keeps the app recap but holds private pair text in an expanded room (registered bystander: %s)", async registered => {
+    const people = [await person(), await person()], members = people.map(person => person.id);
+    const bystander = registered ? await person() : { id: "", email: "bystander@example.test" };
+    const room = await exactRoom(people);
+    const created = await runGameCommand({ actorMemberId: people[0].id, command: { type: "createGame", gameId: randomUUID(), inviteeFirstName: "Player",
+      terms: { ...terms, defaultTask: undefined, tasks: [{ seat: 0, text: "Walk" }, { seat: 1, text: "Read" }] } }, now: createdAt });
+    if (!created.ok || !created.game?.inviteToken) throw new Error("Expected pair invitation");
+    const game = { id: created.game.id, token: created.game.inviteToken };
+    await ok(people[1].id, join(game.token));
+    await bindPairGameChat(game.id, members, room);
+    chatProof.rooms.set(room, [...people.map(person => person.email), bystander.email]);
+    prepareGroupLifecycle(room);
+    const { deliverGameChatLifecycle } = await vi.importActual<typeof import("@/src/lib/game/chat-lifecycle")>("@/src/lib/game/chat-lifecycle");
+    const { readGameProposalDeliveryPlayers } = await import("@/src/lib/game/chat-delivery");
+    expect(await deliverGameChatLifecycle(game.id, "started")).toBe(true);
+    expect(lifecycleProof.append).toHaveBeenCalledOnce();
+    const authority = await readGameProposalDeliveryPlayers(`game-started:${game.id}`, room, room);
+    if (!authority || "policy" in authority) throw new Error("Expected game room authority");
+    const dispatch = () => db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: room,
+      deliveryIdempotencyKey: `game-started:${game.id}`, audience: authority }));
+    expect(await dispatch()).toBe(true);
+    if (registered) {
+      await db.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: createdAt } });
+      await expect(dispatch()).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
+      await db.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: null } });
+    }
+    await settle(game.id, people[0].id);
+    expect((await readGameRecapMaterial(game.id, room, authority.memberIds, undefined, authority))?.validation.result).toHaveLength(2);
+    const sealing = await queuedGroupRecap({ game, room, people, members });
+    if (registered) {
+      expect(await sealGameRecap({ ...sealing, beforeMutationTx: async tx => {
+        await tx.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: createdAt } });
+      } })).toBeNull();
+      expect((await gameRow(game.id)).recapEncrypted).toBeNull();
+      await db.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: null } });
+    }
+    expect(await sealGameRecap(sealing)).toEqual(sealing.recap);
+    expect(await readGame(game.id, people[1].id)).toMatchObject({ recap: sealing.recap });
+    await expect(db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: room,
+      deliveryIdempotencyKey: `game-recap:${game.id}`, audience: authority }))).rejects.toMatchObject({ reason: "participants_changed" });
+    chatProof.rooms.set(room, people.map(person => person.email));
+    const privateAudience = await readGameChatAudience(room);
+    expect(await db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: room,
+      deliveryIdempotencyKey: `game-recap:${game.id}`, audience: privateAudience }))).toBe(true);
+  });
+
+  it("rechecks a pair room restriction after notice preparation before append", async () => {
+    const people = [await person(), await person()], bystander = await person(), room = await exactRoom(people);
+    const created = await runGameCommand({ actorMemberId: people[0].id, command: { type: "createGame", gameId: randomUUID(), inviteeFirstName: "Player",
+      terms: { ...terms, defaultTask: undefined, tasks: [{ seat: 0, text: "Walk" }, { seat: 1, text: "Read" }] } }, now: createdAt });
+    if (!created.ok || !created.game?.inviteToken) throw new Error("Expected pair invitation");
+    await ok(people[1].id, join(created.game.inviteToken));
+    await bindPairGameChat(created.game.id, people.map(person => person.id), room);
+    chatProof.rooms.set(room, [...people.map(person => person.email), bystander.email]);
+    prepareGroupLifecycle(room);
+    lifecycleProof.prepare.mockImplementationOnce(async () => {
+      await db.hostedMember.update({ where: { id: bystander.id }, data: { suspendedAt: createdAt } }); return {};
+    });
+    const { deliverGameChatLifecycle } = await vi.importActual<typeof import("@/src/lib/game/chat-lifecycle")>("@/src/lib/game/chat-lifecycle");
+    expect(await deliverGameChatLifecycle(created.game.id, "started")).toBe(false);
+    expect(lifecycleProof.append).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("reads and funds ten players plus a bystander through real room evidence (registered: %s)", async registered => {
+    const people = await Promise.all(Array.from({ length: 10 }, () => person()));
+    const room = await exactRoom(people);
+    const game = await create(people[0], people.slice(1));
+    for (const p of people.slice(1)) await ok(p.id, join(game.token));
+    const bystander = registered ? await person() : { id: "", email: "outside@example.test" };
+    chatProof.rooms.set(room, [...people.map(p => p.email), bystander.email]);
+    const audience = await readGameChatAudience(room);
+    expect(audience.contacts).toHaveLength(11); expect(audience.keys.candidates).toEqual([]);
+    expect(await readGameChatAuthority(await gameRow(game.id), room, audience)).not.toBeNull();
+    expect(await readGameChatFundingRooms({ memberIds: [room], now: new Date(), prisma: db })).toEqual(new Map([[room, room]]));
+    const { handleGameChatTool } = await import("@/src/lib/game/chat-tool");
+    chatProof.sender = people[0].id; chatProof.wake = { ...leaverChatWake(room), occurredAt: new Date().toISOString() };
+    expect(await handleGameChatTool({ memberId: room, multiplayer: true, runtimeIdentity: null, request: { action: "read_game",
+      origin: { kind: "accepted_input", assistantInputId: "ain_synthetic_large_room" } } })).toMatchObject({ result: { status: "ok", state: { games: [{ id: game.id, players: expect.any(Array) }] } } });
+    expect(await readGameChatAuthority({ ...await gameRow(game.id), chatContainerMemberId: null }, room, audience)).toBeNull();
+  });
+
   it("delivers and replays pair kickoff in the exact pair room beside a partially joined group", async () => {
     Object.values(lifecycleProof).forEach(mock => mock.mockReset());
     const people = await Promise.all([person(), person()]);
@@ -941,7 +1430,7 @@ describe.skipIf(!enabled)("exact group chat and composer persistence", () => {
     await ok(people[1].id, join(group.token));
     const phones = ["+15555550301", "+15555550302"];
     for (const [index, p] of people.entries()) await db.$transaction(tx => upsertHostedMemberIdentity({ ...buildHostedMemberPhoneIdentityFields(phones[index]), memberId: p.id, prisma: tx,
-      phoneNumberVerifiedAt: createdAt, signupPhoneCodeSendAttemptId: null, signupPhoneCodeSendAttemptStartedAt: null, signupPhoneCodeSentAt: null, signupPhoneNumber: null }));
+      phoneNumberVerifiedAt: createdAt, signupPhoneNumber: null }));
     const pairRoom = await exactRoom(people);
     chatProof.rooms.set(pairRoom, phones);
     const pair = await runGameCommand({ actorMemberId: people[0].id, command: { type: "createGame", gameId: randomUUID(), inviteeFirstName: "Player",
@@ -1178,7 +1667,7 @@ describe.skipIf(!enabled)("exact group chat and composer persistence", () => {
     const { handleGameChatTool } = await import("@/src/lib/game/chat-tool");
     chatProof.sender = people[0].id;
     const input = { memberId: room, multiplayer: true, runtimeIdentity: null, request: { action: "read_game" as const, includePlayers: true as const, origin: { kind: "accepted_input" as const, assistantInputId: "ain_synthetic_composer" } } };
-    const setWake = (room: string) => { chatProof.wake = { kind: "conversation.message", userId: room, message: { channel: "linq", linqMessage: { isFromMe: false, threadIsDirect: false, chatId: room,
+    const setWake = (room: string) => { chatProof.wake = { kind: "conversation.message", occurredAt: new Date().toISOString(), userId: room, message: { channel: "linq", linqMessage: { isFromMe: false, threadIsDirect: false, chatId: room,
       parts: [{ type: "text", value: `https://www.withmurph.ai/g/${first!.inviteToken}` }] }, routeAuthority: { channel: "linq", containerMemberId: room, threadId: room } } }; };
     setWake(room);
     expect((await handleGameChatTool(input)).result.status).toBe("ok");
@@ -1405,6 +1894,41 @@ describe.skipIf(!enabled)("group majority changes", () => {
       .toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
   });
 
+  it("calls off a live group only when every remaining player says yes in its chat", async () => {
+    const g = await majorityGame(3);
+    const callOff = { operation: "propose" as const, gameId: g.game.id, proposalId: g.proposalId, expectedTermsVersion: 1, change: { kind: "call_off" as const } };
+    expect(await g.send(1, callOff)).toMatchObject({ ok: true });
+    expect((await g.shared()).pendingChange).toMatchObject({ id: g.proposalId, change: { kind: "call_off" }, yesNeeded: 2 });
+    expect(await g.vote(0, "approve")).toMatchObject({ ok: true });
+    // A majority is not enough, and an app vote can't finish it.
+    expect(await gameRow(g.game.id)).toMatchObject({ status: "live" });
+    expect((await g.shared()).pendingChange?.yesNeeded).toBe(1);
+    expect(await run(g.people[2].id, { type: "respondChange", gameId: g.game.id, proposalId: g.proposalId, decision: "approve" }))
+      .toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
+    for (let i = 0; i < 2; i++) expect(await g.vote(2, "approve")).toMatchObject({ ok: true });
+    expect(await gameRow(g.game.id)).toMatchObject({ status: "void", pendingChange: null, result: null, terms: { versions: [{ n: 1 }] } });
+    expect(await db.gameEvent.findUnique({ where: { commandKey: `game-change-resolved:${g.game.id}:${g.proposalId}` } }))
+      .toMatchObject({ type: "change_applied", payload: { changeKind: "call_off", tally: { yes: 3, no: 0, total: 3 } } });
+    expect(await db.gameEvent.findMany({ where: { gameId: g.game.id, type: "cancelled" }, select: { payload: true } }))
+      .toEqual([{ payload: { v: 1, calledOff: true, proposalId: g.proposalId } }]);
+    expect(await db.gameEvent.count({ where: { gameId: g.game.id, type: "change_voted" } })).toBe(2);
+    expect(await db.hostedLinqDelivery.findMany({ where: { source: "game_lifecycle", sourceRef: { startsWith: g.game.id },
+      template: { in: ["game_cancelled", "game_change_resolved", "game_change_expired"] } }, select: { template: true } })).toEqual([{ template: "game_cancelled" }]);
+  });
+
+  it("closes a group call-off on the first no and counts every remaining player", async () => {
+    const g = await majorityGame(4);
+    expect(await g.send(0, { operation: "propose", gameId: g.game.id, proposalId: g.proposalId, expectedTermsVersion: 1, change: { kind: "call_off" } })).toMatchObject({ ok: true });
+    expect(await g.vote(1, "approve")).toMatchObject({ ok: true });
+    expect(await g.vote(2, "decline")).toMatchObject({ ok: true });
+    expect(await gameRow(g.game.id)).toMatchObject({ status: "live", pendingChange: null });
+    expect(await db.gameEvent.findUnique({ where: { commandKey: `game-change-resolved:${g.game.id}:${g.proposalId}` } }))
+      .toMatchObject({ type: "change_declined", payload: { tally: { yes: 2, no: 1, total: 4 } } });
+    const ten = await majorityGame(10);
+    expect(await ten.send(3, { operation: "propose", gameId: ten.game.id, proposalId: ten.proposalId, expectedTermsVersion: 1, change: { kind: "call_off" } })).toMatchObject({ ok: true });
+    expect((await ten.shared()).pendingChange?.yesNeeded).toBe(9);
+  });
+
   it("adds late joiners to the tally without resolving the ask on join", async () => {
     const g = await majorityGame(2, 2);
     expect(await g.send(0, g.edit())).toMatchObject({ ok: true });
@@ -1482,15 +2006,23 @@ describe.skipIf(!enabled)("group majority changes", () => {
     const reportId = randomUUID();
     await ok(g.people[0].id, { type: "report", gameId: g.game.id, reportId, about: "terms", reason: "harassment" });
     expect(await db.gameReport.findUnique({ where: { id: reportId } })).toMatchObject({ reportedMemberId: g.people[1].id });
+    // A later call-off writes no terms, so its asker never becomes the terms author.
+    const callOff = randomUUID();
+    expect(await g.send(2, { operation: "propose", gameId: g.game.id, proposalId: callOff, expectedTermsVersion: 2, change: { kind: "call_off" } })).toMatchObject({ ok: true });
+    for (const index of [0, 1]) expect(await g.send(index, { operation: "approve", gameId: g.game.id, proposalId: callOff })).toMatchObject({ ok: true });
+    expect(await gameRow(g.game.id)).toMatchObject({ status: "void" });
+    const afterCallOff = randomUUID();
+    await ok(g.people[0].id, { type: "report", gameId: g.game.id, reportId: afterCallOff, about: "terms", reason: "harassment" });
+    expect(await db.gameReport.findUnique({ where: { id: afterCallOff } })).toMatchObject({ reportedMemberId: g.people[1].id });
   });
 });
 
-async function leaverChatGame(count = 3) {
+async function leaverChatGame(count = 3, acceptInvites = true) {
   const people = await Promise.all(Array.from({ length: count }, () => person()));
   for (const [i, p] of people.entries()) await ok(p.id, { type: "setProfile", firstName: ["Alex", "Sam", "River", "Taylor"][i], timeZone: "UTC" });
   const room = await exactRoom(people);
-  const game = await create(people[0], people.slice(1), { terms: { ...terms, tasks: [{ seat: 2, text: "Private leaver task" }] } });
-  for (const p of people.slice(1)) await ok(p.id, join(game.token));
+  const game = await create(people[0], people.slice(1), { terms: { ...terms, tasks: count > 2 ? [{ seat: 2, text: "Private leaver task" }] : [] } });
+  if (acceptInvites) for (const p of people.slice(1)) await ok(p.id, join(game.token));
   const members = people.map(p => p.id);
   const context = { multiplayer: true, chatContainerMemberId: room, chatPlayerMemberIds: members,
     chatAudience: await readGameChatAudience(room), beforeMutationTx: async () => {} };
@@ -1533,6 +2065,30 @@ async function expectSharedGame(room: string, gameId: string, kept: boolean) {
 }
 
 describe.skipIf(!enabled)("group chat after departure", () => {
+  it.each([
+    [3, true, "left"],
+    [2, true, "left_and_game_ended"],
+    [2, false, "left_and_game_ended"],
+  ] as const)("lets the speaker leave a %s-person game from its bound chat (accepted: %s)", async (count, accepted, outcome) => {
+    const g = await leaverChatGame(count, accepted);
+    await db.game.update({ where: { id: g.game.id }, data: { chatContainerMemberId: g.room } });
+    const { handleGameChatTool } = await import("@/src/lib/game/chat-tool");
+    const leave = (room: string) => {
+      chatProof.sender = g.people[0].id;
+      chatProof.wake = { ...leaverChatWake(room), occurredAt: new Date().toISOString() };
+      return handleGameChatTool({ memberId: room, multiplayer: true, runtimeIdentity: null, request: {
+        action: "update_game", origin: { kind: "accepted_input", assistantInputId: "ain_synthetic_game_departure" },
+        update: { operation: "leave", gameId: g.game.id },
+      } });
+    };
+
+    expect((await leave(await exactRoom(g.people))).result).toMatchObject({ status: "unavailable" });
+    expect((await leave(g.room)).result).toEqual({ status: "ok", leaveOutcome: outcome });
+    expect((await leave(g.room)).result).toEqual({ status: "ok", leaveOutcome: "already_left" });
+    const ended = await db.game.findUniqueOrThrow({ where: { id: g.game.id }, select: { status: true } });
+    expect(ended.status === "void").toBe(outcome !== "left");
+  });
+
   it.each(["game-first", "text-first"])("keeps reads and commands after both departures: %s", async order => {
     const g = await leaverChatGame();
     const leave = () => ok(g.people[2].id, { type: "leave", gameId: g.game.id });
@@ -1552,9 +2108,9 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     expect(await prepareGameChatInvite(`Join https://example.test/g/${g.game.token}`, g.room)).toBeNull();
     expect(await runGameCommand({ ...g.context, actorMemberId: g.people[0].id, now: new Date("2030-03-09T12:00:00Z"),
       command: { type: "post", gameId: g.game.id, entryId: randomUUID(), kind: "words", text: "A walk" } })).toMatchObject({ ok: true });
-    // Re-adding an original person is allowed; adding an outsider is not.
+    // Both original invitees and bystanders may remain beside the current players.
     chatProof.rooms.set(g.room, [...g.people.slice(0, 2).map(p => p.email), "outsider@example.test"]);
-    await expectSharedGame(g.room, g.game.id, false);
+    await expectSharedGame(g.room, g.game.id, true);
     chatProof.rooms.set(g.room, g.people.map(p => p.email));
     await expectSharedGame(g.room, g.game.id, true);
     await db.gameBlock.create({ data: { blockerMemberId: g.people[2].id, blockedMemberId: g.people[0].id } });
@@ -1592,7 +2148,7 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     }
   });
 
-  it("keeps a registered but unaccepted unbound addressee without binding or lending its key to another contact", async () => {
+  it("keeps a registered unaccepted addressee and bystanders without binding their invitations", async () => {
     const people = await Promise.all([person(), person(), person()]);
     const invitee = { id: "", email: `${randomUUID()}@example.test` };
     const room = await exactRoom(people);
@@ -1616,18 +2172,18 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     const delivery = { tx: db, containerMemberId: room, audience: await readGameChatAudience(room), deliveryIdempotencyKey: sealInput.eventId };
     expect(await assertGameProposalDeliveryCurrentTx(delivery)).toBe(true);
     chatProof.rooms.set(room, [...people.slice(0, 2).map(p => p.email), invitee.email, "unrelated@example.test"]);
-    await expectSharedGame(room, game.id, false);
-    expect(await sealGameRecap(sealInput)).toBeNull();
-    await expect(assertGameProposalDeliveryCurrentTx({ ...delivery, audience: await readGameChatAudience(room) })).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
+    await expectSharedGame(room, game.id, true);
+    expect(await sealGameRecap(sealInput)).toEqual(sealInput.recap);
+    expect(await assertGameProposalDeliveryCurrentTx({ ...delivery, audience: await readGameChatAudience(room) })).toBe(true);
   });
 
-  it("rejects a bound invitee's obsolete phone in a shrunk room", async () => {
+  it("allows an unseated invitee's obsolete phone as a bystander", async () => {
     const people = await Promise.all([person(), person(), person()]);
     const invited = await person();
     const oldPhone = "+12025550172";
     const phoneIdentity = (phone: string) => db.$transaction(tx => upsertHostedMemberIdentity({ ...buildHostedMemberPhoneIdentityFields(phone),
-      memberId: invited.id, prisma: tx, phoneNumberVerifiedAt: createdAt, signupPhoneCodeSendAttemptId: null,
-      signupPhoneCodeSendAttemptStartedAt: null, signupPhoneCodeSentAt: null, signupPhoneNumber: null }));
+      memberId: invited.id, prisma: tx, phoneNumberVerifiedAt: createdAt,
+      signupPhoneNumber: null }));
     await phoneIdentity(oldPhone);
     const room = await exactRoom([...people, invited]);
     chatProof.rooms.set(room, [...people.map(p => p.email), oldPhone]);
@@ -1641,10 +2197,10 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     await phoneIdentity("+12025550173");
     await ok(people[2].id, { type: "leave", gameId: game.id });
     chatProof.rooms.set(room, [...people.slice(0, 2).map(p => p.email), oldPhone]);
-    await expectSharedGame(room, game.id, false);
+    await expectSharedGame(room, game.id, true);
   });
 
-  it("does not grant a departed bearer an addressed seat in the shrunk text", async () => {
+  it("allows a departed bearer to remain as a bystander in the shrunk text", async () => {
     const g = await leaverChatGame();
     const bearer = await person();
     await ok(bearer.id, join(g.game.token));
@@ -1653,21 +2209,21 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     chatProof.rooms.set(g.room, g.people.slice(0, 2).map(p => p.email));
     await expectSharedGame(g.room, g.game.id, true);
     chatProof.rooms.set(g.room, [...g.people.slice(0, 2).map(p => p.email), bearer.email]);
-    await expectSharedGame(g.room, g.game.id, false);
+    await expectSharedGame(g.room, g.game.id, true);
   });
 
   it("rejects a room with only one human", async () => {
     const g = await leaverChatGame();
     chatProof.rooms.set(g.room, [g.people[0].email]);
-    await expect(readGroupGameChatAuthority(await gameRow(g.game.id), g.room)).rejects.toThrow("participants have changed");
+    expect(await readGameChatAuthority(await gameRow(g.game.id), g.room)).toBeNull();
   });
 
-  it("rejects a deleted player still present in a shrunk room", async () => {
+  it("allows a deleted departed player to remain as an unresolved bystander", async () => {
     const g = await leaverChatGame(4);
     await erase(g.people[3].id);
     await ok(g.people[2].id, { type: "leave", gameId: g.game.id });
     chatProof.rooms.set(g.room, [g.people[0].email, g.people[1].email, g.people[3].email]);
-    await expectSharedGame(g.room, g.game.id, false);
+    await expectSharedGame(g.room, g.game.id, true);
     chatProof.rooms.set(g.room, g.people.slice(0, 2).map(p => p.email));
     await expectSharedGame(g.room, g.game.id, true);
   });
@@ -1692,7 +2248,7 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", newKey);
     const audience = await readGameChatAudience(room);
     expect(audience.memberIds.sort()).toEqual(people.slice(0, 2).map(p => p.id).sort());
-    expect(await readGroupGameChatAuthority(await gameRow(game.id), room, audience)).toBeNull();
+    expect(await readGameChatAuthority(await gameRow(game.id), room, audience)).toBeNull();
   });
 
   it("keeps remaining-player reads, funding, check-ins and majority edits while refusing leaver mutations", async () => {
@@ -1704,14 +2260,14 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     expect((await handleGameChatTool(request)).result).toMatchObject(lore);
     await ok(g.people[2].id, { type: "leave", gameId: g.game.id });
     expect((await handleGameChatTool(request)).result).toMatchObject(lore);
-    expect(await readGroupGameChatAuthority(await gameRow(g.game.id), g.room)).not.toBeNull();
+    expect(await readGameChatAuthority(await gameRow(g.game.id), g.room)).not.toBeNull();
     const shared = (await readGameChatState(g.room, g.members, g.people[2].id)).games[0];
     expect(shared).toMatchObject({ id: g.game.id, pendingInviteeCount: 0 });
     expect(shared.players.map(p => p.memberId).sort()).toEqual(g.members.slice(0, 2).sort());
     expect(shared.progress?.players.map(p => p.memberId).sort()).toEqual(g.members.slice(0, 2).sort());
     expect(shared.terms.tasks).toHaveLength(2);
     expect(await requestGameRecapRegeneration({ gameId: g.game.id, regenerationId: "live_game", operatorMemberId: "system", execute: false })).toMatchObject({ outcome: "not_settled" });
-    chatProof.sender = g.people[2].id; chatProof.wake = leaverChatWake(g.room);
+    chatProof.sender = g.people[2].id; chatProof.wake = { ...leaverChatWake(g.room), occurredAt: new Date().toISOString() };
     expect(await handleGameChatTool({ memberId: g.room, multiplayer: true, runtimeIdentity: null,
       request: { action: "read_game", origin: { kind: "accepted_input", assistantInputId: "ain_synthetic_leaver_read" } } }))
       .toMatchObject({ result: { status: "ok", state: { games: [{ id: g.game.id, players: shared.players }] } } });
@@ -1736,7 +2292,7 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     expect(await post(g.people[2].id)).toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
     // Restrictions still include departed identities, even if the caller omits them.
     await db.gameBlock.create({ data: { blockerMemberId: g.people[2].id, blockedMemberId: g.people[0].id } });
-    expect(await readGroupGameChatAuthority(await gameRow(g.game.id), g.room, { ...g.context.chatAudience, memberIds: g.members.slice(0, 2) })).toBeNull();
+    expect(await readGameChatAuthority(await gameRow(g.game.id), g.room, { ...g.context.chatAudience, memberIds: g.members.slice(0, 2) })).toBeNull();
   });
 
   it("refuses a leaver's photo offer and save before selection, offer writes or media import", async () => {
@@ -1763,13 +2319,17 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     const bearer = await person();
     await ok(bearer.id, join(g.game.token));
     expect((await gameRow(g.game.id)).players.at(-1)?.seat).toBeGreaterThan(9);
-    expect(await readGroupGameChatAuthority(await gameRow(g.game.id), g.room)).toBeNull();
+    expect(await readGameChatAuthority(await gameRow(g.game.id), g.room)).toBeNull();
     expect((await readGameChatFundingRooms({ memberIds: [g.room], now: new Date(), prisma: db })).size).toBe(0);
+    chatProof.rooms.set(g.room, [...g.people.map(p => p.email), bearer.email]);
+    const audience = await readGameChatAudience(g.room);
+    expect(await readGameChatAuthority(await gameRow(g.game.id), g.room, audience)).not.toBeNull();
+    expect((await readGameChatFundingRooms({ memberIds: [g.room], now: new Date(), prisma: db })).get(g.room)).toBe(g.room);
     await ok(bearer.id, { type: "leave", gameId: g.game.id });
     expect((await readGameChatState(g.room, g.members)).games[0]?.players).toHaveLength(3);
     expect((await readGameChatFundingRooms({ memberIds: [g.room], now: new Date(), prisma: db })).get(g.room)).toBe(g.room);
     chatProof.rooms.set(g.room, g.people.slice(0, 2).map(p => p.email));
-    expect(await readGroupGameChatAuthority(await gameRow(g.game.id), g.room)).toBeNull();
+    expect(await readGameChatAuthority(await gameRow(g.game.id), g.room)).toBeNull();
   });
 
   it.each([0, 2])("keeps the room after non-owner account deletion at seat %i, including the creator", async seat => {
@@ -1780,7 +2340,7 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     const row = await gameRow(g.game.id);
     expect(row.players[seat]).toMatchObject({ memberId: null, leftAt: expect.any(Date) });
     expect(row.createdBy).toBe(seat === 0 ? null : g.people[0].id);
-    expect(await readGroupGameChatAuthority(row, g.room)).not.toBeNull();
+    expect(await readGameChatAuthority(row, g.room)).not.toBeNull();
     const shared = (await readGameChatState(g.room, g.members.filter((_, i) => i !== seat))).games[0];
     expect(shared).toMatchObject({ pendingInviteeCount: 0, players: expect.any(Array) });
     expect(shared.players).toHaveLength(2);
@@ -1815,7 +2375,7 @@ describe.skipIf(!enabled)("group chat after departure", () => {
     expect(material?.players).toEqual(["Alex", "Sam"]);
     if (exited) {
       const rematchId = randomUUID();
-      await expect(run(g.people[0].id, { type: "createGame", gameId: rematchId, maxPlayers: 10, previousGameId: g.game.id, terms })).rejects.toThrow("participants have changed");
+      expect(await run(g.people[0].id, { type: "createGame", gameId: rematchId, maxPlayers: 10, previousGameId: g.game.id, terms })).toMatchObject({ ok: false, error: { code: "GAME_CHAT_CHANGED" } });
       expect(await db.game.findUnique({ where: { id: rematchId } })).toBeNull();
     }
     expect(material?.entries.map(e => e.entryId)).toEqual([kept.id]);
@@ -1925,7 +2485,7 @@ describe.skipIf(!enabled)("group app change parity", () => {
     expect(await run(people[0].id, command)).toMatchObject({ ok: false, error: { code: "GAME_NOT_LIVE" } });
     await ok(people[1].id, join(game.token));
     await db.game.update({ where: { id: game.id }, data: { chatContainerMemberId: null } });
-    expect(await run(people[0].id, command)).toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
+    expect(await run(people[0].id, command)).toMatchObject({ ok: false, error: { code: "GAME_CHAT_REQUIRED" } });
     expect(await db.gameEvent.count({ where: { gameId: game.id, type: "change_proposed" } })).toBe(0);
   });
 
@@ -2029,7 +2589,7 @@ describe.skipIf(!enabled)("group app change parity", () => {
     const [plain] = await openGameTexts([{ table: "game", field: "terms_words", rowId: row.id, memberId: row.wordsOwnerMemberId, value: row.termsWordsEncrypted }]);
     expect(plain).toContain("Private invitation task");
     await ok(g.people[2].id, { type: "leave", gameId: g.game.id });
-    expect(await readGame(g.game.id, g.people[3].id, true)).toMatchObject({ changeControls: { canEdit: false, canStartNow: false } });
+    expect(await readGame(g.game.id, g.people[3].id, true)).toBeNull();
   });
 
   it.each([false, true])("retains historical attempts after account deletion, withdrawn=%s", async withdrawn => {
@@ -2077,8 +2637,8 @@ describe.skipIf(!enabled)("group app change parity", () => {
     const people = [await person(), await person(), await person()];
     const oldPhone = "+12025550174";
     const phone = (value: string) => db.$transaction(tx => upsertHostedMemberIdentity({ ...buildHostedMemberPhoneIdentityFields(value),
-      memberId: people[2].id, prisma: tx, phoneNumberVerifiedAt: createdAt, signupPhoneCodeSendAttemptId: null,
-      signupPhoneCodeSendAttemptStartedAt: null, signupPhoneCodeSentAt: null, signupPhoneNumber: null }));
+      memberId: people[2].id, prisma: tx, phoneNumberVerifiedAt: createdAt,
+      signupPhoneNumber: null }));
     await phone(oldPhone);
     const room = await exactRoom(people); chatProof.rooms.set(room, [people[0].email, people[1].email, oldPhone]);
     const game = await create(people[0], [], { invitees: [
@@ -2092,7 +2652,7 @@ describe.skipIf(!enabled)("group app change parity", () => {
     expect(await run(people[0].id, command, new Date())).toMatchObject({ ok: true });
     await phone("+12025550175");
     const audience = await readGameChatAudience(room);
-    expect(await readGroupGameChatAuthority(await gameRow(game.id), room, audience)).toBeNull();
+    expect(await readGameChatAuthority(await gameRow(game.id), room, audience)).toBeNull();
     expect((await readGameChatState(room, people.map(p => p.id))).games).toEqual([]);
     expect(await run(people[0].id, { ...command, proposalId: randomUUID() })).toMatchObject({ ok: false, error: { code: "NOT_A_PLAYER" } });
     expect(await runGameChatUpdate({ actorMemberId: people[1].id, multiplayer: true, chatContainerMemberId: room,
@@ -2101,7 +2661,7 @@ describe.skipIf(!enabled)("group app change parity", () => {
     await expect(db.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, containerMemberId: room, audience,
       deliveryIdempotencyKey: `game-change:${game.id}:${proposalId}`, now: createdAt }))).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
     await phone(oldPhone);
-    expect(await readGroupGameChatAuthority(await gameRow(game.id), room)).not.toBeNull();
+    expect(await readGameChatAuthority(await gameRow(game.id), room)).not.toBeNull();
   });
 
   it.each(["vote", "departure", "post", "join"] as const)("serializes the final dispatch claim with %s in both lock orders", async mutation => {
@@ -2385,10 +2945,10 @@ describe.skipIf(!enabled)("group Prove it and Talk", () => {
     const f = await talkGroup(4, true);
     await Promise.all(f.people.slice(0, 2).map(p => groupPhoto(f.group.id, p.id)));
     const target = await db.gameEntry.findFirstOrThrow({ where: { gameId: f.group.id, memberId: f.people[1].id } });
-    chatProof.rooms.set(f.context.chatContainerMemberId, [...f.people.map(p => p.email), "outsider@example.test"]);
+    chatProof.rooms.set(f.context.chatContainerMemberId, [f.people[0].email, "outsider@example.test"]);
     expect(await run(f.people[0].id, { type: "challenge", gameId: f.group.id, entryId: target.id }, caseNow)).toMatchObject({ ok: false, error: { code: "CHAT_UNAVAILABLE" } });
     expect(await db.gameEvent.count({ where: { gameId: f.group.id, type: "challenged" } })).toBe(0);
-    chatProof.rooms.set(f.context.chatContainerMemberId, f.people.map(p => p.email));
+    chatProof.rooms.set(f.context.chatContainerMemberId, [...f.people.map(p => p.email), "outsider@example.test"]);
     // A structural revision inherits the earlier default task words.
     const row = await gameRow(f.group.id);
     const stored = row.terms as { v: number; versions: Array<{ n: number; fromDay: number }> };
@@ -2413,7 +2973,7 @@ describe.skipIf(!enabled)("group exact notice ordering", () => {
     vi.spyOn(await import("@/src/lib/game/service"), "reserveDueGameMissedDayCheckIns").mockResolvedValue(0);
   });
 
-  it("retries provider outages but skips a changed challenge audience during recovery", async () => {
+  it("retries provider outages and keeps a challenge after a bystander arrives during recovery", async () => {
     const f = await talkGroup(3, true);
     const photos = await Promise.all(f.people.slice(0, 2).map(p => groupPhoto(f.group.id, p.id)));
     await ok(f.people[0].id, { type: "challenge", gameId: f.group.id, entryId: photos[1].id }, caseNow);
@@ -2432,10 +2992,10 @@ describe.skipIf(!enabled)("group exact notice ordering", () => {
     expect(await db.hostedLinqDelivery.findUnique({ where: { id: receipt.id } })).toMatchObject({ status: "generation_queued" });
     provider.mockRestore();
     chatProof.rooms.set(f.context.chatContainerMemberId, [...f.people.map(p => p.email), "outsider@example.test"]);
-    expect(await recover()).toMatchObject({ attempted: 1, queued: 0 });
-    expect(await db.hostedLinqDelivery.findUnique({ where: { id: receipt.id } })).toMatchObject({ status: "skipped" });
+    expect(await recover()).toMatchObject({ attempted: 1, queued: 1 });
+    expect(await db.hostedLinqDelivery.findUnique({ where: { id: receipt.id } })).toMatchObject({ status: "generation_queued" });
     expect(lifecycleProof.append).toHaveBeenCalledOnce();
-    expect(lifecycleProof.signal).toHaveBeenCalledOnce();
+    expect(lifecycleProof.signal).toHaveBeenCalledTimes(2);
   });
 
   it.each(["concession", "retake", "withdrawal", "departure", "end"])("suppresses prepared challenge publication and final dispatch after %s", async change => {
@@ -2545,7 +3105,7 @@ describe.skipIf(!enabled)("surviving group authority", () => {
     await erase(f.people[0].id);
     const context = { ...f.context, chatPlayerMemberIds: f.people.slice(1).map(p => p.id),
       chatAudience: await readGameChatAudience(f.context.chatContainerMemberId) };
-    expect(await gameRow(f.group.id)).toMatchObject({ status: "live", createdBy: null, inviteTokenEncrypted: null });
+    expect(await gameRow(f.group.id)).toMatchObject({ status: "live", createdBy: null, inviteTokenEncrypted: expect.any(String) });
     return { ...f, context, actor: f.people[3] };
   }
 
@@ -2732,12 +3292,12 @@ describe.skipIf(!enabled)("group block keeps the room", () => {
     await expect(f.dispatch()).rejects.toMatchObject({ code: "GAME_CHANGE_SUPERSEDED" });
   });
 
-  it("still supersedes an outsider audience without a block", async () => {
+  it("keeps a bystander audience without a block", async () => {
     const f = await blockedGroupNotice("talk");
     chatProof.rooms.set(f.context.chatContainerMemberId, [...f.people.map(p => p.email), "outsider@example.test"]);
     await recoverBlockedGroupNotice((await f.receipt()).id);
-    expect(await f.receipt()).toMatchObject({ status: "skipped", skipReason: "game_lifecycle_superseded" });
-    expect(lifecycleProof.append).not.toHaveBeenCalled();
+    expect(await f.receipt()).toMatchObject({ status: "generation_queued", skipReason: null });
+    expect(lifecycleProof.append).toHaveBeenCalledOnce();
   });
 
   it.each(["before settlement", "while waiting", "after publication"])("resumes the recap after a block %s", async timing => {

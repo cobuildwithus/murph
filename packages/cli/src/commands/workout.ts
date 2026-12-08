@@ -12,15 +12,16 @@ import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import {
   inputFileOptionSchema,
   normalizeInputFileOption,
-  normalizeRepeatableFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/json-input'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   deleteResultSchema,
   occurredAtOptionSchema,
   isoTimestampSchema,
-  listResultSchema,
   pathSchema,
+  recordListResultSchema,
+  recordShowResultSchema,
   showResultSchema,
   workoutAddResultSchema,
   workoutCapturePreferencesResultSchema,
@@ -88,6 +89,10 @@ import {
   buildWorkoutFromParsedOptions,
 } from './workout-typed-options.js'
 import { publicValidationIssue } from './public-validation-issue.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 const workoutSlugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const workoutListLimitOptionSchema = z
   .number()
@@ -459,7 +464,7 @@ export function registerWorkoutCommands(
         .max(24 * 60)
         .optional()
         .describe(
-          'Typed duration in minutes. Required unless an applicable saved default or workout timestamps supply it.',
+          'Duration in minutes, when known. An applicable saved default or workout timestamps can supply it.',
         ),
       type: z
         .string()
@@ -697,9 +702,9 @@ export function registerWorkoutCommands(
       id: workoutLookupSchema,
     }),
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return showWorkoutRecord(options.vault, args.id)
+      return projectRecordShowResult(await showWorkoutRecord(options.vault, args.id))
     },
   })
 
@@ -718,14 +723,14 @@ export function registerWorkoutCommands(
         },
         limit: workoutListLimitOptionSchema,
       },
-      output: listResultSchema,
-      run(input) {
-        return listWorkoutRecords({
+      output: recordListResultSchema,
+      async run(input) {
+        return projectRecordListResult(await listWorkoutRecords({
           vault: input.vault,
           from: input.from,
           to: input.to,
           limit: input.limit,
-        })
+        }))
       },
     }),
   )
@@ -768,7 +773,7 @@ export function registerWorkoutCommands(
       },
     ],
     options: {
-      duration: z.number().int().positive().max(24 * 60).optional().describe('Replace duration in minutes.'),
+      duration: z.number().int().positive().max(24 * 60).optional().describe('Replace duration in minutes; nested workout timestamps are independent. When correcting a manually logged elapsed duration with a previously calculated end time, also pass --workout-ended-at from its saved start plus the corrected duration. Preserve independently measured or paused-session timing.'),
       type: z.string().min(1).max(120).optional().describe('Replace workout activity type.'),
       distanceKm: z.number().positive().max(1_000).optional().describe('Replace workout distance in kilometers.'),
       workoutSourceApp: z.string().regex(workoutSlugPattern).optional().describe('Replace nested workout-session source app slug.'),

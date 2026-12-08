@@ -1,3 +1,6 @@
+import { appleClinicalAckSchema } from "@murphai/hosted-execution/clinical-records";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { parseGameRecapEventId } from "@murphai/hosted-execution/runtime-control";
 import { createHash } from "node:crypto";
 import path from "node:path";
 
@@ -20,7 +23,7 @@ import {
 } from "@murphai/hosted-execution/runtime-control";
 import { parseMemberActionOutcomeV1 } from "@murphai/contracts";
 import {
-  parseHostedClinicalRecordsRecordOutcomeRequest,
+  parseHostedClinicalCheckpointRequest,
 } from "@murphai/hosted-execution/clinical-records-boundary";
 import {
   persistHostedRuntimeStateAtCanonicalBoundary,
@@ -74,6 +77,7 @@ type HostedSystemMailboxSerializationKey =
   | HostedSystemMailboxRouteAction
   | "apply-vault-share-projection"
   | `run-device-sync-wake:${string}`
+  | `run-clinical-records-sync:${string}`
   | `apply-clinical-enrichment:${string}`;
 
 export type HostedSystemMailboxRouteAction =
@@ -85,7 +89,9 @@ export type HostedSystemMailboxRouteAction =
   | "dispatch-assistant-notification"
   | "run-assistant-ask"
   | "continue-assistant-ask"
+  | "import-apple-clinical-batch"
   | "run-clinical-records-sync"
+  | "consume-clinical-change"
   | "apply-clinical-enrichment"
   | "run-device-sync-wake"
   | "import-group-journal-fact"
@@ -94,6 +100,7 @@ export type HostedSystemMailboxRouteAction =
 
 export interface HostedSystemMailboxPendingItem {
   attemptCount: number;
+  consecutiveFailureCount?: number;
   deviceSyncContinuationOwner?: true;
   itemId: string;
   lastAttemptAt: string | null;
@@ -146,13 +153,22 @@ export async function readHostedSystemMailboxHandledThroughSeq(input: {
 }
 
 /** The new fenced invocation owns the workspace; previous in-process attempts are gone. */
-export async function recoverHostedSystemMailboxClaims(vaultRoot: string): Promise<void> {
+export async function recoverHostedSystemMailboxClaims(vaultRoot: string, handledThrough = 0n): Promise<void> {
   await updateHostedSystemMailboxState(vaultRoot, (state) => {
-    if (!state.pending.some((item) => item.status === "sending")) {
+    // A status checkpoint can retire an entire batch while retaining the
+    // snapshot with its replay journals. A crash before that publication
+    // leaves the old frontier and the exact receipts available to resend.
+    const pending = state.pending.filter((item) => !(
+      item.status === "recording" && item.wake.kind === "member.action.requested"
+      && item.postCheckpointRecord?.kind === "member-action.outcome-recorded"
+      && item.postCheckpointRecord.outcome.actionId === item.wake.request.actionId
+      && item.mailboxLaneSeq !== null && BigInt(item.mailboxLaneSeq) <= handledThrough
+    ));
+    if (pending.length === state.pending.length && !pending.some((item) => item.status === "sending")) {
       return { result: undefined, write: false };
     }
     return {
-      pending: state.pending.map((item) => item.status === "sending"
+      pending: pending.map((item) => item.status === "sending"
         ? { ...item, status: "pending" as const }
         : item),
     };
@@ -216,13 +232,60 @@ export function resolveHostedSystemMailboxHandledThroughSeq(input: {
   return resolveHostedSystemMailboxProgress(input).handledThroughSeq;
 }
 
+/**
+ * Derives the highest system-mailbox `laneSeq` whose `member.action.requested`
+ * mutations are guaranteed reflected in the vault read that follows.
+ * Recording items already mutated the vault; non-member-action wakes (such as
+ * `device-sync.wake`) do not hold back the member-action watermark.
+ */
+export async function readHostedSystemMailboxMemberActionsThrough(
+  vaultRoot: string,
+): Promise<string | undefined> {
+  try {
+    // Watermark before queue: the importer writes the queue first, so this
+    // order can only underclaim, never cover an action the queue read missed.
+    const importState = await readHostedMailboxImportState({ vaultRoot });
+    const state = await readHostedSystemMailboxState(vaultRoot);
+    return resolveHostedSystemMailboxMemberActionsThrough({
+      importedSeq: importState.watermarks.system,
+      state,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveHostedSystemMailboxMemberActionsThrough(input: {
+  importedSeq: string;
+  state: HostedSystemMailboxState;
+}): string {
+  const importedSystemSeq = BigInt(input.importedSeq);
+  let earliestUnappliedSeq: bigint | null = null;
+  for (const item of input.state.pending) {
+    if (item.wake.kind !== "member.action.requested") continue;
+    if (
+      item.status === "recording"
+      && item.postCheckpointRecord?.kind === "member-action.outcome-recorded"
+    ) {
+      continue;
+    }
+    if (item.mailboxLaneSeq === null) return "0";
+    const seq = BigInt(item.mailboxLaneSeq);
+    if (earliestUnappliedSeq === null || seq < earliestUnappliedSeq) earliestUnappliedSeq = seq;
+  }
+  const through = earliestUnappliedSeq !== null && earliestUnappliedSeq - 1n < importedSystemSeq
+    ? earliestUnappliedSeq - 1n
+    : importedSystemSeq;
+  return (through < 0n ? 0n : through).toString();
+}
+
 export function resolveHostedSystemMailboxProgress(input: {
   importedSeq: string;
   now?: string;
   state: HostedSystemMailboxState;
 }): HostedSystemMailboxProgress {
   if (!/^(?:0|[1-9]\d*)$/u.test(input.importedSeq)) {
-    throw new TypeError("Hosted system mailbox imported seq must be a non-negative decimal string.");
+    throw new ContractValidationError("Hosted system mailbox imported seq must be a non-negative decimal string.");
   }
 
   const importedSeq = BigInt(input.importedSeq);
@@ -238,6 +301,9 @@ export function resolveHostedSystemMailboxProgress(input: {
       continue;
     }
     if (isExpiredHostedGroupContextHandoffSystemMailboxItem(item, now)) {
+      continue;
+    }
+    if (isHostedClinicalEnrichmentLocalMailboxItem(item)) {
       continue;
     }
 
@@ -544,6 +610,18 @@ function isPendingHostedDeviceSyncDenseRawRetentionMailboxItem(
     && isHostedDeviceSyncDenseRawRetentionMailboxItem(item);
 }
 
+/**
+ * Clinical enrichment is runtime-local work with its own wake. It never had a
+ * Web lane seq, so it must not hold back the Web system lane while it runs.
+ */
+function isHostedClinicalEnrichmentLocalMailboxItem(
+  item: HostedSystemMailboxPendingItem,
+): boolean {
+  return item.mailboxLaneSeq === null
+    && item.routeAction === "apply-clinical-enrichment"
+    && item.wake.kind === "clinical-records.enrichment-requested";
+}
+
 function isHostedDeviceSyncDenseRawRetentionMailboxItem(
   item: HostedSystemMailboxPendingItem,
 ): boolean {
@@ -743,6 +821,22 @@ export function findNextHostedSystemMailboxQueueItem(input: {
       return delegatedItem;
     }
   }
+  if (
+    input.allowedRouteActions == null
+    || input.allowedRouteActions.includes("apply-member-action")
+  ) {
+    const memberActionItem = findNextHostedSystemMailboxQueueItemByOrder({
+      allowedRouteActions: input.allowedRouteActions,
+      pendingOnly: input.pendingOnly,
+      now: input.now,
+      state: {
+        pending: state.pending.filter(isHostedMemberActionSystemMailboxItem),
+      },
+    });
+    if (memberActionItem) {
+      return memberActionItem;
+    }
+  }
 
   return findNextHostedSystemMailboxQueueItemByOrder({
     ...input,
@@ -866,12 +960,14 @@ export function isHostedPlainDeviceSyncWakeHint(item: HostedSystemMailboxPending
 }
 
 export function isHostedPlainDeviceSyncWakeHintReason(reason: string | null | undefined): boolean {
-  // These producers store their work in canonical dirty state, which the
-  // retained connection owner fetches on its admitted pass.
+  // Current producers store work in canonical dirty state. The retired Fitbit
+  // migration hint carried no jobs; its Web admission returned a retryable error
+  // after append, leaving the original event with the webhook transport.
   return reason == null
     || reason === "webhook_dirty_transition"
     || reason === "companion_health_metadata"
-    || reason === "companion_hrv_rmssd";
+    || reason === "companion_hrv_rmssd"
+    || reason === "fitbit_migration_successor_arrival";
 }
 
 export interface HostedDeviceHintCoverage {
@@ -1160,6 +1256,13 @@ function isHostedPendingEffectsContinuationSystemMailboxItem(
     && item.wake.kind === "runtime.pending-effects-reconcile-requested";
 }
 
+function isHostedMemberActionSystemMailboxItem(
+  item: HostedSystemMailboxPendingItem,
+): boolean {
+  return item.routeAction === "apply-member-action"
+    && item.wake.kind === "member.action.requested";
+}
+
 function isHostedUserInvokedDelegatedSystemMailboxItem(
   item: HostedSystemMailboxPendingItem,
 ): boolean {
@@ -1341,11 +1444,11 @@ function parseHostedSystemMailboxStateValue(value: unknown): HostedSystemMailbox
     });
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("hosted system mailbox state must be an object.");
+    throw new ContractValidationError("hosted system mailbox state must be an object.");
   }
   const pending = (value as { pending?: unknown }).pending;
   if (!Array.isArray(pending)) {
-    throw new TypeError("hosted system mailbox state.pending must be an array.");
+    throw new ContractValidationError("hosted system mailbox state.pending must be an array.");
   }
 
   return {
@@ -1366,19 +1469,37 @@ function parseHostedSystemMailboxStateValue(value: unknown): HostedSystemMailbox
         && isHostedRetiredAssistantNotificationProfile(wake.notification.notificationPromptProfile)) {
         return [];
       }
-      return [parseHostedSystemMailboxPendingItem(value)];
+      const item = parseHostedSystemMailboxPendingItem(value);
+      // Older runners queued a copy of the outcome Web had already recorded.
+      if (item.wake.kind === "member.action.completed" && item.postCheckpointRecord === null) {
+        return [];
+      }
+      return [item];
     }),
   };
 }
 
+function readOptionalConsecutiveFailureCountField(
+  value: unknown,
+): Pick<HostedSystemMailboxPendingItem, "consecutiveFailureCount"> {
+  return value === undefined
+    ? {}
+    : {
+        consecutiveFailureCount: readNonNegativeInteger(
+          value,
+          "hosted system mailbox consecutiveFailureCount",
+        ),
+      };
+}
+
 function parseHostedSystemMailboxPendingItem(value: unknown): HostedSystemMailboxPendingItem {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("hosted system mailbox pending item must be an object.");
+    throw new ContractValidationError("hosted system mailbox pending item must be an object.");
   }
   const record = value as Record<string, unknown>;
   const wake = parseHostedExecutionWake(record.wake);
   if (wake.kind === "conversation.message") {
-    throw new TypeError("hosted system mailbox wake must be a system wake.");
+    throw new ContractValidationError("hosted system mailbox wake must be a system wake.");
   }
 
   const item: HostedSystemMailboxPendingItem = {
@@ -1395,6 +1516,7 @@ function parseHostedSystemMailboxPendingItem(value: unknown): HostedSystemMailbo
       record.attemptCount ?? 0,
       "hosted system mailbox attemptCount",
     ),
+    ...readOptionalConsecutiveFailureCountField(record.consecutiveFailureCount),
     lastAttemptAt: record.lastAttemptAt === null || record.lastAttemptAt === undefined
       ? null
       : readRequiredString(record.lastAttemptAt, "hosted system mailbox lastAttemptAt"),
@@ -1446,7 +1568,9 @@ function parseHostedSystemMailboxRouteAction(value: unknown): HostedSystemMailbo
     || value === "dispatch-assistant-notification"
     || value === "run-assistant-ask"
     || value === "continue-assistant-ask"
+    || value === "import-apple-clinical-batch"
     || value === "run-clinical-records-sync"
+    || value === "consume-clinical-change"
     || value === "apply-clinical-enrichment"
     || value === "run-device-sync-wake"
     || value === "import-group-journal-fact"
@@ -1456,21 +1580,58 @@ function parseHostedSystemMailboxRouteAction(value: unknown): HostedSystemMailbo
     return value;
   }
 
-  throw new TypeError("hosted system mailbox routeAction is invalid.");
+  throw new ContractValidationError("hosted system mailbox routeAction is invalid.");
 }
 
 function parseHostedSystemMailboxStatus(value: unknown): "pending" | "recording" | "sending" {
   if (value === "pending" || value === "recording" || value === "sending") {
     return value;
   }
-  throw new TypeError("hosted system mailbox status is invalid.");
+  throw new ContractValidationError("hosted system mailbox status is invalid.");
 }
 
-function parseHostedSystemMailboxRecordRequest(
+function parseHostedSystemMailboxRecordRequest(value: unknown): HostedSystemMailboxPostCheckpointRecord {
+  if (typeof value !== "object" || value === null) return parseHostedSystemMailboxRecordRequestLegacy(value);
+  const record = value as Record<string, unknown>;
+  if (record.kind === "game.recap-lore-checkpointed") {
+    assertHostedSystemMailboxRecordKeys(record, ["kind", "gameId", "eventId", "generationIds", "resume"], "Recap lore checkpoint");
+    if (typeof record.gameId !== "string" || typeof record.eventId !== "string" || parseGameRecapEventId(record.eventId)?.gameId !== record.gameId) throw new ContractValidationError("Invalid recap checkpoint identity.");
+    if (typeof record.resume !== "boolean" || !Array.isArray(record.generationIds) || record.generationIds.length < 1 || record.generationIds.length > 20
+      || record.generationIds.some(id => typeof id !== "string" || !parseGameRecapEventId(id))) throw new ContractValidationError("Invalid recap checkpoint generations.");
+    return { kind: "game.recap-lore-checkpointed", gameId: record.gameId, eventId: record.eventId, generationIds: record.generationIds, resume: record.resume };
+  }
+  return parseHostedSystemMailboxRecordRequestLegacy(value);
+}
+
+function parseClinicalCheckpointRecord(record: Record<string, unknown>): HostedSystemMailboxPostCheckpointRecord {
+  assertHostedSystemMailboxRecordKeys(
+    record,
+    ["kind", "nextWakeAt", "request", "resumeEnrichmentAt"],
+    "hosted system mailbox Clinical Records postCheckpointRecord",
+  );
+  if (record.nextWakeAt !== undefined && record.nextWakeAt !== null) {
+    throw new ContractValidationError(
+      "hosted system mailbox Clinical Records postCheckpointRecord nextWakeAt must be null.",
+    );
+  }
+  const request = parseHostedClinicalCheckpointRequest(record.request);
+  const resume = record.resumeEnrichmentAt;
+  if (resume !== undefined && ((!("kind" in request) || request.kind !== "change-receipt") || typeof resume !== "string" || !Number.isFinite(Date.parse(resume)))) {
+    throw new ContractValidationError("Invalid clinical enrichment continuation.");
+  }
+  return {
+    kind: "clinical-records.outcome-recorded",
+    ...(typeof resume === "string" ? { resumeEnrichmentAt: resume } : {}),
+    ...(record.nextWakeAt === null ? { nextWakeAt: null } : {}),
+    request,
+  };
+}
+
+function parseHostedSystemMailboxRecordRequestLegacy(
   value: unknown,
 ): HostedSystemMailboxPostCheckpointRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("hosted system mailbox postCheckpointRecord must be an object.");
+    throw new ContractValidationError("hosted system mailbox postCheckpointRecord must be an object.");
   }
   const record = value as Record<string, unknown>;
 
@@ -1483,22 +1644,11 @@ function parseHostedSystemMailboxRecordRequest(
     return { kind: "vault-share.projection" };
   }
 
+  if (record.kind === "clinical-records.apple-ack") {
+    return { kind: record.kind, request: appleClinicalAckSchema.parse(record.request) };
+  }
   if (record.kind === "clinical-records.outcome-recorded") {
-    assertHostedSystemMailboxRecordKeys(
-      record,
-      ["kind", "nextWakeAt", "request"],
-      "hosted system mailbox Clinical Records postCheckpointRecord",
-    );
-    if (record.nextWakeAt !== undefined && record.nextWakeAt !== null) {
-      throw new TypeError(
-        "hosted system mailbox Clinical Records postCheckpointRecord nextWakeAt must be null.",
-      );
-    }
-    return {
-      kind: "clinical-records.outcome-recorded",
-      ...(record.nextWakeAt === null ? { nextWakeAt: null } : {}),
-      request: parseHostedClinicalRecordsRecordOutcomeRequest(record.request),
-    };
+    return parseClinicalCheckpointRecord(record);
   }
 
   if (record.kind === "device-sync.dirty-processed") {
@@ -1513,7 +1663,7 @@ function parseHostedSystemMailboxRecordRequest(
 
   if (record.kind === "device-sync.dirty-processed-batch") {
     if (!Array.isArray(record.records)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "hosted system mailbox postCheckpointRecord records must be an array.",
       );
     }
@@ -1522,12 +1672,12 @@ function parseHostedSystemMailboxRecordRequest(
       && record.nextWakeAt == null
       && record.retainMailboxItemUntil == null
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "hosted system mailbox postCheckpointRecord empty records must include a wake.",
       );
     }
     if (record.records.length > HOSTED_DEVICE_SYNC_DIRTY_ACK_BATCH_MAX_RECORDS) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "hosted system mailbox postCheckpointRecord records exceeds the dirty ack batch limit.",
       );
     }
@@ -1575,7 +1725,7 @@ function parseHostedSystemMailboxRecordRequest(
     };
   }
 
-  throw new TypeError("hosted system mailbox postCheckpointRecord kind is invalid.");
+  throw new ContractValidationError("hosted system mailbox postCheckpointRecord kind is invalid.");
 }
 
 function parseHostedDeviceSyncRetainedWake(
@@ -1583,7 +1733,7 @@ function parseHostedDeviceSyncRetainedWake(
 ): Extract<HostedExecutionSystemWake, { kind: "device-sync.wake" }> {
   const wake = parseHostedExecutionWake(value);
   if (wake.kind !== "device-sync.wake") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "hosted system mailbox postCheckpointRecord retainedWake must be a device-sync wake.",
     );
   }
@@ -1598,7 +1748,7 @@ function assertHostedSystemMailboxRecordKeys(
   const allowed = new Set(allowedKeys);
   const unsupported = Object.keys(record).find((key) => !allowed.has(key));
   if (unsupported) {
-    throw new TypeError(`${label} contains unsupported field ${unsupported}.`);
+    throw new ContractValidationError(`${label} contains unsupported field ${unsupported}.`);
   }
 }
 
@@ -1607,7 +1757,7 @@ function parseHostedDeviceSyncDirtyProcessedPostCheckpointRecord(
   label: string,
 ): HostedDeviceSyncDirtyProcessedPostCheckpointRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+    throw new ContractValidationError(`${label} must be an object.`);
   }
   const record = value as Record<string, unknown>;
   const processedDirtyPayloadIds = readOptionalStringArray(
@@ -1621,7 +1771,7 @@ function parseHostedDeviceSyncDirtyProcessedPostCheckpointRecord(
   if (completedImports) {
     const processedIds = new Set(processedDirtyPayloadIds ?? []);
     if (completedImports.some((receipt) => !processedIds.has(receipt.dirtyPayloadId))) {
-      throw new TypeError(`${label} completedImports must reference processed dirty payload ids.`);
+      throw new ContractValidationError(`${label} completedImports must reference processed dirty payload ids.`);
     }
   }
 
@@ -1649,10 +1799,10 @@ function readHostedDeviceSyncCompletedImports(
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new TypeError(`${label} must be an array when present.`);
+    throw new ContractValidationError(`${label} must be an array when present.`);
   }
   if (value.length > HOSTED_DEVICE_SYNC_DIRTY_ACK_MAX_PAYLOAD_IDS) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_DEVICE_SYNC_DIRTY_ACK_MAX_PAYLOAD_IDS} entries.`,
     );
   }
@@ -1660,7 +1810,7 @@ function readHostedDeviceSyncCompletedImports(
   const seenPayloadIds = new Set<string>();
   return value.map((entry, index) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new TypeError(`${label}[${index}] must be an object.`);
+      throw new ContractValidationError(`${label}[${index}] must be an object.`);
     }
     const completedImport = parseHostedExecutionDeviceSyncCompletedImport(
       entry,
@@ -1668,7 +1818,7 @@ function readHostedDeviceSyncCompletedImports(
     );
     const dirtyPayloadId = completedImport.dirtyPayloadId;
     if (seenPayloadIds.has(dirtyPayloadId)) {
-      throw new TypeError(`${label} must not repeat a dirty payload id.`);
+      throw new ContractValidationError(`${label} must not repeat a dirty payload id.`);
     }
     seenPayloadIds.add(dirtyPayloadId);
     return completedImport;
@@ -1715,6 +1865,14 @@ function findNextHostedSystemMailboxQueueItemsForWake(input: {
       input.state.pending.filter(isHostedUserInvokedDelegatedSystemMailboxItem),
     );
   }
+  if (
+    input.allowedRouteActions === null
+    || input.allowedRouteActions.includes("apply-member-action")
+  ) {
+    appendSerializationFrontier(
+      input.state.pending.filter(isHostedMemberActionSystemMailboxItem),
+    );
+  }
   appendSerializationFrontier(input.state.pending);
   return items;
 }
@@ -1759,6 +1917,10 @@ function resolveHostedSystemMailboxSerializationKey(
     && item.wake.connectionId
   ) {
     return `${item.routeAction}:${item.wake.connectionId}`;
+  }
+  if (item.routeAction === "run-clinical-records-sync" && item.wake.kind === "clinical-records.sync-requested") {
+    // Preserve generation order within a run while an independent run awaits publication.
+    return `${item.routeAction}:${item.wake.runId}`;
   }
   if (
     item.routeAction === "apply-clinical-enrichment"
@@ -1838,14 +2000,14 @@ function hostedSystemMailboxPendingItemsMatch(
 
 function readRequiredString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new TypeError(`${label} must be a non-empty string.`);
+    throw new ContractValidationError(`${label} must be a non-empty string.`);
   }
   return value;
 }
 
 function readRequiredTrue(value: unknown, label: string): true {
   if (value !== true) {
-    throw new TypeError(`${label} must be true when present.`);
+    throw new ContractValidationError(`${label} must be true when present.`);
   }
   return true;
 }
@@ -1856,7 +2018,7 @@ function readOptionalPositiveIntegerString(value: unknown, label: string): strin
   }
   const seq = readRequiredString(value, label);
   if (!/^[1-9]\d*$/u.test(seq)) {
-    throw new TypeError(`${label} must be a positive decimal string.`);
+    throw new ContractValidationError(`${label} must be a positive decimal string.`);
   }
   return seq;
 }
@@ -1866,10 +2028,10 @@ function readOptionalStringArray(value: unknown, label: string): string[] | unde
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new TypeError(`${label} must be an array when present.`);
+    throw new ContractValidationError(`${label} must be an array when present.`);
   }
   if (value.length > HOSTED_DEVICE_SYNC_DIRTY_ACK_MAX_PAYLOAD_IDS) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_DEVICE_SYNC_DIRTY_ACK_MAX_PAYLOAD_IDS} entries.`,
     );
   }
@@ -1878,7 +2040,7 @@ function readOptionalStringArray(value: unknown, label: string): string[] | unde
 
 function readNonNegativeInteger(value: unknown, label: string): number {
   if (!Number.isSafeInteger(value) || (value as number) < 0) {
-    throw new TypeError(`${label} must be a non-negative safe integer.`);
+    throw new ContractValidationError(`${label} must be a non-negative safe integer.`);
   }
   return value as number;
 }
@@ -1888,11 +2050,11 @@ function readNullableIsoTimestamp(value: unknown, label: string): string | null 
     return null;
   }
   if (typeof value !== "string") {
-    throw new TypeError(`${label} must be a string or null.`);
+    throw new ContractValidationError(`${label} must be a string or null.`);
   }
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) {
-    throw new TypeError(`${label} must be an ISO timestamp.`);
+    throw new ContractValidationError(`${label} must be an ISO timestamp.`);
   }
   return value;
 }

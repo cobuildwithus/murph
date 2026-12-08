@@ -1,12 +1,18 @@
+import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import type { RuntimeProviderCaller } from "./runtime-provider-authorization.ts";
 import { createRuntimeReplicaWriteBucket } from "./runtime-replica-upload.ts";
+import {
+  CLOUDFLARE_R2_TRANSIENT_RETRY_DELAY_MS,
+  readCloudflareR2TransientServiceCode,
+  waitForCloudflareR2TransientRetryDelay,
+} from "./runtime-object-upload.ts";
 import { presignManagedSnapshot, completeManagedSnapshotForSession, ManagedSnapshotCompletionRejectedError } from "./managed-snapshot-control.ts";
 import type { ManagedSnapshotPresignDiagnostics } from "./managed-snapshot-upload.ts";
 import { commandHostedRuntimeSnapshot, recordHostedRuntimeOrphan, HostedRuntimeResourceRejectedError } from "./runtime-resource-client.ts";
 import { executeRunnerMediaCommand, createRuntimeMediaWriteBucket } from "./runtime-media.ts";
 import { createHostedArtifactStore, createHostedMediaStore } from "./bundle-store.ts";
 import { HostedEncryptedR2PayloadUnreadableError } from "./crypto.ts";
-import { HostedBundleGarbageCollector } from "./bundle-gc.ts";
+import { deleteLegacyHostedBundle } from "./bundle-gc.ts";
 import type {
   HostedExecutionBundleRef,
   HostedExecutionSnapshotRef,
@@ -46,6 +52,7 @@ import {
   parseHostedWorkspaceCheckpointRequest,
   parseHostedWorkspaceCheckpointResponse,
   parseHostedWorkspaceReadResponse,
+  parseHostedWorkspaceSnapshotV2Archive,
   parseHostedWorkspaceSnapshotV2Ref,
   readHostedExecutionSnapshotBaseRef,
   readHostedExecutionSnapshotDeltaRef,
@@ -76,7 +83,7 @@ import {
   CLOUDFLARE_HOSTED_RUNTIME_COMPLETION_PATH,
   CLOUDFLARE_HOSTED_RUNTIME_HOSTS,
 } from "./internal-hosts.ts";
-import { json, jsonError, methodNotAllowed, notFound, readJsonObject, unauthorized } from "./json.ts";
+import { json, jsonError, methodNotAllowed, notFound, readJsonObject, readMaybeGzipJsonObject, unauthorized } from "./json.ts";
 import {
   HOSTED_RUNTIME_ARTIFACT_UPLOAD_DEADLINE_HEADER,
   readHostedRuntimeArtifactFetchTelemetry,
@@ -307,6 +314,8 @@ function runnerOutboundFailureResponse(
   error: unknown,
   snapshotPresign?: ManagedSnapshotPresignDiagnostics & { runtimeAttemptId: string },
 ): Response {
+  if (error instanceof RequestInputError) return jsonError("Invalid request.", 400);
+  if (error instanceof RequestBodyTooLargeError) return jsonError("Request body too large.", 413);
   if (error instanceof HostedRuntimeResourceRejectedError) {
     return json({ code: error.code, error: error.message }, error.status);
   }
@@ -584,7 +593,7 @@ async function handleRunnerMediaRequest(input: {
       });
     }
 
-    const storeInput = { ...input, descriptor, writeAuthority };
+    const storeInput = { ...input, descriptor, signal: input.request.signal, writeAuthority };
     if (input.request.method === "GET") {
       return await handleRunnerMediaGetRequest({ ...storeInput, emitCompleted });
     }
@@ -682,6 +691,7 @@ type RunnerMediaStoreInput = {
   env: RunnerOutboundEnvironmentSource;
   environment: ReturnType<typeof readHostedExecutionEnvironment>;
   descriptor: HostedRunnerMediaDescriptor;
+  signal?: AbortSignal;
   userId: string;
   writeAuthority: RunnerRuntimeWriteFenceHeaders;
 };
@@ -698,6 +708,7 @@ async function createRunnerMediaStore(input: RunnerMediaStoreInput): Promise<Run
     bucket: createRuntimeMediaWriteBucket({
       source: input.env, userId: input.userId, attemptId: input.writeAuthority.attemptId,
       generation: input.writeAuthority.generation, media: { descriptor: input.descriptor },
+      signal: input.signal,
     }),
     key: crypto.rootKey,
     keyId: crypto.rootKeyId,
@@ -872,18 +883,14 @@ async function forgetHostedMediaAsset(input: {
   } })).applied;
 }
 
-// A short request-local recovery window, not a timeout for an in-flight binding PUT.
-const RUNNER_ARTIFACT_PUT_RECOVERY_WINDOW_MS = 1_000;
-const RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS = 100;
+// A bounded request-local recovery window, not a timeout for an in-flight binding
+// PUT. Must exceed typical ~2s R2 10001/10043 internal-error failure latency so
+// the single bounded retry actually fires instead of exhausting immediately.
+const RUNNER_ARTIFACT_PUT_RECOVERY_WINDOW_MS = 10_000;
+const RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS = CLOUDFLARE_R2_TRANSIENT_RETRY_DELAY_MS;
 
 function readRunnerArtifactPutServiceCode(error: unknown): 10001 | 10043 | null {
-  // Workers R2 binding errors end with a numeric code. Do not infer retryability
-  // from arbitrary prose, HTTP status, nested causes, or generic fetch/TypeError.
-  if (!(error instanceof Error) || error.name !== "Error" || !error.message.startsWith("put: ")) {
-    return null;
-  }
-  const match = /\((10001|10043)\)$/u.exec(error.message);
-  return match ? (match[1] === "10001" ? 10001 : 10043) : null;
+  return readCloudflareR2TransientServiceCode(error, "put");
 }
 
 function readRunnerArtifactPutRetryDeadline(request: Request, startedAt: number): number {
@@ -901,18 +908,7 @@ function readRunnerArtifactPutRetryDeadline(request: Request, startedAt: number)
 }
 
 function waitForRunnerArtifactPutRetry(signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  return waitForCloudflareR2TransientRetryDelay(RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS, signal);
 }
 
 async function handleRunnerArtifactRequest(input: {
@@ -1259,7 +1255,7 @@ async function handleRunnerWorkspaceSnapshotStartRequest(input: {
           ? undefined
           : body.replacedSnapshotRef === null
             ? null
-            : parseHostedWorkspaceSnapshotV2Ref(body.replacedSnapshotRef);
+            : parseInput(body.replacedSnapshotRef, parseHostedWorkspaceSnapshotV2Ref);
         if (replacedSnapshotRef && !await isHostedWorkspaceSnapshotV2RefOwnedByUser({
           snapshotRef: replacedSnapshotRef,
           userId: input.userId,
@@ -2284,10 +2280,10 @@ async function handleRunnerWorkspaceSnapshotCompleteRequest(input: {
   ) {
     return jsonError("Hosted workspace snapshot upload session is stale.", 409);
   }
-  const checkpointRequestWithoutSnapshotRef = parseHostedWorkspaceCheckpointRequest({
+  const checkpointRequestWithoutSnapshotRef = parseInput({
     ...readWorkspaceSnapshotCompleteCheckpointRequest(body.checkpointRequest),
     snapshotRef: null,
-  });
+  }, parseHostedWorkspaceCheckpointRequest);
 
   if (Date.parse(session.expiresAt) <= Date.now()) {
     const alreadyCurrentResponse = await completeExpiredCurrentWorkspaceSnapshotUploadSession({
@@ -2325,7 +2321,7 @@ async function handleRunnerWorkspaceSnapshotCompleteRequest(input: {
 
   const snapshotRef = parseHostedWorkspaceSnapshotV2Ref(
     buildHostedWorkspaceSnapshotRefFromUploadSession({
-      archive: body.archive,
+      archive: parseInput(body.archive, parseHostedWorkspaceSnapshotV2Archive),
       createdAt: session.createdAt,
       session,
     }),
@@ -2893,20 +2889,15 @@ async function deleteReplacedLegacyWorkspaceSnapshotBundles(input: {
     environment: input.environment,
     userId: input.userId,
   });
-  const garbageCollector = new HostedBundleGarbageCollector(
-    input.env.BUNDLES,
-    cryptoContext.rootKey,
-    cryptoContext.rootKeyId,
-    cryptoContext.keysById,
-  );
-
-  await Promise.all(bundleRefs.map(async (previousBundleRef) => {
-    await garbageCollector.cleanupBundleTransition({
-      nextBundleRef: null,
-      previousBundleRef,
-      userId: input.userId,
-    });
-  }));
+  await Promise.all(bundleRefs.map((ref) => deleteLegacyHostedBundle({
+    bucket: input.env.BUNDLES,
+    key: cryptoContext.rootKey,
+    keyId: cryptoContext.rootKeyId,
+    keysById: cryptoContext.keysById,
+    resolveKeyById: cryptoContext.resolveKeyById,
+    ref,
+    userId: input.userId,
+  })));
 }
 
 async function recordWorkspaceSnapshotOrphanCandidate(
@@ -3002,26 +2993,6 @@ function hostedWorkspaceSnapshotV2RefsMatch(
     && left.encryption.aad.userId === right.encryption.aad.userId
     && left.encryption.aad.snapshotId === right.encryption.aad.snapshotId
     && left.encryption.aad.objectKey === right.encryption.aad.objectKey;
-}
-
-async function deleteWorkspaceSnapshotObjectBestEffort(input: {
-  bucket: WorkspaceSnapshotR2BucketLike | null;
-  env: RunnerOutboundEnvironmentSource;
-  objectKey: string;
-}): Promise<boolean> {
-  const snapshotObjectStore = createWorkspaceSnapshotObjectStore({
-    bucket: input.bucket,
-    env: input.env,
-  });
-  if (!snapshotObjectStore.delete) {
-    return false;
-  }
-  try {
-    await snapshotObjectStore.delete(input.objectKey);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function createWorkspaceSnapshotObjectStore(input: {
@@ -3158,7 +3129,7 @@ function readWorkspaceSnapshotCompleteCheckpointRequest(
   value: unknown,
 ): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Hosted workspace snapshot complete checkpointRequest must be an object.");
+    throw new RequestInputError("Hosted workspace snapshot complete checkpointRequest must be an object.");
   }
   return value as Record<string, unknown>;
 }
@@ -3237,16 +3208,16 @@ async function readCurrentHostedWorkspace(input: {
 
 function readWorkspaceSnapshotAad(value: unknown, label: string): HostedWorkspaceSnapshotV2Aad {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+    throw new RequestInputError(`${label} must be an object.`);
   }
   const record = value as Record<string, unknown>;
   const purpose = requireSnapshotDataKeyString(record.purpose, `${label}.purpose`);
   const schema = requireSnapshotDataKeyString(record.schema, `${label}.schema`);
   if (purpose !== HOSTED_WORKSPACE_SNAPSHOT_V2_AAD_PURPOSE) {
-    throw new TypeError(`${label}.purpose must be ${HOSTED_WORKSPACE_SNAPSHOT_V2_AAD_PURPOSE}.`);
+    throw new RequestInputError(`${label}.purpose must be ${HOSTED_WORKSPACE_SNAPSHOT_V2_AAD_PURPOSE}.`);
   }
   if (schema !== HOSTED_WORKSPACE_SNAPSHOT_V2_REF_SCHEMA) {
-    throw new TypeError(`${label}.schema must be ${HOSTED_WORKSPACE_SNAPSHOT_V2_REF_SCHEMA}.`);
+    throw new RequestInputError(`${label}.schema must be ${HOSTED_WORKSPACE_SNAPSHOT_V2_REF_SCHEMA}.`);
   }
 
   return {
@@ -3260,14 +3231,14 @@ function readWorkspaceSnapshotAad(value: unknown, label: string): HostedWorkspac
 
 function requireSnapshotDataKeyString(value: unknown, label: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`Hosted workspace snapshot ${label} must be a non-empty string.`);
+    throw new RequestInputError(`Hosted workspace snapshot ${label} must be a non-empty string.`);
   }
   return value.trim();
 }
 
 function requireSnapshotPositiveSafeInteger(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new TypeError(`Hosted workspace snapshot ${label} must be a positive safe integer.`);
+    throw new RequestInputError(`Hosted workspace snapshot ${label} must be a positive safe integer.`);
   }
   return value;
 }
@@ -3275,14 +3246,14 @@ function requireSnapshotPositiveSafeInteger(value: unknown, label: string): numb
 function requireSnapshotMd5Hex(value: unknown, label: string): string {
   const text = requireSnapshotDataKeyString(value, label).toLowerCase();
   if (!/^[0-9a-f]{32}$/u.test(text)) {
-    throw new TypeError(`Hosted workspace snapshot ${label} must be a lowercase md5 hex digest.`);
+    throw new RequestInputError(`Hosted workspace snapshot ${label} must be a lowercase md5 hex digest.`);
   }
   return text;
 }
 function requireSnapshotSha256Hex(value: unknown, label: string): string {
   const text = requireSnapshotDataKeyString(value, label).toLowerCase();
   if (!/^[0-9a-f]{64}$/u.test(text)) {
-    throw new TypeError(`Hosted workspace snapshot ${label} must be a lowercase sha256 hex digest.`);
+    throw new RequestInputError(`Hosted workspace snapshot ${label} must be a lowercase sha256 hex digest.`);
   }
   return text;
 }
@@ -3298,16 +3269,16 @@ async function handleRunnerBrowserVaultReplicaWriteRequest(input: {
   const writeAuthority = readRunnerRuntimeWriteFenceHeaders(input.request);
   if (!writeAuthority) return unauthorized();
 
-  const body = await readJsonObject(input.request, {
+  const body = await readMaybeGzipJsonObject(input.request, {
     limitBytes: HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES + 1024 * 1024,
   });
   if (!Object.hasOwn(body, "replica")) {
-    throw new TypeError("Hosted browser-vault replica write request.replica is required.");
+    throw new RequestInputError("Hosted browser-vault replica write request.replica is required.");
   }
-  const replacedReplicaRef = parseHostedBrowserVaultReplicaRef(
-    body.replacedReplicaRef,
+  const replacedReplicaRef = parseInput(body.replacedReplicaRef, value => parseHostedBrowserVaultReplicaRef(
+    value,
     "Hosted browser-vault replica write request.replacedReplicaRef",
-  );
+  ));
 
   const crypto = await resolveRunnerOutboundUserCryptoContext({
     bucket: input.bucket,
@@ -3316,8 +3287,10 @@ async function handleRunnerBrowserVaultReplicaWriteRequest(input: {
     environment: input.environment,
     userId: input.userId,
   });
+  const startedAt = Date.now();
   const replicaWrites = createRuntimeReplicaWriteBucket({ source: input.env,
-    userId: input.userId, attemptId: writeAuthority.attemptId, generation: writeAuthority.generation });
+    userId: input.userId, attemptId: writeAuthority.attemptId, generation: writeAuthority.generation,
+    signal: input.request.signal });
   const replicaStore = createHostedBrowserVaultReplicaStore({
     bucket: replicaWrites.bucket,
     keysById: crypto.keysById,
@@ -3345,7 +3318,22 @@ async function handleRunnerBrowserVaultReplicaWriteRequest(input: {
     });
   } catch (error) {
     writeFailed = true;
-    if (!(error instanceof HostedRuntimeResourceRejectedError)) throw error;
+    if (!(error instanceof HostedRuntimeResourceRejectedError)) {
+      const replicaR2Code = readCloudflareR2TransientServiceCode(error);
+      emitHostedExecutionStructuredLog({
+        component: "runner", phase: "wake.running", level: "warn",
+        message: "Hosted runner browser-vault replica write failed.",
+        details: {
+          durationMs: Date.now() - startedAt,
+          errorCode: deriveHostedExecutionErrorCode(error),
+          ...(readHostedExecutionSafeErrorName(error)
+            ? { errorName: readHostedExecutionSafeErrorName(error) }
+            : {}),
+          ...(replicaR2Code === null ? {} : { replicaR2Code }),
+        },
+      });
+      throw error;
+    }
     emitHostedExecutionStructuredLog({
       component: "runner", phase: "wake.running", level: "warn",
       message: "Hosted runtime replica write rejected.",

@@ -1,4 +1,7 @@
-import { controlHostedContainerVoice, type HostedContainerActiveInvocation } from "./container-voice-control.ts";
+import { CLINICAL_DAILY_NOTICE_REVISION } from "@murphai/hosted-execution/clinical-records-boundary";
+import { isDeployAdmissionModel, isDeployAdmissionTier } from "./deploy-smoke-live-model.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { isRequestInputError, parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import {
   createServer,
   type IncomingMessage,
@@ -7,11 +10,11 @@ import {
 import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { getHeapStatistics } from "node:v8";
 
 import {
   buildHostedExecutionSafeErrorDetails,
   parseHostedVoiceCallId,
-  parseHostedVoiceControlRequest,
   deriveHostedExecutionErrorCode,
   emitHostedExecutionStructuredLog,
   readHostedExecutionSafeErrorName,
@@ -94,7 +97,6 @@ const HOSTED_CONTAINER_DIRECT_R2_PRESIGNED_PUT_MAX_BYTES = 512 * 1024 * 1024;
 const HOSTED_CONTAINER_SHUTDOWN_POST_SAFE_POINT_DRAIN_TIMEOUT_MS = 5_000;
 const HOSTED_CONTAINER_REQUEST_KINDS = new Map([
   ["GET /health", "health" as const],
-  ["POST /internal/voice-control", "voice-control" as const],
   [`POST ${HOSTED_CONTAINER_RUNTIME_WAKE_PATH}`, "runtime-wake" as const],
   [`POST ${HOSTED_CONTAINER_CODEX_SHELL_SMOKE_PATH}`, "codex-shell-smoke" as const],
   [`POST ${HOSTED_CONTAINER_LIVE_MODEL_TURN_SMOKE_PATH}`, "live-model-smoke" as const],
@@ -150,8 +152,19 @@ async function runHostedLiveModelSmokeRequest(
   let heavyRuntime: HostedContainerHeavyRuntime | null = null;
   try {
     heavyRuntime = await hydrateHeavyRuntime();
+    if (request.headers["x-murph-smoke-contract"] === "measure") {
+      writeJsonResponse(response, 200, { digest: await heavyRuntime.measureModelRequestContract(signal) });
+      return;
+    }
+    const model = request.headers["x-murph-smoke-model"] ?? heavyRuntime.deployLiveModelTurnSmokeModel;
+    const serviceTier = request.headers["x-murph-smoke-service-tier"];
+    if ((serviceTier !== undefined && !isDeployAdmissionTier(serviceTier)) || !isDeployAdmissionModel(model, serviceTier ?? "default")) {
+      writeJsonResponse(response, 400, { ok: false, error: "Unsupported deploy smoke model." });
+      return;
+    }
     const result = await heavyRuntime.runLiveModelTurnSmoke({
-      model: heavyRuntime.deployLiveModelTurnSmokeModel,
+      model,
+      ...(serviceTier ? { serviceTier } : {}),
       signal: signal,
     });
     writeJsonResponse(response, 200, {
@@ -290,13 +303,6 @@ type HostedAbortResponseLike = HostedAbortEmitterLike & {
   writableEnded: boolean;
 };
 
-class HostedContainerRequestBodyTooLargeError extends RangeError {
-  constructor(limitBytes: number) {
-    super(`Hosted container runner request body exceeds ${limitBytes} bytes.`);
-    this.name = "HostedContainerRequestBodyTooLargeError";
-  }
-}
-
 class HostedContainerArchitectureVersionMismatchError extends Error {
   readonly actualVersion: string | null;
   readonly expectedVersion: string;
@@ -330,11 +336,17 @@ type HostedContainerRuntimeWakeNotification = {
 type HostedContainerRuntimeWakeSender =
   (notification?: HostedContainerRuntimeWakeNotification) => boolean;
 
-// One record per admitted invocation: identity, abort, voice, the installed wake
+// One record per admitted invocation: identity, abort, the installed wake
 // sender, and one coalesced wake held until that sender exists. A request
 // detaches only its own record, before the completion callback, so a successor
 // can enter while the predecessor's callback settles.
-interface HostedContainerAdmittedJob extends HostedContainerActiveInvocation {
+interface HostedContainerAdmittedJob {
+  abort(reason: Error): void;
+  assistantExecutionBlocked: boolean;
+  attemptId: string;
+  leaseGeneration: string;
+  userId: string;
+  signal: AbortSignal;
   pendingWake: HostedContainerRuntimeWakeNotification | null;
   sendWake: HostedContainerRuntimeWakeSender | null;
 }
@@ -406,6 +418,45 @@ export async function startHostedContainerEntrypoint(input: {
   let heavyRuntimeHydrationPromise: Promise<HostedContainerHeavyRuntime> | null = null;
   let heavyRuntimeHydrationCompletedAtEpochMs: number | null = null;
   let heavyRuntimeHydrationStatus: "failed" | "pending" | "ready" = "pending";
+  let codexBinaryWarmupStarted = false;
+  const maybeStartCodexBinaryWarmup = (
+    request: Pick<HostedExecutionRunnerJobInput["request"], "assistantExecutionBlocked" | "processingMode">,
+    heavyRuntimeHydration: Promise<HostedContainerHeavyRuntime>,
+  ): void => {
+    if (codexBinaryWarmupStarted || !shouldWarmHostedContainerCodexBinary(request)) {
+      return;
+    }
+    codexBinaryWarmupStarted = true;
+    void heavyRuntimeHydration
+      .then(async (heavyRuntime) => {
+        await heavyRuntime.warmCodexBinary?.({
+          signal: containerShutdownController.signal,
+        });
+      })
+      .catch(() => undefined);
+  };
+  const maybeStartCodexBinaryWarmupForHealth = (headers: IncomingMessage["headers"]): void => {
+    if (headers["x-murph-warm-codex"] !== "1") {
+      return;
+    }
+    maybeStartCodexBinaryWarmup({ processingMode: "default" }, hydrateHeavyRuntime());
+  };
+  const maybeStartCodexBinaryWarmupForWake = (
+    job: HostedContainerAdmittedJob | null,
+    wakeRequest: HostedContainerRuntimeWakeRequest | null,
+    admitted: boolean,
+  ): void => {
+    if (!admitted || !job || wakeRequest?.requestedProcessingMode !== "default") {
+      return;
+    }
+    maybeStartCodexBinaryWarmup(
+      {
+        assistantExecutionBlocked: job.assistantExecutionBlocked ? true : undefined,
+        processingMode: "default",
+      },
+      hydrateHeavyRuntime(),
+    );
+  };
   let codexShellPreflightCompletedAtEpochMs: number | null = null;
   let codexShellPreflightStatus: "failed" | "pending" | "ready" | "running" = "pending";
   const hydrateHeavyRuntime = (): Promise<HostedContainerHeavyRuntime> => {
@@ -443,7 +494,6 @@ export async function startHostedContainerEntrypoint(input: {
   // port is listening and consumed by the FIRST (cold) invocation only; a warm
   // process predates its message so its startup is not attributable to that turn.
   let pendingColdNodeStartupMs: number | null = null;
-  let serverListeningAtEpochMs: number | null = null;
   // During gradual deploys, active grace delays eligibility for rollout
   // replacement. Cloudflare then sends SIGTERM and allows up to 15 minutes
   // before SIGKILL.
@@ -491,14 +541,14 @@ export async function startHostedContainerEntrypoint(input: {
     try {
       wakeRequest = await readHostedContainerRuntimeWakeRequest(request);
     } catch (error) {
+      const classified = classifyRequestDecodeError(error);
       emitHostedExecutionStructuredLog({
         component: "container",
         error,
-        level: "warn",
+        level: classified.level,
         message: "Hosted container entrypoint rejected the runtime wake request body.",
         phase: "failed",
       });
-      const classified = classifyRequestDecodeError(error);
       writeJsonResponse(response, classified.statusCode, classified.payload);
       return;
     }
@@ -540,6 +590,7 @@ export async function startHostedContainerEntrypoint(input: {
     } else if (wakeRequest) {
       absent = job === null;
     }
+    maybeStartCodexBinaryWarmupForWake(job, wakeRequest, accepted);
     emitHostedExecutionStructuredLog({
       component: "container",
       details: {
@@ -595,31 +646,8 @@ export async function startHostedContainerEntrypoint(input: {
       const requestKind = HOSTED_CONTAINER_REQUEST_KINDS.get(`${request.method} ${requestUrl.pathname}`);
       requestDiagnostics.requestKind = requestKind ?? "unknown";
 
-      if (request.method === "POST" && requestUrl.pathname === "/internal/voice-control") {
-        let command;
-        try {
-          const body: unknown = JSON.parse(await readHostedContainerInvocationRequestBody(request, 72 * 1024));
-          if (typeof body !== "object" || body === null || !("userId" in body) || typeof body.userId !== "string") {
-            throw new TypeError("Voice control requires a bound member.");
-          }
-          const { userId, ...payload } = body;
-          command = { ...parseHostedVoiceControlRequest(payload), userId };
-        } catch (error) {
-          // JSON parser messages can quote private SDP bytes.
-          const classified = classifyRequestDecodeError(error instanceof SyntaxError
-            ? new TypeError("Voice request must contain valid JSON.") : error);
-          writeJsonResponse(response, classified.statusCode, classified.payload);
-          return;
-        }
-        const result = await controlHostedContainerVoice({
-          command, readCurrent: () => activeAdmittedJob,
-          shutdownSignal: containerShutdownController.signal,
-        });
-        writeJsonResponse(response, 200, result);
-        return;
-      }
-
       if (request.method === "GET" && requestUrl.pathname === "/health") {
+        maybeStartCodexBinaryWarmupForHealth(request.headers);
         response.statusCode = 200;
         response.setHeader("content-type", "application/json; charset=utf-8");
         response.end(JSON.stringify({
@@ -634,16 +662,15 @@ export async function startHostedContainerEntrypoint(input: {
           conversationWarmActivityCompletedAtEpochMs: conversationActivityReceivedAtEpochMs,
           heavyRuntimeHydrationCompletedAtEpochMs,
           heavyRuntimeHydrationStatus,
+          clinicalNoticeRevision: CLINICAL_DAILY_NOTICE_REVISION,
           hostedRuntimeArchitectureVersion:
             runtime.startupConfig.hostedRuntimeArchitectureVersion,
           hostedWorkerReleaseId,
           ok: true,
           poisoned: hostedContainerProcessFatalObserved,
+          // The container-latency boot probe measures hydration from this stamp.
           processStartedAtEpochMs: HOSTED_CONTAINER_PROCESS_START_MS,
           service: "cloudflare-hosted-runner-node",
-          ...(serverListeningAtEpochMs === null ? {} : {
-            serverListeningAtEpochMs,
-          }),
           ...(runnerBundle ? { runnerBundle } : {}),
           workspaceInvocationAcceptedCount,
         }));
@@ -684,18 +711,19 @@ export async function startHostedContainerEntrypoint(input: {
       if (isWorkspaceInvocationAbortRequest) {
         let abortRequest: HostedContainerWorkspaceInvocationAbortRequest;
         try {
-          abortRequest = parseHostedContainerWorkspaceInvocationAbortRequest(
-            JSON.parse(await readHostedContainerInvocationRequestBody(request)),
+          abortRequest = parseInput(
+            parseHostedContainerRequestJson(await readHostedContainerInvocationRequestBody(request)),
+            parseHostedContainerWorkspaceInvocationAbortRequest,
           );
         } catch (error) {
+          const classified = classifyRequestDecodeError(error);
           emitHostedExecutionStructuredLog({
             component: "container",
             error,
-            level: "warn",
+            level: classified.level,
             message: "Hosted container entrypoint rejected the workspace invocation abort request body.",
             phase: "failed",
           });
-          const classified = classifyRequestDecodeError(error);
           writeJsonResponse(response, classified.statusCode, classified.payload);
           return;
         }
@@ -835,18 +863,19 @@ export async function startHostedContainerEntrypoint(input: {
         claimedRunnerSlot = true;
         let smokeRequest: HostedContainerDirectR2PresignedPutSmokeRequest;
         try {
-          smokeRequest = parseHostedContainerDirectR2PresignedPutSmokeRequest(
-            JSON.parse(await readHostedContainerInvocationRequestBody(request)),
+          smokeRequest = parseInput(
+            parseHostedContainerRequestJson(await readHostedContainerInvocationRequestBody(request)),
+            parseHostedContainerDirectR2PresignedPutSmokeRequest,
           );
         } catch (error) {
+          const classified = classifyRequestDecodeError(error);
           emitHostedExecutionStructuredLog({
             component: "container",
             error,
-            level: "warn",
+            level: classified.level,
             message: "Hosted container entrypoint rejected the direct R2 presigned PUT smoke request body.",
             phase: "failed",
           });
-          const classified = classifyRequestDecodeError(error);
           writeJsonResponse(response, classified.statusCode, classified.payload);
           return;
         }
@@ -879,19 +908,19 @@ export async function startHostedContainerEntrypoint(input: {
       claimedRunnerSlot = true;
 
       try {
-        const requestBody: unknown = JSON.parse(await readHostedContainerInvocationRequestBody(request));
-        const requestEnvelope = parseHostedExecutionContainerInvocationEnvelope(requestBody);
-        job = runtime.parseRunnerJobInput(requestEnvelope.job);
+        const requestBody: unknown = parseHostedContainerRequestJson(await readHostedContainerInvocationRequestBody(request));
+        const requestEnvelope = parseInput(requestBody, parseHostedExecutionContainerInvocationEnvelope);
+        job = parseInput(requestEnvelope.job, runtime.parseRunnerJobInput);
         requestDiagnostics.workspaceAttemptId = job.request.attemptId;
       } catch (error) {
+        const classified = classifyRequestDecodeError(error);
         emitHostedExecutionStructuredLog({
           component: "container",
           error,
-          level: "warn",
+          level: classified.level,
           message: "Hosted container entrypoint rejected the request body.",
           phase: "failed",
         });
-        const classified = classifyRequestDecodeError(error);
         writeJsonResponse(response, classified.statusCode, classified.payload);
         return;
       }
@@ -921,6 +950,7 @@ export async function startHostedContainerEntrypoint(input: {
           }
         },
         attemptId: job.request.attemptId,
+        assistantExecutionBlocked: job.request.assistantExecutionBlocked === true,
         leaseGeneration: job.request.leaseGeneration,
         userId: readHostedExecutionRunnerJobUserId(job),
         pendingWake: null,
@@ -953,6 +983,9 @@ export async function startHostedContainerEntrypoint(input: {
         signal: invocationAbort.signal,
       });
       const heavyRuntimeHydration = hydrateHeavyRuntime();
+      // One throwaway Codex start pays the binary's first-launch reads while the
+      // workspace restores, only when this invocation can actually run Codex.
+      maybeStartCodexBinaryWarmup(job.request, heavyRuntimeHydration);
       const preparedWorkspaceRestore = await workspaceRestorePreparation;
       const heavyRuntime = await raceHostedContainerInvocationAbort(
         heavyRuntimeHydration,
@@ -961,6 +994,7 @@ export async function startHostedContainerEntrypoint(input: {
 
       const result = await heavyRuntime.runWorkspaceInvocation(job, {
         onConversationActivityObserved(receivedAtEpochMs) {
+          codexBinaryWarmupStarted = true;
           if (Number.isSafeInteger(receivedAtEpochMs)
             && receivedAtEpochMs >= 0 && receivedAtEpochMs <= Date.now()) {
             conversationActivityReceivedAtEpochMs = Math.max(
@@ -968,9 +1002,6 @@ export async function startHostedContainerEntrypoint(input: {
               receivedAtEpochMs,
             );
           }
-        },
-        onVoiceReady(voice) {
-          invocation.voice = voice;
         },
         onRuntimeWakeReady(sendWake) {
           invocation.sendWake = sendWake;
@@ -1188,20 +1219,15 @@ export async function startHostedContainerEntrypoint(input: {
       // Capture node-startup latency synchronously in the listen callback, before
       // the event loop can dispatch the first request handler, so a request that
       // races server startup still observes the cold nodeStartupMs. Heavy runtime
-      // hydration starts only after this measurement and never changes readiness.
-      serverListeningAtEpochMs = Date.now();
-      pendingColdNodeStartupMs =
-        serverListeningAtEpochMs - HOSTED_CONTAINER_PROCESS_START_MS;
-      // After hydration, one throwaway Codex start pays the binary's
-      // first-launch reads while the workspace restores. Hydration failure
-      // stays owned by hydrateHeavyRuntime's poison handler.
-      void hydrateHeavyRuntime()
-        .then(async (heavyRuntime) => {
-          await heavyRuntime.warmCodexBinary?.({
-            signal: containerShutdownController.signal,
-          });
-        })
-        .catch(() => undefined);
+      // hydration and restore-prep module preloading start only after this
+      // measurement and never change readiness.
+      pendingColdNodeStartupMs = Date.now() - HOSTED_CONTAINER_PROCESS_START_MS;
+      void loadHostedContainerWorkspaceRestoreModule().catch(() => undefined);
+      // Start heavy-runtime hydration eagerly; failure stays owned by
+      // hydrateHeavyRuntime's poison handler. Codex binary warmup waits for
+      // standby prewarm or a Codex-capable invocation so background-only boots
+      // skip the extra spawn.
+      void hydrateHeavyRuntime().catch(() => undefined);
       hostedContainerFatalRuntimeDrain = fatalRuntimeDrainOwner;
       resolve();
     });
@@ -1242,7 +1268,7 @@ function parseHostedExecutionContainerInvocationEnvelope(
   value: unknown,
 ): { job: unknown } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Hosted container runner request must be an object.");
+    throw new ContractValidationError("Hosted container runner request must be an object.");
   }
 
   const record = value as Record<string, unknown>;
@@ -1321,6 +1347,21 @@ function installHostedContainerProcessFatalHandlers(): void {
   process.on("unhandledRejection", handleFatalProcessError("unhandled_rejection"));
 }
 
+export const HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV = "HOSTED_CONTAINER_CPU_PROFILER_ENABLED";
+
+export function isHostedContainerCpuProfilerEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env[HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]?.trim() === "1";
+}
+
+export function shouldWarmHostedContainerCodexBinary(
+  request: Pick<HostedExecutionRunnerJobInput["request"], "assistantExecutionBlocked" | "processingMode">,
+): boolean {
+  return (request.processingMode ?? "default") === "default"
+    && request.assistantExecutionBlocked !== true;
+}
+
 async function startHostedContainerEntrypointCli(): Promise<void> {
   installHostedContainerProcessFatalHandlers();
   const port = Number.parseInt(process.env.PORT ?? "8080", 10) || 8080;
@@ -1337,30 +1378,62 @@ async function startHostedContainerEntrypointCli(): Promise<void> {
     processApi: defaultHostedContainerProcessApi,
   });
 
-  // Keep V8 profiling outside the static boot closure.
-  const stopCpuProfiler = await import("./container-cpu-profiler.ts")
-    .then(({ startHostedContainerCpuProfiler }) => startHostedContainerCpuProfiler({
-      emit: emitHostedExecutionStructuredLog,
-    }))
-    .catch(() => {
-      emitHostedExecutionStructuredLog({
-        component: "container",
-        details: { lifecycleStage: "entrypoint-cpu-profiler-unavailable" },
-        message: "Hosted container CPU profiler unavailable.",
-        phase: "wake.running",
-        userId: null,
-      });
-      return () => {};
-    });
+  // Keep V8 profiling outside the static boot closure, opt-in so ordinary
+  // production runs do not pay continuous V8 inspector sampling overhead, and
+  // off the pre-listen startup critical path when enabled.
+  let cpuProfilerClosed = false;
+  let stopCpuProfiler: (() => void) | null = null;
+  const stopCpuProfilerBestEffort = (): void => {
+    cpuProfilerClosed = true;
+    stopCpuProfiler?.();
+    stopCpuProfiler = null;
+  };
   try {
+    if (isHostedContainerCpuProfilerEnabled(process.env)) {
+      // Queue CPU profiler setup without awaiting so it does not delay
+      // server.listen while still profiling early boot and hydration.
+      void import("./container-cpu-profiler.ts")
+        .then(({ startHostedContainerCpuProfiler }) => startHostedContainerCpuProfiler({
+          emit: emitHostedExecutionStructuredLog,
+        }))
+        .then((stop) => {
+          if (cpuProfilerClosed) {
+            stop();
+            return;
+          }
+          stopCpuProfiler = stop;
+        })
+        .catch(() => {
+          emitHostedExecutionStructuredLog({
+            component: "container",
+            details: { lifecycleStage: "entrypoint-cpu-profiler-unavailable" },
+            message: "Hosted container CPU profiler unavailable.",
+            phase: "wake.running",
+            userId: null,
+          });
+        });
+    }
     const server = await startHostedContainerEntrypoint({ port });
     server.once("close", () => {
       stopCpuWatchdog();
-      stopCpuProfiler();
+      stopCpuProfilerBestEffort();
     });
   } catch (error) {
     stopCpuWatchdog();
-    stopCpuProfiler();
+    stopCpuProfilerBestEffort();
+    throw error;
+  }
+}
+
+class InvalidJsonRequestError extends RequestInputError {}
+
+function parseHostedContainerRequestJson(body: string): unknown {
+  try {
+    return JSON.parse(body);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new InvalidJsonRequestError("Invalid JSON.", { cause: error });
+    }
     throw error;
   }
 }
@@ -1375,7 +1448,7 @@ async function readHostedContainerInvocationRequestBody(
     declaredLength !== null
     && declaredLength > limitBytes
   ) {
-    throw new HostedContainerRequestBodyTooLargeError(limitBytes);
+    throw new RequestBodyTooLargeError(limitBytes);
   }
 
   const chunks: Buffer[] = [];
@@ -1386,7 +1459,7 @@ async function readHostedContainerInvocationRequestBody(
     totalBytes += buffer.byteLength;
 
     if (totalBytes > limitBytes) {
-      throw new HostedContainerRequestBodyTooLargeError(limitBytes);
+      throw new RequestBodyTooLargeError(limitBytes);
     }
 
     chunks.push(buffer);
@@ -1457,7 +1530,7 @@ function parseHostedContainerDirectR2PresignedPutSmokeRequest(
   value: unknown,
 ): HostedContainerDirectR2PresignedPutSmokeRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Direct R2 presigned PUT smoke request must be an object.");
+    throw new ContractValidationError("Direct R2 presigned PUT smoke request must be an object.");
   }
 
   const record = value as Record<string, unknown>;
@@ -1465,33 +1538,43 @@ function parseHostedContainerDirectR2PresignedPutSmokeRequest(
     ? record.presignedPutUrl.trim()
     : "";
   if (!presignedPutUrl) {
-    throw new TypeError("Direct R2 presigned PUT smoke request requires presignedPutUrl.");
+    throw new ContractValidationError("Direct R2 presigned PUT smoke request requires presignedPutUrl.");
   }
 
-  const parsedUrl = new URL(presignedPutUrl);
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(presignedPutUrl);
+  } catch (error) {
+    if (error instanceof TypeError) throw new RequestInputError(error.message, { cause: error });
+    throw error;
+  }
   if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    throw new TypeError("Direct R2 presigned PUT smoke URL must use HTTP or HTTPS.");
+    throw new ContractValidationError("Direct R2 presigned PUT smoke URL must use HTTP or HTTPS.");
   }
 
   const rawByteLength = Object.hasOwn(record, "byteLength")
     ? record.byteLength
     : HOSTED_CONTAINER_DIRECT_R2_PRESIGNED_PUT_DEFAULT_BYTES;
-  const byteLength = typeof rawByteLength === "number"
-    ? rawByteLength
-    : Number(rawByteLength);
+  let byteLength: number;
+  try {
+    byteLength = Number(rawByteLength);
+  } catch (error) {
+    if (error instanceof TypeError) throw new RequestInputError(error.message, { cause: error });
+    throw error;
+  }
   if (
     !Number.isSafeInteger(byteLength)
     || byteLength <= 0
     || byteLength > HOSTED_CONTAINER_DIRECT_R2_PRESIGNED_PUT_MAX_BYTES
   ) {
-    throw new RangeError("Direct R2 presigned PUT smoke byteLength is outside the supported range.");
+    throw new ContractValidationError("Direct R2 presigned PUT smoke byteLength is outside the supported range.");
   }
 
   const tlsCaCertificatePem = typeof record.tlsCaCertificatePem === "string"
     ? record.tlsCaCertificatePem.trim()
     : "";
   if (tlsCaCertificatePem && tlsCaCertificatePem.length > 8 * 1024) {
-    throw new RangeError("Direct R2 presigned PUT smoke CA certificate is too large.");
+    throw new ContractValidationError("Direct R2 presigned PUT smoke CA certificate is too large.");
   }
 
   return {
@@ -1505,7 +1588,7 @@ function parseHostedContainerWorkspaceInvocationAbortRequest(
   value: unknown,
 ): HostedContainerWorkspaceInvocationAbortRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Workspace invocation abort request must be an object.");
+    throw new ContractValidationError("Workspace invocation abort request must be an object.");
   }
 
   const record = value as Record<string, unknown>;
@@ -1520,13 +1603,13 @@ function parseHostedContainerWorkspaceInvocationAbortRequest(
     : "";
 
   if (!attemptId) {
-    throw new TypeError("Workspace invocation abort request requires attemptId.");
+    throw new ContractValidationError("Workspace invocation abort request requires attemptId.");
   }
   if (!leaseGeneration) {
-    throw new TypeError("Workspace invocation abort request requires leaseGeneration.");
+    throw new ContractValidationError("Workspace invocation abort request requires leaseGeneration.");
   }
   if (!userId) {
-    throw new TypeError("Workspace invocation abort request requires userId.");
+    throw new ContractValidationError("Workspace invocation abort request requires userId.");
   }
 
   return {
@@ -1547,14 +1630,14 @@ async function readHostedContainerRuntimeWakeRequest(
     return null;
   }
 
-  return parseHostedContainerRuntimeWakeRequest(JSON.parse(body));
+  return parseInput(parseHostedContainerRequestJson(body), parseHostedContainerRuntimeWakeRequest);
 }
 
 function parseHostedContainerRuntimeWakeRequest(
   value: unknown,
 ): HostedContainerRuntimeWakeRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Runtime wake request must be an object.");
+    throw new ContractValidationError("Runtime wake request must be an object.");
   }
 
   const record = value as Record<string, unknown>;
@@ -1569,13 +1652,13 @@ function parseHostedContainerRuntimeWakeRequest(
     : "";
 
   if (!attemptId) {
-    throw new TypeError("Runtime wake request requires attemptId.");
+    throw new ContractValidationError("Runtime wake request requires attemptId.");
   }
   if (!leaseGeneration) {
-    throw new TypeError("Runtime wake request requires leaseGeneration.");
+    throw new ContractValidationError("Runtime wake request requires leaseGeneration.");
   }
   if (!userId) {
-    throw new TypeError("Runtime wake request requires userId.");
+    throw new ContractValidationError("Runtime wake request requires userId.");
   }
   const requestedProcessingMode = readHostedContainerRequestedProcessingMode(
     record.requestedProcessingMode,
@@ -1605,7 +1688,7 @@ function readHostedContainerRequestedProcessingMode(
   ) {
     return value;
   }
-  throw new TypeError("Runtime wake request processing mode is unsupported.");
+  throw new ContractValidationError("Runtime wake request processing mode is unsupported.");
 }
 
 function readHostedContainerRuntimeWakeOrchestration(
@@ -1714,12 +1797,30 @@ async function loadHostedContainerHeavyRuntime(): Promise<HostedContainerHeavyRu
   return module.hostedContainerHeavyRuntime;
 }
 
+let hostedContainerWorkspaceRestoreModulePromise:
+  Promise<typeof import("./container-workspace-restore-preparation.ts")> | null = null;
+
+function loadHostedContainerWorkspaceRestoreModule(): Promise<
+  typeof import("./container-workspace-restore-preparation.ts")
+> {
+  if (!hostedContainerWorkspaceRestoreModulePromise) {
+    const load = import("./container-workspace-restore-preparation.ts");
+    hostedContainerWorkspaceRestoreModulePromise = load;
+    void load.catch(() => {
+      if (hostedContainerWorkspaceRestoreModulePromise === load) {
+        hostedContainerWorkspaceRestoreModulePromise = null;
+      }
+    });
+  }
+  return hostedContainerWorkspaceRestoreModulePromise;
+}
+
 async function prepareHostedContainerWorkspaceRestore(input: {
   fetchTransportDiagnostics?: HostedRuntimeFetchTransportDiagnostics | null;
   job: HostedExecutionRunnerJobInput;
   signal: AbortSignal;
 }): Promise<HostedWorkspaceRestorePreparation> {
-  const module = await import("./container-workspace-restore-preparation.ts");
+  const module = await loadHostedContainerWorkspaceRestoreModule();
   return await module.prepareHostedContainerWorkspaceRestore(input);
 }
 
@@ -1949,11 +2050,13 @@ function hasNonEmptyHostedContainerString(value: unknown): boolean {
 }
 
 function classifyRequestDecodeError(error: unknown): {
+  level: "warn" | "error";
   payload: Record<string, unknown>;
   statusCode: number;
 } {
   if (error instanceof HostedContainerArchitectureVersionMismatchError) {
     return {
+      level: "warn",
       payload: {
         actualVersion: error.actualVersion,
         code: "runtime_architecture_mismatch",
@@ -1964,8 +2067,9 @@ function classifyRequestDecodeError(error: unknown): {
     };
   }
 
-  if (error instanceof HostedContainerRequestBodyTooLargeError) {
+  if (error instanceof RequestBodyTooLargeError) {
     return {
+      level: "warn",
       payload: {
         code: "request_body_too_large",
         error: "Request body too large.",
@@ -1974,40 +2078,30 @@ function classifyRequestDecodeError(error: unknown): {
     };
   }
 
-  const details = buildHostedExecutionSafeErrorDetails(error);
-  const errorName = readHostedExecutionSafeErrorName(error);
+  const rejection = isRequestInputError(error);
+  const diagnosticError = rejection ? error.cause ?? error : error;
+  const details = buildHostedExecutionSafeErrorDetails(diagnosticError);
+  const errorName = readHostedExecutionSafeErrorName(diagnosticError);
+  const diagnostics = {
+    code: deriveHostedExecutionErrorCode(diagnosticError),
+    ...(details ? { details } : {}),
+    ...(errorName ? { errorName } : {}),
+  };
 
-  if (error instanceof SyntaxError) {
+  if (rejection) {
     return {
+      level: "warn",
       payload: {
-        code: deriveHostedExecutionErrorCode(error),
-        ...(details ? { details } : {}),
-        error: "Invalid JSON.",
-        ...(errorName ? { errorName } : {}),
-      },
-      statusCode: 400,
-    };
-  }
-
-  if (error instanceof TypeError || error instanceof RangeError || error instanceof URIError) {
-    return {
-      payload: {
-        code: deriveHostedExecutionErrorCode(error),
-        ...(details ? { details } : {}),
-        error: "Invalid request.",
-        ...(errorName ? { errorName } : {}),
+        ...diagnostics,
+        error: error instanceof InvalidJsonRequestError ? "Invalid JSON." : "Invalid request.",
       },
       statusCode: 400,
     };
   }
 
   return {
-    payload: {
-      code: deriveHostedExecutionErrorCode(error),
-      ...(details ? { details } : {}),
-      error: "Internal error.",
-      ...(errorName ? { errorName } : {}),
-    },
+    level: "error",
+    payload: { ...diagnostics, error: "Internal error." },
     statusCode: 500,
   };
 }
@@ -2128,9 +2222,10 @@ async function emitHostedContainerActiveJobDiagnosticSnapshot(input: {
   stage: string;
   userId: string;
 }): Promise<void> {
-  const [memoryCurrentRaw, memoryMaxRaw] = await Promise.all([
+  const [memoryCurrentRaw, memoryMaxRaw, processStatusRaw] = await Promise.all([
     readOptionalHostedContainerProcessText(input.processApi, "/sys/fs/cgroup/memory.current"),
     readOptionalHostedContainerProcessText(input.processApi, "/sys/fs/cgroup/memory.max"),
+    readOptionalHostedContainerProcessText(input.processApi, "/proc/self/status"),
   ]);
   const memoryUsage = process.memoryUsage();
 
@@ -2140,10 +2235,16 @@ async function emitHostedContainerActiveJobDiagnosticSnapshot(input: {
       cgroupMemoryCurrentBytes: parseCgroupMemoryValue(memoryCurrentRaw),
       cgroupMemoryMaxBytes: parseCgroupMemoryValue(memoryMaxRaw),
       lifecycleStage: "entrypoint-active-job-diagnostic",
+      processArrayBuffersBytes: memoryUsage.arrayBuffers,
+      processExternalBytes: memoryUsage.external,
+      processHeapTotalBytes: memoryUsage.heapTotal,
       processHeapUsedBytes: memoryUsage.heapUsed,
       processPid: process.pid,
+      processRssAnonBytes: parseProcessStatusBytes(processStatusRaw, "RssAnon"),
       processRssBytes: memoryUsage.rss,
+      processRssFileBytes: parseProcessStatusBytes(processStatusRaw, "RssFile"),
       stage: input.stage,
+      v8HeapSizeLimitBytes: getHeapStatistics().heap_size_limit,
       workspaceAttemptId:
         input.job.kind === "workspace-invocation" ? input.job.request.attemptId : null,
       workspaceVersion:
@@ -2174,6 +2275,16 @@ function parseCgroupMemoryValue(value: string | null): number | null {
 
   const parsed = Number.parseInt(normalized, 10);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+// Linux /proc/self/status reports resident kB: RssAnon is heap (V8 and native)
+// memory, RssFile is file-backed mappings. Null off Linux.
+function parseProcessStatusBytes(
+  status: string | null,
+  field: "RssAnon" | "RssFile",
+): number | null {
+  const kibibytes = status?.match(new RegExp(`^${field}:\\s*(\\d+) kB$`, "mu"))?.[1];
+  return kibibytes === undefined ? null : Number(kibibytes) * 1024;
 }
 
 function isHostedAssistantConfigurationError(

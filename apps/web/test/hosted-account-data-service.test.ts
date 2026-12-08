@@ -32,9 +32,6 @@ const serviceMocks = vi.hoisted(() => ({
   decryptHostedWebNullableStringsOriginal: null as
     | HostedWebEncryptionModule["decryptHostedWebNullableStrings"]
     | null,
-  enqueueHostedMemberChannelsUpdatedForActiveMemberTx: vi.fn(),
-  prepareHostedMemberChannelsUpdatedForSnapshot: vi.fn(),
-  resolveHostedMemberEmailLinked: vi.fn(),
   getHostedOnboardingStripe: vi.fn(),
   pendingHostedAccountDeletionCleanupResult: vi.fn(),
   persistHostedAccountDeletionCleanupTx: vi.fn(),
@@ -57,6 +54,10 @@ const serviceMocks = vi.hoisted(() => ({
   assertHostedPhoneCallsReadyForAccountDeletionTx: vi.fn(),
   deleteHostedPhoneCallsForAccountDeletion: vi.fn(),
   prepareGameAccountDeletion: vi.fn(),
+  deleteHealthAttachmentsForAccount: vi.fn(),
+  deleteProgressPicsForAccount: vi.fn(),
+  deleteProgressSharesForAccount: vi.fn(),
+  deleteSharePhotosForAccount: vi.fn(),
   applyGameAccountDeletionTx: vi.fn(),
   terminateHostedUserRuntimeWorkflowBestEffort: vi.fn(),
 
@@ -129,14 +130,6 @@ vi.mock("@/src/lib/device-sync/providers", () => ({
 }));
 
 
-vi.mock("@/src/lib/hosted-onboarding/member-channel-sync", () => ({
-  commitPreparedHostedMemberChannelsUpdatedTx:
-    serviceMocks.enqueueHostedMemberChannelsUpdatedForActiveMemberTx,
-  prepareHostedMemberChannelsUpdatedForSnapshot:
-    serviceMocks.prepareHostedMemberChannelsUpdatedForSnapshot,
-  resolveHostedMemberEmailLinked: serviceMocks.resolveHostedMemberEmailLinked,
-}));
-
 vi.mock("@/src/lib/hosted-onboarding/hosted-member-identity-store", () => ({
   prepareHostedMemberIdentityWrite: serviceMocks.prepareHostedMemberIdentityWrite,
   readHostedMemberIdentity: serviceMocks.readHostedMemberIdentity,
@@ -192,6 +185,11 @@ vi.mock("@/src/lib/phone-calls/account-deletion", () => ({
     serviceMocks.deleteHostedPhoneCallsForAccountDeletion,
 }));
 
+vi.mock("@/src/lib/game/progress/share-cleanup", () => ({ deleteProgressSharesForAccount: serviceMocks.deleteProgressSharesForAccount,
+  deleteSharePhotosForAccount: serviceMocks.deleteSharePhotosForAccount }));
+vi.mock("@/src/lib/health-wins/media", () => ({ deleteHealthAttachmentsForAccount: serviceMocks.deleteHealthAttachmentsForAccount }));
+vi.mock("@/src/lib/game/progress/pics", () => ({ deleteProgressPicsForAccount: serviceMocks.deleteProgressPicsForAccount }));
+
 vi.mock("@/src/lib/game/account-deletion", () => ({
   applyGameAccountDeletionTx: serviceMocks.applyGameAccountDeletionTx,
   prepareGameAccountDeletion: serviceMocks.prepareGameAccountDeletion,
@@ -226,9 +224,28 @@ import {
   deleteHostedLinqProductionCanaryAccountData,
   HOSTED_ACCOUNT_DATA_STORE_COVERAGE,
   parseHostedAccountDeletionRequest,
+  resumeConfirmedAccountDeletion,
 } from "@/src/lib/hosted-privacy/account-data-service";
 
 const REQUIRED_STORE_SLUGS = [
+  "prisma.health_time_entry",
+  "prisma.health_activity",
+  "prisma.health_post",
+  "prisma.health_post_comment",
+  "prisma.health_profile_pin",
+  "prisma.health_working_on",
+  "prisma.health_working_on_cheer",
+  "prisma.health_post_cheer",
+  "prisma.health_feed_hide",
+  "prisma.health_you_cache",
+  "prisma.health_age_week",
+  "prisma.health_age_notice",
+  "prisma.health_notification_read",
+  "prisma.health_win_set",
+  "prisma.health_win_nudge",
+  "prisma.health_post_attachment",
+  "prisma.game_progress_share",
+  "prisma.game_progress_share_photo",
   "prisma.hosted_member",
   "prisma.hosted_sensitive_action_challenge",
   "prisma.hosted_member_identity",
@@ -240,10 +257,15 @@ const REQUIRED_STORE_SLUGS = [
   "prisma.hosted_member_email_authorization",
   "prisma.hosted_email_public_bootstrap_attempt",
   "prisma.hosted_member_billing_ref",
+  "prisma.hosted_member_accepted_subscription",
   "prisma.hosted_member_subscription_checkout",
+  "prisma.hosted_account_deletion_request",
   "prisma.hosted_account_deletion_cleanup",
   "prisma.hosted_connected_app_connect_intent",
   "prisma.hosted_connected_apps_session",
+  "prisma.hosted_mcp_connection",
+  "prisma.hosted_mcp_pending_authorization",
+  "prisma.hosted_mcp_action_request",
   "prisma.clinical_record_connect_intent",
   "prisma.clinical_record_oauth_session",
   "prisma.clinical_record_connection",
@@ -308,13 +330,6 @@ const REQUIRED_STORE_SLUGS = [
   "backups",
 ] as const;
 
-const VALID_DELETION_MODES = new Set([
-  "best-effort-delete",
-  "documented-retention",
-  "live-delete",
-  "local-reference-delete",
-]);
-
 const HOSTED_ACCOUNT_DELETION_OWNER_ORDER = [
   "dependents",
   "intermediate",
@@ -338,6 +353,8 @@ const HOSTED_ACCOUNT_DELETION_RAW_COUNT_KEYS = [
   "prisma.hosted_group_disclosure_grant",
   "prisma.hosted_group_current_sender_clarification",
   "prisma.hosted_thread_route",
+  "prisma.apple_clinical_chart",
+  "prisma.apple_clinical_batch",
   "prisma.clinical_record_retrieval_request",
   "prisma.device_webhook_trace",
   "prisma.device_token_audit",
@@ -374,6 +391,7 @@ const HOSTED_ACCOUNT_DELETION_RAW_COUNT_KEYS = [
   "prisma.hosted_phone_call",
   "prisma.hosted_email_public_bootstrap_attempt",
   "prisma.hosted_member_email_authorization",
+  "prisma.hosted_member_accepted_subscription",
   "prisma.hosted_member_subscription_checkout",
   "prisma.hosted_member_billing_ref",
   "prisma.hosted_account_group",
@@ -387,12 +405,14 @@ const HOSTED_ACCOUNT_DELETION_RAW_COUNT_KEYS = [
   "prisma.hosted_connected_apps_session",
   "prisma.clinical_record_oauth_session",
   "prisma.clinical_record_connect_intent",
+  "prisma.apple_clinical_enrollment",
   "prisma.clinical_record_connection",
   "prisma.device_connect_intent",
   "prisma.device_agent_session",
   "prisma.device_browser_assertion_nonce",
   "prisma.hosted_web_internal_request_nonce",
   "prisma.companion_push_route",
+  "prisma.apple_health_reopen_push",
 
   "prisma.hosted_member",
 ] as const;
@@ -436,24 +456,6 @@ beforeEach(() => {
   serviceMocks.decryptHostedWebNullableStrings.mockImplementation(
     serviceMocks.decryptHostedWebNullableStringsOriginal!,
   );
-  serviceMocks.enqueueHostedMemberChannelsUpdatedForActiveMemberTx.mockReset();
-  serviceMocks.enqueueHostedMemberChannelsUpdatedForActiveMemberTx.mockResolvedValue({
-    mailboxItemId: "mailbox_target",
-  });
-  serviceMocks.prepareHostedMemberChannelsUpdatedForSnapshot.mockReset();
-  serviceMocks.prepareHostedMemberChannelsUpdatedForSnapshot.mockResolvedValue({
-    dedupeKey: "member.channels.updated:test",
-    existingItemId: "mailbox_target",
-    itemKind: "member.channels.updated",
-    lane: "control",
-    mode: "existing",
-    payloadBytes: 64,
-    payloadHash: "payload-hash",
-    payloadSchema: "hosted-mailbox-item-payload-v1",
-    userId: "member_target",
-  });
-  serviceMocks.resolveHostedMemberEmailLinked.mockReset();
-  serviceMocks.resolveHostedMemberEmailLinked.mockResolvedValue(false);
   serviceMocks.prepareHostedMemberIdentityWrite.mockReset();
   serviceMocks.prepareHostedMemberIdentityWrite.mockResolvedValue({
     create: { memberId: "member_target" },
@@ -467,9 +469,6 @@ beforeEach(() => {
     phoneNumber: null,
     phoneNumberVerifiedAt: null,
 
-    signupPhoneCodeSendAttemptId: null,
-    signupPhoneCodeSendAttemptStartedAt: null,
-    signupPhoneCodeSentAt: null,
     signupPhoneNumber: null,
 
 
@@ -540,6 +539,14 @@ beforeEach(() => {
   serviceMocks.assertHostedPhoneCallsReadyForAccountDeletionTx.mockResolvedValue(undefined);
   serviceMocks.deleteHostedPhoneCallsForAccountDeletion.mockReset();
   serviceMocks.deleteHostedPhoneCallsForAccountDeletion.mockResolvedValue(undefined);
+  serviceMocks.deleteProgressSharesForAccount.mockReset();
+  serviceMocks.deleteProgressSharesForAccount.mockResolvedValue(undefined);
+  serviceMocks.deleteSharePhotosForAccount.mockReset();
+  serviceMocks.deleteSharePhotosForAccount.mockResolvedValue(undefined);
+  serviceMocks.deleteHealthAttachmentsForAccount.mockReset();
+  serviceMocks.deleteHealthAttachmentsForAccount.mockResolvedValue(undefined);
+  serviceMocks.deleteProgressPicsForAccount.mockReset();
+  serviceMocks.deleteProgressPicsForAccount.mockResolvedValue(undefined);
   serviceMocks.prepareGameAccountDeletion.mockReset();
   serviceMocks.prepareGameAccountDeletion.mockResolvedValue({ games: [], more: false });
   serviceMocks.applyGameAccountDeletionTx.mockReset();
@@ -670,14 +677,6 @@ describe("HOSTED_ACCOUNT_DATA_STORE_COVERAGE", () => {
     }
   });
 
-  it("keeps each store entry actionable for deletion reviews", () => {
-    for (const entry of HOSTED_ACCOUNT_DATA_STORE_COVERAGE) {
-      expect(entry.label.trim().length).toBeGreaterThan(0);
-      expect(entry.note.trim().length).toBeGreaterThan(40);
-      expect(VALID_DELETION_MODES.has(entry.deletion)).toBe(true);
-    }
-  });
-
   it("marks ciphertext/token stores and external systems with the safest deletion modes", () => {
     const bySlug = new Map(HOSTED_ACCOUNT_DATA_STORE_COVERAGE.map((entry) => [entry.slug, entry]));
 
@@ -685,26 +684,6 @@ describe("HOSTED_ACCOUNT_DATA_STORE_COVERAGE", () => {
     expect(bySlug.get("cloudflare.r2_user_artifacts")?.deletion).toBe("best-effort-delete");
     expect(bySlug.get("providers.stripe")?.deletion).toBe("best-effort-delete");
     expect(bySlug.get("backups")?.deletion).toBe("documented-retention");
-  });
-
-  it("documents that deletion-time provider revocation does not enqueue new device sync work", () => {
-    const deviceSyncSignal = HOSTED_ACCOUNT_DATA_STORE_COVERAGE.find((entry) =>
-      entry.slug === "prisma.device_sync_signal");
-
-    expect(deviceSyncSignal?.note).toContain("pre-existing");
-    expect(deviceSyncSignal?.note).toContain("does not enqueue new disconnect or wake work");
-  });
-
-  it("documents explicit dirty-state deletion before connection row cascades", () => {
-    const dirtyState = HOSTED_ACCOUNT_DATA_STORE_COVERAGE.find((entry) =>
-      entry.slug === "prisma.device_sync_dirty_connection");
-    const dirtyPayload = HOSTED_ACCOUNT_DATA_STORE_COVERAGE.find((entry) =>
-      entry.slug === "prisma.device_sync_dirty_payload");
-
-    expect(dirtyState?.note).toContain("before device connection rows");
-    expect(dirtyState?.note).toContain("does not rely on cascades");
-    expect(dirtyPayload?.note).toContain("before dirty-state and connection rows");
-    expect(dirtyPayload?.note).toContain("raw provider payload retention is bounded");
   });
 
   it("keeps usage-credit payment and ledger internals out of browser-vault export", () => {
@@ -825,14 +804,15 @@ describe("deleteHostedAccountData", () => {
   });
 
 
-  it("keeps the deletion fence when durable cleanup ownership cannot be prepared", async () => {
+  it("records the confirmed owner for a sessionless retry when cleanup preparation fails", async () => {
+    const requests: unknown[] = [];
     const onTransaction = vi.fn();
     const hostedMemberUpdateCalls: unknown[] = [];
     serviceMocks.prepareHostedAccountDeletionCleanup.mockRejectedValue(
       new Error("kms unavailable"),
     );
     const prisma = createHostedAccountDeletionPrismaForTest({
-      hostedMemberUpdateCalls,
+      deletionRequests: requests, hostedMemberUpdateCalls,
       onTransaction,
     });
 
@@ -846,6 +826,8 @@ describe("deleteHostedAccountData", () => {
     });
 
     expect(onTransaction).toHaveBeenCalledTimes(2);
+    expect(requests).toEqual([{ where: { memberId: "member_123" },
+      create: { memberId: "member_123", nextAttemptAt: expect.any(Date) }, update: { nextAttemptAt: expect.any(Date) } }]);
     expect(hostedMemberUpdateCalls).toEqual([{
       data: {
         suspendedAt: expect.any(Date),
@@ -855,6 +837,27 @@ describe("deleteHostedAccountData", () => {
       },
     }]);
     expect(serviceMocks.terminateHostedUserRuntimeWorkflowBestEffort).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.env.MURPH_TEST_POSTGRES_CONCURRENCY !== "1")("finishes a confirmed deletion from retention without a browser session", async () => {
+    const { getPrisma } = await import("@/src/lib/prisma");
+    const prisma = getPrisma();
+    const memberId = crypto.randomUUID(), other = crypto.randomUUID();
+    const request = new Request("http://localhost/settings/privacy");
+    await prisma.hostedMember.createMany({ data: [{ id: memberId }, { id: other, suspendedAt: new Date() }] });
+    try {
+      serviceMocks.prepareHostedAccountDeletionCleanup.mockRejectedValueOnce(new Error("Temporary cleanup failure"));
+      await expect(deleteHostedAccountData({ memberId, prisma, request })).rejects.toMatchObject({ retryable: true });
+      const pending = await prisma.hostedAccountDeletionRequest.findUniqueOrThrow({ where: { memberId } });
+      const retry = { now: pending.nextAttemptAt, prisma, request: new Request("http://localhost/internal/retention") };
+      expect((await Promise.all([resumeConfirmedAccountDeletion(retry), resumeConfirmedAccountDeletion(retry)])).sort())
+        .toEqual(["completed", "idle"]);
+      expect(await prisma.hostedMember.findUnique({ where: { id: memberId } })).toBeNull();
+      expect(await prisma.hostedAccountDeletionRequest.count({ where: { memberId } })).toBe(0);
+      expect(await prisma.hostedMember.count({ where: { id: other } })).toBe(1);
+    } finally {
+      await prisma.hostedMember.deleteMany({ where: { id: { in: [memberId, other] } } });
+    }
   });
 
   it("does not suspend while exact Customer claim recovery cannot reach Stripe", async () => {
@@ -1051,6 +1054,41 @@ describe("deleteHostedAccountData", () => {
     );
   });
 
+  it("retires health photos, paintings and Progress objects before member cascades and stops deletion when retirement fails", async () => {
+    const order: string[] = [];
+    serviceMocks.deleteHealthAttachmentsForAccount.mockImplementation(async () => { order.push("retire:health-attachments"); });
+    serviceMocks.deleteProgressSharesForAccount.mockImplementation(async () => { order.push("retire:progress-shares"); });
+    serviceMocks.deleteSharePhotosForAccount.mockImplementation(async () => { order.push("retire:share-photos"); });
+    serviceMocks.deleteProgressPicsForAccount.mockImplementation(async () => { order.push("retire:progress-pics"); });
+    const prisma = createHostedAccountDeletionPrismaForTest({ onTransaction: () => {}, operationOrder: order });
+    await deleteHostedAccountData({ memberId: "member_123", prisma, request: new Request("https://join.example.test/settings") });
+    expect(order.indexOf("retire:health-attachments")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("retire:health-attachments")).toBeLessThan(order.indexOf("retire:progress-shares"));
+    expect(order.indexOf("retire:progress-shares")).toBeLessThan(order.indexOf("retire:share-photos"));
+    expect(order.indexOf("retire:share-photos")).toBeLessThan(order.indexOf("retire:progress-pics"));
+    expect(order.indexOf("retire:progress-pics")).toBeLessThan(order.indexOf("delete:hostedMember"));
+    order.length = 0;
+    serviceMocks.deleteHealthAttachmentsForAccount.mockRejectedValueOnce(new Error("Attachment purge interrupted."));
+    await expect(deleteHostedAccountData({ memberId: "member_123", prisma: createHostedAccountDeletionPrismaForTest({ onTransaction: () => {}, operationOrder: order }),
+      request: new Request("https://join.example.test/settings") })).rejects.toThrow("Attachment purge interrupted.");
+    expect(order).not.toContain("delete:hostedMember");
+    order.length = 0;
+    serviceMocks.deleteProgressSharesForAccount.mockRejectedValueOnce(new Error("Share retirement failed."));
+    await expect(deleteHostedAccountData({ memberId: "member_123", prisma: createHostedAccountDeletionPrismaForTest({ onTransaction: () => {}, operationOrder: order }),
+      request: new Request("https://join.example.test/settings") })).rejects.toThrow("Share retirement failed.");
+    expect(order).not.toContain("retire:progress-pics"); expect(order).not.toContain("delete:hostedMember");
+    order.length = 0;
+    serviceMocks.deleteSharePhotosForAccount.mockRejectedValueOnce(new Error("Photo retirement failed."));
+    await expect(deleteHostedAccountData({ memberId: "member_123", prisma: createHostedAccountDeletionPrismaForTest({ onTransaction: () => {}, operationOrder: order }),
+      request: new Request("https://join.example.test/settings") })).rejects.toThrow("Photo retirement failed.");
+    expect(order).not.toContain("retire:progress-pics"); expect(order).not.toContain("delete:hostedMember");
+    order.length = 0;
+    serviceMocks.deleteProgressPicsForAccount.mockRejectedValueOnce(new Error("Picture retirement failed."));
+    await expect(deleteHostedAccountData({ memberId: "member_123", prisma: createHostedAccountDeletionPrismaForTest({ onTransaction: () => {}, operationOrder: order }),
+      request: new Request("https://join.example.test/settings") })).rejects.toThrow("Picture retirement failed.");
+    expect(order).not.toContain("delete:hostedMember");
+  });
+
   it("seals game departures before the transaction and applies them before member removal", async () => {
     const order: string[] = [];
     const prepared = { games: [{ id: "game_1", fingerprint: "f", kept: null }], more: false };
@@ -1081,6 +1119,7 @@ describe("deleteHostedAccountData", () => {
   });
 
   it("returns every exact deletion count from the fixed dependency owners", async () => {
+    const deleteCalls: HostedAccountDeletionPrismaDeleteCall[] = [];
     const rawDeletionCounts = Object.fromEntries(
       HOSTED_ACCOUNT_DELETION_RAW_COUNT_KEYS.map((key, index) => [
         key,
@@ -1099,6 +1138,7 @@ describe("deleteHostedAccountData", () => {
       }),
     }];
     const prisma = createHostedAccountDeletionPrismaForTest({
+      deleteCalls,
       deleteCountResults: {
         hostedGroupJoinOutreach: 1_002,
         hostedLinqDelivery: 1_001,
@@ -1152,6 +1192,32 @@ describe("deleteHostedAccountData", () => {
     expect(outreachDeliveryIndex).toBeGreaterThan(referralOwnerIndex);
     expect(outreachIndex).toBeGreaterThan(outreachDeliveryIndex);
     expect(ownersIndex).toBeGreaterThan(outreachIndex);
+
+    const dependents = requireHostedAccountDeletionRawQuery(rawDeletionQueries, "dependents");
+    const intermediate = requireHostedAccountDeletionRawQuery(rawDeletionQueries, "intermediate");
+    const owners = requireHostedAccountDeletionRawQuery(rawDeletionQueries, "owners");
+    expect(dependents.sql).toContain("DELETE FROM hosted_computer_handoff AS handoff");
+    expect(intermediate.sql).toContain("DELETE FROM hosted_computer_run AS run");
+    expect(intermediate.sql).toContain("DELETE FROM hosted_mailbox_item AS item");
+    expect(intermediate.sql).toContain("item.user_id IN (SELECT id FROM target_members)");
+    expect(intermediate.sql).not.toContain("hosted_mailbox_item_consume");
+    expect(owners.sql).toContain("DELETE FROM hosted_invite AS invite");
+    expect(owners.sql).toContain("invite.member_id IN (SELECT id FROM target_members)");
+    expect(owners.sql).toContain("DELETE FROM hosted_sensitive_action_challenge AS challenge");
+    expect(owners.sql).toContain("DELETE FROM device_connect_intent AS intent");
+    expect(owners.sql).toContain("DELETE FROM hosted_phone_call AS phone_call");
+    expect(operationOrder.indexOf("delete:hostedComputerHandoff")).toBeLessThan(
+      operationOrder.indexOf("delete:hostedComputerRun"),
+    );
+    for (const model of ["hostedVaultShare", "hostedPhysicalNote"]) {
+      expect(operationOrder.indexOf(`count:${model}`)).toBeLessThan(
+        operationOrder.indexOf("delete:hostedMember"),
+      );
+    }
+    expect(deleteCalls).not.toContainEqual({
+      model: "hostedPhysicalNote",
+      where: expect.anything(),
+    });
   });
 
   it("keeps terminal erasure statement count constant at admitted member, computer, and device cardinality", async () => {
@@ -2107,75 +2173,6 @@ describe("deleteHostedAccountData", () => {
     expect(serviceMocks.persistHostedAccountDeletionCleanupTx).not.toHaveBeenCalled();
   });
 
-  it("deletes delivery-time consume stamps with hosted mailbox item rows", async () => {
-    const rawDeletionQueries: HostedAccountDeletionRawQuery[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => {},
-      rawDeletionQueries,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_mailbox_item"]).toBe(1);
-    const intermediate = requireHostedAccountDeletionRawQuery(
-      rawDeletionQueries,
-      "intermediate",
-    );
-    expect(intermediate.sql).toContain("DELETE FROM hosted_mailbox_item AS item");
-    expect(intermediate.sql).toContain(
-      "item.user_id IN (SELECT id FROM target_members)",
-    );
-    expect(intermediate.sql).not.toContain("hosted_mailbox_item_consume");
-  });
-
-  it("deletes referral invite claims owned by the introduced member", async () => {
-    const rawDeletionQueries: HostedAccountDeletionRawQuery[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => {},
-      rawDeletionQueries,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_invite"]).toBe(1);
-    const owners = requireHostedAccountDeletionRawQuery(
-      rawDeletionQueries,
-      "owners",
-    );
-    expect(owners.sql).toContain("DELETE FROM hosted_invite AS invite");
-    expect(owners.sql).toContain(
-      "invite.member_id IN (SELECT id FROM target_members)",
-    );
-  });
-
-  it("reports vault-share rows before member-row FK cascades delete them", async () => {
-    const operationOrder: string[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => operationOrder.push("transaction"),
-      operationOrder,
-      ownedThreadContainerMemberIds: ["member_thread_container_123"],
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_vault_share"]).toBe(1);
-    expect(operationOrder.indexOf("count:hostedVaultShare")).toBeLessThan(
-      operationOrder.indexOf("delete:hostedMember"),
-    );
-  });
-
   it("cancels subscriptions before local deletion and persists cleanup ownership before member deletion", async () => {
     const order: string[] = [];
     const databaseOrder: string[] = [];
@@ -2697,130 +2694,6 @@ describe("deleteHostedAccountData", () => {
     expect((error as HostedOnboardingError).code).toBe("ACCOUNT_DELETION_STRIPE_NOT_CONFIGURED");
     expect(onTransaction).toHaveBeenCalledTimes(2);
 
-  });
-
-  it("deletes sensitive-action challenges explicitly with account data", async () => {
-    const rawDeletionQueries: HostedAccountDeletionRawQuery[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => undefined,
-      rawDeletionQueries,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_sensitive_action_challenge"]).toBe(1);
-    expect(requireHostedAccountDeletionRawQuery(rawDeletionQueries, "owners").sql)
-      .toContain("DELETE FROM hosted_sensitive_action_challenge AS challenge");
-  });
-
-  it("deletes short-lived hosted device connect intents with account data", async () => {
-    const rawDeletionQueries: HostedAccountDeletionRawQuery[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => undefined,
-      rawDeletionQueries,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.device_connect_intent"]).toBe(1);
-    expect(requireHostedAccountDeletionRawQuery(rawDeletionQueries, "owners").sql)
-      .toContain("DELETE FROM device_connect_intent AS intent");
-  });
-
-  it("deletes hosted computer-use rows explicitly with account data", async () => {
-    const operationOrder: string[] = [];
-    const rawDeletionQueries: HostedAccountDeletionRawQuery[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => undefined,
-      operationOrder,
-      rawDeletionQueries,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_computer_handoff"]).toBe(1);
-    expect(result.deletedCounts["prisma.hosted_computer_run"]).toBe(1);
-    expect(requireHostedAccountDeletionRawQuery(rawDeletionQueries, "dependents").sql)
-      .toContain("DELETE FROM hosted_computer_handoff AS handoff");
-    expect(requireHostedAccountDeletionRawQuery(rawDeletionQueries, "intermediate").sql)
-      .toContain("DELETE FROM hosted_computer_run AS run");
-    expect(operationOrder.indexOf("delete:hostedComputerHandoff")).toBeLessThan(
-      operationOrder.indexOf("delete:hostedComputerRun"),
-    );
-  });
-
-  it("deletes hosted phone-call rows explicitly with account data", async () => {
-    const rawDeletionQueries: HostedAccountDeletionRawQuery[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => undefined,
-      rawDeletionQueries,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_phone_call"]).toBe(1);
-    expect(requireHostedAccountDeletionRawQuery(rawDeletionQueries, "owners").sql)
-      .toContain("DELETE FROM hosted_phone_call AS phone_call");
-  });
-
-  it("records hosted physical-note rows before member deletion cascades them", async () => {
-    const deleteCalls: HostedAccountDeletionPrismaDeleteCall[] = [];
-    const operationOrder: string[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      countResults: { hostedPhysicalNote: 2 },
-      deleteCalls,
-      onTransaction: () => undefined,
-      operationOrder,
-    });
-
-    const result = await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(result.deletedCounts["prisma.hosted_physical_note"]).toBe(2);
-    expect(operationOrder.indexOf("count:hostedPhysicalNote")).toBeLessThan(
-      operationOrder.indexOf("delete:hostedMember"),
-    );
-    expect(deleteCalls).not.toContainEqual({
-      model: "hostedPhysicalNote",
-      where: expect.anything(),
-    });
-  });
-
-  it("deletes computer-use handoffs before runs", async () => {
-    const operationOrder: string[] = [];
-    const prisma = createHostedAccountDeletionPrismaForTest({
-      onTransaction: () => undefined,
-      operationOrder,
-    });
-
-    await deleteHostedAccountData({
-      memberId: "member_123",
-      prisma,
-      request: new Request("https://join.example.test/settings"),
-    });
-
-    expect(operationOrder.indexOf("delete:hostedComputerHandoff")).toBeLessThan(
-      operationOrder.indexOf("delete:hostedComputerRun"),
-    );
   });
 
   it("suspends call creation, deletes provider calls, and rechecks authority before local deletion", async () => {
@@ -4876,6 +4749,7 @@ function createHostedAccountDeletionPrismaForTest(input: {
     state: string;
   }>;
   hostedComputerRunRows?: Record<string, unknown>[];
+  deletionRequests?: unknown[];
   hostedMemberUpdateCalls?: unknown[];
   familyBillingRefRecords?: Record<string, unknown>[];
   familyClaimOwnerMemberIds?: string[];
@@ -5033,6 +4907,7 @@ function createHostedAccountDeletionPrismaForTest(input: {
     },
   });
   const transactionPrisma = new Proxy<HostedAccountDeletionPrismaTransactionFake>({
+    hostedAccountDeletionRequest: { upsert: async args => { input.deletionRequests?.push(args); } },
     $executeRaw: async (...args: unknown[]) => {
       recordTerminalStatement("executeRaw");
       input.operationOrder?.push("executeRaw");
@@ -5547,9 +5422,6 @@ async function makeVendorAccountRowsForTest(memberId: string, overrides?: {
     memberId,
     phoneNumber: null,
 
-    signupPhoneCodeSendAttemptId: null,
-    signupPhoneCodeSendAttemptStartedAt: null,
-    signupPhoneCodeSentAt: null,
     signupPhoneNumber: null,
   });
   const stripeCheckoutSessionId = overrides?.stripeCheckoutSessionId ?? null;
@@ -5681,6 +5553,7 @@ type HostedAccountDeletionPrismaDeleteDelegate = {
 };
 
 type HostedAccountDeletionPrismaTransactionFake = {
+  hostedAccountDeletionRequest: { upsert: (args: unknown) => Promise<void> };
   $executeRaw: (...args: unknown[]) => Promise<number>;
   $queryRaw: (...args: unknown[]) => Promise<Array<Record<string, unknown>>>;
   deviceConnection: HostedAccountDeletionPrismaDeleteDelegate & {

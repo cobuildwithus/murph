@@ -8,10 +8,18 @@ import {
   buildAssistantRealCodexVitestArgs,
   executeAssistantRealCodexRun,
   parseAssistantRealCodexRunArgs,
+  requireSingleAssistantRealCodexTest,
   type AssistantRealCodexCommandRequest,
 } from './run-assistant-real-codex-e2e.ts'
 
 describe('assistant real Codex local runner', () => {
+  it('accepts pnpm engine warnings before a valid list but rejects arbitrary output', () => {
+    const list = JSON.stringify([{ name: 'synthetic live journey' }]);
+    expect(requireSingleAssistantRealCodexTest(` WARN  Unsupported engine: synthetic\n${list}`)).toBe('synthetic live journey');
+    expect(requireSingleAssistantRealCodexTest(`../.. |  WARN  Unsupported engine: synthetic\npackages/example |  WARN  Unsupported engine: synthetic\n${list}`)).toBe('synthetic live journey');
+    expect(() => requireSingleAssistantRealCodexTest(`unrelated output\n${list}`)).toThrow('unreadable');
+  });
+
   it('defaults to subscription auth and requires one focused test pattern', () => {
     expect(parseAssistantRealCodexRunArgs([
       '--test',
@@ -35,13 +43,13 @@ describe('assistant real Codex local runner', () => {
       '--auth',
       'provider',
       '--model',
-      'gpt-6.1-sol',
+      'gpt-6.2-sol',
     ])).toEqual({
       authMode: 'provider',
       codexHome: null,
       codexCommand: null,
       help: false,
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       testPattern: 'member preference',
     })
   })
@@ -169,6 +177,7 @@ describe('assistant real Codex local runner', () => {
       'exec',
       'vitest',
       'list',
+      '--no-static-parse',
       '--config',
       'vitest.config.ts',
       'test/assistant-codex-real-e2e.test.ts',
@@ -192,7 +201,7 @@ describe('assistant real Codex local runner', () => {
       '--reporter=default',
       'test/assistant-codex-real-e2e.test.ts',
       '--testNamePattern',
-      '^real Codex adaptive wearable saves \\(10 days\\)$',
+      '^real Codex adaptive wearable > saves \\(10 days\\)$',
       '--tagsFilter',
       'real-codex-live',
     ])
@@ -325,7 +334,7 @@ describe('assistant real Codex local runner', () => {
       '^real Codex adaptive wearable journey$',
     )
     expect(output.join('')).toContain(
-      'use a dedicated home for production-like evidence',
+      'developer-local evidence',
     )
   })
 
@@ -359,7 +368,7 @@ describe('assistant real Codex local runner', () => {
 
     expect(status).toBe(0)
     expect(requests).toHaveLength(2)
-    expect(requests.every(({ command }) => command === 'pnpm')).toBe(true)
+    expect(requests.some(({ args }) => args[0] === 'login')).toBe(false)
     expect(requests[1]?.env.CODEX_HOME).toBe('/ambient-provider-home')
   })
 })

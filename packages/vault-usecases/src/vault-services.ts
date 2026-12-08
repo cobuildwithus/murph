@@ -83,6 +83,7 @@ const coreServiceMethodNames = [
   "saveRegimen",
   "saveSupplement",
   "stopRegimen",
+  "deleteRegimen",
   ...healthCoreServiceMethodNames,
 ] satisfies ReadonlyArray<keyof CoreWriteServices & string>
 
@@ -102,6 +103,8 @@ const queryServiceMethodNames = [
   "listSupplements",
   "showSupplementCompound",
   "listSupplementCompounds",
+  "showDiagnosticTest",
+  "listDiagnosticTests",
   "showDocument",
   "listDocuments",
   "showDocumentManifest",

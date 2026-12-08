@@ -20,26 +20,18 @@ import type {
   InboxAttachmentListResult,
   InboxAttachmentShowResult,
   InboxAttachmentStatusResult,
-  InboxConnectorConfig,
   InboxEnvelopeRepairResult,
   InboxInitResult,
   InboxListResult,
   InboxParserAttemptCompactionResult,
-  InboxPromoteDocumentResult,
   InboxPromoteExperimentNoteResult,
   InboxPromoteJournalResult,
   InboxPromoteMealResult,
   InboxPreservedDocument,
   InboxPreserveDocumentAttachmentsResult,
   InboxPromotionEntry,
-  InboxRuntimeConfig,
   InboxSearchResult,
   InboxShowResult,
-} from '@murphai/operator-config/inbox-cli-contracts'
-
-export type {
-  InboxConnectorConfig,
-  InboxRuntimeConfig,
 } from '@murphai/operator-config/inbox-cli-contracts'
 
 export type RuntimeAttachmentRecord = SharedIndexedAttachment
@@ -73,17 +65,9 @@ export interface CanonicalPromotionLookupSpec<
   TContext,
 > {
   target: CanonicalPromotionLookupTarget
-  manifestDirectory: string
   manifestSchema: z.ZodType<TManifest>
   matchesManifest(manifest: TManifest, context: TContext): boolean
 }
-
-export type CanonicalAttachmentPromotionResult<
-  TTarget extends CanonicalPromotionLookupTarget,
-> = Extract<
-  InboxPromoteMealResult | InboxPromoteDocumentResult,
-  { target: TTarget }
->
 
 export type RuntimeStore = Pick<
   SharedInboxRuntimeStore,
@@ -113,7 +97,7 @@ export interface InboxRuntimeModule {
     enqueueParserJobs: boolean
     vaultRoot: string
     runtime: RuntimeStore
-  }): Promise<void>
+  }): Promise<number>
   runInboxEnvelopeMigration(input: {
     apply?: boolean
     maxFiles?: number
@@ -162,6 +146,7 @@ export interface CoreRuntimeModule {
     source?: EventSource
   }): Promise<{
     documentId: string
+    manifestPath: string
     event: {
       id: string
     }
@@ -238,6 +223,7 @@ export interface ImportersRuntimeModule {
     source?: string
   }): Promise<{
     documentId: string
+    manifestPath: string
     event: {
       id: string
     }
@@ -306,7 +292,6 @@ export interface ListInput extends CommandContext {
   afterCreatedAt?: string | null
   afterOccurredAt?: string | null
   oldestFirst?: boolean
-  sourceId?: string | null
   limit?: number
 }
 
@@ -366,7 +351,6 @@ export interface InboxServices {
     input: PreserveDocumentAttachmentInput,
   ): Promise<InboxPreservedDocument>
   promoteMeal(input: PromoteInput): Promise<InboxPromoteMealResult>
-  promoteDocument(input: PromoteInput): Promise<InboxPromoteDocumentResult>
   promoteJournal(input: PromoteInput): Promise<InboxPromoteJournalResult>
   promoteExperimentNote(
     input: PromoteInput,

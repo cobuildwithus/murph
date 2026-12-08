@@ -147,6 +147,8 @@ const LINQ_WEBHOOK_EVENT_TYPES = [
   'message.edited',
   'reaction.added',
   'reaction.removed',
+  'poll.vote.added',
+  'poll.vote.removed',
   'participant.added',
   'participant.removed',
   'chat.created',
@@ -1751,6 +1753,7 @@ function createLinqSdkFetch(input: {
           : { body: normalizeLinqSdkRequestBody(init.body) }),
         headers: normalizeLinqSdkRequestHeaders(init?.headers),
         method: normalizeNullableString(init?.method) ?? 'GET',
+        redirect: 'manual',
         ...(init?.signal ? { signal: init.signal } : {}),
       })
     } catch (error) {

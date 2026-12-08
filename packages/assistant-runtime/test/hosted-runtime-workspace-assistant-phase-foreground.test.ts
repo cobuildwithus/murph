@@ -897,20 +897,12 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
         effectFingerprint: deliveryEffect.fingerprint,
         effectId: deliveryEffect.effectId,
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_completion_123",
-        providerMessageIds: [],
         providerThreadId: "linq_source_thread",
-        retryable: false,
         target: "linq_source_thread",
         targetKind: "explicit",
       },
@@ -1859,6 +1851,92 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     }
   });
 
+  it("does not disprove a due default wake while an in-flight clinical sync is sending alongside a due device wake", async () => {
+    const now = "2026-04-27T00:00:00.000Z";
+    const parentRoot = await mkdtemp(path.join(tmpdir(), "hosted-sending-clinical-sync-"));
+    const vaultRoot = path.join(parentRoot, "vault");
+    try {
+      await initializeVault({ createdAt: now, vaultRoot });
+      const systemMailbox = await loadHostedSystemMailboxRealImplementation();
+      await updateHostedSystemMailboxState(vaultRoot, () => ({
+        pending: [
+          {
+            attemptCount: 1,
+            itemId: "clinical_sync_sending_1",
+            lastAttemptAt: now,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            mailboxDedupeKey: "clinical-records.sync-requested:run_sending_1:1",
+            mailboxItemId: "clinical_sync_sending_1",
+            mailboxLaneSeq: "1",
+            nextAttemptAt: null,
+            occurredAt: now,
+            postCheckpointRecord: null,
+            requestId: null,
+            routeAction: "run-clinical-records-sync",
+            status: "sending",
+            wake: {
+              eventId: "evt_clinical_sync_sending_1",
+              generation: 1,
+              kind: "clinical-records.sync-requested",
+              occurredAt: now,
+              runId: "run_sending_1",
+              userId: "member_synthetic_phase",
+            },
+          },
+          {
+            attemptCount: 0,
+            itemId: "device_wake_due_2",
+            lastAttemptAt: null,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            mailboxDedupeKey: "device-sync.wake:conn_1",
+            mailboxItemId: "device_wake_due_2",
+            mailboxLaneSeq: "2",
+            nextAttemptAt: null,
+            occurredAt: now,
+            postCheckpointRecord: null,
+            requestId: null,
+            routeAction: "run-device-sync-wake",
+            status: "pending",
+            wake: {
+              connectionId: "conn_1",
+              eventId: "evt_device_wake_due_2",
+              kind: "device-sync.wake",
+              occurredAt: now,
+              provider: "oura",
+              reason: "reconcile_due",
+              userId: "member_synthetic_phase",
+            },
+          },
+        ],
+      }));
+      mocks.resolveHostedSystemMailboxNextWakeCandidate.mockImplementation(
+        systemMailbox.resolveHostedSystemMailboxNextWakeCandidate,
+      );
+      const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
+        assistantInputIds: [],
+        conversationImportedCount: 0,
+        importedCount: 0,
+        now: () => now,
+        vaultRoot,
+        operatorHomeRoot: path.join(parentRoot, "home"),
+        workspace: createDueAssistantWorkspace({
+          nextWakeAt: now,
+          nextWakeReason: "assistant",
+          nextDefaultProcessingWakeAt: now,
+          nextDefaultProcessingWakeReason: "assistant",
+          systemMailboxProgressGeneration: "1",
+        }),
+      }));
+      expect(result.progressed).toBe(false);
+      expect(result.runtimeProjectionCheckpointRequested).not.toBe(true);
+      expect(mocks.runHostedAssistantAutomationLane).not.toHaveBeenCalled();
+    } finally {
+      await rm(parentRoot, { force: true, recursive: true });
+    }
+  });
+
   it("drains approved continuations while independent device work remains eligible", async () => {
     const now = "2026-04-27T00:00:00.000Z";
     vi.useFakeTimers();
@@ -2682,75 +2760,6 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     });
   });
 
-  it("finishes member activation after the first foreground reply", async () => {
-    const sequence: string[] = [];
-    const activationItem = createMemberActivationSignupWelcomeSystemMailboxItem();
-    mocks.prepareHostedSystemMailboxItemForCheckpoint.mockImplementation(
-      async (preparationInput) => {
-        if (
-          preparationInput.allowedRouteActions?.includes("apply-member-activation")
-          && preparationInput.allowedWakeKinds?.includes("member.activated")
-        ) {
-          sequence.push("member-activation");
-          return {
-            item: activationItem,
-            itemId: activationItem.itemId,
-            metrics: {
-              bootstrapResult: null,
-              conversationMetrics: null,
-              mailboxLane: "member-activated" as const,
-              nextWakeAt: null,
-              postCheckpointRecord: null,
-              redactedLogEntries: [],
-            },
-            status: "processed" as const,
-          };
-        }
-        return null;
-      },
-    );
-    mocks.runHostedAssistantAutomationLane.mockImplementationOnce(async () => {
-      sequence.push("provider");
-      return {
-        assistantAutomationCurrentTurnDeliveryIntentIds: [],
-        assistantAutomationProgressed: true,
-        deviceSyncProcessed: 0,
-        deviceSyncSkipped: true,
-        nextWakeAt: null,
-        parserProcessed: 0,
-        postCheckpointRecord: null,
-        progressed: true,
-        redactedLogEntries: [],
-      };
-    });
-
-    const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
-      importedCount: 1,
-    }));
-
-    expect(sequence).toEqual(["provider"]);
-
-    const postCheckpoint = await result.afterCheckpoint?.();
-
-    expect(sequence).toEqual(["provider", "member-activation"]);
-    expect(
-      mocks.prepareHostedSystemMailboxItemForCheckpoint.mock.calls.at(-1)?.[0],
-    ).toEqual(expect.objectContaining({
-      allowedRouteActions: [
-        "apply-member-activation",
-        "apply-member-action",
-      ],
-      allowedWakeKinds: [
-        "member.activated",
-        "member.action.requested",
-      ],
-      shouldYieldBackgroundMaintenance: null,
-    }));
-    expect(postCheckpoint).toEqual(expect.objectContaining({
-      checkpointReason: "system_mailbox_receipt",
-    }));
-  });
-
   it("removes a real queued member activation after the first foreground reply", async () => {
     const now = "2026-04-27T00:00:00.000Z";
     const parentRoot = await mkdtemp(path.join(tmpdir(), "hosted-member-activation-"));
@@ -2998,22 +3007,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     });
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
-        deliveryChannel: "telegram",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
+        ...createSentDeliveryOutcome(),
         effectFingerprint: deliveryEffect.fingerprint,
         effectId: deliveryEffect.effectId,
-        journalMethod: "PUT",
-        journalStatus: "200",
-        providerMessageId: null,
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -3151,22 +3147,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_message_from_reply",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -3214,22 +3197,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_message_from_active_turn",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -3264,22 +3234,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_message_from_reply",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -3325,22 +3282,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_message_from_reply",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -3384,22 +3328,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_message_from_active_turn",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -3814,6 +3745,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     expect(mocks.runHostedAssistantAutomationLane).not.toHaveBeenCalled();
     expect(result).toEqual(expect.objectContaining({
       nextWakeAt: now,
+      preparedSystemMailboxItemId: "system_mailbox_item_member_preferences_11",
       progressed: true,
       redactedStatus: expect.objectContaining({
         hostedMemberPreferencesPrePlanningPageLimit: 10,
@@ -4381,8 +4313,13 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     }
   });
 
-  it("drains delivery effects created by system mailbox notifications after checkpoint", async () => {
+  it.each([false, true])("drains system notification delivery before the next background decision (cron becomes due: %s)", async (cronBecomesDue) => {
     const logRequests: HostedRuntimeLogRequest[] = [];
+    let generated = false;
+    if (cronBecomesDue) mocks.getAssistantCronStatus.mockImplementation(async () => ({
+      dueJobs: generated ? 1 : 0, enabledJobs: 1, runningJobs: 0, totalJobs: 1,
+      nextRunAt: generated ? "2026-04-27T00:00:00.000Z" : "2099-01-01T00:00:00.000Z",
+    }));
     mocks.prepareHostedSystemMailboxItemForCheckpoint.mockResolvedValueOnce({
       item: createSystemMailboxItem(),
       itemId: "system_mailbox_item_notification",
@@ -4394,30 +4331,18 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
       },
       status: "processed",
     });
-    mocks.collectHostedAssistantDeliverySideEffects.mockResolvedValueOnce([
-      createDeliveryEffect(),
-    ]);
+    mocks.collectHostedAssistantDeliverySideEffects.mockImplementationOnce(async () => {
+      generated = true;
+      return [createDeliveryEffect()];
+    });
     mocks.resolveHostedAssistantOutboxNextWakeAt
       .mockResolvedValueOnce("2026-04-27T00:20:00.000Z")
       .mockResolvedValueOnce(null);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
+        ...createSentDeliveryOutcome(),
         deliveryChannel: "linq",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_synthetic",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -4425,6 +4350,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
       logRequests,
     }));
 
+    expect(mocks.runHostedAssistantAutomationLane).not.toHaveBeenCalled();
+    expect(mocks.drainHostedPreparedAssistantDeliveries).not.toHaveBeenCalled();
+    expect(mocks.applyMurphManagedAutomations).not.toHaveBeenCalled();
     expect(result.checkpointReason).toBe("outbox_sending");
     expect(result.nextWakeAt).toBe("2026-04-27T00:20:00.000Z");
     expect(result.redactedStatus).toEqual(expect.objectContaining({
@@ -4513,22 +4441,10 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     );
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
-        deliveryChannel: "telegram",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
+        ...createSentDeliveryOutcome(),
         effectFingerprint: deliveryEffect.fingerprint,
         effectId: deliveryEffect.effectId,
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_synthetic",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -4575,22 +4491,10 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     );
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
-        deliveryChannel: "telegram",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
+        ...createSentDeliveryOutcome(),
         effectFingerprint: deliveryEffect.fingerprint,
         effectId: deliveryEffect.effectId,
-        journalMethod: "PUT",
-        journalStatus: "200",
         providerMessageId: "provider_synthetic",
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 
@@ -4989,22 +4893,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {
     });
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
-        deliveryChannel: "telegram",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
+        ...createSentDeliveryOutcome(),
         effectFingerprint: deferredDeliveryEffect.fingerprint,
         effectId: deferredDeliveryEffect.effectId,
-        journalMethod: "PUT",
-        journalStatus: "200",
-        providerMessageId: null,
-        providerMessageIds: [],
-        providerThreadId: "thread_synthetic",
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
     mocks.drainHostedProviderCleanupAfterCommit.mockResolvedValueOnce({

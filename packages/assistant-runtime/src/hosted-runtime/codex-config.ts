@@ -44,7 +44,6 @@ import {
 } from "./launch-spec.ts";
 import {
   HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV,
-  resolveHostedOperatorModelProvider,
 } from "./codex-runtime-env.ts";
 import {
   HOSTED_CODEX_SHELL_ENVIRONMENT_INHERITANCE,
@@ -226,6 +225,7 @@ export async function prepareHostedCodexRuntimeEnvironment(
   await writeFile(
     codexConfigPath,
     buildHostedCodexConfigToml({
+      codexHome,
       chatGptAuth,
       model: normalizeHostedCodexEnvString(runtimeEnv.HOSTED_ASSISTANT_MODEL),
       exposeSpawnAgentModelOverrides:
@@ -536,6 +536,7 @@ function buildHostedCodexProviderTomlLines(input: {
 }
 
 export function buildHostedCodexConfigToml(input: {
+  codexHome: string;
   chatGptAuth?: boolean;
   exposeSpawnAgentModelOverrides: boolean;
   model: string | null;
@@ -545,21 +546,11 @@ export function buildHostedCodexConfigToml(input: {
   const modelProviderId = input.chatGptAuth
     ? HOSTED_CHATGPT_OPENAI_CODEX_MODEL_PROVIDER_ID
     : input.provider.id;
-  const operatorModelProvider = resolveHostedOperatorModelProvider(modelProviderId);
   const providerConfigLines = [
     ...buildHostedCodexProviderTomlLines(input),
     ...(input.chatGptAuth ? buildHostedCodexProviderTomlLines({
       provider: { ...OPENAI_CODEX_MODEL_PROVIDER_CONFIG, id: HOSTED_OPENAI_CODEX_MODEL_PROVIDER_ID },
     }) : []),
-    ...(operatorModelProvider === modelProviderId ? [] : buildHostedCodexProviderTomlLines({
-      provider: {
-        ...OPENAI_CODEX_MODEL_PROVIDER_CONFIG,
-        id: operatorModelProvider,
-        ...(operatorModelProvider === HOSTED_LOCAL_TEST_CODEX_MODEL_PROVIDER_ID
-          ? { baseUrl: input.provider.baseUrl }
-          : {}),
-      },
-    })),
   ];
 
   return [
@@ -593,7 +584,7 @@ export function buildHostedCodexConfigToml(input: {
     "project_doc_max_bytes = 0",
     "",
     ...providerConfigLines,
-    ...buildMurphHostedPermissionProfileTomlLines(),
+    ...buildMurphHostedPermissionProfileTomlLines(input.codexHome),
     ...buildHostedCodexBehaviorTomlLines(input),
     "[shell_environment_policy]",
     `inherit = ${tomlString(HOSTED_CODEX_SHELL_ENVIRONMENT_INHERITANCE)}`,

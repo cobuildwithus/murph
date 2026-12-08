@@ -121,6 +121,14 @@ runtime consumers omit their unused JSON Schema conversion work.
 
 ## Route Surface
 
+Every HTTP fetch response, including private media, redirects, HEAD, missing
+routes and mapped errors, receives `X-Robots-Tag: noindex, nofollow, noarchive,
+nosnippet, noimageindex` at the outer Worker boundary. WebSocket upgrades pass
+through untouched. There is deliberately no `robots.txt` disallow: a crawler
+must be able to fetch a URL to see its noindex, and a disallowed URL can still
+be listed bare from a link elsewhere. These directives do not replace
+capability checks.
+
 Public routes:
 
 - `GET /`
@@ -175,7 +183,12 @@ target before promotion; both use the same lifecycle implementation. See
 Warm and cold allocations use the same opaque target identity and lifecycle.
 `HOSTED_EXECUTION_STANDBY_TARGET` selects the number of pristine ready slots:
 its default is `2`, and valid values are integers from `0` through `32`. This is
-one global inventory, not a separate target in every region.
+one global inventory, not a separate target in every region. During the
+overnight quiet window (`01:00`–`06:00 America/New_York`), effective ready
+inventory drops to `0` so idle standby slots drain and retire cleanly; normal
+refill resumes at `06:00 America/New_York` on the scheduled coordinator tick,
+while any overnight foreground message falls back directly to the same cold
+allocation lifecycle.
 
 `HOSTED_EXECUTION_STANDBY_MODE` controls inventory only:
 
@@ -213,6 +226,9 @@ Full Codex and CLI validation stays in deployment smoke. Its health receipt rema
 compatible with preceding Workers that still request a per-slot preflight; their
 legacy readiness query is ignored and runs the full smoke. Global eligibility
 imposes no ENAM health requirement.
+The coordinator checks every preparation and reproof's reported image pair against
+its own environment for that slot's release; a mismatch uses the existing drain
+and refill path, even if the slot's older Worker still considers the image ready.
 Periodic health rechecks leave ready slots claimable, including a target of one.
 They observe the existing process directly without the binding lifecycle lock or
 SDK auto-start. The coordinator advances the existing check deadline and applies
@@ -289,6 +305,30 @@ container records identify their application through `$containers.applicationId`
 An absent field is unknown, not `missing`; zero matches do not establish health.
 
 The phone-call start port is one bounded `web-control.worker` callback into `apps/web`; its protocol floor is 45 seconds even when the generic web-control timeout is 30 seconds, so the web-owned 40-second aggregate deadline finishes before the caller gives up. Deploy and prove convergence of this 45-second Cloudflare caller before deploying a web build with the 40-second deadline. The longer caller is backward compatible with older web builds; an old 30-second caller is not compatible with the 40-second web deadline, so Cloudflare cannot be rolled back below 45 seconds while that web build is active. Retell credentials and provider calls remain web-owned and are never forwarded into the runner.
+
+Custom connections use `connections.worker/v1/<id>/<generation>/<catalog>/mcp`.
+The POST-only relay reads member and write-fence authority from ContainerProxy,
+rejects absent or retiring authority, bounds request bodies to 256 KiB, and
+signs the matching Web gateway callback. Caller headers are discarded; only
+response status, body and content type return to the container. Web owns
+credentials, approval and current member/version admission.
+
+The invocation-local `customConnections` port lazily reads the allowlisted
+`POST /api/internal/custom-connections/manifest` once, at the first eligible
+personal ordinary hosted turn, unless the invocation job already carried a
+preloaded `customConnections` manifest from a fresh committed `claim` (ordinary
+unfenced `GET /api/internal/hosted-workspace` omits it); an absent preloaded
+field falls back to the POST, and old-Web 404 means an empty manifest. The
+non-empty manifest joins the assistant contract fingerprint, so catalog, generation
+and connection changes use the existing fresh-thread path; empty manifests preserve
+pre-feature thread identity. Only eligible non-empty manifests add MCP mounts.
+The hosted workspace permission profile denies the resolved Codex home, carving
+host-owned config out of writable temp roots. Empty MCP maps cannot clear ambient
+Codex configuration. Unknown manifest fields are stripped for Web/runtime deploy
+skew; all known-field bounds remain enforced. Public fetch rejects internal hosts on its
+initial URL and every redirect hop. Deploy compatible Web routes first, then
+Worker/runtime; keep the feature allowlist disabled until both converge.
+
 `murph.plan_usage` uses one allowlisted signed `web-control.worker` callback.
 Cloudflare transports and validates the strict result but owns no billing or
 usage truth and has no billing mutation authority. The current runner opts into
@@ -334,7 +374,7 @@ Root `pnpm dev` starts the same local Cloudflare container path and uses the ima
 ## Storage Contract
 
 - The live v2 workspace snapshot is one encrypted zstd-compressed tar object under `users/<namespace>/workspace-snapshots/<snapshotId>.snapshot.enc`. The container uploads that object directly to the canonical ENAM R2 bucket through a short-lived presigned `PUT` URL minted by the Worker, and restores through a presigned `GET`; Worker routes carry JSON session/presign/complete metadata only and never receive the snapshot body. This v2 format is a greenfield zstd hard cut: gzip v2 refs are not produced or restored.
-- V2 snapshot creation validates the planned durable-root entries, then streams `tar -> zstd -> AES-GCM` into the encrypted object. Creation uses zstd level 9 with two compression workers and a bounded 128 MiB long-distance window (`--long=27`), allowing repeated cache/ledger bytes farther apart than the default 4 MiB history to share compressed references. The existing idle checkpoint pays the compression cost; restored contents and snapshot selection are unchanged. The window stays within the existing zstd decoder default, so both older short-window and new long-window snapshots remain readable without a ref migration or decoder flag change. Compression and decompression use more memory; independent compressed media may not shrink. See the synthetic comparison in `scripts/benchmark-workspace-restore.md` before making latency claims. Restore treats v2 snapshots as first-party authenticated artifacts: it verifies the encrypted object size/hash, AES-GCM tag, and plaintext compressed archive hash, extracts once into a temporary root, then swaps that root into place. Restore does not re-list tar members; a valid encrypted snapshot is trusted as output from the snapshot writer.
+- V2 snapshot creation validates the planned durable-root entries, then streams `tar -> zstd -> AES-GCM` into the encrypted object. Creation uses zstd level 3 with two compression workers and a bounded 128 MiB long-distance window (`--long=27`), allowing repeated cache/ledger bytes farther apart than the default 4 MiB history to share compressed references without level-9 checkpoint CPU cost, and automatically switches back to level 9 once unpacked bytes reach half the encrypted size cap so near-limit workspaces stay checkpointable. The existing idle checkpoint pays the compression cost; restored contents and snapshot selection are unchanged. The window stays within the existing zstd decoder default, so both older short-window and new long-window snapshots remain readable without a ref migration or decoder flag change. Compression and decompression use more memory; independent compressed media may not shrink. See the synthetic comparison in `scripts/benchmark-workspace-restore.md` before making latency claims. Restore treats v2 snapshots as first-party authenticated artifacts: it verifies the encrypted object size/hash, AES-GCM tag, and plaintext compressed archive hash, extracts once into a temporary root, then swaps that root into place. Restore does not re-list tar members; a valid encrypted snapshot is trusted as output from the snapshot writer.
 - Ordinary inbound hosted video bytes are not portable workspace state. Snapshot planning excludes normalized video paths derived from validated canonical inbox captures even while accepted input still protects the local file; invalid capture metadata fails planning closed. Unprotected videos are immediately eligible for the existing atomic inbox-retention cleanup, while explicit canonical event raw references remain the durable-save exception.
 - Live workspace restore and checkpoint construction accept v2 refs or null bootstrap state. Legacy ref decoders and object cleanup remain for retained orphan metadata; canonical write receipt artifact recovery remains supported.
 - Managed snapshot completion returns HTTP 409 when its upload, owner, or byte identity does not match the admitted receipt. Rejection happens before multipart completion, object reads, or checkpoint publication; resource transport and storage failures remain errors rather than conflicts.
@@ -347,8 +387,8 @@ Root `pnpm dev` starts the same local Cloudflare container path and uses the ima
 - Hosted R2 uses one canonical production bucket in ENAM and one isolated preview bucket for all runtime reads, writes, presigns, lifecycle rules, restores, and account deletion. Deploy preflight requires both buckets to be ENAM Standard. The retired OC region has no Worker binding or runtime role.
 - Runtime domain-root material comes from a signed web callback as ingress/runtime
   envelopes only. Cloudflare verifies the GCP KMS authority signature and unwraps
-  only its configured P-256 automation recipient; it does not receive GCP KMS
-  decrypt credentials.
+  the automation wrap with the matching ML-KEM-768 private key.
+  GCP KMS decrypt credentials stay on Web.
 
 ## Worker Contract
 
@@ -373,12 +413,10 @@ Required worker secrets:
 
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK`
 - `HOSTED_DATABASE_ALERT_LINQ_CHAT_ID`
-- `HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID`
 - `HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN`
 - `HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN_ID`
 - `HOSTED_LOG_FINGERPRINT_SECRET`
 - `HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET`
-- `HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET`
 - `HOSTED_R2_PRESIGN_ACCESS_KEY_ID`
 - `HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY`
 - `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK`
@@ -635,8 +673,8 @@ resolved, neither operation posts; if only the secondary is unavailable, the
 healthy primary can still post. If the primary identity is known but its chat
 or line health is unsafe or indeterminate, a healthy distinct secondary can
 still post. A duplicate resolved recipient allows the primary operation only
-and leaves the alert pending. Distinct healthy recipients are sent through
-Linq's no-`from` auto-selection endpoint so a newly flagged line can fail over.
+and leaves the alert pending. Each healthy destination is sent into its
+configured chat, so the page leaves from the line preflight checked.
 Unhealthy or indeterminate delivery health suppresses that destination's POST
 and leaves the alert pending for the next paced attempt. This path does not
 share state or fallback behavior with the Resend-only hosted reply-latency
@@ -686,7 +724,7 @@ Optional execution vars and secrets:
 
 - `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID` for callback key rotation metadata on the required signed hosted-web path
 - `HOSTED_EXECUTION_ALLOWED_RUNNER_SECRET_KEYS` and `HOSTED_EXECUTION_RUNNER_ENV_PROFILES` for execution-time secret forwarding
-- `HOSTED_ASSISTANT_PROVIDER=openai` for Codex hosted assistant execution through the Worker egress intercept. The standard deploy preflight requires Worker-owned `OPENAI_API_KEY` plus `HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET`; hosted Codex receives only an SDK placeholder, never the real OpenAI key. The existing signing secret remains required for Live resource references; provider credential minting is removed. Host Codex bridge/proxy env is not accepted
+- `HOSTED_ASSISTANT_PROVIDER=openai` for Codex hosted assistant execution through the Worker egress intercept. The standard deploy preflight requires Worker-owned `OPENAI_API_KEY`; hosted Codex receives only an SDK placeholder, never the real OpenAI key. Host Codex bridge/proxy env is not accepted
 - `HOSTED_R2_PRESIGN_ENDPOINT` can override the default account-scoped R2 S3 endpoint for direct snapshot URL generation. Production deploys must leave it as the account-scoped R2 HTTPS origin. Hosted-local dev, worker-only, and E2E profiles start a MinIO sidecar and inject local S3-compatible endpoints behind the local-only `HOSTED_R2_PRESIGN_ALLOW_LOCAL_ENDPOINT=1` guard; those local endpoint flags are not deploy vars.
 - `HOSTED_AI_USAGE_REPORTING_SECRET` is an optional Worker-owned platform
   secret. It must not be forwarded into the hosted runtime env; usage
@@ -740,10 +778,10 @@ with a bare `cf deploy`.
 
 `cf migrate apps/cloudflare/wrangler.jsonc --dry-run --no-install` provides a
 non-writing migration preview. With the reviewed beta, its Wrangler-bundler path
-requires Wrangler 4.100.0 or newer for `wrangler/experimental-config`; Murph
-currently pins 4.93.0. A full migration must update that dependency and lockfile,
-prove generated-config and binding parity, then validate the hosted-local and
-private Murph Cloud deployment flows. Cloudflare supports Wrangler delegation
+requires Wrangler 4.100.0 or newer for `wrangler/experimental-config`. The
+workspace pin satisfies that requirement. A full migration must prove generated
+config and binding parity, then validate the hosted-local and private Murph
+Cloud deployment flows. Cloudflare supports Wrangler delegation
 for existing esbuild builds during the beta. This CLI preference does not claim
 that those workflows have already migrated.
 
@@ -994,6 +1032,21 @@ aggregates for 24 hours for known socket/DNS/connection/timeout codes versus
 unavailable; do not induce production failures or replay. Retain the field only
 while it has diagnostic value under that policy.
 
+### Internal OIDC rejections
+
+A Worker route that rejects Web's Vercel OIDC credential logs
+`reason = vercel-oidc-verification-failed` with `verificationFailure`: jose's
+stable error code, plus the failed claim for claim checks (for example
+`ERR_JWT_EXPIRED:exp`), or `missing_token`. A signed token that failed a claim
+check also logs `issuedSecondsAgo`, which separates a stale credential from
+clock skew. The token, its claims and the error message are never logged. The
+401 response is unchanged.
+
+`ERR_JWKS_TIMEOUT` means the Worker could not download Vercel's signing keys in
+time. Each Worker instance keeps the keys it downloaded for 24 hours, and
+fetches again early only when a token names a key it does not have, so only a
+fresh instance's first download can hit this.
+
 ### Web-control preflight rejections
 
 Ordinary runtime callers select a branded route descriptor from the same
@@ -1041,25 +1094,7 @@ murph-prod-psql-ro -f apps/cloudflare/scripts/cold-start-latency-report.sql
 ```
 
 Pass `-v window_hours=6` (or another integer) before `-f` to change the UTC
-window. Its prewarm cohorts describe historical hints from older deployments;
-current Web no longer produces them. The first result groups uniquely matched Web-direct Linq runtime
-attempts by a chronology-safe typing observation or an exact attempt-id-matched
-message-routing shell-prewarm observation consumed by their container readiness
-call. It shows causal-hint lead time plus
-accepted-to-runner, provider, and reply percentiles, all from the same ingress
-trace and same reply runtime attempt. Instant-start, unknown-source, ambiguous,
-backlog, and reply-handoff rows are omitted rather than inferred. A
-`no_observed_prewarm` row is a comparison cohort, not proof that no hint was
-sent, because stop, destroy, or Durable Object eviction may clear optional
-in-memory diagnostics. `prewarm_typing_start_issued_warm` and
-`prewarm_message_routing_start_issued_warm` mean the platform start call
-completed without a newly observed lifecycle start;
-their corresponding `*_cold_start_observed` cohorts mean the same container
-lifecycle did observe a cold start. Neither means health readiness completed.
-Historical observations recorded one terminal operation outcome; later hints
-could increase only its bounded coalesced-hint count before readiness consumed
-it. Current runtime preparation no longer forwards hint observations; stored
-fields remain readable by the latency schema and report.
+window.
 
 For warm direct wakes, generic orchestration leaves can describe a competing
 Temporal request. Use the direct response durations and correlate the Worker
@@ -1079,44 +1114,21 @@ Pool acquisition overlaps query/transaction timing; these numbers are not additi
 These records contain no request body, URL, member ID or credential. Provider
 egress logs already split authority validation from upstream provider duration.
 
-The remaining report deduplicates causal rows by runtime attempt and keeps direct
-cold starts separate from Temporal recovery. A direct sample must be the only
-row in its runtime attempt whose Web direct-ensure orchestration id exactly
-matches the id attached only after that request acquires the fresh runtime
-fence. Active or warm wakes never receive launch identity. Ambiguous races,
-mismatches, backlog rows, and missing ids are omitted. Temporal-owned launches
-retain an explicit false direct-launch marker even if a later direct wake is
-merged into them. Exact direct samples
-begin only after the compatible Web and Cloudflare builds are deployed;
-historical rows are intentionally not inferred from timestamp proximity. The
-first table reports accepted-to-runner-job time only for those causal direct
-cold starts. The second reports Temporal-activity-to-runner-job time by exact
-recovery versus Temporal-only attempt; current Temporal-owned launches remain
-Temporal-only when a direct wake overlaps, while pre-deploy rows with legacy
-direct markers are labeled `legacy_unclassified` instead of being guessed.
-Current rows without either the launch-owned direct id or the explicit
-Temporal-owner marker are omitted: an activity can start before runner
-acceptance yet reach the runtime later as an active wake, so timestamp order is
-not launch evidence.
-The final cohort is resolved before attempt-level deduplication, so mailbox-local
-marker differences cannot discard a coherent multi-item invocation. Temporal
-activities that begin after runner acceptance are active wakes, not startup
-candidates, and are removed before ambiguity is assessed. Conflicting
-launch-owner evidence also fails closed. Warm direct
-wakes are omitted because they create no new runner job. The final table first
-splits an exact matched message-routing hint across Web request/auth,
-prewarm-specific Durable Object activation, consent admission, container-hint
-registration, and effective lead time. It then splits the same causal direct
-samples across Worker dispatch, runtime admission
-constructor initialization, consent locking, the existing health-data admission
-callback, runner-state operations, the parallel container-readiness and
-invocation-preparation branches, invocation launch, and runner-job acceptance.
-The three activation-only slices require route-through-first-ensure chronology
-and require the instance's first-ensure timestamp to equal the current RPC-entry
-timestamp; a warm instance therefore remains eligible only for the existing
-route-to-RPC aggregate. Other per-phase chronology guards omit unavailable or
-reversed cross-runtime clock samples. The report returns no member, mailbox,
-trace, or attempt identifiers.
+The report deduplicates causal rows by runtime attempt and returns
+Temporal-activity-to-runner-job time by exact recovery versus Temporal-only
+attempt. Current Temporal-owned launches remain Temporal-only when a direct wake
+overlaps, while pre-deploy rows with legacy direct markers are labeled
+`legacy_unclassified` instead of being guessed. Rows without either the
+launch-owned direct id or the explicit Temporal-owner marker are omitted: an
+activity can start before runner acceptance yet reach the runtime later as an
+active wake, so timestamp order is not launch evidence. The cohort is resolved
+before attempt-level deduplication, so mailbox-local marker differences cannot
+discard a coherent multi-item invocation. Temporal activities that begin after
+runner acceptance are active wakes, not startup candidates, and are removed
+before ambiguity is assessed. Conflicting launch-owner evidence also fails
+closed. The report returns no member, mailbox, trace, or attempt identifiers.
+Direct cold starts are itemised by the Worker step leaves described in
+[`hosted-runtime-protocol.md`](../../agent-docs/references/hosted-runtime-protocol.md).
 
 Admission is read once before each fresh or replacement runtime session. Active
 wakes reuse the existing write fence and make no health-data admission callback.
@@ -1155,6 +1167,14 @@ or wait for a later `onStop` hook after that promise resolves. A native
 already-stopped target without another status read or destruction request.
 The immutable slot still enters retirement before cleanup and is scrubbed only
 after stop proof; ambiguous or failed cleanup keeps the existing target pinned.
+
+The SDK can deliver `onStop` after native destruction has cleared the current
+generation. Keep the destroy request for that diagnostic callback only, clearing
+it when consumed or a new start is observed. Exit 137 from `activity-expired` or
+`invoke-completed` cleanup with no active invocation logs at info; other nonzero
+stops remain warnings. Idle cleanup verifies drained child health and canonical
+ownership before `destroy()` sends SIGKILL; it does not rely on SIGTERM to save
+work after the invocation has returned.
 
 The native Cloudflare container is a warm per-user shell. Startup readiness is
 allowed up to 15 wall-clock seconds, including lifecycle-lock queue time. Once
@@ -1290,34 +1310,26 @@ See [DEPLOY.md](./DEPLOY.md) for the exact GitHub environment surface, lifecycle
 
 The runner base image owns the native Codex build. Its Dockerfile pins the upstream
 release archive, Rust builder, and matching npm helper package, applies
-`patches/codex-public-live.patch`, and replaces only the CLI. The bundled Code Mode
-host, shell resources, and sandbox helper remain from the same release. The image
-records the upstream revision and patch SHA-256 in `murph-source-revision`.
+`patches/codex-websocket-ack.patch` and
+`patches/codex-prompt-cache-retention.patch`, and replaces only the CLI. The bundled
+Code Mode host, shell resources, and sandbox helper remain from the same release. The image
+records the upstream revision and combined patch SHA-256 in `murph-source-revision`.
 Cargo concurrency is capped at two jobs so a high CPU count does not expand the
 native build's memory demand; the upstream release optimization profile is kept.
 
-For developer verification, the patch also exposes the opt-in App Server
-`--ignore-user-config` switch. It skips personal behavioral configuration and
-global user instructions while retaining the auth home, credential-store/keyring
-backend selection, login/workspace restrictions and ChatGPT auth endpoint at their
-normal layer precedence. It does not restore personal proxy preferences or other
-feature switches, or disable managed requirements, project instructions or exec rules. The default startup path is unchanged;
-canonical local journey launchers explicitly select this option. CLI overrides
-still supply the hosted behavior and local installation read roots.
+The WebSocket customization bounds the first WebSocket response frame to
+15 seconds while preserving the normal stream idle timeout after acknowledgement.
+This recovers silently dropped warm sockets without interrupting valid slow
+reasoning or compaction. The separate cache patch opts conversation reply turns
+into twelve-hour retention and preserves lifetime usage; other turns and
+compaction keep provider defaults. Config loading uses upstream defaults.
+Isolated provider fixtures prove hosted behavior; local subscription journeys
+reuse personal configuration and are developer evidence, not isolated proof.
 
-Public Live transcript fragments use Codex's native normalized event stream and
-bounded transcript collection. Handoffs without separate task text use upstream
-transcript fallback and delegation formatting, including escaped, bounded input
-and transcript fields. Raw transcript/delegation notifications are not duplicated
-onto App Server; browser captions still arrive through the provider data channel.
-Outgoing results reuse the native context-message builders and UTF-8 chunking;
-only the final serialization maps those frames to public Live append events.
+Browser live voice and its native wire adapter are retired; the Worker denies
+public Live creation and attachment. Historical usage remains readable.
 
-Public WebRTC sessions restrict browser commands to mute, unmute, and close.
-Instructions and delegated results stay on the native trusted connection; the
-browser receives only call state, transcripts, usage, and bounded protocol notices.
-
-`runner:docker:base` fingerprints both the complete Dockerfile and patch. Native
+`runner:docker:base` fingerprints the complete Dockerfile and both patches. Native
 helpers come directly from the matching checksum-pinned npm platform archive;
 neither helper extraction nor Rust compilation depends on the runtime Node image.
 A Node-only refresh changes the final image fingerprint while leaving native
@@ -1325,8 +1337,9 @@ compilation inputs unchanged.
 
 The protected-main base-image publisher exports intermediate BuildKit layers to
 `ghcr.io/cobuildwithus/murph-cloudflare-runner-base:buildcache-main` in `mode=max`.
-Only that publisher writes the cache; local builds, PR checks, and the private
-protected deploy build import it read-only. Published image reuse still requires
+The protected publisher and explicitly authorized local prebuilds write the
+cache; ordinary local builds, PR checks, and the private protected deploy build
+import it read-only. Published image reuse still requires
 the complete source fingerprint. A cache miss compiles the exact pinned source
 and runs all existing image checks. The compiler output layer retains only the
 installed binaries, not Cargo targets and downloads. The publisher is serialized
@@ -1337,37 +1350,89 @@ Node pins and requires the Cargo vertex to report `CACHED`, recording elapsed ti
 without rebuilding or exporting a second image. Native package updates must update
 the archive checksum alongside the version.
 
+### Prebuild the native image locally
+
+With explicit operator authorization, use the existing publisher before merging
+native-image changes or starting dependent CI. It uploads both the Linux/AMD64
+image and its intermediate compiler cache to GHCR:
+
+```sh
+pnpm install --frozen-lockfile
+CODEX_CARGO_JOBS=2 pnpm --dir apps/cloudflare runner:docker:base -- --push
+pnpm --dir apps/cloudflare runner:docker:base -- --wait-published
+```
+
+Docker must already be signed in to GHCR with package write access. GitHub's
+[Container registry guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+documents authentication with a classic personal access token carrying
+`write:packages`; a working `gh` repository login alone does not establish
+registry write access. Keep credentials in the Docker credential manager.
+
+Use a Buildx builder supporting registry cache export. Docker's default driver
+supports it with the containerd image store; otherwise create a dedicated
+builder without changing the globally selected builder:
+
+```sh
+docker buildx create --name murph-native-publisher --driver docker-container
+BUILDX_BUILDER=murph-native-publisher CODEX_CARGO_JOBS=2 \
+  pnpm --dir apps/cloudflare runner:docker:base -- --push
+```
+
+Reuse that named builder on later runs. The publisher writes the shared version
+tag, exact source-fingerprint tag, and `buildcache-main`; publish only the
+intended reviewed source and coordinate with an active publisher. Complete the
+upload before starting CI: an already-running build does not adopt a cache
+published partway through its solve. Keep the two-job setting aligned with CI;
+changing this build argument invalidates the compiler layer's cache key.
+
+Apple Silicon builds the required AMD64 image through emulation, so local
+compilation is not necessarily faster. The benefit is preparing the artifact
+before CI needs it. The native sandbox proof still requires a native AMD64
+host. CI continues source-fingerprint checks, forced source builds with imported
+BuildKit cache, smoke tests, and the protected production deployment.
+
+### Updating the native patch
+
 To update the patch, regenerate it against the exact pinned release, retain its
 focused upstream tests and generated protocol schemas, and run
 `pnpm --dir apps/cloudflare verify:codex-upstream-source`. Keep the release's
 matching npm helpers and sandbox checksum aligned when changing the version.
 Focused upstream Rust tests also need that release's Code Mode helper: a partial
-Cargo build may omit it and fail during startup prewarm before voice is exercised.
+Cargo build may omit it and fail during startup prewarm before a turn is exercised.
 Supply the matching package's `bin/codex-code-mode-host` through the test harness's
 `CARGO_BIN_EXE_codex-code-mode-host` environment variable when it is not built locally.
-The runner permission workflow extracts the actual image's CLI and checks native
-voice input ownership, successive tool-backed turns, provider closure, provider-route
-inventory, and sandbox confinement. Local hosted development uses this same
+The runner permission workflow extracts the actual image's CLI and checks websocket fallback, provider-route inventory, and sandbox confinement. Local hosted development uses this same
 image recipe; no manual binary installation or separate release service is needed.
 
 ### Astra model catalog
 
-The native runner image has a default GPT-6.1 Sol, GPT-6 Sol/Luna, and GPT-5.6 Luna catalog and an expanded
-`.astra` catalog with `gpt-6-astra` and OpenAI Flex support. The runtime chooses
-the latter only from Web's explicit Max/OpenAI workspace authorization. Missing
-authority, Edge, and group runtimes retain the default catalog and its
-existing delegation choices. The
-pinned Codex 0.166.0 release supplies every entry natively; the image validates
-its bundled catalog without a separate launch supplement. Murph supplies its own base
-instructions for each turn.
-The Astra context window remains at most 272,000 tokens, verified while building the
-image. This bound lets allowance accounting price cumulative Codex turn and
-subagent usage without mistaking multiple requests for one long-context request.
-Changing this bound requires request-level long-context metering first. Astra
-selection remains owned by the Web Max-plan eligibility check.
+The default runner catalog includes Terra, Sol and the supported Luna models.
+Web selects the expanded `.astra` catalog for an eligible managed OpenAI
+workspace. Codex 0.173.0 bundles the product models. The runner keeps the
+pinned 6.2 launch entries to preserve hosted attachment support, including
+audio on Sol. Both catalogs use mixed Code Mode. Scheduled Flex work uses
+a separate catalog. The image validates all three at build time.
+Hosted Sol and Astra keep their 272,000-token context limit for turn-level
+usage accounting.
 
 ## Workspace restore benchmark
 
 See [the restore benchmark](scripts/benchmark-workspace-restore.md) for a
 synthetic 50 MiB encrypted snapshot, real local HTTP transport, production
 restore timings, content verification, and a fixed-resource Linux command.
+
+## Focused runner verification
+
+`pnpm --dir apps/cloudflare typecheck` generates the Web-owned Prisma client
+before checking the shared test support. Set `MURPH_PRISMA_SKIP_ENV_FILES=1`
+for synthetic proof that must not read local dotenv files.
+
+Use `pnpm --dir apps/cloudflare runner:bundle --offline` when the existing pnpm
+store contains the complete pinned dependency graph. Missing cache entries fail
+without registry access; the frozen install and patch checks remain mandatory.
+The old `--skip-bundle-only-dependencies` option is rejected before assembly
+because a runnable bundle requires the CLI it would omit.
+
+Run artifact-producing Cloudflare tests and `pnpm verify:cli` sequentially in
+a single checkout. Separate checkouts can run independently; both commands
+consume generated workspace distributions.

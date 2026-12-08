@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { GameHistoryView, GameView } from "../src/lib/game/contract";
 import { decidePost, GameRuleError, type RuleEntry, type RuleState } from "../src/lib/game/rules";
 import { buildGameView } from "../src/lib/game/views";
+import { getHostedDomainRootUnwrapCache } from "../src/lib/hosted-crypto/domain-root-unwrap-cache";
 import { hostedOnboardingError, withRetryableServerFailures } from "../src/lib/hosted-onboarding/errors";
 import { isRecord } from "../src/lib/primitives";
 import { buildCurrentHostedConsentDocumentVersions } from "../src/lib/legal/consent";
@@ -23,7 +24,8 @@ const mocks = vi.hoisted(() => ({
   devSettleNow: vi.fn(),
   devStartNow: vi.fn(),
   getPrisma: vi.fn(),
-  canEnterGame: vi.fn(),
+  reviewMember: vi.fn(),
+  refreshReviewGame: vi.fn(),
   control: null as null | { gameImageDelivery: ReturnType<typeof vi.fn>; putGameImage?: (input: { bytes: Uint8Array; contentType: "image/jpeg" | "image/heic"; mediaId: string; userId: string }) => Promise<void> },
   mediaKeyPrefixFor: vi.fn(),
   readGameReplyAudio: vi.fn(),
@@ -31,6 +33,7 @@ const mocks = vi.hoisted(() => ({
   readHistory: vi.fn(),
   readHome: vi.fn(),
   readInvitePreview: vi.fn(),
+  readGameInviteForMember: vi.fn(),
   requireHostedMemberAuthFromBearerToken: vi.fn(),
   runGameCommand: vi.fn(),
 }));
@@ -42,15 +45,18 @@ vi.mock("@/src/lib/game/service", () => ({
   devAdvanceDays: mocks.devAdvanceDays,
   devSettleNow: mocks.devSettleNow,
   devStartNow: mocks.devStartNow,
-  canEnterGame: mocks.canEnterGame,
   mediaKeyPrefixFor: mocks.mediaKeyPrefixFor,
   readGameReplyAudio: mocks.readGameReplyAudio,
   readGame: mocks.readGame,
   readHistory: mocks.readHistory,
   readHome: mocks.readHome,
   readInvitePreview: mocks.readInvitePreview,
+  readGameInviteForMember: mocks.readGameInviteForMember,
   runGameCommand: mocks.runGameCommand,
 }));
+
+vi.mock("@/src/lib/better-auth/review-account", () => ({ isHostedAuthReviewMember: mocks.reviewMember }));
+vi.mock("@/src/lib/hosted-ops/app-review-game", () => ({ refreshAppReviewGameForHome: mocks.refreshReviewGame }));
 
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({
   requireHostedMemberAuthFromBearerToken: mocks.requireHostedMemberAuthFromBearerToken,
@@ -63,6 +69,7 @@ vi.mock("@/src/lib/hosted-execution/control", () => ({
 }));
 
 type Routes = {
+  myInvite: typeof import("../app/api/game/v1/me/invite/route");
   replies: typeof import("../app/api/game/v1/games/[id]/entries/[entryId]/replies/route");
   reply: typeof import("../app/api/game/v1/games/[id]/replies/[replyId]/route");
   replyAudio: typeof import("../app/api/game/v1/games/[id]/replies/[replyId]/audio/route");
@@ -127,6 +134,7 @@ let signedInAs = LEO;
 describe("weekly game routes", () => {
   beforeAll(async () => {
     routes = {
+      myInvite: await import("../app/api/game/v1/me/invite/route"),
       replies: await import("../app/api/game/v1/games/[id]/entries/[entryId]/replies/route"),
       reply: await import("../app/api/game/v1/games/[id]/replies/[replyId]/route"),
       replyAudio: await import("../app/api/game/v1/games/[id]/replies/[replyId]/audio/route"),
@@ -167,7 +175,9 @@ describe("weekly game routes", () => {
     mocks.getPrisma.mockReturnValue({});
     mocks.requireHostedMemberAuthFromBearerToken.mockImplementation(async () => ({ member: { id: signedInAs }, kind: "better-auth", sessionId: "synthetic-session", credential: "synthetic-token",
       proof: { credentialDigest: Buffer.alloc(32), expiresAt: new Date("2030-01-01"), row: { model: "session", id: "synthetic-session", memberId: signedInAs } } }));
-    mocks.canEnterGame.mockResolvedValue(true);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
+    mocks.reviewMember.mockResolvedValue(false);
+    mocks.refreshReviewGame.mockResolvedValue(false);
     mocks.mediaKeyPrefixFor.mockImplementation((memberId: string) => `game/${memberId}/`);
     mocks.readGameReplyAudio.mockResolvedValue(new Uint8Array([1, 2, 3]));
     mocks.readGame.mockResolvedValue(VIEW);
@@ -374,8 +384,8 @@ describe("weekly game routes", () => {
   });
 
   describe("flag", () => {
-    it("hides every signed-in route as 404 when the game is off for the member", async () => {
-      mocks.canEnterGame.mockResolvedValue(false);
+    it("hides every signed-in route as 404 when the global switch is off", async () => {
+      vi.stubEnv("MURPH_GAME_ENABLED", "false");
 
       const responses = await Promise.all([
         routes.home.GET(new Request(`${BASE}/home`)),
@@ -385,51 +395,71 @@ describe("weekly game routes", () => {
         routes.upload.POST(uploadRequest()),
         routes.media.GET(new Request(`${BASE}/media/x`), params({ key: ["x"] })),
         routes.startNow.POST(new Request(`${BASE}/dev/games/${GAME_ID}/start-now`, { method: "POST" }), params({ id: GAME_ID })),
+        routes.myInvite.GET(new Request(`${BASE}/me/invite`)),
       ]);
 
       for (const response of responses) {
         expect(response.status).toBe(404);
         expect((await response.json()).error.code).toBe("GAME_DISABLED");
       }
-      expect(mocks.canEnterGame).toHaveBeenCalledWith(LEO, null);
+      expect(mocks.readGameInviteForMember).not.toHaveBeenCalled();
       expect(mocks.readHome).not.toHaveBeenCalled();
       expect(mocks.readHistory).not.toHaveBeenCalled();
       expect(mocks.runGameCommand).not.toHaveBeenCalled();
       expect(mocks.devStartNow).not.toHaveBeenCalled();
     });
 
-    it("lets an invite route vouch with its own token", async () => {
-      mocks.canEnterGame.mockImplementation(async (_memberId: string, token: string | null) => token === "tok_open");
-      const accepted = await routes.accept.POST(writeRequest("POST", "/invites/tok_open/accept", { termsVersion: 1, timeZone: "UTC" }), params({ token: "tok_open" }));
-      expect(accepted.status).toBe(200);
-      expect(mocks.canEnterGame).toHaveBeenLastCalledWith(LEO, "tok_open");
-      const negotiated = await routes.negotiate.POST(writeRequest("POST", "/invites/tok_open/negotiate", { termsVersion: 1 }), params({ token: "tok_open" }));
-      expect(negotiated.status).toBe(200);
-      expect(mocks.canEnterGame).toHaveBeenLastCalledWith(LEO, "tok_open");
-      const other = await routes.accept.POST(writeRequest("POST", "/invites/tok_other/accept", { termsVersion: 1, timeZone: "UTC" }), params({ token: "tok_other" }));
-      expect(other.status).toBe(404);
-      expect((await other.json()).error.code).toBe("GAME_DISABLED");
-      expect(mocks.runGameCommand).toHaveBeenCalledTimes(2);
-      // Before accepting, the invite's own token also lets its holder report it or block who sent it.
-      const reported = await routes.inviteReports.POST(writeRequest("POST", "/invites/tok_open/reports", { reportId: "report_1", reason: "money", about: "terms" }), params({ token: "tok_open" }));
-      expect(reported.status).toBe(200);
-      expect(mocks.canEnterGame).toHaveBeenLastCalledWith(LEO, "tok_open");
-      const blocked = await routes.inviteBlock.PUT(writeRequest("PUT", "/invites/tok_open/block"), params({ token: "tok_open" }));
-      expect(blocked.status).toBe(200);
-      expect(mocks.canEnterGame).toHaveBeenLastCalledWith(LEO, "tok_open");
-    });
-
-    it("reads the invite an app is holding from its header on any other route", async () => {
-      mocks.canEnterGame.mockImplementation(async (_memberId: string, token: string | null) => token === "tok_open");
-      mocks.readHome.mockResolvedValue({ canStartGames: false, games: [], me: { memberId: LEO }, wallet: { held: [], owed: [], redeemed: [] } });
+    it("ignores the held-invite header sent by installed apps", async () => {
+      mocks.readHome.mockResolvedValue({ canStartGames: true, games: [], me: { memberId: LEO }, wallet: { held: [], owed: [], redeemed: [] } });
       const held = await routes.home.GET(new Request(`${BASE}/home`, { headers: { authorization: "Bearer token", "x-murph-game-invite": "tok_open" } }));
       expect(held.status).toBe(200);
-      expect(await held.json()).toMatchObject({ ok: true, canStartGames: false });
-      expect(mocks.canEnterGame).toHaveBeenLastCalledWith(LEO, "tok_open");
-      const bare = await routes.home.GET(new Request(`${BASE}/home`));
-      expect(bare.status).toBe(404);
-      expect(mocks.canEnterGame).toHaveBeenLastCalledWith(LEO, null);
-      expect(mocks.readHome).toHaveBeenCalledTimes(1);
+      expect(await held.json()).toMatchObject({ ok: true, canStartGames: true });
+      expect((await routes.home.GET(new Request(`${BASE}/home`))).status).toBe(200);
+      vi.stubEnv("MURPH_GAME_ENABLED", "false");
+      expect((await routes.home.GET(new Request(`${BASE}/home`, { headers: { "x-murph-game-invite": "tok_open" } }))).status).toBe(404);
+      expect(mocks.readHome).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("App Review Home refresh", () => {
+    const initial = { canStartGames: true, games: [], me: { memberId: LEO }, wallet: { held: [], owed: [], redeemed: [] } };
+    it("advertises the feed and all recording capabilities on Home", async () => {
+      mocks.readHome.mockResolvedValue(initial);
+      const read = async () => (await routes.home.GET(new Request(`${BASE}/home`))).json();
+      expect(await read()).toMatchObject({ flags: { health_feed: true }, record: { timed: true, route: true, named: true } });
+    });
+    it("reads Home inside the request's root unwrap cache", async () => {
+      mocks.readHome.mockImplementationOnce(() => {
+        expect(getHostedDomainRootUnwrapCache()).toBeDefined();
+        return initial;
+      });
+      expect((await routes.home.GET(new Request(`${BASE}/home`))).status).toBe(200);
+      expect(mocks.readHome).toHaveBeenCalledOnce();
+    });
+
+    it("starts the ordinary Home read in parallel with review-member detection and never refreshes it", async () => {
+      let finish!: (value: boolean) => void;
+      mocks.reviewMember.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+      mocks.readHome.mockResolvedValue(initial);
+      const response = routes.home.GET(new Request(`${BASE}/home`));
+      await vi.waitFor(() => expect(mocks.readHome).toHaveBeenCalledOnce());
+      expect(mocks.reviewMember).toHaveBeenCalledOnce();
+      finish(false);
+      expect((await response).status).toBe(200);
+      expect(mocks.refreshReviewGame).not.toHaveBeenCalled();
+      expect(mocks.readHome).toHaveBeenCalledOnce();
+    });
+
+    it.each([false, true])("reads Home again only when the review refresh requests it (%s)", async (refreshed) => {
+      mocks.reviewMember.mockResolvedValue(true);
+      mocks.refreshReviewGame.mockResolvedValue(refreshed);
+      mocks.readHome.mockResolvedValueOnce(initial).mockResolvedValue({ ...initial, games: [VIEW] });
+      const response = await routes.home.GET(new Request(`${BASE}/home?timeZone=Pacific/Honolulu`, { headers: { "x-murph-game-multiplayer": "1" } }));
+      expect(response.status).toBe(200);
+      expect((await response.json()).games).toEqual(refreshed ? [VIEW] : []);
+      expect(mocks.refreshReviewGame).toHaveBeenCalledExactlyOnceWith({ memberId: LEO, homeGameIds: [], readPhoto: expect.any(Function) });
+      expect(mocks.readHome).toHaveBeenCalledTimes(refreshed ? 2 : 1);
+      expect(mocks.readHome).toHaveBeenLastCalledWith(LEO, true, expect.objectContaining({ member: { id: LEO } }), "Pacific/Honolulu");
     });
   });
 
@@ -489,6 +519,19 @@ describe("weekly game routes", () => {
       expect(response.headers.get("cache-control")).toBe("no-store");
       expect(await response.json()).toEqual({ game: VIEW, ok: true });
       expect(mocks.runGameCommand).toHaveBeenCalledWith({ actorMemberId: LEO, multiplayer: false, beforeMutationTx: expect.any(Function), command });
+    });
+
+    it("logs one timing line per command: its type, whether it worked and each stage", async () => {
+      const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+      mocks.runGameCommand.mockResolvedValueOnce({ ok: false, error: { code: "GAME_ENDED", message: "That game is over." }, status: 409 });
+      await routes.entries.POST(writeRequest("POST", `/games/${GAME_ID}/entries`, { entryId: "entry_1", kind: "photo", mediaKeys: [] }), params({ id: GAME_ID }));
+      await routes.entries.POST(writeRequest("POST", `/games/${GAME_ID}/entries`, { entryId: "entry_1", kind: "photo", mediaKeys: [] }), params({ id: GAME_ID }));
+
+      const lines = info.mock.calls.map(([line]) => JSON.parse(String(line))).filter(line => line.event === "game.command.timing");
+      expect(lines.map(line => [line.type, line.ok])).toEqual([["post", false], ["post", true]]);
+      expect(Object.keys(lines[1].phaseMs)).toEqual(["auth", "body", "terms", "command"]);
+      expect(lines[1].totalMs).toBeGreaterThanOrEqual(0);
+      info.mockRestore();
     });
 
     it("lets the path's ids win over the body's", async () => {
@@ -635,66 +678,24 @@ describe("weekly game routes", () => {
       const history = await routes.history.GET(new Request(`${BASE}/history?memberId=${AVA}`, { headers: { "x-member-id": AVA } }));
       const game = await routes.game.GET(new Request(`${BASE}/games/${GAME_ID}?memberId=${AVA}`), params({ id: GAME_ID }));
 
-      expect(mocks.readHome).toHaveBeenCalledWith(LEO, false, expect.objectContaining({ member: { id: LEO } }));
+      expect(mocks.readHome).toHaveBeenCalledWith(LEO, false, expect.objectContaining({ member: { id: LEO } }), null);
       expect(mocks.readHistory).toHaveBeenCalledWith(LEO, false);
       expect(mocks.readGame).toHaveBeenCalledWith(GAME_ID, LEO, false);
-      expect(await home.json()).toEqual({ games: [VIEW], me: { memberId: LEO }, ok: true, wallet: { held: [], owed: [], redeemed: [] } });
+      expect(await home.json()).toEqual({
+        games: [VIEW], me: { memberId: LEO }, ok: true, wallet: { held: [], owed: [], redeemed: [] },
+        flags: { health_feed: true }, record: { timed: true, route: true, named: true },
+      });
       expect(await history.json()).toEqual({ ok: true, people: [] });
       expect(await game.json()).toEqual({ game: VIEW, ok: true });
     });
 
-    it("keeps another player's entry out of the response until the viewer posts that day", async () => {
-      const leoKey = `game/${LEO}/${"c".repeat(32)}.jpg`;
-      const leoPhoto = entry({ id: "entry_leo", kind: "photo", mediaKeys: [leoKey], memberId: LEO });
-      const avaPhoto = entry({ id: "entry_ava", kind: "photo", mediaKeys: [`game/${AVA}/${"d".repeat(32)}.jpg`], memberId: AVA });
-      signedInAs = AVA;
-
-      mocks.readGame.mockResolvedValueOnce(viewFor(AVA, [leoPhoto]));
-      const before = await routes.game.GET(new Request(`${BASE}/games/${GAME_ID}`), params({ id: GAME_ID }));
-      const beforeText = await before.text();
-      const beforeBody = JSON.parse(beforeText);
-
-      // Only today's picture is named, as a preview the media route still
-      // keeps locked; the entry itself (its id, words and numbers) stays out.
-      expect(beforeBody.game.days[0].others).toEqual([{ entry: null, seat: 0, status: "locked", postedAt: "2030-03-05T12:00:00.000Z", blurHash: null,
-        preview: { kind: "photo", mediaUrl: `/api/game/v1/media/${encodeURIComponent(leoKey)}` } }]);
-      expect(beforeText).not.toContain("entry_leo");
-      expect(beforeText.split(encodeURIComponent(leoKey)).length - 1).toBe(1);
-
-      mocks.readGame.mockResolvedValueOnce(viewFor(AVA, [leoPhoto, avaPhoto]));
-      const after = await (await routes.game.GET(new Request(`${BASE}/games/${GAME_ID}`), params({ id: GAME_ID }))).json();
-
-      expect(after.game.days[0].others[0]).toEqual({
-        postedAt: "2030-03-05T12:00:00.000Z",
-        entry: {
-          entryId: "entry_leo",
-          kind: "photo",
-          mediaUrls: [`/api/game/v1/media/${encodeURIComponent(leoKey)}`],
-          text: "caption of entry_leo",
-          data: null,
-        },
-        seat: 0,
-        status: "posted",
-      });
-    });
-
-    it.each(["prize", "dare", null] as const)("returns history tasks and %s stake for the authenticated viewer", async (kind) => {
-      const history = historyFixture(1, 1);
-      history.people[0].games[0].stake = kind ? { kind, item: "Lunch" } : null;
-      mocks.readHistory.mockResolvedValue(history);
-      const response = await routes.history.GET(new Request(`${BASE}/history?memberId=outsider`));
-      expect(response.status).toBe(200);
-      expect(mocks.readHistory).toHaveBeenCalledWith(LEO, false);
-      expect(await response.json()).toEqual({ ok: true, ...history });
-    });
-
-    it("signs history card previews with the avatar variant after media authorization, preserving cache identities", async () => {
+    it("signs history card previews with the thumb variant after media authorization, preserving cache identities", async () => {
       const history = historyFixture(1, 2);
       const previews = history.people[0].games[0].previews;
       // A repeated content key is authorized and signed only once.
       previews[1].mediaUrls = previews[0].mediaUrls;
       mocks.readHistory.mockResolvedValue(history);
-      const delivery = { url: "https://imagedelivery.net/account/image/gameavatar?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
+      const delivery = { url: "https://imagedelivery.net/account/image/gamethumb?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
       vi.stubEnv("VERCEL_ENV", "production");
       mocks.control = { gameImageDelivery: vi.fn(async () => delivery) };
       mocks.authorizeMediaReads.mockImplementation(async (_member: string, keys: string[]) => new Set(keys));
@@ -707,7 +708,7 @@ describe("weekly game routes", () => {
       expect(mocks.authorizeMediaReads).toHaveBeenCalledTimes(1);
       expect(mocks.authorizeMediaReads).toHaveBeenCalledWith(LEO, expect.arrayContaining([`game/${LEO}/${"0".repeat(64)}.jpg`]), false);
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledTimes(5);
-      expect(mocks.control.gameImageDelivery).toHaveBeenCalledWith({ userId: LEO, mediaId: `${"0".repeat(64)}.jpg`, variant: "avatar" });
+      expect(mocks.control.gameImageDelivery).toHaveBeenCalledWith({ userId: LEO, mediaId: `${"0".repeat(64)}.jpg`, variant: "thumb" });
 
       mocks.authorizeMediaReads.mockResolvedValue(new Set());
       expect(await (await routes.history.GET(new Request(`${BASE}/history`))).json()).toEqual({ ok: true, ...history });
@@ -721,6 +722,54 @@ describe("weekly game routes", () => {
       expect(await (await routes.history.GET(new Request(`${BASE}/history`))).json()).toEqual({ ok: true, ...history });
     });
 
+    it("signs only the latest group game's previews with thumb and preserves them on signing failure", async () => {
+      const games = historyFixture(1, 2).people[0].games;
+      const history: GameHistoryView = { people: [], groups: [{
+        id: "group_synthetic", word: "Walkers", task: "Walk daily", prize: null,
+        record: { won: 0, lost: 0, tied: 2 },
+        games: games.map((game) => ({ ...game, round: 1, players: [], winnerSeats: [], standings: [],
+          previews: game.previews.map((preview) => ({ ...preview, seat: 0 })),
+        })),
+      }] };
+      mocks.readHistory.mockResolvedValue(history);
+      vi.stubEnv("VERCEL_ENV", "production");
+      const delivery = { url: "https://imagedelivery.net/account/image/gamethumb?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
+      mocks.control = { gameImageDelivery: vi.fn(async () => delivery) };
+      mocks.authorizeMediaReads.mockImplementation(async (_member: string, keys: string[]) => new Set(keys));
+      const result = await (await routes.history.GET(new Request(`${BASE}/history`))).json();
+      expect(result.groups[0].games[0].previews).toEqual(history.groups![0].games[0].previews.map(preview => ({ ...preview, delivery })));
+      expect(result.groups[0].games[1]).toEqual(history.groups![0].games[1]);
+      expect(mocks.authorizeMediaReads).toHaveBeenCalledWith(LEO, expect.any(Array), true);
+      expect(mocks.control.gameImageDelivery).toHaveBeenCalledTimes(6);
+      expect(mocks.control.gameImageDelivery.mock.calls.every(([input]) => input.variant === "thumb")).toBe(true);
+      mocks.control.gameImageDelivery.mockRejectedValue(new Error("synthetic signing outage"));
+      expect(await (await routes.history.GET(new Request(`${BASE}/history`))).json()).toEqual({ ok: true, ...history });
+    });
+
+    it("keeps history usable against an old Worker and still serves the avatar fallback", async () => {
+      const history = historyFixture(1, 1);
+      mocks.readHistory.mockResolvedValue(history);
+      vi.stubEnv("VERCEL_ENV", "production");
+      const delivery = { url: "https://imagedelivery.net/account/image/gameavatar?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
+      const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => new Headers(init?.headers).get("x-murph-image-variant") === "thumb"
+        ? Response.json({ error: "Game image variant is invalid." }, { status: 400 })
+        : Response.json(delivery));
+      const client = createCloudflareHostedControlClient({ baseUrl: "https://control.example.test", getBearerToken: async () => "synthetic-token", fetchImpl });
+      mocks.control = { gameImageDelivery: vi.fn(client.gameImageDelivery) };
+      mocks.authorizeMediaReads.mockImplementation(async (_member: string, keys: string[]) => new Set(keys));
+      const response = await routes.history.GET(new Request(`${BASE}/history`));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, ...history });
+      expect(fetchImpl).toHaveBeenCalledTimes(6);
+      const preview = history.people[0].games[0].previews[0];
+      const key = decodeURIComponent(preview.mediaUrls[0].split("/media/")[1]);
+      mocks.authorizeMediaRead.mockResolvedValue(true);
+      const fallback = await routes.media.GET(new Request(`http://localhost${preview.mediaUrls[0]}?delivery=signed&variant=avatar`), params({ key: key.split("/") }));
+      expect(fallback.status).toBe(200);
+      expect(await fallback.json()).toEqual(delivery);
+      expect(mocks.control.gameImageDelivery).toHaveBeenLastCalledWith({ userId: LEO, mediaId: `${"0".repeat(64)}.jpg`, variant: "avatar" });
+    });
+
     it("keeps uploader deliveries when a mixed authorization batch fails", async () => {
       const history = historyFixture(1, 1);
       const other = history.people[0].games[0].previews[1];
@@ -728,7 +777,7 @@ describe("weekly game routes", () => {
       mocks.readHistory.mockResolvedValue(history);
       vi.stubEnv("VERCEL_ENV", "production");
       mocks.authorizeMediaReads.mockRejectedValue(new Error("synthetic database failure"));
-      const delivery = { url: "https://imagedelivery.net/account/image/gameavatar?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
+      const delivery = { url: "https://imagedelivery.net/account/image/gamethumb?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
       mocks.control = { gameImageDelivery: vi.fn(async () => delivery) };
       const result = await (await routes.history.GET(new Request(`${BASE}/history`))).json();
       expect(result.people[0].games[0].previews).toEqual(history.people[0].games[0].previews
@@ -748,12 +797,12 @@ describe("weekly game routes", () => {
         peak = Math.max(peak, active);
         await new Promise<void>((resolve) => setImmediate(resolve));
         active -= 1;
-        return { url: "https://imagedelivery.net/account/image/gameavatar?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
+        return { url: "https://imagedelivery.net/account/image/gamethumb?exp=9999999999&sig=synthetic", expiresAt: "2030-01-01T00:00:00.000Z" };
       }) };
       const result = await (await routes.history.GET(new Request(`${BASE}/history`))).json();
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledTimes(300);
-      expect(mocks.authorizeMediaReads).toHaveBeenCalledTimes(50);
-      expect(mocks.authorizeMediaReads.mock.calls.every(([, keys]) => keys.length <= 6)).toBe(true);
+      expect(mocks.authorizeMediaReads).toHaveBeenCalledOnce();
+      expect(mocks.authorizeMediaReads.mock.calls[0][1]).toHaveLength(300);
       expect(peak).toBe(6);
       expect(active).toBe(0);
       expect(result.people.every((person: GameHistoryView["people"][number]) =>
@@ -773,7 +822,7 @@ describe("weekly game routes", () => {
       vi.stubEnv("VERCEL_ENV", "production");
       mocks.control = { gameImageDelivery: vi.fn(async () => delivery) };
       mocks.runGameCommand.mockResolvedValue({ game: posted, ok: true });
-      mocks.authorizeMediaRead.mockResolvedValue(true);
+      mocks.authorizeMediaReads.mockResolvedValue(new Set([leoKey]));
       const body = { entryId: "entry_ava", kind: "photo", mediaKeys: [avaKey] };
       const post = async (query: string) => (await routes.entries.POST(
         writeRequest("POST", `/games/${GAME_ID}/entries${query}`, body), params({ id: GAME_ID }))).json();
@@ -785,15 +834,15 @@ describe("weekly game routes", () => {
       const signed = (await post("?delivery=signed")).game as GameView;
       expect(signed.days[0].others[0].entry).toEqual({ ...posted.days[0].others[0].entry, delivery });
       expect(signed.days[0].mine).toEqual(posted.days[0].mine);
-      expect(mocks.authorizeMediaRead).toHaveBeenCalledExactlyOnceWith(AVA, leoKey, false);
+      expect(mocks.authorizeMediaReads).toHaveBeenCalledExactlyOnceWith(AVA, [leoKey], false);
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledExactlyOnceWith({
         mediaId: leoKey.slice(leoKey.lastIndexOf("/") + 1), userId: LEO, variant: "photo",
       });
 
       // Not authorized, or not signable: the app asks for it as before.
-      mocks.authorizeMediaRead.mockResolvedValue(false);
+      mocks.authorizeMediaReads.mockResolvedValue(new Set());
       expect((await post("?delivery=signed")).game).toEqual(posted);
-      mocks.authorizeMediaRead.mockResolvedValue(true);
+      mocks.authorizeMediaReads.mockResolvedValue(new Set([leoKey]));
       mocks.control.gameImageDelivery.mockRejectedValueOnce(new Error("synthetic signing outage"));
       expect((await post("?delivery=signed")).game).toEqual(posted);
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledTimes(2);
@@ -833,19 +882,15 @@ describe("weekly game routes", () => {
       expect((await read("?delivery=signed")).games).toEqual([game]);
       mocks.control.gameImageDelivery.mockRejectedValueOnce(new Error("synthetic signing outage"));
       expect((await read("?delivery=signed")).games).toEqual([game]);
-    });
 
-    it("never shows another player's excuse, even after the viewer posts", async () => {
-      const excuseKey = `game/${LEO}/${"e".repeat(32)}.m4a`;
-      const excuse = entry({ attempt: 0, id: "entry_leo_excuse", kind: "excuse", mediaKeys: [excuseKey], memberId: LEO });
-      const avaPhoto = entry({ id: "entry_ava", kind: "photo", mediaKeys: [`game/${AVA}/${"d".repeat(32)}.jpg`], memberId: AVA });
-      signedInAs = AVA;
-      mocks.readGame.mockResolvedValueOnce(viewFor(AVA, [excuse, avaPhoto]));
-
-      const text = await (await routes.game.GET(new Request(`${BASE}/games/${GAME_ID}`), params({ id: GAME_ID }))).text();
-
-      for (const secret of ["entry_leo_excuse", excuseKey, encodeURIComponent(excuseKey)]) {
-        expect(text).not.toContain(secret);
+      vi.useFakeTimers();
+      try {
+        mocks.control.gameImageDelivery.mockImplementationOnce(() => new Promise(() => {}));
+        const pending = read("?delivery=signed");
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect((await pending).games).toEqual([game]);
+      } finally {
+        vi.useRealTimers();
       }
     });
 
@@ -881,6 +926,16 @@ describe("weekly game routes", () => {
       const response = await routes.upload.POST(uploadRequest({ headers }));
 
       expect(response.status).toBe(400);
+    });
+
+    it("logs how long the upload spent reading the photo and storing it", async () => {
+      const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+      await routes.upload.POST(uploadRequest());
+
+      const [line] = info.mock.calls.map(([logged]) => JSON.parse(String(logged))).filter(logged => logged.event === "game.media.upload.timing");
+      expect(line).toMatchObject({ ok: true });
+      expect(Object.keys(line.phaseMs)).toEqual(["auth", "body", "store"]);
+      info.mockRestore();
     });
 
     it("takes HEIC only with an image brand, so an M4A can't pass as a photo", async () => {
@@ -922,6 +977,30 @@ describe("weekly game routes", () => {
       expect(Buffer.from(await unlocked.arrayBuffer())).toEqual(JPEG);
     });
 
+    it.each(["face", "thumb", "avatar", "photo"])("accepts the %s signed media variant after viewer authorization", async (variant) => {
+      const key = `game/${LEO}/${"a".repeat(64)}.jpg`;
+      vi.stubEnv("VERCEL_ENV", "production");
+      const delivery = { url: `https://imagedelivery.net/account/image/game${variant}?exp=9999999999&sig=synthetic`, expiresAt: "2030-01-01T00:00:00.000Z" };
+      mocks.control = { gameImageDelivery: vi.fn(async () => delivery) };
+      mocks.authorizeMediaRead.mockResolvedValue(false);
+      const read = () => routes.media.GET(new Request(`${BASE}/media/${encodeURIComponent(key)}?delivery=signed&variant=${variant}`), params({ key: key.split("/") }));
+      expect((await read()).status).toBe(404);
+      expect(mocks.control.gameImageDelivery).not.toHaveBeenCalled();
+      mocks.authorizeMediaRead.mockResolvedValue(true);
+      const response = await read();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(delivery);
+      expect(mocks.control.gameImageDelivery).toHaveBeenCalledExactlyOnceWith({ userId: LEO, mediaId: `${"a".repeat(64)}.jpg`, variant });
+    });
+
+    it("rejects unknown media variants before signing", async () => {
+      mocks.control = { gameImageDelivery: vi.fn() };
+      const response = await routes.media.GET(new Request(`${BASE}/media/x?delivery=signed&variant=public`), params({ key: ["x"] }));
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("Unknown image variant.");
+      expect(mocks.control.gameImageDelivery).not.toHaveBeenCalled();
+    });
+
     it("is unavailable on Vercel deployments until deployed storage exists", async () => {
       vi.stubEnv("VERCEL_ENV", "preview");
 
@@ -961,7 +1040,38 @@ describe("weekly game routes", () => {
     });
   });
 
+  describe("invite recovery", () => {
+    it.each(["synthetic-invite", null])("returns %s using only the bearer session", async token => {
+      mocks.readGameInviteForMember.mockResolvedValue(token);
+      const request = new Request(`${BASE}/me/invite`, { headers: { Authorization: "Bearer synthetic-session" } });
+      const response = await routes.myInvite.GET(request);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, token });
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(mocks.requireHostedMemberAuthFromBearerToken).toHaveBeenCalledWith(request, expect.anything());
+      expect(mocks.readGameInviteForMember).toHaveBeenCalledWith(LEO);
+    });
+
+    it.each<HeadersInit>([{}, { Cookie: "synthetic-browser-session" }, { Authorization: "Bearer revoked-session" }])("requires a current bearer session before lookup", async headers => {
+      mocks.requireHostedMemberAuthFromBearerToken.mockRejectedValue(hostedOnboardingError({ code: "UNAUTHENTICATED", httpStatus: 401, message: "Sign in" }));
+      const response = await routes.myInvite.GET(new Request(`${BASE}/me/invite`, { headers }));
+      expect(response.status).toBe(401);
+      expect(await response.json()).toMatchObject({ error: { code: "UNAUTHENTICATED", message: "Sign in to continue." } });
+      expect(mocks.readGameInviteForMember).not.toHaveBeenCalled();
+    });
+  });
+
   describe("invite preview", () => {
+    it("passes the current device zone to the signed-in invite preview", async () => {
+      mocks.readInvitePreview.mockResolvedValue({ status: "open" });
+      const request = new Request(`${BASE}/invites/tok_1?timeZone=Pacific/Honolulu`, {
+        headers: { authorization: "Bearer synthetic-session", "x-murph-game-multiplayer": "1" },
+      });
+      expect((await routes.invite.GET(request, params({ token: "tok_1" }))).status).toBe(200);
+      expect(mocks.readInvitePreview).toHaveBeenCalledWith("tok_1", true, LEO, "Pacific/Honolulu");
+    });
+
     it("serves the invite preview without sign-in", async () => {
       mocks.readInvitePreview.mockResolvedValueOnce(null);
       const missing = await routes.invite.GET(new Request(`${BASE}/invites/tok_1`), params({ token: "tok_1" }));

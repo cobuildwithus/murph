@@ -86,9 +86,13 @@ describe("hosted usage-referral recovery", () => {
         userId: "member_existing_source",
       },
     ]);
+    const stampReferrals = vi.fn().mockResolvedValue({ count: 4 });
     const prisma = {
       $queryRaw: findMailboxItems,
-      hostedUsageReferral: { findMany: findReferrals },
+      hostedUsageReferral: {
+        findMany: findReferrals,
+        updateMany: stampReferrals,
+      },
     };
     mocks.recoverPendingHostedSignupReferralRewards.mockResolvedValue({
       failed: 1,
@@ -155,6 +159,29 @@ describe("hosted usage-referral recovery", () => {
             status: "rewarded",
           },
         ],
+      },
+    });
+    expect(stampReferrals).toHaveBeenCalledExactlyOnceWith({
+      data: { updatedAt: expect.any(Date) },
+      where: {
+        OR: [
+          {
+            qualifiedAt: { not: null },
+            status: "target_bound",
+          },
+          {
+            celebrationQueuedAt: null,
+            status: "rewarded",
+          },
+        ],
+        id: {
+          in: [
+            "referral_signup_queued",
+            "referral_pending",
+            "referral_queued",
+            "referral_failed",
+          ],
+        },
       },
     });
     expect(
@@ -231,6 +258,67 @@ describe("hosted usage-referral recovery", () => {
         prisma,
       },
     );
+  });
+
+  it("rotates candidates that cannot progress so a newer qualified referral is reached", async () => {
+    // Rewarded signup rows whose notice can never queue, such as after an
+    // account deletion cleared the referrer, fill more than a whole batch.
+    const rows: FakeRecoveryReferral[] = [
+      ...Array.from(
+        { length: HOSTED_USAGE_REFERRAL_RECOVERY_BATCH_SIZE + 1 },
+        (_, index) => ({
+          celebrationQueuedAt: null,
+          id: `referral_stuck_${String(index).padStart(3, "0")}`,
+          policyVersion: SIGNUP_POLICY_VERSION,
+          qualifiedAt: null,
+          status: "rewarded" as const,
+          updatedAt: new Date(Date.UTC(2026, 7, 1, 0, index)),
+        }),
+      ),
+      {
+        celebrationQueuedAt: null,
+        id: "referral_newer_qualified",
+        policyVersion: ORDINARY_POLICY_VERSION,
+        qualifiedAt: new Date("2026-08-02T00:00:00.000Z"),
+        status: "target_bound",
+        updatedAt: new Date("2026-08-02T00:00:00.000Z"),
+      },
+    ];
+    const prisma = createFakeRecoveryPrisma(rows);
+    mocks.reconcileHostedUsageReferralRewardAfterCommit.mockImplementation(
+      async ({ referralId }: { referralId: string }) => {
+        const row = rows.find(({ id }) => id === referralId);
+        if (!row) {
+          return null;
+        }
+        row.status = "rewarded";
+        row.celebrationQueuedAt = new Date("2026-08-03T00:05:00.000Z");
+        return {
+          eventId:
+            `assistant.notification.requested:usage-referral-reward:${referralId}`,
+          mailboxItemId: "mailbox_newer_qualified",
+          source: "linq",
+          userId: "member_referrer",
+        };
+      },
+    );
+
+    for (const now of [
+      new Date("2026-08-03T00:00:00.000Z"),
+      new Date("2026-08-03T00:05:00.000Z"),
+    ]) {
+      await recoverPendingHostedUsageReferrals({
+        now,
+        prisma: prisma as never,
+      });
+    }
+
+    expect(
+      mocks.reconcileHostedUsageReferralRewardAfterCommit,
+    ).toHaveBeenCalledExactlyOnceWith({
+      prisma,
+      referralId: "referral_newer_qualified",
+    });
   });
 
   it("re-signals a legacy mailbox pointer without reading or rewriting its payload", async () => {
@@ -328,3 +416,46 @@ describe("hosted usage-referral recovery", () => {
     ).toBeLessThan(mocks.getPrisma.mock.invocationCallOrder[0] ?? Infinity);
   });
 });
+
+interface FakeRecoveryReferral {
+  celebrationQueuedAt: Date | null;
+  id: string;
+  policyVersion: string;
+  qualifiedAt: Date | null;
+  status: "rewarded" | "target_bound";
+  updatedAt: Date;
+}
+
+// Mirrors the recovery where clause and its updatedAt ordering over rows.
+function createFakeRecoveryPrisma(rows: FakeRecoveryReferral[]) {
+  const isCandidate = (row: FakeRecoveryReferral) =>
+    (row.status === "target_bound" && row.qualifiedAt !== null)
+    || (row.status === "rewarded" && row.celebrationQueuedAt === null);
+  return {
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    hostedUsageReferral: {
+      findMany: vi.fn(async ({ take }: { take: number }) =>
+        rows
+          .filter(isCandidate)
+          .sort((left, right) =>
+            left.updatedAt.getTime() - right.updatedAt.getTime()
+            || left.id.localeCompare(right.id)
+          )
+          .slice(0, take)
+          .map(({ id, policyVersion }) => ({ id, policyVersion }))
+      ),
+      updateMany: vi.fn(async (input: {
+        data: { updatedAt: Date };
+        where: { id: { in: string[] } };
+      }) => {
+        const matched = rows.filter((row) =>
+          input.where.id.in.includes(row.id) && isCandidate(row)
+        );
+        for (const row of matched) {
+          row.updatedAt = input.data.updatedAt;
+        }
+        return { count: matched.length };
+      }),
+    },
+  };
+}

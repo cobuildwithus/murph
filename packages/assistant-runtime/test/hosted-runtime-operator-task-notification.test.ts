@@ -84,7 +84,7 @@ describe("hosted operator task notification", () => {
         ...EXECUTION_CONTEXT.hosted!,
         defaultTarget: {
           adapter: "codex-cli", approvalPolicy: "never", codexCommand: null,
-          model: "gpt-5.6-luna", modelProvider: memberProvider,
+          model: "gpt-6-luna", modelProvider: memberProvider,
           oss: false, profile: null, reasoningEffort: "low", sandbox: "danger-full-access",
         },
         usageRecorder: { recordUsage },
@@ -96,7 +96,7 @@ describe("hosted operator task notification", () => {
     });
 
     expect(mocks.sendAssistantNotification.mock.calls[0]?.[0].assistantTargetOverride)
-      .toEqual({ model: "gpt-6.1-sol", modelProvider: operatorProvider });
+      .toEqual({ model: "gpt-6.2-sol", modelProvider: operatorProvider });
     expect(recordUsage).toHaveBeenCalledWith({ ...usageRecord, operatorTaskId: TASK_ID }, undefined);
     expect(usageRecord).not.toHaveProperty("operatorTaskId");
     expect(outcome.deliveryIntentIds).toEqual(["intent_operator_synthetic"]);

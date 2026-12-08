@@ -1,3 +1,4 @@
+import { listCanonicalSourceManifest } from '@murphai/query'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
@@ -303,14 +304,13 @@ test('search returns lexical hits and excludes raw sample rows by default', asyn
 
   try {
     const result = await runCli<{
-      hits: Array<{
+      hits: Array<Record<string, unknown> & {
+        aliasIds?: string[]
         recordId: string
         recordType: string
         snippet: string
       }>
-      query: string
       total: number
-      filters: Record<string, unknown>
     }>([
       'search',
       'query',
@@ -323,19 +323,26 @@ test('search returns lexical hits and excludes raw sample rows by default', asyn
 
     assert.equal(result.ok, true)
     assert.equal(result.meta?.command, 'search query')
-    assert.equal(requireData(result).query, 'afternoon crash pasta')
+    assert.deepEqual(Object.keys(requireData(result)).sort(), ['hits', 'total'])
     assert.equal(requireData(result).total, 2)
-    assert.deepEqual(requireData(result).filters, {
-      text: 'afternoon crash pasta',
-      recordTypes: [],
-      kinds: [],
-      streams: [],
-      experiment: null,
-      from: null,
-      to: null,
-      tags: [],
-      limit: 10,
-    })
+    for (const hit of requireData(result).hits) {
+      for (const omitted of ['citation', 'matchedTerms', 'path', 'score']) {
+        assert.equal(Object.hasOwn(hit, omitted), false, omitted)
+      }
+      for (const kept of ['date', 'kind', 'occurredAt', 'recordId', 'recordType', 'snippet', 'tags', 'title']) {
+        assert.equal(Object.hasOwn(hit, kept), true, kept)
+      }
+      for (const nullable of ['experimentSlug', 'stream']) {
+        assert.notEqual(hit[nullable], null, nullable)
+      }
+      if (hit.aliasIds) {
+        assert.ok(hit.aliasIds.some((id) => id !== hit.recordId))
+      }
+    }
+    assert.equal(
+      requireData(result).hits.find((hit) => hit.recordId === 'journal:2026-03-12')?.experimentSlug,
+      'retrieval-study',
+    )
     assert.deepEqual(
       new Set(requireData(result).hits.map((hit) => hit.recordId)),
       new Set(['journal:2026-03-12', fixture.mealId]),
@@ -377,7 +384,6 @@ test('search query accepts matching positional and named text on the built CLI',
 
   try {
     const result = await runCli<{
-      query: string
       total: number
     }>([
       'search',
@@ -393,7 +399,6 @@ test('search query accepts matching positional and named text on the built CLI',
 
     assert.equal(result.ok, true)
     assert.equal(result.meta?.command, 'search query')
-    assert.equal(requireData(result).query, 'afternoon crash pasta')
     assert.equal(requireData(result).total, 2)
   } finally {
     await rm(fixture.vaultRoot, { recursive: true, force: true })
@@ -417,7 +422,7 @@ test('search query rejects blank and conflicting input through the real CLI', as
       assert.equal(result.error?.code, 'invalid_query', JSON.stringify(input))
     }
     assert.equal(
-      existsSync(path.join(fixture.vaultRoot, '.runtime/projections/query.sqlite')),
+      existsSync(path.join(fixture.vaultRoot, '.runtime/projections/query-entities.sqlite')),
       false,
     )
   } finally {
@@ -425,7 +430,7 @@ test('search query rejects blank and conflicting input through the real CLI', as
   }
 })
 
-test('search applies date bounds and echoes renamed filter keys', async () => {
+test('search applies date bounds', async () => {
   const fixture = await makeSourceRetrievalFixture()
 
   try {
@@ -454,7 +459,6 @@ Afternoon crash after pasta lunch returned.
     )
 
     const bounded = await runSourceCli<{
-      filters: Record<string, unknown>
       hits: Array<{
         recordId: string
       }>
@@ -486,10 +490,6 @@ Afternoon crash after pasta lunch returned.
     ])
 
     assert.equal(bounded.ok, true)
-    assert.equal(requireData(bounded).filters.from, '2026-03-12')
-    assert.equal(requireData(bounded).filters.to, '2026-03-12')
-    assert.equal('dateFrom' in requireData(bounded).filters, false)
-    assert.equal('dateTo' in requireData(bounded).filters, false)
     assert.equal(requireData(bounded).total, 2)
     assert.deepEqual(
       new Set(requireData(bounded).hits.map((hit) => hit.recordId)),
@@ -549,10 +549,11 @@ test('timeline merges journals, events, and metric sample summaries into one des
 
   try {
     const result = await runCli<{
-      items: Array<{
+      items: Array<Record<string, unknown> & {
         entryType: string
         id: string
-        stream: string | null
+        relatedIds?: string[]
+        stream?: string
       }>
     }>([
       'timeline',
@@ -566,6 +567,20 @@ test('timeline merges journals, events, and metric sample summaries into one des
 
     assert.equal(result.ok, true)
     assert.equal(result.meta?.command, 'timeline')
+    assert.deepEqual(Object.keys(requireData(result)), ['items'])
+    for (const item of requireData(result).items) {
+      assert.equal(Object.hasOwn(item, 'path'), false)
+      for (const nullable of ['experimentSlug', 'stream']) {
+        assert.notEqual(item[nullable], null, nullable)
+      }
+      if (item.relatedIds) {
+        assert.ok(item.relatedIds.some((id) => id !== item.id))
+      }
+    }
+    assert.equal(
+      requireData(result).items.find((item) => item.id === 'journal:2026-03-12')?.experimentSlug,
+      'retrieval-study',
+    )
     assert.deepEqual(
       requireData(result).items.slice(0, 3).map((item) => [item.entryType, item.id]),
       [
@@ -595,7 +610,7 @@ test('timeline merges journals, events, and metric sample summaries into one des
       { flags: ['--entry-type', 'journal', '--experiment', 'unrelated-experiment'], expectedIds: [] },
       { flags: ['--limit', '1'], expectedIds: ['sample-summary:2026-03-12:heart_rate:bpm'] },
     ]) {
-      const filtered = await runCli<{ items: Array<{ id: string }> }>([
+      const filtered = await runCli<{ items: Array<{ id: string }>; limit?: number }>([
         'timeline', '--from', '2026-03-12', '--to', '2026-03-12',
         ...flags, '--vault', fixture.vaultRoot,
       ])
@@ -605,6 +620,8 @@ test('timeline merges journals, events, and metric sample summaries into one des
         expectedIds,
         flags.join(' '),
       )
+      // Only a full page names its limit, so a truncated read is visible.
+      assert.equal(requireData(filtered).limit, flags.includes('--limit') ? 1 : undefined, flags.join(' '))
       for (const item of requireData(filtered).items) {
         assert.equal(Object.hasOwn(item, 'data'), false)
       }
@@ -616,7 +633,7 @@ test('timeline merges journals, events, and metric sample summaries into one des
 
 test('query projection status and rebuild expose the shared local projection without creating it early', async () => {
   const fixture = await makeRetrievalFixture()
-  const runtimeDatabasePath = path.join(fixture.vaultRoot, '.runtime/projections/query.sqlite')
+  const runtimeDatabasePath = path.join(fixture.vaultRoot, '.runtime/projections/query-entities.sqlite')
 
   try {
     assert.equal(existsSync(runtimeDatabasePath), false)
@@ -637,7 +654,7 @@ test('query projection status and rebuild expose the shared local projection wit
 
     assert.equal(initialStatus.ok, true)
     assert.equal(requireData(initialStatus).exists, false)
-    assert.equal(requireData(initialStatus).dbPath, '.runtime/projections/query.sqlite')
+    assert.equal(requireData(initialStatus).dbPath, '.runtime/projections/query-entities.sqlite')
     assert.equal(existsSync(runtimeDatabasePath), false)
 
     const rebuild = await runCli<{
@@ -658,7 +675,7 @@ test('query projection status and rebuild expose the shared local projection wit
     assert.equal(rebuild.ok, true)
     assert.equal(requireData(rebuild).exists, true)
     assert.equal(requireData(rebuild).rebuilt, true)
-    assert.equal(requireData(rebuild).dbPath, '.runtime/projections/query.sqlite')
+    assert.equal(requireData(rebuild).dbPath, '.runtime/projections/query-entities.sqlite')
     assert.equal(requireData(rebuild).entityCount > 0, true)
     assert.equal(requireData(rebuild).searchDocumentCount > 0, true)
     assert.equal(requireData(rebuild).fresh, true)
@@ -694,7 +711,7 @@ test('query projection status and rebuild expose the shared local projection wit
 
 test('query projection status ignores inbox runtime sqlite state and rebuild leaves it untouched', async () => {
   const fixture = await makeRetrievalFixture()
-  const queryDatabasePath = path.join(fixture.vaultRoot, '.runtime/projections/query.sqlite')
+  const queryDatabasePath = path.join(fixture.vaultRoot, '.runtime/projections/query-entities.sqlite')
   const inboxDatabasePath = path.join(fixture.vaultRoot, '.runtime/projections/inboxd.sqlite')
 
   try {
@@ -719,7 +736,7 @@ test('query projection status ignores inbox runtime sqlite state and rebuild lea
 
     assert.equal(status.ok, true)
     assert.equal(requireData(status).exists, false)
-    assert.equal(requireData(status).dbPath, '.runtime/projections/query.sqlite')
+    assert.equal(requireData(status).dbPath, '.runtime/projections/query-entities.sqlite')
 
     const rebuilt = await runCli<{
       exists: boolean
@@ -736,7 +753,7 @@ test('query projection status ignores inbox runtime sqlite state and rebuild lea
     assert.equal(rebuilt.ok, true)
     assert.equal(requireData(rebuilt).exists, true)
     assert.equal(requireData(rebuilt).rebuilt, true)
-    assert.equal(requireData(rebuilt).dbPath, '.runtime/projections/query.sqlite')
+    assert.equal(requireData(rebuilt).dbPath, '.runtime/projections/query-entities.sqlite')
     assert.equal(existsSync(queryDatabasePath), true)
 
     const inboxStateDatabase = openDatabaseSync(inboxDatabasePath)
@@ -751,7 +768,7 @@ test('query projection status ignores inbox runtime sqlite state and rebuild lea
   }
 })
 
-test('search query rebuilds the projection automatically when canonical files change', async () => {
+test('search query refreshes its entity section automatically when canonical files change', async () => {
   const fixture = await makeRetrievalFixture()
   const journalFilePath = path.join(fixture.vaultRoot, fixture.journalPath)
 
@@ -844,6 +861,17 @@ Steady energy after saffron tea.
     )
     assert.equal(projectionStatus.ok, true)
     assert.equal(requireData(projectionStatus).fresh, true)
+    const manifest = await listCanonicalSourceManifest(fixture.vaultRoot)
+    const certificate = JSON.stringify(manifest.map(({ relativePath, sizeBytes, mtimeMs }) =>
+      [relativePath, sizeBytes, mtimeMs]))
+    for (const section of ['entities', 'metrics', 'wearables']) {
+      const database = openDatabaseSync(path.join(fixture.vaultRoot, `.runtime/projections/query-${section}.sqlite`))
+      try {
+        const stored = database.prepare("SELECT value FROM query_meta WHERE key = 'source_manifest'").get()?.value
+        if (section === 'entities') assert.equal(stored, certificate)
+        else assert.notEqual(stored, certificate)
+      } finally { database.close() }
+    }
   } finally {
     await rm(fixture.vaultRoot, { recursive: true, force: true })
   }
@@ -854,9 +882,6 @@ test('search accepts projected health record families', async () => {
 
   try {
     const result = await runCli<{
-      filters: {
-        recordTypes: string[]
-      }
       hits: Array<{
         recordId: string
         recordType: string
@@ -878,11 +903,6 @@ test('search accepts projected health record families', async () => {
     ])
 
     assert.equal(result.ok, true)
-    assert.deepEqual(requireData(result).filters.recordTypes, [
-      'assessment',
-      'event',
-      'goal',
-    ])
     assert.deepEqual(
       new Set(requireData(result).hits.map((hit) => hit.recordType)),
       new Set(['assessment', 'event', 'goal']),
@@ -898,9 +918,6 @@ test('timeline exposes projected health entry types', async () => {
 
   try {
     const result = await runCli<{
-      filters: {
-        entryTypes: string[]
-      }
       items: Array<{
         entryType: string
       }>
@@ -919,10 +936,6 @@ test('timeline exposes projected health entry types', async () => {
     ])
 
     assert.equal(result.ok, true)
-    assert.deepEqual(requireData(result).filters.entryTypes, [
-      'assessment',
-      'event',
-    ])
     assert.deepEqual(
       requireData(result).items.map((item) => item.entryType),
       ['assessment', 'event'],

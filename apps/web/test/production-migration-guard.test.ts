@@ -59,6 +59,18 @@ import {
 
 const appTestDir = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(appTestDir, "..");
+test("accepts the recap migrations through the unchanged expand-only guard", async () => {
+  const migrationsDir = await mkdtemp(path.join(tmpdir(), "synthetic-recap-migrations-"));
+  try {
+    for (const id of ["20261110230000_game_recap_retirement", "20261111001000_recap_media_admission"]) {
+      await writeMigrationSql(migrationsDir, id, await readFile(path.join(appRoot, "prisma/migrations", id, "migration.sql"), "utf8"));
+    }
+    await assertHostedWebPrismaPredeployMigrationsAreExpandOnly(migrationsDir);
+  } finally {
+    await rm(migrationsDir, { recursive: true, force: true });
+  }
+});
+
 const normalizeShellContinuations = (source: string): string =>
   source.replace(/\\\r?\n[\t ]*/gu, " ");
 const productionVercelEnvRun =
@@ -147,7 +159,7 @@ describe("hosted web production migration guard", () => {
       /freeze rollbacks/u,
       /production alias/u,
     ]) {
-      const productionActionIndex = linqDeployOrder.search(productionAction);
+      const productionActionIndex: number = linqDeployOrder.search(productionAction);
       assert.ok(
         productionActionIndex > linqStopIndex,
         `the Linq stop gate must precede ${productionAction}`,
@@ -610,12 +622,65 @@ describe("hosted web production migration guard", () => {
     assert.deepEqual([...previouslyApplied].sort(), expected);
   });
 
+  test("admits only the reviewed post-rotation domain-root constraint migration", async () => {
+    const migrationId = "20261204000000_hosted_domain_root_authority_ml_dsa_65_only";
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-authority-cutover-"));
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      for (const changed of [sql.replace("NOT VALID", ""), sql.replace("'decrypt_only'", "'retired'"), sql.replaceAll("'5s'", "'0'")]) {
+        await writeMigrationSql(migrationsDir, migrationId, changed);
+        assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))[0]?.reason, "ADD CONSTRAINT CHECK");
+      }
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
+  });
+
   test("keeps existing hosted web Prisma migration history exempt", async () => {
     await assert.doesNotReject(() =>
       assertHostedWebPrismaPredeployMigrationsAreExpandOnly(
         path.join(appRoot, "prisma", "migrations"),
       ),
     );
+  });
+
+  test.each([
+    ["20261127130000_health_profile", "DEFAULT 'none'", "DEFAULT 'photo'"],
+    ["20261129120000_health_working_on_positions", "position >= 0", "position > 0"],
+  ])("permits only the compatible profile expansion in %s", async (migrationId, original, changed) => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-profile-migration-"));
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      for (const incompatible of [sql.replace(original, changed), sql.replace(") NOT VALID;", ");")]) {
+        await writeMigrationSql(migrationsDir, migrationId, incompatible);
+        assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))[0]?.reason, "ADD CONSTRAINT CHECK");
+      }
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
+  });
+
+  test("permits only the mixed-writer clinical return expansion", async () => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-prisma-migrations-"));
+    const migrationId = "20261124120000_clinical_native_return";
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      for (const changed of [
+        sql.replace("('ios', 'ios-dev')", "('ios')"),
+        sql + '\nALTER TABLE "clinical_record_oauth_session" ADD CONSTRAINT "extra" CHECK ("app_return" IS NULL);',
+      ]) {
+        await writeMigrationSql(migrationsDir, migrationId, changed);
+        assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))[0]?.reason, "ADD CONSTRAINT CHECK");
+      }
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
   });
 
   test("limits Linq recovery compatibility to its additive defaulted fields", async () => {
@@ -672,6 +737,46 @@ describe("hosted web production migration guard", () => {
     }
   });
 
+  test("limits the group departure reason expansion to constraint replacement", async () => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-prisma-migrations-"));
+    const migrationId = "20261112080000_linq_group_leave_assistant_reason";
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      await writeMigrationSql(migrationsDir, migrationId, `${sql}\nALTER TABLE hosted_linq_group_leave DROP COLUMN left_at;`);
+      assert.deepEqual(
+        (await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))
+          .map(({ migrationId: id, reason }) => ({ migrationId: id, reason })),
+        [{ migrationId, reason: "DROP COLUMN" }],
+      );
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
+  });
+
+  test.each([
+    "20261119213000_game_place_art_story",
+    "20261126060000_game_area_art_claims",
+    "20261129230000_health_activity_kind_ride_hike",
+    "20261205120000_place_art_private_images",
+  ])("accepts the widened check in %s and rejects an unrelated column drop", async migrationId => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-prisma-migrations-"));
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      await writeMigrationSql(migrationsDir, migrationId, `${sql}\nALTER TABLE game_place_art DROP COLUMN bytes;`);
+      assert.deepEqual(
+        (await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))
+          .map(({ migrationId: id, reason }) => ({ migrationId: id, reason })),
+        [{ migrationId, reason: "DROP COLUMN" }],
+      );
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
+  });
+
   test("limits many-game compatibility to the two obsolete roster guards", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "game-many-migration-"));
     const migrationId = "20261101230000_game_many_per_pair";
@@ -686,6 +791,29 @@ describe("hosted web production migration guard", () => {
       await writeFile(path.join(directory, "migration.sql"), sql + '\nDROP INDEX "unrelated_index";');
       assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(root)).length, 1);
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  test("limits share-attempt compatibility to the reviewed primary key move", async () => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-prisma-migrations-"));
+    const migrationId = "20261119200000_game_progress_share_attempts";
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      for (const extra of ['ALTER TABLE "game_progress_award" DROP CONSTRAINT "game_progress_award_pkey";',
+        'ALTER TABLE "game_progress_share" DROP CONSTRAINT "game_progress_share_award_fkey";']) {
+        await writeMigrationSql(migrationsDir, migrationId, `${sql}\n${extra}`);
+        assert.deepEqual((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir)).map(({ reason }) => reason), ["DROP CONSTRAINT"]);
+      }
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      await writeMigrationSql(migrationsDir, "20261119200001_unreviewed_share_change", sql);
+      assert.deepEqual(
+        (await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir)).map(({ migrationId }) => migrationId),
+        ["20261119200001_unreviewed_share_change"],
+      );
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
   });
 
   test("limits negotiation compatibility to the exact reviewed game constraint expansion", async () => {
@@ -1092,6 +1220,46 @@ describe("hosted web production migration guard", () => {
       assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir)).length, 1);
       await writeMigrationSql(migrationsDir, "20261102230001_unreviewed_game_cutover", sql);
       assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir)).length, 2);
+    } finally {
+      await rm(migrationsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("permits the additive reminder migration and nothing else by that allowance", async () => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "game-reminders-migration-"));
+    const migrationId = "20261106220000_game_reminders";
+    const sql = await readFile(new URL(`../prisma/migrations/${migrationId}/migration.sql`, import.meta.url), "utf8");
+    try {
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      await writeMigrationSql(migrationsDir, "20261106220001_unreviewed_reminders", sql);
+      assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir)).length, 1);
+    } finally {
+      await rm(migrationsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("permits the additive every-evening reminder preference", async () => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "game-reminder-cadence-migration-"));
+    const migrationId = "20261107010000_game_reminder_every_day";
+    const sql = await readFile(new URL(`../prisma/migrations/${migrationId}/migration.sql`, import.meta.url), "utf8");
+    try {
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      await writeMigrationSql(migrationsDir, "20261107010001_unreviewed_cadence", sql);
+      assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir)).length, 1);
+    } finally {
+      await rm(migrationsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("permits the additive Not for me list", async () => {
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "game-not-for-me-migration-"));
+    const migrationId = "20261116210000_game_profile_not_for_me";
+    const sql = await readFile(new URL(`../prisma/migrations/${migrationId}/migration.sql`, import.meta.url), "utf8");
+    try {
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
     } finally {
       await rm(migrationsDir, { recursive: true, force: true });
     }
@@ -2172,7 +2340,6 @@ describe("hosted web production migration guard", () => {
       "pnpm --dir ../.. exec tsx apps/web/scripts/prepare-prisma-client-for-build.ts",
     );
     assert.match(buildScript, /pnpm typecheck:prepared/u);
-    assert.match(buildScript, /pnpm changelog:generate/u);
     assert.match(buildScript, /bash scripts\/run-production-next-build\.sh/u);
     assert.doesNotMatch(buildScript, /&& next build &&/u);
     assert.equal(
@@ -2181,11 +2348,11 @@ describe("hosted web production migration guard", () => {
     );
     assert.equal(
       preparedTypecheckScript,
-      "pnpm changelog:generate && pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs web -p tsconfig.json --pretty false",
+      "pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs web -p tsconfig.json --pretty false",
     );
     assert.equal(
       watchTypecheckScript,
-      "pnpm changelog:generate && pnpm health-commons:generate && pnpm prisma:generate && pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs watch -p tsconfig.json --pretty false --watch --tsBuildInfoFile typecheck.watch.tsbuildinfo",
+      "pnpm health-commons:generate && pnpm prisma:generate && pnpm --dir ../.. exec tsx scripts/ensure-next-route-type-stubs.ts apps/web && node ../../scripts/run-typescript.mjs watch -p tsconfig.json --pretty false --watch --tsBuildInfoFile typecheck.watch.tsbuildinfo",
     );
     assert.match(
       exactDeploymentVerificationScript,
@@ -2221,7 +2388,7 @@ describe("hosted web production migration guard", () => {
     );
     assert.match(
       productionNextBuildScript,
-      /node "--max-old-space-size=\$parent_old_space_mb" "\$next_bin" build --webpack/u,
+      /node scripts\/run-next-with-worker-options\.mts "\$worker_node_options" "\$next_bin" build --webpack/u,
     );
     assert.doesNotMatch(productionNextBuildScript, /\.next\/cache\/webpack/u);
 
@@ -2299,11 +2466,6 @@ describe("hosted web production migration guard", () => {
       buildScript.indexOf("pnpm prisma:generate:build") <
         buildScript.indexOf("run-production-next-build.sh"),
       "non-mutating build prep must finish before next build",
-    );
-    assert.ok(
-      buildScript.indexOf("pnpm changelog:generate") <
-        buildScript.indexOf("pnpm typecheck:prepared"),
-      "the changelog module must exist before the TypeScript source check",
     );
     assert.ok(
       buildScript.indexOf("pnpm typecheck:prepared") <
@@ -2422,20 +2584,8 @@ describe("hosted web production migration guard", () => {
       /github\.event\.deployment_status\.environment_url \|\| inputs\.deployment_url/u,
     );
     assert.match(workflow, /fetch-depth: 0/u);
-    assert.match(workflow, /git rev-parse origin\/main/u);
-    assert.doesNotMatch(workflow, /git merge-base --is-ancestor/u);
-    assert.match(
-      workflow,
-      /if \[ "\$\{DEPLOYED_SHA\}" != "\$\{main_sha\}" \]; then/u,
-    );
-    assert.match(
-      workflow,
-      /Vercel production may advance only to the exact current main revision/u,
-    );
-    assert.match(
-      workflow,
-      /resolve-vercel-production-alias-sha\.ts/u,
-    );
+    assert.match(workflow, /ref: main/u);
+    assert.match(workflow, /needs: deployment-revision\s+if: \$\{\{ needs\.deployment-revision\.outputs\.current == 'true'/u);
     assert.doesNotMatch(workflow, /alias_host=/u);
     assert.doesNotMatch(workflow, /alias_url=/u);
     assert.doesNotMatch(workflow, /data\?\.meta\?\.githubCommitSha/u);
@@ -2456,14 +2606,6 @@ describe("hosted web production migration guard", () => {
     assert.doesNotMatch(workflow, /deployment\.ref == 'main'/u);
     assert.match(workflow, /release:production:contract-migrate/u);
     assert.doesNotMatch(workflow, /release:production:verify-exact-deployment/u);
-    assert.equal(
-      workflow.match(
-        /pnpm --dir apps\/web exec tsx scripts\/verify-vercel-production-deployment\.ts/gu,
-      )?.length,
-      3,
-      "captured deployment proofs must bypass pnpm 10 lifecycle stdout",
-    );
-
     const productionProofStep = extractWorkflowStep(
       workflow,
       "Verify current Vercel production deployment",
@@ -2473,88 +2615,17 @@ describe("hosted web production migration guard", () => {
       "Apply contract migrations",
     );
     assert.match(productionProofStep, /HOSTED_WEB_VERCEL_TOKEN/u);
-    assert.match(productionProofStep, /resolve-vercel-production-alias-sha\.ts/u);
-    assert.match(
-      productionProofStep,
-      /exec tsx scripts\/verify-vercel-production-deployment\.ts/u,
-    );
-    assert.doesNotMatch(productionProofStep, /GITHUB_OUTPUT/u);
-    assert.doesNotMatch(productionProofStep, /SHOULD_REQUIRE_CURRENT/u);
-    assert.match(productionProofStep, /::error::The current main Vercel deployment is Ready/u);
-    assert.doesNotMatch(productionProofStep, /HOSTED_WEB_DIRECT_DATABASE_URL/u);
+    assert.match(productionProofStep, /echo 'verified=true' >> "\$GITHUB_OUTPUT"/u);
     assert.doesNotMatch(productionProofStep, /DIRECT_DATABASE_URL/u);
-    assert.doesNotMatch(contractMigrationStep, /steps\.current-production\.outputs/u);
-    assert.doesNotMatch(contractMigrationStep, /SHOULD_REQUIRE_CURRENT/u);
-    assert.match(
-      contractMigrationStep,
-      /::error::The current main Vercel deployment changed immediately before contract migrations/u,
-    );
-    assert.match(contractMigrationStep, /HOSTED_WEB_VERCEL_TOKEN/u);
-    assert.match(contractMigrationStep, /resolve-vercel-production-alias-sha\.ts/u);
-    assert.match(
-      contractMigrationStep,
-      /exec tsx scripts\/verify-vercel-production-deployment\.ts/u,
-    );
-    assert.match(contractMigrationStep, /-u DIRECT_DATABASE_URL/u);
-    assert.match(
-      contractMigrationStep,
-      /-u MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS/u,
-    );
-    assert.match(
-      contractMigrationStep,
-      /-u MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS/u,
-    );
-    assert.match(
-      contractMigrationStep,
-      /DIRECT_DATABASE_URL: \$\{\{ secrets\.HOSTED_WEB_DIRECT_DATABASE_URL \}\}/u,
-    );
-    assert.match(
-      contractMigrationStep,
-      /MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS: "1"/u,
-    );
-    assert.match(
-      contractMigrationStep,
-      /MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS: "1"/u,
-    );
-    assert.match(contractMigrationStep, /release:production:contract-migrate/u);
-    const initialCurrentProof = productionProofStep.indexOf('current_sha="$(');
-    const initialExactProof = productionProofStep.indexOf(
-      "verify-vercel-production-deployment.ts",
-    );
-    const drainWait = productionProofStep.indexOf(
-      'sleep "${HOSTED_WEB_CONTRACT_MIGRATION_DRAIN_SECONDS}"',
-    );
-    const finalCurrentProof = productionProofStep.lastIndexOf('current_sha="$(');
-    const finalExactProof = productionProofStep.lastIndexOf(
-      "verify-vercel-production-deployment.ts",
-    );
-    assert.ok(
-      initialCurrentProof < initialExactProof
-        && initialExactProof < drainWait
-        && drainWait < finalCurrentProof
-        && finalCurrentProof < finalExactProof,
-      "contract migrations must prove every production domain before and after the prior-function drain",
-    );
-    assert.ok(
-      contractMigrationStep.indexOf("-u DIRECT_DATABASE_URL")
-        < contractMigrationStep.indexOf("resolve-vercel-production-alias-sha.ts"),
-      "contract migration step must strip the database env before running the resolver",
-    );
-    assert.ok(
-      contractMigrationStep.indexOf('current_sha="$(')
-        < contractMigrationStep.indexOf('if [ "${current_sha}" != "${DEPLOYED_SHA}" ]; then'),
-      "contract migration step must compare the fresh production alias SHA before SQL",
-    );
-    assert.ok(
-      contractMigrationStep.indexOf('if [ "${current_sha}" != "${DEPLOYED_SHA}" ]; then')
-        < contractMigrationStep.indexOf("verify-vercel-production-deployment.ts"),
-      "contract migrations must reject a superseded deployment before exact-domain proof",
-    );
-    assert.ok(
-      contractMigrationStep.indexOf("verify-vercel-production-deployment.ts")
-        < contractMigrationStep.indexOf("release:production:contract-migrate"),
-      "contract migrations must re-check the current production deployment SHA immediately before SQL",
-    );
+    assert.match(contractMigrationStep, /if: \$\{\{ steps\.production\.outputs\.verified == 'true'/u);
+    assert.match(contractMigrationStep, /DIRECT_DATABASE_URL: \$\{\{ secrets\.HOSTED_WEB_DIRECT_DATABASE_URL \}\}/u);
+    assert.match(contractMigrationStep, /MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS: "1"/u);
+    assert.match(contractMigrationStep, /MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS: "1"/u);
+    const gate = "source scripts/require-current-web-deployment.sh --verify-vercel";
+    const drain = productionProofStep.indexOf('sleep "${HOSTED_WEB_CONTRACT_MIGRATION_DRAIN_SECONDS}"');
+    assert.ok(productionProofStep.indexOf(gate) >= 0 && productionProofStep.indexOf(gate) < drain);
+    assert.ok(productionProofStep.lastIndexOf(gate) > drain);
+    assert.ok(contractMigrationStep.includes(`${gate}\n          pnpm --dir apps/web release:production:contract-migrate`));
     const productionProofRun = extractWorkflowRunScript(productionProofStep);
     const contractMigrationRun = extractWorkflowRunScript(contractMigrationStep);
     const shellFixture = await mkdtemp(
@@ -2567,6 +2638,10 @@ describe("hosted web production migration guard", () => {
         pnpmStub,
         `#!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" != *"release:production:contract-migrate"* && -n "\${DIRECT_DATABASE_URL:-}\${MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS:-}\${MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS:-}" ]]; then
+  echo 'verifier received database authority' >&2
+  exit 96
+fi
 if [[ "$*" == *"resolve-vercel-production-alias-sha.ts"* ]]; then
   printf '%s\\n' "\${STUB_CURRENT_SHA}"
 elif [[ "$*" == *"release:production:verify-exact-deployment"* ]]; then
@@ -2584,8 +2659,9 @@ elif [[ "$*" == *"exec tsx scripts/verify-vercel-production-deployment.ts"* ]]; 
     exit 98
   fi
   printf 'verify\\n' >> "\${STUB_CALLS_FILE}"
-  printf '%s\\n' "\${DEPLOYED_SHA}"
+  printf '%s\\n' "\${STUB_EXACT_SHA:-$DEPLOYED_SHA}"
 elif [[ "$*" == *"release:production:contract-migrate"* ]]; then
+  [[ -n "\${DIRECT_DATABASE_URL:-}" && "\${MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS:-}" == 1 && "\${MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS:-}" == 1 ]]
   printf 'migrate\\n' >> "\${STUB_CALLS_FILE}"
 else
   printf 'unexpected pnpm invocation: %s\\n' "$*" >&2
@@ -2596,14 +2672,49 @@ fi
       await chmod(pnpmStub, 0o700);
 
       const deployedSha = "f".repeat(40);
+      const gitStub = path.join(shellFixture, "git");
+      await writeFile(gitStub, `#!/bin/sh
+[ -z "\${DIRECT_DATABASE_URL:-}\${MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS:-}\${MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS:-}\${HOSTED_WEB_VERCEL_TOKEN:-}" ] || exit 96
+case "$1" in
+  fetch) exit "\${STUB_FETCH_STATUS:-0}";;
+  rev-parse)
+    if [ -n "\${STUB_MAIN_AFTER_VERIFY:-}" ] && [ -f "$STUB_CALLS_FILE" ]; then
+      echo "$STUB_MAIN_AFTER_VERIFY"
+    else
+      echo "\${STUB_MAIN_SHA:-$DEPLOYED_SHA}"
+    fi;;
+  merge-base) exit "\${STUB_ANCESTRY_STATUS:-1}";;
+  *) exit 64;;
+esac
+`);
+      await chmod(gitStub, 0o700);
+      const shellEnvironment = {
+        ...process.env,
+        PATH: `${shellFixture}:${process.env.PATH ?? ""}`,
+        DEPLOYED_SHA: deployedSha,
+        GITHUB_OUTPUT: path.join(shellFixture, "output"),
+      };
+      const revisionRun = extractWorkflowRunScript(extractWorkflowStep(
+        workflow.split("  production-contract-migrations:")[0]!, "Verify deployed commit is current main",
+      ));
+      const checkRevision = (env: Record<string, string>) => spawnSync("bash", ["-c", revisionRun], {
+        cwd: workflowRoot, env: { ...shellEnvironment, ...env }, encoding: "utf8",
+      });
+      const newerMain = { STUB_MAIN_SHA: "a".repeat(40), STUB_ANCESTRY_STATUS: "0" };
+      assert.equal(checkRevision(newerMain).status, 0);
+      assert.equal(checkRevision({ STUB_MAIN_SHA: newerMain.STUB_MAIN_SHA }).status, 1);
+      assert.equal(checkRevision({ STUB_FETCH_STATUS: "7" }).status, 7);
+      await assert.rejects(readFile(shellEnvironment.GITHUB_OUTPUT), /ENOENT/u);
+      assert.equal(checkRevision({}).status, 0);
+      assert.equal(await readFile(shellEnvironment.GITHUB_OUTPUT, "utf8"), "current=true\n");
       const runProductionProofBody = (verifierAvailable: boolean) => spawnSync(
         "bash",
         ["-c", productionProofRun],
         {
+          cwd: workflowRoot,
           encoding: "utf8",
           env: {
-            ...process.env,
-            DEPLOYED_SHA: deployedSha,
+            ...shellEnvironment,
             DIRECT_DATABASE_URL: undefined,
             HOSTED_WEB_CONTRACT_MIGRATION_DRAIN_SECONDS: "0",
             HOSTED_WEB_PRODUCTION_BASE_URL: "https://production.example.test",
@@ -2611,7 +2722,6 @@ fi
             HOSTED_WEB_VERCEL_TOKEN: "token",
             MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS: undefined,
             MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS: undefined,
-            PATH: `${shellFixture}:${process.env.PATH ?? ""}`,
             STUB_CALLS_FILE: callsFile,
             STUB_CURRENT_SHA: deployedSha,
             STUB_VERIFIER_AVAILABLE: verifierAvailable ? "1" : "0",
@@ -2630,19 +2740,19 @@ fi
       assert.equal(await readFile(callsFile, "utf8"), "verify\nverify\n");
       await rm(callsFile, { force: true });
 
-      const runWorkflowBody = (currentSha: string) => spawnSync(
+      const runWorkflowBody = (currentSha: string, revision: Record<string, string> = {}) => spawnSync(
         "bash",
         ["-c", contractMigrationRun],
         {
+          cwd: workflowRoot,
           encoding: "utf8",
           env: {
-            ...process.env,
-            DEPLOYED_SHA: deployedSha,
+            ...shellEnvironment,
             DIRECT_DATABASE_URL: "postgresql://test.invalid/release",
             MURPH_REQUIRE_DIRECT_DATABASE_URL_FOR_MIGRATIONS: "1",
             MURPH_RUN_HOSTED_WEB_CONTRACT_MIGRATIONS: "1",
-            PATH: `${shellFixture}:${process.env.PATH ?? ""}`,
             STUB_CALLS_FILE: callsFile,
+            ...revision,
             STUB_CURRENT_SHA: currentSha,
             STUB_VERIFIER_AVAILABLE: "1",
           },
@@ -2654,10 +2764,22 @@ fi
       assert.match(currentMismatch.stdout, /::error::/u);
       await assert.rejects(() => readFile(callsFile, "utf8"), /ENOENT/u);
 
-      const ancestorMismatch = runWorkflowBody("d".repeat(40));
-      assert.equal(ancestorMismatch.status, 1);
-      assert.match(ancestorMismatch.stdout, /::error::/u);
-      await assert.rejects(() => readFile(callsFile, "utf8"), /ENOENT/u);
+      const exactDeploymentMismatch = runWorkflowBody(deployedSha, { STUB_EXACT_SHA: "d".repeat(40) });
+      assert.equal(exactDeploymentMismatch.status, 1);
+      assert.equal(await readFile(callsFile, "utf8"), "verify\n");
+      await rm(callsFile);
+
+      const staleBeforeSql = runWorkflowBody(deployedSha, newerMain);
+      assert.equal(staleBeforeSql.status, 0, staleBeforeSql.stderr);
+      await assert.rejects(readFile(callsFile), /ENOENT/u);
+
+      const supersededDuringProof = runWorkflowBody(deployedSha, {
+        STUB_MAIN_AFTER_VERIFY: newerMain.STUB_MAIN_SHA,
+        STUB_ANCESTRY_STATUS: "0",
+      });
+      assert.equal(supersededDuringProof.status, 0, supersededDuringProof.stderr);
+      assert.equal(await readFile(callsFile, "utf8"), "verify\n");
+      await rm(callsFile);
 
       const exactMatch = runWorkflowBody(deployedSha);
       assert.equal(exactMatch.status, 0, exactMatch.stderr);
@@ -2695,6 +2817,11 @@ fi
     const cronPaths = (vercelJson.crons ?? []).map((cron) => cron.path).sort();
 
     assert.deepEqual(cronPaths, [
+      "/api/game/v1/health/feed",
+      "/api/internal/device-sync/apple-health-reopen-push/cron",
+      "/api/internal/health/age-texts/cron",
+      "/api/internal/health/commitment-texts/cron",
+      "/api/internal/health/win-texts/cron",
       "/api/internal/hosted-execution/product-feedback/digest/cron",
       "/api/internal/hosted-execution/retention/control-plane/cron",
       "/api/internal/hosted-execution/retention/external/cron",
@@ -2707,6 +2834,10 @@ fi
       "/api/internal/hosted-onboarding/stripe/cron",
       "/api/internal/hosted-runtime/latency-alert/cron",
     ]);
+    assert.equal(
+      vercelJson.crons?.find((cron) => cron.path === "/api/internal/health/age-texts/cron")?.schedule,
+      "*/5 * * * *",
+    );
     assert.deepEqual(
       (vercelJson.crons ?? [])
         .filter((cron) => cron.path?.includes("/retention/"))
@@ -2759,6 +2890,15 @@ fi
       ),
       {
         path: "/api/internal/hosted-onboarding/stripe/cron",
+        schedule: "* * * * *",
+      },
+    );
+    assert.deepEqual(
+      (vercelJson.crons ?? []).find(
+        (cron) => cron.path === "/api/game/v1/health/feed",
+      ),
+      {
+        path: "/api/game/v1/health/feed",
         schedule: "* * * * *",
       },
     );

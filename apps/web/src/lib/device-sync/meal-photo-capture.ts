@@ -1,4 +1,4 @@
-import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
+import { RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import "server-only";
 
 import { Buffer } from "node:buffer";
@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import type { Prisma, PrismaClient } from "@prisma/client";
 
+import { readCompanionUploadCaptureId } from "./companion-upload-request";
 import { readRawBodyBuffer } from "../http";
 import {
   runWithFreshHostedDomainRootUnwrapCache,
@@ -956,24 +957,6 @@ export async function assertCurrentMealPhotoCaptureEnrollmentTx(input: {
   }
 }
 
-export async function assertCurrentManualMealPhotoUploadAuthorityTx(input: {
-  auth: HostedNativeMemberAuth;
-  prisma: Prisma.TransactionClient;
-}): Promise<void> {
-  const memberId = input.auth.member.id;
-  await assertHostedNativeMemberAuthCurrentTx(input.auth, input.prisma);
-  await lockHostedMemberRow(input.prisma, memberId);
-  await lockHostedMemberSponsoredAccessRows(input.prisma, memberId);
-  await assertActiveHostedMemberAccessAllowed({
-    memberId: memberId,
-    prisma: input.prisma,
-  });
-  await assertHostedHistoricalLaunchConsentGranted({
-    memberId: memberId,
-    prisma: input.prisma,
-  });
-}
-
 export function isMealPhotoCaptureScopedAuthorization(request: Request): boolean {
   const token = readBearerToken(request);
   return typeof token === "string" && token.startsWith(MEAL_PHOTO_CAPTURE_TOKEN_PREFIX);
@@ -992,7 +975,7 @@ export async function assertMealPhotoCaptureRequestHasNoBody(request: Request): 
   try {
     body = await readRawBodyBuffer(request, { limitBytes: 1 });
   } catch (error) {
-    if (error instanceof RangeError) {
+    if (error instanceof RequestBodyTooLargeError) {
       throw mealPhotoCaptureRequestInvalid(
         "Scoped meal-photo authority changes do not accept a request body.",
       );
@@ -1021,21 +1004,13 @@ export async function readAndValidateManualMealPhotoUpload(input: {
   memberId: string;
   request: Request;
 }): Promise<ValidatedMealPhotoUpload> {
-  const idempotencyKey = input.request.headers
-    .get(MEAL_PHOTO_CAPTURE_IDEMPOTENCY_HEADER)
-    ?.trim()
-    .toLowerCase() ?? "";
-  if (!MEAL_PHOTO_CAPTURE_UUID_PATTERN.test(idempotencyKey)) {
+  const ids = readCompanionUploadCaptureId({ ...input, namespace: "manual-meal-photo" });
+  if (!ids) {
     throw mealPhotoCaptureUploadInvalid("Meal photo idempotency key is invalid.");
   }
   return readAndValidateMealPhotoUploadWithCaptureId({
-    uploadId: idempotencyKey,
-    captureId: createHash("sha256")
-      .update("murph:manual-meal-photo:v1\0")
-      .update(input.memberId)
-      .update("\0")
-      .update(idempotencyKey)
-      .digest("hex"),
+    uploadId: ids.idempotencyKey,
+    captureId: ids.captureId,
     request: input.request,
   });
 }
@@ -1073,7 +1048,7 @@ async function readAndValidateMealPhotoUploadWithCaptureId(input: {
       limitBytes: MEAL_PHOTO_CAPTURE_MAX_JPEG_BYTES,
     });
   } catch (error) {
-    if (error instanceof RangeError) {
+    if (error instanceof RequestBodyTooLargeError) {
       throw hostedOnboardingError({
         code: "MEAL_PHOTO_BODY_TOO_LARGE",
         httpStatus: 413,
@@ -1208,7 +1183,11 @@ function parseCapturedAt(value: string | null): string {
   ) {
     throw mealPhotoCaptureUploadInvalid("Meal photo capture time is invalid.");
   }
-  return new Date(capturedAt).toISOString();
+  const normalized = new Date(capturedAt).toISOString();
+  if (!/^\d{4}-/u.test(normalized)) {
+    throw new RequestInputError("Meal photo capture time is out of range.");
+  }
+  return normalized;
 }
 
 function validateJpegStructure(bytes: Buffer): { height: number; width: number } {

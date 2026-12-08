@@ -8,19 +8,10 @@ import {
   memoryRecordSchema,
   memorySectionSchema,
   memoryDemographicsSchema,
+  type MemoryDocumentSnapshot,
+  type MemoryRecord,
   type MemorySection,
 } from "@murphai/contracts";
-import {
-  forgetMemory,
-  getMemoryRecord,
-  MemoryPersistenceError,
-  MemoryRecordNotFoundError,
-  readMemoryDocument,
-  setMemoryDisplayName,
-  setMemoryDemographics,
-  updateMemory,
-  upsertMemory,
-} from "@murphai/core";
 
 const vaultOptionSchema = z.object({
   vault: z.string().min(1).describe("Vault root."),
@@ -28,15 +19,21 @@ const vaultOptionSchema = z.object({
 
 const memoryMutationOptionsSchema = vaultOptionSchema.extend({
   compact: z.boolean().optional().describe(
-    "Return the mutation outcome and exact affected record without the full memory document.",
+    "Accepted for compatibility; memory writes are already compact.",
   ),
 });
 
-const memoryUpsertOptionsSchema = memoryMutationOptionsSchema.extend({
+const memoryWriteOptionsSchema = memoryMutationOptionsSchema.extend({
+  full: z.boolean().optional().describe(
+    "Also return the full memory document and the affected record's storage metadata.",
+  ),
+});
+
+const memoryUpsertOptionsSchema = memoryWriteOptionsSchema.extend({
   section: memorySectionSchema.describe("Memory section to write into."),
 });
 
-const memoryUpdateOptionsSchema = memoryMutationOptionsSchema.extend({
+const memoryUpdateOptionsSchema = memoryWriteOptionsSchema.extend({
   section: memorySectionSchema.optional().describe(
     "Optional replacement memory section. Defaults to the current section.",
   ),
@@ -64,15 +61,26 @@ const compactMemoryRecordSchema = memoryRecordSchema.pick({
   text: true,
 });
 
+const memoryShowRecordSchema = memoryRecordSchema.extend({
+  sourceLine: memoryRecordSchema.shape.sourceLine.optional(),
+  sourcePath: memoryRecordSchema.shape.sourcePath.optional(),
+});
+
 const compactMemoryDocumentSchema = z.object({
   exists: z.boolean(),
   records: z.array(compactMemoryRecordSchema),
 });
 
-const fullMemoryShowResultSchema = z.object({
+const memoryShowDocumentSchema = memoryDocumentSnapshotSchema.extend({
+  markdown: memoryDocumentSnapshotSchema.shape.markdown.optional(),
+  sourcePath: memoryDocumentSnapshotSchema.shape.sourcePath.optional(),
+  records: z.array(memoryShowRecordSchema),
+});
+
+const standardMemoryShowResultSchema = z.object({
   vault: z.string().min(1),
-  document: memoryDocumentSnapshotSchema,
-  memory: memoryRecordSchema.nullable(),
+  document: memoryShowDocumentSchema,
+  memory: memoryShowRecordSchema.nullable(),
 });
 
 const compactMemoryShowResultSchema = z.object({
@@ -81,11 +89,11 @@ const compactMemoryShowResultSchema = z.object({
 });
 
 const memoryRecordOnlyResultSchema = z.object({
-  memory: memoryRecordSchema,
+  memory: memoryShowRecordSchema,
 });
 
 const memoryShowResultSchema = z.union([
-  fullMemoryShowResultSchema,
+  standardMemoryShowResultSchema,
   compactMemoryShowResultSchema,
   memoryRecordOnlyResultSchema,
 ]);
@@ -97,30 +105,33 @@ const memoryShowOptionsSchema = vaultOptionSchema.extend({
   compact: z.boolean().optional().describe(
     "Return only document existence plus each record's id, section, and text.",
   ),
-});
-
-const fullMemoryUpsertResultSchema = z.object({
-  vault: z.string().min(1),
-  created: z.boolean(),
-  document: memoryDocumentSnapshotSchema,
-  memory: memoryRecordSchema,
+  full: z.boolean().optional().describe(
+    "Include raw document.markdown, sourcePath, and sourceLine storage metadata.",
+  ),
 });
 
 const memoryUpsertResultSchema = z.union([
-  fullMemoryUpsertResultSchema,
-  fullMemoryUpsertResultSchema.omit({ vault: true, document: true }),
+  z.object({
+    created: z.boolean(),
+    memory: compactMemoryRecordSchema,
+  }),
+  z.object({
+    created: z.boolean(),
+    document: memoryDocumentSnapshotSchema,
+    memory: memoryRecordSchema,
+  }),
 ]);
 
-const fullMemoryForgetResultSchema = z.object({
-  vault: z.string().min(1),
-  existed: z.boolean(),
-  document: memoryDocumentSnapshotSchema,
-  memory: memoryRecordSchema.nullable(),
-});
-
 const memoryForgetResultSchema = z.union([
-  fullMemoryForgetResultSchema,
-  fullMemoryForgetResultSchema.omit({ vault: true, document: true }),
+  z.object({
+    existed: z.boolean(),
+    memory: compactMemoryRecordSchema.nullable(),
+  }),
+  z.object({
+    existed: z.boolean(),
+    document: memoryDocumentSnapshotSchema,
+    memory: memoryRecordSchema.nullable(),
+  }),
 ]);
 
 export function registerMemoryCommands(cli: Cli.Cli) {
@@ -138,22 +149,26 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryShowOptionsSchema,
     output: memoryShowResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ MemoryRecordNotFoundError, readMemoryDocument }) => {
         if (options.recordOnly && !args.memoryId) {
           throw new VaultCliError("invalid_option", "--record-only requires a memory id.", {
             retryable: false,
             stage: "validation",
           });
         }
-        const memory = args.memoryId ? await getMemoryRecord(options.vault, args.memoryId) : null;
+        const document = await readMemoryDocument(options.vault);
+        const memory = args.memoryId ? document.records.find((record) => record.id === args.memoryId) ?? null : null;
         if (args.memoryId && !memory) {
           throw new MemoryRecordNotFoundError();
         }
 
         if (options.recordOnly && memory) {
-          return { memory };
+          return {
+            memory: options.full
+              ? memory
+              : projectMemoryRecordWithoutSource(memory),
+          };
         }
-        const document = await readMemoryDocument(options.vault);
         if (options.compact) {
           return {
             document: {
@@ -174,10 +189,18 @@ export function registerMemoryCommands(cli: Cli.Cli) {
           };
         }
 
+        if (options.full) {
+          return {
+            vault: options.vault,
+            document,
+            memory,
+          };
+        }
+
         return {
           vault: options.vault,
-          document,
-          memory,
+          document: projectMemoryDocumentWithoutSource(document),
+          memory: memory ? projectMemoryRecordWithoutSource(memory) : null,
         };
       });
     },
@@ -188,17 +211,16 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     args: z.object({
       displayName: memoryDisplayNameArgSchema,
     }),
-    options: memoryMutationOptionsSchema,
+    options: memoryWriteOptionsSchema,
     output: memoryUpsertResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ setMemoryDisplayName }) => {
         const result = await setMemoryDisplayName(options.vault, {
           displayName: args.displayName,
         });
         return {
-          ...(options.compact ? {} : { vault: options.vault, document: result.document }),
           created: result.created,
-          memory: result.record,
+          ...memoryWriteReceipt(options.full, result.document, result.record),
         };
       });
     },
@@ -221,7 +243,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
       demographics: memoryDemographicsSchema,
     }),
     async run({ options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ setMemoryDemographics }) => {
         if ((options.age !== undefined && !options.asOf)
           || (options.clearBirth && (options.age !== undefined || options.birthYear !== undefined))
           || (options.clearSex && options.biologicalSex !== undefined)) {
@@ -247,15 +269,14 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryUpsertOptionsSchema,
     output: memoryUpsertResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ upsertMemory }) => {
         const result = await upsertMemory(options.vault, {
           section: options.section as MemorySection,
           text: args.text,
         });
         return {
-          ...(options.compact ? {} : { vault: options.vault, document: result.document }),
           created: result.created,
-          memory: result.record,
+          ...memoryWriteReceipt(options.full, result.document, result.record),
         };
       });
     },
@@ -270,16 +291,15 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryUpdateOptionsSchema,
     output: memoryUpsertResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ updateMemory }) => {
         const result = await updateMemory(options.vault, {
           recordId: args.memoryId,
           section: options.section ?? null,
           text: args.text,
         });
         return {
-          ...(options.compact ? {} : { vault: options.vault, document: result.document }),
           created: false,
-          memory: result.record,
+          ...memoryWriteReceipt(options.full, result.document, result.record),
         };
       });
     },
@@ -290,17 +310,16 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     args: z.object({
       memoryId: memoryIdArgSchema,
     }),
-    options: memoryMutationOptionsSchema,
+    options: memoryWriteOptionsSchema,
     output: memoryForgetResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ forgetMemory }) => {
         const result = await forgetMemory(options.vault, {
           recordId: args.memoryId,
         });
         return {
-          ...(options.compact ? {} : { vault: options.vault, document: result.document }),
           existed: result.existed,
-          memory: result.record,
+          ...memoryWriteReceipt(options.full, result.document, result.record),
         };
       });
     },
@@ -309,9 +328,39 @@ export function registerMemoryCommands(cli: Cli.Cli) {
   cli.command(memory);
 }
 
-async function runMemoryCommand<TResult>(run: () => Promise<TResult>): Promise<TResult> {
+function projectMemoryRecordWithoutSource(record: MemoryRecord) {
+  const { sourceLine: _sourceLine, sourcePath: _sourcePath, ...projected } = record;
+  return projected;
+}
+
+function projectMemoryDocumentWithoutSource(document: MemoryDocumentSnapshot) {
+  const { markdown: _markdown, sourcePath: _sourcePath, records, ...rest } = document;
+  return {
+    ...rest,
+    records: records.map(projectMemoryRecordWithoutSource),
+  };
+}
+
+// The record is the readback; the whole document grows with memory, so it is opt-in.
+function memoryWriteReceipt<TRecord extends MemoryRecord | null>(
+  full: boolean | undefined,
+  document: MemoryDocumentSnapshot,
+  record: TRecord,
+) {
+  if (full) {
+    return { document, memory: record };
+  }
+  return {
+    memory: record && { id: record.id, section: record.section, text: record.text },
+  };
+}
+
+async function runMemoryCommand<TResult>(
+  run: (memory: typeof import("@murphai/core/memory")) => Promise<TResult>,
+): Promise<TResult> {
+  const memory = await import("@murphai/core/memory");
   try {
-    return await run();
+    return await run(memory);
   } catch (error) {
     if (error instanceof VaultCliError) {
       throw error;
@@ -339,14 +388,14 @@ async function runMemoryCommand<TResult>(run: () => Promise<TResult>): Promise<T
         },
       );
     }
-    if (error instanceof MemoryRecordNotFoundError) {
+    if (error instanceof memory.MemoryRecordNotFoundError) {
       throw new VaultCliError(
         "memory_not_found",
         "The requested canonical memory record does not exist.",
         { retryable: false, stage: "read" },
       );
     }
-    if (error instanceof MemoryPersistenceError) {
+    if (error instanceof memory.MemoryPersistenceError) {
       throw new VaultCliError(
         "memory_persistence_invalid",
         "The canonical memory write completed but could not be verified. Inspect canonical memory before deciding whether another write is necessary.",

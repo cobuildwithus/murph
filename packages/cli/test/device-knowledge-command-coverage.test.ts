@@ -22,15 +22,25 @@ import {
   type DeviceSyncServices,
 } from '../src/device-services.js'
 import type {
-  KnowledgeAbsentPageResult,
-  KnowledgeGetResult as KnowledgeShowResult,
+  KnowledgeGetResult,
   KnowledgeIndexRebuildResult,
   KnowledgeLintResult,
   KnowledgeListResult,
-  KnowledgeLogTailResult,
   KnowledgeSearchResult,
   KnowledgeUpsertResult,
 } from '@murphai/query'
+
+interface KnowledgeShowResult {
+  degradation?: KnowledgeGetResult['degradation']
+  page: Pick<
+    KnowledgeGetResult['page'],
+    'body' | 'pageRevisionDigest' | 'pageType' | 'slug' | 'status' | 'title'
+  > & { markdown?: string }
+}
+
+interface KnowledgeAbsentPageResult {
+  page: null
+}
 import { createVaultCli } from '../src/vault-cli.js'
 import {
   binPath,
@@ -351,7 +361,7 @@ test('device commands route every verb through the registered device service gro
 
 })
 
-test('knowledge commands round-trip the registered CLI against a temp vault', async () => {
+test('knowledge lint and index commands validate saved pages', async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-knowledge-command-coverage-',
   )
@@ -438,60 +448,6 @@ test('knowledge commands round-trip the registered CLI against a temp vault', as
     'sleep-continuity',
   ])
 
-  const listed = await runInProcessJsonCli<KnowledgeListResult>(cli, [
-    'knowledge',
-    'list',
-    '--vault',
-    vaultRoot,
-    '--page-type',
-    'pattern',
-    '--status',
-    'draft',
-  ])
-  assert.equal(listed.exitCode, null)
-  assert.equal(listed.envelope.ok, true)
-  assert.equal(listed.envelope.data.limit, 10)
-  assert.equal(listed.envelope.data.pageCount, 1)
-  assert.equal(listed.envelope.data.returnedCount, 1)
-  assert.equal(listed.envelope.data.totalCount, 1)
-  assert.equal(listed.envelope.data.truncated, false)
-  assert.equal(listed.envelope.data.degradation, null)
-  assert.equal(listed.envelope.data.pages[0]?.slug, upserted.envelope.data.page.slug)
-
-  const searched = await runInProcessJsonCli<KnowledgeSearchResult>(cli, [
-    'knowledge',
-    'search',
-    'magnesium sleep',
-    '--vault',
-    vaultRoot,
-    '--page-type',
-    'pattern',
-    '--status',
-    'draft',
-    '--limit',
-    '1',
-  ])
-  assert.equal(searched.exitCode, null)
-  assert.equal(searched.envelope.ok, true)
-  assert.equal(searched.envelope.data.total, 1)
-  assert.equal(searched.envelope.data.returnedCount, 1)
-  assert.equal(searched.envelope.data.truncated, false)
-  assert.equal(searched.envelope.data.degradation, null)
-  assert.equal(searched.envelope.data.hits[0]?.slug, upserted.envelope.data.page.slug)
-  assert.equal(searched.envelope.data.query, 'magnesium sleep')
-
-  const shown = await runInProcessJsonCli<KnowledgeShowResult>(cli, [
-    'knowledge',
-    'show',
-    upserted.envelope.data.page.slug,
-    '--vault',
-    vaultRoot,
-  ])
-  assert.equal(shown.exitCode, null)
-  assert.equal(shown.envelope.ok, true)
-  assert.equal(shown.envelope.data.degradation, null)
-  assert.match(shown.envelope.data.page.body, /# Magnesium and sleep continuity/u)
-
   const linted = await runInProcessJsonCli<KnowledgeLintResult>(cli, [
     'knowledge',
     'lint',
@@ -503,20 +459,6 @@ test('knowledge commands round-trip the registered CLI against a temp vault', as
   assert.equal(linted.envelope.data.ok, true)
   assert.equal(linted.envelope.data.problemCount, 1)
   assert.equal(linted.envelope.data.problems[0]?.severity, 'warning')
-
-  const tailed = await runInProcessJsonCli<KnowledgeLogTailResult>(cli, [
-    'knowledge',
-    'log',
-    'tail',
-    '--vault',
-    vaultRoot,
-    '--limit',
-    '1',
-  ])
-  assert.equal(tailed.exitCode, null)
-  assert.equal(tailed.envelope.ok, true)
-  assert.equal(tailed.envelope.data.count, 1)
-  assert.equal(tailed.envelope.data.entries[0]?.action, 'upsert')
 
   const rebuilt = await runInProcessJsonCli<KnowledgeIndexRebuildResult>(cli, [
     'knowledge',
@@ -599,7 +541,13 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
   )
 
   const cli = createVaultCli()
-  const listed = await runInProcessJsonCli<KnowledgeListResult>(cli, [
+  const listed = await runInProcessJsonCli<{
+    degradation?: KnowledgeListResult['degradation']
+    pageType?: string
+    pages: Array<Record<string, unknown>>
+    totalCount: number
+    truncated?: true
+  }>(cli, [
     'knowledge',
     'list',
     '--vault',
@@ -611,10 +559,12 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
   ])
   assert.equal(listed.exitCode, null)
   assert.equal(listed.envelope.ok, true)
-  assert.equal(listed.envelope.data.pageCount, 2)
-  assert.equal(listed.envelope.data.returnedCount, 2)
+  assert.equal(listed.envelope.data.pages.length, 2)
   assert.equal(listed.envelope.data.totalCount, 3)
   assert.equal(listed.envelope.data.truncated, true)
+  assert.equal('pageCount' in listed.envelope.data, false)
+  assert.equal('returnedCount' in listed.envelope.data, false)
+  assert.equal('pagePath' in (listed.envelope.data.pages[0] ?? {}), false)
   assert.deepEqual(listed.envelope.data.degradation, {
     issueCodes: ['parse_frontmatter'],
     issueCount: 12,
@@ -629,7 +579,13 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
     false,
   )
 
-  const searched = await runInProcessJsonCli<KnowledgeSearchResult>(cli, [
+  const searched = await runInProcessJsonCli<{
+    degradation?: KnowledgeSearchResult['degradation']
+    hits: Array<Record<string, unknown>>
+    query: string
+    total: number
+    truncated?: true
+  }>(cli, [
     'knowledge',
     'search',
     'recovery evidence',
@@ -641,8 +597,12 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
   assert.equal(searched.exitCode, null)
   assert.equal(searched.envelope.ok, true)
   assert.equal(searched.envelope.data.total, 3)
-  assert.equal(searched.envelope.data.returnedCount, 1)
+  assert.equal(searched.envelope.data.hits.length, 1)
   assert.equal(searched.envelope.data.truncated, true)
+  assert.equal('format' in searched.envelope.data, false)
+  assert.equal('returnedCount' in searched.envelope.data, false)
+  assert.equal('score' in (searched.envelope.data.hits[0] ?? {}), false)
+  assert.equal('pagePath' in (searched.envelope.data.hits[0] ?? {}), false)
   assert.deepEqual(
     searched.envelope.data.degradation,
     listed.envelope.data.degradation,
@@ -731,7 +691,11 @@ test('knowledge show returns complete content once and preserves explicit raw ex
   assert.equal(raw.envelope.ok, true)
   assert.equal(optionalRaw.envelope.ok, true)
   const compactPage = compact.envelope.data.page
-  assert.equal(Object.hasOwn(compactPage, 'markdown'), false)
+  assert.deepEqual(Object.keys(compact.envelope.data), ['page'])
+  assert.deepEqual(
+    Object.keys(compactPage).sort(),
+    ['body', 'pageRevisionDigest', 'pageType', 'slug', 'status', 'title'],
+  )
   assert.ok(compactPage.body.endsWith(body.trim()))
   assert.equal(compactPage.pageRevisionDigest, createHash('sha256').update(markdown).digest('hex'))
   assert.deepEqual(optional.envelope.data, compact.envelope.data)
@@ -767,7 +731,7 @@ test('optional knowledge show returns an absent page only when the graph confirm
   const absent = await show('synthetic-ledger', '--if-exists')
   assert.equal(absent.exitCode, null)
   assert.equal(absent.envelope.ok, true)
-  assert.deepEqual(absent.envelope.data, { degradation: null, page: null, slug: 'synthetic-ledger', vault: vaultRoot })
+  assert.deepEqual(absent.envelope.data, { page: null })
   const built = await runCli<KnowledgeAbsentPageResult>([
     'knowledge', 'show', 'synthetic-ledger', '--if-exists', '--vault', vaultRoot,
   ])
@@ -801,7 +765,8 @@ test('optional knowledge show returns an absent page only when the graph confirm
   assert.equal(strictMissing.envelope.error.code, 'knowledge_page_not_found')
   const degradedPresent = await show('present-ledger', '--if-exists')
   assert.equal(degradedPresent.envelope.ok, true)
-  assert.equal(degradedPresent.envelope.data.degradation?.issueCount, 1)
+  const degradedData = degradedPresent.envelope.data
+  assert.equal('degradation' in degradedData && degradedData.degradation?.issueCount, 1)
 
   await assert.rejects(readFile(path.join(vaultRoot, 'derived/knowledge/pages/synthetic-ledger.md'), 'utf8'))
   await assert.rejects(readFile(path.join(vaultRoot, 'derived/knowledge/log.md'), 'utf8'))
@@ -868,9 +833,7 @@ test('shipped vault-cli MCP keeps structured knowledge_show results for strict a
 
     const absent = await show(4, { slug: 'absent-ledger', ifExists: true })
     assert.equal(absent.result?.isError, undefined)
-    assert.deepEqual(absent.result?.structuredContent, {
-      degradation: null, page: null, slug: 'absent-ledger', vault: vaultRoot,
-    })
+    assert.deepEqual(absent.result?.structuredContent, { page: null })
 
     const strictMissing = await show(5, { slug: 'absent-ledger' })
     assert.equal(strictMissing.result?.isError, true)

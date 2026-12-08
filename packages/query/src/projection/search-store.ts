@@ -13,11 +13,10 @@ import {
   type SearchResult,
 } from "../search-shared.ts";
 import {
-  assertQueryProjectionTables,
   expectEnumString,
   expectNullableString,
   expectString,
-  openQueryProjectionDatabase,
+  withSectionDatabase,
   parseJsonValue,
   type DatabaseSync,
   type QueryProjectionLocation,
@@ -94,7 +93,7 @@ export function insertSearchDocuments(
 }
 
 export function searchQueryProjection(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   query: string,
   filters: SearchFilters,
 ): SearchResult {
@@ -110,14 +109,7 @@ export function searchQueryProjection(
     };
   }
 
-  const database = openQueryProjectionDatabase(location, {
-    create: false,
-    readOnly: true,
-  });
-
-  try {
-    assertQueryProjectionTables(database, location);
-
+  return withSectionDatabase(source, "entities", (database) => {
     const whereClauses: string[] = ["query_search_fts MATCH ?"];
     const parameters: Array<string | number> = [buildFtsQuery(terms)];
     const includeSamples = wantsSampleRows(filters);
@@ -197,9 +189,7 @@ export function searchQueryProjection(
       normalizedQuery,
       filters,
     );
-  } finally {
-    database.close();
-  }
+  });
 }
 
 function appendEqualityFilters(

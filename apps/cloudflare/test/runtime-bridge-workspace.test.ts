@@ -433,9 +433,15 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       }),
       "utf8",
     );
-    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query.sqlite"), "projection\n", "utf8");
-    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query.sqlite-shm"), "projection-shm\n", "utf8");
-    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query.sqlite-wal"), "projection-wal\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query-entities.sqlite"), "projection\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query-metrics.sqlite"), "projection-metrics\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query-wearables.sqlite"), "projection-wearables\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query.sqlite"), "projection-wearables\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query.sqlite-wal"), "projection-wearables\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query.sqlite-shm"), "projection-wearables\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query-entities.sqlite.tmp"), "projection-wearables\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query-metrics.sqlite.tmp"), "projection-wearables\n", "utf8");
+    await writeFile(path.join(vaultRoot, ".runtime", "projections", "query-wearables.sqlite.tmp"), "projection-wearables\n", "utf8");
     await writeFile(path.join(vaultRoot, ".runtime", "projections", "inboxd.sqlite"), "other-projection\n", "utf8");
     await writeFile(path.join(vaultRoot, ".runtime", "cache", "cache.txt"), "cache\n", "utf8");
     await writeFile(path.join(vaultRoot, ".runtime", "tmp", "temp.txt"), "tmp\n", "utf8");
@@ -500,9 +506,14 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
     expect(entries).toContain("vault/note.md");
     expect(entries).toContain("vault/.runtime/operations/assistant/sessions/session.json");
     expect(entries).toContain(`home/.codex-hosted/${rolloutRelativePath}`);
-    expect(entries).toContain("vault/.runtime/projections/query.sqlite");
-    expect(entries).toContain("vault/.runtime/projections/query.sqlite-shm");
-    expect(entries).toContain("vault/.runtime/projections/query.sqlite-wal");
+    expect(entries).toContain("vault/.runtime/projections/query-entities.sqlite");
+    expect(entries).toContain("vault/.runtime/projections/query-metrics.sqlite");
+    expect(entries).toContain("vault/.runtime/projections/query-wearables.sqlite");
+    expect(entries.filter(entry => entry.startsWith("vault/.runtime/projections/query"))).toEqual([
+      "vault/.runtime/projections/query-entities.sqlite",
+      "vault/.runtime/projections/query-metrics.sqlite",
+      "vault/.runtime/projections/query-wearables.sqlite",
+    ]);
     expect(entries).not.toContain("vault/.runtime/projections/inboxd.sqlite");
     expect(entries).not.toContain("vault/.runtime/cache/cache.txt");
     expect(entries).not.toContain("vault/.runtime/tmp/temp.txt");
@@ -2268,58 +2279,6 @@ function createCheckpointInput<
     redactedStatus: {},
     state,
   };
-}
-
-async function writeExperimentMarkdown(inputVaultRoot: string, input: {
-  includeProtocolFields: boolean;
-  relativePath: string;
-}): Promise<void> {
-  await mkdir(path.dirname(path.join(inputVaultRoot, input.relativePath)), {
-    recursive: true,
-  });
-  await writeFile(
-    path.join(inputVaultRoot, input.relativePath),
-    createExperimentMarkdown({ includeProtocolFields: input.includeProtocolFields }),
-    "utf8",
-  );
-}
-
-function createExperimentMarkdown(input: { includeProtocolFields: boolean }): string {
-  const protocolFields = input.includeProtocolFields
-    ? `commonsProtocolRef:
-  key: protocol_variant:dry-sauna/murph-finnish-standard-3x-week
-  pageRevisionId: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-  runSpecRevisionId: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-  testPlanId: rhr-21d
-effectiveProtocolSnapshot:
-  effectiveSpecHash: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  doseSignature: 15-20 min dry sauna, 3 sessions/week
-  modality: dry sauna
-  frequency:
-    sessionsPerWeek: 3
-  durationMinutes:
-    min: 15
-    max: 20
-  targetSessions: 9
-  minimumUsefulSessions: 6
-`
-    : "";
-
-  return `---
-schemaVersion: murph.frontmatter.experiment.v1
-docType: experiment
-experimentId: exp_01KQQYJGP8XF78MBXD9R2RAG14
-slug: finnish-dry-sauna-may-2026
-status: active
-title: Finnish Dry Sauna May 2026
-startedOn: "2026-05-01"
-${protocolFields}---
-# Finnish Dry Sauna May 2026
-
-## Plan
-
-Run the sauna protocol and review the resulting biomarker trend.
-`;
 }
 
 function createPlatform(input: {

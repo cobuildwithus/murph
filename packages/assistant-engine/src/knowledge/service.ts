@@ -1,4 +1,4 @@
-import { access, readFile, stat } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
   canonicalPathResource,
@@ -65,7 +65,7 @@ const KNOWLEDGE_PROBLEM_SEVERITY_ORDER: Record<KnowledgeLintProblem['severity'],
 export interface KnowledgeUpsertInput {
   body: string
   clearLibrarySlugs?: boolean | null
-  expectedMarkdown?: string
+  expectedMarkdown?: string | null
   librarySlugs?: string[] | null
   vault: string
   title?: string | null
@@ -182,7 +182,10 @@ export async function upsertKnowledgePage(
     run: async () => {
       const { graph } = await readDerivedKnowledgeGraphWithIssues(input.vault)
       const existingPage = requireUniqueKnowledgePageBySlug(graph, slug, 'upsert')
-      if (input.expectedMarkdown !== undefined) {
+      if (input.expectedMarkdown === null && existingPage) {
+        throw new VaultCliError('knowledge_page_conflict', 'Knowledge page was created before the guarded update.')
+      }
+      if (typeof input.expectedMarkdown === 'string') {
         if (!existingPage) {
           throw new VaultCliError(
             'knowledge_page_conflict',
@@ -270,14 +273,13 @@ export async function upsertKnowledgePage(
         summary: `Upserted derived knowledge page "${title}".`,
       })
 
-      const indexResult = await rebuildKnowledgeIndex(
+      const { result: indexResult, graph: refreshedGraph } = await rebuildKnowledgeIndexWithGraph(
         { vault: input.vault },
         {
           now: () => new Date(savedAt),
           saveText,
         },
       )
-      const refreshedGraph = await readDerivedKnowledgeGraph(input.vault)
       const page = requireUniqueKnowledgePageBySlug(refreshedGraph, slug, 'reload')
 
       if (!page) {
@@ -441,14 +443,13 @@ export async function appendKnowledgePageSection(
         summary: `Appended section "${heading}" to derived knowledge page "${title}".`,
       })
 
-      const indexResult = await rebuildKnowledgeIndex(
+      const { result: indexResult, graph: refreshedGraph } = await rebuildKnowledgeIndexWithGraph(
         { vault: input.vault },
         {
           now: () => new Date(savedAt),
           saveText,
         },
       )
-      const refreshedGraph = await readDerivedKnowledgeGraph(input.vault)
       const page = requireUniqueKnowledgePageBySlug(refreshedGraph, slug, 'reload')
 
       if (!page) {
@@ -734,13 +735,19 @@ export async function rebuildKnowledgeIndex(
   input: KnowledgeMaintenanceInput,
   dependencies: Pick<KnowledgeServiceDependencies, 'now' | 'saveText'> = {},
 ): Promise<KnowledgeIndexRebuildResult> {
+  return (await rebuildKnowledgeIndexWithGraph(input, dependencies)).result
+}
+
+async function rebuildKnowledgeIndexWithGraph(
+  input: KnowledgeMaintenanceInput,
+  dependencies: Pick<KnowledgeServiceDependencies, 'now' | 'saveText'>,
+): Promise<{ result: KnowledgeIndexRebuildResult; graph: DerivedKnowledgeGraph }> {
   return await withCanonicalResourceLocks({
     vaultRoot: input.vault,
     resources: [canonicalPathResource(DERIVED_KNOWLEDGE_INDEX_PATH)],
     run: async () => {
-      const graph = toGenericKnowledgeGraph(
-        await readDerivedKnowledgeGraph(input.vault),
-      )
+      const refreshedGraph = await readDerivedKnowledgeGraph(input.vault)
+      const graph = toGenericKnowledgeGraph(refreshedGraph)
       const generatedAt = (dependencies.now ?? (() => new Date()))().toISOString()
       const markdown = renderDerivedKnowledgeIndex(graph, generatedAt)
 
@@ -753,7 +760,7 @@ export async function rebuildKnowledgeIndex(
         summary: 'Rebuilt the derived knowledge index.',
       })
 
-      return {
+      const result: KnowledgeIndexRebuildResult = {
         indexPath: DERIVED_KNOWLEDGE_INDEX_PATH,
         pageCount: graph.nodes.length,
         pageTypes: orderedUniqueStrings(
@@ -764,6 +771,7 @@ export async function rebuildKnowledgeIndex(
         rebuilt: true,
         vault: input.vault,
       }
+      return { result, graph: refreshedGraph }
     },
   })
 }
@@ -1136,7 +1144,6 @@ async function assertKnowledgeFileReadable(vaultRoot: string, absolutePath: stri
       sourceAbsolutePath = await resolveAssistantVaultPath(vaultRoot, source.sourcePath, 'file path')
     }
   }
-  await access(sourceAbsolutePath)
   const stats = await stat(sourceAbsolutePath)
   if (!stats.isFile()) {
     throw new Error('Path is not a file.')

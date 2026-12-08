@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { RETIRED_WORKER_SECRET_NAMES } from "../scripts/deploy-retired-inference-secrets.ts";
 import { createRunnerReleaseProvider } from "../scripts/runner-release-provider.ts";
 
 vi.mock("node:timers/promises", () => ({ setTimeout: async () => {} }));
@@ -19,6 +20,16 @@ describe("recent Worker version metadata", () => {
       "https://api.cloudflare.com/client/v4/accounts/fixture%2Faccount/workers/scripts/worker%2Fname%3F/versions?per_page=2",
     );
     expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({ method: "GET", cache: "no-store" });
+  });
+
+  it("reads three ordered versions when proving a two-upload recovery", async () => {
+    const ids = ["latest", "older", "live"];
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      success: true, result: { items: ids.map(id => ({ id })) },
+    }));
+    await expect(createRunnerReleaseProvider({ accountId: "fixture", apiToken: "fixture", fetchImpl })
+      .readRecentWorkerVersionIds("worker", 3)).resolves.toEqual(ids);
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toMatch(/per_page=3$/);
   });
 
   it("accepts a Worker with only one uploaded version", async () => {
@@ -53,9 +64,31 @@ describe("recent Worker version metadata", () => {
   });
 });
 
+describe("rollback deployment history", () => {
+  const sequence = ["live", "newest", "older", "live"];
+  it.each(["exact", "reordered", "split", "missing", "foreign"])("validates the full sequence: %s", async scenario => {
+    const ids = scenario === "reordered" ? ["live", "older", "newest", "live"] : [...sequence];
+    if (scenario === "missing") ids.pop();
+    if (scenario === "foreign") ids[3] = "other";
+    const deployments = ids.map((id, index) => ({ versions: [{ version_id: id, percentage: index === 2 && scenario === "split" ? 90 : 100 }] }));
+    const api = createRunnerReleaseProvider({ accountId: "account", apiToken: "test", fetchImpl: async () => Response.json({ success: true, result: { deployments } }) });
+    const read = api.assertRollbackHistory("worker", "live", ["newest", "older"]);
+    if (scenario === "exact") await expect(read).resolves.toBeUndefined();
+    else await expect(read).rejects.toThrow("exact staged Worker deployments");
+  });
+});
 describe("native Worker secret retirement", () => {
   const input = { workerName: "worker/name?", versionMessage: "fixture retirement message", versionTag: "fixture-retirement-tag" };
 
+  it("references an exact live binding in the provider patch without its value", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ success: true, result: { id: "fresh" } }));
+    const binding = { type: "inherit" as const, version_id: "live-id" };
+    await createRunnerReleaseProvider({ accountId: "account", apiToken: "test", fetchImpl })
+      .removeRetiredInferenceSecrets({ ...input, retainedSecrets: { RETAINED: binding } });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)).env).toEqual({
+      ...Object.fromEntries(RETIRED_WORKER_SECRET_NAMES.map(name => [name, null])), RETAINED: binding,
+    });
+  });
   it("removes exactly the retired secrets in one merge patch and returns only the new version ID", async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
       success: true, result: { id: "retired-version", privateFixture: "discarded" },
@@ -72,7 +105,29 @@ describe("native Worker secret retirement", () => {
       Authorization: "Bearer fixture-token", "Content-Type": "application/merge-patch+json",
     });
     expect(JSON.parse(String(request?.body))).toEqual({
-      env: { VENICE_API_KEY: null, VERCEL_AI_API_KEY: null },
+      env: {
+        BRAVE_API_KEY: null,
+        CLOUDFLARE_IMAGES_API_KEY: null,
+        EXA_API_KEY: null,
+        GARMIN_CLIENT_ID: null,
+        GARMIN_CLIENT_SECRET: null,
+        HOSTED_AI_USAGE_GATE_ALLOW_SIGNING_KEY_ID: null,
+        HOSTED_AI_USAGE_GATE_ALLOW_SIGNING_SECRET: null,
+        HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID: null,
+        HOSTED_EXECUTION_AUTOMATION_RECIPIENT_PUBLIC_JWK: null,
+        HOSTED_EXECUTION_RECOVERY_RECIPIENT_PUBLIC_JWK: null,
+        HOSTED_EXECUTION_SMALL_RUNNER_MEMBER_SHA256: null,
+        HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET: null,
+        OURA_CLIENT_ID: null,
+        OURA_CLIENT_SECRET: null,
+        STRAVA_CLIENT_ID: null,
+        STRAVA_CLIENT_SECRET: null,
+        STRAVA_WEBHOOK_SIGNING_SECRET: null,
+        VENICE_API_KEY: null,
+        VERCEL_AI_API_KEY: null,
+        WHOOP_CLIENT_ID: null,
+        WHOOP_CLIENT_SECRET: null,
+      },
       annotations: { "workers/message": input.versionMessage, "workers/tag": input.versionTag },
     });
   });

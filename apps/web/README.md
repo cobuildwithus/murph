@@ -49,7 +49,7 @@ Device-sync webhook freshness is a dirty-state path instead: web records
 trace/audit facts, widens per-connection dirty resources, completes the trace in
 that transaction, and appends one deterministic `device-sync.wake` mailbox
 handoff only when the connection moves clean-to-dirty. Routine Junction daily
-totals defer that handoff up to thirty minutes and the scheduled recovery sweep
+totals defer that handoff up to two hours and the scheduled recovery sweep
 releases it. Already-dirty level hints coalesce without another mailbox row. The dirty row remains the source of truth;
 the mailbox row is only the durable handoff into the normal Temporal wake path.
 Post-commit Temporal signal failures are logged as best-effort mailbox handoff
@@ -209,32 +209,7 @@ combinations preserve identical request and response contracts; only new Web
 emits this optional log. A fresh revert or forward-fix must pass current Web
 production admission; restoring an old deployment is not the recovery path.
 
-## Health-data withdrawal rollback floor
-
-Deploy the consent-aware Cloudflare Worker before the Web deployment that can
-record explicit `launch.health-data = revoked` events, then promote Web
-immediately. The short Worker-first window is intentionally fail closed for
-runtime admission if old Web does not expose the signed consent callback. Old
-Web cannot create the new withdrawal event through the product flow.
-
-Once the consent-aware Web deployment can record a revocation, both that Web
-artifact and the compatible Worker are hard rollback floors. An older Web build
-does not enforce the persisted revoke at Web-only provider webhooks, scheduled
-sync, messaging, or cross-member shared-data reads; retaining the signed
-callback route protects only Worker runtime admission and cannot make that
-legacy Web consumer safe. Do not independently roll either plane below the
-floor after cutover. Recover with a coordinated forward fix on the compatible
-pair. A separately proposed rollback artifact would need complete proof for
-every Web- and Worker-owned authority reader, not a callback-only compatibility
-shim.
-
-The supported post-cutover matrix is therefore the consent-aware Web with the
-consent-aware Worker. Focused proof covers a revoked Worker runtime admission,
-a revoked Web webhook/sync admission, and a revoked grantor shared-data read.
-Missing legacy grants remain compatible within those current artifacts; they
-are not a reason to restore pre-consent readers.
-
-## Browser-vault dashboard loading
+## Dashboard sign-in prompt
 
 Signed-out visits to the shared `(dashboard)` route group automatically open
 the existing auth dialog once per pathname. Dismissing it keeps the page usable;
@@ -244,60 +219,7 @@ Signed-in and authentication-unavailable states do not trigger the prompt.
 The root auth provider derives this scope from Next's selected layout segment,
 so dashboard pages do not maintain separate route lists or dialog owners.
 
-Browser-vault dashboard sessions and public-homepage preparation read only the
-published replica ref and workspace version. Refresh orchestration is imported
-only when the existing after-response refresh path needs it. The browser loader
-constructs one query client for the route's requested capability; the combined
-metrics/labs client reuses its metrics client's core access. Session
-reauthorization, exact replica identity,
-route-scoped shard retention, and encrypted transport remain unchanged.
-
-## Browser-vault member-proof rollback floor
-
-Successful browser-vault session responses in the `empty` and `not_modified`
-states carry the authenticated member's non-empty `memberId`. Ready responses
-bind that identity through the encrypted replica AAD's `userId` instead of a
-redundant top-level field. The browser client fails closed when either
-non-ready success response omits its member proof; only the local synthetic
-401/403 empty result intentionally uses `memberId: null`.
-
-PR #586 is the permanent hosted-web rollback floor for this contract. The
-production alias and retained ready deployments were proved to descend that
-producer before the omitted-field reader was removed. Do not roll the Web
-alias below #586: a browser loaded from a current deployment can outlive an
-alias change and reject an older producer's unproved response. For an incident,
-deploy a forward fix or roll forward to #586 or newer.
-
-## Approval-outcome deployment compatibility
-
-Approval decisions unconditionally append the generation-scoped reconciliation
-wake. Keep Web at the first bundle that serves the internal action-approval read
-route or newer, and keep the runtime at the first bundle that parses
-`runtime.pending-effects-reconcile-requested` or newer. A rollback below either
-permanent floor requires a separate migration or a forward fix that removes the
-dependency; there is no environment toggle that makes a below-floor rollback
-safe. See `agent-docs/references/hosted-runtime-protocol.md` and
-`apps/cloudflare/DEPLOY.md` for the durable-row and committed-snapshot proof
-required before any such migration.
-
-## Direct-login deferred-checkpoint deployment compatibility
-
-A completed direct-login handoff now means "the user completed takeover; the
-profile checkpoint is pending until an authorized resume," rather than "the
-profile checkpoint already finished." That persisted semantic change is
-necessary for Done to return before Kernel stop/save/replacement work. A prior
-web bundle will instead reuse the old task browser, mark the run running, and
-consume `pendingHandoffId` without performing the deferred checkpoint.
-
-The first production web deployment containing the deferred-checkpoint claim is
-therefore the rollback floor while any matching active row can exist. Record the
-production alias at that head and confirm prior web functions have drained before
-treating the rollout as established. Do not roll below the floor until a database
-check proves there is no active `awaiting_user` run whose pending direct-login
-handoff has non-null `completedAt` and status `completed` or `checkpointing`.
-After deferred writes stop, waiting one full one-hour active-run TTL before that
-zero-row check provides the bounded drain condition. This is a web-only rollout;
-it does not require a coordinated Cloudflare deployment.
+## Idle-shutdown checkpoint commits
 
 When a valid `idle_shutdown` checkpoint matches the locked workspace version,
 web commits it even if a newer durable conversation row is pending. The same CAS
@@ -308,6 +230,9 @@ immediately; during retention-only work or shutdown, the durable mailbox row
 remains the recovery source. Current
 web does not return `foreground_pending`; that response remains runner/parser
 compatibility for old web deployments only.
+
+## Device-sync provider registration
+
 Hosted device-sync provider registration is intentionally shared with
 `@murphai/device-syncd/config`; `apps/web` should reuse that assembly path
 instead of maintaining an app-local provider list or provider-config object.
@@ -323,7 +248,7 @@ claim direct Zepp cloud access, or promise historical backfill. The
 conversation handoff reuses Murph's existing contact routing and runtime voice
 memo tool.
 
-## Device-sync wake epoch rollout
+## Device-sync wake epochs
 
 Connection-scoped `device-sync.wake` items carry the connection row's
 `connectedAt` epoch. The runtime consumes a missing or mismatched epoch as
@@ -342,20 +267,6 @@ finishes first or observes the supersession on retry instead of aborting
 reconnect. Already-accepted companion-HRV payloads remain pending because their
 canonical import is authorization-independent.
 
-For the first production rollout, deploy Cloudflare and the runner with
-`container_rollout=immediate`, prove the exact new runner fingerprint, and then
-deploy Web. The short runner-first window fails closed for legacy
-connection-scoped hints while still hydrating the current snapshot; later
-scheduled, manual, or provider wakes emitted by the new Web producer carry the
-epoch and resume normal work. Never deploy Web first because an old runner does
-not enforce the new authority field.
-
-Once Web has emitted an epoch-bearing wake, do not independently roll the runner
-below the epoch-aware bundle while that wake or in-flight work may remain.
-Prefer a forward fix. A temporary Web-only rollback with the new runner retained
-is safety preserving but degrades legacy connection-scoped work and may fail
-old-Web apply parsing, so restore the compatible Web release promptly.
-
 ## Wearable no-data outreach preference rollout
 
 Apply the additive preference-table migration, deploy the preference-aware Web,
@@ -371,26 +282,16 @@ exist: it would ignore stored off or longer-wait authority, and account deletion
 could leave the foreign-key-free preference row orphaned. Recovery is a forward
 deploy of a compatible Web; the additive table and rows may remain in place.
 
+## Hosted E2E test support
+
 Hosted E2E orchestration helpers live under `apps/web/test/support`, not
 `apps/web/src`. Application source should expose production runtime seams such
 as client factories and dependency-bearing functions; the testkit owns smoke-env
 adaptation, seed composition, and cross-app E2E imports.
 
-## Saved biomarker reference context
+## Settings data export
 
-Saved lab-result pages keep the imported source flag and per-result laboratory
-range authoritative. A normalized latest source range may appear on the chart
-as two dashed boundary rules or an exact one-sided limit. If the latest
-comparable result has no usable numeric source range, the server may provide an exact-unit,
-sourced Health Commons range labeled `Published adult comparator`; its legend
-states that it is not the reporting lab's range. The browser requires an exact
-unit and eligible coarse specimen kind, and it does not infer ranges, convert
-units, or use a comparator to relabel the result. The initial catalog contains
-named Mayo Clinic Laboratories adult serum intervals for chloride, LDH,
-phosphate, and total protein. Missing, mismatched, and context-dependent
-specimens omit the comparator.
-
-The `/settings` Data & privacy export uses that same in-browser browser-vault replica path. It downloads the decrypted `murph.browser-vault-replica` JSON that dashboard pages can already read, rather than making the primary user export the older hosted account metadata bundle.
+The `/settings` Data & privacy export uses the in-browser browser-vault replica path. It downloads the decrypted `murph.browser-vault-replica` JSON that dashboard pages can already read, rather than making the primary user export the older hosted account metadata bundle.
 
 ## Core responsibilities
 
@@ -555,7 +456,7 @@ The hosted Prisma schema keeps ownership sharp and nested:
   adapters normalize Linq and Telegram evidence into this Web-owned state; the
   assistant and browser never own attribution or grant authority.
 - `HostedProductFeedback` owns assistant-captured structured product feedback
-  with only a bounded product-only summary, kind, and optional changelog ids;
+  with only a bounded product-only summary and kind;
   the summary-content policy (de-identification contract and best-effort
   deterministic redaction) is owned by `agent-docs/SECURITY.md`
 - `HostedPhoneCall` owns one member-bound Retell phone-call row per real call
@@ -795,8 +696,6 @@ See `.env.example` for a working template.
 
 Required:
 
-- `DATABASE_URL`
-- `HOSTED_DEVICE_ROUTING_INDEX_KEY`
 - `HOSTED_APP_SESSION_HMAC_KEY` as a dedicated canonical 32-byte base64url
   key. It remains in use by billing quotes, referrals, device callbacks and
   recovery witnesses after legacy browser sessions retire; keep it Web-only.
@@ -806,60 +705,34 @@ Required:
 - `HOSTED_BETTER_AUTH_ENABLED=true` to issue new login sessions. Pausing
   issuance preserves existing session reads, renewal and logout.
 
-Required for production migrations:
-
-- `DIRECT_DATABASE_URL`
-
-Required for live Labs discovery:
-
-- `JUNCTION_API_KEY`
-
-This is the same canonical Junction credential used by hosted device sync.
-Labs discovery keeps the key server-only, targets the code-owned production US
+`JUNCTION_API_KEY` is the same canonical Junction credential used by hosted
+device sync. Labs discovery keeps the key server-only, targets the code-owned production US
 origin, and serves signed
 `POST /api/internal/hosted-execution/labs/tool` through one stateless service.
 No catalog, query, or ZIP is persisted.
 
-Required for the hosted device-sync lane in addition:
-
-- `JUNCTION_CLIENT_USER_ID_SECRET`
-- `JUNCTION_ENV`
-- `JUNCTION_REGION`
-
-Required for hosted Linq ingress:
-
-- `LINQ_WEBHOOK_SECRET`
+The production Linq canary's reset and outcome endpoints authenticate GitHub
+Actions OIDC for the trusted main-branch canary workflow. The audience is
+`https://www.withmurph.ai/linq-production-canary`; the fixed target stays in
+`HOSTED_ONBOARDING_LINQ_PRODUCTION_CANARY_PHONE_NUMBER`. Reset tokens are
+single-use; status tokens are not consumed. The controller requests a fresh
+short-lived token per request and requires job-scoped `id-token: write`.
+There is no static bearer path. See
+[production canary operations](../../agent-docs/operations/live-provider-canaries.md).
 
 Optional but recommended:
 
-- `DEVICE_SYNC_PUBLIC_BASE_URL`
-- `DEVICE_SYNC_ALLOWED_MUTATION_ORIGINS`
-- `DEVICE_SYNC_ALLOWED_RETURN_ORIGINS`
-- `DEVICE_SYNC_TRUSTED_USER_ASSERTION_HEADER`
-- `DEVICE_SYNC_TRUSTED_USER_SIGNATURE_HEADER`
-- `DEVICE_SYNC_TRUSTED_USER_SIGNING_SECRET`
-- `HOSTED_WEB_BASE_URL`
 - `MURPH_LABELS_DB_URL` for the shared product labels Postgres database required by `/api/foods` and `/api/supplements`
+- `MURPH_DOCTOR_DIRECTORY_DB_URL` for the read-only (pooled) CMS doctor directory database; unset means clinical records search returns no local doctors
 - `MURPH_DATA_API_KEY` for server-to-server data API auth on `/api/foods` and `/api/supplements`; hosted Cloudflare owns the same secret for Worker-side injection and the key must not be exposed to browsers or runner env
-- `CRON_SECRET`
-- `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK`
-- `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID`
-- `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON`
 
 Rollout gates:
 
 - `HOSTED_USAGE_REFERRALS_ENABLED=1` enables referral arming, fresh-group
-  binding, and qualification observation. Every other value fails closed. Do
-  not enable it until normal migration
-  `20260728030000_hosted_usage_referral_credit_entry_constraints` is live, the
-  previous Vercel function window has drained, and projection-only contract
-  migration
-  `20260728031000_resynchronize_hosted_usage_credit_purchase_grants` has
-  applied.
+  binding, and qualification observation. Every other value fails closed.
 
 Required when hosted computer-use is enabled:
 
-- `KERNEL_API_KEY`
 - `HOSTED_COMPUTER_PROFILE_NAMESPACE`, unique per hosted computer-use trust
   boundary. Keep production stable; previews should use a deployment/branch
   namespace or disable the persistent computer-use profile.
@@ -868,10 +741,9 @@ The Kernel API key stays in `apps/web` only. Cloudflare-hosted execution reaches
 computer-use through signed `web-control.worker` callbacks; neither Cloudflare
 nor Codex dynamic tool payloads receive raw Kernel credentials or live-view
 URLs.
-Kernel live-view origins are code-owned from Kernel's documented
-`*.kernel.sh:8443` and `*.onkernel.com:8443` host families rather than
-operator-managed environment configuration. One canonical host-suffix list
-derives the HTTPS iframe, HTTPS/WebSocket CSP, and URL-validation policies. A
+The HTTPS iframe, HTTPS/WebSocket CSP, and URL validator share one Kernel
+live-view policy. It allows `*.kernel.sh` and `*.onkernel.com` on default
+port 443 and explicit port 8443. A
 Kernel browser session remains available to Web-owned automation when its
 optional live-view URL does not match those sources; direct handoff validates
 the stored URL before publishing a link, and Managed Auth validates before
@@ -921,15 +793,17 @@ set, then prefers records with a reported package size, then keeps the existing
 relevance order. It does not claim sales or usage popularity. Supplement
 searches retain their existing ranking path. Food retrieval admits at
 most 250 literal exact-name rows and 10,000 GIN full-text matches before
-similarity scoring and canonical-key deduplication. When the
-GIN set reaches that cap and may be truncated, one GiST branch admits up to
-10,000 strict-word-nearest names to recover stronger full-text candidates. An
-unsaturated GIN set is already exhaustive and skips that whole-catalog scan.
-When FTS finds nothing, the one GiST branch instead uses whole-name distance
-and its matching whole-name threshold. That shared metric keeps eligible typo
-matches ahead of ineligible names before the cap. The bounded admissions
-preserve representative choice and canonical diversity across the established
-5,000-row boundary and ineligible-neighbor fixtures. Ranking is deterministic
+similarity scoring and canonical-key deduplication. A GIN set that reaches
+that cap is ranked as admitted; no query orders the whole catalog by name
+distance, because that scan cannot finish inside the labels database statement
+timeout on the live catalog. When FTS finds nothing, typo recovery admits the
+1,000 nearest names that pass the whole-name similarity threshold. The
+threshold is the GiST index condition, so the scan reads only eligible names.
+Strict-word recovery runs only when no whole name is similar and admits up to
+1,000 strict-word matches unordered. The full-text admission preserves
+representative choice and canonical diversity across the established
+5,000-row boundary; typo recovery ranks only within its nearest-name bound.
+Ranking is deterministic
 within the admitted set; it is intentionally not an exhaustive whole-catalog
 ranking. After deduplication and any evidence, popularity, or comparison filters,
 food-name searches apply the complete deterministic order and LIMIT/OFFSET before
@@ -1011,13 +885,14 @@ conservative conflicts; earlier bypasses do not suppress them. Platform DDoS
 mitigation outside the project configuration is not observable by this check.
 
 The Apple association route serves public JSON with a one-hour cache and no
-session or redirect. Only `G9DJH2XUMK.ai.withmurph.app` claims `/recap/*` and
-`/g/*` through `applinks.details[].appIDs` and `components`; referrals and all
-other paths remain Web links. The body is the same on every host. The proxy
+session or redirect. The production app `G9DJH2XUMK.ai.withmurph.app` claims
+`/recap/*`, `/g/*`, `/connect/?*` and `/wins/*` through
+`applinks.details[].appIDs` and `components`. The body is the same on every host. The proxy
 matcher excludes the route; Next's global security headers do not change its
 content type or cache policy. No i18n, redirect or trailing-slash override
 applies to its canonical URL. The existing `/recap/[gameId]` and `/g/[token]`
-pages remain the fallbacks when the app is not installed. App builds before the
+pages remain the fallbacks when the app is not installed. The win fallback
+renders the same generic handoff for every well-formed reference. App builds before the
 game (App Store 1.1.23 and earlier) also claim www and send every universal link
 to their Telegram handler, so an invite opened there lands in the app without
 the game; builds with the game route `/g/<token>` to the pending invite. The iOS
@@ -1035,17 +910,9 @@ Expect 200, `application/json`, the production recap and invite body, and no
 `Location` or `Set-Cookie` from the origin. Then test a recap link and an invite
 link from Messages with and without the compatible app installed.
 
-Provider-owned webhook-admin settings:
-
 Hosted onboarding extras:
 
-- `HOSTED_ONBOARDING_PUBLIC_BASE_URL`
 - `HOSTED_ONBOARDING_ALLOWED_MUTATION_ORIGINS` for explicit trusted browser mutation origins. Leave empty in production unless a deliberate first-party frontend origin must mutate the same hosted state; do not include loopback origins in production.
-- `HOSTED_CONTACT_PRIVACY_KEYS`
-- `HOSTED_DEVICE_ROUTING_INDEX_KEY`
-- `HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION`
-- `HOSTED_MAILBOX_FINGERPRINT_KEY`
-- `HOSTED_ONBOARDING_SIGNUP_PHONE_NUMBER`
 - `RESEND_API_KEY`, `HOSTED_SIGNUP_WELCOME_EMAIL_FROM`, and `HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME` enable the plain-text post-activation signup welcome email to the member's verified email address, or to the Stripe checkout email when no verified email is linked yet. Leave any of them unset to disable the send path.
 - `HOSTED_SIGNUP_NOTIFICATION_EMAILS` optionally enables a plain-text internal notification to comma-separated recipients after hosted onboarding commits a member activation. Starter enrollment, the Checkout success return, Stripe reconciliation, and Family invite acceptance from the browser, Linq, or Telegram register one post-response task at their first post-commit boundary and share the same canonical-access, durable per-member notification gate. The fixed identity configured by `HOSTED_ONBOARDING_LINQ_PRODUCTION_CANARY_PHONE_NUMBER` is skipped before that gate and is also omitted from operator Growth member reporting and reply-latency email alerts; the protected postdeploy canary workflow remains the owner of its latency SLO. When available, the email uses temporary encrypted context to add approximate network city/region/country, local time, and the exact signup surface. A context-free direct path can label its exact activation surface; batch activation omits source when per-member provenance is unavailable. The email never includes the member ID, request IP, coordinates, or provider event identifiers. Leave the variable unset to disable the internal notification path.
 - `HOSTED_SIGNUP_WELCOME_EMAIL_TIMEOUT_MS` optionally bounds the Resend request timeout; the default is 10 seconds.
@@ -1060,36 +927,26 @@ Hosted onboarding extras:
   retryable while its already-committed billing result remains intact. Both
   website and iMessage Assistant billing use the same Web-owned Stripe
   services, so there is no separate channel-specific configuration.
-- `HOSTED_ONBOARDING_INVITE_TTL_HOURS`
-- `HOSTED_ONBOARDING_LINQ_CONVERSATION_PHONE_NUMBERS`
 - `HOSTED_ONBOARDING_LINQ_LOCAL_ALLOWED_INBOUND_PHONE_NUMBERS` for local `pnpm dev` or hosted-local runs only. Set this in local env when a development tunnel shares real Linq credentials so non-allowlisted inbound senders are accepted and ignored before mailbox append or assistant wake. Do not set it in production.
 - `RETELL_API_KEY`, `RETELL_FROM_NUMBER`, `RETELL_AGENT_ID`,
   `RETELL_AGENT_DATA_STORAGE_SETTING=basic_attributes_only`, and optional
   `RETELL_AGENT_VERSION` (default `latest_published`, so each dashboard publish goes live;
   avoid pinning a number or tag) enable hosted Retell phone calls, signed `ask_murph`
   custom-function verification, and signed Retell lifecycle webhooks. Keep the
-  published Retell agent configured for basic-attributes-only storage and point
-  function/webhook URLs at the deployed `apps/web` routes.
-- `RETELL_WEBHOOK_PUBLIC_BASE_URL` optionally overrides the Retell lifecycle
-  webhook origin per created call. Leave it unset in production unless you are
-  deliberately overriding the published agent webhook; root `pnpm dev` sets it
-  from the managed local public tunnel when that tunnel is running.
+  published Retell agent configured for basic-attributes-only storage. Every
+  created call carries its own webhook URL, `HOSTED_RETELL_WEBHOOK_EVENT_TYPES` and
+  `murph_public_base_url`, all from this app's public HTTPS origin
+  (`HOSTED_ONBOARDING_PUBLIC_BASE_URL`), so the agent's dashboard webhook
+  settings do not decide what Murph receives.
+- `RETELL_WEBHOOK_PUBLIC_BASE_URL` replaces that origin with a local tunnel.
+  Root `pnpm dev` sets it from the managed local public tunnel when that tunnel
+  is running; leave it unset in production. Without a tunnel or an HTTPS app
+  origin, Retell call creation fails before a call is placed. An HTTPS origin
+  Retell cannot reach, such as the local HTTPS host, still places the call, and
+  its webhooks then fail.
 - `MURPH_TELEGRAM_USERNAME_OVERRIDE` optionally overrides user-facing Murph Telegram links. It is not a secret and is exposed to the browser bundle so local Vercel dev can point links at a development bot, for example `@murphdevelopment_bot`.
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_MONTHLY`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_EDGE_MONTHLY`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_FAMILY_SEAT_MONTHLY`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_FAMILY_EDGE_SEAT_MONTHLY`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_FAMILY_MAX_SEAT_MONTHLY`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_USAGE_CREDIT_5_USD`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_USAGE_CREDIT_10_USD`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_USAGE_CREDIT_20_USD`
-- `HOSTED_ONBOARDING_STRIPE_PRICE_ID_USAGE_CREDIT_25_USD`
 - `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_MONTHLY` and `HOSTED_ONBOARDING_STRIPE_PLAN_CHANGE_PORTAL_CONFIGURATION_ID_LAUNCH_EDGE_MONTHLY` select the dedicated Customer Portal configurations used for exact immediate plan confirmations. Each configuration enables price updates, invoices prorations immediately, and allows only its exact destination Price because Stripe rejects multiple monthly Prices from the same Product in one configuration.
 - `HOSTED_ONBOARDING_STRIPE_FAMILY_PORTAL_CONFIGURATION_ID` optionally selects a dedicated Family Billing Portal configuration.
-- `STRIPE_SECRET_KEY`
-- `STRIPE_WEBHOOK_SECRET`
-- `LINQ_API_TOKEN`
-- `LINQ_API_BASE_URL`
 - `HOSTED_RUNTIME_LATENCY_ALERT_TIME_ZONE` enables the five-minute production
   reply-latency and runtime-progress monitors when the shared Resend
   operational-alert transport is fully configured through `RESEND_API_KEY`,
@@ -1152,29 +1009,48 @@ Hosted onboarding extras:
   before Resend, while an ambiguous retry reuses that identity and the exact
   body. The latency monitor remains one email per continuous incident. Recovery
   silently rearms each monitor independently and sends no recovery email.
-- `HOSTED_EXECUTION_CONTROL_URL`
 - `HOSTED_DEVICE_WEBHOOK_QUEUE_PROVIDERS` is an optional comma-separated
   provider rollout gate for the encrypted Cloudflare Queue transport. Leave it
   empty until the Queue-capable Worker, main Queue, DLQ, and signed Web batch
   callback are live; enable one supported provider at a time.
-- `HOSTED_EXECUTION_CONTROL_TIMEOUT_MS`
 
 Hosted managed crypto:
 
-- `HOSTED_CRYPTO_ENV`
-- `HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME`
-- `HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION`
-- `HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM`
-- `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON` for additional `verify_only` or
-  `disabled` authority public keys
-- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK`
-- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID`
+- `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON` and optional
+  `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2` for additional `verify_only` or
+  `disabled` authority public keys. Split standby keys across these variables to
+  fit the Worker’s per-variable limit. Each key version belongs in one ring.
+  Every authority key must be an ML-DSA-65 SPKI public key. Web signs raw
+  envelope bytes using the active GCP KMS ML-DSA-65 key version. The database
+  requires this authority algorithm for active and decrypt-only envelopes.
+  Complete the [production cutover](../../agent-docs/SECURITY.md#hosted-crypto-cutover)
+  before merging or deploying the strict readers. If `VALIDATE CONSTRAINT`
+  fails, Prisma records the failed migration and blocks subsequent deploys.
+  The committed `NOT VALID` constraint still applies to new writes. On the
+  dual-accept release, re-sign all remaining readable non-ML-DSA-65 envelopes, run
+  `prisma migrate resolve --rolled-back 20261204000000_hosted_domain_root_authority_ml_dsa_65_only`,
+  then redeploy.
+- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK` requires an ML-KEM-768 AKP
+  public key. During subsequent ML-KEM key rotations, retain the prior key as
+  `decrypt_only` on the Worker for historical reads. Activate ML-KEM-768
+  for automation and every configured TEE and recovery recipient before running
+  `rotateHostedDomainRootsToActiveRecipientBatch` with its returned cursor
+  until the cursor is null, then repeat the sweep to pick up conflicts. Each
+  replacement ingress or runtime root uses fresh key material and records the
+  previous generation as `decrypt_only`. Check every recipient wrap on
+  `active` and `decrypt_only` roots in control, device, ingress and runtime.
+  Before hard-cut, rewrap each remaining classical root or migrate its data
+  and retire it. Repeat the check until no readable classical recipient wraps remain.
+  Deploy Web with the explicit Settings export flag and drain older instances
+  before deploying the strict Worker. To roll back, restore a PQ-configured
+  dual-accept Worker before reverting Web below the export-flag release.
+  Otherwise legitimate Settings v1 browser exports return HTTP 400.
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_KEYRING_JSON` for additional
   `disabled` Cloudflare automation public keys during standby preload
 - The production build runs `hosted-crypto:env-check` before Next.js. It parses
-  every configured standby ring through the shared runtime-state acceptance
-  contract, rejects active entries, private material in the public ring, and
-  any private keyring configured in Web runtime, and reports field-only errors
+  configured active keys and standby rings through the shared runtime-state
+  contract, rejects active entries in standby rings, private material in the public ring, and
+  any automation private key or private keyring configured in Web runtime, and reports field-only errors
   without echoing key material. Public-ring entries and JWKs use closed schemas,
   so a sibling `privateJwk` or another ignored field cannot ride into Vercel;
   a duplicate-aware scan runs before `JSON.parse`, and every ring also rejects
@@ -1186,9 +1062,9 @@ Hosted managed crypto:
   `pnpm --dir apps/web hosted-crypto:env-check -- --require-complete-preload`;
   complete mode rejects active-ID collisions, requires the intended
   `verify_only` / `disabled` / `decrypt_only` entries, imports the exact
-  authority PEM as a P-256 ECDSA verification key, and wraps then unwraps an
-  ephemeral challenge through the exact Cloudflare public/private pair. Do not
-  add the two operator-only identifiers to Vercel runtime.
+  authority verification PEM, and wraps then unwraps an ephemeral challenge
+  through each matched Cloudflare recipient keypair. Keep the two operator-only
+  identifiers out of Vercel runtime.
 - Record the current ready Vercel production deployment before preload. Deploy
   Web first and prove that its active hosted crypto context still reads the
   current ingress/runtime envelopes before changing the Worker. A failed Web
@@ -1216,26 +1092,26 @@ Hosted managed crypto:
   - do not grant project-wide Owner/Editor, broad Cloud KMS admin, or
     `cloud-platform`-only access as a substitute for the IAM/KMS split
 - optional future recipients:
-  `HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK`,
+  `HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK`, optional `HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_KEYRING_JSON`,
   `HOSTED_CRYPTO_TEE_RUNTIME_KEY_ID`,
   `HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID`,
-  `HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK`, and
+  `HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK`, optional `HOSTED_CRYPTO_RECOVERY_PUBLIC_KEYRING_JSON`, and
   `HOSTED_CRYPTO_RECOVERY_KEY_ID`; configure the recovery pair together, and
   configure the TEE runtime public key, key ID, and policy ID together
 
 Hosted AI usage accounting:
 
 - Hosted AI usage rows are recorded locally for allowance, audit, and future billing analysis. The hosted app no longer attaches Stripe usage prices at checkout or posts Stripe meter events.
-- GPT-6 Astra is an optional managed OpenAI model for active paid individual Edge/Max
+- GPT-6.2 Astra is an optional managed OpenAI model for active paid individual Edge/Max
   and active Family Edge/Max seats. The existing assistant preference owner enforces
   eligibility on writes and runtime reads; losing Edge/Max access retains the preference
-  while using the GPT-6.1 Sol default until access returns. Group rooms retain Luna and Sol.
-  Astra uses $10 input, $1 cache reads, $12.50 cache writes, and $50 output per
-  million tokens; OpenAI Flex uses half those rates. Exact requests above 272K
+  while using the GPT-6.1 Terra personal-chat default until access returns. Group rooms retain Luna and Sol.
+  Astra uses $8 input, $0.40 cache reads, $10 cache writes, and $40 output per
+  million tokens. Scheduled Sol and Astra work keeps Flex. Murph estimates their Flex prices at half the 6.2 standard rates pending published rates. Exact requests above 272K
   input use twice the input/cache rates and 1.5 times the output rate. Hosted
   Codex keeps Astra context at 272K, so cumulative turn/subagent usage is charged
   at ordinary rates even when several requests together exceed that threshold.
-  Rates: https://developers.openai.com/api/docs/models/gpt-6-astra
+  Rates: https://developers.openai.com/api/docs/models/gpt-6.2-astra
 - Hosted AI included-allowance accounting is app-owned: web prices recorded `HostedAiUsage` rows by canonical model and recorded provider into allowance columns and maintains `HostedAiUsagePeriod` spend snapshots from current hosted billing state. OpenAI usage uses the supported model rate table; previously settled usage retains its original pricing snapshot. Subsequent usage-bearing work is blocked when included capacity and usage credit are both exhausted. The operation that crosses the boundary may finish; its accepted input is not discarded.
 - Retell phone calls use the same ledger through a web-internal deterministic row keyed by the Murph call id. Web records Retell's final provider-reported combined cost, including discounts and transfer-leg cost, and never accepts that cost field from the hosted-runtime usage callback. `transfer_ended` and the pre-armed phone-call reconciliation workflow prevent a provisional transfer cost or lost callback from becoming permanent undercounting.
 - Usage credit is separate from the included-allowance period. A beneficiary-serialized transaction consumes included capacity first, then purchase/referral grant entries with remaining capacity in FIFO order, while `HostedMember` carries the bounded balance/version hot-path projection. Unused credit carries across allowance periods and does not create subscription entitlement. Stripe refunds and disputes may reverse only purchase-backed entries; earned referral grants are final.
@@ -1435,7 +1311,9 @@ Callback auth contract:
 - `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID` selects the active callback key id and
   defaults to `v1`
 - `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON` is the optional
-  `{ keyId: publicJwk }` verification keyring for staged rotation
+  `{ keyId: publicJwk }` verification keyring for staged ML-DSA-65 rotation. Preload the
+  next public key on both verifiers before switching each signer and its key ID.
+  Keep the previous ML-DSA-65 public key until outstanding callbacks expire.
 - `apps/cloudflare` signs those callbacks with
   `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK`
 - `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK` stays in the Cloudflare worker
@@ -1553,6 +1431,24 @@ The runtime permits replay only for provider-idempotent sends; non-idempotent
 voice and reaction effects remain confirmation-pending without provider re-entry.
 Runtime support for the legacy `HOSTED_LINQ_PROVIDER_DISPATCH_ALREADY_STARTED`
 409 remains for Web rollback compatibility.
+
+The callback runs inside a request-scoped hosted domain-root unwrap cache and
+prewarms the member's `"ingress"` domain root before opening the chat-locked
+engagement transaction so KMS unwraps happen outside Postgres locks. When
+`answeredMailboxItemIds` are supplied, direct inbound proof resolves those exact
+member-scoped live mailbox rows and encrypted sidecar payloads first, falling
+back to the bounded 100-row recent scan only on miss. Direct turn-commit
+authority checks (`authorityCheckOnly: true` with `turnCommitProbe: true` and
+omitted `deliveryPurpose`) skip send-only policy pre-reads (group-move,
+game/recap, line health, Ask completion, proactivity pause, and dispatch claim)
+and `hostedLinqLine` lookups; when no `hosted_linq_delivery` instant-first-turn
+row exists for the chat, the probe proves exact inbound and route ownership
+lock-free outside a transaction, while chats with any instant-first-turn row
+still enter the chat-locked transaction for first-turn disposition and stale-
+reservation CAS. Advisory typing coverage checks (`deliveryPurpose: "typing"`)
+likewise omit `hostedLinqLine` lookups and overlap the read-only burst tapback
+check with route verification. Older Web versions ignore `turnCommitProbe`, and
+older runtimes omit it, so Web and runtime roll out safely in either order.
 
 Member-route `HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH` warnings include the
 private `linqRouteAuthorityMismatchReason` from the existing rejection site:
@@ -1727,12 +1623,39 @@ with a compatible build. No production activation or rollback is implied by a PR
   cron visibly. The latency path has no Linq/iMessage fallback.
 - The same `RESEND_API_KEY`, `HOSTED_LINQ_ALERT_EMAIL_FROM`, and
   `HOSTED_LINQ_ALERT_EMAILS` configuration enables Stripe failure alerts and
-  positive-payment notifications. No time-zone setting is required. Confirm
-  that the Stripe webhook endpoint subscribes to positive `invoice.paid`,
-  `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
-  and `payment_intent.succeeded` events as well as
-  `checkout.session.async_payment_failed`, `payment_intent.payment_failed`,
-  `invoice.payment_failed`, and `invoice.finalization_failed`. Positive
+  positive-payment notifications. No time-zone setting is required. The
+  production Stripe webhook endpoint must subscribe to every type in
+  `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
+  (`packages/hosted-execution/src/provider-webhook-events.ts`), the same list the
+  local `stripe listen --events` listener forwards. A static test fails when
+  code handles a type the list omits. The five-minute alert cron compares the
+  live endpoint, the Linq subscription and the Telegram webhook with their
+  code-owned lists, with one operator incident per provider, so a second
+  provider's gap is never hidden behind an open first one. When a list names a
+  type the live subscription lacks, or the Linq URL does not pin the payload
+  version Murph parses, the cron adds it to Murph's existing subscription
+  itself (Stripe `enabled_events`, the Linq subscription's events and version,
+  Telegram `allowed_updates`) with the production credentials it already has,
+  reads again, and emails only what remains, with what it tried; a credential
+  that cannot write webhook settings gets an email naming the failed write. A deploy that
+  lists a new type is therefore subscribed within one pass, with no manual
+  step. It never removes a type a subscription names, sends nothing when
+  nothing is missing, and never creates an endpoint or points one elsewhere,
+  because a new one has a new signing secret; a missing endpoint or a failed
+  read emails for a person. A Telegram webhook left on Telegram's default set
+  gets exactly the listed types, so default types Murph does not handle, such
+  as edits, stop arriving. Telegram's `setWebhook` also resends the secret,
+  which Telegram cannot show, so the cron first proves the secret against the
+  live webhook and leaves a webhook at another URL to a person. The minute
+  Stripe cron pulls a usage-credit purchase's missed payment or Checkout event
+  from Stripe after a two-minute grace, emailing that the webhook was missed.
+  In live mode the same cron also lists every handled type Stripe created
+  between 60 and 5 minutes ago (the last three days once an hour, at UTC
+  minute 47), records any event Murph has no receipt for and starts its
+  reconciliation, with one batch email per pass. The five-minute alert cron
+  emails the operator when billing state is stuck where nothing will move it:
+  a saved-card payment pending 30 minutes, a Checkout purchase open 30 minutes
+  past its expiry, or a Stripe receipt 15 minutes overdue. Positive
   `invoice.paid` events with `billing_reason: subscription_cycle` still drive
   billing reconciliation but intentionally do not send a positive-payment
   notification. Checkout action owners cover mandatory
@@ -1829,6 +1752,11 @@ exercise the same signed assertion contract.
   worker-owned runtime state.
 
 ## Prisma
+
+For synthetic local proof that must not read dotenv files, set
+`MURPH_PRISMA_SKIP_ENV_FILES=1` and supply `DATABASE_URL` explicitly. This applies
+to generation, validation, and migration commands; ordinary development still
+loads the existing local env files.
 
 The usage allowance owner creates a missing period idempotently, then reads its
 fields with `SELECT … FOR UPDATE` in the same transaction. Period acquisition
@@ -1936,55 +1864,39 @@ roll back independently because final provider authorization remains Web-owned.
 exact SQL transition, while `production-migration-guard.test.ts` pins the
 production-alias proof, drain, second alias proof, and migration-owner order.
 
-### Direct game storage cutover
+### Hosted Ops post-quantum migration
 
-`20261102230000_game_seat_storage` is the explicitly approved exception to the
-normal expand/contract sequence. Production has only a small pair-only dataset;
-the owner accepts downtime and a direct conversion. The predeploy guard allows
-only this migration id and its exact SHA-256. Any edit or copied migration loses
-the exception. No old/new dual writer, fallback reader or later PK cleanup exists.
+Sign in with `scripts/ops-feedback login`, then run
+`scripts/ops-hosted-crypto-migration --status`. The CLI uses that browser
+session against the production Ops route. Vercel reads PostgreSQL and calls
+KMS. The report includes the active environment, authority and recipient key
+IDs and algorithms, counts grouped by domain and status, and readable-envelope
+cutover blockers.
 
-Deploy order: merge, run the normal predeploy migration wrapper, build the new
-Web deployment, then promote it. One atomic SQL transaction locks the four game
-tables, rejects legacy departures, an unproven words owner, or an unmappable
-ticket party, converts invitations/ownership/tickets, replaces the roster PK
-while preserving the entry FK, installs checks, and drops the old columns. A
-failed conversion rolls back. Resolve the diagnosed data or migration failure
-before retrying through the normal hosted migration owner; never guess an owner
-or mark an unapplied migration successful.
+After dual-reader deployment and active key configuration, run the operations
+in the order below. Finish each sweep before starting the next. Each request
+scans up to 25 rows by default. Set `--limit` to a value from 1 through 50.
 
-The downtime window starts when that transaction commits and ends when the
-schema-aware Web deployment is live and old invocations have drained. During
-that interval old Web reads/writes can fail on removed columns or required new
-fields: `/api/game/v1/home`, `/history`, `/games` and its per-game entry/change/
-report/dev operations; `/invites/[token]` and acceptance/negotiation/report/block;
-`/tickets/[id]/redeem`; `/blocks/[memberId]`; shared game-media authorization;
-`/g/[token]`; game-dependent recap, tool and lifecycle operations; and
-`/api/settings/privacy/delete` for every account, because its preparation always
-queries game storage. These are paths under `/api/game/v1` unless shown otherwise. Profile,
-push-route and upload-only handlers have no direct dropped-column dependency,
-but callers may still encounter the affected game admission/read paths. No
-fixed duration is promised: a failed build or promotion extends the outage until
-a compatible forward deployment succeeds. Game-sponsored runtime access and
-allowance fallback queries also fail on old Web. With a nonempty game allowlist,
-shared access predicates include the dropped invitation column, so dependent
-runtime admission and sweeps can fail even for otherwise unrelated members. Worker and released app contracts do
-not change; group creation/admission remain disabled.
+| Operation | Effect |
+| --- | --- |
+| `--resign-authority` | Verify and re-sign readable envelopes with the configured authority. |
+| `--rotate-active-recipients` | Create a fresh active ingress or runtime generation when any configured recipient wrap is missing or stale. The previous generation becomes decrypt-only. |
+| `--rewrap-kms-readable` | Rebuild recipient wraps in place for active and decrypt-only control and device roots, and for decrypt-only ingress roots. The root bytes, key ID, generation, status and KMS wrap survive. |
 
-The committed migration immediately establishes the schema-aware Web as the
-rollback floor. Disabling games does not make an old Web safe. No reverse
-migration is shipped; restoring a pre-cutover database backup and matching Web
-would discard later writes and requires separate operator authorization. Prefer
-a compatible forward fix. Verify schema presence, a pair Home/game read, an
-addressed invite, a ticket read, and bounded game error aggregates after promotion.
-The real PostgreSQL migration test proves conversion, atomic refusal, entry FK
-preservation and complete pair views. Mixed-version compatibility is intentionally
-unsupported for this one accepted cutover.
+A single request prints one JSON page. Add `--drain` to follow the cursor
+until `nextAfterId` is null or the page budget is reached. The default budget
+is 200 pages and `--max-pages` accepts up to 1000. Resume a capped run with
+`--after-id` and its last cursor. After conflicts or an interrupted request,
+start another sweep from the beginning and read status again.
 
-The postdeploy runner retires the immutable one-off
-`20261031190000_recover_missing_game_recap`, whose SQL references the removed
-departure column. Existing lifecycle receipts remain; subsequent recap recovery
-uses the existing Ops regeneration owner. It must not be replayed on the new schema.
+`readyForHardCut` requires ML-DSA-65 on every readable envelope and ML-KEM-768
+on every readable non-KMS recipient wrap. The active authority and all configured
+recipients must also use those algorithms. Malformed readable wrap metadata,
+missing domain KMS wraps on control, device or ingress, and missing ML-KEM
+automation wraps on ingress or runtime each block cutover. Check
+`activeStaleAutomationWrapCount` separately. Historical runtime roots have
+no Web KMS wrap. When `decryptOnlyRuntimeLegacyWrapCount`
+is positive, retain the legacy runtime decrypt keys and compatible readers.
 
 ### Production-secret boundary for maintenance
 
@@ -2006,27 +1918,6 @@ duplicate a secret, download a Vercel environment file, or begin the rollout
 while waiting. Any user-authorized hosted or protected execution path is a
 separate reviewed change.
 
-The Linq weighted-capacity rollout requires both production database access and
-hosted crypto authority, so it has no approved local execution path. Do not
-start its backfill or rollout freeze from a local agent session. The eventual
-user-authorized path must preserve the exact deployed-build proof, configured
-`HOSTED_WEB_CONTRACT_MIGRATION_DRAIN_SECONDS` prior-function drain, second alias
-proof, bounded dry-run/apply batches, and terminal readiness check.
-
-The backfill decrypts only through the existing thread-delivery-route owner,
-emits aggregate counts only, and updates rows with an optimistic authority
-check. Do not run `--apply` before the final alias proof and prior-function
-drain, do not treat a dry-run as readiness, and do not drop the legacy
-physical `hosted_linq_line.active_member_limit` column in the same rollout.
-Current application code and generated Prisma clients omit that retired field.
-The separate contract cleanup `20260910180000_drop_linq_active_member_limit`
-drops it only after the replacement rollback floor and old HTTP request,
-applicable deployment-pinned Workflow, and operator CLI drain gates are met.
-Keep that contract migration out of `main` until those gates hold: merge admits
-its automatic postdeploy execution, and the automatic HTTP drain does not prove
-old CLI or pinned-Workflow completion. The complete assignment and deployment
-contract is in `docs/hosted-linq-db-home-lines-migration.md`.
-
 New routed Linq and Telegram groups materialize their ordinary unnamed hosted
 group and route-owner membership inside the canonical route transaction. The
 structural write creates only the unnamed group and owner membership. It does
@@ -2036,48 +1927,6 @@ explicit join flows retain their sharing behavior. The ordinary owner
 membership also satisfies existing current-participant gates for group actions
 such as outbound calls and physical notes; those effects retain exact-message,
 activation, usage, explicit-request, and final pre-provider checks.
-
-The exact
-`20260727040000_relax_hosted_usage_credit_detached_direct_proof` migration is a
-narrow predeploy exception to that default. It replaces only the two existing
-usage-credit detached-payer checks with a backward-compatible relaxation:
-fulfilled direct payments may retain PaymentIntent and Charge lookup proof
-without a Checkout Session, while payer-owned rows, other payerless terminal
-states, and ciphertext clearing retain their existing requirements. Running it
-before the application serves is necessary because the new application can
-create that sessionless fulfilled shape. The migration guard permits only its
-proved constraint drop/add operations and still rejects any additional
-incompatible DDL.
-
-The exact
-`20260728030000_hosted_usage_referral_credit_entry_constraints` migration is a
-second narrow predeploy exception. It atomically replaces only the two existing
-credit-entry checks with the referral-aware amount and source branches. Its
-first explicit transaction uses the repository's five-second lock bound and
-adds both replacements `NOT VALID`, so the unavoidable `ACCESS EXCLUSIVE`
-metadata lock performs no retained-row scan and rejects new invalid writes as
-soon as it commits. A second transaction validates retained rows under the less
-disruptive PostgreSQL validation lock, which permits ordinary ledger reads and
-writes. The migration guard permits only those proved constraint drop/add
-operations. The former combined contract migration is superseded; post-drain
-contract migration
-`20260728031000_resynchronize_hosted_usage_credit_purchase_grants` now performs
-only the idempotent purchase-projection resynchronization.
-
-The `20261022220000_game_v1` predeploy exception admits only the exact reviewed
-length (1–365) and entry-kind constraint widenings. Both replacements use
-`NOT VALID` in the metadata transaction and validate in a separate transaction;
-the nullable `game_entry.payload_encrypted` and `blur_hash` columns permit old inserts. The blur
-preview stays separate so locked entries never require opening the sealed payload. Deploy
-the compatible hosted game reader and converge warm runtimes before enabling
-new prize/dare or long-game writers. Artifact payload writes follow separately.
-
-The `20261021180000_game_heart_rate_entry` predeploy exception only widens the
-existing game-entry kind check with `heart_rate`. It preserves photo/excuse
-writes and attempt limits. The five-second lock bound and atomic `NOT VALID`
-replacement avoid a retained-row scan under the metadata lock; validation runs
-in a second transaction. Deploy this expansion and compatible graph readers
-before enabling native graph submissions.
 
 Production `DATABASE_URL` must use PlanetScale's transaction-mode PgBouncer
 endpoint (normally port `6432`); `DIRECT_DATABASE_URL` remains the direct
@@ -2169,15 +2018,17 @@ Destructive contract cleanup belongs under
 `apps/web/prisma/contract-migrations` and runs through the
 `Hosted Web Contract Migrations` GitHub workflow after Vercel reports a
 successful production deployment. That workflow only accepts Vercel-originated
-completed production deployment statuses, checks out the exact deployed commit,
-requires it to equal current `origin/main`, and requires that exact commit to be
-the deployment serving the configured production base domain. Stale or late
-deployment events fail before database authority is exposed. The workflow
-then enumerates and proves every production custom domain against the event's
+completed production deployment statuses. It checks the event SHA against
+`origin/main` before starting the production job. A newer main commit skips
+the older event. Missing revisions and commits outside main history fail the
+check. The production job checks out the exact deployed commit and requires it
+to be serving the configured production base domain. It then enumerates and
+proves every production custom domain against the event's
 exact deployment id, waits
 `HOSTED_WEB_CONTRACT_MIGRATION_DRAIN_SECONDS` seconds for prior production
 function executions to drain, then repeats the current-commit and complete
-domain-set proof before exposing the database secret. It can also be manually
+domain-set proof before exposing the database secret. It rechecks main after
+the final Vercel proof immediately before invoking SQL. It can also be manually
 dispatched with `deployed_sha` and `deployment_url` set to the current exact
 Vercel production deployment; the same drain and exact-domain proof apply before
 SQL runs.
@@ -2204,21 +2055,6 @@ to bypass the complete-domain proof.
 The shared production migration URL resolver strips Prisma-style
 `sslcert=system`, `sslkey=system`, and `sslrootcert=system` markers before
 handing Postgres URLs to raw `pg` clients, while preserving real SSL file paths.
-The historical
-`20260720233000_hosted_group_usage_funding_invariants` contract migration is
-retained for audit history but omitted by the runner because the later
-`20260727040000_relax_hosted_usage_credit_detached_direct_proof` Prisma
-migration now owns both constraints on fresh and upgraded databases. It must
-not run after promotion or it would tighten fulfilled direct payments back to
-requiring a Checkout Session.
-The merged
-`20260715120000_delete_orphaned_linq_invite_deliveries` Prisma migration is an
-unchanged historical first pass because production may already have recorded
-it. The
-`20260715150000_delete_orphaned_linq_invite_deliveries_after_drain` contract
-migration repeats the same narrow orphan predicate after promotion and the
-prior-function drain; that post-drain pass is the final historical-cleanup
-authority.
 The permanent Linq invite-delivery data-producer rollback floor is
 `e67aedb61fd021f50cadae147b92006fef43b97e`, the merge of PR #668 and the
 first `main` commit with both the live account-deletion cleanup and the delayed
@@ -2238,40 +2074,6 @@ writes that dropped shape. Rolling back below that floor requires restoring or
 re-expanding the database shape first, or deploying a forward fix. Cloudflare
 `container_rollout=immediate` is not applicable to this Vercel-only lane; the
 bounded Vercel drain wait plus final alias check owns the old-function window.
-The group-join confirmation expansion migrations install two temporary
-legacy-facing triggers: one stamps eligibility on new join-code member rows
-inserted by warm old functions, and one clears Linq participant authority when
-those functions clear a home chat. The membership expansion also adds the
-nullable join-origin field used to keep web and group-chat-reaction copy stable
-across retries. Rows written by warm old functions leave that field null and
-use the neutral confirmation. The
-`20260711230000_drop_group_join_compatibility_bridges` contract migration
-removes both only after the consumer-capable production deployment is live and
-the guarded prior-function drain and alias proof have completed.
-The first assistant-personality causal release adds nullable causal-sequence
-state, a nullable `assistant_input_lookup_key` projection on conversation
-mailbox rows, and nullable Humor, Push, and Detail projection watermarks. Deploy
-the compatible Cloudflare/runtime consumer before the Web producer. Web writes
-a server-keyed blind lookup derived from the existing deterministic input id for
-new conversation messages, never the raw id, and hard-rejects callbacks that
-cannot resolve the callback member plus a derived candidate key to one live
-conversation-lane `conversation.message` row. There is no numeric sequence
-fallback and no mailbox wire, `sourceRef`, or event-id change. The automatic
-post-deploy contract lane waits for old functions, applies the causal-sequence
-constraint only when no unconsumed sequence-less preference row remains, and
-then seeds all three personality watermarks to the member's current causal
-barrier. The seed intentionally includes null projection values because pre-fix
-Web values may differ from canonical vault values and cannot be backfilled
-safely. Web emits sparse causal writes and exposes personality controls
-unconditionally. The first compatible FIFO runtime and this Web hard cut are
-permanent rollback floors; a rollback below either requires a separately proved
-migration or a forward fix. The hard-cut build rejects the retired direct-vault
-causal-sequence action after old Vercel functions drain. Keep Web at this floor
-during any runner rollback.
-The `2026062100_hosted_computer_single_member_profile` migration is an explicit
-greenfield computer-use hard cut: deploy it only as part of a coordinated
-hosted web plus Worker cutover with hosted computer-use traffic paused during
-the skew window.
 
 ### Hosted phone-call private-content migration
 
@@ -2283,17 +2085,13 @@ invalid content. Live Retell consultation retains its 10-second deadline across
 token exchange and KMS and honors an earlier caller abort. Consultation does not
 retry provider calls.
 
-This is the reader-removal stage, following the separately reviewed deletion
-capability in PR #3185. Before this reader-removal PR can merge or deploy, the
-hosted execution owner must deploy that capability, complete the authorized
-legacy-record deletion, and verify the result. The capability's bounded
-selector does not cover every possible legacy row: final verification must
-show no remaining plaintext anywhere in the phone table and no missing or
-empty brief ciphertext. Record only aggregate outcomes and deployment/drain
-evidence, never identifiers, call content, ciphertext, or provider error bodies.
-There is no approved local execution path against production. The execution
-owner uses the reviewed hosted path; this code change does not perform the
-deletion or a deployment.
+PR #3185 provided the temporary hosted deletion capability that preceded
+encrypted-only readers. Its bounded selector required a final table-wide check
+for remaining plaintext and missing or empty brief ciphertext. The execution
+owner uses the reviewed hosted path and records only aggregate outcomes and
+deployment and drain evidence. There is no approved local execution path
+against production. Verify ciphertext readiness before approving the merge
+and deploy of an encrypted-only reader in each environment.
 
 The validated predeploy migration
 `20260910210000_require_hosted_phone_call_encrypted_private_content`
@@ -2305,70 +2103,42 @@ Any retained plaintext or missing/empty brief ciphertext fails the migration.
 It does not delete, encrypt, or rewrite call content. Presence checks do not
 replace secure-box authentication when the content is read.
 
-This stage removes the plaintext fields from the Prisma model, plaintext
-readers, the backfill script/library, and the temporary Ops deletion route and
-service. The physical JSON columns remain for older deployed code throughout
-the reader rollout. Current writes store encrypted content only. Result
-notification append retains the member-first lock and call-row existence
-check, so a late callback cannot append work for a deleted call.
+The encrypted-only release removed the Prisma plaintext fields, readers,
+backfill tooling, and temporary Ops deletion route. Result notification
+append retains the member-first lock and call-row existence check for late
+callbacks.
 
-Keep the separate column-DROP contract PR unmerged until the encrypted-only
-reader build is deployed and all older phone-capable function instances and
-deployment-pinned phone-call Workflows have drained. Prove the exact production
-deployment before and after that drain; include older start, result, and
-notification/reconciliation executions. The standard 300-second function
-interval alone cannot prove that deployment-pinned Workflows are finished.
-The automatic postdeploy contract executor's opt-in does not hold a particular
-migration: keep DROP SQL out of the reader release and hold its separate PR
-until the execution owner records the complete drain. Then use the existing
-reviewed contract-migration workflow for the later column removal.
+The [phone-call contract migration](prisma/contract-migrations/20260910220000_drop_hosted_phone_call_plaintext/migration.sql)
+drops the physical JSON columns. For each environment, verify the encrypted-only
+deployment before and after the older phone-capable functions drain. Confirm
+that deployment-pinned start, result, and notification/reconciliation Workflows
+have settled separately from the 300-second function drain. Check the contract
+migration record and schema to establish whether the drop ran there.
 
-Preserve the encrypted-only writer rollback floor during this rollout. Once
-the columns are dropped, the encrypted-only reader build becomes the schema
-compatibility floor; use a compatible deployment or forward fix.
+Keep the encrypted-only writer as the rollback floor during the reader rollout.
+Once the columns are dropped, rollback also requires an encrypted-only reader.
 
-### Held phone-call plaintext column removal
+## Clinical outcome counts
 
-The contract migration
-`20260910220000_drop_hosted_phone_call_plaintext` is the final stage of phone
-private-content retirement. **Hold this PR's merge until the earlier deletion
-capability has removed the authorized legacy records, the plaintext-empty
-predeploy guard has passed, and the encrypted-only reader deployment is live.**
-The contract workflow runs automatically on production deployment and supplies
-its own opt-in flag; that flag does not keep merged SQL from executing.
-
-Before merging the final contract PR, the execution owner must prove the exact
-production alias remains on the encrypted-only reader revision and prove that
-every older phone-call function invocation and deployment-pinned phone Workflow
-has finished. Keep new calls on the encrypted-only reader revision. A generic
-function-lifetime delay is insufficient for durable Workflows, which may retain
-their original deployment. Neither this SQL nor the deployment workflow can
-infer that drain from phone-row age or terminal status.
-
-The SQL requires the applied
-`20260910210000_require_hosted_phone_call_encrypted_private_content` Prisma
-migration, locks the phone table, and refuses to drop either legacy column while
-either JSON value is other than SQL NULL or JSON `null`. It then removes only
-`brief_json` and `result_json`; encrypted content, call metadata, usage, and billing remain
-intact. The existing contract owner supplies lock and statement deadlines and
-records the migration checksum. This guard protects stored content; it does not
-replace the old-reader and Workflow drain proof.
-
-After execution, verify the contract ledger entry, absence of both legacy
-columns, and a current encrypted call read. The encrypted-only reader revision
-becomes the schema rollback floor: older Prisma clients still selecting either
-column are incompatible. A rollback to them requires a separately reviewed
-schema restoration and compatible deployment. No production deployment,
-database mutation, secret access, or rollback is part of preparing this PR.
+Clinical retrieval uses `outcome_counts_json` as its persisted count owner.
+Connection responses derive imported and review counts from `createdCount` and
+`reviewDecisionCount`; the public response shape is unchanged.
 
 ## Workflow SDK v5
 
-Web uses `workflow@5.2.3`, including Core and Vercel World 5.2.3, Next
-5.0.6, World 5.0.5 and Local World 5.1.2. Keep the Zod 4.6.6 security
-override. Web also declares Zod 4.6.6 explicitly so removing the old SDK tree
+Web uses `workflow@5.5.0`, including Core and Vercel World 5.5.0, Next
+5.1.0, World 5.2.0 and Local World 5.3.0. Keep the Zod 4.6.7 security
+override. Web also declares Zod 4.6.7 explicitly so removing the old SDK tree
 does not downgrade unrelated optional peers to Zod 3. The schema regression
 test resolves Zod from the installed World
 and accepts unfinished runs with omitted terminal fields.
+
+New runs stay on the default spec; spec 9 (`WORKFLOW_SPEC_VERSION=9`) is
+opt-in and needs every deployment that shares the World upgraded first. Since
+Local World 5.3, each process writes a fresh `queue-auth-key` (and a
+`.gitignore`) into the local data directory in the background and refuses
+deliveries without it. A test World with a mocked queue should pass
+`queueAuthKey: "read"` so that write cannot race its cleanup.
 
 The Next wrapper uses v5 defaults; `workflows.lazyDiscovery` was removed.
 The generated flow route now handles steps as well as orchestration; there
@@ -2438,7 +2208,10 @@ and workout editor failures share `workout-card-editor`. Reported
 failures also count when their finite category is `unavailable`, `timeout`,
 `rate_limited`, or service HTTP `authority_rejected`. Schema rejections,
 validation-stage failures and routine invalid-input/not-found/conflict results
-do not; purely reported `unknown` results remain excluded. Unknown operations
+do not. Deliberate `limit_reached` refusals do not either, including a
+connected-app read the web tier rejects as larger than the model can read
+(`CONNECTED_APPS_RESULT_TOO_LARGE`); the model is told to narrow that read.
+Purely reported `unknown` results remain excluded. Unknown operations
 share a redacted `other_tool` bucket. SQL permits only
 registered operation labels, finite error categories and 40-character hex release
 SHAs; no member identifiers, summaries, private JSON or phone content leave SQL.
@@ -2488,208 +2261,51 @@ in-process monitor's detection boundary and needs external monitoring.
 
 ## Production build memory guard
 
-The hosted web production build must keep fitting Vercel's Standard build
-machine: 4 vCPUs, 8 GB RAM, and 32 GB disk. The CI guard currently observes the
-production `next build` in a root-level cgroup-v2 child for accounting only. It
-does not write `memory.max`, `memory.swap.max`, or `memory.oom.group`.
+The production build must fit Vercel's Standard builder (4 vCPUs, 8 GB RAM,
+32 GB disk). The budget is 7,200,000,000 cgroup-accounted bytes: 8 GB minus a
+0.8 GB host reserve.
 
-The Vercel entrypoint runs the initial Web typecheck with one checker through
-`MURPH_TSC_WEB_CHECKERS=1`. Automatic checker parallelism exhausted the Standard
-build machine before the Next build began; the limit retains the full check.
+- The Vercel entrypoint runs the Web typecheck with one checker
+  (`MURPH_TSC_WEB_CHECKERS=1`); automatic parallelism exhausted the builder.
+- The runner generates route types and runs the native generated-contract
+  TypeScript check, then builds with `--webpack`, `webpackBuildWorker` and
+  `webpackMemoryOptimizations`. Workflow's custom Webpack config disables
+  Next's automatic worker selection, so the worker is enabled explicitly. The
+  Next parent gets a 1 GiB old-space limit and the Webpack worker 3 GiB; the
+  phases run sequentially, so the limits do not compose. A single-process build
+  measured 11.18 GB, so the worker boundary is required. A Next upgrade must
+  revalidate this boundary. V8 heap or container OOM failures never justify
+  weaker checks.
+- Only the Next compilation sets `GOMEMLIMIT=1GiB` for Workflow's Go-based
+  esbuild services (a [Go GC soft target](https://go.dev/doc/gc-guide#Memory_limit),
+  not a process limit); applying it to the whole build would constrain the
+  native TypeScript check.
+- `staticGenerationMaxConcurrency` derives from the two-CPU build constant: two
+  pages per export worker, four in total.
+- Production stays on Webpack. Turbopack builds OOM-killed or hung in August
+  2026; a future production cutover must prove repeated cold builds over a
+  representative change window. Hosted local development stays on Turbopack and
+  rejects `--webpack`. `turbopackMemoryEviction` stays omitted while production
+  filesystem caching is disabled.
+- The Next config disables Webpack's production cache; a versioned cache epoch in
+  `.next/cache` clears incompatible restored caches once. Bump the epoch only
+  for a proven compiler or cache transition.
+- Vercel owns cancellation and build deadlines; do not add a watchdog or reaper.
+- Forced-cold exact-head Standard previews are the acceptance evidence.
 
-The final Next compilation also sets `GOMEMLIMIT=1GiB` for Workflow's Go-based
-esbuild services, which can remain resident in both the Next parent and its
-Webpack worker. Node's V8 heap limits do not cover these services. This is a
-[Go GC soft target](https://go.dev/doc/gc-guide#Memory_limit), not a process RSS
-or container limit. Keep it on the Next compilation command: applying the same
-target to the whole package build would also constrain the much larger native
-TypeScript source check. Route type generation and the separate TypeScript
-contract check retain their existing environment; the contract check now uses
-the root native compiler and runs outside V8.
-
-The production runner first performs route type generation and an explicit
-native generated-contract TypeScript check through the root `web` lane. It marks
-only that prepared check complete before starting Webpack. The Next CLI parent
-uses a 1 GiB old-space limit and the isolated Webpack worker uses 3 GiB. The
-worker exits and releases compiler memory before static-generation workers
-start. The runner preserves unrelated inherited Node options while replacing
-inherited old-space flags. TypeScript, Webpack compilation, and static
-generation are sequential, so their heap limits do not compose. The same
-runner is used by the Vercel package build and the CI memory-observation lane.
-Forced-cold Standard previews remain the direct acceptance evidence, and a
-Next upgrade must revalidate the parent/worker heap boundary.
-
-The worker boundary is required by measured composed memory, not by the duration
-of an individual route. A cold single-process GitHub build reached 9.11 GB
-immediately before static generation and 11.18 GB when export workers started,
-including 8.06 GB of anonymous memory. Vercel Standard provides 8 GB total and
-the repository reserves 0.8 GB for host overhead, so reducing only page
-concurrency cannot make that single-process shape fit the 7.2 GB build budget.
-The isolated worker preserves the ordinary `next build` output while removing
-compiler residency from the static-generation peak.
-
-Next's static-generation export loop defaults to eight concurrent pages in each
-of the two configured export workers, allowing up to sixteen page renders at
-once. Hosted Web derives `staticGenerationMaxConcurrency` from the existing
-two-CPU production build constant, capping each worker at two concurrent pages
-and the composed build at four. This keeps page-render fanout explicit without
-skipping any static output; exact-head Vercel builds remain the duration and
-capacity proof.
-
-Production builds use Next 16.3's supported Webpack fallback. The production
-runner passes `--webpack`, and the config enables `webpackBuildWorker` and
-`webpackMemoryOptimizations`. The Workflow integration contributes custom
-Webpack configuration, which disables Next's automatic worker selection, so
-the worker must be enabled explicitly. Three consecutive forced-cold Webpack
-previews, a later integration preview, and the final corrected head previously
-completed on the Standard builder with this worker boundary. The later
-single-process simplification is no longer acceptable: an exact-head cgroup
-trace measured 11.18 GB at static generation, and production reproduced the
-same intermittent 70-page stall. The hosted local-development wrapper remains
-on Turbopack and rejects an explicit Webpack flag.
-
-The Next config disables Webpack's production cache. The runner already
-required every production compile to start cold, so a generated Webpack cache
-could never produce a later hit; one measured cold build nevertheless wrote 2.74 GB beneath
-`.next/cache/webpack` and peaked at 5.52 GB RSS before two adjacent Standard
-deployments were OOM-killed during compilation. Removing that dead artifact
-eliminates its serialization and page-cache pressure without changing compiler
-inputs or output. The paired production-faithful build left the Webpack cache
-absent, lowered peak RSS from 5.52 GB to 3.96 GB, and shortened compilation
-from 144 seconds to 117 seconds. Development caching remains available.
-
-The production runner also owns a versioned cache epoch inside `.next/cache`.
-When that stamp is absent or differs, it removes the incompatible cache before
-compilation and writes the epoch only after Next succeeds. The disabled-cache
-epoch clears restored caches from the preceding policy once; compatible later
-builds retain non-Webpack cache subtrees such as SWC. Warm restored Webpack
-caches on Vercel's 8 GB Standard builder were the trigger for the August 2026
-steady-state OOM kills and silent compile hangs, and writing the unused cold
-cache later consumed the remaining capacity margin.
-
-Vercel owns cancellation and build deadlines. The production package script
-therefore runs directly instead of passing through the local
-shared-host verification slot or adding a second watchdog and process-group
-reaper. Bump the epoch only when a proven compiler/cache transition requires
-another full invalidation.
-
-Next 16.3 no longer exposes `experimental.turbopackMemoryLimit`. Its replacement,
-`experimental.turbopackMemoryEviction`, is documented for development sessions
-with the Turbopack filesystem cache. Production filesystem caching is disabled
-while that new state owner is evaluated, so memory eviction remains omitted.
-
-A 2 GiB parent-old-space candidate passed one forced-cold Standard preview but
-the next identical build was still killed by the 8 GB container OOM boundary.
-Single global limits of 1 GiB and 1.5 GiB completed compilation but
-deterministically exhausted V8 old space in Next's generated-contract
-TypeScript validation. A split with 1 GiB for the parent and 2 GiB for that
-worker failed at the same boundary; the 1 GiB / 3 GiB split completed the full
-local build. Either a V8 heap failure or a container OOM invalidates it rather
-than justifying weaker checks.
-
-The first forced-cold Standard preview with that split still exhausted the
-container during Turbopack compilation. Compile-graph profiling found the
-underlying multiplier: the top-level `/design` catalog was a Client Component
-only to manage its `tab` query parameter, so every catalog study and its
-transitive server imports entered one browser compilation graph. The route now
-parses the query on the server and uses URL-backed tab links. Client components
-reachable from catalog studies also use narrow client-safe public imports
-instead of server-heavy barrels, while the three synthetic studies that pass
-callback props declare their own local client boundaries. With the same heap
-split, a cold local Turbopack build then compiled in 57 seconds instead of
-roughly 4.4 minutes and completed all 229 static pages. Exact-head forced-cold
-Standard previews remain the external acceptance proof. The next exact-head
-preview nevertheless OOM-killed Turbopack, so the catalog correction is kept
-for its proven boundary and graph improvement but is not claimed as sufficient
-capacity relief.
-
-The memory-optimized Webpack path compiled the complete application within the
-local heap policy and exposed stricter route-contract issues: a browser-vault
-parser re-export through a server-heavy cursor, an extra helper export from a
-page module, optional page props, and one synchronous route-param compatibility
-union. Those corrections remain in place. Three consecutive forced-cold
-Webpack previews, a later integration preview, and the final corrected head all
-completed on the Standard builder without an OOM.
-
-Next 16.3 Turbopack was later restored after forced-cold previews completed in
-about four minutes, but that bounded proof did not disprove the already observed
-intermittent memory failure. On 2026-08-14, two production builds remained in
-Turbopack compilation until Vercel's build-duration ceiling and another exited
-137 during compilation with Vercel's explicit container-OOM report. Production
-therefore uses the repeatedly proven Webpack path again. The first restored
-preview inherited the old Vercel build cache and remained in Webpack compilation
-for more than 15 minutes, despite the same Next 16.3 Webpack lane previously
-compiling in 2.6 to 3.2 minutes. That evidence owns the cache epoch above. A
-future Turbopack production cutover must prove repeated cold builds over a
-representative change window, not only isolated preview successes.
-
-The default advisory budget is 7,200,000,000 cgroup-accounted bytes: the 8 GB
-machine model minus a 0.8 GB reserve for OS/container overhead outside the build
-cgroup at the ceiling. The legacy-named
-`MURPH_HOSTED_WEB_BUILD_MEMORY_CAP_BYTES` override is still validated as this
-advisory budget: strictly greater than the 6,000,000,000-byte
-known-false-positive cgroup floor and less than or equal to 7,200,000,000 bytes.
-
-PR #349 is historical RSS context only. It calibrated this repo's local
-single-process peak-RSS measurement method against the Vercel failure mode:
-
-```bash
-/usr/bin/time -l env NEXT_TELEMETRY_DISABLED=1 VERCEL=1 VERCEL_ENV=preview pnpm --dir apps/web build
-```
-
-That calibration found 5.34 GB peak RSS passing and 6.18 GB peak RSS failing
-with exit 137 on the 8 GB Vercel builder. Those numbers are RSS units and are
-not comparable to cgroup `memory.current`, which includes anonymous memory
-across all build workers plus page cache. A fully working Linux CI run on
-2026-07-06 proved the mismatch: a 6,000,000,000-byte cgroup cap OOM-killed a
-build that the real 8 GB Vercel Standard machine accepts.
-
-Linux CI defaults to wrapping the shared production Next-build script with
-`apps/web/scripts/build-memory-guard.sh`. Privileged operations are limited
-to creating/removing that measured cgroup and moving the build process into it;
-the build itself still runs as the invoking user with its normal environment,
-working directory, and stdio.
-
-Enforcement remains deferred because live CI on 2026-07-07 showed the cold-build
-multi-process anonymous-memory ramp was unchanged by the ignored Turbopack option:
-with `turbopackMemoryLimit=3GiB`, anon climbed about 2.9 GB at 12 seconds, 5.5
-GB at 27 seconds, and 6.9 GB at 42 seconds before an OOM-group kill, matching
-the prior 4 GiB-configured run. Any hard cgroup limit that leaves a meaningful reserve on
-the 8 GB machine would false-fail that historical cold build. The later
-compile-graph correction addresses the active Standard-build candidate, but
-the guard must remain observe-only until exact-head CI accounting supports a
-safe enforced budget.
-
-That failed 3 GiB trial changed only a discarded configuration input, not a
-native Turbopack target. Keep it distinct from the enforced Node old-space
-policy when profiling or changing the build.
-
-The guard samples cgroup `memory.current` and selected `memory.stat` fields
-about every 3 seconds during the build, prints trajectory lines about every 15
-seconds, then reports sampled maxima before cgroup `memory.peak`,
-`memory.events`, and selected final-read `memory.stat` values. If sampled max
-anon or `memory.peak` exceeds the advisory budget, it prints a loud
-`WOULD EXCEED` warning, but the guard exits with the wrapped build's status.
-It still fails closed when cgroup v2, the root memory controller, passwordless
-`sudo`, or peak accounting are unavailable.
-Disabling the guard in Linux CI requires `MURPH_HOSTED_WEB_BUILD_MEMORY_GUARD=0`
-and logs a prominent warning that the Vercel Standard-machine memory budget is
-not being measured.
-Local non-Linux wrapper validation may use
-`MURPH_HOSTED_WEB_BUILD_MEMORY_GUARD_MODE=passthrough`; that mode is rejected in
-CI and does not prove cgroup accounting.
-
-Flipping back to enforcement means restoring the `memory.max`,
-`memory.swap.max`, and `memory.oom.group` writes after the cold build fits under
-the advisory budget with the machine-model reserve intact.
-
-The hosted schema now includes the canonical member slices, hosted email
-authorization, device-sync web ownership models, the anonymized hosted
-assistant-runtime issue sink, canonical hosted mailbox rows, hosted workspace
-checkpoints, and hosted runtime logs/status.
-This branch is a greenfield hosted-runtime cutover. If you have an older local
-database from the superseded run/ingress/cursor chain, reset it before
-reapplying migrations.
+Linux CI wraps the production build with
+`apps/web/scripts/build-memory-guard.sh`, which observes a cgroup-v2 child
+without writing `memory.max`, `memory.swap.max` or `memory.oom.group`. It
+samples memory, prints trajectory and peak lines, warns `WOULD EXCEED` above the
+advisory budget and exits with the build's status. It fails closed when cgroup
+v2, the memory controller, passwordless `sudo` or peak accounting is missing.
+`MURPH_HOSTED_WEB_BUILD_MEMORY_CAP_BYTES` overrides the budget within
+(6,000,000,000, 7,200,000,000]; peak RSS is not comparable to cgroup
+`memory.current`. `MURPH_HOSTED_WEB_BUILD_MEMORY_GUARD=0` disables the guard
+with a warning; `MURPH_HOSTED_WEB_BUILD_MEMORY_GUARD_MODE=passthrough` is local
+only and rejected in CI. Enforcement stays deferred until exact-head CI
+accounting fits the budget with the reserve intact; then restore the three
+cgroup limit writes.
 
 ## Production deployment ownership
 
@@ -2740,6 +2356,38 @@ Dev-only helpers for iterating on UI. All guarded by `process.env.NODE_ENV !== "
 - `/join/<inviteCode>?preview=<stage>` and `/join/<inviteCode>/success?preview=<stage>` render any signup-flow stage without a real invite. Stages: `invalid`, `expired`, `verify`, `checkout`, `messaging-setup`, `blocked`, `active`, `active-pending`. Disables the status-refresh poll so the mocked status is not overwritten.
 - CSP allows `https://ui.sh` only in development so the `ui-picker` toolbar can load during design iteration. Production CSP is unchanged.
 
+## APNs provider signing
+
+`APNS_TEAM_ID` and `APNS_KEY_ID` identify the Apple provider. Set the non-secret
+`APNS_KMS_KEY_VERSION` to the full KMS version resource name to sign ES256
+provider tokens through the existing hosted-crypto Vercel OIDC / Google KMS
+client. That mode never reads `APNS_PRIVATE_KEY`, including on signing failure.
+Without a KMS version, the transitional `APNS_PRIVATE_KEY` PEM path remains.
+Missing credentials or failed signing produce `failed`, with no static-key
+fallback. Tokens are reused for 40 minutes; concurrent refreshes share signing.
+
+Game delivery and Apple Health reopen reminders prepare the provider token
+outside transactions, before their final route/session or eligibility checks.
+Apple Health still checks configuration before claiming a reminder. Once claimed,
+a failed or superseded send consumes that step; there is no retry queue.
+
+This rollout rotates the Apple key, not just its storage:
+
+1. Create a **new** APNs key in Apple Developer and retain its new key ID.
+2. After the separate import-tool PR lands, import the new `.p8` using
+   `scripts/import-signing-key-to-kms.sh projects/murph-495013/locations/global/keyRings/murph-hosted/cryptoKeys/apns-provider-token ec-sign-p256-sha256 <AuthKey.p8>`.
+   The key is import-only `EC_SIGN_P256_SHA256`; its initial imported version is 1.
+3. Set `APNS_KMS_KEY_VERSION` to
+   `projects/murph-495013/locations/global/keyRings/murph-hosted/cryptoKeys/apns-provider-token/cryptoKeyVersions/1`
+   and `APNS_KEY_ID` to that **new Apple key ID** together in Vercel production.
+   Keep `APNS_TEAM_ID`. The existing `vercel-hosted-crypto` service account
+   already holds `roles/cloudkms.signer` on this key.
+4. Deploy and verify a push. A missing import, mismatched key ID/version, or
+   federation/signing failure stops pushes; the old PEM cannot rescue KMS mode.
+5. Delete `APNS_PRIVATE_KEY`. After all old deployments drain, revoke the **old**
+   Apple key, never the new key imported into KMS. Remove the transitional PEM
+   code in a follow-up after rotation is verified.
+
 ## Local verification
 
 - `pnpm --dir apps/web lint`
@@ -2762,9 +2410,19 @@ Notes:
   generated local artifacts that must stay out of commits and raw source bundles.
 - Hosted internal cron paths accept only Vercel cron bearer auth via
   `CRON_SECRET`.
+- `/api/internal/device-sync/apple-health-reopen-push/cron` runs every 15
+  minutes and sends the "Open Murph" push to members whose phone stopped
+  delivering Apple Health data. It reads Web-owned facts only, sends through the
+  existing Apple push sender, and does not signal Temporal or wake Cloudflare.
+  Count sends with `SELECT outcome, count(*) FROM apple_health_reopen_push
+  WHERE created_at > now() - interval '1 day' GROUP BY outcome`.
 - `/api/internal/hosted-runtime/latency-alert/cron` scans existing Web-owned
   latency and durable mailbox-progress facts every five minutes. It does not
-  signal Temporal, wake Cloudflare, or participate in message processing.
+  signal Temporal, wake Cloudflare, or participate in message processing. It
+  also runs the runtime-log incident monitors, including the provider request
+  rejection alert, which emails when the model provider refuses foreground
+  replies; see
+  [the runtime log database notes](../../docs/hosted-runtime-log-database.md#provider-request-rejection-alert).
 - Hosted Stripe reconciliation now commits local billing facts plus inline
   `member.activated` hosted mailbox input first, then performs activation-path
   managed-user crypto provisioning. Later successful invoices for an already
@@ -2773,13 +2431,6 @@ Notes:
 
 ## Main routes
 
-Public product routes:
-
-- `GET /changelog` renders the newest dated edition.
-- `GET /changelog?edition=YYYY-MM-DD` renders one older dated edition at a stable canonical URL;
-  item links generated by the changelog feed include the owning edition and anchor.
-- `GET /api/changelog` returns the bounded product update feed.
-
 Game bearer-authenticated writes include
 `POST /api/game/v1/games/:id/challenges` with `{ "entryId": string }`, returning
 `{ "ok": true, "game": GameView | null }`. It applies the current-terms write
@@ -2787,25 +2438,12 @@ gate and returns HTTP 409 `CHALLENGE_USED` when the viewer's budget is spent.
 The [weekly game specification](../../agent-docs/product-specs/weekly-game.md#prove-it)
 owns the full Prove it eligibility, retry, view-field and rollout contract.
 
-Browser-facing wearable connection start/completion routes:
+Browser-facing wearable connection start/completion:
 
-- `POST /api/connect-sources/:sourceId/start`
-- `GET /device-sync/connect/complete`
-- `/connect` keeps Apple Health outside those browser authorization routes and
+- `/connect` keeps Apple Health outside browser provider authorization and
   links to the approved Murph iOS app, where HealthKit permission is owned.
 - A verified WHOOP completion explains the Apple Health relay path and links to
   the Murph iOS app; messaging returns ask Murph to finish that setup in chat.
-
-Hosted settings-authenticated wearable routes:
-
-- `GET /api/settings/device-sync`
-- `GET /api/settings/device-sync/connections/:connectionId/status`
-- `POST /api/settings/device-sync/connections/:connectionId/disconnect`
-- `POST /api/settings/email/sync`
-
-Assertion-authenticated browser-to-agent bridge routes:
-
-- `POST /api/device-sync/agents/pair`
 
 Public provider-facing routes:
 
@@ -2819,47 +2457,9 @@ Public provider-facing routes:
   remote read and returns private no-store/no-index headers. Deploy the
   compatible native reader first, this route second, and its runtime producer
   last.
-- `GET /api/device-sync/oauth/:provider/callback`
-- `POST /api/device-sync/webhooks/:provider`
-- `GET /api/device-sync/webhooks/oura`
-- `GET /api/device-sync/webhooks/strava`
-- `POST /api/hosted-onboarding/linq/webhook`
-- `POST /api/hosted-onboarding/telegram/webhook`
 
-Local-agent routes:
-
-- `POST /api/device-sync/agent/connections/:connectionId/export-token-bundle`
-- `POST /api/device-sync/agent/connections/:connectionId/refresh-token-bundle`
-- `POST /api/device-sync/agent/connections/:connectionId/local-heartbeat`
-
-Internal hosted maintenance and Cloudflare callback routes:
-
-- `POST /api/internal/device-sync/connect-targets/:connectTarget/connect-link`
-- `POST /api/internal/device-sync/runtime/snapshot`
-- `POST /api/internal/device-sync/runtime/apply`
-- `POST /api/internal/device-sync/runtime/dirty-pending`
-- `POST /api/internal/device-sync/runtime/dirty-ack`
-- `POST /api/internal/device-sync/reconcile`
-- `POST /api/internal/hosted-execution/usage/record`
-- `POST /api/internal/hosted-execution/plan-usage/tool`
-- `POST /api/internal/hosted-execution/usage/diagnostics`
-- `POST /api/internal/hosted-execution/subscription/tool`
-- `POST /api/internal/hosted-mailbox/fetch`
-- `POST /api/internal/hosted-mailbox/payload/fetch`
-- `POST /api/internal/hosted-mailbox/email-ingress`
-- `GET /api/internal/hosted-runtime/status`
-- `POST /api/internal/hosted-runtime/log`
-- `POST /api/internal/hosted-runtime/owner-released`
-- `GET /api/internal/hosted-workspace`
-- `POST /api/internal/hosted-workspace/checkpoint`
-- `POST /api/internal/computer/runs`
-- `POST /api/internal/computer/runs/:runId/act`
-- `POST /api/internal/computer/runs/:runId/os-control`
-- `POST /api/internal/computer/runs/:runId/pause-for-user`
-- `POST /api/internal/computer/runs/:runId/finish`
-- `GET /api/internal/hosted-onboarding/stripe/cron`
-- `GET /api/internal/hosted-growth/usage-referral/cron`
-- `GET /api/internal/hosted-runtime/latency-alert/cron`
+Companion authentication remains supported through the shared session owner.
+Local wearable token export, refresh and heartbeat routes are retired.
 
 The signed device-sync reconcile request includes only `connectionId`. Web
 places the request on the existing manual-reconcile wake and carries no
@@ -2875,33 +2475,6 @@ recording, member-bound plan-usage reads, mailbox/workspace runtime status plus
 log callbacks, and the pointer-only runtime owner-release recheck handoff.
 
 ## Hosted onboarding routes
-
-Hosted onboarding surfaces:
-
-- `GET /`
-- `GET /join/:inviteCode`
-- `GET /join/:inviteCode/success`
-- `GET /join/:inviteCode/cancel`
-- `GET /api/hosted-onboarding/invites/:inviteCode/status`
-- `POST /api/hosted-onboarding/invites/:inviteCode/send-code`
-- `POST /api/hosted-onboarding/invites/:inviteCode/send-code/confirm`
-- `POST /api/hosted-onboarding/invites/:inviteCode/send-code/abort`
-- `POST /api/auth/otp/send`
-- `POST /api/auth/otp/verify`
-- `POST /api/auth/telegram/verify`
-- `POST /api/auth/complete`
-- `POST /api/auth/session`
-- `POST /api/hosted-onboarding/billing/checkout`
-- `GET /api/hosted-onboarding/billing/success`
-- `POST /api/hosted-onboarding/linq/webhook`
-- `POST /api/hosted-onboarding/stripe/webhook`
-
-Authenticated Settings usage-credit surfaces:
-
-- `POST /api/settings/billing/usage-credit/checkout`
-- `POST /api/settings/billing/family/members/:memberId/usage-credit/checkout`
-- `GET /api/settings/billing/usage-credit/purchases/:purchaseId`
-- `POST /api/settings/billing/usage-credit/purchases/:purchaseId/expire`
 
 The onboarding lane is intentionally thin:
 
@@ -3056,18 +2629,13 @@ Current hosted billing assumptions:
   does not snapshot the population, pause usage, overlap interactive
   transactions, or add a campaign, queue, scheduler, or duplicate usage read
   model.
-- Delayed legacy Stripe trial objects remain eligible only for exact bounded
-  reconciliation or cleanup. They cannot create, extend, or restore free
-  access; starter capacity and paid invoices are the current authorities.
-- The legacy provider-object drain is complete: an authenticated production
-  apply retired 69 exact candidates, then its automatic verification reported
-  zero remaining candidates and convergence. The one-time Ops control, batch
-  route and service, CLI, and checkout-time per-member cleanup owner were
-  removed. Ordinary paid Checkout no longer retrieves or cancels a legacy
-  subscription. Keep the accepted legacy Pulse Price plus delayed-event,
-  Family-conversion, and account-deletion guards through the maximum
-  delayed-event and manual-replay horizon; then remove that remaining bounded
-  compatibility together in a separate contracting change.
+- The unpaid trial drain retired 69 provider objects and its delayed-event
+  window is complete. Unbound retired unpaid trial events and unpaid trial
+  Checkout events produce an empty activation outcome. Starter capacity comes
+  from the Starter ledger. Legacy paid subscriptions still reconcile against
+  their bound identity and known policy, with paid invoices proving conversion.
+  Family reconciliation and account deletion keep their ordinary guards.
+  See [Starter usage](../../agent-docs/product-specs/starter-usage.md).
 - `/ops/email` is the operator-only member email composer. It accepts up to 100
   explicit hosted member IDs plus one plain-text subject and body. Preview
   resolves verified email first and falls back to the stored Stripe checkout
@@ -3149,3 +2717,18 @@ stable occurrence key without storing member linkage or an enumerable unkeyed
 hash. Missing key configuration fails closed. Deploy Web first, then the Worker
 allowlist and runtime producer; older Web returns 404 and the producer must not
 fall back to ordinary member-linked feedback. Ordinary feedback remains unchanged.
+
+## Focused local diagnostics
+
+Run focused Web tests from the repository root with
+`pnpm exec vitest run --config apps/web/vitest.config.ts apps/web/test/game-rules.test.ts`.
+The direct config also accepts an app-directory launch and honors
+`MURPH_VITEST_MAX_WORKERS`. Use one file worker for suites sharing a synthetic
+database; concurrency inside a test remains available.
+
+Use a file for Web diagnostics:
+`pnpm exec tsx --tsconfig apps/web/tsconfig.json apps/web/scripts/check-vercel-machine-routes.ts`.
+Avoid `tsx --tsconfig apps/web/tsconfig.json -e`: this pinned combination can exit
+successfully without evaluating inline code. Require an explicit result from
+the diagnostic, not just a zero exit status.
+

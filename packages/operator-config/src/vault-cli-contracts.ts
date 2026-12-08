@@ -1,8 +1,8 @@
 import {
   eventSourceSchema,
-  isValidIanaTimeZone,
   mealNutritionSchema,
-} from '@murphai/contracts'
+} from '@murphai/contracts/zod'
+import { isValidIanaTimeZone } from '@murphai/contracts/time'
 import { ALL_QUERY_ENTITY_FAMILIES } from '@murphai/query/entity-families'
 import * as z from '@murphai/contracts/zod-runtime'
 import { isoTimestampSchema, pathSchema } from './primitive-schemas.js'
@@ -106,7 +106,7 @@ export const vaultCliBatchCommandResultEnvelopeSchema = z.object({
   outputChars: z.number().int().nonnegative().describe(
     'Legacy UTF-16 code-unit length of captured child stdout before compact mode may clear stdout.',
   ),
-  stdout: z.string(),
+  stdout: z.string().optional(),
   data: z.unknown().optional(),
   error: vaultCliBatchCommandErrorSchema.optional(),
 })
@@ -116,7 +116,8 @@ export const vaultCliBatchCommandResultSchema =
 
 export const vaultCliBatchResultEnvelopeSchema = z.object({
   schema: z.literal(VAULT_CLI_BATCH_RESULT_SCHEMA),
-  vault: pathSchema,
+  // vault-cli no longer echoes the vault root; readers still accept older output.
+  vault: pathSchema.optional(),
   count: z.number().int().nonnegative(),
   requested: z.number().int().nonnegative().optional().describe(
     'Number of child commands requested by the caller.',
@@ -265,8 +266,8 @@ export const mealAddResultSchema = z.object({
   eventId: z.string().min(1),
   lookupId: z.string().min(1),
   occurredAt: isoTimestampSchema.nullable(),
-  photoPath: pathSchema.nullable(),
-  audioPath: pathSchema.nullable(),
+  photoPath: pathSchema.nullable().optional(),
+  audioPath: pathSchema.nullable().optional(),
   manifestFile: pathSchema,
   note: z.string().nullable(),
   source: eventSourceSchema.nullable(),
@@ -527,7 +528,7 @@ export const workoutAddResultSchema = z.object({
   kind: z.literal('activity_session'),
   title: z.string().min(1),
   activityType: z.string().min(1),
-  durationMinutes: z.number().int().positive(),
+  durationMinutes: z.number().int().positive().optional(),
   distanceKm: z.number().nonnegative().nullable(),
   workout: workoutSessionResultSchema.nullable(),
   note: z.string().min(1).nullable(),
@@ -751,16 +752,6 @@ export const sampleWindowSummarySchema = z.object({
   thresholds: z.array(sampleThresholdSummarySchema),
   gaps: z.array(sampleWindowGapSchema),
   warnings: z.array(z.string().min(1)),
-  screen: z.object({
-    profile: z.literal('oxygen-night'),
-    level: z.enum([
-      'normal_oxygen_trace',
-      'borderline_oxygen_trace',
-      'concerning_oxygen_trace',
-    ]),
-    reasons: z.array(z.string().min(1)),
-    caveat: z.string().min(1),
-  }).optional(),
 })
 
 export const samplesSummarizeResultSchema = z.object({
@@ -843,6 +834,12 @@ export const entityRefSchema = z.object({
   queryable: z.boolean(),
 })
 
+export const recordLinkRefSchema = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  queryable: z.boolean().optional(),
+})
+
 export const readEntitySchema = z.object({
   id: z.string().min(1),
   kind: z.string().min(1),
@@ -875,6 +872,38 @@ export const listEntitySchema = readEntitySchema
 export const showResultSchema = z.object({
   vault: pathSchema,
   entity: readEntitySchema,
+})
+
+// Record reads as the assistant sees them: absent means none, and nothing the
+// entity or `data` already says is repeated. `path` is the record's own file;
+// `markdown`/`excerpt` appear only when the body is not derived from `data`.
+export const recordReadEntitySchema = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  title: z.string().min(1).optional(),
+  occurredAt: isoTimestampSchema.optional(),
+  path: pathSchema.optional(),
+  markdown: z.string().optional(),
+  data: z.record(z.string(), z.unknown()),
+  links: z.array(recordLinkRefSchema).optional(),
+})
+
+export const recordListEntitySchema = recordReadEntitySchema
+  .omit({
+    markdown: true,
+    path: true,
+  })
+  .extend({
+    excerpt: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('Compact excerpt of a body that `data` does not already hold.'),
+  })
+
+export const recordShowResultSchema = z.object({
+  vault: pathSchema,
+  entity: recordReadEntitySchema,
 })
 
 export const listFilterSchema = z.object({
@@ -932,6 +961,10 @@ export const listResultSchema = z.object({
   nextCursor: z.string().min(1).nullable(),
 })
 
+export const recordListResultSchema = listResultSchema.extend({
+  items: z.array(recordListEntitySchema),
+})
+
 export const deleteResultSchema = z.object({
   vault: pathSchema,
   entityId: z.string().min(1),
@@ -976,6 +1009,8 @@ export interface ListEntity extends Omit<ReadEntity, 'markdown' | 'data'> {
 }
 export type ListItem = ListEntity
 export type ShowResult = z.infer<typeof showResultSchema>
+export type RecordReadEntity = z.infer<typeof recordReadEntitySchema>
+export type RecordListEntity = z.infer<typeof recordListEntitySchema>
 export type ListFilters = z.infer<typeof listFilterSchema>
 export type ListResult = z.infer<typeof listResultSchema>
 export type ExportPackResult = z.infer<typeof exportPackResultSchema>

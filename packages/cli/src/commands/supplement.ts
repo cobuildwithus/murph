@@ -4,16 +4,20 @@ import { requestIdFromOptions, withBaseOptions } from "@murphai/operator-config/
 import {
   healthListResultSchema,
   healthShowResultSchema,
-} from "@murphai/vault-usecases"
-import {
-  commonListLimitOptionSchema,
-  suggestedCommandsCta,
-} from "./command-factory-primitives.js"
+} from "@murphai/vault-usecases/health-cli-descriptors"
+import { commonListLimitOptionSchema } from "./command-factory-primitives.js"
 import {
   localDateSchema,
   pathSchema,
+  recordListEntitySchema,
+  recordReadEntitySchema,
   savedEntitySnapshotSchema,
 } from "@murphai/operator-config/vault-cli-contracts"
+import {
+  projectRecordListEntity,
+  projectRecordReadEntity,
+  projectRecordShowResult,
+} from "./record-read-projection.js"
 import {
   searchSupplementLabels,
   searchSupplementLabelsBatch,
@@ -118,7 +122,7 @@ export function registerSupplementCommands(
 
   supplement.command('list', {
     args: z.object({}),
-    description: 'List supplements through the health read model.',
+    description: 'List supplements; include complete saved records for dosing and schedule questions with --include-details.',
     examples: [
       {
         description: 'List active supplements with a smaller page size.',
@@ -129,19 +133,31 @@ export function registerSupplementCommands(
         },
       },
     ],
-    hint: 'Use --status active to focus on current supplements or --limit to cap results.',
+    hint: 'Use --status active for current supplements. Add --include-details for complete doses, ingredients, and notes in one read; default summaries may be truncated. A full page may have more matches: raise --limit (maximum 200) before claiming a complete inventory.',
     options: withBaseOptions({
       limit: commonListLimitOptionSchema,
       status: statusOptionSchema,
+      includeDetails: z.boolean().default(false).describe(
+        'Include every typed field without truncating list summaries.',
+      ),
     }),
-    output: healthListResultSchema,
+    output: healthListResultSchema.extend({
+      items: z.array(z.union([recordReadEntitySchema, recordListEntitySchema])),
+    }),
     async run(context) {
-      return services.query.listSupplements({
+      const result = await services.query.listSupplements({
         limit: context.options.limit ?? 10,
+        includeDetails: context.options.includeDetails,
         requestId: requestIdFromOptions(context.options),
         status: context.options.status,
         vault: context.options.vault,
       })
+      return {
+        ...result,
+        items: result.items.map((item) => context.options.includeDetails
+          ? projectRecordReadEntity(item, { path: false })
+          : projectRecordListEntity(item)),
+      }
     },
   })
 
@@ -165,11 +181,11 @@ export function registerSupplementCommands(
     options: withBaseOptions({}),
     output: healthShowResultSchema,
     async run(context) {
-      return services.query.showSupplement({
+      return projectRecordShowResult(await services.query.showSupplement({
         id: context.args.id,
         requestId: requestIdFromOptions(context.options),
         vault: context.options.vault,
-      })
+      }))
     },
   })
 
@@ -188,11 +204,11 @@ export function registerSupplementCommands(
         },
         description: 'Search supplement labels by product or ingredient text.',
         options: {
-          limit: 5,
+          limit: 2,
         },
       },
     ],
-    hint: 'Hosted assistant runtime authorizes this lookup through the Worker data API intercept.',
+    hint: 'Hosted assistant runtime authorizes this lookup through the Worker data API intercept. Defaults to 2 compact label matches; pass --full-label when an omitted claim, disclaimer, or full contaminant observation is needed.',
     options: z.object({
       limit: z
         .number()
@@ -200,7 +216,11 @@ export function registerSupplementCommands(
         .positive()
         .max(MAX_HOSTED_DATA_API_LABEL_LIMIT)
         .optional()
-        .describe('Maximum label matches to return. Defaults to 5.'),
+        .describe('Maximum label matches to return. Defaults to 2.'),
+      fullLabel: z
+        .boolean()
+        .optional()
+        .describe('Return the complete source label and raw contaminant observations instead of the compact projection.'),
       includeOffMarket: z
         .boolean()
         .optional()
@@ -209,6 +229,7 @@ export function registerSupplementCommands(
     output: supplementLabelSearchResultSchema,
     async run(context) {
       return await searchSupplementLabels({
+        fullLabel: context.options.fullLabel,
         includeOffMarket: context.options.includeOffMarket,
         limit: context.options.limit,
         q: context.args.query,
@@ -226,11 +247,11 @@ export function registerSupplementCommands(
           query: [
             "'creatine' --query 'magnesium glycinate' --query 'blueprint bryan johnson'",
           ],
-          limit: 5,
+          limit: 1,
         },
       },
     ],
-    hint: 'Repeat --query for each supplement. Hosted assistant runtime authorizes this lookup through the Worker data API intercept.',
+    hint: 'Repeat --query for each supplement. Hosted assistant runtime authorizes this lookup through the Worker data API intercept. Defaults to 1 compact label match per query; pass --full-label for raw source labels.',
     options: z.object({
       query: z
         .array(z.string().min(1).max(MAX_HOSTED_DATA_API_LABEL_BATCH_QUERY_LENGTH))
@@ -243,7 +264,11 @@ export function registerSupplementCommands(
         .positive()
         .max(MAX_HOSTED_DATA_API_LABEL_LIMIT)
         .optional()
-        .describe('Maximum label matches to return per query. Defaults to 5.'),
+        .describe('Maximum label matches to return per query. Defaults to 1.'),
+      fullLabel: z
+        .boolean()
+        .optional()
+        .describe('Return complete source labels and raw contaminant observations instead of compact projections.'),
       includeOffMarket: z
         .boolean()
         .optional()
@@ -252,6 +277,7 @@ export function registerSupplementCommands(
     output: supplementLabelBatchSearchResultSchema,
     async run(context) {
       return await searchSupplementLabelsBatch({
+        fullLabel: context.options.fullLabel,
         includeOffMarket: context.options.includeOffMarket,
         limit: context.options.limit,
         queries: context.options.query,
@@ -301,28 +327,7 @@ export function registerSupplementCommands(
         requestId: requestIdFromOptions(context.options),
       })
 
-      return context.ok(result, {
-        cta: suggestedCommandsCta([
-          {
-            command: 'supplement show',
-            args: {
-              id: context.args.id,
-            },
-            description: 'Show the stopped supplement record.',
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: 'supplement list',
-            description: 'List stopped supplements.',
-            options: {
-              status: 'stopped',
-              vault: true,
-            },
-          },
-        ]),
-      })
+      return result
     },
   })
 
@@ -451,27 +456,7 @@ export function registerSupplementCommands(
         vault: context.options.vault,
       })
 
-      return context.ok(saved, {
-        cta: suggestedCommandsCta([
-          {
-            command: 'supplement show',
-            args: {
-              id: saved.regimenId,
-            },
-            description: 'Show the saved supplement record.',
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: 'supplement list',
-            description: 'List supplements.',
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      })
+      return saved
     },
   })
 

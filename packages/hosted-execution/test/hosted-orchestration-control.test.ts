@@ -1,3 +1,5 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { parseInput, RequestInputError } from "../src/request-input.ts";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -10,9 +12,6 @@ import {
   type HostedRuntimeSignal,
 } from "../src/orchestration-control.ts";
 import {
-  HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA,
-  HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG,
-  type HostedAiUsageAllowDecision,
   type HostedMailboxLaneLag,
 } from "../src/runtime-control.ts";
 import {
@@ -340,6 +339,12 @@ describe("hosted orchestration control contracts", () => {
     },
   );
 
+  it.each([false, true])("admits the records pointer independently of blocked execution (%s)", (assistantExecutionBlocked) => {
+    expect(classifyHostedSystemMailboxExecutionClass({
+      kind: "clinical-records.change-recorded", dedupeKey: "clinical-change:v1:synthetic", assistantExecutionBlocked,
+    })).toBe("model_free");
+  });
+
   it.each(["clinical-records.enrichment-requested", "meal-photo.captured", "assistant.ask.requested"])(
     "retains model-owned %s", (kind) => {
       expect(classifyHostedSystemMailboxExecutionClass({ kind, dedupeKey: `${kind}:synthetic`, assistantExecutionBlocked: true })).toBe("default_owned");
@@ -443,7 +448,7 @@ describe("hosted orchestration control contracts", () => {
       cutover: "postgres" as const, status: "existing" as const,
       owner: {
         userId: "test-user", attemptId: "attempt-test", generation: "1", phase: "active" as const,
-        processingMode: "default" as const, allocationId: "allocation-test",
+        processingMode: "default" as const, allocationId: "standby-claim-00000000-0000-4000-8000-000000000000",
         runnerContainerName: "runner-test", workspaceVersion: "0",
         platformAiUsageAllowed: true,
         startedAt: "2026-01-01T00:00:00.000Z", acceptedAt: null, completedAt: null,
@@ -463,7 +468,10 @@ describe("hosted orchestration control contracts", () => {
       { ...admission, status: "blocked" },
       { ...admission, status: "claimed" },
       { ...admission, status: "claimed", owner: { ...admission.owner, phase: "starting", processingMode: "system_mailbox" } },
-    ]) expect(() => parse(invalid)).toThrow();
+    ]) {
+      expect(() => parse(invalid)).toThrow(ContractValidationError);
+      expect(() => parseInput(invalid, parse)).toThrow(RequestInputError);
+    }
   });
 
   it("parses ensure-processing request and response variants", () => {
@@ -699,15 +707,15 @@ function createWorkspaceProjection(): HostedRuntimeReconciliationFactsWorkspace 
   };
 }
 
-function createAiUsageAllowDecision(): HostedAiUsageAllowDecision {
+function createAiUsageAllowDecision() {
   return {
     allowed: true,
     expiresAt: "2026-05-20T12:05:00.000Z",
     issuedAt: "2026-05-20T12:00:00.000Z",
     nonce: "nonce_test",
-    schema: HOSTED_AI_USAGE_ALLOW_DECISION_SCHEMA,
+    schema: "murph.hosted-ai-usage-allow-decision.v1",
     signature: {
-      alg: HOSTED_AI_USAGE_ALLOW_DECISION_SIGNATURE_ALG,
+      alg: "HMAC-SHA256",
       keyId: "key_test",
       signature: "signature_test",
     },

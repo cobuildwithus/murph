@@ -56,9 +56,10 @@ import {
   MockChildProcess,
   mockProcessGroupSignalsForChildren,
   waitForRpcMethod,
+  waitForRpcResponse,
 } from './assistant-codex-runtime.harness.ts'
 import { executeCodexAssistantTurnAttempt } from '../src/assistant/codex-runtime.ts'
-import { executeMurphDynamicToolRequest } from '../src/assistant-codex/dynamic-tools.ts'
+import { executeMurphDynamicToolRequest, MURPH_ASK_GROK_TOOL } from '../src/assistant-codex/dynamic-tools.ts'
 import { readTestMurphDynamicToolRequest } from './support/codex-app-server.ts'
 import { ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION } from '../src/assistant/group-reply-reconsideration.ts'
 
@@ -160,7 +161,7 @@ test.each([false, true])('live-steered input keeps provider-start typing telemet
         responseDeliveryContextOrdinal: 1,
         transcriptResponse: 'final after late input',
         route: {
-          routeId: 'route-active-turn',
+          routeFingerprint: 'route-active-turn',
         },
         session,
       },
@@ -447,7 +448,7 @@ test('sendAssistantMessageLocal delivers the earlier answer once when a pre-cuto
         response: '',
         responseDeliveryContextOrdinal: 1,
         route: {
-          routeId: 'route-acknowledgement',
+          routeFingerprint: 'route-acknowledgement',
         },
         session,
         transcriptResponse: null,
@@ -809,7 +810,7 @@ test('sendAssistantMessageLocal journals provider request before provider execut
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'assistant response',
         route: {
-          routeId: 'route-default',
+          routeFingerprint: 'route-default',
         },
         session,
       },
@@ -858,7 +859,7 @@ test('sendAssistantMessageLocal binds accepted inputs before provider execution'
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'assistant response',
         route: {
-          routeId: 'route-default',
+          routeFingerprint: 'route-default',
         },
         session,
       },
@@ -913,7 +914,7 @@ test('sendAssistantMessageLocal updates provider request metadata when final con
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'assistant response',
         route: {
-          routeId: 'route-default',
+          routeFingerprint: 'route-default',
         },
         session,
       },
@@ -1680,7 +1681,7 @@ test('sendAssistantMessageLocal attributes required progress after real live ste
         response: 'final after event input',
         responseDeliveryContextOrdinal: 1,
         route: {
-          routeId: 'route-live-progress',
+          routeFingerprint: 'route-live-progress',
         },
         transcriptResponse: 'final after event input',
         session,
@@ -1710,7 +1711,7 @@ test('sendAssistantMessageLocal attributes required progress after real live ste
         response: 'final after event input',
         responseDeliveryContextOrdinal: 0,
         route: {
-          routeId: 'route-live-progress',
+          routeFingerprint: 'route-live-progress',
         },
         transcriptResponse: 'final after event input',
         session,
@@ -3626,12 +3627,16 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
       (result) => ({ result, status: 'fulfilled' as const }),
       (error: unknown) => ({ error, status: 'rejected' as const }),
     )
+  const streamedUsageOrdinals: number[] = []
+  let firstRequestUsageAllocator: (() => number) | undefined
   const resetScenario = () => {
+    streamedUsageOrdinals.length = 0
+    firstRequestUsageAllocator = undefined
     resetAcceptedInputJournal()
     mocks.appendAssistantTranscriptEntries.mockClear()
     mocks.appendAssistantTranscriptEntriesWithRefs.mockClear()
     mocks.appendAssistantTurnReceiptEvent.mockClear()
-    mocks.applyAssistantSessionCodexResumeStateAction.mockClear()
+    mocks.dropAssistantSessionStaleCodexThread.mockClear()
     mocks.clearAssistantSessionCodexResumeState.mockClear()
     mocks.executeCodexTurnWithRecovery.mockReset()
     mocks.deliverAssistantPrecedingReplies.mockClear()
@@ -3658,6 +3663,9 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           providerAttemptId: 'attempt-0',
           codexContinuation: { kind: 'explicit-structured-history' },
         })
+        firstRequestUsageAllocator = providerInput.allocateUsageRecordOrdinal
+        // A child settles while the initial parent is still running.
+        streamedUsageOrdinals.push(firstRequestUsageAllocator?.() ?? 1)
         providerInput.activeTurnSteering?.onFirstAssistantResponseCompleted()
         ready.resolve()
         return {
@@ -3692,7 +3700,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
             responseDeliveryContextOrdinal: 0,
             provider: 'codex-cli',
             providerOptions: session.providerOptions,
-            route: { routeId: 'route-group-review' },
+            route: { routeFingerprint: 'route-group-review' },
             session,
             transcriptResponse: 'The stale draft.',
             usage: createProviderUsage({ providerRequestId: 'request-0' }),
@@ -3770,6 +3778,10 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           providerAttemptId: 'attempt-1',
           codexContinuation: { kind: 'explicit-structured-history' },
         })
+        // Another child from the first request can finish after reconsideration
+        // has reserved its primary usage, alongside a child of the new request.
+        streamedUsageOrdinals.push(firstRequestUsageAllocator?.() ?? 2)
+        streamedUsageOrdinals.push(providerInput.allocateUsageRecordOrdinal?.() ?? 2)
         const releaseLiveTurn = scenario.liveSteer
           ? providerInput.activeTurnSteering?.registerLiveProviderTurn({
               interrupt: async () => undefined,
@@ -3829,7 +3841,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
             providerOptions: session.providerOptions,
             response: scenario.finalResponse,
             responseDeliveryContextOrdinal: scenario.liveSteer ? 1 : 0,
-            route: { routeId: 'route-group-review' },
+            route: { routeFingerprint: 'route-group-review' },
             session,
             transcriptResponse: scenario.finalResponse,
             usage: createProviderUsage({ providerRequestId: 'request-1' }),
@@ -3885,10 +3897,11 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
     expect(
       mocks.executeCodexTurnWithRecovery.mock.calls[1]?.[0]?.input,
     ).toMatchObject({
-      prompt: 'Initial group message\n\nActually, plans changed.',
+      prompt: 'Actually, plans changed.',
       turnContext: expect.stringContaining(
         ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
       ),
+      userMessageContent: [{ text: 'Actually, plans changed.', type: 'text' }],
     })
     expect(ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION).toContain(
       'stays owed unless a later accepted message withdraws or replaces it',
@@ -3915,16 +3928,12 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
       expect.objectContaining({ providerRequestOrdinal: 1 }),
     )
     expect(mocks.finalizeAssistantTurnArtifacts).toHaveBeenCalledOnce()
-    expect(mocks.clearAssistantSessionCodexResumeState).toHaveBeenCalledWith({
-      session: expect.objectContaining({
-        sessionId: session.sessionId,
-      }),
-      vault: '/vaults/test',
-    })
+    // A completed reconsideration keeps its thread for the next turn.
+    expect(mocks.clearAssistantSessionCodexResumeState).not.toHaveBeenCalled()
     expect(mocks.finalizeAssistantTurnArtifacts).toHaveBeenCalledWith(
       expect.objectContaining({
         precedingAssistantTranscriptTexts: [],
-        providerResumeStateAction: 'clear',
+        providerResumeStateAction: 'persist-from-provider-turn',
       }),
     )
     expect(
@@ -3965,7 +3974,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
       mocks.recordAssistantUsageEvent.mock.calls.map(
         ([usageInput]) => usageInput.providerRequestOrdinal,
       ),
-    ).toEqual([0, 3])
+    ).toEqual([0, 4])
     expect(
       mocks.recordAdditionalAssistantUsageEvents.mock.calls.map(
         ([usageInput]) =>
@@ -3973,8 +3982,20 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
             (usage) => usage.providerRequestOrdinal,
           ),
       ),
-    ).toEqual([[1, 2], [4]])
-    const canonicalUsageIds = [0, 1, 2, 3, 4].map(
+    ).toEqual([[2, 3], [7]])
+    expect(streamedUsageOrdinals).toEqual([1, 5, 6])
+    const usageOrdinals = [
+      ...mocks.recordAssistantUsageEvent.mock.calls.map(
+        ([usageInput]) => usageInput.providerRequestOrdinal ?? 0,
+      ),
+      ...mocks.recordAdditionalAssistantUsageEvents.mock.calls.flatMap(
+        ([usageInput]) => (usageInput.additionalUsages ?? []).map(
+          (usage) => usage.providerRequestOrdinal,
+        ),
+      ),
+      ...streamedUsageOrdinals,
+    ]
+    const canonicalUsageIds = usageOrdinals.map(
       (providerRequestOrdinal) => createAssistantUsageId({
         attemptCount: 1,
         providerRequestOrdinal,
@@ -4012,7 +4033,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           }],
           response: 'Selected quiet final reply.',
           responseDeliveryContextOrdinal: 0,
-          route: { routeId: 'route-group-review' },
+          route: { routeFingerprint: 'route-group-review' },
           session,
           transcriptResponse: 'Selected quiet final reply.',
         },
@@ -4084,7 +4105,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
             source: null,
             url: 'https://cdn.example.test/provisional.png',
           }],
-          route: { routeId: 'route-group-review' },
+          route: { routeFingerprint: 'route-group-review' },
           session,
           transcriptResponse: 'This contradictory text must not escape.',
         },
@@ -4156,7 +4177,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           finalAction: { kind: 'none' },
           response: '',
           responseDeliveryContextOrdinal: 0,
-          route: { routeId: 'route-group-review' },
+          route: { routeFingerprint: 'route-group-review' },
           session,
           transcriptResponse: null,
         },
@@ -4212,7 +4233,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           finalAction: { kind: 'none' },
           response: 'This contradictory text must remain provisional.',
           responseDeliveryContextOrdinal: 0,
-          route: { routeId: 'route-group-review' },
+          route: { routeFingerprint: 'route-group-review' },
           session,
           transcriptResponse: 'This contradictory text must remain provisional.',
         },
@@ -4385,15 +4406,6 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
     assert.equal(outcome.error, terminalError)
   }
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledTimes(2)
-  expect(
-    mocks.applyAssistantSessionCodexResumeStateAction,
-  ).toHaveBeenCalledWith(
-    expect.objectContaining({
-      action: 'preserve-existing',
-      codexThreadId: 'provider-thread-group-failure',
-      session: expect.objectContaining({ sessionId: session.sessionId }),
-    }),
-  )
   expect(mocks.clearAssistantSessionCodexResumeState).toHaveBeenCalledWith({
     session: expect.objectContaining({ sessionId: session.sessionId }),
     vault: '/vaults/test',
@@ -4466,7 +4478,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           providerOptions: session.providerOptions,
           response: 'The checkpoint draft.',
           responseDeliveryContextOrdinal: 0,
-          route: { routeId: warmResumeState.routeFingerprint },
+          route: { routeFingerprint: warmResumeState.routeFingerprint },
           session: warmSession,
           transcriptResponse: 'The checkpoint draft.',
           usage: createProviderUsage({ providerRequestId: 'request-0' }),
@@ -4568,7 +4580,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           providerOptions: session.providerOptions,
           response: 'This response must not be finalized.',
           responseDeliveryContextOrdinal: 0,
-          route: { routeId: 'route-group-review' },
+          route: { routeFingerprint: 'route-group-review' },
           session: providerInput.resolvedSession,
           transcriptResponse: 'This response must not be finalized.',
           usage: createProviderUsage({ providerRequestId: 'request-1' }),
@@ -4627,6 +4639,65 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
     mocks.runtimeState.turns.acceptedInputs.updateTranscriptRefs,
   ).not.toHaveBeenCalled()
 
+  // A reconsidered result that completes but cannot be finalized is unsent
+  // too, so the failed turn gives the thread up instead of saving it.
+  resetScenario()
+  const postSelectionDraftReady = createDeferred<void>()
+  const postSelectionError = new Error(
+    'finalization failed after the reconsidered result',
+  )
+  addFirstDraft(
+    postSelectionDraftReady,
+    'provider-thread-group-post-selection-failure',
+  )
+  mocks.executeCodexTurnWithRecovery.mockImplementationOnce(
+    async (providerInput) => {
+      await providerInput.onProviderRequestPlanned?.({
+        providerAttemptId: 'attempt-1',
+        codexContinuation: { kind: 'explicit-structured-history' },
+      })
+      return {
+        kind: 'succeeded',
+        providerTurn: {
+          onboardingGuidanceInjected: true,
+          attemptCount: 1,
+          codexContinuation: { kind: 'explicit-structured-history' },
+          codexThreadId: 'provider-thread-group-post-selection-failure',
+          provider: 'codex-cli',
+          providerOptions: session.providerOptions,
+          response: 'Reconsidered result that is never sent.',
+          responseDeliveryContextOrdinal: 0,
+          route: { routeFingerprint: 'route-group-review' },
+          session: providerInput.resolvedSession,
+          transcriptResponse: 'Reconsidered result that is never sent.',
+          usage: createProviderUsage({ providerRequestId: 'request-1' }),
+        },
+      }
+    },
+  )
+  mocks.finalizeAssistantTurnArtifacts.mockRejectedValueOnce(
+    postSelectionError,
+  )
+  const postSelectionTurn = await startHeldTurn({
+    firstDraftReady: postSelectionDraftReady,
+    latePrompt: 'New group input before finalization',
+  })
+  const postSelectionOutcomes = await Promise.all([
+    postSelectionTurn.initial,
+    postSelectionTurn.late,
+  ])
+  for (const outcome of postSelectionOutcomes) {
+    assert.equal(outcome.status, 'rejected')
+    assert.equal(outcome.error, postSelectionError)
+  }
+  expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledTimes(2)
+  expect(mocks.clearAssistantSessionCodexResumeState).not.toHaveBeenCalled()
+  expect(mocks.saveAssistantSession.mock.calls.at(-1)?.[1]).toMatchObject({
+    codexResume: null,
+    resumeState: null,
+  })
+  expect(mocks.dispatchAssistantReply).not.toHaveBeenCalled()
+
   resetScenario()
   const retryDraftReady = createDeferred<void>()
   const retryNoReplyAccepted = vi.fn(async () => undefined)
@@ -4652,7 +4723,7 @@ test('sendAssistantMessageLocal commits only the selected held-group result', as
           finalAction: { kind: 'none' },
           response: '',
           responseDeliveryContextOrdinal: 0,
-          route: { routeId: 'route-group-review' },
+          route: { routeFingerprint: 'route-group-review' },
           session,
           transcriptResponse: null,
         },
@@ -4872,7 +4943,7 @@ test.each([
               requestZeroVideoResult.finalResponseFallback
               ?? requestZeroVideoResult.rpcText,
             responseDeliveryContextOrdinal: 1,
-            route: { routeId: 'route-group-live-draft' },
+            route: { routeFingerprint: 'route-group-live-draft' },
             session,
             transcriptResponse:
               requestZeroVideoResult.finalResponseFallback
@@ -4942,7 +5013,7 @@ test.each([
               repeatedVideoResult.finalResponseFallback
               ?? repeatedVideoResult.rpcText,
             responseDeliveryContextOrdinal: 1,
-            route: { routeId: 'route-group-live-draft' },
+            route: { routeFingerprint: 'route-group-live-draft' },
             session,
             transcriptResponse:
               repeatedVideoResult.finalResponseFallback
@@ -5052,11 +5123,11 @@ test.each([
       mocks.executeCodexTurnWithRecovery.mock.calls[1]?.[0]?.input,
     ).toMatchObject({
       prompt:
-        'Count the push-ups in the first video\n\n'
-        + 'Please also check the second video for a rabbit',
+        'Reconsider the unsent draft across every accepted message already in this turn.',
       turnContext: expect.stringContaining(
         ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
       ),
+      userMessageContent: [],
     })
     expect(mocks.dispatchAssistantReply).toHaveBeenCalledOnce()
     expect(mocks.dispatchAssistantReply.mock.calls[0]?.[0]?.response).toBe(
@@ -5066,11 +5137,11 @@ test.each([
     expect(mocks.deliverAssistantPrecedingReplies).toHaveBeenCalledWith(
       expect.objectContaining({ segments: [] }),
     )
-    expect(mocks.clearAssistantSessionCodexResumeState).toHaveBeenCalledOnce()
+    expect(mocks.clearAssistantSessionCodexResumeState).not.toHaveBeenCalled()
     expect(mocks.finalizeAssistantTurnArtifacts).toHaveBeenCalledWith(
       expect.objectContaining({
         precedingAssistantTranscriptTexts: [],
-        providerResumeStateAction: 'clear',
+        providerResumeStateAction: 'persist-from-provider-turn',
       }),
     )
   } finally {
@@ -5097,11 +5168,15 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
     plan: { ...sharedPlan, persistUserPromptOnFailure: false },
     session,
   })
+  const xSearchFetch = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
+    status: 'completed',
+    output: [{ type: 'message', content: [{ type: 'output_text', text: 'Synthetic search result.' }] }],
+  })))
   const requestZeroLive = createDeferred<void>()
   const requestOneLive = createDeferred<void>()
   const providerConfig = normalizeAssistantProviderConfig({
     approvalPolicy: 'never',
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider: 'openai',
     provider: 'codex-cli',
     sandbox: 'workspace-write',
@@ -5150,8 +5225,11 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
         const turnStart = await waitForRpcMethod(child, 'turn/start')
         if (providerRequestOrdinal === 1) {
           const requestOneInput = JSON.stringify(turnStart.params)
-          expect(requestOneInput).toContain('First group request')
-          expect(requestOneInput).toContain('Second group request')
+          expect(requestOneInput).not.toContain('First group request')
+          expect(requestOneInput).not.toContain('Second group request')
+          expect(requestOneInput).toContain(
+            'Reconsider the unsent draft across every accepted message already in this turn.',
+          )
           expect(requestOneInput).toContain(
             ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
           )
@@ -5203,6 +5281,24 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
             turnId: providerTurnId,
           },
         }))
+        for (let search = 0; search < (providerRequestOrdinal === 0 ? 3 : 1); search += 1) {
+          const id = 100 + search
+          child.stdout.write(jsonLine({
+            id,
+            method: 'item/tool/call',
+            params: {
+              threadId: 'provider-thread-group-composed',
+              turnId: providerTurnId,
+              callId: `search-${providerRequestOrdinal}-${search}`,
+              namespace: 'murph',
+              tool: 'ask_grok',
+              arguments: { question: 'What is the synthetic source reporting?' },
+            },
+          }))
+          expect(await waitForRpcResponse(child, id)).toMatchObject({
+            result: { success: providerRequestOrdinal === 0 },
+          })
+        }
         const response = providerRequestOrdinal === 0
           ? 'Provisional response to only the second request.'
           : 'One final response covering all three requests.'
@@ -5255,14 +5351,18 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
             return release
           },
         },
+        askGrokTurnState: providerInput.askGrokTurnState,
         analyzeVideoTurnState: providerInput.analyzeVideoTurnState,
-        dynamicTools: [],
+        dynamicTools: [MURPH_ASK_GROK_TOOL],
+        env: { XAI_API_KEY: 'synthetic-key' },
+        providerFetch: xSearchFetch,
         groupConversation: true,
         processLifetime: 'one-shot',
         providerConfig,
         providerRequestOrdinal,
         ...(providerRequestOrdinal === 1
           ? {
+              // The held draft keeps the first request's transcript boundary.
               resume: {
                 codexThreadId:
                   providerInput.resolvedSession.resumeState?.threadId
@@ -5279,13 +5379,17 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
         throw attempt.error
       }
       expect(attempt.result.responseDeliveryContextOrdinal).toBe(1)
+      if (providerRequestOrdinal === 1) {
+        expect(providerInput.resolvedSession.resumeState?.transcriptSeenThrough).toBe('start')
+      }
       return {
         kind: 'succeeded',
         providerTurn: {
           ...attempt.result,
           codexContinuation: { kind: 'explicit-structured-history' },
+          transcriptBoundary: 'start',
           onboardingGuidanceInjected: true,
-          route: { routeId: 'route-group-composed' },
+          route: { routeFingerprint: 'route-group-composed' },
           session: providerInput.resolvedSession,
         },
       }
@@ -5360,6 +5464,12 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
       ([providerInput]) => providerInput.providerRequestOrdinal,
     ),
   ).toEqual([0, 1])
+  expect(xSearchFetch).toHaveBeenCalledTimes(3)
+  const searchStates = mocks.executeCodexTurnWithRecovery.mock.calls.map(
+    ([providerInput]) => providerInput.askGrokTurnState,
+  )
+  expect(searchStates[1]).toBe(searchStates[0])
+  expect(searchStates[0]?.providerCallCount).toBe(3)
   const analyzeVideoTurnStates =
     mocks.executeCodexTurnWithRecovery.mock.calls.map(
       ([providerInput]) => providerInput.analyzeVideoTurnState,
@@ -5379,7 +5489,7 @@ test('sendAssistantMessageLocal composes group reconsideration through the real 
       providerResult: expect.objectContaining({
         responseDeliveryContextOrdinal: 2,
       }),
-      providerResumeStateAction: 'clear',
+      providerResumeStateAction: 'persist-from-provider-turn',
     }),
   )
 }, 30_000)

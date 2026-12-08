@@ -1,5 +1,8 @@
 import "server-only";
 
+import { ZodError } from "@murphai/contracts/zod-runtime";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+
 import {
   normalizeIanaTimeZone,
   parseCompanionHrvRmssdObservation,
@@ -41,6 +44,8 @@ export const COMPANION_DEVICE_SYNC_PROVIDER = "junction";
 export const COMPANION_DEVICE_SYNC_STATUS_CONNECTION_LIMIT = 32;
 /** Canonical connection-source slug for the companion's Apple Health SDK lane. */
 export const COMPANION_APPLE_HEALTH_SOURCE_PROVIDER = "apple_health_kit";
+/** Canonical connection-source slug for the Android companion's Health Connect SDK lane. */
+export const COMPANION_HEALTH_CONNECT_SOURCE_PROVIDER = "health_connect";
 export const COMPANION_HRV_SOURCE_PROVIDER = JUNCTION_COMPANION_HRV_SOURCE_PROVIDER;
 
 const COMPANION_METADATA_STRING_MAX_LENGTH = 200;
@@ -169,6 +174,12 @@ interface CompanionAuthDiagnosticLog {
 
 export type CompanionConnectionIntent = "connect" | "resume";
 
+export interface CompanionSignInRequest {
+  connectionIntent: CompanionConnectionIntent | null;
+  /** The phone health source this platform's SDK signs in. */
+  sourceProviderSlug: string;
+}
+
 /** Maximum body size for the admission-only companion contract. */
 export const COMPANION_ADMISSION_BODY_LIMIT_BYTES = 256;
 
@@ -176,6 +187,19 @@ const COMPANION_ADMISSION_ALLOWED_KEYS = new Set(["timeZone"]);
 
 export interface CompanionAdmissionV1Request {
   timeZone: string | null;
+}
+
+export interface CompanionAdmissionV2Response {
+  ok: true;
+  messagingSetupRequired: boolean;
+  contactAction: import("../hosted-onboarding/companion-messaging-projection").CompanionContactAction | null;
+}
+
+export function companionAdmissionVersion(headers: Headers): 1 | 2 {
+  const version = headers.get("X-Murph-Companion-Admission-Version");
+  if (version === null || version === "1") return 1;
+  if (version === "2") return 2;
+  throw companionRequestInvalid("Unsupported companion admission version.");
 }
 
 export interface CompanionAdmissionV1Response {
@@ -214,7 +238,10 @@ export function parseCompanionAdmissionV1RequestBody(
 }
 
 /**
- * Validates the companion sign-in request and returns its lifecycle intent.
+ * Validates the companion sign-in request and returns its lifecycle intent
+ * with the phone health source the calling platform owns. An explicit connect
+ * may reopen only that source: an Android sign-in never touches Apple Health.
+ * Clients that send no platform are older iOS builds.
  *
  * A `companion_installations` record was considered in the MVP spec and is
  * deliberately deferred until operationally needed: installation metadata
@@ -223,7 +250,7 @@ export function parseCompanionAdmissionV1RequestBody(
  */
 export function validateCompanionSignInRequestBody(
   body: Record<string, unknown>,
-): CompanionConnectionIntent | null {
+): CompanionSignInRequest {
   const connectionIntent = body.connectionIntent;
   if (
     connectionIntent !== undefined
@@ -241,10 +268,16 @@ export function validateCompanionSignInRequestBody(
   }
   readOptionalBoundedString(body, "appInstallationId");
   readOptionalBoundedString(body, "appVersion");
+  const request: CompanionSignInRequest = {
+    connectionIntent: connectionIntent ?? null,
+    sourceProviderSlug: platform === "android"
+      ? COMPANION_HEALTH_CONNECT_SOURCE_PROVIDER
+      : COMPANION_APPLE_HEALTH_SOURCE_PROVIDER,
+  };
 
   const sdkVersions = body.sdkVersions;
   if (sdkVersions === undefined || sdkVersions === null) {
-    return connectionIntent ?? null;
+    return request;
   }
 
   if (typeof sdkVersions !== "object" || Array.isArray(sdkVersions)) {
@@ -262,7 +295,7 @@ export function validateCompanionSignInRequestBody(
     }
   }
 
-  return connectionIntent ?? null;
+  return request;
 }
 
 export function readCompanionStatusSourceProviderSlug(requestUrl: string): string | null {
@@ -287,7 +320,8 @@ export function parseCompanionHrvRmssdObservationRequestBody(
 ): CompanionHrvRmssdObservation {
   try {
     return parseCompanionHrvRmssdObservation(body);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof ContractValidationError) && !(error instanceof ZodError)) throw error;
     throw companionRequestInvalid("HRV observation payload is invalid.");
   }
 }
@@ -322,26 +356,35 @@ export function assertCompanionHrvRmssdObservationFresh(
   }
 }
 
+function groupConnectionSources<T extends { connectionId: string }>(projectedSources: T[]) {
+  const sourcesByConnectionId = new Map<string, typeof projectedSources>();
+  for (const source of projectedSources) {
+    const sources = sourcesByConnectionId.get(source.connectionId) ?? [];
+    sources.push(source);
+    sourcesByConnectionId.set(source.connectionId, sources);
+  }
+  return sourcesByConnectionId;
+}
+
 export async function resolveCompanionHrvRmssdConnection(input: {
-  connections?: readonly PublicDeviceSyncAccount[];
+  connections?: readonly Pick<PublicDeviceSyncAccount, "id" | "provider" | "setupPhase" | "status">[];
   memberId: string;
   store: PrismaDeviceSyncControlPlaneStore;
 }): Promise<{ id: string; provider: string }> {
   const connections = input.connections
-    ?? await input.store.listConnectionsForUser(input.memberId);
-  const activeConnections: PublicDeviceSyncAccount[] = [];
-  for (const connection of connections) {
-    if (
-      connection.provider !== COMPANION_DEVICE_SYNC_PROVIDER
-      || !isEstablishedDeviceSyncConnection(connection)
-    ) {
-      continue;
-    }
-    const sources = await input.store.listConnectionSources(connection.id);
-    if (isHostedConnectionSourceAdmitted(sources, COMPANION_HRV_SOURCE_PROVIDER)) {
-      activeConnections.push(connection);
-    }
-  }
+    ? input.connections.filter(connection => connection.provider === COMPANION_DEVICE_SYNC_PROVIDER)
+    : await input.store.listMemberConnectionStatuses({
+        userId: input.memberId, provider: COMPANION_DEVICE_SYNC_PROVIDER, status: "active",
+      });
+  const candidates = connections.filter(isEstablishedDeviceSyncConnection);
+  const sources = await input.store.listBoundedConnectionSourcesForConnections({
+    connectionIds: candidates.map(connection => connection.id),
+    sourceProviderSlugs: [COMPANION_HRV_SOURCE_PROVIDER],
+    excludeDisconnected: false,
+  });
+  const groups = groupConnectionSources(sources);
+  const activeConnections = candidates.filter(connection =>
+    isHostedConnectionSourceAdmitted(groups.get(connection.id) ?? [], COMPANION_HRV_SOURCE_PROVIDER));
 
   if (activeConnections.length === 0) {
     throw deviceSyncError({
@@ -360,7 +403,7 @@ export async function resolveCompanionHrvRmssdConnection(input: {
     });
   }
 
-  return activeConnections[0]!;
+  return { id: activeConnections[0]!.id, provider: COMPANION_DEVICE_SYNC_PROVIDER };
 }
 
 /**
@@ -416,13 +459,22 @@ export async function resolveCompanionHealthMetadataConnection(input: {
   memberId: string;
   store: PrismaDeviceSyncControlPlaneStore;
 }): Promise<{ id: string; provider: string }> {
-  const activeConnections = (await input.store.listConnectionsForUser(input.memberId)).filter(
-    (connection) =>
-      connection.provider === COMPANION_DEVICE_SYNC_PROVIDER
-      && connection.status === "active",
-  );
-
-  if (activeConnections.length === 0) {
+  const activeConnections = await input.store.listMemberConnectionStatuses({
+    userId: input.memberId, provider: COMPANION_DEVICE_SYNC_PROVIDER, status: "active",
+  });
+  const sources = await input.store.listBoundedConnectionSourcesForConnections({
+    connectionIds: activeConnections.map(connection => connection.id),
+    sourceProviderSlugs: [COMPANION_APPLE_HEALTH_SOURCE_PROVIDER],
+    excludeDisconnected: false,
+  });
+  const groups = groupConnectionSources(sources);
+  const appleHealthConnections = activeConnections.filter(connection => {
+    const rows = groups.get(connection.id) ?? [];
+    if (activeConnections.length === 1) return isHostedConnectionSourceAdmitted(rows, COMPANION_APPLE_HEALTH_SOURCE_PROVIDER);
+    return rows.some(source => source.sourceProviderSlug === COMPANION_APPLE_HEALTH_SOURCE_PROVIDER
+      && source.status === "connected" && !isHostedSourceDisconnectFenced(source));
+  });
+  if (!appleHealthConnections.length && activeConnections.length <= 1) {
     throw deviceSyncError({
       code: "COMPANION_HEALTH_CONNECTION_REQUIRED",
       message: "Connect Apple Health in the companion before syncing supplemental metadata.",
@@ -430,33 +482,8 @@ export async function resolveCompanionHealthMetadataConnection(input: {
       httpStatus: 409,
     });
   }
-  if (activeConnections.length === 1) {
-    const connection = activeConnections[0]!;
-    const sources = await input.store.listConnectionSources(connection.id);
-    if (isHostedConnectionSourceAdmitted(sources, COMPANION_APPLE_HEALTH_SOURCE_PROVIDER)) {
-      return connection;
-    }
-    throw deviceSyncError({
-      code: "COMPANION_HEALTH_CONNECTION_REQUIRED",
-      message: "Connect Apple Health in the companion before syncing supplemental metadata.",
-      retryable: false,
-      httpStatus: 409,
-    });
-  }
-  const appleHealthConnections: typeof activeConnections = [];
-  for (const connection of activeConnections) {
-    const sources = await input.store.listConnectionSources(connection.id);
-    if (sources.some((source) =>
-      source.sourceProviderSlug === COMPANION_APPLE_HEALTH_SOURCE_PROVIDER
-      && source.status === "connected"
-      && !isHostedSourceDisconnectFenced(source)
-    )) {
-      appleHealthConnections.push(connection);
-    }
-  }
-
   if (appleHealthConnections.length === 1) {
-    return appleHealthConnections[0]!;
+    return { id: appleHealthConnections[0]!.id, provider: COMPANION_DEVICE_SYNC_PROVIDER };
   }
 
   throw deviceSyncError({
@@ -565,8 +592,10 @@ export interface CompanionDeviceSyncStatusResponse {
  *   first receipt, so the app can render honest "waiting for first data"
  *   states per resource.
  *
- * Receipt evidence is bounded to the most recent status signals. No health
- * values are ever included - timestamps and resource names only.
+ * Scoped to one source, receipt evidence is each event type's latest signal,
+ * so a quiet kind keeps its time beside busy ones; unscoped, it is bounded to
+ * the most recent status signals. No health values are ever included -
+ * timestamps and resource names only.
  */
 export async function readCompanionDeviceSyncStatus(input: {
   memberId: string;
@@ -583,20 +612,23 @@ export async function readCompanionDeviceSyncStatus(input: {
     status: sourceProviderSlug === null ? "not_disconnected" : "active",
     userId: input.memberId,
   });
-  const projectedSources = await input.store.listBoundedConnectionSourcesForConnections({
-    connectionIds: connections.map((connection) => connection.id),
-    excludeDisconnected: false,
-    limitPerConnection: sourceProviderSlug === null
-      ? HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_CONNECTION_SOURCE_LIMIT
-      : COMPANION_DEVICE_SYNC_STATUS_CONNECTION_LIMIT,
-    sourceProviderSlugs: sourceProviderSlug === null ? null : [sourceProviderSlug],
-  });
-  const sourcesByConnectionId = new Map<string, typeof projectedSources>();
-  for (const source of projectedSources) {
-    const sources = sourcesByConnectionId.get(source.connectionId) ?? [];
-    sources.push(source);
-    sourcesByConnectionId.set(source.connectionId, sources);
-  }
+  const connectionIds = connections.map(connection => connection.id);
+  const [projectedSources, signals] = await Promise.all([
+    input.store.listBoundedConnectionSourcesForConnections({
+      connectionIds,
+      excludeDisconnected: false,
+      limitPerConnection: sourceProviderSlug === null
+        ? HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_CONNECTION_SOURCE_LIMIT
+        : COMPANION_DEVICE_SYNC_STATUS_CONNECTION_LIMIT,
+      sourceProviderSlugs: sourceProviderSlug === null ? null : [sourceProviderSlug],
+    }),
+    connectionIds.length ? input.store.listRecentConnectionStatusSignals({
+      userId: input.memberId,
+      connectionIds,
+      ...(sourceProviderSlug ? { sourceProviderSlug } : {}),
+    }) : [],
+  ]);
+  const sourcesByConnectionId = groupConnectionSources(projectedSources);
 
   const resources: Record<string, CompanionDeviceSyncResourceStatus> = {};
   const sourceReceiptCutoffs = new Map<string, string | null>();
@@ -661,44 +693,30 @@ export async function readCompanionDeviceSyncStatus(input: {
 
   let lastDataReceivedAt: string | null = null;
 
-  if (connections.length > 0) {
-    const signals = await input.store.listRecentConnectionStatusSignals({
-      userId: input.memberId,
-      connectionIds: connections.map((connection) => connection.id),
-      ...(sourceProviderSlug ? { sourceProviderSlug } : {}),
-    });
-
-    for (const signal of signals) {
-      const receivedAt = signal.kind === "canonical_import"
-        ? signal.occurredAt ?? signal.createdAt
-        : signal.createdAt;
-      if (sourceProviderSlug !== null) {
-        const connectionId = signal.connectionId;
-        if (!connectionId || !sourceReceiptCutoffs.has(connectionId)) {
-          continue;
-        }
-
-        const cutoff = sourceReceiptCutoffs.get(connectionId) ?? null;
-        if (
-          cutoff
-          && Date.parse(receivedAt) <= Date.parse(cutoff)
-        ) {
-          continue;
-        }
-      }
-
-      const resource = signal.eventType
-        ? readJunctionWebhookResourceName(signal.eventType)
-        : null;
-
-      if (!resource) {
+  for (const signal of signals) {
+    const receivedAt = signal.kind === "canonical_import"
+      ? signal.occurredAt ?? signal.createdAt
+      : signal.createdAt;
+    if (sourceProviderSlug !== null) {
+      const connectionId = signal.connectionId;
+      if (!connectionId || !sourceReceiptCutoffs.has(connectionId)) {
         continue;
       }
-
-      const entry = (resources[resource] ??= { lastReceivedAt: null });
-      entry.lastReceivedAt = maxIsoTimestamp(entry.lastReceivedAt, receivedAt);
-      lastDataReceivedAt = maxIsoTimestamp(lastDataReceivedAt, receivedAt);
+      const cutoff = sourceReceiptCutoffs.get(connectionId) ?? null;
+      if (
+        cutoff
+        && Date.parse(receivedAt) <= Date.parse(cutoff)
+      ) {
+        continue;
+      }
     }
+    const resource = readCompanionReceiptResource(signal);
+    if (!resource) {
+      continue;
+    }
+    const entry = (resources[resource] ??= { lastReceivedAt: null });
+    entry.lastReceivedAt = maxIsoTimestamp(entry.lastReceivedAt, receivedAt);
+    lastDataReceivedAt = maxIsoTimestamp(lastDataReceivedAt, receivedAt);
   }
 
   return {
@@ -706,6 +724,25 @@ export async function readCompanionDeviceSyncStatus(input: {
     observedAt: (input.now?.() ?? new Date()).toISOString(),
     resources,
   };
+}
+
+/**
+ * The resource one status signal is a data receipt for, if any. Lifecycle
+ * events carry no resource. A historical completion says a pull finished, not
+ * that data arrived, so it names no data source and is not a receipt; the
+ * scoped read never matches such a row.
+ */
+function readCompanionReceiptResource(signal: {
+  eventType: string | null;
+  sourceProviderSlug: string | null;
+}): string | null {
+  if (
+    !signal.eventType
+    || (signal.eventType.startsWith("historical.data.") && !signal.sourceProviderSlug)
+  ) {
+    return null;
+  }
+  return readJunctionWebhookResourceName(signal.eventType);
 }
 
 function maxIsoTimestamp(current: string | null, candidate: string | null): string | null {

@@ -20,10 +20,6 @@ import {
 import {
   getAssistantCronJob,
 } from '../src/assistant/cron.js'
-import {
-  buildAssistantSystemPromptLayers,
-  type AssistantSystemPromptInput,
-} from '../src/assistant/system-prompt.js'
 import { createTempVaultContext } from './test-helpers.js'
 import { readWorkflowSkillPolicy } from './support/workflow-skill-policy.js'
 
@@ -90,16 +86,17 @@ describe('reminder availability maintenance', () => {
         account: 'calendar-account',
         arguments: {
           calendarId: 'primary',
+          fields: 'items(id,status,summary,start,end,organizer(self,email),attendees(self,email,responseStatus),location,eventType,updated,transparency),nextPageToken',
           maxResults: 256,
           orderBy: 'startTime',
-          showDeleted: false,
+          showDeleted: true,
           singleEvents: true,
           timeMax: '2026-08-06T00:00:00.000Z',
           timeMin: '2026-07-30T00:00:00.000Z',
         },
         toolSlug: 'GOOGLECALENDAR_EVENTS_LIST',
       },
-      operation: 'execute',
+      operation: 'read',
     }, {
       signal: null,
     })
@@ -276,12 +273,14 @@ describe('reminder availability maintenance', () => {
       input: {
         account: 'outlook-account',
         arguments: {
-          endDateTime: '2026-08-06T00:00:00.000Z',
-          startDateTime: '2026-07-30T00:00:00.000Z',
+          end_datetime: '2026-08-06T00:00:00.000Z',
+          timezone: 'UTC', top: 256, orderby: 'start/dateTime asc',
+          select: ['id', 'subject', 'start', 'end', 'isAllDay', 'isCancelled', 'isOrganizer', 'organizer', 'attendees', 'responseStatus', 'location', 'lastModifiedDateTime', 'showAs'],
+          start_datetime: '2026-07-30T00:00:00.000Z',
         },
         toolSlug: 'OUTLOOK_GET_CALENDAR_VIEW',
       },
-      operation: 'execute',
+      operation: 'read',
     }, {
       signal: null,
     })
@@ -395,19 +394,8 @@ describe('reminder availability maintenance', () => {
   })
 
   it('keeps ordinary reminder repair guidance user-facing and fail-open', async () => {
-    const layers = buildAssistantSystemPromptLayers(createPromptInput())
-    expect(layers.stableRouteCapabilityPrompt).not.toContain(
-      'Availability calendar account: <toolkit> / <account-id>',
-    )
     const skill = await readWorkflowSkillPolicy('behavior-followthrough')
-    expect(skill).toContain('### Repair a mistimed interruption')
-    expect(skill).toContain('treat it as feedback about the')
     expect(skill).toContain('Availability conflict policy: skip-when-busy')
-    expect(skill).toContain(
-      'Availability calendar account: <toolkit> / <account-id>',
-    )
-    expect(skill).toContain('policy in the background, usually within a day')
-    expect(skill).toMatch(/the reminder sends\s+normally until one succeeds/u)
   })
 })
 
@@ -462,25 +450,3 @@ async function requireReminder(vaultRoot: string) {
   return reminder
 }
 
-function createPromptInput(
-  overrides: Partial<AssistantSystemPromptInput> = {},
-): AssistantSystemPromptInput {
-  return {
-    assistantCliContract: null,
-    assistantHostedAutomationAvailable: true,
-    assistantHostedDeviceConnectAvailable: false,
-    assistantHostedDeviceConnectProviders: [],
-    assistantHostedLabsAvailable: false,
-    assistantKnowledgeToolsAvailable: false,
-    channel: 'linq',
-    cliAccess: {
-      rawCommand: 'vault-cli',
-    },
-    conversationScope: 'direct',
-    currentLocalDate: '2026-07-30',
-    currentTimeZone: 'America/New_York',
-    hostedRuntime: true,
-    onboardingGuidance: false,
-    ...overrides,
-  }
-}

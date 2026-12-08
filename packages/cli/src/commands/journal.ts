@@ -5,19 +5,23 @@ import {
   withBaseOptions,
 } from '@murphai/operator-config/command-helpers'
 import {
-  listResultSchema,
   journalEnsureResultSchema,
   localDateSchema,
-  showResultSchema,
+  recordListResultSchema,
+  recordShowResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import type { VaultServices } from '@murphai/vault-usecases'
-import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import {
   assertOrderedDateRange,
   commonDateRangeOptionDescriptions,
   commonListLimitOptionSchema,
 } from './command-factory-primitives.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 export const journalMutationResultSchema = z.object({
   vault: z.string().min(1),
@@ -113,13 +117,13 @@ export function registerJournalCommands(cli: Cli.Cli, _services: VaultServices) 
       date: localDateSchema.describe('Journal day to read.'),
     }),
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return _services.query.showJournal({
+      return projectRecordShowResult(await _services.query.showJournal({
         date: args.date,
         vault: options.vault,
         requestId: requestIdFromOptions(options),
-      })
+      }))
     },
   })
 
@@ -135,7 +139,7 @@ export function registerJournalCommands(cli: Cli.Cli, _services: VaultServices) 
         .describe(commonDateRangeOptionDescriptions.to),
       limit: commonListLimitOptionSchema,
     }),
-    output: listResultSchema,
+    output: recordListResultSchema,
     async run({ options }) {
       assertOrderedDateRange(options.from, options.to)
       const result = await _services.query.listJournals({
@@ -145,7 +149,7 @@ export function registerJournalCommands(cli: Cli.Cli, _services: VaultServices) 
         to: options.to,
         limit: options.limit,
       })
-      return result as z.infer<typeof listResultSchema>
+      return projectRecordListResult(result) as z.infer<typeof recordListResultSchema>
     },
   })
 

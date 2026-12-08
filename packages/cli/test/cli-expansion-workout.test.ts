@@ -33,27 +33,14 @@ async function readWorkoutFormatAudits(vaultRoot: string) {
 const WORKOUT_FORMAT_CANONICAL_EVENT_PATH_TIMEOUT_MS = 90_000
 const WORKOUT_CAPTURE_DEFAULTS_TIMEOUT_MS = 300_000
 
-interface SchemaEnvelope {
-  args: {
-    properties: Record<string, unknown>
-    required?: string[]
-  }
-  options: {
-    properties: Record<string, unknown>
-    required?: string[]
-  }
-}
-
 interface WorkoutAddEnvelope {
   eventId: string
-  lookupId: string
-  ledgerFile: string
   created: boolean
   occurredAt: string
   kind: 'activity_session'
   title: string
   activityType: string
-  durationMinutes: number
+  durationMinutes?: number
   distanceKm: number | null
   workout: Record<string, unknown> | null
   note: string
@@ -244,40 +231,6 @@ async function runSliceCliRaw(args: string[]) {
   return output.join('').trim()
 }
 
-test('workout add schema exposes a note-only positional text surface', async () => {
-  const schema = JSON.parse(
-    await runSliceCliRaw(['workout', 'add', '--schema']),
-  ) as SchemaEnvelope
-
-  assert.equal('text' in schema.args.properties, true)
-  assert.deepEqual(schema.args.required ?? [], [])
-  assert.equal('duration' in schema.options.properties, true)
-  assert.equal('type' in schema.options.properties, true)
-  assert.equal('distanceKm' in schema.options.properties, true)
-  assert.equal('occurredAt' in schema.options.properties, true)
-  assert.equal('source' in schema.options.properties, true)
-  assert.deepEqual(schema.options.required, ['vault'])
-})
-
-test('workout edit/delete schemas expose typed mutation options', async () => {
-  const editSchema = JSON.parse(
-    await runSliceCliRaw(['workout', 'edit', '--schema']),
-  ) as SchemaEnvelope
-  const deleteSchema = JSON.parse(
-    await runSliceCliRaw(['workout', 'delete', '--schema']),
-  ) as SchemaEnvelope
-
-  assert.equal('input' in editSchema.options.properties, false)
-  assert.equal('set' in editSchema.options.properties, false)
-  assert.equal('clear' in editSchema.options.properties, false)
-  assert.equal('note' in editSchema.options.properties, true)
-  assert.equal('duration' in editSchema.options.properties, true)
-  assert.equal('type' in editSchema.options.properties, true)
-  assert.equal('dayKeyPolicy' in editSchema.options.properties, true)
-  assert.deepEqual(editSchema.options.required, ['vault'])
-  assert.deepEqual(deleteSchema.options.required, ['vault', 'expectedRevision'])
-})
-
 test('workout add help keeps the positional text optional for typed captures', async () => {
   const help = await runSliceCliRaw(['workout', 'add', '--help'])
 
@@ -288,15 +241,6 @@ test('workout add help keeps the positional text optional for typed captures', a
   )
   assert.doesNotMatch(help, /^\s+--input\s+/mu)
   assert.match(help, /workout import-json --input @workout\.json/u)
-})
-
-test('workout format save help keeps name and text optional when using structured input', async () => {
-  const help = await runSliceCliRaw(['workout', 'format', 'save', '--help'])
-
-  assert.match(
-    help,
-    /Usage: vault-cli workout format save \[name\] \[text\] \[options\]/u,
-  )
 })
 
 test(
@@ -426,7 +370,7 @@ test(
       const showLoggedWorkout = await runCli<ShowEnvelope>([
         'event',
         'show',
-        requireData(logFormat).lookupId,
+        requireData(logFormat).eventId,
         '--vault',
         vaultRoot,
       ])
@@ -553,7 +497,7 @@ templateText: Garage day template.
 )
 
 test(
-  'workout format save requires typed duration instead of parsing template text',
+  'workout format save leaves duration out when only template text mentions it',
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-workout-format-'))
 
@@ -566,7 +510,7 @@ test(
       assert.equal(initResult.ok, true)
       assert.equal(requireData(initResult).created, true)
 
-      const missingTypedDuration = await runCli([
+      const saved = requireData(await runCli<WorkoutFormatSaveEnvelope>([
         'workout',
         'format',
         'save',
@@ -574,14 +518,12 @@ test(
         '45 minute strength training.',
         '--vault',
         vaultRoot,
-      ])
+      ]))
 
-      assert.equal(missingTypedDuration.ok, false)
-      assert.equal(missingTypedDuration.error.code, 'invalid_option')
-      assert.match(
-        missingTypedDuration.error.message ?? '',
-        /Pass --duration <minutes> to record it explicitly/u,
-      )
+      const shown = requireData(await runCli<ShowEnvelope>([
+        'workout', 'format', 'show', saved.slug, '--vault', vaultRoot,
+      ]))
+      assert.equal(shown.entity.data.durationMinutes, undefined)
     } finally {
       await rm(vaultRoot, { recursive: true, force: true })
     }
@@ -980,7 +922,7 @@ template:
       const shown = await runCli<ShowEnvelope>([
         'event',
         'show',
-        requireData(logged).lookupId,
+        requireData(logged).eventId,
         '--vault',
         vaultRoot,
       ])
@@ -1163,10 +1105,8 @@ test(
       assert.equal(runWorkout.ok, true)
       assert.equal(runWorkout.meta?.command, 'workout add')
       assert.match(requireData(runWorkout).eventId, /^evt_/u)
-      assert.equal(
-        requireData(runWorkout).lookupId,
-        requireData(runWorkout).eventId,
-      )
+      assert.equal('lookupId' in requireData(runWorkout), false)
+      assert.equal('ledgerFile' in requireData(runWorkout), false)
       assert.equal(requireData(runWorkout).kind, 'activity_session')
       assert.equal(requireData(runWorkout).activityType, 'running')
       assert.equal(requireData(runWorkout).durationMinutes, 30)
@@ -1181,14 +1121,14 @@ test(
       const showWorkout = await runCli<ShowEnvelope>([
         'event',
         'show',
-        requireData(runWorkout).lookupId,
+        requireData(runWorkout).eventId,
         '--vault',
         vaultRoot,
       ])
       assert.equal(showWorkout.ok, true)
       assert.equal(
         requireData(showWorkout).entity.id,
-        requireData(runWorkout).lookupId,
+        requireData(runWorkout).eventId,
       )
       assert.equal(requireData(showWorkout).entity.kind, 'activity_session')
       assert.equal(requireData(showWorkout).entity.title, '30-minute run')
@@ -1230,7 +1170,7 @@ test(
       const showStructuredStrengthWorkout = await runCli<ShowEnvelope>([
         'event',
         'show',
-        requireData(structuredStrengthWorkout).lookupId,
+        requireData(structuredStrengthWorkout).eventId,
         '--vault',
         vaultRoot,
       ])
@@ -1254,12 +1194,7 @@ test(
           '--vault',
           vaultRoot,
         ])
-        assert.equal(missingDuration.ok, false)
-        assert.equal(missingDuration.error.code, 'invalid_option')
-        assert.match(
-          missingDuration.error.message ?? '',
-          /Workout duration is missing/u,
-        )
+        assert.equal(requireData(missingDuration).durationMinutes, undefined)
       }
 
       const mixedWithExplicitDuration = await runCli<WorkoutAddEnvelope>([
@@ -1361,11 +1296,7 @@ test('workout capture defaults fill only the typed duration field', async () => 
       '--vault',
       vaultRoot,
     ])
-    assert.equal(initiallyMissing.ok, false)
-    assert.match(
-      initiallyMissing.error.message ?? '',
-      /Workout duration is missing/u,
-    )
+    assert.equal(requireData(initiallyMissing).durationMinutes, undefined)
 
     const saved = await runCli<WorkoutCaptureDefaultsEnvelope>([
       'workout',
@@ -1423,7 +1354,7 @@ test('workout capture defaults fill only the typed duration field', async () => 
   }
 }, WORKOUT_CAPTURE_DEFAULTS_TIMEOUT_MS)
 
-test('workout capture ignores note phrasing while imports and cleared defaults stay strict', async () => {
+test('workout capture ignores note phrasing while imports and cleared defaults preserve unknown duration', async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-workout-defaults-'))
 
   try {
@@ -1477,11 +1408,7 @@ test('workout capture ignores note phrasing while imports and cleared defaults s
       '--vault',
       vaultRoot,
     ])
-    assert.equal(importedWithoutDuration.ok, false)
-    assert.match(
-      importedWithoutDuration.error.message ?? '',
-      /Workout duration is missing/u,
-    )
+    assert.equal(requireData(importedWithoutDuration).durationMinutes, undefined)
 
     const cleared = await runCli<WorkoutCaptureDefaultsEnvelope>([
       'workout',
@@ -1503,8 +1430,7 @@ test('workout capture ignores note phrasing while imports and cleared defaults s
       '--vault',
       vaultRoot,
     ])
-    assert.equal(missing.ok, false)
-    assert.match(missing.error.message ?? '', /Workout duration is missing/u)
+    assert.equal(requireData(missing).durationMinutes, undefined)
   } finally {
     await rm(vaultRoot, { recursive: true, force: true })
   }
@@ -1570,15 +1496,14 @@ test('workout capture treats raw text as a note and keeps the manual source boun
         '--vault',
         vaultRoot,
       ])
-      assert.equal(nonManual.ok, false)
-      assert.match(nonManual.error.message ?? '', /Workout duration is missing/u)
+      assert.equal(requireData(nonManual).durationMinutes, undefined)
     }
   } finally {
     await rm(vaultRoot, { recursive: true, force: true })
   }
 }, WORKOUT_CAPTURE_DEFAULTS_TIMEOUT_MS)
 
-test('workout capture promotes one explicit legacy default and rejects conflicts', async () => {
+test('workout capture promotes one explicit legacy default and leaves conflicting defaults unused', async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-workout-defaults-'))
 
   try {
@@ -1603,8 +1528,7 @@ test('workout capture promotes one explicit legacy default and rejects conflicts
       '--vault',
       vaultRoot,
     ])
-    assert.equal(conflicting.ok, false)
-    assert.match(conflicting.error.message ?? '', /Workout duration is missing/u)
+    assert.equal(requireData(conflicting).durationMinutes, undefined)
 
     await upsertMemory(vaultRoot, {
       recordId: conflictingPreference.record.id,
@@ -1654,8 +1578,7 @@ test('workout capture promotes one explicit legacy default and rejects conflicts
       '--vault',
       vaultRoot,
     ])
-    assert.equal(afterClear.ok, false)
-    assert.match(afterClear.error.message ?? '', /Workout duration is missing/u)
+    assert.equal(requireData(afterClear).durationMinutes, undefined)
   } finally {
     await rm(vaultRoot, { recursive: true, force: true })
   }
@@ -1699,8 +1622,7 @@ test('workout capture ignores unsupported legacy prose and non-manual migration'
         '--vault',
         unsupportedVaultRoot,
       ])
-      assert.equal(result.ok, false)
-      assert.match(result.error.message ?? '', /Workout duration is missing/u)
+      assert.equal(requireData(result).durationMinutes, undefined)
       await assert.rejects(
         access(path.join(unsupportedVaultRoot, 'bank/preferences.json')),
       )
@@ -1731,8 +1653,7 @@ test('workout capture ignores unsupported legacy prose and non-manual migration'
         '--vault',
         vaultRoot,
       ])
-      assert.equal(result.ok, false)
-      assert.match(result.error.message ?? '', /Workout duration is missing/u)
+      assert.equal(requireData(result).durationMinutes, undefined)
     }
     await assert.rejects(access(path.join(vaultRoot, 'bank/preferences.json')))
 
@@ -1785,7 +1706,7 @@ test(
 )
 
 test(
-  'workout add rejects structured payloads that omit duration, timestamps, and freeform note text',
+  'workout add saves structured exercises without duration, timestamps, or freeform note text',
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-workout-'))
     const payloadPath = path.join(vaultRoot, 'workout.json')
@@ -1819,18 +1740,12 @@ test(
         'utf8',
       )
 
-      await assert.rejects(
-        () =>
-          addWorkoutRecord({
-            vault: vaultRoot,
-            inputFile: payloadPath,
-          }),
-        (error: unknown) =>
-          error instanceof Error
-          && 'code' in error
-          && error.code === 'invalid_option'
-          && /Pass --duration <minutes> to record it explicitly/u.test(error.message),
-      )
+      const result = await addWorkoutRecord({
+        vault: vaultRoot,
+        inputFile: payloadPath,
+      })
+      assert.equal(result.durationMinutes, undefined)
+      assert.equal(result.workout?.exercises[0]?.sets[0]?.reps, 20)
     } finally {
       await rm(vaultRoot, { recursive: true, force: true })
     }

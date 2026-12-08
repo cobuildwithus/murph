@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -9,10 +9,15 @@ import { wearableProviderRowKey } from "../src/projection/provider-scope.ts";
 import {
   currentQueryProjectionLocation,
   expectString,
-  openQueryProjectionDatabase,
+  publishQueryProjectionSection,
+  openQueryProjectionSection,
 } from "../src/projection/schema.ts";
 import {
+  composePublicWearableSummaryBundleFromStoredRows,
+} from "../src/projection/wearable-summary-compose.ts";
+import {
   insertWearableSummaryRows,
+  readDecodedWearableSummaryValue,
   readWearableSummaryRows,
   type QueryWearableSummaryKind,
 } from "../src/projection/wearable-summary-store.ts";
@@ -22,9 +27,7 @@ test("bounded sleep reads decode only sleep rows in range while retaining source
   const location = currentQueryProjectionLocation(vaultRoot);
 
   try {
-    await mkdir(path.dirname(location.absolutePath), { recursive: true });
-    const database = openQueryProjectionDatabase(location, { create: true });
-    try {
+    publishQueryProjectionSection(location, "wearables", "[]", database => {
       const provider = "oura";
       const providerScopeKey = wearableProviderRowKey(provider);
       const row = (
@@ -48,9 +51,7 @@ test("bounded sleep reads decode only sleep rows in range while retaining source
         row("sleep-after-range", "sleep", "2026-08-01"),
         row("source-health-stale", "source_health", "2026-05-01"),
       ]);
-    } finally {
-      database.close();
-    }
+    });
 
     const result = readWearableSummaryRows(location, {
       from: "2026-07-01",
@@ -63,10 +64,7 @@ test("bounded sleep reads decode only sleep rows in range while retaining source
       "source-health-stale",
     ]);
 
-    const readOnlyDatabase = openQueryProjectionDatabase(location, {
-      create: false,
-      readOnly: true,
-    });
+    const readOnlyDatabase = openQueryProjectionSection(location, "wearables");
     try {
       const indexNames = readOnlyDatabase
         .prepare("PRAGMA index_list(query_wearable_summaries)")
@@ -76,6 +74,84 @@ test("bounded sleep reads decode only sleep rows in range while retaining source
     } finally {
       readOnlyDatabase.close();
     }
+  } finally {
+    await rm(vaultRoot, { force: true, recursive: true });
+  }
+});
+
+test("mutating summaryJson before or after read invalidates cached decoded values and single-provider reads reject tampered activity evidence", async () => {
+  const vaultRoot = await mkdtemp(path.join(os.tmpdir(), "murph-wearable-summary-store-cache-"));
+  const location = currentQueryProjectionLocation(vaultRoot);
+
+  try {
+    const provider = "oura";
+    const providerScopeKey = wearableProviderRowKey(provider);
+    publishQueryProjectionSection(location, "wearables", "[]", database => {
+      insertWearableSummaryRows(database, [
+        {
+          id: "sleep-before-read",
+          providerScopeJson: JSON.stringify([provider]),
+          providerScopeKey,
+          sortRank: 0,
+          summaryDate: "2026-07-02",
+          summaryJson: JSON.stringify({ date: "2026-07-02", notes: ["initial"] }),
+          summaryKind: "sleep",
+        },
+        {
+          id: "sleep-after-read",
+          providerScopeJson: JSON.stringify([provider]),
+          providerScopeKey,
+          sortRank: 1,
+          summaryDate: "2026-07-03",
+          summaryJson: JSON.stringify({ date: "2026-07-03", notes: ["initial"] }),
+          summaryKind: "sleep",
+        },
+        {
+          id: "activity-tampered",
+          providerScopeJson: JSON.stringify([provider]),
+          providerScopeKey,
+          sortRank: 0,
+          summaryDate: "2026-07-02",
+          summaryJson: JSON.stringify({
+            date: "2026-07-02",
+            _murphActivityEvidence: {
+              metricCandidates: [{ bad: true }],
+              sessions: [],
+            },
+          }),
+          summaryKind: "activity",
+        },
+      ]);
+    });
+
+    const sleepRows = readWearableSummaryRows(location, { summaryKinds: ["sleep"] });
+    const firstRow = sleepRows.rows.find((row) => row.id === "sleep-before-read");
+    const secondRow = sleepRows.rows.find((row) => row.id === "sleep-after-read");
+    assert.ok(firstRow && secondRow);
+
+    // Mutate before reading summaryJson: must not throw and must drop cached decoded value.
+    assert.notEqual(readDecodedWearableSummaryValue(firstRow), undefined);
+    firstRow.summaryJson = JSON.stringify({ date: "2026-07-02", notes: ["mutated-before-read"] });
+    assert.equal(readDecodedWearableSummaryValue(firstRow), undefined);
+    assert.equal(firstRow.summaryJson, JSON.stringify({ date: "2026-07-02", notes: ["mutated-before-read"] }));
+
+    // Mutate after reading summaryJson: must still drop cached decoded value.
+    assert.equal(secondRow.summaryJson, JSON.stringify({ date: "2026-07-03", notes: ["initial"] }));
+    assert.notEqual(readDecodedWearableSummaryValue(secondRow), undefined);
+    secondRow.summaryJson = JSON.stringify({ date: "2026-07-03", notes: ["mutated-after-read"] });
+    assert.equal(readDecodedWearableSummaryValue(secondRow), undefined);
+    assert.equal(secondRow.summaryJson, JSON.stringify({ date: "2026-07-03", notes: ["mutated-after-read"] }));
+
+    // Single-provider reads must still fail closed on tampered activity evidence.
+    const activityRows = readWearableSummaryRows(location, {
+      from: "2026-07-02",
+      summaryKinds: ["activity"],
+      to: "2026-07-02",
+    });
+    assert.throws(
+      () => composePublicWearableSummaryBundleFromStoredRows(activityRows, { from: "2026-07-02", to: "2026-07-02" }),
+      /activity/iu,
+    );
   } finally {
     await rm(vaultRoot, { force: true, recursive: true });
   }

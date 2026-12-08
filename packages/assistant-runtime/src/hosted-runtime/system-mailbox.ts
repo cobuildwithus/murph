@@ -11,10 +11,13 @@ import {
   HOSTED_VAULT_SHARE_FIRST_MATERIALIZATION_MODE,
 } from "@murphai/hosted-execution/vault-share";
 import {
+  HOSTED_EXECUTION_ASSISTANT_ASK_REQUEST_TTL_MS,
   type HostedExecutionSystemWake,
 } from "@murphai/hosted-execution/contracts";
-import type {
-  AssistantExecutionContext,
+import {
+  computeAssistantAutoReplyRetryAt,
+  isAssistantProviderCapacityError,
+  type AssistantExecutionContext,
 } from "@murphai/assistant-engine";
 
 import { HOSTED_DEVICE_SYNC_PASS_JOB_LIMIT } from "../hosted-device-sync-limits.ts";
@@ -37,6 +40,7 @@ import {
 import type {
   HostedLegacyUsageReferralAuthorityClassification,
 } from "./events/assistant-notification.ts";
+import { readHostedMailboxImportState } from "./mailbox-state.ts";
 import type {
   HostedMailboxItemImportOutcome,
   HostedMailboxResolvedImportItem,
@@ -59,6 +63,8 @@ import {
   readHostedSystemMailboxState,
   removeHostedSystemMailboxPendingItemIfCurrent,
   resolveHostedSystemMailboxNextWakeCandidate,
+  resolveHostedSystemMailboxProgress,
+  resolveHostedSystemMailboxWakeCandidates,
   usesHostedModelFreeSystemMailboxSelection,
   systemMailboxItemIsDue,
   updateHostedSystemMailboxPendingItem,
@@ -88,6 +94,14 @@ import {
 import type { HostedBackgroundMaintenanceYieldReason } from "./background-maintenance-cancellation.ts";
 
 const HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS = 60_000;
+// A failing effect keeps the one-minute retry through its first ten attempts and
+// ten minutes, the authority window of Assistant Ask completions and operator
+// messages. After that it waits 15 minutes: during a Web outage a fixed minute
+// woke one container 280 times in five hours.
+const HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_ATTEMPTS = 10;
+const HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_WINDOW_MS =
+  HOSTED_EXECUTION_ASSISTANT_ASK_REQUEST_TTL_MS;
+const HOSTED_SYSTEM_MAILBOX_EXECUTION_SLOW_RETRY_DELAY_MS = 15 * 60_000;
 const HOSTED_VAULT_SHARE_PROJECTION_FAILED_ERROR_CODE =
   "HOSTED_VAULT_SHARE_PROJECTION_FAILED";
 const HOSTED_GROUP_CONTEXT_HANDOFF_MAX_ATTEMPTS = 2;
@@ -119,7 +133,7 @@ type HostedSystemMailboxCodexConnectionFailure = {
   codexErrorHttpStatusCode?: number;
 };
 
-export type HostedSystemMailboxCheckpointPreparation =
+export type HostedSystemMailboxCheckpointPreparation = (
   | {
       assistantNotificationValidationFailureReason?:
         HostedAssistantNotificationValidationFailureReason;
@@ -152,7 +166,7 @@ export type HostedSystemMailboxCheckpointPreparation =
       item: HostedSystemMailboxPendingItem;
       itemId: string;
       status: "recording";
-    };
+    }) & { memberActionBatch?: readonly HostedSystemMailboxPendingItem[] };
 
 type HostedSystemMailboxPreparationSelection =
   | {
@@ -256,6 +270,7 @@ export type HostedSystemMailboxRuntime = Pick<
 > & Partial<Pick<NormalizedHostedAssistantRuntimeConfig, "parserToolchain">>;
 
 interface HostedSystemMailboxPostCheckpointRecordResult {
+  retryChangeProof?: true;
   newerRevisionPending: boolean;
   nextWakeAt: string | null;
   recorded: number;
@@ -368,7 +383,8 @@ async function resolveAssistantAskCompletionCutoff(
   return (typeof cutoff === "function" ? await cutoff() : cutoff) ?? null;
 }
 
-export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
+type MailboxPreparationInput = {
+  batchMemberActions?: boolean;
   assistantExecutionBlocked?: boolean;
   pendingOnly?: boolean;
   excludedRouteActions?: readonly HostedSystemMailboxRouteAction[];
@@ -388,14 +404,72 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
   backgroundMaintenanceYieldReason?: HostedBackgroundMaintenanceYieldReason;
   vaultRoot: string;
-}): Promise<HostedSystemMailboxCheckpointPreparation | null> {
-  const startedAt = (input.now ?? (() => new Date().toISOString()))();
-  const hasAssistantAskCompletionCutoff = Object.hasOwn(
-    input,
-    "assistantAskCompletionOccurredBefore",
-  );
-  const matchesSelection = (item: HostedSystemMailboxPendingItem) =>
-    !input.excludedRouteActions?.includes(item.routeAction)
+};
+
+type MemberActionSuccessor = { previousId: string; itemId: string };
+
+export async function prepareHostedSystemMailboxItemForCheckpoint(
+  input: MailboxPreparationInput,
+): Promise<HostedSystemMailboxCheckpointPreparation | null> {
+  // Freeze this pass at the queue already on disk. New arrivals get another
+  // turn; an active producer cannot postpone this group's durable save.
+  const { pending } = await readHostedSystemMailboxState(input.vaultRoot);
+  const staged = new Set<string>();
+  const matchesSelection = createPreparationSelection(input, staged);
+  if (!pending.some(matchesSelection)) return null;
+  const first = await prepareOneSystemMailboxItem(input, matchesSelection, null);
+  if (!input.batchMemberActions || !isPreparedMemberAction(first)) return first;
+  const start = pending.findIndex((item) => item.itemId === first.itemId);
+  if (start < 0) return first;
+  const batch = [first.item];
+  for (let i = start + 1; i < pending.length; i++) {
+    const candidate = pending[i]!;
+    if (candidate.wake.kind !== "member.action.requested" || input.shouldYieldBackgroundMaintenance?.()) break;
+    input.signal?.throwIfAborted();
+    const previousId = pending[i - 1]!.itemId;
+    staged.add(previousId);
+    const next = await prepareOneSystemMailboxItem(input, matchesSelection, { previousId, itemId: candidate.itemId });
+    if (!isPreparedMemberAction(next)) break;
+    batch.push(next.item);
+  }
+  return batch.length > 1 ? { ...first, memberActionBatch: batch } : first;
+}
+
+function isPreparedMemberAction(value: HostedSystemMailboxCheckpointPreparation | null): value is Extract<
+  HostedSystemMailboxCheckpointPreparation, { status: "processed" | "recording" }
+> {
+  return (value?.status === "processed" || value?.status === "recording")
+    && value.item.wake.kind === "member.action.requested"
+    && value.item.mailboxLaneSeq !== null
+    && value.item.postCheckpointRecord?.kind === "member-action.outcome-recorded";
+}
+
+function mayClaimNextBatchItem(
+  successor: MemberActionSuccessor | null,
+  state: HostedSystemMailboxState,
+  selected: HostedSystemMailboxPendingItem | null | undefined,
+  input: MailboxPreparationInput,
+): boolean {
+  if (!successor) return true;
+  if (
+    input.shouldYieldBackgroundMaintenance?.()
+    || selected?.wake.kind !== "member.action.requested"
+    || selected.itemId !== successor.itemId
+    || selected.mailboxLaneSeq === null
+    || (selected.status !== "pending" && !(selected.status === "recording"
+      && selected.postCheckpointRecord?.kind === "member-action.outcome-recorded"))
+  ) return false;
+  const index = state.pending.findIndex((item) => item.itemId === successor.previousId);
+  return index >= 0 && state.pending[index + 1]?.itemId === selected.itemId;
+}
+
+function createPreparationSelection(
+  input: MailboxPreparationInput,
+  staged: ReadonlySet<string>,
+) {
+  return (item: HostedSystemMailboxPendingItem) =>
+    !staged.has(item.itemId)
+    && !input.excludedRouteActions?.includes(item.routeAction)
     && (input.allowedRouteActions?.includes(item.routeAction)
       ?? item.routeAction !== "run-assistant-ask")
     && (input.allowedMailboxDedupeKeyPrefixes == null
@@ -403,12 +477,18 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
         item.mailboxDedupeKey.startsWith(prefix)))
     && (input.allowedWakeKinds == null
       || input.allowedWakeKinds.includes(item.wake.kind));
-  // A negative snapshot only ends this pass. Later imports remain queued; a
-  // positive snapshot must still be re-read and claimed under the write lock.
-  const snapshot = await readHostedSystemMailboxState(input.vaultRoot);
-  if (!snapshot.pending.some(matchesSelection)) {
-    return null;
-  }
+}
+
+async function prepareOneSystemMailboxItem(
+  input: MailboxPreparationInput,
+  matchesSelection: (item: HostedSystemMailboxPendingItem) => boolean,
+  successor: MemberActionSuccessor | null,
+): Promise<HostedSystemMailboxCheckpointPreparation | null> {
+  const startedAt = (input.now ?? (() => new Date().toISOString()))();
+  const hasAssistantAskCompletionCutoff = Object.hasOwn(
+    input,
+    "assistantAskCompletionOccurredBefore",
+  );
   // Resolve conversation chronology only for a nonempty selection, and keep
   // those input-file reads outside the shared write critical section.
   const assistantAskCompletionOccurredBefore = await resolveAssistantAskCompletionCutoff(
@@ -465,6 +545,9 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
         now: startedAt,
         state: selectionState,
       });
+      if (!mayClaimNextBatchItem(successor, state, pending, input)) {
+        return { result: null, write: false };
+      }
       if (!pending) {
         const compacted = retireHostedCoveredDeviceHints({
           continuationItemIds,
@@ -518,6 +601,7 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
 
       const nextItem: HostedSystemMailboxPendingItem = {
         ...collapsed.selected,
+        ...resolveHostedSystemMailboxClaimConsecutiveFailureCount(collapsed.selected),
         attemptCount: collapsed.selected.attemptCount + 1,
         lastAttemptAt: startedAt,
         lastErrorCode: null,
@@ -586,21 +670,21 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
       vaultRoot: input.vaultRoot,
     });
     if (
-      isHostedResumableBackgroundSystemAction(prepared.routeAction)
+      retainsHostedYieldedSystemPass(prepared.routeAction)
       && metrics.backgroundMaintenanceYielded === true
       && metrics.postCheckpointRecord == null
       && metrics.nextWakeAt !== null
     ) {
       return await retainHostedSystemMailboxPreparedItemAfterForegroundPreemption({
         nextAttemptAt: metrics.nextWakeAt,
-        prepared,
+        prepared: withoutConsecutiveFailureCount(prepared),
         vaultRoot: input.vaultRoot,
       });
     }
     const postCheckpointRecord = metrics.postCheckpointRecord ?? null;
     if (postCheckpointRecord || input.retainProcessedItemUntilRecorded === true) {
       const processedItem: HostedSystemMailboxPendingItem = {
-        ...prepared,
+        ...withoutConsecutiveFailureCount(prepared),
         postCheckpointRecord,
         status: "recording",
       };
@@ -621,7 +705,7 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
       });
     }
     return {
-      item: prepared,
+      item: withoutConsecutiveFailureCount(prepared),
       itemId: prepared.itemId,
       metrics,
       status: "processed",
@@ -637,12 +721,6 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
       });
     }
     const normalized = normalizeHostedSystemMailboxError(error);
-    await writeHostedDeviceSyncPreparationFailureLog({
-      error,
-      item: prepared,
-      runtime: input.runtime,
-      runtimeLogContext: input.runtimeLogContext,
-    });
     if (
       shouldStopHostedGroupContextHandoffRetry({
         error,
@@ -660,17 +738,21 @@ export async function prepareHostedSystemMailboxItemForCheckpoint(input: {
         status: "processed",
       };
     }
-    const nextWakeAt = new Date(
-      Date.parse(startedAt) + HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS,
-    ).toISOString();
+    const failedItem = buildHostedSystemMailboxRetryableFailureItem({
+      error,
+      normalized,
+      prepared,
+      startedAt,
+    });
+    const nextWakeAt = failedItem.nextAttemptAt!;
+    await writeHostedBackgroundPreparationFailureLog({
+      error,
+      item: failedItem,
+      runtime: input.runtime,
+      runtimeLogContext: input.runtimeLogContext,
+    });
     await updateHostedSystemMailboxPendingItem({
-      item: {
-        ...prepared,
-        lastErrorCode: normalized.code,
-        lastErrorMessage: normalized.message,
-        nextAttemptAt: nextWakeAt,
-        status: "pending",
-      },
+      item: failedItem,
       vaultRoot: input.vaultRoot,
     });
     const legacyUsageReferralAuthorityClassification =
@@ -762,7 +844,6 @@ function shouldStopHostedGroupContextHandoffRetry(input: {
     return false;
   }
   return input.item.attemptCount >= HOSTED_GROUP_CONTEXT_HANDOFF_MAX_ATTEMPTS
-    || input.error instanceof TypeError
     || readHostedSystemMailboxErrorRetryable(input.error) === false;
 }
 
@@ -818,11 +899,17 @@ function isHostedResumableBackgroundSystemAction(action: HostedSystemMailboxRout
   return HOSTED_RESUMABLE_BACKGROUND_SYSTEM_ACTIONS.has(action);
 }
 
+// Clinical retrieval also resumes from its own saved cursor, but its real
+// failures keep the ordinary retry backoff.
+function retainsHostedYieldedSystemPass(action: HostedSystemMailboxRouteAction): boolean {
+  return isHostedResumableBackgroundSystemAction(action) || action === "run-clinical-records-sync";
+}
+
 function shouldPreemptHostedBackgroundSystemMailboxItem(
   input: { shouldYieldBackgroundMaintenance?: (() => boolean) | null },
   item: HostedSystemMailboxPendingItem,
 ): boolean {
-  return isHostedResumableBackgroundSystemAction(item.routeAction)
+  return retainsHostedYieldedSystemPass(item.routeAction)
     && input.shouldYieldBackgroundMaintenance?.() === true;
 }
 
@@ -1044,6 +1131,58 @@ export function resolveHostedDeviceSyncCompletionRecordInput(input: {
   return { deviceSyncCompletionAcceptedInCurrentAdmission: true };
 }
 
+const MEMBER_ACTION_RECEIPT_CONCURRENCY = 4;
+
+async function forEachMemberActionReceipt(
+  items: readonly HostedSystemMailboxPendingItem[],
+  visit: (item: HostedSystemMailboxPendingItem) => Promise<void>,
+  signal?: AbortSignal | null,
+  shouldYield?: () => boolean,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += MEMBER_ACTION_RECEIPT_CONCURRENCY) {
+    signal?.throwIfAborted();
+    if (shouldYield?.()) return;
+    const group = items.slice(i, i + MEMBER_ACTION_RECEIPT_CONCURRENCY);
+    const results = await Promise.allSettled(group.map(visit));
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  }
+}
+
+// Only the external receipts overlap. Vault mutations have already run in
+// order and the shared snapshot contains every exact outcome for replay.
+export async function recordHostedMemberActionBatch(input: {
+  items: readonly HostedSystemMailboxPendingItem[];
+  assistantExecutionBlocked?: boolean;
+  runtime: HostedSystemMailboxRuntime;
+  signal?: AbortSignal | null;
+  vaultRoot: string;
+  alreadyPublished?: ReadonlySet<string>;
+}) {
+  await forEachMemberActionReceipt(input.items, async (item) => {
+    if (input.alreadyPublished?.has(item.itemId)) {
+      await removeHostedSystemMailboxPendingItemIfCurrent({ item, vaultRoot: input.vaultRoot });
+      return;
+    }
+    await recordHostedSystemMailboxItemAfterCheckpoint({ ...input, item });
+  }, input.signal);
+  const state = await readHostedSystemMailboxState(input.vaultRoot);
+  const imported = await readHostedMailboxImportState({ vaultRoot: input.vaultRoot });
+  const { handledThroughSeq } = resolveHostedSystemMailboxProgress({
+    state, importedSeq: imported.watermarks.system,
+  });
+  const { next } = await resolveHostedSystemMailboxWakeCandidates({ ...input, state });
+  return {
+    nextWakeAt: next.at,
+    nextWakeReason: next.reason,
+    // Only a handled prefix can prove that all journals in the snapshot are
+    // retired. Persist a partial failure or a pinned frontier in the usual way.
+    requiresFollowUpCheckpoint: input.items.some((item) =>
+      item.mailboxLaneSeq === null || BigInt(item.mailboxLaneSeq) > BigInt(handledThroughSeq)),
+  };
+}
+
 export async function recordHostedSystemMailboxItemAfterCheckpoint(input: {
   assistantExecutionBlocked?: boolean;
   deviceSyncCompletionAcceptedInCurrentAdmission?: boolean;
@@ -1063,22 +1202,7 @@ export async function recordHostedSystemMailboxItemAfterCheckpoint(input: {
   nextWakeReason?: string | null;
   recorded: number;
 }> {
-  if (!input.item.postCheckpointRecord) {
-    await removeHostedSystemMailboxPendingItemIfCurrent({
-      item: input.item,
-      vaultRoot: input.vaultRoot,
-    });
-    const nextWake = await resolveHostedSystemMailboxNextWakeCandidate({
-      assistantExecutionBlocked: input.assistantExecutionBlocked,
-      vaultRoot: input.vaultRoot,
-    });
-    return {
-      failed: 0,
-      nextWakeAt: nextWake.at,
-      ...(nextWake.reason ? { nextWakeReason: nextWake.reason } : {}),
-      recorded: 0,
-    };
-  }
+  if (!input.item.postCheckpointRecord) return completeSystemMailboxItemWithoutRecord(input);
 
   try {
     const recordResult = await recordHostedSystemMailboxPostCheckpointRecord({
@@ -1089,6 +1213,8 @@ export async function recordHostedSystemMailboxItemAfterCheckpoint(input: {
       vaultShareProjectionResult: input.vaultShareProjectionResult,
       vaultRoot: input.vaultRoot,
     });
+    const resumed = await resumeWorkAfterCheckpoint(input, recordResult);
+    if (resumed) return resumed;
     const completion = await finalizeHostedDeviceSyncMailboxAfterCheckpoint({
       acceptedInCurrentAdmission:
         input.deviceSyncCompletionAcceptedInCurrentAdmission === true,
@@ -1208,6 +1334,57 @@ export async function recordHostedSystemMailboxItemAfterCheckpoint(input: {
       recorded: 0,
     };
   }
+}
+
+export async function publishHostedMemberActionReceipts(input: {
+  items: readonly HostedSystemMailboxPendingItem[];
+  runtime: HostedSystemMailboxRuntime;
+  signal: AbortSignal;
+  shouldYield: () => boolean;
+}): Promise<ReadonlySet<string>> {
+  const published = new Set<string>();
+  await forEachMemberActionReceipt(input.items, async (item) => {
+    if (item.postCheckpointRecord?.kind !== "member-action.outcome-recorded") {
+      throw new TypeError("Expected a checkpointed member-action receipt.");
+    }
+    try {
+      await recordHostedSystemMailboxPostCheckpointRecord({
+        operatorHomeRoot: null,
+        record: item.postCheckpointRecord,
+        runtime: input.runtime,
+        signal: input.signal,
+        vaultRoot: null,
+      });
+      published.add(item.itemId);
+    } catch {
+      // Cleanup retries an unconfirmed receipt with its original identity.
+      input.signal.throwIfAborted();
+    }
+  }, input.signal, input.shouldYield);
+  return published;
+}
+
+export async function deferHostedMemberActionAfterBrowserVaultFailure(input: {
+  item: HostedSystemMailboxPendingItem;
+  vaultRoot: string;
+}): Promise<HostedRuntimeWakeCandidate | null> {
+  if (input.item.postCheckpointRecord?.kind !== "member-action.outcome-recorded"
+    || input.item.attemptCount >= 3) return null;
+  const nextWakeAt = new Date(Date.now() + HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS).toISOString();
+  await updateHostedSystemMailboxPendingItem({
+    item: {
+      ...input.item,
+      lastErrorCode: "HOSTED_BROWSER_VAULT_REFRESH_FAILED",
+      lastErrorMessage: "Browser Vault publication failed; retrying the checkpointed member action.",
+      nextAttemptAt: nextWakeAt,
+      status: "recording",
+    },
+    vaultRoot: input.vaultRoot,
+  });
+  return createHostedRuntimeWakeCandidate(
+    nextWakeAt,
+    resolveHostedSystemMailboxPreparedItemRetryWakeReason(input.item),
+  );
 }
 
 function resolveHostedDeviceSyncDirtyRemainderRetention(input: {
@@ -1655,7 +1832,9 @@ function readHostedSystemMailboxRouteAction(
     || item.route.action === "dispatch-assistant-notification"
     || item.route.action === "run-assistant-ask"
     || item.route.action === "continue-assistant-ask"
+    || item.route.action === "import-apple-clinical-batch"
     || item.route.action === "run-clinical-records-sync"
+    || item.route.action === "consume-clinical-change"
     || item.route.action === "apply-clinical-enrichment"
     || item.route.action === "run-device-sync-wake"
     || item.route.action === "import-group-journal-fact"
@@ -1705,68 +1884,93 @@ async function recordHostedSystemMailboxPostCheckpointRecord(input: {
   vaultShareProjectionResult?: HostedVaultShareProjectionOfferResult;
   vaultRoot: string | null;
 }): Promise<HostedSystemMailboxPostCheckpointRecordResult> {
+  if (input.record.kind !== "game.recap-lore-checkpointed") return recordHostedSystemMailboxPostCheckpointRecordLegacy({ ...input, record: input.record });
+  return { newerRevisionPending: false, nextWakeAt: null, recorded: 1, stillDirty: false };
+}
+
+async function recordClinicalCheckpoint(
+  record: Extract<HostedSystemMailboxPostCheckpointRecord, { kind: "clinical-records.outcome-recorded" }>,
+  runtime: HostedSystemMailboxRuntime,
+  signal?: AbortSignal | null,
+): Promise<HostedSystemMailboxPostCheckpointRecordResult> {
+  const result = { newerRevisionPending: false, nextWakeAt: null, stillDirty: false };
+  try {
+    const port = runtime.platform.clinicalRecordsPort;
+    if (!port) throw new Error("Hosted clinical records outcome checkpoint requires a configured clinical records port.");
+    if (signal) await port.recordOutcome(record.request, { signal });
+    else await port.recordOutcome(record.request);
+    return { ...result, recorded: 1 };
+  } catch (error) {
+    if (signal?.aborted || !("kind" in record.request) || record.request.kind !== "change-receipt") throw error;
+    const status = error instanceof Error && "status" in error ? error.status : null;
+    if (typeof status === "number" && status >= 400 && status < 500) return { ...result, recorded: 0 };
+    // Pending enrichment gets its own wake even while Web is down. The next page
+    // can attest the same durable shard. A finished job keeps ordinary retry.
+    if (record.resumeEnrichmentAt) return { ...result, recorded: 0, retryChangeProof: true };
+    throw error;
+  }
+}
+
+async function recordClinicalOrAppleCheckpoint(
+  record: Extract<HostedSystemMailboxPostCheckpointRecord, { kind: "clinical-records.apple-ack" | "clinical-records.outcome-recorded" }>,
+  runtime: HostedSystemMailboxRuntime,
+  signal?: AbortSignal | null,
+): Promise<HostedSystemMailboxPostCheckpointRecordResult> {
+  if (record.kind === "clinical-records.outcome-recorded") {
+    return recordClinicalCheckpoint(record, runtime, signal);
+  }
+  const port = runtime.platform.clinicalRecordsPort;
+  if (!port?.ackAppleBatch) throw new Error("Clinical batch acknowledgement unavailable.");
+  await port.ackAppleBatch(record.request, { signal });
+  return { recorded: 1, newerRevisionPending: false, nextWakeAt: null, stillDirty: false };
+}
+
+function recordVaultShareProjectionCheckpoint(input: {
+  vaultRoot: string | null;
+  vaultShareProjectionResult?: HostedVaultShareProjectionOfferResult;
+}): HostedSystemMailboxPostCheckpointRecordResult {
+  if (!input.vaultRoot) {
+    throw new Error("Hosted vault-share projection checkpoint requires a vault root.");
+  }
+  const result = input.vaultShareProjectionResult;
+  if (!result) {
+    throw new Error("Hosted vault-share projection checkpoint requires an owned projection result.");
+  }
+  if (result.outcome === "deferred") {
+    throw Object.assign(new Error("Hosted vault-share projection checkpoint has deferred approved work."), {
+      code: HOSTED_VAULT_SHARE_PROJECTION_DEFERRED_ERROR_CODE,
+    });
+  }
+  if (result.outcome === "continued") {
+    throw Object.assign(new Error("Hosted vault-share projection checkpoint has more bounded work."), {
+      code: HOSTED_VAULT_SHARE_PROJECTION_CONTINUE_ERROR_CODE,
+    });
+  }
+  if (result.outcome === "error" || result.outcome === "no-port" || result.outcome === "preempted") {
+    throw new Error("Hosted vault-share projection checkpoint did not complete.");
+  }
+  return {
+    newerRevisionPending: false,
+    nextWakeAt: null,
+    recorded: result.outcome === "delivered" ? 1 : 0,
+    stillDirty: false,
+  };
+}
+
+async function recordHostedSystemMailboxPostCheckpointRecordLegacy(input: {
+  operatorHomeRoot: string | null;
+  record: Exclude<HostedSystemMailboxPostCheckpointRecord, { kind: "game.recap-lore-checkpointed" }>;
+  runtime: HostedSystemMailboxRuntime;
+  signal?: AbortSignal | null;
+  vaultShareProjectionResult?: HostedVaultShareProjectionOfferResult;
+  vaultRoot: string | null;
+}): Promise<HostedSystemMailboxPostCheckpointRecordResult> {
   switch (input.record.kind) {
-    case "vault-share.projection": {
-      if (!input.vaultRoot) {
-        throw new Error(
-          "Hosted vault-share projection checkpoint requires a vault root.",
-        );
-      }
-      const result = input.vaultShareProjectionResult;
-      if (!result) {
-        throw new Error(
-          "Hosted vault-share projection checkpoint requires an owned projection result.",
-        );
-      }
-      if (result.outcome === "deferred") {
-        throw Object.assign(new Error(
-          "Hosted vault-share projection checkpoint has deferred approved work.",
-        ), {
-          code: HOSTED_VAULT_SHARE_PROJECTION_DEFERRED_ERROR_CODE,
-        });
-      }
-      if (result.outcome === "continued") {
-        throw Object.assign(new Error(
-          "Hosted vault-share projection checkpoint has more bounded work.",
-        ), {
-          code: HOSTED_VAULT_SHARE_PROJECTION_CONTINUE_ERROR_CODE,
-        });
-      }
-      if (
-        result.outcome === "error"
-        || result.outcome === "no-port"
-        || result.outcome === "preempted"
-      ) {
-        throw new Error(
-          "Hosted vault-share projection checkpoint did not complete.",
-        );
-      }
-      return {
-        newerRevisionPending: false,
-        nextWakeAt: null,
-        recorded: result.outcome === "delivered" ? 1 : 0,
-        stillDirty: false,
-      };
-    }
-    case "clinical-records.outcome-recorded": {
-      const port = input.runtime.platform.clinicalRecordsPort;
-      if (!port?.recordOutcome) {
-        throw new Error(
-          "Hosted clinical records outcome checkpoint requires a configured clinical records port.",
-        );
-      }
-      if (input.signal) {
-        await port.recordOutcome(input.record.request, { signal: input.signal });
-      } else {
-        await port.recordOutcome(input.record.request);
-      }
-      return {
-        newerRevisionPending: false,
-        nextWakeAt: null,
-        recorded: 1,
-        stillDirty: false,
-      };
-    }
+    case "vault-share.projection":
+      return recordVaultShareProjectionCheckpoint(input);
+    case "clinical-records.apple-ack":
+    case "clinical-records.outcome-recorded":
+      return recordClinicalOrAppleCheckpoint(input.record, input.runtime, input.signal);
     case "member-action.outcome-recorded": {
       const port = input.runtime.platform.mailboxPort;
       if (!port?.recordMemberActionOutcome) {
@@ -1897,6 +2101,84 @@ function earliestHostedSystemMailboxWakeAt(left: string | null, right: string | 
   return Date.parse(left) <= Date.parse(right) ? left : right;
 }
 
+function hostedSystemMailboxExecutionRetryAt(item: HostedSystemMailboxPendingItem, startedAt: string, error: unknown): string {
+  const recapCapacityRetryAt = item.wake.kind === "assistant.notification.requested"
+    && item.wake.notification.responsePolicy?.kind === "require_game_recap"
+    && item.wake.notification.responsePolicy.show
+    && isAssistantProviderCapacityError(error)
+    ? computeAssistantAutoReplyRetryAt(error) : null;
+  return recapCapacityRetryAt ?? new Date(Date.parse(startedAt) + hostedSystemMailboxExecutionRetryDelayMs(item, startedAt)).toISOString();
+}
+
+function resolveHostedSystemMailboxClaimConsecutiveFailureCount(
+  item: HostedSystemMailboxPendingItem,
+): Pick<HostedSystemMailboxPendingItem, "consecutiveFailureCount"> {
+  if (item.consecutiveFailureCount !== undefined) {
+    return { consecutiveFailureCount: item.consecutiveFailureCount };
+  }
+  if (
+    item.lastErrorCode !== null
+    && item.attemptCount > 0
+    && isHostedResumableBackgroundSystemAction(item.routeAction)
+  ) {
+    return { consecutiveFailureCount: item.attemptCount };
+  }
+  return {};
+}
+
+function buildHostedSystemMailboxRetryableFailureItem(input: {
+  error: unknown;
+  normalized: { code: string; message: string };
+  prepared: HostedSystemMailboxPendingItem;
+  startedAt: string;
+}): HostedSystemMailboxPendingItem {
+  const consecutiveFailureCount = isHostedResumableBackgroundSystemAction(input.prepared.routeAction)
+    ? (input.prepared.consecutiveFailureCount ?? 0) + 1
+    : undefined;
+  const failedItem: HostedSystemMailboxPendingItem = {
+    ...input.prepared,
+    ...(consecutiveFailureCount !== undefined ? { consecutiveFailureCount } : {}),
+    lastErrorCode: input.normalized.code,
+    lastErrorMessage: input.normalized.message,
+    status: "pending",
+  };
+  return {
+    ...failedItem,
+    nextAttemptAt: hostedSystemMailboxExecutionRetryAt(failedItem, input.startedAt, input.error),
+  };
+}
+
+function withoutConsecutiveFailureCount(
+  item: HostedSystemMailboxPendingItem,
+): HostedSystemMailboxPendingItem {
+  if (item.consecutiveFailureCount === undefined) {
+    return item;
+  }
+  const { consecutiveFailureCount: _cleared, ...rest } = item;
+  return rest;
+}
+
+function hostedSystemMailboxExecutionRetryDelayMs(
+  item: HostedSystemMailboxPendingItem,
+  startedAt: string,
+): number {
+  const ageMs = Date.parse(startedAt) - Date.parse(item.occurredAt);
+  // Resumable background work also counts yielded passes as attempts, so only
+  // consecutive thrown execution failures escalate to slow retry.
+  if (isHostedResumableBackgroundSystemAction(item.routeAction)) {
+    return (item.consecutiveFailureCount ?? 0) >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_ATTEMPTS
+      && ageMs >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_WINDOW_MS
+      ? HOSTED_SYSTEM_MAILBOX_EXECUTION_SLOW_RETRY_DELAY_MS
+      : HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS;
+  }
+  // Both bounds must pass: preemptions also count as attempts, and a late
+  // import can be old before its first failure. An unreadable age stays fast.
+  return item.attemptCount >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_ATTEMPTS
+    && ageMs >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_WINDOW_MS
+    ? HOSTED_SYSTEM_MAILBOX_EXECUTION_SLOW_RETRY_DELAY_MS
+    : HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS;
+}
+
 function hostedSystemMailboxRecordRetryDelay(
   record: HostedSystemMailboxPendingItem["postCheckpointRecord"],
   code: string,
@@ -1979,16 +2261,16 @@ function normalizeHostedSystemMailboxError(error: unknown): {
   };
 }
 
-async function writeHostedDeviceSyncPreparationFailureLog(input: {
+async function writeHostedBackgroundPreparationFailureLog(input: {
   error: unknown;
   item: HostedSystemMailboxPendingItem;
   runtime: HostedSystemMailboxRuntime;
   runtimeLogContext?: HostedRuntimeLogContext | null;
 }): Promise<void> {
-  if (input.item.routeAction !== "run-device-sync-wake") {
+  if (input.item.routeAction !== "run-device-sync-wake" && input.item.routeAction !== "apply-clinical-enrichment") {
     return;
   }
-  const normalized = normalizeHostedSystemMailboxError(input.error);
+
   await writeHostedRuntimeLogBestEffort({
     platform: input.runtime.platform,
     entry: {
@@ -2003,11 +2285,17 @@ async function writeHostedDeviceSyncPreparationFailureLog(input: {
       mailboxSeqEnd: input.item.mailboxLaneSeq,
       redactedJson: {
         attemptCount: input.item.attemptCount,
+        ...(input.item.consecutiveFailureCount !== undefined
+          ? { consecutiveFailureCount: input.item.consecutiveFailureCount }
+          : {}),
+        ...(input.item.nextAttemptAt ? { nextAttemptAt: input.item.nextAttemptAt } : {}),
         routeAction: input.item.routeAction,
         status: "retryable_failed",
         wakeKind: input.item.wake.kind,
-        safeErrorMessage: sanitizeHostedExecutionStructuredLogText(normalized.message)
-          ?? "Hosted device-sync continuation preparation failed.",
+        ...(input.item.routeAction === "run-device-sync-wake" ? {
+          safeErrorMessage: sanitizeHostedExecutionStructuredLogText(normalizeHostedSystemMailboxError(input.error).message)
+            ?? "Hosted device-sync continuation preparation failed.",
+        } : {}),
       },
     },
   });
@@ -2044,4 +2332,41 @@ async function writeHostedDeviceSyncDirtyAckPersistenceFailureLog(input: {
     },
     platform: input.runtime.platform,
   });
+}
+
+async function completeSystemMailboxItemWithoutRecord(input: Parameters<typeof recordHostedSystemMailboxItemAfterCheckpoint>[0]) {
+    await removeHostedSystemMailboxPendingItemIfCurrent({
+      item: input.item,
+      vaultRoot: input.vaultRoot,
+    });
+    const nextWake = await resolveHostedSystemMailboxNextWakeCandidate({
+      assistantExecutionBlocked: input.assistantExecutionBlocked,
+      vaultRoot: input.vaultRoot,
+    });
+    return {
+      failed: 0,
+      nextWakeAt: nextWake.at,
+      ...(nextWake.reason ? { nextWakeReason: nextWake.reason } : {}),
+      recorded: 0,
+    };
+}
+
+async function resumeWorkAfterCheckpoint(input: Parameters<typeof recordHostedSystemMailboxItemAfterCheckpoint>[0], result: HostedSystemMailboxPostCheckpointRecordResult) {
+  const record = input.item.postCheckpointRecord;
+  const nextAttemptAt = record?.kind === "game.recap-lore-checkpointed" && record.resume
+    ? new Date().toISOString()
+    : record?.kind === "clinical-records.outcome-recorded" && input.item.wake.kind === "clinical-records.enrichment-requested"
+      ? record.resumeEnrichmentAt : null;
+  if (!nextAttemptAt) return null;
+  await updateHostedSystemMailboxState(input.vaultRoot, state => ({ ...state,
+    pending: state.pending.map(item => {
+      if (!hostedSystemMailboxPendingItemsMatchForClaim(item, input.item)) return item;
+      // Keep the pointer only while a later page can retry transient publication.
+      const wake = !result.retryChangeProof && item.wake.kind === "clinical-records.enrichment-requested"
+        ? { ...item.wake, changeRun: undefined } : item.wake;
+      return { ...item, wake, status: "pending" as const, postCheckpointRecord: null, nextAttemptAt,
+        lastErrorCode: null, lastErrorMessage: null };
+    }) }));
+  const nextWake = await resolveHostedSystemMailboxNextWakeCandidate({ assistantExecutionBlocked: input.assistantExecutionBlocked, vaultRoot: input.vaultRoot });
+  return { failed: 0, nextWakeAt: nextWake.at, ...(nextWake.reason ? { nextWakeReason: nextWake.reason } : {}), recorded: result.recorded };
 }

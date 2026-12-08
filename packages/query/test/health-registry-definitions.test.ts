@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 
 import {
   allergyRegistryEntityDefinition,
-  bankEntityDefinitionByKind,
   conditionRegistryEntityDefinition,
   extractBankEntityRegistryLinks,
   extractBankEntityRegistryRelatedIds,
@@ -12,35 +11,23 @@ import {
   geneticsRegistryEntityDefinition,
   getBankEntityRegistryProjectionMetadata,
   goalRegistryEntityDefinition,
-  hasHealthEntityRegistry,
-  healthEntityDefinitionByKind,
   regimenRegistryEntityDefinition,
   type BankEntityRegistryProjectionHelpers,
 } from "@murphai/contracts";
 import { test } from "vitest";
 
 import {
-  allergyRecordFromEntity,
   allergyRegistryDefinition,
-  conditionRecordFromEntity,
   conditionRegistryDefinition,
-  familyRecordFromEntity,
   familyRegistryDefinition,
-  foodRecordFromEntity,
   foodRegistryDefinition,
-  geneticsRecordFromEntity,
   geneticsRegistryDefinition,
-  goalRecordFromEntity,
   goalRegistryDefinition,
-  regimenRecordFromEntity,
   regimenRegistryDefinition,
-  providerRecordFromEntity,
   providerRegistryDefinition,
-  recipeRecordFromEntity,
   recipeRegistryDefinition,
   sortRegistryRecords,
   toRegistryRecord,
-  workoutFormatRecordFromEntity,
   workoutFormatRegistryDefinition,
 } from "../src/health/registries.ts";
 import { projectRegistryEntity } from "../src/health/projectors/registry.ts";
@@ -60,43 +47,6 @@ const registryProjectionHelpers: BankEntityRegistryProjectionHelpers = {
   firstString,
   firstStringArray,
 };
-
-test("query registry definitions combine canonical registry metadata with query-owned projection metadata", () => {
-  const registryDefinitions = [
-    ["goal", goalRegistryDefinition],
-    ["condition", conditionRegistryDefinition],
-    ["allergy", allergyRegistryDefinition],
-    ["regimen", regimenRegistryDefinition],
-    ["family", familyRegistryDefinition],
-    ["genetics", geneticsRegistryDefinition],
-  ] as const;
-
-  for (const [kind, registryDefinition] of registryDefinitions) {
-    const definition = healthEntityDefinitionByKind.get(kind);
-
-    assert.ok(definition, `missing health entity definition for ${kind}`);
-    assert.ok(
-      definition && hasHealthEntityRegistry(definition),
-      `missing health registry metadata for ${kind}`,
-    );
-
-    if (!definition || !hasHealthEntityRegistry(definition)) {
-      continue;
-    }
-
-    const queryMetadata = getBankEntityRegistryProjectionMetadata(kind);
-
-    assert.equal(registryDefinition.registry.directory, definition.registry.directory);
-    assert.deepEqual(registryDefinition.registry.idKeys, definition.registry.idKeys);
-    assert.deepEqual(registryDefinition.registry.titleKeys, definition.registry.titleKeys);
-    assert.deepEqual(registryDefinition.registry.statusKeys, definition.registry.statusKeys);
-    assert.equal(typeof registryDefinition.transform, "function");
-    assert.equal(
-      typeof registryDefinition.compare,
-      queryMetadata.sortBehavior ? "function" : "undefined",
-    );
-  }
-});
 
 test("food projection metadata stays owned by contracts", () => {
   const projection = getBankEntityRegistryProjectionMetadata("food");
@@ -134,25 +84,6 @@ test("food projection metadata stays owned by contracts", () => {
       attachedRegimenIds: ["regimen_123"],
     },
   );
-});
-
-test("regimen registry projection keeps the shared relative-path grouping rule", () => {
-  const projected = toRegistryRecord(
-    {
-      relativePath: "bank/regimens/supplements/sleep/magnesium-glycinate.md",
-      markdown: "",
-      body: "",
-      attributes: {
-        regimenId: "reg_01",
-        title: "Magnesium glycinate",
-        status: "active",
-        kind: "supplement",
-      },
-    },
-    regimenRegistryDefinition,
-  );
-
-  assert.equal(projected?.entity.group, "supplements/sleep");
 });
 
 test("regimen shared registry definition owns payload and relation metadata", () => {
@@ -282,7 +213,7 @@ test("explicit registry links remain authoritative over legacy relation arrays",
   assert.deepEqual(entity.relatedIds, []);
 });
 
-test("regimen query projection round-trips shared regimen relation and ingredient metadata", () => {
+test("regimen query projection normalizes shared regimen relation and ingredient metadata", () => {
   const document: MarkdownDocumentRecord = {
     relativePath: "bank/regimens/supplements/sleep/magnesium-glycinate.md",
     markdown: "# Magnesium glycinate",
@@ -343,16 +274,6 @@ test("regimen query projection round-trips shared regimen relation and ingredien
   assert.deepEqual(regimenRecord?.entity.relatedConditionIds, ["cond_01JNY0B2W4VG5C2A0G9S8M7R6R"]);
   assert.deepEqual(regimenRecord?.entity.relatedRegimenIds, ["reg_01JNY0B2W4VG5C2A0G9S8M7R6S"]);
   assert.equal(regimenRecord?.entity.group, "supplements/sleep");
-
-  const entity = projectRegistryEntity("regimen", regimenRecord!);
-  const roundTripped = regimenRecordFromEntity(entity);
-
-  assert.ok(roundTripped);
-  assert.deepEqual(roundTripped?.entity.ingredients, regimenRecord?.entity.ingredients);
-  assert.deepEqual(roundTripped?.entity.relatedGoalIds, ["goal_01JNY0B2W4VG5C2A0G9S8M7R6Q"]);
-  assert.deepEqual(roundTripped?.entity.relatedConditionIds, ["cond_01JNY0B2W4VG5C2A0G9S8M7R6R"]);
-  assert.deepEqual(roundTripped?.entity.relatedRegimenIds, ["reg_01JNY0B2W4VG5C2A0G9S8M7R6S"]);
-  assert.equal(roundTripped?.entity.group, "supplements/sleep");
 });
 
 test("goal shared registry definition owns payload and relation metadata", () => {
@@ -540,7 +461,7 @@ test("family and genetics split canonical payload metadata from query sort metad
   );
 });
 
-test("goal query projection round-trips shared Goal relation and window metadata", () => {
+test("goal query projection normalizes shared Goal relation and window metadata", () => {
   const document = {
     relativePath: "bank/goals/recover-better.md",
     markdown: "# Recover better",
@@ -598,21 +519,6 @@ test("goal query projection round-trips shared Goal relation and window metadata
     "goal_01JNY0B2W4VG5C2A0G9S8M7R6R",
     "exp_01JNY0B2W4VG5C2A0G9S8M7R6S",
   ]);
-
-  const roundTripped = goalRecordFromEntity(entity);
-
-  assert.ok(roundTripped);
-  assert.equal(roundTripped?.entity.windowStartAt, "2026-03-01");
-  assert.equal(roundTripped?.entity.windowTargetAt, "2026-06-01");
-  assert.equal(roundTripped?.entity.parentGoalId, "goal_01JNY0B2W4VG5C2A0G9S8M7R6P");
-  assert.deepEqual(roundTripped?.entity.relatedGoalIds, ["goal_01JNY0B2W4VG5C2A0G9S8M7R6R"]);
-  assert.deepEqual(roundTripped?.entity.relatedExperimentIds, ["exp_01JNY0B2W4VG5C2A0G9S8M7R6S"]);
-  assert.deepEqual(roundTripped?.entity.commonsGoalRef, {
-    key: "goal_template:sleep-better",
-    pageRevisionId: `sha256:${"a".repeat(64)}`,
-    workflowSpecRevisionId: `sha256:${"b".repeat(64)}`,
-  });
-  assert.deepEqual(roundTripped?.entity.domains, ["sleep", "recovery"]);
 });
 
 test("goal query projection distinguishes legacy Goals from malformed public lineage", () => {
@@ -648,7 +554,7 @@ test("goal query projection distinguishes legacy Goals from malformed public lin
   ));
 });
 
-test("family and genetics query projections round-trip shared registry metadata without leaking legacy aliases", () => {
+test("family and genetics query projections normalize shared registry metadata without leaking legacy aliases", () => {
   const familyRecord = toRegistryRecord(
     {
       relativePath: "bank/family/mother.md",
@@ -679,11 +585,7 @@ test("family and genetics query projections round-trip shared registry metadata 
   );
   assert.deepEqual(familyEntity.relatedIds, ["var_01JNY0B2W4VG5C2A0G9S8M7R6Q"]);
 
-  const familyRoundTrip = familyRecordFromEntity(familyEntity);
-
-  assert.ok(familyRoundTrip);
-  assert.equal("updatedAt" in (familyRoundTrip ?? {}), false);
-  assert.deepEqual(familyRoundTrip?.entity.relatedVariantIds, ["var_01JNY0B2W4VG5C2A0G9S8M7R6Q"]);
+  assert.deepEqual(familyRecord?.entity.relatedVariantIds, ["var_01JNY0B2W4VG5C2A0G9S8M7R6Q"]);
 
   const geneticsRecord = toRegistryRecord(
     {
@@ -707,16 +609,13 @@ test("family and genetics query projections round-trip shared registry metadata 
   assert.equal("updatedAt" in (geneticsRecord ?? {}), false);
 
   const geneticsEntity = projectRegistryEntity("genetics", geneticsRecord!);
-  const geneticsRoundTrip = geneticsRecordFromEntity(geneticsEntity);
 
-  assert.ok(geneticsRoundTrip);
   assert.deepEqual(
     geneticsEntity.links.map((link) => ({ type: link.type, targetId: link.targetId })),
     [{ type: "source_family_member", targetId: "fam_01JNY0B2W4VG5C2A0G9S8M7R6P" }],
   );
   assert.deepEqual(geneticsEntity.relatedIds, ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"]);
-  assert.equal("updatedAt" in (geneticsRoundTrip ?? {}), false);
-  assert.deepEqual(geneticsRoundTrip?.entity.sourceFamilyMemberIds, ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"]);
+  assert.deepEqual(geneticsRecord?.entity.sourceFamilyMemberIds, ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"]);
 
   const sortedGenetics = sortRegistryRecords(
     [
@@ -742,7 +641,7 @@ test("family and genetics query projections round-trip shared registry metadata 
   assert.deepEqual(sortedGenetics.map((record) => record.entity.gene), ["APOE", "MTHFR"]);
 });
 
-test("condition query projection round-trips shared condition relation metadata", () => {
+test("condition query projection normalizes shared condition relation metadata", () => {
   const document = {
     relativePath: "bank/conditions/migraine.md",
     markdown: "# Migraine",
@@ -784,19 +683,9 @@ test("condition query projection round-trips shared condition relation metadata"
     "goal_01JNY0B2W4VG5C2A0G9S8M7R6R",
     "reg_01JNY0B2W4VG5C2A0G9S8M7R6S",
   ]);
-
-  const roundTripped = conditionRecordFromEntity(entity);
-
-  assert.ok(roundTripped);
-  assert.equal(roundTripped?.entity.clinicalStatus, "active");
-  assert.equal(roundTripped?.entity.verificationStatus, "confirmed");
-  assert.deepEqual(roundTripped?.entity.bodySites, ["head"]);
-  assert.deepEqual(roundTripped?.entity.relatedGoalIds, ["goal_01JNY0B2W4VG5C2A0G9S8M7R6R"]);
-  assert.deepEqual(roundTripped?.entity.relatedRegimenIds, ["reg_01JNY0B2W4VG5C2A0G9S8M7R6S"]);
-  assert.equal(roundTripped?.entity.note, "Likely worsened by poor sleep.");
 });
 
-test("allergy query projection round-trips shared allergy relation metadata", () => {
+test("allergy query projection normalizes shared allergy relation metadata", () => {
   const document = {
     relativePath: "bank/allergies/peanut-allergy.md",
     markdown: "# Peanut allergy",
@@ -829,43 +718,6 @@ test("allergy query projection round-trips shared allergy relation metadata", ()
     [{ type: "related_to", targetId: "cond_01JNY0B2W4VG5C2A0G9S8M7R6T" }],
   );
   assert.deepEqual(entity.relatedIds, ["cond_01JNY0B2W4VG5C2A0G9S8M7R6T"]);
-
-  const roundTripped = allergyRecordFromEntity(entity);
-
-  assert.ok(roundTripped);
-  assert.equal(roundTripped?.entity.substance, "Peanut");
-  assert.equal(roundTripped?.entity.criticality, "high");
-  assert.equal(roundTripped?.entity.reaction, "Hives");
-  assert.equal(roundTripped?.entity.recordedOn, "2026-03-02");
-  assert.deepEqual(roundTripped?.entity.relatedConditionIds, ["cond_01JNY0B2W4VG5C2A0G9S8M7R6T"]);
-  assert.equal(roundTripped?.entity.note, "Carries an epinephrine auto-injector.");
-});
-
-
-test("bank registry definitions inherit canonical registry metadata from shared bank entity definitions", () => {
-  const registryDefinitions = [
-    ["food", foodRegistryDefinition],
-    ["recipe", recipeRegistryDefinition],
-    ["provider", providerRegistryDefinition],
-    ["workout_format", workoutFormatRegistryDefinition],
-  ] as const;
-
-  for (const [kind, registryDefinition] of registryDefinitions) {
-    const definition = bankEntityDefinitionByKind.get(kind);
-
-    assert.ok(definition, `missing bank entity definition for ${kind}`);
-    if (!definition) {
-      continue;
-    }
-
-    assert.equal(registryDefinition.registry.directory, definition.registry.directory);
-    assert.deepEqual(registryDefinition.registry.idKeys, definition.registry.idKeys);
-    assert.deepEqual(registryDefinition.registry.titleKeys, definition.registry.titleKeys);
-    assert.deepEqual(registryDefinition.registry.statusKeys, definition.registry.statusKeys);
-    assert.equal("transform" in definition.registry, false);
-    assert.equal("sortBehavior" in definition.registry, false);
-    assert.equal(typeof registryDefinition.transform, "function");
-  }
 });
 
 test("bank entity projections normalize food and workout format metadata through the shared seam", () => {
@@ -912,9 +764,7 @@ test("bank entity projections normalize food and workout format metadata through
     "reg_01JNY0B2W4VG5C2A0G9S8M7R6S",
   ]);
 
-  const roundTrippedFood = foodRecordFromEntity(foodEntity);
-  assert.ok(roundTrippedFood);
-  assert.deepEqual(roundTrippedFood?.entity.attachedRegimenIds, [
+  assert.deepEqual(foodRecord?.entity.attachedRegimenIds, [
     "reg_01JNY0B2W4VG5C2A0G9S8M7R6S",
   ]);
 
@@ -963,17 +813,9 @@ test("bank entity projections normalize food and workout format metadata through
 
   const workoutFormatEntity = projectRegistryEntity("workout_format", workoutFormatRecord!);
   assert.equal(workoutFormatEntity.recordClass, "bank");
-
-  const roundTrippedWorkoutFormat = workoutFormatRecordFromEntity(workoutFormatEntity);
-  assert.ok(roundTrippedWorkoutFormat);
-  assert.equal(
-    roundTrippedWorkoutFormat?.entity.id,
-    "wfmt_01JNY0B2W4VG5C2A0G9S8M7R6D",
-  );
-  assert.equal(roundTrippedWorkoutFormat?.entity.templateText, "45 min push day with incline bench.");
 });
 
-test("recipe and provider bank records round-trip through the shared registry seam", () => {
+test("recipe and provider bank records retain their metadata in the vault projection", () => {
   const recipeRecord = toRegistryRecord(
     {
       relativePath: "bank/recipes/salmon-rice-bowl.md",
@@ -1029,11 +871,6 @@ test("recipe and provider bank records round-trip through the shared registry se
     "cond_01JNY0B2W4VG5C2A0G9S8M7R6R",
   ]);
 
-  const roundTrippedRecipe = recipeRecordFromEntity(recipeEntity);
-  const roundTrippedProvider = providerRecordFromEntity(providerEntity);
-
-  assert.ok(roundTrippedRecipe);
-  assert.ok(roundTrippedProvider);
-  assert.equal(roundTrippedRecipe?.entity.servings, 2);
-  assert.equal(roundTrippedProvider?.entity.organization, "Neighborhood Clinic");
+  assert.equal(recipeRecord?.entity.servings, 2);
+  assert.equal(providerRecord?.entity.organization, "Neighborhood Clinic");
 });

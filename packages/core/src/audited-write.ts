@@ -26,6 +26,7 @@ interface CommitAuditedCanonicalWriteInput<TResult> {
   summary: string;
   occurredAt?: DateInput;
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
   audit: CanonicalMutationAuditInput;
   mutate: (input: {
     batch: WriteBatch;
@@ -39,6 +40,7 @@ export async function commitAuditedCanonicalWrite<TResult>({
   summary,
   occurredAt,
   assertCanContinue,
+  onBeforeCommit,
   audit,
   mutate,
 }: CommitAuditedCanonicalWriteInput<TResult>): Promise<{
@@ -55,6 +57,7 @@ export async function commitAuditedCanonicalWrite<TResult>({
     ...(assertCanContinue === undefined
       ? {}
       : { assertCanContinue }),
+    onBeforeCommit,
     mutate: async ({ batch, vaultRoot: lockedVaultRoot }) => {
       assertCanContinue?.();
       const outcome = await mutate({

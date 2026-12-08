@@ -122,9 +122,10 @@ describe("shared-host verification slots", () => {
     await expectNoLine(second, "started", 120);
     expect(second.exitCode).toBeNull();
 
+    // The slot is released before the first wrapper exits; stdout is already flowing.
     first.stdin?.end();
-    await waitForExit(first);
     await waitForLine(second, "started");
+    await waitForExit(first);
     expect(await waitForExit(second)).toBe(0);
   });
 
@@ -153,6 +154,23 @@ describe("shared-host verification slots", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe("recovered");
     expect(readdirSync(stateRoot)).toEqual([]);
+  });
+
+  it("fails instead of waiting forever on an abandoned recovery claim", () => {
+    const stateRoot = makeTempRoot();
+    const reaperPath = path.join(stateRoot, "slot-1", ".reaper");
+    mkdirSync(reaperPath, { recursive: true });
+    writeFileSync(path.join(reaperPath, "abandoned-claim"), "");
+    const result = runSync(
+      "abandoned recovery",
+      [process.execPath, "-e", "process.stdout.write('unexpected start')"],
+      stateRoot,
+      { MURPH_VERIFY_SHARED_HOST_STALE_METADATA_GRACE_MS: "0" },
+    );
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain("existing recovery claim");
+    expect(result.stdout).toBe("");
+    expect(readdirSync(reaperPath)).toEqual(["abandoned-claim"]);
   });
 
   it("does not expose absolute working paths in owner metadata", async () => {
@@ -407,7 +425,7 @@ async function waitForStreamLine(
     };
     stream?.on("data", onData);
     child.once("error", reject);
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       if (!output.includes(line)) {
         clearTimeout(timeout);
         reject(new Error(`Child exited with ${code} before ${line}; output=${output}`));

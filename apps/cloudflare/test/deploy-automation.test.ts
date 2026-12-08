@@ -103,7 +103,6 @@ const REQUIRED_HOSTED_CRYPTO_WORKER_VARS = {
 } as const;
 const REQUIRED_R2_PRESIGN_WORKER_SECRETS = {
   HOSTED_DATABASE_ALERT_LINQ_CHAT_ID: "chat-test",
-  HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID: "chat-secondary-test",
   HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN: "metrics-token-test",
   HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN_ID: "metrics-token-id-test",
   HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "r2-access-fixture",
@@ -119,71 +118,6 @@ function expectedRequiredHostedCryptoWorkerVars(): Record<string, string> {
     Object.entries(REQUIRED_HOSTED_CRYPTO_WORKER_VARS)
       .filter(([name]) => !name.startsWith("CF_BUNDLES_")),
   );
-}
-
-function findRunCommandsWithGitHubInputInterpolation(
-  workflow: string,
-): Array<{ body: string; line: number }> {
-  const lines = workflow.split("\n");
-  const findings: Array<{ body: string; line: number }> = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const runMatch = /^(\s*)run:\s*(.*)$/u.exec(line);
-    if (!runMatch) {
-      continue;
-    }
-
-    const runIndent = runMatch[1]?.length ?? 0;
-    const rest = runMatch[2]?.trimEnd() ?? "";
-    let body = rest;
-
-    if (rest === "|" || rest === ">") {
-      const bodyLines: string[] = [];
-      for (let bodyIndex = index + 1; bodyIndex < lines.length; bodyIndex += 1) {
-        const bodyLine = lines[bodyIndex] ?? "";
-        const bodyIndent = bodyLine.match(/^\s*/u)?.[0].length ?? 0;
-        if (bodyLine.trim() !== "" && bodyIndent <= runIndent) {
-          break;
-        }
-        bodyLines.push(bodyLine);
-      }
-      body = bodyLines.join("\n");
-    }
-
-    if (body.includes("${{ inputs.")) {
-      findings.push({
-        body,
-        line: index + 1,
-      });
-    }
-  }
-
-  return findings;
-}
-
-function findMutableActionRefs(workflow: string): Array<{ line: number; ref: string; uses: string }> {
-  const findings: Array<{ line: number; ref: string; uses: string }> = [];
-  const lines = workflow.split("\n");
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const match = /^\s*-?\s*uses:\s+([^@\s]+)@([^\s#]+)/u.exec(line);
-    if (!match) {
-      continue;
-    }
-
-    const ref = match[2] ?? "";
-    if (!/^[a-f0-9]{40}$/u.test(ref)) {
-      findings.push({
-        line: index + 1,
-        ref,
-        uses: match[1] ?? "",
-      });
-    }
-  }
-
-  return findings;
 }
 
 describe("hosted deploy automation helpers", () => {
@@ -218,11 +152,12 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_WEB_BASE_URL: "https://web.example.test",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "cloudflare-automation:v2",
       HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: authorityVerifyKeyringJson,
+      HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2: "{}",
       HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS: "180000",
       HOSTED_EXECUTION_RUNNER_LIFECYCLE_REEVALUATION_MS: "60000",
       HOSTED_PHYSICAL_NOTES_ENABLED: "true",
       HOSTED_ASSISTANT_APPROVAL_POLICY: "never",
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
       HOSTED_ASSISTANT_REASONING_EFFORT: "medium",
       HOSTED_ASSISTANT_SANDBOX: "danger-full-access",
@@ -231,6 +166,7 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_EMAIL_FROM_ADDRESS: "assistant@mail.example.test",
       HOSTED_EMAIL_LOCAL_PART: "assistant",
       HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v2",
+      HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: "{}",
       TELEGRAM_BOT_USERNAME: "hosted_bot",
     });
     const config = buildHostedWranglerDeployConfig(environment) as {
@@ -278,11 +214,7 @@ describe("hosted deploy automation helpers", () => {
           invocation_logs: boolean;
           persist: boolean;
         };
-        traces: {
-          enabled: boolean;
-          head_sampling_rate: number;
-          persist: boolean;
-        };
+        traces: { enabled: boolean };
       };
       placement: {
         mode: string;
@@ -451,6 +383,7 @@ describe("hosted deploy automation helpers", () => {
       "nodejs_compat",
       "containers_pid_namespace",
       "enable_request_signal",
+      "webcrypto_modern_algorithms",
     ]);
     expect(config.placement).toEqual({ mode: "smart" });
     expect(config.r2_buckets).toEqual([
@@ -493,11 +426,7 @@ describe("hosted deploy automation helpers", () => {
         persist: true,
         head_sampling_rate: 1,
       },
-      traces: {
-        enabled: true,
-        persist: true,
-        head_sampling_rate: 1,
-      },
+      traces: { enabled: false },
     });
     expect(config.vars.HOSTED_EXECUTION_RUNNER_COMMIT_TIMEOUT_MS).toBe("45000");
     expect(config.vars.HOSTED_EXECUTION_RUNNER_READY_TIMEOUT_MS).toBe("65000");
@@ -516,11 +445,13 @@ describe("hosted deploy automation helpers", () => {
     expect(config.vars.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON).toBe(
       authorityVerifyKeyringJson,
     );
+    expect(config.vars.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2).toBe("{}");
     expect(config.vars.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID).toBe("cloudflare-automation:v2");
     expect(config.vars.HOSTED_CRYPTO_ENV).toBe("production");
     expect(config.vars.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID).toBe("callback:v2");
+    expect(config.vars.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON).toBe("{}");
     expect(config.vars.HOSTED_ASSISTANT_APPROVAL_POLICY).toBe("never");
-    expect(config.vars.HOSTED_ASSISTANT_MODEL).toBe("gpt-6.1-sol");
+    expect(config.vars.HOSTED_ASSISTANT_MODEL).toBe("gpt-6.2-sol");
     expect(config.vars.HOSTED_ASSISTANT_PROVIDER).toBe("openai");
     expect(config.vars.HOSTED_ASSISTANT_REASONING_EFFORT).toBe("medium");
     expect(config.vars.HOSTED_ASSISTANT_SANDBOX).toBe("danger-full-access");
@@ -738,6 +669,7 @@ describe("hosted deploy automation helpers", () => {
         new_sqlite_classes: string[];
         tag: string;
       }>;
+      observability: unknown;
       placement: {
         mode: string;
       };
@@ -786,6 +718,7 @@ describe("hosted deploy automation helpers", () => {
         new_sqlite_classes: string[];
         tag: string;
       }>;
+      observability: unknown;
       placement: {
         mode: string;
       };
@@ -847,6 +780,7 @@ describe("hosted deploy automation helpers", () => {
       generatedConfig.analytics_engine_datasets,
     );
     expect(checkedInConfig.migrations).toEqual(generatedConfig.migrations);
+    expect(checkedInConfig.observability).toEqual(generatedConfig.observability);
     expect(checkedInConfig.placement).toEqual(generatedConfig.placement);
     expect(checkedInConfig.r2_buckets).toEqual(generatedConfig.r2_buckets);
     expect(checkedInConfig.queues).toEqual(generatedConfig.queues);
@@ -1022,6 +956,7 @@ describe("hosted deploy automation helpers", () => {
       "nodejs_compat",
       "containers_pid_namespace",
       "enable_request_signal",
+      "webcrypto_modern_algorithms",
     ]);
     expect(config.containers).toHaveLength(5);
     for (const container of config.containers) {
@@ -1040,6 +975,19 @@ describe("hosted deploy automation helpers", () => {
         ...REQUIRED_HOSTED_CRYPTO_WORKER_VARS,
       }),
     ).toThrowError(/CF_CONTAINER_INSTANCE_TYPE\.disk_mb must be a positive number\./u);
+  });
+
+  it("never syncs the retired secondary operator chat, even when CI still sets it", () => {
+    expect(buildHostedWorkerSecretsPayload({
+      ...REQUIRED_PRIVATE_IMAGE_WORKER_SECRET,
+      ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "automation-private-jwk",
+      HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID: "chat-secondary-test",
+      HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
+      HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
+      MURPH_DATA_API_KEY: "murph-data-key",
+      OPENAI_API_KEY: "openai-key",
+    })).not.toHaveProperty("HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID");
   });
 
   it("renders required and optional worker secrets from CI secrets", () => {
@@ -1075,8 +1023,6 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON:
         automationPrivateKeyringJson,
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
       ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
       JUNCTION_API_KEY: "junction-api-key",
@@ -1100,8 +1046,6 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON:
         automationPrivateKeyringJson,
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
       ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
       JUNCTION_API_KEY: "junction-api-key",
@@ -1121,8 +1065,6 @@ describe("hosted deploy automation helpers", () => {
       GARMIN_CLIENT_SECRET: "garmin-client-secret",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "automation-private-jwk",
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
       ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
       MURPH_DATA_API_KEY: "data-api-key",
@@ -1137,13 +1079,11 @@ describe("hosted deploy automation helpers", () => {
     const providerSecretsPayload = buildHostedWorkerSecretsPayload({
       ...REQUIRED_PRIVATE_IMAGE_WORKER_SECRET,
       HOSTED_ASSISTANT_BASE_URL: "https://legacy-provider.example.test/v1",
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
       HOSTED_ASSISTANT_PROVIDER_NAME: "legacy-provider",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "automation-private-jwk",
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
       ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
       MURPH_DATA_API_KEY: "data-api-key",
@@ -1163,8 +1103,6 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_ASSISTANT_PROVIDER_NAME: "legacy-provider",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "automation-private-jwk",
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
       ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
       MURPH_DATA_API_KEY: "data-api-key",
@@ -1179,12 +1117,10 @@ describe("hosted deploy automation helpers", () => {
     expect(buildHostedWorkerSecretsPayload({
       ...REQUIRED_PRIVATE_IMAGE_WORKER_SECRET,
       HOSTED_ASSISTANT_API_KEY_ENV: "OPENAI_ENTERPRISE_API_KEY",
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "automation-private-jwk",
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
       ...REQUIRED_R2_PRESIGN_WORKER_SECRETS,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "callback-private-jwk",
       MURPH_DATA_API_KEY: "data-api-key",
@@ -1198,7 +1134,7 @@ describe("hosted deploy automation helpers", () => {
       CF_WORKER_NAME: "hosted-worker",
       ...REQUIRED_HOSTED_CRYPTO_WORKER_VARS,
       HOSTED_ASSISTANT_API_KEY_ENV: "OPENAI_ENTERPRISE_API_KEY",
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
     }).workerVars.HOSTED_ASSISTANT_API_KEY_ENV).toBeUndefined();
 
@@ -1208,7 +1144,7 @@ describe("hosted deploy automation helpers", () => {
       CF_WORKER_NAME: "hosted-worker",
       ...REQUIRED_HOSTED_CRYPTO_WORKER_VARS,
       HOSTED_ASSISTANT_API_KEY_ENV: "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
     }).workerVars.HOSTED_ASSISTANT_API_KEY_ENV).toBeUndefined();
   });

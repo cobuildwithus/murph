@@ -1,0 +1,72 @@
+{
+  "version": "r26.3",
+  "asOf": "2025-03-29",
+  "state": "building",
+  "profile": {
+    "memberId": "synthetic-member",
+    "firstName": "Example"
+  },
+  "building": {
+    "have": 0,
+    "need": 3,
+    "text": "Add a lab report or wear your band for 3 nights."
+  },
+  "week": {
+    "daysAged": 7,
+    "saved": 0,
+    "partial": true,
+    "basis": "referenceOnly"
+  },
+  "thisWeek": [],
+  "ideas": [],
+  "factors": [],
+  "notCounted": [
+    {
+      "key": "strength",
+      "label": "Strength",
+      "icon": "strength",
+      "action": "combine",
+      "primary": true
+    },
+    {
+      "key": "blood",
+      "label": "Blood work",
+      "icon": "blood",
+      "action": "bloodWork",
+      "primary": false
+    },
+    {
+      "key": "steps",
+      "label": "Connect a wearable",
+      "icon": "steps",
+      "action": "connectWearable",
+      "primary": false
+    }
+  ],
+  "questions": [
+    {
+      "key": "ageEligibility",
+      "text": "Does pregnancy or recovery after childbirth apply to you now?",
+      "options": [
+        {
+          "value": "pregnant",
+          "label": "Currently pregnant"
+        },
+        {
+          "value": "postpartum",
+          "label": "Gave birth in the past 180 days"
+        },
+        {
+          "value": "neither",
+          "label": "Neither"
+        }
+      ]
+    }
+  ],
+  "lifestyle": {
+    "years": 0,
+    "answered": 0,
+    "total": 39,
+    "toUpdate": 0
+  }
+}

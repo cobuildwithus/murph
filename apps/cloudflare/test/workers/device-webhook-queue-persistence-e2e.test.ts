@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import {
   createDeviceWebhookTransportPrivateKeyring,
   openDeviceWebhookQueueEnvelope,
@@ -60,13 +61,10 @@ async function createRecipientKeys(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keys = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keys = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keys.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keys.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keys.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keys.publicKey),
   };
 }

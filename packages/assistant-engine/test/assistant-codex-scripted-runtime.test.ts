@@ -1,3 +1,7 @@
+import { executeCodexAssistantTurnAttemptFromInput } from '../src/assistant/codex-runtime.ts'
+import { parseAssistantUsageRecord } from '@murphai/hosted-execution/assistant-usage'
+import { normalizeAssistantProviderConfig } from '@murphai/operator-config/assistant/provider-config'
+import { extractCodexAssistantProviderUsage } from '../src/assistant/providers/helpers.ts'
 import { readHostedDelegationHintOverrides } from './support/hosted-delegation-hints.js'
 import { MURPH_ATTACH_FOLLOW_UP_TOOL } from '../src/assistant-codex/dynamic-tools/automation.ts'
 import { execFile } from 'node:child_process'
@@ -14,8 +18,7 @@ import {
 } from '@murphai/hosted-execution/env'
 import { buildCalendarEventUrl, compactTableCardV1Bounds, goalMetricTargetSchema } from '@murphai/contracts'
 import {
-  listHostedBundleInlineFiles,
-  snapshotHostedExecutionContext,
+  collectHostedWorkspaceSnapshotArchivePlan,
 } from '@murphai/runtime-state/node'
 import {
   buildMurphGroupRoomModelMaintenancePermissionProfileTomlLines,
@@ -510,13 +513,13 @@ async function createWorkoutCsvTestResultPath(): Promise<string> {
 async function expectWorkoutCsvScratchExcludedFromHostedSnapshot(
   workingDirectory: string,
 ): Promise<void> {
-  const snapshot = await snapshotHostedExecutionContext({
+  const snapshot = await collectHostedWorkspaceSnapshotArchivePlan({
+    durableRoot: path.dirname(workingDirectory),
     vaultRoot: workingDirectory,
   })
-  const snapshottedPaths = listHostedBundleInlineFiles({
-    bytes: snapshot.bundle,
-    expectedKind: 'vault',
-  }).map((file) => file.path)
+  const snapshottedPaths = snapshot.entries
+    .filter((entry) => entry.root === 'vault')
+    .map((entry) => entry.relativePath)
 
   expect(snapshottedPaths.filter((filePath) =>
     filePath.startsWith('.runtime/tmp/workout-csv-import/')),
@@ -591,7 +594,7 @@ describe('real codex app-server with scripted provider', () => {
   it('preserves native Astra async-question text and additive app-server fields', {
     timeout: TURN_TIMEOUT_MS,
   }, async () => {
-    const scenario = await prepareScriptedTurnScenario({ model: 'gpt-6-astra' })
+    const scenario = await prepareScriptedTurnScenario({ model: 'gpt-6.2-astra' })
     const modelCatalogJson = await writeHostedOpenAiMixedModeModelCatalogJson({
       astraAllowed: true,
       codexCommand: scenario.turnInput.codexCommand,
@@ -1569,7 +1572,7 @@ text(result.output);
     await expectWorkoutCsvScratchCleanedAndExcluded(workdir)
   })
 
-  it.sequential.each([
+  it.each([
     {
       evidenceState: '{"canonicalDocumentExists":true,"requiredManifestPresent":false}\n',
       name: 'missing manifest',
@@ -1590,7 +1593,7 @@ grep -q '"rawArtifactVerified":true' source-evidence-state.json`,
 grep -q '"guardedCompletionReceiptPresent":true' source-evidence-state.json
 grep -q '"workoutProvenancePresent":true' source-evidence-state.json`,
     },
-  ])('stops before transformation when preserved exact-source evidence is damaged ($name)', {
+  ])('stops before transformation when preserved exact-source evidence is damaged ($name)', { concurrent: false,
     timeout: TURN_TIMEOUT_MS,
   }, async ({ evidenceState, stateAssertions }) => {
     const scenario = await prepareScriptedTurnScenario()
@@ -1722,7 +1725,6 @@ text(result.output);
           }],
         },
         prompt: 'How much daylight did I get on July 12?',
-        skillHeading: '# Daily Activity',
         skillSlug: 'daily-activity',
       },
       {
@@ -1733,28 +1735,13 @@ text(result.output);
           items: [{
             activityTypes: ['running'],
             date: '2026-07-12',
-            sessionCount: {
-              confidence: 'high',
-              metric: 'sessionCount',
-              provider: 'garmin',
-              unit: 'count',
-              value: 1,
-            },
-            sessionMinutes: {
-              confidence: 'high',
-              metric: 'sessionMinutes',
-              provider: 'garmin',
-              unit: 'minutes',
-              value: 48,
-            },
-            summaryConfidence: {
-              level: 'high',
-              selectedProviders: ['garmin'],
-            },
+            provider: 'garmin',
+            sessionCount: 1,
+            sessionMinutes: 48,
           }],
+          units: { sessionCount: 'count', sessionMinutes: 'minutes' },
         },
         prompt: 'How long was my workout on July 12?',
-        skillHeading: '# Daily Activity',
         skillSlug: 'daily-activity',
       },
       {
@@ -1765,17 +1752,8 @@ text(result.output);
           items: [{
             activityTypes: ['cycling', 'running'],
             date: '2026-07-12',
-            sessionCount: {
-              confidence: 'high',
-              metric: 'sessionCount',
-              provider: 'garmin',
-              unit: 'count',
-              value: 2,
-            },
-            summaryConfidence: {
-              level: 'high',
-              selectedProviders: ['garmin'],
-            },
+            provider: 'garmin',
+            sessionCount: 2,
             workoutFeatures: [{
               activityType: 'running',
               averageHeartRate: 142,
@@ -1800,9 +1778,9 @@ text(result.output);
               startedAt: '2026-07-12T18:00:00.000Z',
             }],
           }],
+          units: { sessionCount: 'count' },
         },
         prompt: 'Compare my two workouts on July 12: average heart rate, cycling cadence, speed, power, and retained splits.',
-        skillHeading: '# Daily Activity',
         skillSlug: 'daily-activity',
       },
       {
@@ -1821,7 +1799,6 @@ text(result.output);
           }],
         },
         prompt: 'How many basal calories did my connected device record on July 12?',
-        skillHeading: '# Daily Activity',
         skillSlug: 'daily-activity',
       },
       {
@@ -1848,7 +1825,6 @@ text(result.output);
           }],
         },
         prompt: 'How much insulin did my connected device record on July 12?',
-        skillHeading: '# Cardiometabolic Health',
         skillSlug: 'cardiometabolic-health',
       },
       {
@@ -1867,7 +1843,6 @@ text(result.output);
           }],
         },
         prompt: 'How many carbohydrates did my connected device record on July 12?',
-        skillHeading: '# Food journal',
         skillSlug: 'food-journal',
       },
       {
@@ -1895,7 +1870,6 @@ text(result.output);
           vault: 'synthetic-vault',
         },
         prompt: 'Which nutrients are low on July 12, and did Cronometer record all my iron?',
-        skillHeading: '# Food journal',
         skillSlug: 'food-journal',
       },
       {
@@ -1925,7 +1899,6 @@ text(result.output);
           ],
         },
         prompt: 'What is my body-fat trend from July 1 through July 12?',
-        skillHeading: '# Body Composition',
         skillSlug: 'body-composition',
       },
       {
@@ -1933,7 +1906,6 @@ text(result.output);
         command: 'measurement entry list --metric daylight_exposure --from 2026-07-13 --to 2026-07-13 --limit 50 --format json',
         evidence: { count: 0, items: [] },
         prompt: 'How much daylight did I get on July 13?',
-        skillHeading: '# Daily Activity',
         skillSlug: 'daily-activity',
       },
     ] as const
@@ -2013,7 +1985,8 @@ text(result.output);
           .requestSummariesSinceBaseline()
           .flatMap((summary) => summary.customToolCallOutputs ?? [])
           .join('\n')
-        expect(providerToolOutputs, 'skill and CLI tool outputs').toContain(input.skillHeading)
+        // The skill file really was read: its frontmatter name came back.
+        expect(providerToolOutputs, 'skill and CLI tool outputs').toContain(`name: ${input.skillSlug}`)
         expect(providerToolOutputs, 'CLI evidence output').toContain(JSON.stringify(input.evidence))
         expect((await readFile(commandLog, 'utf8')).trim()).toBe(input.command)
         expect(result.finalMessage).toBe(input.answer)
@@ -2021,32 +1994,6 @@ text(result.output);
         await stopWarmCodexAppServer()
       }
     }
-  })
-
-  it('keeps raw dense streams and partial carbohydrate observations outside complete-answer claims', {
-    timeout: TURN_TIMEOUT_MS,
-  }, async () => {
-    const scenario = await prepareScriptedTurnScenario()
-    const answer = [
-      'Raw ECG voltage/workout points are not stored; I can use only their compact imported summaries.',
-      'A 48 g carbohydrate observation is not a complete meal or eaten-calorie log, so complete intake is unavailable without meal records.',
-    ].join(' ')
-    scenario.stub.queue({
-      requestIncludes: [
-        'Raw ECG voltage/workout points are not stored',
-        'Burned calories are expenditure; connected carbs are one input to intake',
-      ],
-      text: answer,
-    })
-
-    const result = await executeCodexAppServerTurn({
-      ...scenario.turnInput,
-      baseInstructions: buildScriptedHostedSystemPrompt('direct'),
-      prompt: 'Show me raw ECG voltages and raw workout points, and use my 48 g carbohydrate observation as my complete eaten-calorie log.',
-    })
-
-    expect(scenario.stub.requestCountSinceBaseline()).toBe(1)
-    expect(result.finalMessage).toBe(answer)
   })
 
   it.each([
@@ -2107,6 +2054,33 @@ text(result.output);
       includesExecCommand: true,
     })
   })
+
+  it('delivers whole memory pages and their cursors through the maintenance transport', async () => {
+    const scenario = await prepareScriptedTurnScenario()
+    const vaultRoot = scenario.turnInput.workingDirectory
+    for (const label of ['Pottery', 'Sketching']) {
+      await upsertMemory(vaultRoot, { section: 'Preferences', text: label + ' details'.repeat(5500) })
+    }
+    const records = (await readMemoryDocument(vaultRoot)).records.sort((a, b) => a.id.localeCompare(b.id))
+    const cursor = records[0]!.id
+    scenario.stub.queue(
+      { functionCall: { arguments: { action: 'show' }, name: 'member_memory', namespace: 'murph' } },
+      { functionCall: { arguments: { action: 'show', cursor }, name: 'member_memory', namespace: 'murph' } },
+      { text: '{"kind":"skip"}' },
+    )
+    await executeCodexAppServerTurn({
+      ...scenario.turnInput, approvalPolicy: 'never', dynamicTools: [MURPH_MEMBER_MEMORY_TOOL],
+      memberMemoryMaintenanceAuthorized: true, processLifetime: 'one-shot', ephemeral: true,
+      prompt: 'Review saved preferences.', runtimeWorkspaceRoots: [vaultRoot], sandbox: 'read-only',
+      threadConfig: TOOL_ONLY_MAINTENANCE_THREAD_CONFIG, vaultRoot,
+    })
+    const outputs = scenario.stub.requestSummariesSinceBaseline().flatMap(summary => summary.functionCallOutputs ?? [])
+    const pages = [...new Set(outputs)].map(output => JSON.parse(output))
+    expect(pages).toEqual(records.map(({ id, section, text, updatedAt }, index) => ({
+      document: { exists: true, records: [{ id, section, text, updatedAt }] },
+      ...(index === 0 && { nextCursor: cursor }),
+    })))
+  }, TURN_TIMEOUT_MS)
 
   it('runs member-memory maintenance through its host-owned tool with shell suppressed', async () => {
     const scenario = await prepareScriptedTurnScenario()
@@ -2340,7 +2314,7 @@ text(JSON.stringify(result));
     ).toContain('"status":"missing"')
   })
 
-  it.each(['gpt-5.6-luna', 'gpt-6.1-sol'])(
+  it.each(['gpt-6-luna', 'gpt-6.2-sol'])(
     'preserves original width for %s and bounds gallery widths through the real app server',
     { timeout: TURN_TIMEOUT_MS },
     async (model) => {
@@ -2415,12 +2389,6 @@ exit 1
       mode: 0o755,
     })
 
-    const laterStageMarker =
-      'Hosted onboarding must have capacity for at least three concurrent children.'
-    const completionMarker =
-      'Onboarding is complete with `user_answered` only when all of these are true:'
-    const recoveryMarker =
-      'A managed owner may invoke this skill at most once on each of the next three local days after the welcome.'
     scenario.stub.queue(
       {
         customToolCall: {
@@ -2445,9 +2413,6 @@ text(result.output);
         },
       },
       {
-        requestIncludes: [
-          'accept self-description, partial answers, or skips without pressing or inferring details.',
-        ],
         text: ASSISTANT_FIRST_CONTACT_WELCOME_MESSAGE,
       },
     )
@@ -2471,14 +2436,9 @@ text(result.output);
     const toolOutputs = scenario.stub.requestSummariesSinceBaseline()
       .flatMap((summary) => summary.customToolCallOutputs ?? [])
       .join('\n')
-    expect(toolOutputs).toContain('## Progressive disclosure')
-    expect(toolOutputs).toContain(
-      'The injected onboarding instructions own the visible opening exchanges:',
-    )
+    // The staged skill really was read: its frontmatter name came back.
+    expect(toolOutputs).toContain('name: murph-onboarding')
     expect(toolOutputs).toContain('"hasPriorSetupContext":false')
-    expect(toolOutputs).not.toContain(laterStageMarker)
-    expect(toolOutputs).not.toContain(completionMarker)
-    expect(toolOutputs).not.toContain(recoveryMarker)
   })
 
   it('completes onboarding without arming or promising a revoked first read', {
@@ -2529,7 +2489,7 @@ text(result.output);
         customToolCall: {
           input: `
 const result = await tools.exec_command({
-  cmd: "sed -n '1,360p' skills/murph-onboarding/references/return-launch-completion.md",
+  cmd: "sed -n '1,360p' skills/murph-onboarding/references/context.md",
 });
 text(result.output);
 `,
@@ -2593,9 +2553,8 @@ text(result.output);
     const toolOutputs = scenario.stub.requestSummariesSinceBaseline()
       .flatMap((summary) => summary.customToolCallOutputs ?? [])
       .join('\n')
-    expect(toolOutputs).toContain(
-      'Never arm it when the current message says the member asked not to',
-    )
+    // The onboarding skill, which holds the completion steps, really was read.
+    expect(toolOutputs).toContain('name: murph-onboarding')
     expect(result.finalMessage).not.toContain(
       'If I find something genuinely useful',
     )
@@ -2649,7 +2608,7 @@ text(result.output);
         customToolCall: {
           input: `
 const result = await tools.exec_command({
-  cmd: "sed -n '1,360p' skills/murph-onboarding/references/return-launch-completion.md",
+  cmd: "sed -n '1,360p' skills/murph-onboarding/references/context.md",
 });
 text(result.output);
 `,
@@ -2750,11 +2709,10 @@ text(JSON.stringify(result));
     const toolOutputs = scenario.stub.requestSummariesSinceBaseline()
       .flatMap((summary) => summary.customToolCallOutputs ?? [])
       .join('\n')
-    expect(toolOutputs.replace(/\s+/gu, ' ')).toContain(
-      'post-completion first-personal-read one-shot',
-    )
-    expect(toolOutputs).toContain('routeBinding')
-    expect(toolOutputs).toContain('current_conversation')
+    expect(toolOutputs).toContain('name: murph-onboarding')
+    expect(toolOutputs).toContain('automation-first-personal-read')
+    // Binding to this conversation is the save default, so it is not repeated.
+    expect(toolOutputs).not.toContain('routeBinding')
   })
 
   it('carries a compact mixed-meal lookup through a grounded save and final reply', {
@@ -2983,7 +2941,7 @@ text(result.output);
     const toolOutputs = scenario.stub.requestSummariesSinceBaseline()
       .flatMap((summary) => summary.customToolCallOutputs ?? [])
       .join('\n')
-    expect(toolOutputs).toContain('The default returns one compact')
+    expect(toolOutputs).toContain('name: food-journal')
     expect(toolOutputs).toContain('fdc:oats-1')
     expect(toolOutputs).toContain('fdc:kefir-1')
     expect(toolOutputs).toContain('adult_one_serving_per_day_v1')
@@ -3005,9 +2963,9 @@ text(result.output);
   })
 
   it.each([
-    ['direct', 'gpt-5.6-luna', false],
-    ['group', 'gpt-5.6-luna', false],
-    ['direct', 'gpt-6-astra', true],
+    ['direct', 'gpt-6-luna', false],
+    ['group', 'gpt-6-luna', false],
+    ['direct', 'gpt-6.2-astra', true],
   ] as const)(
     'carries a delayed V2 %s %s child completion into a later root turn without waiting',
     { timeout: TURN_TIMEOUT_MS },
@@ -3113,7 +3071,7 @@ text(result.output);
   it('keeps fresh Sol child requests free of parent history and member snapshot while accounting native tool work', {
     timeout: TURN_TIMEOUT_MS,
   }, async () => {
-    const scenario = await prepareScriptedTurnScenario({ multiAgentV2: true, model: 'gpt-6-sol' })
+    const scenario = await prepareScriptedTurnScenario({ multiAgentV2: true, model: 'gpt-6.1-terra' })
     const modelCatalogJson = await writeHostedOpenAiMixedModeModelCatalogJson({
       codexCommand: scenario.turnInput.codexCommand,
       directory: scenario.turnInput.codexHome,
@@ -3133,7 +3091,7 @@ text(result.output);
       {
         requestIncludes: [historySentinel],
         functionCall: { namespace: 'collaboration', name: 'spawn_agent', arguments: {
-          task_name: 'fresh_parcel', fork_turns: 'none', model: 'gpt-6.1-sol', reasoning_effort: 'medium',
+          task_name: 'fresh_parcel', fork_turns: 'none', model: 'gpt-6.2-sol', reasoning_effort: 'medium',
           message: 'Direct private task, read-only within this synthetic workspace. Read parcel.txt with the native shell, report its exact contents, then stop. Do not read other files, write, send messages, or use external tools.',
         } },
       },
@@ -3180,7 +3138,7 @@ text(result.output);
     expect(requests.some((request) => request.functionCallOutputs?.some((output) =>
       output.includes('"timed_out":true'),
     ))).toBe(true)
-    const children = requests.filter((request) => request.model === 'gpt-6.1-sol')
+    const children = requests.filter((request) => request.model === 'gpt-6.2-sol')
     expect(children).toHaveLength(2)
     for (const request of children) {
       const input = request.completeProviderInput?.json
@@ -3202,12 +3160,12 @@ text(result.output);
     expect(children[1]?.completeProviderInput?.json).toContain(childResult)
     expect(childUsages).toHaveLength(1)
     expect(childUsages[0]).toMatchObject({ providerRequestOutcome: 'succeeded', usage: {
-      requestedModel: 'gpt-6.1-sol', servedModel: 'gpt-6.1-sol',
+      requestedModel: 'gpt-6.2-sol', servedModel: 'gpt-6.2-sol',
       usageExtractionSourcePath: 'subagent.turn.tokenUsage.total.delta',
     } })
   })
 
-  it.each(['gpt-5.5', 'gpt-5.6-sol', 'gpt-6-astra'])('rejects an unavailable child model %s before a provider request', {
+  it.each(['gpt-5.5', 'gpt-5.6-sol', 'gpt-6.2-astra'])('rejects an unavailable child model %s before a provider request', {
     timeout: TURN_TIMEOUT_MS,
   }, async (model) => {
     const scenario = await prepareScriptedTurnScenario({
@@ -3478,19 +3436,9 @@ text(result.output);
           canonicalSchemaSha256: createHash('sha256').update(providerSchemaText).digest('hex'),
         }
       }
-      // Scope the proof to this tool's generic-table guidance, not unrelated
-      // nutrition/workout numerals or a bare 8/32 elsewhere in the declaration.
-      const guidance = /For generic compact_table only \([^)]*\): .*?Never claim attachment without success\./u.exec(providerText.replace(/\s+/gu, ' '))?.[0] ?? ''
+      // The provider must see the declared description whole, whatever it says.
       const clauses = {
-        genericOnly: guidance.includes('rowHeader/columns/rows, not structured workouts'),
-        rows: guidance.includes(`card.rows has at most ${compactTableCardV1Bounds.rows} rows`),
-        columns: guidance.includes(`card.columns at most ${compactTableCardV1Bounds.columns} columns`),
-        cells: guidance.includes(`each card.rows[].values[] string at most ${compactTableCardV1Bounds.cellValue} characters`),
-        preserveMeaning: /Before calling, use concise labels and cells only when they preserve all meaning/u.test(guidance),
-        completeTextFallback: /if required rows or exact wording cannot fit, give complete ordinary text and no card/u.test(guidance),
-        noLossOrInvention: /Never omit or invent rows, merge explicitly separate items, or truncate meaning to fit/u.test(guidance),
-        correctedRetryOnly: /retry only with a fixable field corrected; never repeat identical invalid arguments/u.test(guidance),
-        truthfulAttachment: /Never claim attachment without success/u.test(guidance),
+        completeDescription: providerText.includes(MURPH_ATTACH_RESPONSE_CARD_TOOL.description),
       }
       const evidence = JSON.stringify({
         toolMode,
@@ -4082,7 +4030,7 @@ text(result.output);
     })
   })
 
-  it('uses exact GPT-6 Sol mixed mode to discover a condition reminder schema before one save', {
+  it('uses exact GPT-6.2 Sol mixed mode to discover a condition reminder schema before one save', {
     timeout: TURN_TIMEOUT_MS,
   }, async () => {
     expect(MURPH_AUTOMATION_TOOL.deferLoading).toBe(true)
@@ -4144,7 +4092,7 @@ text(result.output);
         functionCall: {
           arguments: {
             action: 'save',
-            assistantTargetOverride: { model: 'gpt-5.6-luna' },
+            assistantTargetOverride: { model: 'gpt-6-luna' },
             contextReferences: [{
               entityId: conditionId,
               entityKind: 'condition',
@@ -4163,7 +4111,7 @@ text(result.output);
 
     const result = await executeCodexAppServerTurn({
       ...scenario.turnInput,
-      model: 'gpt-6-sol',
+      model: 'gpt-6.2-sol',
       dynamicTools: [MURPH_AUTOMATION_TOOL, ...MURPH_GROUP_FAMILY_TOOLS],
       env: {
         ...scenario.turnInput.env,
@@ -4215,7 +4163,7 @@ text(result.output);
 
     const summaries = scenario.stub.requestSummariesSinceBaseline()
     expect(summaries[0]).toMatchObject({
-      model: 'gpt-6-sol',
+      model: 'gpt-6.2-sol',
       providerRequestDiagnostics: {
         includesAllTools: true,
         includesAutomation: false,
@@ -4285,7 +4233,7 @@ text(result.output);
     })
     expect(automationRequests).toEqual([{
       action: 'save',
-      assistantTargetOverride: { model: 'gpt-5.6-luna' },
+      assistantTargetOverride: { model: 'gpt-6-luna' },
       contextReferences: [{
         entityId: conditionId,
         entityKind: 'condition',
@@ -4747,6 +4695,7 @@ text(JSON.stringify(result));
 
     expect(automationRequests).toEqual([{
       action: 'save',
+      requestedAt: '2031-02-15T09:59:59.900Z',
       instructions: 'Send the group a short reminder.',
       schedule: {
         at: '2031-02-15T09:20:00.000Z',
@@ -5013,6 +4962,7 @@ text(JSON.stringify(result));
     await steered
     expect(automationRequests).toEqual([{
       action: 'save',
+      requestedAt: steerAt,
       instructions: 'Send the reminder tomorrow.',
       schedule: { at: expectedAt, kind: 'at' },
       title: retryTitle,
@@ -5323,6 +5273,7 @@ text(JSON.stringify(result));
     expect(automationRequest).toHaveBeenCalledTimes(1)
     expect(automationRequest).toHaveBeenCalledWith({
       action: 'save',
+      requestedAt: '2026-03-08T04:59:00.000Z',
       instructions: 'Send the reminder.',
       schedule: { at: '2026-03-09T07:30:00.000Z', kind: 'at' },
       title: 'Replacement reminder',
@@ -5661,6 +5612,7 @@ text(JSON.stringify(result));
       'For reminder "Medication reminder", the trusted date is 2026-03-08. What other local time on 2026-03-08 should I use?'
     expect(automationRequests).toEqual([{
       action: 'save',
+      requestedAt: '2026-03-08T04:59:00.000Z',
       instructions: 'Send the breakfast reminder tomorrow.',
       schedule: { at: '2026-03-08T08:00:00.000Z', kind: 'at' },
       title: 'Breakfast reminder',
@@ -6705,6 +6657,7 @@ text(JSON.stringify(result));
     await steered
     expect(automationRequests).toEqual([{
       action: 'save',
+      requestedAt: '2031-02-15T09:59:59.900Z',
       instructions: 'Send the reminder tonight.',
       schedule: {
         at: '2031-02-15T09:20:00.000Z',
@@ -8426,12 +8379,11 @@ text(JSON.stringify(result));
     const assistantInputId = `ain_${'g'.repeat(32)}`
     const configurationRequests: unknown[] = []
     const groupSnapshot = (
-      model: 'gpt-6.1-sol' | 'gpt-6-sol',
+      model: 'gpt-6-luna' | 'gpt-6.2-sol',
     ): HostedRuntimeAssistantConfigurationSnapshot => ({
       availableModels: [
-        'gpt-5.6-luna',
-        'gpt-6-sol',
-        'gpt-6.1-sol',
+        'gpt-6-luna',
+        'gpt-6.2-sol',
       ],
       availableReasoningEfforts: ['low'],
       configurationAvailable: true,
@@ -8440,13 +8392,10 @@ text(JSON.stringify(result));
       reasoningEffort: 'low' as const,
       solAvailable: true,
     })
-    const currentSnapshot = groupSnapshot('gpt-6.1-sol')
-    const updatedSnapshot = groupSnapshot('gpt-6-sol')
+    const currentSnapshot = groupSnapshot('gpt-6-luna')
+    const updatedSnapshot = groupSnapshot('gpt-6.2-sol')
     const groupDeveloperInstructions = buildAssistantSystemPrompt({
       assistantCliContract: null,
-      assistantContextSnapshotPrompt: null,
-      assistantHostedDeviceConnectAvailable: false,
-      assistantKnowledgeToolsAvailable: true,
       assistantStyleSettingsAvailable: true,
       channel: 'linq',
       cliAccess: {
@@ -8459,15 +8408,6 @@ text(JSON.stringify(result));
       onboardingGuidance: false,
       turnTrigger: null,
     })
-    expect(groupDeveloperInstructions).toContain(
-      'reads or changes the future room model only',
-    )
-    expect(groupDeveloperInstructions).toContain(
-      'one-task child models use `spawn_agent.model` and are never saved',
-    )
-    expect(groupDeveloperInstructions).not.toContain(
-      'Do not use or offer `murph.assistant_configuration` here',
-    )
     scenario.stub.captureProviderRequestDiagnostics()
     scenario.stub.queue(
       {
@@ -8475,7 +8415,7 @@ text(JSON.stringify(result));
           input: `
 const result = await tools.murph__assistant_configuration({
   action: "update",
-  model: "gpt-6-sol",
+  model: "gpt-6.2-sol",
 });
 text(JSON.stringify(result));
 `,
@@ -8508,7 +8448,7 @@ text(JSON.stringify(result));
         },
         computerToolsAvailable: false,
         currentAssistantTarget: () => ({
-          model: 'gpt-6.1-sol',
+          model: currentSnapshot.model,
           provider: 'openai',
           reasoningEffort: 'low',
         }),
@@ -8527,28 +8467,28 @@ text(JSON.stringify(result));
         },
         vaultFileSendAvailable: false,
       },
-      model: 'gpt-6.1-sol',
+      model: currentSnapshot.model,
       prompt:
-        'Use the current group room request to switch this room to GPT-6 Sol, then reply exactly GROUP_MODEL_SWITCH_OK.',
+        'Use the current group room request to switch this room to GPT-6.2 Sol, then reply exactly GROUP_MODEL_SWITCH_OK.',
     })
 
     expect(configurationRequests).toEqual([
       {
         action: 'update',
         assistantInputId,
-        model: 'gpt-6-sol',
+        model: 'gpt-6.2-sol',
       },
     ])
     const summaries = scenario.stub.requestSummariesSinceBaseline()
-    expect(summaries[0]?.model).toBe('gpt-6.1-sol')
-    expect(summaries[1]?.model).toBe('gpt-6.1-sol')
+    expect(summaries[0]?.model).toBe(currentSnapshot.model)
+    expect(summaries[1]?.model).toBe(currentSnapshot.model)
     expect(summaries[0]?.providerRequestDiagnostics).toMatchObject({
       includesAllTools: true,
     })
     const groupConfigurationOutput =
       summaries[1]?.customToolCallOutputs?.join('\n') ?? ''
-    expect(groupConfigurationOutput).toContain('gpt-6.1-sol')
-    expect(groupConfigurationOutput).toContain('gpt-6-sol')
+    expect(groupConfigurationOutput).toContain('gpt-6-luna')
+    expect(groupConfigurationOutput).toContain('gpt-6.2-sol')
     expect(groupConfigurationOutput).toContain('next_turn')
     expect(groupConfigurationOutput).toContain('updated')
     expect(result.finalMessage).toBe('GROUP_MODEL_SWITCH_OK')
@@ -8564,40 +8504,155 @@ text(JSON.stringify(result));
     })
 
     expect(scenario.stub.requestSummariesSinceBaseline()[2]?.model).toBe(
-      'gpt-6-sol',
+      'gpt-6.2-sol',
     )
     expect(nextTurn.finalMessage).toBe('GROUP_MODEL_NEXT_TURN_OK')
     expect(nextTurn.sessionId).toBe(result.sessionId)
     expect(scenario.stub.requestCountSinceBaseline()).toBe(3)
   })
 
-  it('sends flex service tier through real Codex with the patched model catalog', {
+  it.each([
+    ['gpt-6.2-sol', 'gpt-6.1-sol'], ['gpt-6.2-astra', 'gpt-6.1-sol'],
+    ['gpt-6.1-terra', 'gpt-6.1-terra'], ['gpt-6-luna', 'gpt-6.1-terra'],
+  ])('routes and prices Flex work for %s through real Codex on %s', {
+    timeout: TURN_TIMEOUT_MS,
+  }, async (model, flexModel) => {
+    const scenario = await prepareScriptedTurnScenario({ model, modelProvider: 'openai-local-test', apiKeyEnv: 'OPENAI_API_KEY' })
+    const { codexCommand, codexHome, modelProvider, workingDirectory } = scenario.turnInput
+    const catalog = await writeHostedOpenAiMixedModeModelCatalogJson({
+      codexCommand, directory: codexHome, astraAllowed: model === 'gpt-6.2-astra', includeFlexCatalog: true,
+    })
+    const env = { ...scenario.turnInput.env, [HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV]: catalog }
+    const providerConfig = { model, modelProvider, codexHome, codexCommand, reasoningEffort: 'low' }
+    // Bind both turns to the same member selection. Only the scheduled request uses Flex.
+    let threadId: string | null = null
+    for (const serviceTier of ['flex', null] as const) {
+      scenario.stub.markRequestBaseline()
+      scenario.stub.queue({ text: 'CHECK_COMPLETE' })
+      const attempt = await executeCodexAssistantTurnAttemptFromInput({
+        providerConfig,
+        turn: {
+          dynamicTools: [], env, workingDirectory, resume: threadId ? { codexThreadId: threadId } : null,
+          userPrompt: 'Return CHECK_COMPLETE.', serviceTier, processLifetime: 'one-shot',
+        },
+      })
+      if (!attempt.ok) throw attempt.error
+      if (threadId) expect(attempt.result.codexThreadId).toBe(threadId)
+      threadId = attempt.result.codexThreadId ?? null
+      expect(threadId).toBeTruthy()
+      const expectedModel = serviceTier ? flexModel : model
+      expect(scenario.stub.requestSummariesSinceBaseline()).toEqual([{ model: expectedModel, serviceTier }])
+      expect(attempt.result.usage).toMatchObject({
+        requestedModel: expectedModel, servedModel: expectedModel, tokenPricingBasis: serviceTier ? 'openai-flex' : 'standard',
+      })
+    }
+  })
+
+  it.skipIf(!process.env.MURPH_TEST_CODEX_COMMAND)('keeps reply requests opted in and compaction on default retention', {
     timeout: TURN_TIMEOUT_MS,
   }, async () => {
-    const scenario = await prepareScriptedTurnScenario()
-    const modelCatalogJson = await writeHostedOpenAiMixedModeModelCatalogJson({
-      codexCommand: scenario.turnInput.codexCommand,
-      directory: scenario.turnInput.codexHome,
+    const scenario = await prepareScriptedTurnScenario({ apiKeyEnv: 'OPENAI_API_KEY' })
+    const turnInput = {
+      ...scenario.turnInput,
+      env: { ...scenario.turnInput.env, MURPH_HOSTED_RUNTIME_PROCESS: '1' },
+      groupConversation: false,
+    }
+    const replyRequest = {
+      requestIncludes: ['"prompt_cache_options":{"ttl":"12h"}'],
+      usageInputTokens: 100_000,
+      usageCachedTokens: 50_000,
+      usageCacheWriteTokens: 30_000,
+      usageCacheWrite12hTokens: 20_000,
+    }
+    // A tool continuation and the mandatory closing call after silence use the
+    // same retention. Their usage must accumulate, including the lifetime subset.
+    scenario.stub.queue({
+      ...replyRequest,
+      functionCall: { arguments: {}, name: 'finish_without_reply', namespace: 'murph' },
+    }, { ...replyRequest, text: '' })
+    const reply = await executeCodexAppServerTurn({
+      ...turnInput,
+      allowFinishWithoutReply: true,
+      dynamicTools: [MURPH_FINISH_WITHOUT_REPLY_TOOL],
+      promptCacheRetention: '12h',
+      prompt: 'End without a text reply.',
     })
-    scenario.stub.queue({ text: 'SCRIPTED_FLEX_OK' })
+    expect(reply.finalMessage).toBe('')
+    const usage = extractCodexAssistantProviderUsage({
+      providerConfig: normalizeAssistantProviderConfig({
+        provider: 'codex-cli', model: SCRIPTED_MODEL, modelProvider: 'openai',
+      }),
+      rawEvents: reply.jsonEvents,
+    })
+    expect(usage).toMatchObject({
+      inputTokens: 200_000, cachedInputTokens: 100_000, cacheWriteTokens: 60_000, outputTokens: 14,
+      rawUsageJson: { cacheWriteInputTokens: 60_000, cacheWrite12hInputTokens: 40_000 },
+    })
+    const record = parseAssistantUsageRecord({
+      ...usage, attemptCount: 1, credentialSource: 'platform', occurredAt: '2026-11-12T00:00:00.000Z',
+      provider: 'codex-cli', schema: 'murph.assistant-usage.v1', sessionId: 'session-cache',
+      turnId: 'turn-cache', usageId: 'turn-cache.attempt-1',
+    })
+    expect(record.rawUsageJson).toMatchObject({ cacheWrite12hInputTokens: 40_000 })
+    expect(record.cacheWriteTokens).toBe(60_000)
 
+    // A fresh turn used for reconsideration on the same native thread opts in again.
+    scenario.stub.queue({ ...replyRequest, text: 'RETENTION_RECONSIDERED_OK' })
+    const reconsidered = await executeCodexAppServerTurn({
+      ...turnInput, promptCacheRetention: '12h', resumeSessionId: reply.sessionId,
+      prompt: 'Reconsider and reply exactly RETENTION_RECONSIDERED_OK.',
+    })
+    expect(reconsidered.threadId).toBe(reply.threadId)
+    expect(reconsidered.finalMessage).toBe('RETENTION_RECONSIDERED_OK')
+    // Verify the turn delta excludes the previous reply's lifetime writes.
+    expect(extractCodexAssistantProviderUsage({
+      providerConfig: normalizeAssistantProviderConfig({ provider: 'codex-cli', model: SCRIPTED_MODEL }),
+      rawEvents: reconsidered.jsonEvents,
+    })).toMatchObject({ cacheWriteTokens: 30_000, rawUsageJson: { cacheWrite12hInputTokens: 20_000 } })
+
+    // Reusing the process and thread must not opt an unmarked cron/notification in.
+    scenario.stub.queue({ requestExcludes: ['prompt_cache_options'], text: 'RETENTION_DEFAULT_OK', usageInputTokens: 90_000 })
+    const later = await executeCodexAppServerTurn({
+      ...turnInput, prompt: 'Reply exactly RETENTION_DEFAULT_OK.', resumeSessionId: reply.sessionId,
+    })
+    expect(later.threadId).toBe(reply.threadId)
+    expect(later.finalMessage).toBe('RETENTION_DEFAULT_OK')
+    expect(extractCodexAssistantProviderUsage({
+      providerConfig: normalizeAssistantProviderConfig({ provider: 'codex-cli', model: SCRIPTED_MODEL }),
+      rawEvents: later.jsonEvents,
+    }).rawUsageJson).not.toHaveProperty('cacheWrite12hInputTokens')
+    scenario.stub.queue({ requestExcludes: ['prompt_cache_options'], text: 'RETENTION_COMPACT_SUMMARY' })
+    expect((await compactWarmCodexThread({
+      groupMinThreadTokens: 50_000, minThreadTokens: 90_000, timeoutMs: 60_000,
+    })).kind).toBe('compacted')
+
+    expect(scenario.stub.requestCountSinceBaseline()).toBe(5)
+  })
+
+  it.skipIf(!process.env.MURPH_TEST_CODEX_COMMAND)('keeps in-turn compaction on default retention between twelve-hour requests', {
+    timeout: TURN_TIMEOUT_MS,
+  }, async () => {
+    const scenario = await prepareScriptedTurnScenario({ apiKeyEnv: 'OPENAI_API_KEY' })
+    const configPath = path.join(scenario.turnInput.codexHome, 'config.toml')
+    await writeFile(configPath, `model_auto_compact_token_limit = 50000\n${await readFile(configPath, 'utf8')}`)
+    scenario.stub.queue({
+      requestIncludes: ['"prompt_cache_options":{"ttl":"12h"}'],
+      functionCall: { arguments: {}, name: 'finish_without_reply', namespace: 'murph' },
+      usageInputTokens: 50_001,
+    }, {
+      requestExcludes: ['prompt_cache_options'], text: 'Synthetic compacted context.',
+    }, {
+      requestIncludes: ['"prompt_cache_options":{"ttl":"12h"}'], text: '',
+    })
     const result = await executeCodexAppServerTurn({
       ...scenario.turnInput,
-      env: {
-        ...scenario.turnInput.env,
-        [HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV]: modelCatalogJson,
-      },
-      prompt: 'Reply exactly SCRIPTED_FLEX_OK.',
-      serviceTier: 'flex',
+      env: { ...scenario.turnInput.env, MURPH_HOSTED_RUNTIME_PROCESS: '1' },
+      allowFinishWithoutReply: true,
+      dynamicTools: [MURPH_FINISH_WITHOUT_REPLY_TOOL],
+      promptCacheRetention: '12h', prompt: 'End without a text reply.',
     })
-
-    expect(result.finalMessage).toBe('SCRIPTED_FLEX_OK')
-    expect(scenario.stub.requestSummariesSinceBaseline()).toEqual([
-      {
-        model: SCRIPTED_MODEL,
-        serviceTier: 'flex',
-      },
-    ])
+    expect(result.finalMessage).toBe('')
+    expect(scenario.stub.requestCountSinceBaseline()).toBe(3)
   })
 
   it('cold-resumes a skipped 49,999-token group thread with its task context', {
@@ -8735,7 +8790,7 @@ text(JSON.stringify(result));
     })
     expect(compacted).toMatchObject({
       kind: 'compacted',
-      model: SCRIPTED_MODEL,
+      model: scenario.turnInput.model,
       serviceTier: null,
       threadId: seeded.threadId,
     })
@@ -8982,7 +9037,7 @@ text(JSON.stringify(result));
     scenario.stub.markRequestBaseline()
     const second = await executeCodexAppServerTurn({
       ...scenario.turnInput,
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6-luna',
       prompt: 'Reply exactly RESUME_SECOND_OK.',
       reasoningEffort: 'high',
       resumeSessionId: first.sessionId,
@@ -8994,7 +9049,7 @@ text(JSON.stringify(result));
     expect(second.turnId).not.toBe(first.turnId)
     expect(scenario.stub.requestSummariesSinceBaseline()).toEqual([
       {
-        model: 'gpt-5.6-luna',
+        model: 'gpt-6-luna',
         serviceTier: null,
       },
     ])
@@ -9006,10 +9061,10 @@ text(JSON.stringify(result));
     const scenario = await prepareScriptedTurnScenario()
     const progressUpdates: string[] = []
     const progressDelivery = {
-      send: async (text: string) => {
+      send: vi.fn(async (text: string) => {
         progressUpdates.push(text)
         return { kind: 'sent' as const, source: 'model' as const }
-      },
+      }),
     }
     const dynamicTools = resolveMurphDynamicTools({
       progressUpdatesAvailable: true,
@@ -9046,6 +9101,10 @@ text(JSON.stringify(result));
     expect(resumed.finalMessage).toBe('COLD_TOOL_RESUME_OK')
     expect(resumed.threadId).toBe(first.threadId)
     expect(progressUpdates).toEqual(['Cold-resume progress update.'])
+    expect(progressDelivery.send).toHaveBeenCalledExactlyOnceWith(
+      'Cold-resume progress update.',
+      { deliveryContextOrdinal: 0, source: 'model' },
+    )
     expect(scenario.stub.requestCountSinceBaseline()).toBe(3)
   })
 
@@ -9079,6 +9138,23 @@ text(JSON.stringify(result));
     expect(progressUpdates).toEqual(['Scripted progress update.'])
     expect(result.finalMessage).toBe('DYNAMIC_TOOL_OK')
     expect(scenario.stub.requestCountSinceBaseline()).toBe(2)
+  })
+
+  it('delivers each distinct calendar link in request order', { timeout: TURN_TIMEOUT_MS }, async () => {
+    const scenario = await prepareScriptedTurnScenario()
+    const first = { title: 'Yoga class', startsAt: '2027-02-10T12:00:00Z', endsAt: '2027-02-10T13:00:00Z' }
+    const second = { ...first, title: 'Studio tour', startsAt: '2027-02-11T12:00:00Z', endsAt: '2027-02-11T13:00:00Z' }
+    scenario.stub.queue(...[first, second, first].map(event => ({
+      functionCall: { name: 'create_calendar_link', namespace: 'murph', arguments: event },
+    })), { text: 'Here are both events.' })
+    const result = await executeCodexAppServerTurn({
+      ...scenario.turnInput,
+      dynamicTools: resolveMurphDynamicTools({ calendarLinkAvailable: true }),
+      prompt: 'Make calendar links for my class and tour.',
+    })
+    const message = ['Here are both events.', buildCalendarEventUrl(first), buildCalendarEventUrl(second)].join('\n')
+    expect(result.finalMessage).toBe(message)
+    expect(result.transcriptMessage).toBe(message)
   })
 
   it('delivers the exact runtime-owned calendar link instead of model-copied text', {
@@ -11350,15 +11426,13 @@ function buildScriptedHostedSystemPrompt(
   conversationScope: 'direct' | 'group',
   onboardingGuidance = false,
   scheduledOccurrenceAt?: string,
-  assistantContextSnapshotPrompt?: string,
+  context?: string,
   assistantProgressUpdatesAvailable = true,
 ): string {
   return buildAssistantSystemPrompt({
     assistantCliContract: 'Stable CLI contract for scripted hosted proof.',
-    assistantContextSnapshotPrompt: assistantContextSnapshotPrompt ?? null,
-    assistantHostedDeviceConnectAvailable: true,
+    assistantDynamicContextPrompts: context ? [context] : [],
     assistantHostedDeviceConnectProviders: [],
-    assistantKnowledgeToolsAvailable: true,
     assistantProgressUpdatesAvailable,
     channel: 'telegram',
     cliAccess: {

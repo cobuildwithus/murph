@@ -6,37 +6,25 @@ import { DeviceSyncError, deviceSyncError } from "../src/errors.ts";
 import { DEVICE_CONNECT_SOURCES } from "../src/config/connect-routes.ts";
 import { buildJunctionProviderSourceInstanceKey } from "../src/config/junction-connect-sources.ts";
 import { createJunctionDeviceSyncProvider } from "../src/providers/junction.ts";
-import { mergeGuardedJunctionHistoricalBackfillMetadata } from "../src/junction-historical-backfill-progress.ts";
 import { createDeviceSyncPublicIngress } from "../src/public-ingress.ts";
-import { isDeviceSyncSourceDisconnectFenced } from "../src/public-account.ts";
+import { InMemoryPublicIngressStore } from "./public-ingress-store-fixture.ts";
 import { createDeviceSyncRegistry } from "../src/registry.ts";
-import { scopeWebhookTraceId, sha256Text } from "../src/shared.ts";
+import { scopeWebhookTraceId } from "../src/shared.ts";
 
 import type {
-  ClaimDeviceSyncWebhookTraceInput,
-  ConsumeOAuthStateResult,
-  DiscardUnconsumedOAuthStateResult,
-  DeviceAccountCredential,
   DeviceConnectionHandler,
   DeviceJobExecutor,
-  DeviceSyncAccount,
   DeviceSyncIngressWebhook,
-  DeviceSyncWebhookTraceClaimResult,
   DeviceSyncProvider,
   DeviceSyncPublicIngressConnectionEstablishedInput,
-  DeviceSyncPublicIngressStore,
   DeviceSyncPublicIngressWebhookAcceptedInput,
   DeviceSyncPublicIngressWebhookAcceptedResult,
   DeviceSyncWebhookTraceRecord,
   DeviceWebhookHandler,
-  OAuthStateRecord,
-  PublicDeviceConnectionSource,
   ProviderAuthTokens,
   ProviderConnectionResult,
   PublicDeviceSyncAccount,
   UpsertPublicDeviceSyncConnectionInput,
-  UpsertDeviceConnectionSourceInput,
-  ListDeviceConnectionSourcesInput,
 } from "../src/types.ts";
 import {
   DEVICE_SYNC_OAUTH_CALLBACK_PROCESSING_LEASE_MS,
@@ -44,594 +32,6 @@ import {
   classifyDeviceSyncWebhookAcceptanceMode,
   getDeviceSyncAccountOAuthTokens,
 } from "../src/types.ts";
-
-class InMemoryPublicIngressStore implements DeviceSyncPublicIngressStore {
-  private readonly oauthStates = new Map<string, OAuthStateRecord>();
-  private readonly consumedOAuthStates = new Map<string, string>();
-  private readonly accounts = new Map<string, PublicDeviceSyncAccount>();
-  private readonly accountOwners = new Map<string, string>();
-  private readonly accountCredentials = new Map<string, DeviceAccountCredential>();
-  private readonly accountTokenVersions = new Map<string, number>();
-  private readonly accountsByProviderExternal = new Map<string, string>();
-  private readonly connectionSources = new Map<string, PublicDeviceConnectionSource>();
-  private readonly webhookTraces = new Map<
-    string,
-    {
-      claimToken: string;
-      expiresAt: string | null;
-      record: DeviceSyncWebhookTraceRecord;
-      status: DeviceSyncWebhookTraceClaimResult | "stored";
-    }
-  >();
-  lastRecordedWebhookTrace: DeviceSyncWebhookTraceRecord | null = null;
-  lastWebhookTraceClaim: ClaimDeviceSyncWebhookTraceInput | null = null;
-  claimWebhookTraceCalls = 0;
-  completedWebhookTraceCalls = 0;
-  deleteExpiredOAuthStatesCalls = 0;
-  markConnectionSetupFailedError: Error | null = null;
-  lastCreatedOAuthState: OAuthStateRecord | null = null;
-  upsertConnectionCalls = 0;
-  private accountCounter = 0;
-
-  deleteExpiredOAuthStates(now: string): number {
-    this.deleteExpiredOAuthStatesCalls += 1;
-    let deleted = 0;
-
-    for (const [state, record] of this.oauthStates.entries()) {
-      if (
-        !this.consumedOAuthStates.has(state)
-        && Date.parse(record.expiresAt) <= Date.parse(now)
-      ) {
-        this.oauthStates.delete(state);
-        this.consumedOAuthStates.delete(state);
-        deleted += 1;
-      }
-    }
-
-    return deleted;
-  }
-
-  createOAuthState(input: OAuthStateRecord): OAuthStateRecord {
-    this.lastCreatedOAuthState = input;
-    this.oauthStates.set(input.state, input);
-    return input;
-  }
-
-  consumeOAuthState(
-    state: string,
-    now: string,
-    expectedProvider?: string,
-    expectedOwnerId?: string,
-  ): ConsumeOAuthStateResult {
-    const record = this.oauthStates.get(state) ?? null;
-
-    const consumedAt = this.consumedOAuthStates.get(state) ?? null;
-    if (!record || (consumedAt === null && Date.parse(record.expiresAt) <= Date.parse(now))) {
-      this.oauthStates.delete(state);
-      this.consumedOAuthStates.delete(state);
-      return {
-        status: "missing",
-      };
-    }
-
-    if (expectedProvider && record.provider !== expectedProvider) {
-      return {
-        status: "provider_mismatch",
-        provider: record.provider,
-      };
-    }
-
-    if (expectedOwnerId && record.ownerId !== expectedOwnerId) {
-      return {
-        status: "owner_mismatch",
-      };
-    }
-
-    if (consumedAt !== null) {
-      const recoveryRequired = Date.parse(now) >= Math.max(
-        Date.parse(record.expiresAt),
-        Date.parse(consumedAt) + DEVICE_SYNC_OAUTH_CALLBACK_PROCESSING_LEASE_MS,
-      );
-      return {
-        status: recoveryRequired
-          ? "recovery_required"
-          : "replayed",
-        consumedAt,
-        record,
-      };
-    }
-
-    this.consumedOAuthStates.set(state, now);
-    return {
-      status: "consumed",
-      consumedAt: now,
-      record,
-    };
-  }
-
-  discardUnconsumedOAuthState(
-    state: string,
-    now: string,
-    expectedProvider?: string,
-    expectedOwnerId?: string,
-  ): DiscardUnconsumedOAuthStateResult {
-    const record = this.oauthStates.get(state) ?? null;
-    const consumedAt = this.consumedOAuthStates.get(state) ?? null;
-    if (!record || (consumedAt === null && Date.parse(record.expiresAt) <= Date.parse(now))) {
-      this.oauthStates.delete(state);
-      this.consumedOAuthStates.delete(state);
-      return { status: "missing" };
-    }
-    if (expectedProvider && record.provider !== expectedProvider) {
-      return { status: "provider_mismatch", provider: record.provider };
-    }
-    if (expectedOwnerId && record.ownerId !== expectedOwnerId) {
-      return { status: "owner_mismatch" };
-    }
-    if (consumedAt !== null) {
-      const recoveryRequired = Date.parse(now) >= Math.max(
-        Date.parse(record.expiresAt),
-        Date.parse(consumedAt) + DEVICE_SYNC_OAUTH_CALLBACK_PROCESSING_LEASE_MS,
-      );
-      return {
-        status: recoveryRequired
-          ? "recovery_required"
-          : "replayed",
-        consumedAt,
-        record,
-      };
-    }
-    this.oauthStates.delete(state);
-    return { status: "discarded", record };
-  }
-
-  resolveOAuthStateWithoutProviderAuthority(input: {
-    state: string;
-    consumedAt: string;
-  }): boolean {
-    if (this.consumedOAuthStates.get(input.state) !== input.consumedAt) {
-      return false;
-    }
-    this.oauthStates.delete(input.state);
-    this.consumedOAuthStates.delete(input.state);
-    return true;
-  }
-
-  /** Whether the state is still consumable (present and not yet consumed). */
-  hasOAuthState(state: string): boolean {
-    return this.oauthStates.has(state) && !this.consumedOAuthStates.has(state);
-  }
-
-  hasOAuthClaim(state: string): boolean {
-    return this.oauthStates.has(state);
-  }
-
-  peekOAuthState(state: string): OAuthStateRecord | null {
-    return this.oauthStates.get(state) ?? null;
-  }
-
-  upsertConnection(input: UpsertPublicDeviceSyncConnectionInput): PublicDeviceSyncAccount {
-    this.upsertConnectionCalls += 1;
-    const key = `${input.provider}:${input.externalAccountId}`;
-    const existingId = this.accountsByProviderExternal.get(key) ?? null;
-    const existing = existingId ? this.accounts.get(existingId) ?? null : null;
-    assertExistingAccountGuard(existing, input.existingAccountGuard ?? null);
-    const existingOwnerId = existing ? this.accountOwners.get(existing.id) ?? null : null;
-
-    if (existingOwnerId && input.ownerId && existingOwnerId !== input.ownerId) {
-      throw deviceSyncError({
-        code: "CONNECTION_OWNERSHIP_CONFLICT",
-        message: "This provider account is already connected to a different Murph user.",
-        retryable: false,
-        httpStatus: 409,
-      });
-    }
-
-    if (
-      input.existingAccountPolicy === "preserve_established"
-      && existing
-      && input.ownerId
-      && existingOwnerId === input.ownerId
-      && existing.status === "active"
-      && existing.setupPhase === "source_confirmed"
-    ) {
-      this.requireOAuthClaimResolution(input);
-      return existing;
-    }
-
-    const now = input.connectedAt;
-    const id = existing?.id ?? `acct_${String(++this.accountCounter).padStart(2, "0")}`;
-    const ownerId = input.ownerId ?? existingOwnerId;
-    const tokens = readOAuthCredentialTokens(input);
-    const setupPhase = Object.prototype.hasOwnProperty.call(input, "setupPhase")
-      ? input.setupPhase ?? null
-      : existing?.setupPhase ?? null;
-    const setupExpiresAt = Object.prototype.hasOwnProperty.call(input, "setupExpiresAt")
-      ? input.setupExpiresAt ?? null
-      : existing?.setupExpiresAt ?? null;
-    const metadata = existing && input.provider === "junction" && input.existingAccountGuard
-      ? mergeGuardedJunctionHistoricalBackfillMetadata({
-          existingMetadata: existing.metadata,
-          replacementMetadata: input.metadata ?? {},
-        })
-      : input.metadata ?? {};
-
-    const record: PublicDeviceSyncAccount = {
-      id,
-      provider: input.provider,
-      externalAccountId: input.externalAccountId,
-      displayName: input.displayName ?? null,
-      status: input.status ?? existing?.status ?? "active",
-      setupPhase,
-      setupExpiresAt,
-      scopes: [...(input.scopes ?? [])],
-      accessTokenExpiresAt: tokens?.accessTokenExpiresAt ?? null,
-      metadata: { ...metadata },
-      connectedAt: input.connectedAt,
-      lastWebhookAt: existing?.lastWebhookAt ?? null,
-      lastSyncStartedAt: existing?.lastSyncStartedAt ?? null,
-      lastSyncCompletedAt: existing?.lastSyncCompletedAt ?? null,
-      lastSyncErrorAt: existing?.lastSyncErrorAt ?? null,
-      lastErrorCode: existing?.lastErrorCode ?? null,
-      lastErrorMessage: existing?.lastErrorMessage ?? null,
-      nextReconcileAt: input.nextReconcileAt ?? null,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
-
-    this.accounts.set(id, record);
-    this.accountCredentials.set(
-      id,
-      input.credential
-        ?? (input.tokens ? { kind: "oauth_tokens", tokens: input.tokens } : { kind: "none" }),
-    );
-    if (tokens) {
-      this.accountTokenVersions.set(
-        id,
-        (this.accountTokenVersions.get(id) ?? 0) + 1,
-      );
-    } else {
-      this.accountTokenVersions.delete(id);
-    }
-    if (ownerId) {
-      this.accountOwners.set(id, ownerId);
-    }
-    this.accountsByProviderExternal.set(key, id);
-    this.requireOAuthClaimResolution(input);
-    return record;
-  }
-
-  upsertConnectionWithPrevious(input: UpsertPublicDeviceSyncConnectionInput) {
-    const previousAccount = this.getConnectionByExternalAccount(input.provider, input.externalAccountId);
-    const account = this.upsertConnection(input);
-    return { account, previousAccount };
-  }
-
-  markConnectionSetupFailed(input: {
-    accountId: string;
-    code: string;
-    expectedConnectedAt: string | null;
-    message: string;
-    now: string;
-    oauthClaim?: { state: string; consumedAt: string };
-  }): {
-    account: PublicDeviceSyncAccount | null;
-    applied: boolean;
-    blockedByRefreshLease: boolean;
-    oauthTokenVersion: number | null;
-  } {
-    if (this.markConnectionSetupFailedError) {
-      throw this.markConnectionSetupFailedError;
-    }
-
-    const existing = this.accounts.get(input.accountId) ?? null;
-    if (!existing) {
-      return {
-        account: null,
-        applied: false,
-        blockedByRefreshLease: false,
-        oauthTokenVersion: null,
-      };
-    }
-    if (input.expectedConnectedAt === null || existing.connectedAt !== input.expectedConnectedAt) {
-      return {
-        account: existing,
-        applied: false,
-        blockedByRefreshLease: false,
-        oauthTokenVersion: this.accountTokenVersions.get(existing.id) ?? null,
-      };
-    }
-
-    const record: PublicDeviceSyncAccount = {
-      ...existing,
-      lastErrorCode: input.code,
-      lastErrorMessage: input.message,
-      lastSyncErrorAt: input.now,
-      nextReconcileAt: null,
-      setupPhase: "failed",
-      setupExpiresAt: null,
-      status: "reauthorization_required",
-      updatedAt: input.now,
-    };
-    this.accounts.set(input.accountId, record);
-    this.requireOAuthClaimResolution(input);
-    return {
-      account: record,
-      applied: true,
-      blockedByRefreshLease: false,
-      oauthTokenVersion: this.accountTokenVersions.get(record.id) ?? null,
-    };
-  }
-
-  getOAuthCleanupAccount(input: {
-    accountId: string;
-    expectedConnectedAt: string;
-    expectedTokenVersion: number;
-  }): DeviceSyncAccount | null {
-    const account = this.accounts.get(input.accountId) ?? null;
-    const credential = this.accountCredentials.get(input.accountId) ?? null;
-    if (
-      !account
-      || account.connectedAt !== input.expectedConnectedAt
-      || account.status !== "reauthorization_required"
-      || account.setupPhase !== "failed"
-      || credential?.kind !== "oauth_tokens"
-      || this.accountTokenVersions.get(input.accountId) !== input.expectedTokenVersion
-    ) {
-      return null;
-    }
-    return {
-      ...account,
-      credential: {
-        kind: "oauth_tokens",
-        tokens: { ...credential.tokens },
-      },
-      disconnectGeneration: 0,
-    };
-  }
-
-  clearOAuthCredentialAfterConfirmedRevoke(input: {
-    accountId: string;
-    expectedConnectedAt: string;
-    expectedTokenVersion: number;
-    now: string;
-  }): boolean {
-    const existing = this.accounts.get(input.accountId) ?? null;
-    if (
-      !existing
-      || existing.connectedAt !== input.expectedConnectedAt
-      || existing.status !== "reauthorization_required"
-      || existing.setupPhase !== "failed"
-      || this.accountTokenVersions.get(input.accountId) !== input.expectedTokenVersion
-    ) {
-      return false;
-    }
-    this.accounts.set(input.accountId, {
-      ...existing,
-      accessTokenExpiresAt: null,
-      updatedAt: input.now,
-    });
-    this.accountCredentials.set(input.accountId, { kind: "none" });
-    this.accountTokenVersions.delete(input.accountId);
-    return true;
-  }
-
-  getConnectionCredential(accountId: string): DeviceAccountCredential | null {
-    return this.accountCredentials.get(accountId) ?? null;
-  }
-
-  private requireOAuthClaimResolution(input: {
-    oauthClaim?: { state: string; consumedAt: string };
-  }): void {
-    if (
-      input.oauthClaim
-      && !this.resolveOAuthStateWithoutProviderAuthority(input.oauthClaim)
-    ) {
-      throw new Error("OAuth claim changed before the in-memory outcome committed.");
-    }
-  }
-
-  getConnectionByExternalAccount(provider: string, externalAccountId: string): PublicDeviceSyncAccount | null {
-    const id = this.accountsByProviderExternal.get(`${provider}:${externalAccountId}`) ?? null;
-    return id ? (this.accounts.get(id) ?? null) : null;
-  }
-
-  getWebhookConnectionByExternalAccount(provider: string, externalAccountId: string) {
-    const account = this.getConnectionByExternalAccount(provider, externalAccountId);
-    return account
-      ? {
-          account,
-          connectionOwnerId: this.accountOwners.get(account.id) ?? null,
-        }
-      : null;
-  }
-
-  getConnectionById(accountId: string): PublicDeviceSyncAccount | null {
-    return this.accounts.get(accountId) ?? null;
-  }
-
-  getConnectionOwnerId(accountId: string): string | null {
-    return this.accountOwners.get(accountId) ?? null;
-  }
-
-  upsertConnectionSource(
-    input: UpsertDeviceConnectionSourceInput,
-  ): PublicDeviceConnectionSource {
-    const key = `${input.connectionId}:${input.sourceInstanceKey}`;
-    const existing = this.connectionSources.get(key) ?? null;
-    const record: PublicDeviceConnectionSource = {
-      id: existing?.id ?? `source_${this.connectionSources.size + 1}`,
-      connectionId: input.connectionId,
-      sourceInstanceKey: input.sourceInstanceKey,
-      sourceProviderSlug: input.sourceProviderSlug,
-      displayName: input.displayName ?? existing?.displayName ?? null,
-      status: input.status,
-      resourceAvailabilitySummary:
-        input.resourceAvailabilitySummary ?? existing?.resourceAvailabilitySummary ?? {},
-      lastErrorCode: input.lastErrorCode ?? null,
-      lastErrorMessage: input.lastErrorMessage ?? null,
-      firstSeenAt: input.firstSeenAt ?? existing?.firstSeenAt ?? input.lastSeenAt,
-      lastSeenAt: input.lastSeenAt,
-      lastDataAt: input.lastDataAt ?? existing?.lastDataAt ?? null,
-      createdAt: existing?.createdAt ?? input.lastSeenAt,
-      updatedAt: input.lastSeenAt,
-    };
-    this.connectionSources.set(key, record);
-    return record;
-  }
-
-  listConnectionSources(
-    input: ListDeviceConnectionSourcesInput,
-  ): PublicDeviceConnectionSource[] {
-    return [...this.connectionSources.values()].filter((source) =>
-      source.connectionId === input.connectionId
-      && (
-        !input.sourceProviderSlug
-        || source.sourceProviderSlug === input.sourceProviderSlug
-      )
-      && (!input.status || source.status === input.status)
-    );
-  }
-
-  resolveConnectionSourceAdmissionCandidate(input: {
-    connectionId: string;
-    sourceInstanceKey?: string;
-    sourceProviderSlug: string;
-  }): PublicDeviceConnectionSource | null {
-    return this.listConnectionSources(input)
-      .sort((left, right) => {
-        const leftExact = input.sourceInstanceKey !== undefined
-          && left.sourceInstanceKey === input.sourceInstanceKey;
-        const rightExact = input.sourceInstanceKey !== undefined
-          && right.sourceInstanceKey === input.sourceInstanceKey;
-        const leftAdmitted = left.status === "connected"
-          && !isDeviceSyncSourceDisconnectFenced(left);
-        const rightAdmitted = right.status === "connected"
-          && !isDeviceSyncSourceDisconnectFenced(right);
-        return Number(rightExact) - Number(leftExact)
-          || Number(rightAdmitted) - Number(leftAdmitted)
-          || Date.parse(right.lastSeenAt) - Date.parse(left.lastSeenAt)
-          || left.sourceInstanceKey.localeCompare(right.sourceInstanceKey)
-          || left.id.localeCompare(right.id);
-      })[0] ?? null;
-  }
-
-  claimWebhookTrace(input: ClaimDeviceSyncWebhookTraceInput): DeviceSyncWebhookTraceClaimResult {
-    this.claimWebhookTraceCalls += 1;
-    this.lastWebhookTraceClaim = input;
-    const key = `${input.provider}:${input.traceId}`;
-    const existing = this.webhookTraces.get(key);
-
-    if (!existing) {
-      this.webhookTraces.set(key, {
-        claimToken: input.claimToken,
-        expiresAt: input.processingExpiresAt,
-        record: {
-          eventType: input.eventType,
-          externalAccountId: input.externalAccountId,
-          provider: input.provider,
-          receivedAt: input.receivedAt,
-          traceId: input.traceId,
-        },
-        status: "processing",
-      });
-      return "claimed";
-    }
-
-    if (existing.status === "stored") {
-      return "processed";
-    }
-
-    if (existing.expiresAt && Date.parse(existing.expiresAt) > Date.parse(input.claimedAt)) {
-      return "processing";
-    }
-
-    this.webhookTraces.set(key, {
-      claimToken: input.claimToken,
-      expiresAt: input.processingExpiresAt,
-      record: {
-        eventType: input.eventType,
-        externalAccountId: input.externalAccountId,
-        provider: input.provider,
-        receivedAt: input.receivedAt,
-        traceId: input.traceId,
-      },
-      status: "processing",
-    });
-    return "claimed";
-  }
-
-  completeWebhookTrace(provider: string, traceId: string, claimToken: string): boolean {
-    this.completedWebhookTraceCalls += 1;
-    const key = `${provider}:${traceId}`;
-    const existing = this.webhookTraces.get(key);
-
-    if (!existing || existing.status !== "processing" || existing.claimToken !== claimToken) {
-      return false;
-    }
-
-    this.lastRecordedWebhookTrace = existing.record;
-    this.webhookTraces.set(key, {
-      claimToken: "",
-      expiresAt: null,
-      record: existing.record,
-      status: "stored",
-    });
-    return true;
-  }
-
-  releaseWebhookTrace(provider: string, traceId: string, claimToken: string): void {
-    const key = `${provider}:${traceId}`;
-    const existing = this.webhookTraces.get(key);
-
-    if (!existing || existing.status !== "processing" || existing.claimToken !== claimToken) {
-      return;
-    }
-
-    this.webhookTraces.delete(key);
-  }
-
-  markWebhookReceived(accountId: string, now: string): void {
-    const account = this.accounts.get(accountId);
-
-    if (!account) {
-      return;
-    }
-
-    this.accounts.set(accountId, {
-      ...account,
-      lastWebhookAt: now,
-      updatedAt: now,
-    });
-  }
-
-  readonly recordedSourceDataArrivals: { connectionId: string; sourceProviderSlug: string }[] = [];
-
-  markConnectionSourceDataReceived(input: {
-    connectionId: string;
-    now: string;
-    sourceProviderSlug: string;
-  }): number {
-    this.recordedSourceDataArrivals.push({
-      connectionId: input.connectionId,
-      sourceProviderSlug: input.sourceProviderSlug,
-    });
-    return 1;
-  }
-
-  patchAccountStatus(accountId: string, status: PublicDeviceSyncAccount["status"]): void {
-    const account = this.accounts.get(accountId);
-
-    if (!account) {
-      return;
-    }
-
-    this.accounts.set(accountId, {
-      ...account,
-      status,
-    });
-  }
-}
 
 function createVoidDeferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve = () => {};
@@ -676,50 +76,6 @@ function createJunctionSourceRegistrationWebhook(input: {
     }),
     rawBody,
   };
-}
-
-function readOAuthCredentialTokens(input: UpsertPublicDeviceSyncConnectionInput): ProviderAuthTokens | null {
-  if (input.credential) {
-    return input.credential.kind === "oauth_tokens" ? input.credential.tokens : null;
-  }
-
-  return input.tokens ?? null;
-}
-
-function assertExistingAccountGuard(
-  existing: PublicDeviceSyncAccount | null,
-  guard: UpsertPublicDeviceSyncConnectionInput["existingAccountGuard"] | null,
-): void {
-  if (!guard) {
-    return;
-  }
-
-  if (!existing || existing.id !== guard.expectedAccountId) {
-    throw deviceSyncError({
-      code: "CONNECTION_SEEDED_ACCOUNT_MISMATCH",
-      message: "Device sync connection callback referenced an unexpected seeded account.",
-      retryable: false,
-      httpStatus: 400,
-    });
-  }
-
-  if (guard.rejectIfDisconnected && existing.status === "disconnected") {
-    throw deviceSyncError({
-      code: "CONNECTION_ALREADY_DISCONNECTED",
-      message: "Device sync connection callback was received after the seeded account was disconnected.",
-      retryable: false,
-      httpStatus: 409,
-    });
-  }
-
-  if (existing.connectedAt !== guard.expectedConnectedAt) {
-    throw deviceSyncError({
-      code: "CONNECTION_SEEDED_ACCOUNT_CHANGED",
-      message: "Device sync connection changed after this connection flow started.",
-      retryable: false,
-      httpStatus: 409,
-    });
-  }
 }
 
 function completeWebhookAcceptDurably(
@@ -1155,6 +511,78 @@ test("public ingress rejects callback-required connection starts without callbac
       && error.code === "CONNECTION_CALLBACK_URL_REQUIRED"
       && error.httpStatus === 500,
   );
+});
+
+test("public ingress returns a link flow to the app only through a named bridge from the closed set", async () => {
+  const callbackUrls: string[] = [];
+  const linkProvider = createFakeProvider({
+    provider: "junction",
+    credentialPolicy: { kind: "provider_config", providerConfigKey: "junction" },
+    descriptor: {
+      provider: "junction",
+      displayName: "Junction",
+      transportModes: ["external_link", "scheduled_poll"],
+      connection: { kind: "external_link", callbackPath: "/connect/junction/callback" },
+      normalization: { metricFamilies: ["activity"], snapshotParser: "schema" },
+      sourcePriorityHints: { defaultPriority: 60, metricFamilies: { activity: 60 } },
+    },
+    async beginConnection(input) {
+      callbackUrls.push(input.callbackUrl);
+      return {
+        authorizationUrl: `https://junction.example/link?murph_state=${input.state}`,
+        connectionSeed: {
+          externalAccountId: "external-account-1",
+          credential: { kind: "provider_config", providerConfigKey: "junction" },
+        },
+      };
+    },
+  });
+  const oauthUrls: string[] = [];
+  const oauthProvider = createFakeProvider({
+    buildConnectUrl(context) {
+      oauthUrls.push(context.callbackUrl);
+      return `https://example.test/oauth?state=${context.state}`;
+    },
+  });
+  const ingress = createDeviceSyncPublicIngress({
+    publicBaseUrl: "https://sync.example.test/device-sync",
+    registry: createDeviceSyncRegistry([linkProvider, oauthProvider]),
+    store: new InMemoryPublicIngressStore(),
+  });
+
+  await ingress.startConnection({ provider: "junction", ownerId: "<REDACTED_OWNER_ID>" });
+  await ingress.startConnection({ provider: "junction", ownerId: "<REDACTED_OWNER_ID>", appReturn: null });
+  await ingress.startConnection({ provider: "junction", ownerId: "<REDACTED_OWNER_ID>", appReturn: "ios" });
+  await ingress.startConnection({ provider: "junction", ownerId: "<REDACTED_OWNER_ID>", appReturn: "ios-dev" });
+  assert.deepEqual(callbackUrls, [
+    "https://sync.example.test/device-sync/connect/junction/callback",
+    "https://sync.example.test/device-sync/connect/junction/callback",
+    "https://sync.example.test/device-sync/companion/connect-return/ios",
+    "https://sync.example.test/device-sync/companion/connect-return/ios-dev",
+  ]);
+
+  const refused = (error: unknown) =>
+    error instanceof DeviceSyncError
+    && error.code === "CONNECTION_APP_RETURN_NOT_SUPPORTED"
+    && error.httpStatus === 400;
+  for (const appReturn of ["website", "https://attacker.example.test/return", "toString", "__proto__", ""]) {
+    await assert.rejects(
+      () => ingress.startConnection({
+        provider: "junction",
+        ownerId: "<REDACTED_OWNER_ID>",
+        // A name outside the closed set must fail even if a caller defeats the type.
+        appReturn: appReturn as "ios",
+      }),
+      refused,
+    );
+  }
+  // An OAuth completion replays its return URL to the provider, so it cannot return to the app.
+  await assert.rejects(
+    () => ingress.startConnection({ provider: oauthProvider.provider, appReturn: "ios" }),
+    refused,
+  );
+  assert.equal(callbackUrls.length, 4);
+  assert.deepEqual(oauthUrls, []);
 });
 
 test("public ingress persists validated provider-config connection seeds before external-link redirects", async () => {
@@ -1892,7 +1320,7 @@ test("public ingress completes seeded external-link callbacks after mutable webh
     existingAccountPolicy: "replace",
     metadata: {
       callbackOutcome: "seeded",
-      junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+      junctionHistoricalBackfillStatus: "coverage_v4_retrying",
       junctionHistoricalBackfillEmptyAttempts: 2,
       junctionHistoricalBackfillLastEmptyAt: "2026-04-03T00:30:00.000Z",
       junctionHistoricalBackfillWindowStart: "2026-04-01T00:00:00.000Z",
@@ -1944,7 +1372,7 @@ test("public ingress completes seeded external-link callbacks after mutable webh
   assert.equal(completed.account.id, seeded.id);
   assert.deepEqual(completed.account.metadata, {
     callbackOutcome: "complete",
-    junctionHistoricalBackfillStatus: "coverage_v3_retrying",
+    junctionHistoricalBackfillStatus: "coverage_v4_retrying",
     junctionHistoricalBackfillEmptyAttempts: 2,
     junctionHistoricalBackfillLastEmptyAt: "2026-04-03T00:30:00.000Z",
     junctionHistoricalBackfillWindowStart: "2026-04-01T00:00:00.000Z",
@@ -2024,7 +1452,7 @@ test("public ingress keeps pending external-link accounts inert unless runtime o
         eventType: "daily.data.sleep.created",
         traceId: "pending-link-trace",
         sourceProviderSlug: "garmin",
-        jobs: [],
+        jobs: [{ kind: "reconcile" }],
       };
     },
   });
@@ -2152,7 +1580,7 @@ test("public ingress terminally consumes a pre-expiry webhook delivered after se
         acceptanceMode: "level_dirty_hint",
         eventType: "provider.connection.updated",
         externalAccountId: "demo-expired-setup",
-        jobs: [],
+        jobs: [{ kind: "reconcile" }],
         sourceProviderSlug: "fitbit",
         traceId: "expired-setup-trace",
       };
@@ -3567,6 +2995,48 @@ test("public ingress rejects webhook deliveries for providers without webhook ha
   );
 });
 
+test.each(["accept", "retry"] as const)("public ingress completes empty deliveries before account lookup even with unknown-account action %s", async (unknownAccountAction) => {
+  const store = new InMemoryPublicIngressStore();
+  const accountLookup = vi.spyOn(store, "getWebhookConnectionByExternalAccount");
+  const sourceLookup = vi.spyOn(store, "resolveConnectionSourceAdmissionCandidate");
+  const receipt = vi.spyOn(store, "markWebhookReceived");
+  const hooks = {
+    onWebhookAccepted: vi.fn(),
+    onUnknownWebhook: vi.fn(),
+    onConnectionSourceObserved: vi.fn(),
+    onLevelDirtyWebhookAlreadySatisfied: vi.fn(),
+  };
+  const ingress = createDeviceSyncPublicIngress({
+    publicBaseUrl: "https://sync.example.test/device-sync",
+    registry: createDeviceSyncRegistry([createFakeProvider({
+      async verifyAndParseWebhook() {
+        return {
+          externalAccountId: "no-work-account",
+          eventType: "provider.device.updated",
+          sourceProviderSlug: "google_health",
+          jobs: [],
+          traceId: "no-work-trace",
+          unknownAccountAction,
+        };
+      },
+    })]),
+    store,
+    hooks,
+  });
+  const prepared = await ingress.prepareWebhookForDurableEnqueue(
+    "demo", new Headers(), Buffer.from("{}"), new Date(),
+  );
+  assert.deepEqual(prepared.jobs, []);
+  assert.equal(prepared.acceptanceMode, "durable_webhook_work");
+  assert.equal((await ingress.handlePreparedWebhook(prepared)).duplicate, false);
+  assert.equal((await ingress.handlePreparedWebhook(prepared)).duplicate, true);
+  assert.equal(store.completedWebhookTraceCalls, 1);
+  assert.equal(accountLookup.mock.calls.length, 0);
+  assert.equal(sourceLookup.mock.calls.length, 0);
+  assert.equal(receipt.mock.calls.length, 0);
+  for (const hook of Object.values(hooks)) assert.equal(hook.mock.calls.length, 0);
+});
+
 test("public ingress freezes a versioned prepared webhook at its verified receipt instant without touching the store", async () => {
   const store = new InMemoryPublicIngressStore();
   const receivedAt = new Date("2026-04-10T12:00:00.000Z");
@@ -3621,7 +3091,7 @@ test("public ingress admits a prepared webhook after verifier rotation without i
           return {
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
             traceId: "secret-one-trace",
           };
         },
@@ -3666,6 +3136,25 @@ test("public ingress admits a prepared webhook after verifier rotation without i
   assert.equal(originalVerifierCalls, 1);
   assert.equal(rotatedVerifierCalls, 0);
   assert.equal(store.lastWebhookTraceClaim?.receivedAt, receivedAt.toISOString());
+});
+
+test("public ingress enforces the V1 size and trace bounds before claiming a retained webhook", async () => {
+  const store = new InMemoryPublicIngressStore();
+  const ingress = createDeviceSyncPublicIngress({
+    publicBaseUrl: "https://sync.example.test/device-sync",
+    registry: createDeviceSyncRegistry([createFakeProvider()]),
+    store,
+  });
+  const prepared = await ingress.prepareWebhookForDurableEnqueue(
+    "demo", new Headers(), Buffer.from("{}"), new Date(),
+  );
+  const legacy = {
+    ...prepared,
+    externalAccountDiagnostic: { selectedPath: "x".repeat(64 * 1024) },
+  };
+  await assert.rejects(() => ingress.handlePreparedWebhook(legacy), /Prepared device webhook is too large/u);
+  await assert.rejects(() => ingress.handlePreparedWebhook({ ...prepared, traceId: "invalid" }), /trace id is invalid/u);
+  assert.equal(store.claimWebhookTraceCalls, 0);
 });
 
 test("public ingress revalidates current provider and connection authority for prepared webhooks", async () => {
@@ -3721,7 +3210,7 @@ test("public ingress leases a delayed queued trace from dequeue time while prese
             return {
               externalAccountId: "demo-abc",
               eventType: "demo.updated",
-              jobs: [],
+              jobs: [{ kind: "reconcile" }],
               traceId: "queued-trace",
             };
           },
@@ -3758,8 +3247,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
   const store = new InMemoryPublicIngressStore();
   const unknownWebhooks: string[] = [];
   const warnContexts: Record<string, unknown>[] = [];
-  const expectedExternalAccountHash = sha256Text("demo-late");
-  const expectedClientUserHash = sha256Text("demo-client");
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
     registry: createDeviceSyncRegistry([
@@ -3767,27 +3254,9 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
         async verifyAndParseWebhook() {
           return {
             externalAccountId: "demo-late",
-            externalAccountDiagnostic: {
-              selectedPath: "$.user_id",
-              selectedExternalAccountIdHash: expectedExternalAccountHash,
-              candidates: [
-                {
-                  kind: "external_account_id",
-                  path: "$.user_id",
-                  selected: true,
-                  valueHash: expectedExternalAccountHash,
-                },
-                {
-                  kind: "client_user_id",
-                  path: "$.client_user_id",
-                  selected: false,
-                  valueHash: expectedClientUserHash,
-                },
-              ],
-            },
             eventType: "demo.updated",
             traceId: "trace-late",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -3806,7 +3275,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
     },
   });
 
-  const expectedScopedTraceId = scopeWebhookTraceId("demo", "demo-late", "trace-late");
   await assert.rejects(
     () => ingress.handleWebhook("demo", new Headers(), Buffer.from("{}")),
     (error: unknown) =>
@@ -3824,30 +3292,13 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
       && error.retryable === true,
   );
   assert.deepEqual(unknownWebhooks, []);
-  assert.equal(warnContexts.length, 2);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, expectedExternalAccountHash);
-  assert.equal(warnContexts[0]?.unknownAccountAction, "retry");
-  assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, true);
-  assert.deepEqual(warnContexts[0]?.externalAccountDiagnostic, {
-    selectedPath: "$.user_id",
-    selectedExternalAccountIdHash: expectedExternalAccountHash,
-    candidates: [
-      {
-        kind: "external_account_id",
-        path: "$.user_id",
-        selected: true,
-        valueHash: expectedExternalAccountHash,
-      },
-      {
-        kind: "client_user_id",
-        path: "$.client_user_id",
-        selected: false,
-        valueHash: expectedClientUserHash,
-      },
-    ],
-  });
-  assert.equal(JSON.stringify(warnContexts).includes("demo-late"), false);
-  assert.equal(JSON.stringify(warnContexts).includes("demo-client"), false);
+  const expectedWarning = {
+    acceptanceMode: "durable_webhook_work",
+    provider: "demo",
+    unknownAccountAction: "retry",
+    unknownWebhookHookConfigured: true,
+  };
+  assert.deepEqual(warnContexts, [expectedWarning, expectedWarning]);
   assert.equal(store.completedWebhookTraceCalls, 0);
   assert.equal(store.lastRecordedWebhookTrace, null);
 });
@@ -3909,7 +3360,6 @@ test("public ingress can complete verified unknown-account webhook traces withou
   assert.deepEqual(unknownCalls, [`demo:demo-race:${expectedScopedTraceId}`]);
   assert.equal(warnContexts[0]?.unknownAccountAction, "accept");
   assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, true);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, sha256Text("demo-race"));
   assert.equal(JSON.stringify(warnContexts).includes("demo-race"), false);
   assert.equal(store.completedWebhookTraceCalls, 1);
   assert.equal(store.lastRecordedWebhookTrace?.traceId, expectedScopedTraceId);
@@ -3964,7 +3414,6 @@ test("public ingress accepts provider-requested unknown-account webhooks without
   assert.equal(duplicate.duplicate, true);
   assert.equal(warnContexts[0]?.unknownAccountAction, "accept");
   assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, false);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, sha256Text("demo-race"));
   assert.equal(JSON.stringify(warnContexts).includes("demo-race"), false);
   assert.equal(store.completedWebhookTraceCalls, 1);
   assert.equal(store.lastRecordedWebhookTrace?.traceId, expectedScopedTraceId);
@@ -4170,7 +3619,7 @@ test("public ingress scopes durable webhook traces by external account while pre
             externalAccountId: parsed.externalAccountId,
             eventType: parsed.eventType,
             traceId: parsed.traceId,
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4272,7 +3721,7 @@ test("public ingress defers exact-source admission when the source row is missin
             eventType: "provider.connection.updated",
             sourceProviderSlug: "apple_health_kit",
             traceId: "trace-missing-source",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4550,7 +3999,7 @@ test("public ingress records no source arrival when durable acceptance fails", a
             externalAccountId: "demo-abc",
             eventType: "daily.data.sleep.created",
             traceId: "trace-acceptance-failure",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4639,6 +4088,7 @@ test("public ingress does not use already-satisfied coalescing for durable webho
 
 test("public ingress marks disconnected-account webhook traces processed so delayed duplicates stay suppressed", async () => {
   const store = new InMemoryPublicIngressStore();
+  const warn = vi.fn();
   const acceptedWebhooks: string[] = [];
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
@@ -4649,12 +4099,13 @@ test("public ingress marks disconnected-account webhook traces processed so dela
             externalAccountId: "demo-abc",
             eventType: "demo.deleted",
             traceId: "trace-inactive",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
     ]),
     store,
+    log: { warn },
     hooks: {
       onWebhookAccepted({ account, claimToken, traceId }) {
         acceptedWebhooks.push(account.id);
@@ -4691,10 +4142,15 @@ test("public ingress marks disconnected-account webhook traces processed so dela
   assert.equal(duplicate.traceId, expectedScopedTraceId);
   assert.deepEqual(acceptedWebhooks, []);
   assert.equal(store.completedWebhookTraceCalls, 1);
+  assert.equal(warn.mock.calls.length, 1);
+  for (const [, details] of warn.mock.calls) {
+    assert.deepEqual(details, { provider: "demo", status: "disconnected" });
+  }
 });
 
 test("public ingress leaves reauthorization-required webhook traces retryable until the account is reconnected", async () => {
   const store = new InMemoryPublicIngressStore();
+  const warn = vi.fn();
   const acceptedWebhooks: string[] = [];
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
@@ -4705,12 +4161,13 @@ test("public ingress leaves reauthorization-required webhook traces retryable un
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
             traceId: "trace-reauthorization",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
     ]),
     store,
+    log: { warn },
     hooks: {
       onWebhookAccepted({ account, claimToken, traceId }) {
         acceptedWebhooks.push(account.id);
@@ -4747,6 +4204,10 @@ test("public ingress leaves reauthorization-required webhook traces retryable un
   assert.deepEqual(acceptedWebhooks, []);
   assert.equal(store.completedWebhookTraceCalls, 0);
   assert.equal(store.lastRecordedWebhookTrace, null);
+  assert.equal(warn.mock.calls.length, 2);
+  for (const [, details] of warn.mock.calls) {
+    assert.deepEqual(details, { provider: "demo", status: "reauthorization_required" });
+  }
 });
 
 test("public ingress leaves the webhook trace retryable when the durable acceptance hook fails", async () => {
@@ -4762,7 +4223,7 @@ test("public ingress leaves the webhook trace retryable when the durable accepta
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
             traceId: "trace-retryable",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4820,7 +4281,7 @@ test("public ingress does not stamp lastWebhookAt when durable acceptance fails"
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
             traceId: "trace-no-stamp",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4861,7 +4322,7 @@ test("public ingress keeps accepted webhook traces when only receipt timestamp p
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
             traceId: "trace-mark-failure",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4891,7 +4352,10 @@ test("public ingress keeps accepted webhook traces when only receipt timestamp p
     scopeWebhookTraceId("demo", "demo-abc", "trace-mark-failure"),
   );
   assert.equal(store.completedWebhookTraceCalls, 1);
-  assert.equal(warn.mock.calls.length, 1);
+  assert.deepEqual(warn.mock.calls.map(([, details]) => details), [{
+    provider: "demo",
+    failureCode: "DEVICE_SYNC_WEBHOOK_RECEIPT_TIMESTAMP_RECORD_FAILED",
+  }]);
 });
 
 test("public ingress records source data arrival only for payloads that carried data", async () => {
@@ -4908,7 +4372,7 @@ test("public ingress records source data arrival only for payloads that carried 
           async verifyAndParseWebhook() {
             return {
               externalAccountId: "demo-abc",
-              jobs: [],
+              jobs: [{ kind: "reconcile" }],
               ...parsed,
             };
           },
@@ -4968,7 +4432,7 @@ test("public ingress keeps accepted webhooks when only source arrival persistenc
             externalAccountId: "demo-abc",
             eventType: "daily.data.sleep.created",
             traceId: "trace-arrival-failure",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -4988,7 +4452,10 @@ test("public ingress keeps accepted webhooks when only source arrival persistenc
 
   assert.equal(result.accepted, true);
   assert.equal(store.completedWebhookTraceCalls, 1);
-  assert.equal(warn.mock.calls.length, 1);
+  assert.deepEqual(warn.mock.calls.map(([, details]) => details), [{
+    provider: "demo",
+    failureCode: "DEVICE_SYNC_SOURCE_DATA_ARRIVAL_RECORD_FAILED",
+  }]);
 });
 
 test("public ingress omits provider-supplied OAuth error descriptions from warning logs", async () => {
@@ -5019,11 +4486,10 @@ test("public ingress omits provider-supplied OAuth error descriptions from warni
   assert.equal(warn.mock.calls.length, 1);
   assert.deepEqual(warn.mock.calls[0]?.[1], {
     provider: "demo",
-    callbackError: "access_denied",
   });
 });
 
-test("public ingress hashes unknown external account ids before logging them", async () => {
+test("public ingress omits account and webhook identities from unknown-account warnings", async () => {
   const store = new InMemoryPublicIngressStore();
   const warn = vi.fn();
   const ingress = createDeviceSyncPublicIngress({
@@ -5035,7 +4501,7 @@ test("public ingress hashes unknown external account ids before logging them", a
             externalAccountId: "demo-unknown",
             eventType: "demo.updated",
             traceId: "trace-unknown-account",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -5055,9 +4521,6 @@ test("public ingress hashes unknown external account ids before logging them", a
   assert.equal(warn.mock.calls.length, 1);
   assert.deepEqual(warn.mock.calls[0]?.[1], {
     provider: "demo",
-    externalAccountIdHash: sha256Text("demo-unknown"),
-    eventType: "demo.updated",
-    traceId: scopeWebhookTraceId("demo", "demo-unknown", "trace-unknown-account"),
     acceptanceMode: "durable_webhook_work",
     unknownAccountAction: "retry",
     unknownWebhookHookConfigured: false,
@@ -5085,7 +4548,7 @@ test("public ingress rejects overlapping active webhook deliveries until the fir
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
             traceId: "trace-overlap",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -5150,7 +4613,7 @@ test("public ingress releases claimed traces when the accepted hook returns with
             externalAccountId: "demo-abc",
             eventType: "demo.updated",
             traceId: "trace-missing-receipt",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),
@@ -5342,19 +4805,17 @@ test("public ingress retains the claim when provider revoke and cleanup-owner pe
   assert.deepEqual(revokeCalls, []);
   assert.equal(warnEvents.length, 1);
   assert.equal(warnEvents[0]?.message, "Failed to persist provider cleanup ownership after OAuth setup failure.");
-  assert.equal(warnEvents[0]?.context?.failureCode, "DEVICE_SYNC_OAUTH_CLEANUP_OWNER_PERSIST_FAILED");
-  assert.deepEqual(warnEvents[0]?.context?.error, {
-    category: "unexpected_error",
-    message: "persist failed before connection storage",
-    name: "Error",
+  assert.deepEqual(warnEvents[0]?.context, {
+    failureCode: "DEVICE_SYNC_OAUTH_CLEANUP_OWNER_PERSIST_FAILED",
+    provider: "demo",
   });
-  assert.equal(warnEvents[0]?.context?.provider, "demo");
   assert.equal(store.hasOAuthState(begin.state), false);
   assert.equal(store.hasOAuthClaim(begin.state), true);
   assert.equal(store.getConnectionByExternalAccount("demo", "demo-abc"), null);
 });
 
 test("public ingress persists cleanup ownership when provider revoke fails after a transient write failure", async () => {
+  const warn = vi.fn();
   const persistError = new Error("transient persist failure");
   class FailFirstUpsertStore extends InMemoryPublicIngressStore {
     private shouldFail = true;
@@ -5378,6 +4839,7 @@ test("public ingress persists cleanup ownership when provider revoke fails after
       }),
     ]),
     store,
+    log: { warn },
   });
   const begin = await ingress.startConnection({
     ownerId: "member_a",
@@ -5399,6 +4861,10 @@ test("public ingress persists cleanup ownership when provider revoke fails after
     "demo-cleanup-owner",
   );
   assert.ok(cleanupOwner);
+  assert.deepEqual(warn.mock.calls.map(([, details]) => details), [{
+    provider: "demo",
+    failureCode: "DEVICE_SYNC_OAUTH_SETUP_FAILURE_REVOKE_FAILED",
+  }]);
   assert.equal(cleanupOwner.status, "reauthorization_required");
   assert.equal(cleanupOwner.setupPhase, "failed");
   assert.equal(store.getConnectionCredential(cleanupOwner.id)?.kind, "oauth_tokens");
@@ -5880,7 +5346,6 @@ test("public ingress releases unknown-account webhook traces when the unknown ho
   );
   assert.equal(warnContexts[0]?.unknownAccountAction, "accept");
   assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, true);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, sha256Text("demo-late"));
   assert.equal(JSON.stringify(warnContexts).includes("demo-late"), false);
   assert.equal(store.completedWebhookTraceCalls, 0);
   assert.equal(store.lastRecordedWebhookTrace, null);
@@ -5927,7 +5392,7 @@ test("public ingress stores webhook receipt timestamps using ingestion time, not
             eventType: "demo.updated",
             traceId: "trace-received-at",
             occurredAt: "2026-03-01T00:00:00.000Z",
-            jobs: [],
+            jobs: [{ kind: "reconcile" }],
           };
         },
       }),

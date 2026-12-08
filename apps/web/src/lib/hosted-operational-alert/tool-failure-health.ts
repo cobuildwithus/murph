@@ -15,7 +15,8 @@ export const TOOL_FAILURE_OPERATIONS = [
   "generate-song", "generate-voice-memo", "get-phone-call-status", "get-sender-contact", "group",
   "group-room-model", "imessage-contact", "labs", "member-memory", "pending-vault-files-cancel",
   "pending-vault-files-list", "personalization", "plan-usage", "poll", "react-to-message",
-  "resolve-physical-note", "select-reply-target", "send-physical-note", "send-progress-update",
+  "resolve-physical-note", "search-clinical-records-directory", "select-reply-target",
+  "send-physical-note", "send-progress-update",
   "send-vault-file", "stop-phone-call", "submit-product-feedback", "subscription", "usage-diagnostics",
   "group-tool", "workout-card-editor",
 ];

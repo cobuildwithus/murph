@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomInt } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -11,6 +10,7 @@ import { afterEach, test, vi } from 'vitest'
 
 import { CLI_TIMING_MAX_REPORT_BYTES, cliTimingCommand, cliTimingValidationFailure, normalizeCliTiming, type CliTiming } from '@murphai/runtime-state/cli-timing'
 import { planVaultCliInvocation } from '../src/vault-cli-routing.ts'
+import { bindCliTimingReceiver } from './fixtures/cli-timing-receiver.ts'
 
 const roots: string[] = []
 const initialEndpoint = process.env.MURPH_CLI_TIMING_ENDPOINT
@@ -32,13 +32,10 @@ afterEach(async () => {
 // sender is exercised by every captured invocation; engine tests cover its peer.
 async function collect<T>(run: () => Promise<T>): Promise<{ result: T; timing: CliTiming; wire: string }> {
   const socket = createSocket('udp4')
-  const port = randomInt(49_152, 65_536)
   const previous = process.env.MURPH_CLI_TIMING_ENDPOINT
   const key = '0123456789abcdef0123456789abcdef'
   try {
-    const listening = once(socket, 'listening')
-    socket.bind(port, '127.0.0.1')
-    await listening
+    const port = await bindCliTimingReceiver(socket)
     process.env.MURPH_CLI_TIMING_ENDPOINT = `${port}:${key}`
     const message = once(socket, 'message', { signal: AbortSignal.timeout(5_000) })
     const result = await run()
@@ -102,7 +99,8 @@ test('real scoped and full routes automatically report lifecycle phases with byt
   const root = await vault()
   for (const [command, kind] of [['goal', 'scoped'], ['family', 'full']] as const) {
     const argv = [command, 'list', '--vault', root, '--format', 'json']
-    assert.equal(planVaultCliInvocation(argv).plan.kind, kind)
+    if (kind === 'full') vi.stubEnv('COMP_LINE', 'vault-cli family ')
+    assert.equal(planVaultCliInvocation(argv, { env: process.env }).plan.kind, kind)
     const baseline = await invoke(argv)
     const { result, timing } = await collect(() => invoke(argv))
     assert.deepEqual(result, baseline)
@@ -128,7 +126,7 @@ test('entry lazily loads one shared timing owner before real middleware and tear
   vi.doMock('../src/vault-cli-command-routing.js', () => ({
     registerScopedVaultCliCommand: async ({ cli, root }: { cli: Cli.Cli; root: string }) => {
       clock += 300_000_000n
-      cli.command(Cli.create(root).command('list', { run: async () => {
+      cli.command(Cli.create(root).command('status', { run: async () => {
         clock += 2_000_000_000n
         return { value: 'unchanged PRIVATE_SENTINEL' }
       } }))
@@ -140,7 +138,7 @@ test('entry lazily loads one shared timing owner before real middleware and tear
   const { runMurphCliEntrypoint } = await import('../src/cli-entry.ts')
   assert.equal(timingLoads, 0, 'Importing entry helpers must not evaluate the timing wire/catalog.')
   const { result, timing } = await collect(() => invoke(
-    ['goal', 'list', '--vault', '/tmp/PRIVATE_SENTINEL', '--format', 'json'], false, runMurphCliEntrypoint))
+    ['assistant', 'status', '--vault', '/tmp/PRIVATE_SENTINEL', '--format', 'json'], false, runMurphCliEntrypoint))
   assert.equal(result.thrown, null)
   assert.match(result.stdout, /unchanged PRIVATE_SENTINEL/u)
   const phases = Object.fromEntries(timing.commands[0]!.phases.map((p) => [p.phase, p.sumUs]))

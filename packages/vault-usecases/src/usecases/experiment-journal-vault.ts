@@ -16,6 +16,7 @@ import {
   experimentOnboardingCaptureSchema,
   experimentRunPlanSchema,
   experimentRunScheduleIntentSchema,
+  extractIsoDatePrefix,
   jsonObjectSchema,
   protocolFrontmatterSchema,
   protocolRefSchema,
@@ -565,8 +566,8 @@ const experimentContextPayloadSchema = z.union([
     title: z.string().min(1).optional(),
     note: z.string().optional(),
     supplementName: z.string().min(1),
-    dose: z.number().nonnegative(),
-    unit: z.string().min(1),
+    dose: z.number().nonnegative().optional(),
+    unit: z.string().min(1).optional(),
     tags: z.array(slugSchema).optional(),
   }),
 ])
@@ -1999,9 +2000,13 @@ async function resolveExperimentAnalysisTarget(input: {
   } catch (error) {
     throw toVaultMetadataCliError(error)
   }
-  const target = await resolveExperimentQueryTarget(input, source.readModel)
-  const filters = buildExperimentMetricPointFilters(query, requireExperimentFrontmatter(target.entity), input.asOf)
-  return { ...target, metricPoints: source.listMetricPoints(filters) }
+  try {
+    const target = await resolveExperimentQueryTarget(input, source.readModel)
+    const filters = buildExperimentMetricPointFilters(query, requireExperimentFrontmatter(target.entity), input.asOf)
+    return { ...target, metricPoints: source.listMetricPoints(filters) }
+  } finally {
+    source.close?.()
+  }
 }
 
 export async function showExperimentProgress(input: {
@@ -2106,6 +2111,8 @@ export async function showExperimentFollowupDue(input: {
   const source = await runtime.readExperimentQuerySource(input.vault).catch((error: unknown) => {
     throw toVaultMetadataCliError(error)
   })
+  // Follow-up decisions use only the captured entities.
+  source.close?.()
   const { query, readModel, entity, slug } = await resolveExperimentQueryTarget({
     invalidSlugMessage: 'Experiment follow-up requires a canonical slug.',
     lookup: input.lookup,
@@ -2375,13 +2382,19 @@ export async function listJournalRecords(input: {
   limit: number
 }) {
   const query = await loadExperimentJournalVaultQueryRuntime()
-  const readModel = await readExperimentJournalVault(input.vault)
-  const items = query
-    .listEntities(readModel, {
-      families: ['journal'],
-      from: input.from,
-      to: input.to,
+  let entities: QueryCanonicalEntity[]
+  try {
+    entities = await query.listCanonicalEntities(input.vault, {
+      family: 'journal',
+      from: input.from ? (extractIsoDatePrefix(input.from) ?? input.from) : undefined,
+      to: input.to ? (extractIsoDatePrefix(input.to) ?? input.to) : undefined,
+      canonicalOrder: true,
+      limit: input.limit,
     })
+  } catch (error) {
+    throw toVaultMetadataCliError(error)
+  }
+  const items = entities
     .slice(0, input.limit)
     .map(toListItem)
 

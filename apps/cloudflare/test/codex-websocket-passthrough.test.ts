@@ -18,14 +18,14 @@ it("keeps native Codex on one workerd pass-through across idle turns and recover
       config: fileURLToPath(new URL("./fixtures/responses-passthrough.wrangler.json", import.meta.url)),
       vars: { ...createHostedExecutionTestEnv(), OPENAI_API_KEY: "synthetic-provider-key", TEST_OWNER: JSON.stringify(createPostgresTestOwner()) },
       envFiles: [], ip: "127.0.0.1", port: 0, inspectorPort: 0, local: true, persist: false, logLevel: "none",
-      experimental: { disableDevRegistry: true, disableExperimentalWarning: true, enableContainers: false, forceLocal: true, testMode: true, watch: false },
+      experimental: { disableDevRegistry: true, disableExperimentalWarning: true, enableContainers: false, forceLocal: true, watch: false },
     });
     const baseUrl = `http://${worker.address}:${worker.port}/v1`;
     const codexHome = path.join(directory, "codex");
     const workingDirectory = path.join(directory, "workspace");
     await Promise.all([mkdir(codexHome), mkdir(workingDirectory)]);
     await writeFile(path.join(codexHome, "config.toml"), [
-      'model = "gpt-6.1-sol"', 'model_provider = "passthrough"',
+      'model = "gpt-6.2-sol"', 'model_provider = "passthrough"',
       'approval_policy = "never"', 'sandbox_mode = "workspace-write"', 'check_for_update_on_startup = false',
       '[history]', 'persistence = "none"',
       '[model_providers.passthrough]', 'name = "Synthetic pass-through"', `base_url = "${baseUrl}"`,
@@ -34,7 +34,7 @@ it("keeps native Codex on one workerd pass-through across idle turns and recover
     ].join("\n"));
     const turn = {
       codexCommand: fileURLToPath(new URL("../../../packages/assistant-engine/node_modules/.bin/codex", import.meta.url)),
-      codexHome, workingDirectory, model: "gpt-6.1-sol", modelProvider: "passthrough", reasoningEffort: "low",
+      codexHome, workingDirectory, model: "gpt-6.2-sol", modelProvider: "passthrough", reasoningEffort: "low",
       processLifetime: "warm" as const, sandbox: "workspace-write" as const, dynamicTools: [],
       env: { HOME: directory, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, SYNTHETIC_CODEX_KEY: HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL },
       prompt: "Answer the synthetic turn.",

@@ -1,3 +1,4 @@
+import { queryProjectionSectionPath } from "../src/projection/schema.ts";
 import assert from "node:assert/strict";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -307,7 +308,7 @@ for (const scenario of parityCases) {
     try {
       const cold = await measuredSleepPattern(vaultRoot, filters);
       assertFocusedSleepWork(cold.counts, 1);
-      assert.equal(cold.counts["query-wait"], 2);
+      assert.equal(cold.counts["query-wait"], 1);
       assert.deepEqual(rows.mock.calls[0]?.[1], {
         from: addDaysToIsoDate(cold.summary.from, -1),
         providers: filters.providers,
@@ -416,7 +417,7 @@ for (const state of ["cold", "stale"] as const) {
         const result = await read;
         assertFocusedSleepWork(result.counts, 1);
         // Outer acquisition and the focused owner's reentrant recheck are named waits.
-        assert.equal(result.counts["query-wait"], 2);
+        assert.equal(result.counts["query-wait"], 1);
         assert.equal(result.summary.reportingTimeZone, "UTC");
         assert.equal(result.summary.reportingTimeZoneSource, "vault_metadata");
         assert.equal(result.summary.validNightCount, 1);
@@ -456,7 +457,7 @@ test("sleep patterns validate all stale canonical source even for empty or unkno
   const vaultRoot = await createSleepPatternVault("UTC");
   try {
     await rebuildQueryProjection(vaultRoot);
-    const dbPath = currentQueryProjectionLocation(vaultRoot).absolutePath;
+    const dbPath = queryProjectionSectionPath(currentQueryProjectionLocation(vaultRoot), "wearables");
     const before = await readFile(dbPath);
     // Outside the requested sleep window: selection must not narrow validation.
     await core.withCanonicalWriteLock(vaultRoot, () => appendFile(
@@ -474,7 +475,7 @@ test("invalid optional metadata is not ignored, including with an explicit repor
   const vaultRoot = await createSleepPatternVault("UTC");
   try {
     await rebuildQueryProjection(vaultRoot);
-    const dbPath = currentQueryProjectionLocation(vaultRoot).absolutePath;
+    const dbPath = queryProjectionSectionPath(currentQueryProjectionLocation(vaultRoot), "wearables");
     const before = await readFile(dbPath);
     for (const contents of ["{malformed metadata\n", "{}\n"]) {
       await core.withCanonicalWriteLock(vaultRoot, () => writeFile(path.join(vaultRoot, "vault.json"), contents, "utf8"));

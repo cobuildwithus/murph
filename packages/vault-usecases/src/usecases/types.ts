@@ -1,3 +1,4 @@
+import type { FoodUpsertInput } from './food.js'
 import type {
   EventSource,
   ExperimentFrontmatter,
@@ -36,7 +37,6 @@ import type { RawImportManifestResult } from "./document-meal-read.js"
 import type {
   CommandContext,
   HealthEntityEnvelope,
-  HealthCoreRuntimeMethods,
   HealthCoreServiceMethods,
   HealthListEnvelope,
   HealthListInput,
@@ -200,7 +200,7 @@ export interface PrivateProtocolListResult {
 export interface AssessmentProjectionResult {
   vault: string
   assessmentId: string
-  proposal: JsonObject
+  proposal: Awaited<ReturnType<CoreRuntimeModule["projectAssessmentResponse"]>>
 }
 
 export interface AssessmentImportResult {
@@ -588,10 +588,14 @@ export type WearablePublicMetricTrendSummary = JsonObject
 export type WearablePublicDriftSummary = JsonObject
 export type WearablePublicSleepPatternSummary = QueryWearableSleepPatternSummary
 
+/** Unit of each bare or unit-less metric value in a wearable result, keyed by metric. */
+export type WearableUnitsLegend = JsonObject
+
 export interface WearableDayResult {
   date: string
   filters: WearableDayFiltersResult
   summary: WearablePublicDaySummary | null
+  units?: WearableUnitsLegend
 }
 
 export interface WearableListFiltersResult {
@@ -606,6 +610,12 @@ export interface WearableListResult<TItem> {
   filters: WearableListFiltersResult
   items: TItem[]
   count: number
+  /** Notes that apply to every returned item. */
+  notes?: string[]
+  units?: WearableUnitsLegend
+  /** Present only when matching summaries were left out by the limit. */
+  truncated?: true
+  remaining?: number
 }
 
 export type WearableSleepListResult = WearableListResult<WearablePublicSleepSummary>
@@ -617,6 +627,7 @@ export type WearableSourceListResult = WearableListResult<WearablePublicSourceHe
 export interface WearableLatestResult {
   filters: Omit<WearableListFiltersResult, "limit">
   summary: WearablePublicLatestSummary | null
+  units?: WearableUnitsLegend
 }
 
 export interface WearableMetricFiltersResult extends Omit<WearableListFiltersResult, "limit"> {
@@ -1142,9 +1153,7 @@ export interface CoreWriteServices extends HealthCoreServiceMethods {
   ): Promise<RecipeUpsertResult>
   scaffoldFood(input: CommandContext): Promise<FoodScaffoldResult>
   upsertFood(
-    input: CommandContext & {
-      inputFile: string
-    },
+    input: CommandContext & FoodUpsertInput,
   ): Promise<FoodUpsertResult>
   renameFood(
     input: CommandContext & {
@@ -1233,6 +1242,14 @@ export interface CoreWriteServices extends HealthCoreServiceMethods {
   saveSupplement(input: SupplementSaveInput): Promise<SupplementSaveResult>
   upsertPrivateProtocol(input: PrivateProtocolUpsertInput): Promise<PrivateProtocolUpsertResult>
   stopRegimen(input: StopRegimenInput): Promise<StopRegimenResult>
+  deleteRegimen(input: CommandContext & { regimenId: string }): Promise<{
+    vault: string
+    entityId: string
+    lookupId: string
+    kind: 'regimen'
+    deleted: true
+    retainedPaths: string[]
+  }>
 }
 
 export interface ImporterServices {
@@ -1287,6 +1304,7 @@ export interface QueryServices extends HealthQueryServiceMethods {
   ): Promise<HealthEntityEnvelope>
   listSupplements(
     input: CommandContext & {
+      includeDetails?: boolean
       status?: string
       limit: number
     },
@@ -1513,7 +1531,7 @@ export interface QueryServices extends HealthQueryServiceMethods {
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     },
   ): Promise<WearableSleepListResult>
   listWearableActivity(
@@ -1522,7 +1540,7 @@ export interface QueryServices extends HealthQueryServiceMethods {
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
       includeWorkoutDetails?: boolean
       includeWorkoutSummaries?: boolean
     },
@@ -1533,7 +1551,7 @@ export interface QueryServices extends HealthQueryServiceMethods {
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     },
   ): Promise<WearableBodyStateListResult>
   listWearableRecovery(
@@ -1542,7 +1560,7 @@ export interface QueryServices extends HealthQueryServiceMethods {
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     },
   ): Promise<WearableRecoveryListResult>
   listWearableSources(
@@ -1551,7 +1569,7 @@ export interface QueryServices extends HealthQueryServiceMethods {
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     },
   ): Promise<WearableSourceListResult>
   exportPack(
@@ -1570,215 +1588,7 @@ export interface VaultServices {
   query: QueryServices
 }
 
-export interface CoreRuntimeModule extends HealthCoreRuntimeMethods {
-  REQUIRED_DIRECTORIES: readonly string[]
-  resolveWorkoutSourceImportStatus(input: {
-    vaultRoot: string
-    rawRef: string
-  }): Promise<'not_imported' | 'completed' | 'partial_conflict'>
-  applyCanonicalWriteBatch(input: {
-    vaultRoot: string
-    operationType: string
-    summary: string
-    occurredAt?: string
-    audit: {
-      action: string
-      commandName: string
-      summary: string
-      targetIds?: string[]
-    }
-    textWrites?: Array<{
-      relativePath: string
-      content: string
-      overwrite?: boolean
-      allowExistingMatch?: boolean
-    }>
-    jsonlAppends?: Array<{
-      relativePath: string
-      record: Record<string, unknown>
-    }>
-    deletes?: Array<{
-      relativePath: string
-    }>
-  }): Promise<{
-    textWrites: string[]
-    jsonlAppends: string[]
-    deletes: string[]
-  }>
-  initializeVault(input: {
-    vaultRoot: string
-    timezone?: string
-  }): Promise<unknown>
-  validateVault(input: {
-    vaultRoot: string
-  }): Promise<{
-    valid: boolean
-    issues?: Array<Record<string, unknown>>
-  }>
-  repairVault(input: {
-    vaultRoot: string
-  }): Promise<{
-    metadataFile: string
-    title: string
-    timezone: string
-    createdDirectories: string[]
-    updated: boolean
-    auditPath: string | null
-  }>
-  repairJunctionWorkoutHeartRateZones(input: {
-    vaultRoot: string
-    apply?: boolean
-    now?: Date
-  }): Promise<{
-    mode: "dry-run" | "apply"
-    hasWork: boolean
-    mutated: boolean
-    scannedEventCount: number
-    candidateCount: number
-    unverifiedCandidateCount: number
-    repairedCount: number
-    touchedPathCount: number
-    touchedPaths: string[]
-    auditPath: string | null
-  }>
-  repairExperimentMedia(input: {
-    apply?: boolean
-    vaultRoot: string
-  }): Promise<ExperimentMediaRepairResult>
-  runIntegrationIngestMigration(input: {
-    vaultRoot: string
-    apply?: boolean
-    finalize?: boolean
-    maxBundles?: number
-    maxBytes?: number
-  }): Promise<IntegrationIngestRepairResult>
-  detectWearableStorageMigrationCandidates(input: {
-    vaultRoot: string
-    includeRecentDenseRaw?: boolean
-    maxManifestBytes?: number
-  }): Promise<{
-    hasWork: boolean
-    suspectedBytes: number
-    legacyReceiptPayloadCount: number
-    legacyCanonicalArtifactCount: number
-    denseProviderSampleShardCount: number
-    denseProviderRawTimeseriesCount: number
-    retentionEligibleDenseProviderRawTimeseriesBytes: number
-    retentionEligibleDenseProviderRawTimeseriesCount: number
-  }>
-  runWearableStorageMigrationPass(input: {
-    vaultRoot: string
-    maxFiles?: number
-    maxBytes?: number
-    deadlineMs?: number
-    now?: Date
-    pruneDenseRaw?: boolean
-    includeRecentDenseRaw?: boolean
-    validateAfter?: boolean
-  }): Promise<{
-    mutated: boolean
-    hasMore: boolean
-    bytesBefore: number
-    bytesAfter: number
-    bytesFreed: number
-    compactedReceiptCount: number
-    denseRawBytesAfter: number
-    denseRawBytesBefore: number
-    denseRawBytesFreed: number
-    tombstonedCanonicalArtifactCount: number
-    tombstonedDenseRawArtifactCount: number
-    skippedCount: number
-    touchedPaths: string[]
-  }>
-  addMeal(input: {
-    name?: string
-    vaultRoot: string
-    photoPath?: string
-    audioPath?: string
-    note?: string
-    occurredAt?: string
-    source?: ImporterSource
-    ingredients?: string[]
-    nutrition?: MealNutrition
-  }): Promise<{
-    mealId: string
-    event: {
-      title?: string
-      id: string
-      occurredAt?: string | null
-      note?: string | null
-      source?: ImporterSource | null
-      ingredients?: string[]
-      nutrition?: MealNutrition
-    }
-    manifestPath: string
-    photo: {
-      relativePath: string
-    } | null
-    audio?: {
-      relativePath: string
-    } | null
-  }>
-  createExperiment(input: {
-    vaultRoot: string
-    slug: string
-    title?: string
-    hypothesis?: string
-    startedOn?: string
-    status?: string
-  }): Promise<{
-    created?: boolean
-    experiment: {
-      id: string
-      slug: string
-      relativePath: string
-    }
-  }>
-  ensureJournalDay(input: {
-    vaultRoot: string
-    date: string
-  }): Promise<{
-    relativePath: string
-    created: boolean
-  }>
-  readAssessmentResponse(input: {
-    vaultRoot: string
-    assessmentId: string
-  }): Promise<JsonObject>
-  projectAssessmentResponse(input: {
-    assessmentResponse: JsonObject
-  }): Promise<JsonObject>
-  upsertProtocol(input: Omit<PrivateProtocolUpsertInput, "vault" | "requestId"> & {
-    vaultRoot: string
-  }): Promise<{
-    created: boolean
-    record: {
-      entity: JsonObject & {
-        protocolId: string
-        slug: string
-        protocolRevisionId: string
-        effectiveSpecHash: string
-      }
-      document: JsonObject & {
-        relativePath: string
-      }
-    }
-  }>
-  stopRegimen(input: {
-    vaultRoot: string
-    group?: string
-    regimenId: string
-    stoppedOn?: string
-  }): Promise<{
-    record: {
-      entity: {
-        regimenId: string
-        stoppedOn?: string | null
-        status: string
-      }
-    }
-  }>
-}
+export type CoreRuntimeModule = typeof import('@murphai/core')
 
 type ImporterSource = "manual" | "import" | "device" | "derived"
 
@@ -1841,7 +1651,6 @@ export interface ImportersRuntime {
     unit?: string
     delimiter?: string
     metadataColumns?: string[]
-    presetId?: string
     requestId?: string | null
     source?: string
   }): Promise<{
@@ -1906,7 +1715,6 @@ export interface ImportersRuntimeModule {
     unit?: string
     delimiter?: string
     metadataColumns?: string[]
-    presetId?: string
     requestId?: string | null
     source?: string
   }): Promise<{

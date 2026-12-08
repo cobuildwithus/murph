@@ -229,8 +229,11 @@ count, or automatic refill events. The exact payer privately sees the current
 period's fulfilled and pending amounts, maximum, period end, status, and
 management controls. Automatic refill fulfillment does not send a near-cap
 notice. The room is notified only when the existing usage gate actually pauses
-work. Every exhausted room receives the ordinary pause copy and the current
-first-party funding link. The message does not branch on or expose the current
+work. While an automatic refill admitted in the last three minutes is still
+created or payment-pending, the pause notice is held until three minutes after
+that admission; a landed grant changes the capacity epoch and retires the held
+notice, and otherwise the retry sends it. Every exhausted room receives the
+ordinary pause copy and the current first-party funding link. The message does not branch on or expose the current
 funding setup; the funding page separately preserves any active automatic
 sponsor and the single-sponsor billing invariant.
 
@@ -612,14 +615,30 @@ block explaining that existing credit must be used or a pending payment must
 resolve; it does not suggest another amount.
 
 A new purchase reserves its future grant slot before provider work by persisting
-an unfulfilled row with a null release marker. Local expiry and ambiguous
-failure do not release it. Only provider-correlated final no-payment evidence
-records `grantSlotReleasedAt`: exact expired-and-unpaid Checkout evidence from
-webhook, retrieve/expire, binding, or account-deletion finalization, or an exact
-canceled saved-card PaymentIntent from its explicit terminal owner. Saved-card
-release fallback, local expiry, and ambiguous or recoverable provider state stay
+an unfulfilled row with a null release marker. A slot stays held while the
+purchase could still take money. Local expiry and ambiguous failure do not
+release it. Only provider-correlated final no-payment evidence records
+`grantSlotReleasedAt`: exact expired-and-unpaid Checkout evidence from webhook,
+retrieve/expire, binding, or account-deletion finalization; a verified
+`checkout.session.async_payment_failed` whose live Session is complete and
+unpaid and whose PaymentIntent needs a new payment method or is canceled; or an
+exact canceled saved-card PaymentIntent from its explicit terminal owner. A
+failed delayed payment is final for its Session: Stripe tells the merchant to
+ask for a new order, and Murph never confirms a Checkout PaymentIntent again. A
+released Checkout row must keep matching its live Session, expired and unpaid
+for `expired` or complete and unpaid for `payment_failed`. Saved-card release
+fallback, local expiry, and ambiguous or recoverable provider state stay
 reserved. Existing unfulfilled rows whose marker is null remain conservatively
-reserved. Explicit recovery may clear a prior release
+reserved: Stripe dedupes a redelivered event, so nothing releases such a row,
+and a later unpaid completion leaves a failure terminal. A reference-free
+`created`, `expired`, or refill `payment_failed` row has no provider event left
+to end that doubt, so the minute Stripe cron runs the account-deletion absence
+proof on it an hour after its frozen expiry: a found Session is reconciled from
+Stripe, and proven absence records the release while keeping a refill failure's
+status. Account deletion runs the same proof before it detaches a payer, so a
+refill failure never loses its payer while holding a slot. Stripe ends every
+Session within 24 hours, so a refill whose frozen period end is more than a day
+away needs no wait for that expiry. Explicit recovery may clear a prior release
 only after reacquiring capacity. At exactly 32 occupied slots, fulfillment is
 allowed only when the exact purchase reservation is replaced by its positive
 active grant; an unreserved grant is rejected at that boundary.
@@ -830,8 +849,10 @@ first counted usage. Notice claim and model-admission readers must derive the
 same effective state whether or not a period row exists.
 
 After commit, the existing Stripe-event retry owner sends an idempotent runtime
-recheck for an active beneficiary. A signal failure keeps the Stripe event
-retryable; no second wake queue exists. A delayed payment that settles after
+recheck for an active beneficiary and for each game room that currently borrows
+its balance. Every recheck runs even when another fails, and any signal
+failure keeps the Stripe event retryable, including a borrowing room's failure
+when the beneficiary itself is inactive; no second wake queue exists. A delayed payment that settles after
 cancellation or suspension still grants the purchased credit, but an inactive
 beneficiary does not require a runtime wake. Entitlement reactivation performs
 the later recheck. The browser return is never the wake or fulfillment
@@ -1067,6 +1088,17 @@ Relevant events include:
 - `charge.dispute.created`, `charge.dispute.updated`,
   `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`, and
   `charge.dispute.closed`.
+
+Production must subscribe to every one of them; the code-owned list in
+`packages/hosted-execution/src/provider-webhook-events.ts` is the source of
+truth: every five minutes the alert cron adds any listed type the live
+endpoint lacks and alerts only on what it cannot fix. Because a missed push would
+otherwise leave a paid purchase pending forever, the minute Stripe cron pulls
+the real Stripe event for a purchase still open or pending two minutes after
+Stripe settled it, records it in the same receipt and alerts the operator.
+In live mode the cron also backfills any handled event type Murph never
+received, and an operator alert fires when a purchase or receipt stays stuck
+past its bound.
 
 The event is a nudge, not the grant payload. Checkout reconciliation re-fetches
 live Stripe state and, before granting, verifies all of these against the

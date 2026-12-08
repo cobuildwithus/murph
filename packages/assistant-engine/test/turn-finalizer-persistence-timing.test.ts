@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import * as runtimeState from '../src/assistant/runtime-state-service.ts'
+import { finalizeAssistantTurnFromDeliveryOutcome } from '../src/assistant/delivery-service.ts'
 import { persistAssistantTurnAndSession } from '../src/assistant/turn-finalizer.ts'
 import type { ExecutedAssistantProviderTurnResult } from '../src/assistant/service-contracts.ts'
 import { createAssistantSession, createSharedPlan, tempRoots } from './assistant-local-service-runtime.harness.ts'
@@ -30,7 +31,6 @@ it.each([false, true])('attributes transcript and session writes without changin
   const onPersistenceTiming = vi.fn(() => { throw new Error('synthetic observer failure') })
   const providerResult: ExecutedAssistantProviderTurnResult = {
     assistantContractFingerprint: 'a'.repeat(64),
-    attemptCount: 1,
     codexContinuation: { kind: 'explicit-structured-history' },
     codexThreadId: null,
     provider: 'codex-cli',
@@ -43,11 +43,10 @@ it.each([false, true])('attributes transcript and session writes without changin
       label: 'synthetic',
       provider: 'codex-cli',
       providerOptions: session.providerOptions,
-      routeId: 'synthetic-route',
+      routeFingerprint: 'synthetic-route',
     },
     session,
     stderr: '',
-    stdout: '',
     transcriptResponse: 'synthetic persisted answer',
     workingDirectory: vaultRoot,
   }
@@ -79,4 +78,60 @@ it.each([false, true])('attributes transcript and session writes without changin
   await expect(state.transcripts.list(session.sessionId)).resolves.toEqual([
     expect.objectContaining({ kind: 'assistant', text: 'synthetic persisted answer' }),
   ])
+})
+
+it('offloads best-effort terminal delivery diagnostics on queued replies without blocking return', async () => {
+  const { parentRoot, vaultRoot } = await createTempVaultContext('assistant-delivery-diagnostic-offload-')
+  tempRoots.push(parentRoot)
+  const state = runtimeState.createAssistantRuntimeStateService(vaultRoot)
+  vi.spyOn(runtimeState, 'createAssistantRuntimeStateService').mockReturnValue(state)
+  vi.spyOn(state.turns, 'finalizeReceipt').mockResolvedValue(null)
+  let releaseDiagnostic!: () => void
+  const diagnosticGate = new Promise<void>((resolve) => {
+    releaseDiagnostic = resolve
+  })
+  const session = createAssistantSession()
+  const recordEvent = vi.spyOn(state.diagnostics, 'recordEvent').mockImplementation(async () => {
+    await diagnosticGate
+    return {
+      at: '2026-01-10T12:00:00.000Z',
+      code: 'ASSISTANT_DELIVERY_QUEUED',
+      component: 'assistant',
+      dataJson: null,
+      intentId: 'outbox_queued_1',
+      kind: 'turn.deferred',
+      level: 'info',
+      message: 'queued',
+      schema: 'murph.assistant-diagnostic-event.v1',
+      sessionId: session.sessionId,
+      turnId: 'turn_queued_1',
+    }
+  })
+  const scheduled: Promise<void>[] = []
+
+  await finalizeAssistantTurnFromDeliveryOutcome({
+    outcome: {
+      error: null,
+      intentId: 'outbox_queued_1',
+      kind: 'queued',
+      media: [],
+      session,
+    },
+    response: 'Synthetic queued reply.',
+    scheduleBestEffortDiagnostic: (task) => {
+      scheduled.push(task)
+    },
+    turnId: 'turn_queued_1',
+    vault: vaultRoot,
+  })
+
+  expect(recordEvent).toHaveBeenCalledOnce()
+  expect(scheduled).toHaveLength(1)
+  let settled = false
+  void scheduled[0]!.then(() => { settled = true })
+  await Promise.resolve()
+  expect(settled).toBe(false)
+  releaseDiagnostic()
+  await scheduled[0]
+  expect(settled).toBe(true)
 })

@@ -1,8 +1,10 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { normalizeStoredAssistantModel } from "@murphai/contracts";
 import { isDeepStrictEqual } from "node:util";
 
 import {
   AUTOMATION_DOC_TYPE,
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
   AUTOMATION_SCHEMA_VERSION,
   AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
   AUTOMATION_SUPPORT_SERIES_TAG_PREFIX,
@@ -153,6 +155,8 @@ export interface UpsertAutomationInput extends AutomationScaffoldPayload {
   allowSlugRename?: boolean;
   automationId?: string;
   createOnly?: boolean;
+  requestedAt?: string;
+  resumeAt?: Date;
   /** Scheduler-only lower bound for the first occurrence after a cadence migration. */
   scheduleNotBefore?: Date;
   followUpSourceIntentId?: string;
@@ -162,8 +166,16 @@ export interface UpsertAutomationInput extends AutomationScaffoldPayload {
 }
 
 type UpsertAutomationWithLatestRegistryInput = UpsertAutomationInput & {
+  allowRouteUnavailablePauseMarker?: true;
   completedOccurrence?: true;
 };
+
+export interface PauseAutomationForUnavailableRouteInput {
+  expectedUpdatedAt: string;
+  lookup: string;
+  now?: Date;
+  vaultRoot: string;
+}
 
 export interface UpsertAutomationResult {
   auditPath: string;
@@ -180,6 +192,8 @@ export interface PatchAutomationInput {
   instructions?: string;
   lookup: string;
   now?: Date;
+  /** Replace the recurring schedule anchor, clamped to the patch time. */
+  resumeAt?: Date;
   route?: AutomationRoute;
   assistantTargetOverride?: AutomationAssistantTargetOverride | null;
   supportKind?: AutomationSupportKind | null;
@@ -604,11 +618,12 @@ function normalizeAutomationAssistantTargetOverride(
   const reasoningEffort = normalizeAutomationAssistantTargetOverrideReasoningEffort(
     object.reasoningEffort,
   );
-  if (!stored && model === "gpt-5.6-sol") {
-    throw new TypeError("assistantTargetOverride.model is retired; use gpt-6.1-sol.");
+  const currentModel = normalizeStoredAssistantModel(model);
+  if (!stored && model !== currentModel) {
+    throw new ContractValidationError(`assistantTargetOverride.model is retired; use ${currentModel}.`);
   }
   const target: AutomationAssistantTargetOverride = {
-    ...(model ? { model: normalizeStoredAssistantModel(model) ?? model } : {}),
+    ...(currentModel ? { model: currentModel } : {}),
     ...(modelProvider ? { modelProvider } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
   };
@@ -730,6 +745,7 @@ function assertAutomationSupportSeriesOwnershipPreserved(input: {
 }
 
 function assertAutomationReconciledArchiveMarkerNotForged(input: {
+  allowRouteUnavailablePauseMarker?: boolean;
   existingRecord: AutomationRecord | null;
   requestedTags: readonly string[];
 }): void {
@@ -743,6 +759,19 @@ function assertAutomationReconciledArchiveMarkerNotForged(input: {
     throw new VaultError(
       "VAULT_AUTOMATION_RECONCILIATION_MARKER_RESERVED",
       "The automation reconciliation archive marker is reserved for internal reconciliation.",
+    );
+  }
+  const routePauseMarkerWasPersisted = input.existingRecord?.tags.includes(
+    AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
+  ) === true;
+  if (
+    input.allowRouteUnavailablePauseMarker !== true &&
+    !routePauseMarkerWasPersisted &&
+    input.requestedTags.includes(AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG)
+  ) {
+    throw new VaultError(
+      "VAULT_AUTOMATION_RECONCILIATION_MARKER_RESERVED",
+      "The managed route-unavailable pause marker is reserved for internal reconciliation.",
     );
   }
 }
@@ -915,18 +944,37 @@ function parseAutomationRecord(
   };
 }
 
-async function loadAutomationRecords(vaultRoot: string): Promise<AutomationRecord[]> {
-  const records = await loadMarkdownRegistryDocuments({
+async function loadAutomationRecords(
+  vaultRoot: string,
+  selection?: { automationId?: string; slug?: string; patch?: Pick<PatchAutomationInput, "slug"> },
+): Promise<AutomationRecord[]> {
+  const documents = await loadMarkdownRegistryDocuments({
     vaultRoot,
     directory: AUTOMATIONS_DIRECTORY,
-    recordFromParts: parseAutomationRecord,
-    isExpectedRecord: (record) =>
-      record.docType === AUTOMATION_DOC_TYPE && record.schemaVersion === AUTOMATION_SCHEMA_VERSION,
+    recordFromParts: (attributes, relativePath, markdown) => ({
+      automationId: requireString(attributes.automationId, "automationId", 64),
+      slug: normalizeSlug(attributes.slug, "slug"),
+      attributes, relativePath, markdown,
+    }),
+    isExpectedRecord: ({ attributes }) =>
+      attributes.docType === AUTOMATION_DOC_TYPE && attributes.schemaVersion === AUTOMATION_SCHEMA_VERSION,
     invalidCode: "VAULT_INVALID_AUTOMATION",
     invalidMessage: "Automation registry document has an unexpected shape.",
   });
-
-  return sortAutomationRecords(records);
+  let relevant = documents;
+  if (selection) {
+    const selected = selectAutomationRecord(documents, selection);
+    if (!selected) return [];
+    relevant = [selected];
+    if (selection.patch) {
+      // A patch also checks the destination slug and retires the parent's live follow-ups.
+      const requestedSlug = normalizeSlug(selection.patch.slug ?? selected.slug, "slug");
+      relevant = documents.filter(document => document === selected || document.slug === requestedSlug
+        || (document.attributes.followUpParentAutomationId === selected.automationId && document.attributes.status !== "archived"));
+    }
+  }
+  return sortAutomationRecords(relevant.map(({ attributes, relativePath, markdown }) =>
+    parseAutomationRecord(attributes, relativePath, markdown)));
 }
 
 function sortAutomationRecords(records: AutomationRecord[]): AutomationRecord[] {
@@ -1105,14 +1153,14 @@ export async function readAutomation(
 export async function showAutomation(
   input: ReadAutomationInput,
 ): Promise<AutomationRecord | null> {
-  const records = await loadAutomationRecords(input.vaultRoot);
-  return selectAutomationRecord(records, input);
+  const [record] = await loadAutomationRecords(input.vaultRoot, input);
+  return record ?? null;
 }
 
-function selectAutomationRecord(
-  records: AutomationRecord[],
+function selectAutomationRecord<T extends { automationId: string; slug: string }>(
+  records: T[],
   input: { automationId?: string; slug?: string },
-): AutomationRecord | null {
+): T | null {
   return selectExistingRegistryRecord({
     records,
     recordId: input.automationId,
@@ -1204,11 +1252,9 @@ export async function patchAutomation(
   assertAutomationPatchHasChanges(input);
 
   return withAutomationRegistryLock(input.vaultRoot, async () => {
-    const records = await loadAutomationRecords(input.vaultRoot);
-    const existingRecord = selectAutomationRecord(records, {
-      automationId: input.lookup,
-      slug: input.lookup,
-    });
+    const selection = { automationId: input.lookup, slug: input.lookup };
+    const records = await loadAutomationRecords(input.vaultRoot, { ...selection, patch: input });
+    const existingRecord = selectAutomationRecord(records, selection);
     if (!existingRecord) {
       throw new VaultError("VAULT_AUTOMATION_MISSING", "Automation was not found.");
     }
@@ -1230,6 +1276,7 @@ export async function patchAutomation(
       continuityPolicy: input.continuityPolicy ?? existingRecord.continuityPolicy,
       instructions: input.instructions ?? existingRecord.instructions,
       now: input.now,
+      resumeAt: input.resumeAt,
       route: input.route ?? existingRecord.route,
       assistantTargetOverride:
         input.assistantTargetOverride === undefined
@@ -1264,6 +1311,39 @@ export async function patchAutomation(
       allowSlugRename: input.slug !== undefined,
       scheduleNotBefore: input.scheduleNotBefore,
     }, records);
+  });
+}
+
+export async function pauseAutomationForUnavailableRoute(
+  input: PauseAutomationForUnavailableRouteInput,
+): Promise<AutomationRecord | null> {
+  return withAutomationRegistryLock(input.vaultRoot, async () => {
+    const records = await loadAutomationRecords(input.vaultRoot);
+    const existingRecord = selectAutomationRecord(records, {
+      automationId: input.lookup,
+      slug: input.lookup,
+    });
+    if (
+      !existingRecord ||
+      existingRecord.status !== "active" ||
+      existingRecord.updatedAt !== input.expectedUpdatedAt
+    ) {
+      return null;
+    }
+    const result = await upsertAutomationWithLatestRegistry({
+      ...existingRecord,
+      allowRouteUnavailablePauseMarker: true,
+      now: input.now,
+      status: "paused",
+      tags: [
+        ...new Set([
+          ...existingRecord.tags,
+          AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
+        ]),
+      ],
+      vaultRoot: input.vaultRoot,
+    }, records);
+    return result.record;
   });
 }
 
@@ -1774,9 +1854,19 @@ function resolveAutomationScheduleAnchorAt(input: {
   schedule: AutomationSchedule;
   status: AutomationStatus;
   now: string;
+  resumeAt?: Date;
   scheduleNotBefore?: Date;
 }): string {
-  const { existingRecord, schedule, status, now } = input;
+  const { existingRecord, schedule, status, now, resumeAt } = input;
+  if (resumeAt !== undefined) {
+    if (schedule.kind === "at" || schedule.kind === "deviceActivity") {
+      throw new VaultError(
+        "VAULT_INVALID_INPUT",
+        "resumeAt requires a recurring time schedule.",
+      );
+    }
+    return new Date(Math.max(Date.parse(now), resumeAt.getTime())).toISOString();
+  }
   const anchor = existingRecord === null
     || !isDeepStrictEqual(existingRecord.schedule, schedule)
     || (existingRecord.status !== "active" && status === "active")
@@ -1785,6 +1875,12 @@ function resolveAutomationScheduleAnchorAt(input: {
   return input.scheduleNotBefore === undefined ? anchor : new Date(Math.max(
     Date.parse(anchor), input.scheduleNotBefore.getTime(),
   )).toISOString();
+}
+
+function assertNewAutomationTime(schedule: AutomationSchedule, requestedAt?: string): void {
+  if (schedule.kind === "at" && requestedAt && !(Date.parse(schedule.at) > Date.parse(requestedAt))) {
+    throw new VaultError("VAULT_AUTOMATION_TIME_PAST", "Choose a future time for this reminder.");
+  }
 }
 
 async function upsertAutomationWithLatestRegistry(
@@ -1839,22 +1935,29 @@ async function upsertAutomationWithLatestRegistry(
     ? existingRecord?.activeUntil ?? null
     : normalizeAutomationActiveUntil(input.activeUntil);
   assertAutomationActiveUntilMatchesSchedule({ activeUntil, schedule });
+  assertNewAutomationTime(schedule, input.requestedAt);
   const status = normalizeAutomationStatus(input.status ?? existingRecord?.status);
   const scheduleAnchorAt = resolveAutomationScheduleAnchorAt({ existingRecord, schedule, status, now,
-    scheduleNotBefore: input.scheduleNotBefore });
+    resumeAt: input.resumeAt, scheduleNotBefore: input.scheduleNotBefore });
   const requestedTags = input.tags === undefined
     ? existingRecord?.tags ?? []
     : normalizeAutomationTags(input.tags);
   assertAutomationReconciledArchiveMarkerNotForged({
+    allowRouteUnavailablePauseMarker: input.allowRouteUnavailablePauseMarker,
     existingRecord,
     requestedTags,
   });
-  // Reconciliation is the only writer allowed to grant future automatic
-  // reactivation. Any ordinary upsert or patch consumes that authority,
-  // including an explicit archive of a record that reconciliation already
-  // archived.
+  // Reconciliation and route-unavailable suspension are the only writers
+  // allowed to grant future automatic reactivation. Any ordinary upsert or
+  // patch consumes those markers, including an explicit pause or archive of a
+  // record the host already paused or archived.
   const tags = requestedTags.filter(
-    (tag) => tag !== AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
+    (tag) =>
+      tag !== AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG &&
+      (
+        input.allowRouteUnavailablePauseMarker === true ||
+        tag !== AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG
+      ),
   );
   assertAutomationSupportSeriesOwnershipPreserved({
     existingRecord,

@@ -20,6 +20,15 @@ owner, and planned occurrence before the canonical write. The reader is not a
 command or JSON input, and reminder-backed writes fail closed when it is absent.
 Ordinary experiment logging does not require the assistant reader.
 
+Supplement lists keep their existing compact summaries by default. The optional
+`includeDetails` read returns all typed fields, links and complete narrative body
+from the same filtered canonical query. It omits only the duplicate frontmatter
+serialization; records without a separate body retain their full markdown.
+Exact `supplement show` output and all mutation contracts remain unchanged.
+Regimen lists accept an optional `kind` filter. Filtering precedes the result
+limit and composes with status; unfiltered reads retain their existing shape.
+Regimen inventory does not replace separate medication-history or intake records.
+
 Keep this package thin. Add a surface here only when multiple CLI/headless callers need the same vault usecase orchestration and importing the lower-level owner internals would create the wrong dependency direction.
 
 Exact command paths compose core-owned canonical readers or query-owned bounded
@@ -31,13 +40,35 @@ When an exact read feeds a mutation, carry the observed lifecycle revision or
 source revision into the canonical core writer rather than treating projection
 state as write authority.
 
+Food, recipe and provider edits hold core's existing canonical write lock across
+reading the current record, applying edits and persisting the result. Food
+renames use that same boundary so an independent concurrent edit is preserved.
+The lazy core loaders derive their signatures from the owning package.
+Food deletion archives its generated daily schedule first; if archival fails,
+the food remains available for retry. If deletion fails afterward, the archived
+schedule remains safe to retry.
+
 Exact-event and meal/document owner lookups lazily load
 `@murphai/core/event-read` inside the existing `event-core-load` span. They retain
 the same readers, visibility checks, error mappings and owner-scan spans. Other
 runtime loaders continue to use their current surfaces. The native package
-export is required because `loadRuntimeModule` uses a variable import; the
-production CLI bundle cannot replace that lookup with a statically bundled
-module. Core's manifest and emitted entry ship together in the runner artifact.
+export is required because `loadRuntimeModule` uses a variable import, which
+unbundled callers resolve from the installed package. The production CLI
+bundler rewrites the helper so each listed specifier is a literal import inside
+the one bundled graph (`VAULT_CLI_BUNDLE_RUNTIME_IMPORT_SPECIFIERS` in
+`apps/cloudflare/scripts/runner-bundle/bundle-cli.ts`); add a new specifier
+there when a command starts loading another runtime module by name. Core's
+manifest and emitted entry ship together in the runner artifact.
+
+The integrated core loader uses a literal dynamic import and the core owner's
+exported TypeScript signatures; the native module cache owns reuse. It does not
+maintain a second module promise or require unrelated repair exports before a
+command can execute. The combined runtime simply composes the existing core and
+query loaders without caching another object. Query retains its shared promise
+for its established cold-import timing span, and the public service factory
+retains one instance per dependency set. Unwired services have one public owner;
+they do not construct integrated services. Other by-name loaders keep the bundled
+runtime-import seam described above.
 
 Experiment progress and outcome analysis share one canonical evidence snapshot
 through `readExperimentQuerySource()`, deriving the selected metrics without
@@ -96,8 +127,9 @@ observations are display-grade. Seed validation requires all three providers to
 be recognized by the real wearable source-health projector. Repeated reads include
 kind, date, tag, experiment and limit selection.
 
-Each scenario starts without query SQLite or WAL/SHM; canonical files and mtimes
-stay unchanged. Workers run sequentially, never concurrently against the shared
+Each scenario starts without the three published query section files; canonical
+files and mtimes stay unchanged. Comparisons with older checkouts also remove
+their legacy cache from the disposable fixture. Workers run sequentially, never concurrently against the shared
 derived files. No earlier scenario can warm one revision's global projector.
 Both revisions share the **same fixture path**, preserving exact
 full-envelope JSON SHA256, UTF-8 byte length and count across every pair. No output

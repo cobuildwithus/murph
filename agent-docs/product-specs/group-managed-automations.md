@@ -1,6 +1,6 @@
 # Group Managed Automations
 
-Last verified: 2026-07-26
+Last verified: 2026-12-01
 
 ## Purpose
 
@@ -54,6 +54,18 @@ built-in.
 The saved delivery route is only a hint. Live Web-owned group-route authority
 must still resolve to the exact synthetic group runtime and non-direct
 Linq/iMessage or Telegram route. Group email is excluded.
+
+When Web refuses a Linq route because the runtime no longer owns it (a member
+with no private chat, or a group Murph has left), the refusal is permanent, so
+the occurrence is skipped as an owner mismatch instead of retried. On initial
+authorization, an orphaned `authenticated-group` Linq automation is archived so
+the left group runtime stops waking on a dead route; a `member` Linq automation
+first checks Web's live member notification route to rebind onto a verified
+direct thread (such as Telegram or an updated Linq chat), and otherwise pauses
+with the host-owned `system:managed-automation:route-unavailable-pause` marker
+so it stops waking until normal managed reconciliation reactivates and rebinds
+it on a live direct foreground route (an explicit member pause clears that
+marker and revokes automatic reactivation).
 
 ## Adding a future group automation
 

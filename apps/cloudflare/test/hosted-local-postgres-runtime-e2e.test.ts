@@ -1,10 +1,10 @@
 import { buildHostedExecutionMemberActivatedWake } from "@murphai/hosted-execution";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createHmac } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readPostgresRuntimeIdentityForTest } from "#hosted-web-testing";
 import { startHostedLocalFullStackScenario, type HostedLocalFullStackScenario } from "./helpers/hosted-local-full-stack-scenario.js";
-import { buildHostedLinqInboundEvent, buildLinqHomePhoneNumber, buildLinqRecipientPhoneNumber,
+import {
+  postHostedLocalLinqWebhook, buildHostedLinqInboundEvent, buildLinqHomePhoneNumber, buildLinqRecipientPhoneNumber,
   startHostedLocalLinqStub, type HostedLocalLinqStub } from "./helpers/hosted-local-linq-support.js";
 
 const runId = Date.now();
@@ -27,7 +27,7 @@ describe("Postgres runtime: cold reply and warm typing", () => {
     linqStub = await startHostedLocalLinqStub();
     scenario = await startHostedLocalFullStackScenario({
       additionalEnv: {
-        HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+        HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
         HOSTED_ASSISTANT_PROVIDER: "openai",
         HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS: "60000",
         HOSTED_ONBOARDING_LINQ_LOCAL_ALLOWED_INBOUND_PHONE_NUMBERS: buildLinqRecipientPhoneNumber(userId),
@@ -39,7 +39,7 @@ describe("Postgres runtime: cold reply and warm typing", () => {
         MURPH_DEV_SKIP_RUNNER_SMOKE: "1",
         OPENAI_API_KEY: "synthetic-stub-openai-key",
       },
-      assistantProviderStubModelId: "gpt-6.1-sol",
+      assistantProviderStubModelId: "gpt-6.2-sol",
       persistDirPrefix: "murph-hosted-local-postgres-runtime-",
       requiredRunnerEnvProfile: "linq",
       scenarioLabel: "Postgres runtime cold and warm reply",
@@ -155,27 +155,13 @@ describe("Postgres runtime: cold reply and warm typing", () => {
 
 });
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const body = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, body, timestamp);
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
-}
-
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
 }
 
 function requireScenario(): HostedLocalFullStackScenario {

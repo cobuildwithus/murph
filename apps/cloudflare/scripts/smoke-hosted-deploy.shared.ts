@@ -36,10 +36,11 @@ import {
 } from "../src/hosted-runner-smoke-contract.ts";
 import {
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+  deployAdmissionProbes,
 } from "../src/deploy-smoke-live-model.ts";
 import {
   readHostedStandbyMode,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
 } from "../src/standby-runner-contract.ts";
 import type {
   HostedStandbyMode,
@@ -98,6 +99,7 @@ interface SmokeDirectR2PresignedPutResult {
 }
 
 interface SmokeLiveModelTurnResult {
+  serviceTier?: unknown;
   durationMs?: unknown;
   egressGrantConsumed?: unknown;
   model?: unknown;
@@ -181,6 +183,8 @@ export function resolveSmokeExpectedStandbyMode(
 
 export async function runSmokeHostedDeploy(input: {
   phase?: "artifact" | "serving";
+  previousAdmissionDigest?: string | null;
+  onModelAdmission?: (digest: string) => void;
   fetchImpl?: FetchLike;
   log?: (message: string) => void;
   source?: EnvSource;
@@ -205,7 +209,10 @@ export async function runSmokeHostedDeploy(input: {
       "HOSTED_EXECUTION_SMOKE_DIRECT_R2_PRESIGNED_PUT requires HOSTED_EXECUTION_SMOKE_RUNNER_CONTAINER=true.",
     );
   }
-  const shouldSmokeLiveModelTurn = readBooleanEnv(
+  // Image admission is mandatory for production even when the optional
+  // post-rollout Luna turn is disabled.
+  const productionArtifact = input.phase === "artifact" && source.HOSTED_EXECUTION_VERCEL_OIDC_ENVIRONMENT === "production";
+  const shouldSmokeLiveModelTurn = productionArtifact || readBooleanEnv(
     source.HOSTED_EXECUTION_SMOKE_LIVE_MODEL_TURN,
     false,
   );
@@ -247,40 +254,28 @@ export async function runSmokeHostedDeploy(input: {
     }
 
     try {
-      const convergedAttempt = await assertRunnerContainerSmoke({
+      // One request per attempt runs every enabled check in the container that
+      // attempt started. A second request would restart the container this
+      // attempt just stopped, and that restart often misses the ready timeout.
+      await assertRunnerContainerSmoke({
         fetchImpl: runnerSmokeFetchImpl,
         log,
         source,
         url: buildRunnerContainerSmokeUrl({
           directR2PresignedPut: shouldSmokeDirectR2PresignedPut,
-          liveModelTurn: false,
+          liveModelTurn: shouldSmokeLiveModelTurn,
           phase: input.phase,
+          previousDigest: input.previousAdmissionDigest,
+          workerVersion: smokeVersionId,
           smokeBaseUrl,
         }),
         versionOverrideHeaders,
+        onModelAdmission: input.onModelAdmission,
         expectDirectR2PresignedPut: shouldSmokeDirectR2PresignedPut,
-        expectLiveModelTurnModel: null,
+        expectLiveModelTurnModel: shouldSmokeLiveModelTurn
+          ? DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL
+          : null,
       });
-      if (shouldSmokeLiveModelTurn) {
-        await assertRunnerContainerSmoke({
-          expectDirectR2PresignedPut: false,
-          expectLiveModelTurnModel: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-          fetchImpl: runnerSmokeFetchImpl,
-          log,
-          source,
-          // Stay on the container the bundle phase proved current. Live model turn
-          // failures are non-retryable, so restarting the attempt counter here would
-          // send this phase back to a pre-rollout container.
-          pinnedAttempt: convergedAttempt,
-          url: buildRunnerContainerSmokeUrl({
-            directR2PresignedPut: false,
-            liveModelTurn: true,
-            phase: input.phase,
-            smokeBaseUrl,
-          }),
-          versionOverrideHeaders,
-        });
-      }
     } finally {
       await runnerSmokeDispatcher?.close();
     }
@@ -317,28 +312,23 @@ export async function runSmokeHostedDeploy(input: {
   log("Cloudflare hosted execution smoke checks passed.");
 }
 
-// Returns the attempt whose container satisfied the assertion, so a later phase can
-// address that same proven container instead of restarting the attempt counter.
 async function assertRunnerContainerSmoke(input: {
+  onModelAdmission?: (digest: string) => void;
   expectDirectR2PresignedPut: boolean;
   expectLiveModelTurnModel: string | null;
   fetchImpl: FetchLike;
   log: (message: string) => void;
-  pinnedAttempt?: number;
   source: EnvSource;
   url: string;
   versionOverrideHeaders: Record<string, string> | undefined;
-}): Promise<number> {
+}): Promise<void> {
   // Validate retry configuration before touching the filesystem so a bad knob
   // reports itself rather than surfacing as a missing-manifest error.
   const retryPolicy = readRunnerContainerSmokeRetryPolicy(input.source);
   const expectedManifest = await readExpectedRunnerBundleManifest(input.source);
-  const retryableFailures = input.expectLiveModelTurnModel === null;
   const startedAtMs = Date.now();
-  const firstAttempt = input.pinnedAttempt ?? 1;
-  const lastAttempt = input.pinnedAttempt ?? retryPolicy.maxAttempts;
 
-  for (let attempt = firstAttempt; attempt <= lastAttempt; attempt += 1) {
+  for (let attempt = 1; attempt <= retryPolicy.maxAttempts; attempt += 1) {
     const elapsedBeforeAttemptMs = Date.now() - startedAtMs;
     const requestDeadline = AbortSignal.timeout(
       Math.max(1, retryPolicy.maxWaitMs - elapsedBeforeAttemptMs),
@@ -354,10 +344,9 @@ async function assertRunnerContainerSmoke(input: {
         ...input,
         attempt,
         expectedManifest,
-        retryableManifestMismatch: retryableFailures,
         signal: requestDeadline,
       });
-      return attempt;
+      return;
     } catch (error) {
       const elapsedMs = Date.now() - startedAtMs;
       if (requestDeadline.aborted || elapsedMs >= retryPolicy.maxWaitMs) {
@@ -368,8 +357,7 @@ async function assertRunnerContainerSmoke(input: {
         );
       }
       if (
-        !retryableFailures ||
-        attempt >= lastAttempt ||
+        attempt >= retryPolicy.maxAttempts ||
         !(error instanceof RunnerContainerSmokeRetryableError)
       ) {
         throw error;
@@ -407,20 +395,24 @@ function assertSmokeStandbyInventory(
 ): void {
   const mode = resolveSmokeExpectedStandbyMode(source);
   if (mode === null || mode === "off") return;
-  const target = readHostedStandbyTarget(source);
+  const target = resolveHostedStandbyEffectiveTarget({
+    HOSTED_EXECUTION_STANDBY_MODE: mode,
+    HOSTED_EXECUTION_STANDBY_TARGET: source.HOSTED_EXECUTION_STANDBY_TARGET,
+  });
   if (!inventory || inventory.ready !== true || inventory.releaseMatches !== true
     || inventory.target !== target || inventory.readyCount !== target || inventory.provisioningCount !== 0) {
-    throw new RunnerContainerSmokeRetryableError("Deploy standby inventory proof is missing or does not match the configured target.");
+    throw new RunnerContainerSmokeRetryableError("Deploy standby inventory proof is missing or does not match the expected target.");
   }
 }
 
 async function readRunnerContainerSmoke(input: {
+  log: (message: string) => void;
   attempt: number;
+  onModelAdmission?: (digest: string) => void;
   expectDirectR2PresignedPut: boolean;
   expectLiveModelTurnModel: string | null;
   fetchImpl: FetchLike;
   expectedManifest: SmokeRunnerBundleManifest;
-  retryableManifestMismatch: boolean;
   signal: AbortSignal;
   source: EnvSource;
   url: string;
@@ -452,9 +444,6 @@ async function readRunnerContainerSmoke(input: {
     const message = `runner container smoke failed with HTTP ${response.status}${
       failureBody ? `: ${failureBody}` : "."
     }`;
-    if (input.expectLiveModelTurnModel !== null) {
-      throw new Error(message);
-    }
     throw (
       response.status === 400 || response.status >= 500
       || (response.status === 404 && url.pathname === "/internal/deploy/artifact-smoke")
@@ -463,6 +452,7 @@ async function readRunnerContainerSmoke(input: {
       : new Error(message);
   }
 
+  assertArtifactWorkerVersion(url, response);
   const responsePayload = await response.json() as {
     ok?: unknown;
     standbyInventory?: SmokeStandbyInventory | null;
@@ -470,17 +460,34 @@ async function readRunnerContainerSmoke(input: {
       codexShell?: SmokeCodexShellResult | null;
       directR2PresignedPut?: SmokeDirectR2PresignedPutResult | null;
       liveModelTurn?: SmokeLiveModelTurnResult | null;
+      admissionDigest?: string;
+      webModelTurns?: SmokeLiveModelTurnResult[];
+      liveModelTurnFailure?: unknown;
       ok?: unknown;
       runnerBundle?: SmokeRunnerBundleManifest | null;
       service?: unknown;
     };
   };
 
+  const liveModelTurnFailure = responsePayload.runnerContainer?.liveModelTurnFailure;
+  if (typeof liveModelTurnFailure === "string") {
+    // An old container's failed turn says nothing about this release, so rollout
+    // skew is retried first. A failed turn on the expected bundle is final.
+    assertSmokeRunnerBundleManifest(
+      responsePayload.runnerContainer?.runnerBundle ?? null,
+      input.expectedManifest,
+    );
+    throw new Error(
+      `runner container live model turn smoke failed: ${
+        redactSmokeFailureBody(liveModelTurnFailure).slice(0, 512)
+      }`,
+    );
+  }
+
   if (responsePayload.ok !== true || responsePayload.runnerContainer?.ok !== true) {
-    const message = "runner container smoke did not return ok=true.";
-    throw input.expectLiveModelTurnModel === null
-      ? new RunnerContainerSmokeRetryableError(message)
-      : new Error(message);
+    throw new RunnerContainerSmokeRetryableError(
+      "runner container smoke did not return ok=true.",
+    );
   }
 
   if (responsePayload.runnerContainer.service !== "cloudflare-hosted-runner-node") {
@@ -491,10 +498,8 @@ async function readRunnerContainerSmoke(input: {
   // A pre-rollout container can implement an older smoke response schema. Check
   // provenance before asserting current schema fields so that expected rollout
   // skew remains retryable instead of failing the deployment immediately.
-  assertSmokeRunnerBundleManifest(runnerBundle, input.expectedManifest, {
-    retryable: input.retryableManifestMismatch,
-  });
-  if (input.expectLiveModelTurnModel === null && new URL(input.url).pathname !== "/internal/deploy/artifact-smoke") {
+  assertSmokeRunnerBundleManifest(runnerBundle, input.expectedManifest);
+  if (new URL(input.url).pathname !== "/internal/deploy/artifact-smoke") {
     assertSmokeStandbyInventory(responsePayload.standbyInventory, input.source);
   }
   assertSmokeCodexShellResult(responsePayload.runnerContainer.codexShell);
@@ -502,10 +507,7 @@ async function readRunnerContainerSmoke(input: {
     assertSmokeDirectR2PresignedPutResult(responsePayload.runnerContainer.directR2PresignedPut);
   }
   if (input.expectLiveModelTurnModel !== null) {
-    assertSmokeLiveModelTurnResult(
-      responsePayload.runnerContainer.liveModelTurn,
-      input.expectLiveModelTurnModel,
-    );
+    assertSmokeModelReceipts(url, responsePayload.runnerContainer, input.expectLiveModelTurnModel, input);
   }
 
   return runnerBundle;
@@ -535,14 +537,26 @@ function redactSmokeFailureBody(value: string): string {
     );
 }
 
+function assertArtifactWorkerVersion(url: URL, response: Response): void {
+  // The banner and this POST can reach different edge versions during propagation.
+  const expected = url.searchParams.get("workerVersion");
+  if (expected && response.headers.get("x-murph-artifact-worker-version") !== expected) {
+    throw new RunnerContainerSmokeRetryableError("Candidate artifact smoke did not run the requested Worker version.");
+  }
+}
+
 function buildRunnerContainerSmokeUrl(input: {
   directR2PresignedPut: boolean;
   liveModelTurn: boolean;
+  previousDigest?: string | null;
+  workerVersion: string | null;
   phase?: "artifact" | "serving";
   smokeBaseUrl: string;
 }): string {
   const url = new URL(input.phase === "artifact"
     ? "/internal/deploy/artifact-smoke" : "/internal/deploy/container-smoke", input.smokeBaseUrl);
+  if (input.phase === "artifact" && input.workerVersion) url.searchParams.set("workerVersion", input.workerVersion);
+  if (input.phase === "artifact" && input.previousDigest !== undefined) url.searchParams.set("admission", input.previousDigest ?? "measure");
   if (input.directR2PresignedPut) {
     url.searchParams.set("directR2PresignedPut", "1");
   }
@@ -612,6 +626,31 @@ function assertSmokeDirectR2PresignedPutResult(
   }
 }
 
+function assertSmokeModelReceipts(
+  url: URL,
+  container: { liveModelTurn?: SmokeLiveModelTurnResult | null; webModelTurns?: SmokeLiveModelTurnResult[]; admissionDigest?: string },
+  expectedModel: string,
+  evidence: { log: (message: string) => void; onModelAdmission?: (digest: string) => void },
+): void {
+  if (url.pathname !== "/internal/deploy/artifact-smoke") {
+    assertSmokeLiveModelTurnResult(container.liveModelTurn, expectedModel);
+    return;
+  }
+  const digest = container.admissionDigest;
+  const measured = typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest) ? digest : null;
+  const probes = deployAdmissionProbes(measured !== null && measured === url.searchParams.get("admission"));
+  const turns = container.webModelTurns;
+  if (!Array.isArray(turns) || turns.length !== probes.length) {
+    throw new Error("Candidate runner did not prove all hosted web model admissions.");
+  }
+  probes.forEach(({ model, serviceTier }, index) => {
+    assertSmokeLiveModelTurnResult(turns[index], model);
+    if (turns[index]?.serviceTier !== serviceTier) throw new Error(`Candidate runner did not prove ${model} on ${serviceTier}.`);
+  });
+  evidence.log(`Live candidate model admission passed: ${probes.map(p => p.model + "/" + p.serviceTier).join(", ")}.`);
+  if (measured) evidence.onModelAdmission?.(measured);
+}
+
 function assertSmokeLiveModelTurnResult(
   value: SmokeLiveModelTurnResult | null | undefined,
   expectedModel: string,
@@ -662,13 +701,9 @@ async function readExpectedRunnerBundleManifest(source: EnvSource): Promise<Smok
 function assertSmokeRunnerBundleManifest(
   actual: SmokeRunnerBundleManifest | null,
   expected: SmokeRunnerBundleManifest,
-  options: {
-    retryable?: boolean;
-  } = {},
 ): void {
-  const retryable = options.retryable !== false;
   const createManifestError = (message: string): Error =>
-    retryable ? new RunnerContainerSmokeRetryableError(message) : new Error(message);
+    new RunnerContainerSmokeRetryableError(message);
 
   if (!actual) {
     throw createManifestError(

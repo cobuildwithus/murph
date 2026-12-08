@@ -67,9 +67,8 @@ export async function readAssistantCronStore(
 ): Promise<AssistantCronStore> {
   await ensureAssistantCronState(paths)
 
-  let raw: string | null = null
   try {
-    raw = await readFile(paths.cronJobsPath, 'utf8')
+    const raw = await readFile(paths.cronJobsPath, 'utf8')
     return normalizeAssistantCronStore(
       assistantCronStoreSchema.parse(JSON.parse(raw)),
     )
@@ -78,14 +77,8 @@ export async function readAssistantCronStore(
       return createEmptyAssistantCronStore()
     }
 
-    await quarantineAssistantStateFile({
-      artifactKind: 'cron-store',
-      error,
-      ...(raw === null ? {} : { expectedContent: raw }),
-      filePath: paths.cronJobsPath,
-      paths,
-    }).catch(() => undefined)
-    return createEmptyAssistantCronStore()
+    // A failed read is not proof that queued occurrences are absent.
+    throw error
   }
 }
 
@@ -99,8 +92,10 @@ export async function writeAssistantCronStore(
 export async function readAssistantCronRuns(
   paths: AssistantStatePaths,
   jobId: string,
+  options: { quarantineCorrupt?: boolean } = {},
 ): Promise<AssistantCronRunRecord[]> {
   const runsPath = resolveAssistantCronRunsPath(paths, jobId)
+  const quarantineCorrupt = options.quarantineCorrupt ?? true
   let raw: string | null = null
 
   try {
@@ -109,16 +104,18 @@ export async function readAssistantCronRuns(
       assistantCronRunRecordSchema.parse(value),
     )
     if (parsed.malformedLineCount > 0) {
-      await quarantineAssistantStateFile({
-        artifactKind: 'cron-run',
-        error: new VaultCliError(
-          'ASSISTANT_CRON_RUN_CORRUPTED',
-          `Assistant cron run journal contains ${parsed.malformedLineCount} malformed committed line(s).`,
-        ),
-        expectedContent: raw,
-        filePath: runsPath,
-        paths,
-      }).catch(() => undefined)
+      if (quarantineCorrupt) {
+        await quarantineAssistantStateFile({
+          artifactKind: 'cron-run',
+          error: new VaultCliError(
+            'ASSISTANT_CRON_RUN_CORRUPTED',
+            `Assistant cron run journal contains ${parsed.malformedLineCount} malformed committed line(s).`,
+          ),
+          expectedContent: raw,
+          filePath: runsPath,
+          paths,
+        }).catch(() => undefined)
+      }
       return []
     }
 
@@ -130,15 +127,23 @@ export async function readAssistantCronRuns(
       return []
     }
 
-    await quarantineAssistantStateFile({
-      artifactKind: 'cron-run',
-      error,
-      ...(raw === null ? {} : { expectedContent: raw }),
-      filePath: runsPath,
-      paths,
-    }).catch(() => undefined)
+    if (quarantineCorrupt) {
+      await quarantineAssistantStateFile({
+        artifactKind: 'cron-run',
+        error,
+        ...(raw === null ? {} : { expectedContent: raw }),
+        filePath: runsPath,
+        paths,
+      }).catch(() => undefined)
+    }
     return []
   }
+}
+
+// Status is a compatibility projection of outcome/reason, never a second journal fact.
+function serializeAssistantCronRun(run: AssistantCronRunRecord): string {
+  const { status: _derivedStatus, ...record } = run
+  return JSON.stringify(record)
 }
 
 export async function appendAssistantCronRun(
@@ -147,7 +152,7 @@ export async function appendAssistantCronRun(
 ): Promise<void> {
   const runsPath = resolveAssistantCronRunsPath(paths, run.jobId)
   await ensureAssistantStateDirectory(paths.cronRunsDirectory)
-  await appendTextFile(runsPath, `${JSON.stringify(run)}\n`)
+  await appendTextFile(runsPath, `${serializeAssistantCronRun(run)}\n`)
 }
 
 export async function finalizeAssistantCronPendingRunDelivery(input: {
@@ -169,15 +174,15 @@ export async function finalizeAssistantCronPendingRunDelivery(input: {
 
   runs[pendingIndex] = assistantCronRunRecordSchema.parse({
     ...pending,
+    status: undefined,
     error: input.error,
     finishedAt: input.terminalAt,
     outcome: input.outcome,
     reason: input.reason,
-    status: input.outcome === 'delivered' ? 'succeeded' : 'failed',
   })
   await writeTextFileAtomic(
     resolveAssistantCronRunsPath(input.paths, input.jobId),
-    `${runs.map((run) => JSON.stringify(run)).join('\n')}\n`,
+    `${runs.map(serializeAssistantCronRun).join('\n')}\n`,
   )
   return true
 }
@@ -252,7 +257,7 @@ export async function pruneAssistantCronRunHistory(input: {
 
     await writeTextFileAtomic(
       runsPath,
-      `${retained.map((retainedRun) => JSON.stringify(retainedRun)).join('\n')}\n`,
+      `${retained.map(serializeAssistantCronRun).join('\n')}\n`,
     )
   }
 

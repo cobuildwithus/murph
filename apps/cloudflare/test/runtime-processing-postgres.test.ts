@@ -1,13 +1,15 @@
+import { RequestInputError } from "@murphai/hosted-execution/request-input";
+import { classifyPublicRouteError } from "../src/worker/errors.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildRuntimeProcessingSummaryEntry, type RuntimeProcessingDiagnostics } from "../src/user-runner/diagnostics.ts";
 import type { HostedRuntimeEnsureProcessingResponse } from "@murphai/hosted-execution/orchestration-control";
-import type { HostedRuntimeOwnerResponse, HostedRuntimeOwnerSnapshot } from "@murphai/hosted-execution/runtime-owner";
+import { HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS, type HostedRuntimeOwnerResponse, type HostedRuntimeOwnerSnapshot } from "@murphai/hosted-execution/runtime-owner";
 import { ensurePostgresRuntimeProcessing, HOSTED_RUNTIME_ADMISSION_BLOCKED_RETRY_MS } from "../src/runtime-processing.ts";
 import { commandHostedRuntimeOwner } from "../src/runtime-owner-client.ts";
 import { recordHostedRuntimeOwnerCompletion } from "../src/runtime-owner-completion.ts";
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures.ts";
 import { MemoryEncryptedR2Bucket } from "./test-helpers.ts";
-import type { HostedExecutionContainerStubLike, HostedExecutionContainerInvokeRequest } from "../src/runner-container.ts";
+import type { HostedExecutionContainerStubLike, HostedExecutionContainerSupervisedInvocationRequest } from "../src/runner-container.ts";
 import type { RunnerWriteFenceToken } from "../src/runtime-invocation-token.ts";
 import type { HostedStandbySlotBinding } from "../src/standby-runner-contract.ts";
 import type { RunnerInvocationReceipt } from "../src/runner-invocation-receipt.ts";
@@ -15,7 +17,7 @@ import { RuntimeInvocationPreparation } from "../src/runtime-invocation-preparat
 import type { WorkerActiveRuntimeUserFenceResult } from "../src/worker-contracts.ts";
 
 vi.mock("../src/runtime-owner-client.ts", () => ({ commandHostedRuntimeOwner: vi.fn() }));
-vi.mock("../src/runtime-owner-completion.ts", () => ({ recordHostedRuntimeOwnerCompletion: vi.fn(async () => true) }));
+vi.mock("../src/runtime-owner-completion.ts", () => ({ recordHostedRuntimeOwnerCompletion: vi.fn(async () => ({ completed: true })) }));
 vi.mock("../src/runtime-invocation-preparation.ts", () => ({
   RuntimeInvocationPreparation: class {
     constructor(private readonly input: ConstructorParameters<typeof RuntimeInvocationPreparation>[0]) {}
@@ -47,8 +49,8 @@ function harness() {
     readSupervisedInvocation: vi.fn(async (): Promise<RunnerInvocationReceipt | null> => null),
     readActiveRuntimeUserFence: vi.fn(async (): Promise<WorkerActiveRuntimeUserFenceResult> => ({ active: false, reason: "no_active_runtime" })),
     ensureProcessing: vi.fn(async (): Promise<import("../src/runner-container.ts").RunnerContainerEnsureProcessingResult> => ({ kind: "accepted", action: "woken" })),
-    ensureReadyForProcessing: vi.fn(async (): Promise<import("../src/runner-container.ts").RunnerContainerEnsureReadyForProcessingResult> => ({ kind: "ready", preparesSupervisedLaunch: true })),
-    startSupervisedInvocation: vi.fn(async (_input: HostedExecutionContainerInvokeRequest) => ({ accepted: true as const })),
+    ensureReadyForProcessing: vi.fn(async (): Promise<import("../src/runner-container.ts").RunnerContainerEnsureReadyForProcessingResult> => ({ kind: "ready" })),
+    startSupervisedInvocation: vi.fn(async (_input: HostedExecutionContainerSupervisedInvocationRequest) => ({ accepted: true as const })),
     bindStandbySlot: vi.fn(async (input) => ({ ...input, bound: true as const })),
     prepareStandbySlot: vi.fn(),
     readStandbySlotBinding: vi.fn(async (): Promise<HostedStandbySlotBinding> => binding),
@@ -64,14 +66,45 @@ function harness() {
 }
 
 describe("Postgres runtime orchestration", () => {
+  it.each(["request", "canonical"] as const)("classifies a mismatched %s admission by its source", async sourceKind => {
+    const { source, container } = harness();
+    const admission = response(owner({ userId: "synthetic-other" }));
+    if (sourceKind === "canonical") vi.mocked(commandHostedRuntimeOwner).mockResolvedValueOnce(admission);
+    const error = await ensurePostgresRuntimeProcessing(source, {
+      ...request, ...(sourceKind === "request" ? { admission } : {}),
+    }).then(() => { throw new Error("Expected rejection."); }, error => error);
+    expect(error).toBeInstanceOf(sourceKind === "request" ? RequestInputError : TypeError);
+    expect(classifyPublicRouteError(error)).toEqual(sourceKind === "request"
+      ? { status: 400, error: "Invalid request." }
+      : { status: 500, error: "Internal error." });
+    expect(commandHostedRuntimeOwner).toHaveBeenCalledTimes(sourceKind === "request" ? 0 : 1);
+    expect(container.ensureProcessing).not.toHaveBeenCalled();
+    expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
+  });
+
+  it("wakes a retained small target without selecting the primary namespace", async () => {
+    const h = harness();
+    const retainedTarget = `runner-small--v-release_1--${"1".repeat(32)}`;
+    const primaryGet = vi.fn(() => { throw new Error("Wrong namespace"); });
+    const smallGet = vi.fn(() => h.container);
+    vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(owner({ runnerContainerName: retainedTarget })));
+    await expect(ensurePostgresRuntimeProcessing({ ...h.source,
+      RUNNER_CONTAINER: { getByName: primaryGet }, SMALL_RUNNER_CONTAINER: { getByName: smallGet },
+    }, request)).resolves.toMatchObject({ kind: "runtime_processing_accepted", action: "woken" });
+    expect(smallGet).toHaveBeenCalledWith(retainedTarget, { locationHint: "enam" });
+    expect(primaryGet).not.toHaveBeenCalled();
+    expect(h.container.startSupervisedInvocation).not.toHaveBeenCalled();
+    expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
+  });
+
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   it.each([
-    "resolve_retained_target", "container_readiness", "prepare_invocation",
-    "start_invocation", "owner_prepare_launch", "owner_accepted",
+    "resolve_retained_target", "prepare_invocation",
+    "start_invocation", "owner_accepted",
   ] as const)("summarizes the observed %s rejection without changing the thrown object", async operation => {
     const { source, container } = harness();
     const starting = owner({ phase: "starting", workspaceVersion: null });
@@ -86,15 +119,11 @@ describe("Postgres runtime orchestration", () => {
       ? privateDetails : Object.assign(new Error(privateDetails.message), privateDetails));
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(starting, "updated"));
     if (operation === "resolve_retained_target") container.resolveRetainedStandbySlot.mockRejectedValueOnce(failure);
-    else if (operation === "container_readiness") container.ensureReadyForProcessing.mockRejectedValueOnce(failure);
     else if (operation === "prepare_invocation") {
       vi.spyOn(RuntimeInvocationPreparation.prototype, "prepareForFreshStart")
         .mockReturnValueOnce(async () => { throw failure; });
     } else if (operation === "start_invocation") container.startSupervisedInvocation.mockRejectedValueOnce(failure);
-    else {
-      if (operation === "owner_prepare_launch") container.ensureReadyForProcessing.mockResolvedValue({ kind: "ready" });
-      vi.mocked(commandHostedRuntimeOwner).mockRejectedValueOnce(failure);
-    }
+    else vi.mocked(commandHostedRuntimeOwner).mockRejectedValueOnce(failure);
 
     const enteredAt = Date.now();
     await expect(ensurePostgresRuntimeProcessing(source, {
@@ -144,6 +173,9 @@ describe("Postgres runtime orchestration", () => {
       runtimeProcessingLastObservedFailedOperation: failLaunch ? "start_invocation" : "claim_standby",
       runtimeProcessingOutcome: failLaunch ? "threw" : "runtime_processing_accepted",
     });
+    // Rejected steps still report their elapsed time.
+    expect(diagnostics.orchestration).toMatchObject({ runnerTargetPathKind: "fallback",
+      standbyClaimElapsedMs: expect.any(Number), invocationStartElapsedMs: expect.any(Number) });
   });
 
   it.each([
@@ -168,8 +200,10 @@ describe("Postgres runtime orchestration", () => {
     const secondFailure = Object.freeze(new Error("Synthetic second failure"));
     const enteredAt = Date.now();
     // Capture at command settlement, as the route's finally does.
+    // Background work: its readiness rejection still throws, so either sibling can settle first.
     const finished = ensurePostgresRuntimeProcessing(source, {
-      ...request, admission: response(owner({ phase: "starting" }), "claimed"),
+      ...request, processingMode: "system_mailbox",
+      admission: response(owner({ phase: "starting", processingMode: "system_mailbox" }), "claimed"),
     }, diagnostics).then(
       () => { throw new Error("Expected synthetic processing rejection."); },
       error => ({ error, entry: buildRuntimeProcessingSummaryEntry(diagnostics, undefined, enteredAt) }),
@@ -284,7 +318,7 @@ describe("Postgres runtime orchestration", () => {
     const successor = owner({ attemptId: "attempt-b", generation: "2", phase: status === "claimed" ? "starting" : "active" });
     container.readSupervisedInvocation.mockResolvedValue({ attemptId: "attempt-a", generation: "1", state: "completed" });
     // Another completion caller may already have released the old generation.
-    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValueOnce(false);
+    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValueOnce({ completed: false });
     vi.mocked(commandHostedRuntimeOwner)
       .mockResolvedValueOnce(response(completed))
       .mockImplementation(async ({ command }) => command.operation === "claim"
@@ -308,7 +342,7 @@ describe("Postgres runtime orchestration", () => {
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(starting, "updated"));
     container.ensureReadyForProcessing.mockImplementation(async () => {
       await new Promise(resolve => setTimeout(resolve, 12_000));
-      return { kind: "ready", preparesSupervisedLaunch: true };
+      return { kind: "ready" };
     });
     const result = ensurePostgresRuntimeProcessing({ ...source, HOSTED_EXECUTION_WEB_CONTROL_TIMEOUT_MS: "10000" }, { ...request, admission: response(starting, "claimed") });
     await vi.advanceTimersByTimeAsync(12_000);
@@ -383,7 +417,7 @@ describe("Postgres runtime orchestration", () => {
     expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
   });
 
-  it("replaces a retired retained target in the same foreground request after background completion", async () => {
+  it.each(["updated", "stale"] as const)("replaces a retired retained target in the same request after %s acknowledgment", async status => {
     const { source, container, binding } = harness();
     const completed = owner({ processingMode: "system_mailbox", phase: "retiring", completedAt: new Date().toISOString() });
     const retained = owner({ attemptId: "attempt-b", generation: "2", phase: "starting", workspaceVersion: null });
@@ -393,7 +427,6 @@ describe("Postgres runtime orchestration", () => {
     container.readSupervisedInvocation.mockResolvedValue({ attemptId: "attempt-a", generation: "1", state: "completed" });
     const retired = { ...binding, state: "retired" as const, claimId: null, userId: null };
     container.resolveRetainedStandbySlot.mockResolvedValue(retired);
-    container.readStandbySlotBinding.mockResolvedValue(retired);
     vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
       if (command.operation === "claim") {
         const current = claims.shift();
@@ -401,23 +434,57 @@ describe("Postgres runtime orchestration", () => {
         return response(current, current === completed ? "existing" : "claimed");
       }
       if (command.operation === "select_target") return response({ ...fresh, runnerContainerName: command.runnerContainerName }, "updated");
+      if (command.operation === "target_retired") return response(null, status);
       return response(null, "updated");
     });
-    expect(await ensurePostgresRuntimeProcessing(source, request)).toMatchObject({
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    expect(await ensurePostgresRuntimeProcessing(source, request, diagnostics)).toMatchObject({
       kind: "runtime_processing_accepted", runtimeAttemptId: "attempt-c", action: "started",
     });
-    expect(container.retireStandbySlot).toHaveBeenCalledOnce();
-    expect(container.readStandbySlotBinding).toHaveBeenCalledOnce();
+    // The slot asserted this exact retirement under its lock; no second stop or readback.
+    expect(container.retireStandbySlot).not.toHaveBeenCalled();
+    expect(container.readStandbySlotBinding).not.toHaveBeenCalled();
     expect(container.startSupervisedInvocation).toHaveBeenCalledOnce();
     const operations = vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation);
-    expect(operations).toEqual(["claim", "claim", "retire", "release", "claim", "select_target", "accepted"]);
+    expect(operations).toEqual(["claim", "claim", "target_retired", "claim", "select_target", "accepted"]);
+    expect(commandHostedRuntimeOwner).toHaveBeenCalledWith(expect.objectContaining({
+      command: { operation: "target_retired", runnerContainerName: target },
+    }));
+    // The first target decision names the path; the successor shows in select/bind.
+    expect(diagnostics.orchestration).toEqual({
+      runtimeOwnerClaimElapsedMs: expect.any(Number), runnerTargetPathKind: "retained_retired",
+      runnerTargetReconcileElapsedMs: expect.any(Number), runnerTargetRetireElapsedMs: expect.any(Number),
+      runnerTargetSelectElapsedMs: expect.any(Number), runnerTargetBindElapsedMs: expect.any(Number),
+      containerReadinessElapsedMs: expect.any(Number), invocationStartElapsedMs: expect.any(Number),
+    });
+  });
+
+  it("retries a lost target-retired response through fresh admission without stopping the successor", async () => {
+    const { source, container, binding } = harness();
+    const retained = owner({ phase: "starting", workspaceVersion: null });
+    const successor = owner({ attemptId: "attempt-b", generation: "2",
+      runnerContainerName: `runner--v-release_1--${"2".repeat(32)}` });
+    container.resolveRetainedStandbySlot.mockResolvedValue({ ...binding, state: "retired", claimId: null, userId: null });
+    vi.mocked(commandHostedRuntimeOwner).mockRejectedValueOnce(new DOMException("Response lost", "TimeoutError"))
+      .mockImplementation(async ({ command }) => response(command.operation === "claim" ? successor : null,
+        command.operation === "claim" ? "existing" : "stale"));
+    const input = { ...request, admission: response(retained, "claimed") };
+    expect(await ensurePostgresRuntimeProcessing(source, input)).toMatchObject({ kind: "retry_later" });
+    expect(container.ensureProcessing).not.toHaveBeenCalled();
+    expect(await ensurePostgresRuntimeProcessing(source, input)).toMatchObject({
+      kind: "runtime_processing_accepted", runtimeAttemptId: "attempt-b", action: "woken",
+    });
+    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation))
+      .toEqual(["target_retired", "target_retired", "claim"]);
+    expect(container.retireStandbySlot).not.toHaveBeenCalled();
+    expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
   });
 
   it.each(["unchanged", "blocked", "foreign"] as const)("revalidates %s canonical admission after completed-owner recovery", async state => {
     const { source, container } = harness();
     const completed = owner({ processingMode: "system_mailbox", phase: "retiring", completedAt: new Date().toISOString() });
     container.readSupervisedInvocation.mockResolvedValue({ attemptId: "attempt-a", generation: "1", state: "completed" });
-    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValueOnce(false);
+    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValueOnce({ completed: false });
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValueOnce(response(completed))
       .mockResolvedValue(state === "blocked" ? response(null, "blocked")
         : response(state === "foreign" ? { ...completed, userId: "other-member", generation: "2" } : completed));
@@ -446,19 +513,19 @@ describe("Postgres runtime orchestration", () => {
     expect(container.retireStandbySlot).not.toHaveBeenCalled();
   });
 
-  it("keeps a retained target pinned when native retirement is not confirmed", async () => {
+  it("keeps a retiring target pinned when native retirement is not confirmed", async () => {
     const { source, container, binding } = harness();
-    const starting = owner({ phase: "starting", workspaceVersion: null });
-    container.resolveRetainedStandbySlot.mockResolvedValue({ ...binding, state: "retired", userId: null, claimId: null });
-    // The independent exact-stop read does not confirm retirement.
+    const retiring = owner({ phase: "retiring", workspaceVersion: null });
+    // The exact-stop readback does not confirm retirement.
     container.readStandbySlotBinding.mockResolvedValue({ ...binding, state: "retiring" });
-    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) =>
-      response(starting, command.operation === "claim" ? "claimed" : "updated"));
-    expect(await ensurePostgresRuntimeProcessing(source, request)).toMatchObject({ kind: "retry_later" });
+    vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(retiring, "updated"));
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    expect(await ensurePostgresRuntimeProcessing(source, { ...request, admission: response(retiring) }, diagnostics))
+      .toMatchObject({ kind: "retry_later" });
+    expect(diagnostics.details.runtimeProcessingRetryReason).toBe("retirement_pending");
+    expect(container.retireStandbySlot).toHaveBeenCalledOnce();
     expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
-    expect(container.bindStandbySlot).not.toHaveBeenCalled();
-    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation))
-      .toEqual(["claim", "retire", "claim"]);
+    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation)).toEqual(["retire"]);
   });
 
   it("bounds a completion acknowledgment wait without launching a successor", async () => {
@@ -466,7 +533,7 @@ describe("Postgres runtime orchestration", () => {
     const { source, container } = harness();
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(owner({ phase: "retiring", completedAt: new Date().toISOString() })));
     container.readSupervisedInvocation.mockResolvedValue({ attemptId: "attempt-a", generation: "1", state: "completed" });
-    let complete!: (value: boolean) => void;
+    let complete!: (value: { completed: true }) => void;
     vi.mocked(recordHostedRuntimeOwnerCompletion).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
     const result = ensurePostgresRuntimeProcessing(source, { ...request, commandTimeoutMs: 2_000 }, diagnostics);
@@ -474,7 +541,7 @@ describe("Postgres runtime orchestration", () => {
     expect(await result).toMatchObject({ kind: "retry_later" });
     expect(diagnostics.details.runtimeProcessingRetryReason).toBe("command_budget_exhausted");
     expect(diagnostics.details.runtimeProcessingLastObservedFailedOperation).toBe("complete_invocation");
-    complete(true);
+    complete({ completed: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(commandHostedRuntimeOwner).toHaveBeenCalledOnce();
     expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
@@ -513,9 +580,8 @@ describe("Postgres runtime orchestration", () => {
     }));
   });
 
-  it.each([true, false])("retains an ambiguously accepted launch after execution timeout (launch preparation: %s)", async (supported) => {
+  it("retains an ambiguously accepted launch after execution timeout", async () => {
     const { source, container } = harness();
-    container.ensureReadyForProcessing.mockResolvedValue({ kind: "ready", ...(supported ? { preparesSupervisedLaunch: true } : {}) });
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValueOnce(response(owner({ phase: "starting" }), "claimed"))
       .mockResolvedValue(response(owner({ phase: "starting" }), "updated"));
     container.startSupervisedInvocation.mockRejectedValue(new DOMException("Synthetic timeout", "TimeoutError"));
@@ -526,7 +592,7 @@ describe("Postgres runtime orchestration", () => {
     expect(container.startSupervisedInvocation).toHaveBeenCalledOnce();
     expect(container.retireStandbySlot).not.toHaveBeenCalled();
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation))
-      .toEqual(supported ? ["claim"] : ["claim", "prepare_launch"]);
+      .toEqual(["claim"]);
     // The next command observes that exact live owner rather than launching again.
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(owner()));
     const wakeDiagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
@@ -548,18 +614,100 @@ describe("Postgres runtime orchestration", () => {
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation)).toEqual(["claim"]);
   });
 
-  it.each([true, false])("starts with container launch preparation capability %s", async (supported) => {
+  it("retires a foreground start whose readiness rejects before launch and starts its successor in the same command", async () => {
+    const { source, container, binding } = harness();
+    container.ensureReadyForProcessing.mockRejectedValueOnce(new Error("Synthetic readiness failure"));
+    container.readStandbySlotBinding.mockResolvedValueOnce({ ...binding, state: "retired", claimId: null, userId: null });
+    // Release clears the assignment, so the successor carries a new allocation and no target.
+    const successorAllocationId = "standby-claim-22222222-2222-4222-8222-222222222222";
+    const successor = owner({ attemptId: "attempt-b", generation: "2", phase: "starting", workspaceVersion: null,
+      allocationId: successorAllocationId, runnerContainerName: null });
+    let claims = 0;
+    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+      if (command.operation === "claim") return response((claims += 1) === 1 ? owner({ phase: "starting", workspaceVersion: null }) : successor, "claimed");
+      return response(command.operation === "select_target" ? { ...successor, runnerContainerName: command.runnerContainerName } : null, "updated");
+    });
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    const enteredAt = Date.now();
+    const result = await ensurePostgresRuntimeProcessing(source, request, diagnostics);
+    expect(result).toMatchObject({ kind: "runtime_processing_accepted", action: "started", runtimeAttemptId: "attempt-b" });
+    // The failed attempt launched nothing; only its exact target is stopped.
+    expect(container.retireStandbySlot).toHaveBeenCalledExactlyOnceWith({ claimId: allocationId, target: { slotName: target, userId: request.userId } });
+    expect(container.startSupervisedInvocation).toHaveBeenCalledTimes(1);
+    const successorTarget = `runner--v-release_1--${successorAllocationId.slice("standby-claim-".length).replaceAll("-", "")}`;
+    expect(successorTarget).not.toBe(target);
+    expect(container.bindStandbySlot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ claimId: successorAllocationId, slotName: successorTarget }));
+    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command))
+      .toMatchObject([{ operation: "claim" }, { operation: "retire", attemptId: "attempt-a", generation: "1", completed: false },
+        { operation: "release", attemptId: "attempt-a", generation: "1", runnerContainerName: target },
+        { operation: "claim" }, { operation: "select_target", attemptId: "attempt-b", runnerContainerName: successorTarget },
+        { operation: "accepted", attemptId: "attempt-b", generation: "2" }]);
+    expect(buildRuntimeProcessingSummaryEntry(diagnostics, result, enteredAt)).toMatchObject({ level: "info", redactedJson: {
+      runtimeProcessingOutcome: "runtime_processing_accepted", runtimeProcessingLastObservedFailedOperation: "container_readiness" } });
+  });
+
+  it("keeps a failed foreground start pinned when its target stop is not proven", async () => {
     const { source, container } = harness();
-    container.ensureReadyForProcessing.mockResolvedValue({ kind: "ready", ...(supported ? { preparesSupervisedLaunch: true } : {}) });
+    container.ensureReadyForProcessing.mockRejectedValueOnce(new Error("Synthetic readiness failure"));
+    vi.mocked(commandHostedRuntimeOwner)
+      .mockResolvedValueOnce(response(owner({ phase: "starting", workspaceVersion: null }), "claimed"))
+      .mockResolvedValue(response(null, "updated"));
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    // The harness slot still reads as bound after the retirement request.
+    await expect(ensurePostgresRuntimeProcessing(source, request, diagnostics)).resolves.toMatchObject({ kind: "retry_later" });
+    expect(diagnostics.details.runtimeProcessingRetryReason).toBe("retirement_pending");
+    expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
+    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation)).toEqual(["claim", "retire"]);
+  });
+
+  it.each([
+    ["a background start, which foreground priority may have rejected", "system_mailbox", "claimed_here", new Error("Synthetic readiness failure")],
+    ["a supplied claim, which another command may have launched", "default", "supplied", new Error("Synthetic readiness failure")],
+    ["a readiness deadline, which leaves the start in flight", "default", "claimed_here", Object.assign(new Error("Synthetic readiness deadline"), { name: "TimeoutError" })],
+  ] as const)("leaves %s to the startup deadline", async (_label, processingMode, admission, failure) => {
+    const { source, container } = harness();
+    container.ensureReadyForProcessing.mockRejectedValueOnce(failure);
+    const claimed = response(owner({ phase: "starting", processingMode, workspaceVersion: null }), "claimed");
+    vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(claimed);
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    const enteredAt = Date.now();
+    const settled = await ensurePostgresRuntimeProcessing(source, {
+      ...request, processingMode, ...(admission === "supplied" ? { admission: claimed } : {}),
+    }, diagnostics).then(result => ({ result }), (error: unknown) => ({ error }));
+    if (failure.name === "TimeoutError") {
+      expect(settled).toMatchObject({ result: { kind: "retry_later" } });
+      expect(diagnostics.details.runtimeProcessingRetryReason).toBe("container_rpc_timeout");
+    } else {
+      // The thrown object and its redacted summary are unchanged.
+      expect(settled).toEqual({ error: failure });
+      expect(buildRuntimeProcessingSummaryEntry(diagnostics, undefined, enteredAt).redactedJson).toEqual({
+        runtimeProcessingActiveMode: processingMode, runtimeProcessingLastObservedFailedOperation: "container_readiness",
+        runtimeProcessingStage: "fresh_start", runtimeProcessingOutcome: "threw", runtimeProcessingElapsedMs: expect.any(Number) });
+    }
+    expect(container.retireStandbySlot).not.toHaveBeenCalled();
+    expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
+    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation))
+      .toEqual(admission === "supplied" ? [] : ["claim"]);
+  });
+
+  it("always lets the slot prepare launch, whatever readiness advertises", async () => {
+    const { source, container } = harness();
+    container.ensureReadyForProcessing.mockResolvedValue({ kind: "ready" });
     vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) =>
       response(owner({ phase: "starting" }), command.operation === "claim" ? "claimed" : "updated"));
     const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
     expect(await ensurePostgresRuntimeProcessing(source, request, diagnostics)).toMatchObject({ action: "started" });
     expect(diagnostics.details).not.toHaveProperty("runtimeProcessingLastObservedFailedOperation");
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation))
-      .toEqual(supported ? ["claim", "accepted"] : ["claim", "prepare_launch", "accepted"]);
-    const payload = container.startSupervisedInvocation.mock.calls[0]?.[0];
-    expect(Boolean(payload?.launch)).toBe(supported);
+      .toEqual(["claim", "accepted"]);
+    expect(container.startSupervisedInvocation).toHaveBeenCalledWith(expect.objectContaining({
+      launch: expect.objectContaining({ providerEgressTokenHash: null }),
+    }));
+    expect(diagnostics.orchestration).toEqual({
+      runtimeOwnerClaimElapsedMs: expect.any(Number), runnerTargetPathKind: "retained_warm",
+      runnerTargetReconcileElapsedMs: expect.any(Number), containerReadinessElapsedMs: expect.any(Number),
+      invocationStartElapsedMs: expect.any(Number),
+    });
   });
 
   it.each([
@@ -573,6 +721,27 @@ describe("Postgres runtime orchestration", () => {
     await expect(ensurePostgresRuntimeProcessing(source, request, diagnostics)).resolves.toMatchObject({ kind: "retry_later" });
     expect(diagnostics.details.runtimeProcessingRetryReason).toBe(reason);
     if (scenario === "uncertain-wake") expect(diagnostics).toMatchObject({ attemptId: "attempt-a", leaseGeneration: "1", stage: "active_wake" });
+  });
+
+  it.each([
+    ["2026-01-01T00:01:05.000Z", 60_000],
+    [undefined, HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS],
+    ["unreadable", HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS],
+  ] as const)("defers an exhausted start budget (%s)", async (retryAt, delayMs) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:05Z"));
+    const { source, container } = harness();
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    vi.mocked(commandHostedRuntimeOwner).mockResolvedValue({
+      ...response(null, "blocked"), blockedReason: "start_budget", retryAt,
+    });
+    await expect(ensurePostgresRuntimeProcessing(source, request, diagnostics)).resolves.toEqual({
+      kind: "retry_later", retryAt: new Date(Date.now() + delayMs).toISOString(),
+    });
+    expect(diagnostics.details.runtimeProcessingRetryReason).toBe("start_budget_exhausted");
+    expect(commandHostedRuntimeOwner).toHaveBeenCalledOnce();
+    expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
+    expect(container.bindStandbySlot).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -728,7 +897,7 @@ describe("Postgres runtime orchestration", () => {
       .toMatchObject({ kind: "retry_later" });
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command)).toEqual([
       { operation: "retire", attemptId: "attempt-a", generation: "1", completed: false },
-      { operation: "claim", processingMode: "default" },
+      { operation: "claim", processingMode: "default", includeWorkspace: true, includeRuntimeCryptoContext: true },
     ]);
     expect(container.retireStandbySlot).not.toHaveBeenCalled();
     expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
@@ -747,7 +916,7 @@ describe("Postgres runtime orchestration", () => {
       .toMatchObject({ kind: "runtime_processing_accepted", action: "woken", runtimeAttemptId: "attempt-b" });
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([value]) => value.command)).toEqual([
       { operation: "retire", attemptId: "attempt-a", generation: "1", completed: false },
-      { operation: "claim", processingMode: "default" },
+      { operation: "claim", processingMode: "default", includeWorkspace: true, includeRuntimeCryptoContext: true },
     ]);
     expect(container.ensureProcessing).toHaveBeenNthCalledWith(1, expect.objectContaining({
       activeRuntime: expect.objectContaining({ attemptId: "attempt-a", leaseGeneration: "1" }),
@@ -777,7 +946,7 @@ describe("Postgres runtime orchestration", () => {
     container.ensureProcessing.mockResolvedValue({ kind: "start-required", reason: "no-active-child" });
     container.readSupervisedInvocation.mockResolvedValue({ attemptId: "attempt-a", generation: "1", state: "completed" });
     vi.mocked(commandHostedRuntimeOwner).mockResolvedValue(response(owner()));
-    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValueOnce(false);
+    vi.mocked(recordHostedRuntimeOwnerCompletion).mockResolvedValueOnce({ completed: false });
     expect(await ensurePostgresRuntimeProcessing(source, request)).toMatchObject({ kind: "retry_later" });
     expect(commandHostedRuntimeOwner).toHaveBeenCalledTimes(2);
     expect(recordHostedRuntimeOwnerCompletion).toHaveBeenCalledOnce();
@@ -961,6 +1130,20 @@ describe("completed demand recovery deadline", () => {
     expect(h.container.ensureProcessing).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { age: 1_000, phase: "retiring", delayMs: 500 },
+    { age: 4_999, phase: "retiring", delayMs: 500 },
+    { age: 5_000, phase: "retiring", delayMs: 3_000 },
+    { age: 1_000, phase: "active", delayMs: 3_000 },
+  ] as const)("rechecks an unsettled completion after $delayMs ms at age $age ($phase)", async ({ age, phase, delayMs }) => {
+    const h = await completedHarness({ age, phase });
+    const diagnostics: RuntimeProcessingDiagnostics = { stage: "admission", details: {} };
+    expect(await ensurePostgresRuntimeProcessing(h.source, request, diagnostics))
+      .toEqual({ kind: "retry_later", retryAt: new Date(Date.now() + delayMs).toISOString() });
+    expect(diagnostics.details.runtimeProcessingRetryReason).toBe("completion_unconfirmed");
+    expect(h.container.retireStandbySlot).not.toHaveBeenCalled();
+  });
+
   it.each(["active", "unknown", "mismatch"] as const)("retires warm completion past the deadline with %s liveness before fresh admission", async fence => {
     const h = await completedHarness({ age: 40_000, fence });
     expect(await ensurePostgresRuntimeProcessing(h.source, request)).toMatchObject({ kind: "runtime_processing_accepted", runtimeAttemptId: "attempt-b" });
@@ -999,5 +1182,227 @@ describe("completed demand recovery deadline", () => {
     expect(h.commands.filter(c => c.operation === "complete")).toEqual([{ operation: "complete", attemptId: "attempt-a", generation: "1", settledRunnerContainerName: target, immediateRecheckRequested: false }]);
     expect(h.commands.some(c => c.operation === "retire" || c.operation === "release")).toBe(false);
     expect(h.container.retireStandbySlot).not.toHaveBeenCalled();
+  });
+
+  it("uses composite bindAndEnsureReadyForProcessing in one RPC for fresh slots", async () => {
+    const h = harness();
+    const freshSlot = `runner--v-release_1--${"1".repeat(32)}`;
+    const bindAndEnsureReadyForProcessing = vi.fn(async (input) => ({
+      binding: {
+        bound: true as const,
+        claimId: input.claimId,
+        region: input.region,
+        releaseId: input.releaseId,
+        slotName: input.slotName,
+        userId: input.userId,
+      },
+      readiness: { kind: "ready" as const },
+      stage: "ready" as const,
+    }));
+    const compositeContainer = {
+      ...h.container,
+      bindAndEnsureReadyForProcessing,
+    } satisfies HostedExecutionContainerStubLike;
+    const source = { ...h.source, RUNNER_CONTAINER: { getByName: () => compositeContainer } };
+    const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+    const startingSelected = owner({ phase: "starting", runnerContainerName: freshSlot, workspaceVersion: null });
+    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+      if (command.operation === "claim") return response(startingUnassigned, "claimed");
+      if (command.operation === "select_target") return response(startingSelected, "updated");
+      if (command.operation === "accepted") return response({ ...startingSelected, phase: "active" }, "updated");
+      throw new Error(`Unexpected command: ${command.operation}`);
+    });
+
+    await expect(ensurePostgresRuntimeProcessing(source, request)).resolves.toMatchObject({
+      kind: "runtime_processing_accepted",
+      action: "started",
+    });
+    expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
+    expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
+    expect(h.container.ensureReadyForProcessing).not.toHaveBeenCalled();
+    expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
+  });
+
+  it("retires in place on composite readiness_failed for an owned start and retries on unsettled cleanup", async () => {
+    for (const stage of ["readiness_failed", "readiness_cleanup_unsettled"] as const) {
+      vi.clearAllMocks();
+      const h = harness();
+      const freshSlot = `runner--v-release_1--${"1".repeat(32)}`;
+      const bindAndEnsureReadyForProcessing = vi.fn(async (input) => (
+        stage === "readiness_failed"
+          ? {
+              binding: {
+                bound: true as const,
+                claimId: input.claimId,
+                region: input.region,
+                releaseId: input.releaseId,
+                slotName: input.slotName,
+                userId: input.userId,
+              },
+              errorMessage: "synthetic container boot failure",
+              stage: "readiness_failed" as const,
+            }
+          : {
+              binding: {
+                bound: true as const,
+                claimId: input.claimId,
+                region: input.region,
+                releaseId: input.releaseId,
+                slotName: input.slotName,
+                userId: input.userId,
+              },
+              stage: "readiness_cleanup_unsettled" as const,
+            }
+      ));
+      const compositeContainer = {
+        ...h.container,
+        bindAndEnsureReadyForProcessing,
+        readStandbySlotBinding: vi.fn(async () => ({ ...h.binding, state: "retired" as const, userId: null, claimId: null })),
+      } satisfies HostedExecutionContainerStubLike;
+      const source = { ...h.source, RUNNER_CONTAINER: { getByName: () => compositeContainer } };
+      const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+      const startingSelected = owner({ phase: "starting", runnerContainerName: freshSlot, workspaceVersion: null });
+      const operations: string[] = [];
+      let claims = 0;
+      vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+        operations.push(command.operation);
+        if (command.operation === "claim") {
+          claims += 1;
+          return claims === 1
+            ? response(startingUnassigned, "claimed")
+            : response(owner({ phase: "active", runnerContainerName: freshSlot }), "existing");
+        }
+        if (command.operation === "select_target") return response(startingSelected, "updated");
+        if (command.operation === "retire") return response({ ...startingSelected, phase: "retiring" }, "updated");
+        if (command.operation === "release") return response(null, "updated");
+        throw new Error(`Unexpected command: ${command.operation}`);
+      });
+
+      const result = await ensurePostgresRuntimeProcessing(source, request);
+      if (stage === "readiness_failed") {
+        expect(operations).toEqual(["claim", "select_target", "retire", "release", "claim"]);
+        expect(compositeContainer.retireStandbySlot).toHaveBeenCalledOnce();
+      } else {
+        expect(result).toMatchObject({ kind: "retry_later" });
+        expect(operations).toEqual(["claim", "select_target"]);
+        expect(compositeContainer.retireStandbySlot).not.toHaveBeenCalled();
+      }
+      expect(compositeContainer.startSupervisedInvocation).not.toHaveBeenCalled();
+    }
+  });
+
+  it("falls back to bindStandbySlot and ensureReadyForProcessing when composite RPC is missing during rollout", async () => {
+    const h = harness();
+    const freshSlot = `runner--v-release_1--${"1".repeat(32)}`;
+    const bindAndEnsureReadyForProcessing = vi.fn(async () => {
+      throw new Error("The Durable Object does not implement method bindAndEnsureReadyForProcessing.");
+    });
+    const mixedVersionContainer = {
+      ...h.container,
+      bindAndEnsureReadyForProcessing,
+    } satisfies HostedExecutionContainerStubLike;
+    const source = { ...h.source, RUNNER_CONTAINER: { getByName: () => mixedVersionContainer } };
+    const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+    const startingSelected = owner({ phase: "starting", runnerContainerName: freshSlot, workspaceVersion: null });
+    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+      if (command.operation === "claim") return response(startingUnassigned, "claimed");
+      if (command.operation === "select_target") return response(startingSelected, "updated");
+      if (command.operation === "accepted") return response({ ...startingSelected, phase: "active" }, "updated");
+      throw new Error(`Unexpected command: ${command.operation}`);
+    });
+
+    await expect(ensurePostgresRuntimeProcessing(source, request)).resolves.toMatchObject({
+      kind: "runtime_processing_accepted",
+      action: "started",
+    });
+    expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
+    expect(h.container.bindStandbySlot).toHaveBeenCalledOnce();
+    expect(h.container.ensureReadyForProcessing).toHaveBeenCalledOnce();
+    expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
+  });
+
+  it("starts a warm standby hit in one bindReadyAndStartSupervisedInvocation RPC and falls back cleanly on rollout skew", async () => {
+    for (const mode of ["one_rpc", "missing_method_fallback"] as const) {
+      vi.clearAllMocks();
+      const h = harness();
+      const standbySlot = `runner--v-release_1--${"2".repeat(32)}`;
+      const claimReadyStandby = vi.fn(async () => ({ outcome: "claimed" as const, slotName: standbySlot }));
+      const coordinatorGetByName = vi.fn(() => ({
+        claimReadyStandby,
+        ensureReadyStandby: vi.fn(async () => ({ accepted: true as const })),
+        reportStandbySlotStopped: vi.fn(async () => undefined),
+      }));
+      const bindReadyAndStartSupervisedInvocation = vi.fn(async (input) => {
+        if (mode === "missing_method_fallback") {
+          throw new Error("The Durable Object does not implement method bindReadyAndStartSupervisedInvocation.");
+        }
+        return {
+          accepted: true as const,
+          binding: {
+            bound: true as const,
+            claimId: input.claimId,
+            region: input.region,
+            releaseId: input.releaseId,
+            slotName: input.slotName,
+            userId: input.userId,
+          },
+          readiness: { action: "already_warm" as const, kind: "ready" as const, preparesSupervisedLaunch: true as const },
+          stage: "started" as const,
+        };
+      });
+      const bindAndEnsureReadyForProcessing = vi.fn(async (input) => ({
+        binding: {
+          bound: true as const,
+          claimId: input.claimId,
+          region: input.region,
+          releaseId: input.releaseId,
+          slotName: input.slotName,
+          userId: input.userId,
+        },
+        readiness: { action: "already_warm" as const, kind: "ready" as const, preparesSupervisedLaunch: true as const },
+        stage: "ready" as const,
+      }));
+      const standbyContainer = {
+        ...h.container,
+        bindAndEnsureReadyForProcessing,
+        bindReadyAndStartSupervisedInvocation,
+      } satisfies HostedExecutionContainerStubLike;
+      const source = {
+        ...h.source,
+        HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+        RUNNER_CONTAINER: { getByName: () => standbyContainer },
+        STANDBY_COORDINATOR: { getByName: coordinatorGetByName },
+      };
+      const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+      const startingSelected = owner({ phase: "starting", runnerContainerName: standbySlot, workspaceVersion: null });
+      vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+        if (command.operation === "claim") return response(startingUnassigned, "claimed");
+        if (command.operation === "select_target") return response(startingSelected, "updated");
+        if (command.operation === "accepted") return response({ ...startingSelected, phase: "active" }, "updated");
+        throw new Error(`Unexpected command: ${command.operation}`);
+      });
+
+      await expect(ensurePostgresRuntimeProcessing(source, {
+        ...request,
+        conversationWorkPending: true,
+      })).resolves.toMatchObject({
+        kind: "runtime_processing_accepted",
+        action: "started",
+      });
+      expect(coordinatorGetByName).toHaveBeenCalledWith(
+        "standby-coordinator--v-release_1--r-global",
+        { locationHint: "enam" },
+      );
+      expect(bindReadyAndStartSupervisedInvocation).toHaveBeenCalledOnce();
+      if (mode === "one_rpc") {
+        expect(bindAndEnsureReadyForProcessing).not.toHaveBeenCalled();
+        expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
+        expect(h.container.ensureReadyForProcessing).not.toHaveBeenCalled();
+        expect(h.container.startSupervisedInvocation).not.toHaveBeenCalled();
+      } else {
+        expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
+        expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
+      }
+    }
   });
 });

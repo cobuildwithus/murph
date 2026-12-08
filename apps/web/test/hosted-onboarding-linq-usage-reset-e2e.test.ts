@@ -89,10 +89,6 @@ const mocks = vi.hoisted(() => {
     lookupHostedMemberRoutingByPendingLinqParticipantContact: vi.fn(),
     projectHostedMemberRoutingState: vi.fn(),
     readHostedMailboxItemByDedupeKey: vi.fn(async () => null),
-    readHostedMailboxItemOwnerById: vi.fn(async (input: { mailboxItemId: string }) => ({
-      id: input.mailboxItemId,
-      userId: "member_usage_reset",
-    })),
     readHostedMemberHomeLinqRoute: vi.fn(),
     readHostedMemberRoutingRecord: vi.fn(),
     readHostedMemberRoutingState: vi.fn(),
@@ -204,7 +200,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", async () => {
         tx: input.tx,
       }),
     readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-    readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
   };
 });
 
@@ -230,6 +225,20 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-routing-store", async () => {
       mocks.lookupHostedMemberRoutingByPendingLinqParticipantContact,
     projectHostedMemberRoutingState: mocks.projectHostedMemberRoutingState,
     readHostedMemberHomeLinqRoute: mocks.readHostedMemberHomeLinqRoute,
+    // Direct admission reads the member row with its home and pending chat keys;
+    // serve the member row from the same mock as the pre-transaction read.
+    readHostedLinqDirectRoutingTx: async (input: Parameters<typeof actual.readHostedLinqDirectRoutingTx>[0]) => {
+      const home = await actual.lookupHostedMemberRoutingByHomeLinqChatId({
+        linqChatId: input.chatId, prisma: input.prisma, projection: "core",
+      });
+      return {
+        home: home ? { core: home.core, memberId: home.core.id } : null,
+        routingRecord: input.lockedMember
+          ? await mocks.readHostedMemberRoutingRecord({ memberId: input.lockedMember.memberId, prisma: input.prisma })
+          : null,
+        hasForeignPendingOwner: false,
+      };
+    },
     readHostedMemberRoutingRecord: mocks.readHostedMemberRoutingRecord,
     readHostedMemberRoutingState: mocks.readHostedMemberRoutingState,
     upsertHostedMemberHomeLinqBindingTx: mocks.upsertHostedMemberHomeLinqBindingTx,
@@ -354,6 +363,8 @@ type UsageLedgerRecord = {
 };
 
 type UsageResetPrismaFixture = {
+  hostedLinqGroupLeave: { findFirst: ReturnType<typeof vi.fn> };
+  hostedLinqHandleBlock: { findFirst: ReturnType<typeof vi.fn> };
   $executeRaw: MockedFunction;
   $queryRaw: MockedFunction;
   $transaction: MockedFunction;
@@ -436,9 +447,6 @@ describe("hosted Linq usage reset e2e", () => {
         phoneNumber: SENDER_PHONE,
         phoneNumberVerifiedAt: new Date("2026-01-01T00:00:00.000Z"),
 
-        signupPhoneCodeSendAttemptId: null,
-        signupPhoneCodeSendAttemptStartedAt: null,
-        signupPhoneCodeSentAt: null,
         signupPhoneNumber: null,
 
 
@@ -455,7 +463,7 @@ describe("hosted Linq usage reset e2e", () => {
     }) => {
       const envelope: HostedDomainRootKeyEnvelopeV1 = {
         authoritySignature: {
-          alg: "GCP-KMS-EC-P256-SHA256",
+          alg: "GCP-KMS-ML-DSA-65",
           keyVersionName: "test-authority-key",
           signature: "test-signature",
           signedAt: "2026-04-30T00:00:00.000Z",
@@ -713,6 +721,8 @@ function createUsageResetPrismaFixture(input: {
   periods.set(periodKey(initial.periodStart), initial);
 
   const prisma: UsageResetPrismaFixture = {
+    hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
+    hostedLinqHandleBlock: { findFirst: vi.fn().mockResolvedValue(null) },
     $executeRaw: vi.fn(async () => 0),
     $queryRaw: vi.fn(async (
       query: readonly string[] | { strings?: readonly string[] },

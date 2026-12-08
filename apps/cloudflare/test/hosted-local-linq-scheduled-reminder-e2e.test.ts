@@ -1,9 +1,9 @@
-import { createHmac } from "node:crypto";
 
 import {
   buildHostedExecutionMemberActivatedWake,
   buildHostedExecutionPendingEffectsReconcileRequestedWake,
 } from "@murphai/hosted-execution";
+import { resolveHostedFlexModel } from "@murphai/hosted-execution/assistant-model";
 import {
   MURPH_ASSISTANT_SIGNUP_WELCOME_MESSAGE,
 } from "@murphai/contracts";
@@ -25,6 +25,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildHostedLinqSignupWelcomeWake,
   buildLinqHomePhoneNumber,
@@ -716,8 +717,10 @@ async function resolveScheduledReminderCronProviderRequestTokenPricingBasis(inpu
       request.method === "POST" && request.url === "/v1/responses"
     );
   const requestSummaries = providerRequests.map(summarizeAssistantProviderRequest);
+  const expectedFlexModel =
+    resolveHostedFlexModel(productionLikeAssistantModel) ?? productionLikeAssistantModel;
   const scheduledReminderRequest = requestSummaries.find((request) =>
-    request.model === productionLikeAssistantModel
+    request.model === expectedFlexModel
   );
   if (!scheduledReminderRequest) {
     throw new Error(await requireScenario().buildFailureMessage(input.userId, [
@@ -1271,28 +1274,13 @@ function resolveScheduledReminderTiming(
   };
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, rawBody, timestamp);
-
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body: rawBody,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
-}
-
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
 }
 
 function assertOpenAiFlexUsageCostsAdjustedFromStandard(row: HostedAiUsageForTestRow): void {

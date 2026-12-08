@@ -4,9 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   after: vi.fn<(task: () => Promise<void>) => void>(),
   constructEvent: vi.fn(),
-  prepareDuplicateEvent: vi.fn(),
   recordEvent: vi.fn(),
-  startWorkflow: vi.fn(),
 }));
 
 vi.mock("next/server", () => ({
@@ -24,17 +22,8 @@ vi.mock("@/src/lib/hosted-onboarding/runtime", () => ({
   }),
 }));
 
-vi.mock("@/src/lib/hosted-onboarding/stripe-event-reconciliation", () => ({
+vi.mock("@/src/lib/hosted-onboarding/stripe-event-receipt", () => ({
   recordHostedStripeEvent: mocks.recordEvent,
-}));
-
-vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-reconciliation", () => ({
-  prepareDuplicateHostedStripeWebhookEventForWorkflowRetry:
-    mocks.prepareDuplicateEvent,
-}));
-
-vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-workflow-start", () => ({
-  startHostedStripeWebhookReconciliationWorkflow: mocks.startWorkflow,
 }));
 
 import {
@@ -43,9 +32,18 @@ import {
 } from "@/src/lib/hosted-onboarding/stripe-error-log";
 import { handleHostedStripeWebhook } from
   "@/src/lib/hosted-onboarding/webhook-service-stripe";
+import { HOSTED_USAGE_CREDIT_SAVED_CARD_PURPOSE } from
+  "@/src/lib/hosted-onboarding/usage-credit-offers";
+
+const SAVED_CARD_METADATA: Stripe.Metadata = {
+  policyVersion: "hosted-usage-credit-checkout-v5",
+  purchaseId: "hucp_failurepurchase1",
+  purpose: HOSTED_USAGE_CREDIT_SAVED_CARD_PURPOSE,
+};
 
 function makeFailureEvent(
   override: Partial<Stripe.Event> = {},
+  metadata: Stripe.Metadata = SAVED_CARD_METADATA,
 ): Stripe.Event {
   return {
     api_version: "2025-06-30.basil",
@@ -53,6 +51,7 @@ function makeFailureEvent(
     data: {
       object: {
         id: "pi_failure_123",
+        metadata,
         object: "payment_intent",
       } as Stripe.PaymentIntent,
     },
@@ -102,12 +101,10 @@ describe("hosted Stripe alert integration", () => {
     vi.unstubAllGlobals();
     stubAlertEnvironment();
     mocks.constructEvent.mockReturnValue(makeFailureEvent());
-    mocks.prepareDuplicateEvent.mockResolvedValue(false);
     mocks.recordEvent.mockResolvedValue({
       duplicate: false,
       type: "payment_intent.payment_failed",
     });
-    mocks.startWorkflow.mockResolvedValue({ runId: "run_123" });
   });
 
   it("delivers a failed checkout operation through the real Resend transport", async () => {
@@ -182,7 +179,6 @@ describe("hosted Stripe alert integration", () => {
       duplicate: true,
       type: "payment_intent.payment_failed",
     });
-    mocks.prepareDuplicateEvent.mockResolvedValueOnce(true);
     await expect(handleHostedStripeWebhook({
       prisma: {} as never,
       rawBody: "{}",
@@ -191,6 +187,24 @@ describe("hosted Stripe alert integration", () => {
 
     expect(mocks.after).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves renewal and Checkout PaymentIntent failures to their own alerts", async () => {
+    // A renewal failure already alerts as invoice.payment_failed and a
+    // declined Checkout card is shown to the member, so neither emails here.
+    const fetchMock = createResendFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.constructEvent.mockReturnValue(makeFailureEvent({}, {}));
+
+    await expect(handleHostedStripeWebhook({
+      prisma: {} as never,
+      rawBody: "{}",
+      signature: "sig_test_123",
+    })).resolves.toMatchObject({ ok: true });
+
+    // Only the reconciliation workflow start is scheduled; no alert task.
+    expect(mocks.after).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("does not let an invalid signature trigger email", async () => {

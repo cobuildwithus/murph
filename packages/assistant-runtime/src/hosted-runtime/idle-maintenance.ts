@@ -6,6 +6,7 @@ import {
   type CodexWarmThreadCompactionOutcome,
 } from "@murphai/assistant-engine/assistant-codex";
 import {
+  clearAssistantSessionCodexContextDigestsByThreadId,
   runAssistantCodexResumeRetention,
   runAssistantTranscriptContentRetention,
 } from "@murphai/assistant-engine/assistant-store";
@@ -134,7 +135,6 @@ export async function runHostedIdleCheckpointMaintenance(input: {
     storedPaths: readonly string[]
   ) => Promise<InboxMediaRetentionMaterializeResult | void>) | null;
   memberId: string;
-  model: string | null;
   pendingWork: boolean;
   foregroundWorkPending: boolean;
   processingMode?: HostedWorkspaceInvocationProcessingMode;
@@ -170,7 +170,7 @@ export async function runHostedIdleCheckpointMaintenance(input: {
       abortController.abort();
       // Waiting consumed the wake notification; re-notify so the idle loop's
       // pending-wake check after maintenance still observes it.
-      input.wakeSignal?.notify(notification.notifiedAtEpochMs);
+      input.wakeSignal?.notify({ notifiedAtEpochMs: notification.notifiedAtEpochMs, ...(notification.internal ? { internal: true } : {}) });
     })
     .catch(() => undefined);
 
@@ -352,16 +352,6 @@ export async function runHostedIdleCheckpointMaintenance(input: {
         wakeInterrupted,
       });
     }
-    // Without a priced hosted model id the compact call's usage cannot be
-    // accounted against the member's allowance, so do not spend unattributable
-    // tokens. The two reasons are distinct on purpose: missing_model means a
-    // misconfigured runtime; unpriced_model means a deliberate unsupported model.
-    if (!input.model) {
-      return attachInboxMediaRetentionWake(
-        { kind: "skipped", reason: "missing_model", threadContextTokensBefore: null },
-        retentionWake,
-      );
-    }
     const routedProviderName = input.providerName?.trim() || null;
     if (!routedProviderName) {
       return attachInboxMediaRetentionWake(
@@ -405,6 +395,8 @@ export async function runHostedIdleCheckpointMaintenance(input: {
       );
     }
 
+    await clearCompactedThreadContextDigests(outcome, input.vaultRoot);
+
     // Session resolution and record writes must never delay an idle checkpoint
     // or a pending foreground wake.
     void recordIdleCompactionUsage({
@@ -423,6 +415,17 @@ export async function runHostedIdleCheckpointMaintenance(input: {
     wakeWatchAbort.abort();
     await wakeWatch;
   }
+}
+
+async function clearCompactedThreadContextDigests(
+  outcome: CodexWarmThreadCompactionOutcome,
+  vaultRoot: string | null | undefined,
+): Promise<void> {
+  if (outcome.kind !== "compacted" || !vaultRoot) return;
+  await clearAssistantSessionCodexContextDigestsByThreadId(
+    vaultRoot,
+    outcome.threadId,
+  ).catch(() => undefined);
 }
 
 async function maintainHostedIdleStorage(input: {
@@ -447,7 +450,6 @@ async function maintainHostedIdleStorage(input: {
   if (archiveSignal.aborted) return;
   try {
     const archiveResult = await archiveClosedIntegrationIngestShards({
-      archiveCurrentMonth: true,
       signal: archiveSignal,
       vaultRoot: input.vaultRoot,
     });

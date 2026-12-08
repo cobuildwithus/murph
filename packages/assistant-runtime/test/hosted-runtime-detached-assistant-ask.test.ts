@@ -971,7 +971,7 @@ describe("hosted detached assistant ask controller", () => {
         },
         codexHome: "/hosted/codex-home",
         env: {},
-        model: "gpt-5.6-luna",
+        model: "gpt-6-luna",
         modelProvider: memberProvider,
         usageRecordPort: { async recordUsage(record) { records.push(record); return { recorded: true, usageId: record.usageId, platformAiUsageAllowedAfter: true }; } },
         deferUsageUntilAfterDurableCheckpoint(effect) { deferred.push(effect); },
@@ -1001,7 +1001,7 @@ describe("hosted detached assistant ask controller", () => {
       const operatorInput = executeOperatorDiagnostic.mock.calls[0]?.[0];
       assert.ok(operatorInput);
       assert.equal(operatorInput.feedbackDiagnostic, true);
-      assert.equal(operatorInput.model, "gpt-6.1-sol");
+      assert.equal(operatorInput.model, "gpt-6.2-sol");
       assert.equal(operatorInput.modelProvider, operatorProvider);
       assert.equal(operatorInput.codexHome, "/hosted/codex-home");
       assert.equal(operatorInput.question, "What is the synthetic status?");

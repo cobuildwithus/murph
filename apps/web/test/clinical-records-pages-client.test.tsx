@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("next/link", () => ({
   default: ({ children, href, className }: { children: ReactNode; className?: string; href: string }) =>
-    createElement("a", { className, href }, children),
+    createElement("a", { className, "data-client-navigation": "", href }, children),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -128,6 +128,39 @@ afterEach(async () => {
 });
 
 describe("Clinical Records connect page", () => {
+  it("requests one coarse fix only after a tap and displays the matched distance", async () => {
+    const { ProviderSearch } = await import("../app/records/connect/records-connect-client");
+    const rendered = await renderClientComponent(createElement(ProviderSearch, {
+      intentClaim: "synthetic", onConsentRequired: () => {},
+    }));
+    cleanup = rendered.cleanup;
+    const locate = vi.fn((success: (position: unknown) => void) => success({
+      coords: { latitude: 44.18492, longitude: -70.27341 },
+    }));
+    vi.stubGlobal("navigator", { geolocation: { getCurrentPosition: locate } });
+    mocks.requestHostedOnboardingJson.mockResolvedValue({ ok: true, directoryVersion: "demo", providers: [{
+      id: "epic-hollow", brandName: "Hollow", sourceSystem: "epic-fhir", facilities: [],
+      matchedFacility: { name: "Clinic", city: null, state: null, postalCode: null, approximateDistanceMiles: 3 },
+    }] });
+    expect(locate).not.toHaveBeenCalled();
+    await clickButton(rendered, "Use my location");
+    expect(locate).toHaveBeenCalledOnce();
+    expect(mocks.requestHostedOnboardingJson).toHaveBeenCalledExactlyOnceWith({
+      method: "POST", url: "/api/clinical-records/providers/search", signal: expect.any(AbortSignal),
+      headers: { "X-Clinical-Directory-Version": "4", "X-Clinical-Directory-Sources": "epic-fhir,cerner-fhir" },
+      payload: { query: "", near: { lat: 44.2, lon: -70.3 } },
+    });
+    expect(rendered.container.textContent).toContain("about 3 mi");
+    const input = rendered.container.querySelector<HTMLInputElement>('input[name="provider-search"]')!;
+    await act(async () => { setInputValue(rendered.window, input, "04210"); });
+    await submitProviderSearch(rendered);
+    expect(mocks.requestHostedOnboardingJson.mock.lastCall?.[0]).toMatchObject({
+      method: "POST", url: "/api/clinical-records/providers/search", payload: { query: "04210" },
+    });
+    expect(JSON.stringify([rendered.window.location.href, rendered.replaceState.mock.calls,
+      rendered.window.localStorage, rendered.window.sessionStorage])).not.toMatch(/04210|44\.18|44\.2|-70\.3/u);
+  });
+
   it("debounces typing, aborts superseded searches, and never restores an older result", async () => {
     vi.useFakeTimers();
     const { ProviderSearch } = await import("../app/records/connect/records-connect-client");
@@ -397,7 +430,7 @@ describe("Clinical Records connect page", () => {
     expect(rendered.replaceState).toHaveBeenCalled();
     expect(String(rendered.replaceState.mock.lastCall?.[2])).not.toContain(claim);
     await clickButton(rendered, "Accept health-data consent");
-    expect(rendered.container.textContent).toContain("Find your hospital or clinic");
+    expect(rendered.container.textContent).toContain("Find your doctor or hospital");
     expect(rendered.container.querySelector('[aria-current="step"]')).toBeNull();
     const searchInput = rendered.container.querySelector('input[name="provider-search"]');
     assert.ok(searchInput instanceof rendered.window.HTMLInputElement);
@@ -409,6 +442,7 @@ describe("Clinical Records connect page", () => {
     await vi.waitFor(() => {
       expect(mocks.requestHostedOnboardingJson).toHaveBeenNthCalledWith(1, {
         method: "POST",
+        headers: { "X-Clinical-Directory-Version": "4", "X-Clinical-Directory-Sources": "epic-fhir,cerner-fhir" },
         payload: { query: "Piedmont" },
         signal: expect.any(AbortSignal),
         url: "/api/clinical-records/providers/search",
@@ -417,9 +451,7 @@ describe("Clinical Records connect page", () => {
     expect(JSON.stringify(mocks.requestHostedOnboardingJson.mock.calls[0])).not.toContain(claim);
     expect(rendered.container.textContent).toContain("Piedmont Healthcare");
 
-    const dailyCheckbox = rendered.container.querySelector('[role="checkbox"]');
-    assert.ok(dailyCheckbox instanceof rendered.window.HTMLElement);
-    await act(async () => { dailyCheckbox.click(); });
+    expect(rendered.container.querySelector('[role="checkbox"]')).toBeNull();
     await clickButton(rendered, "Continue to Piedmont Healthcare patient portal");
 
     await vi.waitFor(() => {
@@ -428,7 +460,6 @@ describe("Clinical Records connect page", () => {
         onSuccessfulResponseHeaders: expect.any(Function),
         payload: {
           claim,
-          keepUpdated: true,
           providerDirectoryEntryId: "epic-piedmont",
         },
         url: "/api/clinical-records/connect-intents/start",
@@ -831,7 +862,7 @@ describe("Clinical Records connect page", () => {
     expect(mocks.requestHostedOnboardingJson).toHaveBeenCalledTimes(2);
     await act(async () => { portalButtons()[0]!.click(); });
     expect(mocks.requestHostedOnboardingJson).toHaveBeenLastCalledWith(expect.objectContaining({
-      payload: { claim, keepUpdated: false, providerDirectoryEntryId: "epic-first" },
+      payload: { claim, providerDirectoryEntryId: "epic-first" },
     }));
     expect(rendered.assign).toHaveBeenCalledWith("https://epic.example.test/oauth2/authorize");
   });
@@ -978,6 +1009,8 @@ describe("Clinical Records status page", () => {
     const links = Array.from(rendered.container.querySelectorAll('a[href="/records/connect?launch=clinical-records"]'));
     expect(links).toHaveLength(1);
     expect(links[0]?.textContent).toContain("Import records");
+    // Location permission belongs to the connect page's own document, so it needs a full page load.
+    expect(links[0]?.hasAttribute("data-client-navigation")).toBe(false);
     expect(mocks.requestHostedOnboardingJson).not.toHaveBeenCalled();
     expect(rendered.container.textContent).toContain("No records imported yet");
   });
@@ -1098,6 +1131,32 @@ describe("Clinical Records status page", () => {
     expect(disconnectNotice.getAttribute("tabindex")).toBe("-1");
     expect(disconnectNotice.className).toContain("focus-visible:ring-2");
     expect(disconnectNotice.className).not.toContain("focus:ring-2");
+  });
+
+  it("refreshes import eligibility after disconnecting a queued run", async () => {
+    const { RecordsPageClient } = await import("../app/(dashboard)/records/records-page-client");
+    const connection = makeConnection();
+    const queued = { ...connection, canImport: false, latestRun: {
+      ...connection.latestRun!, completedAt: null, status: "queued" as const,
+    } };
+    const props = { authenticated: true, initialCallback: null, initialLoadError: false };
+    const rendered = await renderClientComponent(createElement(RecordsPageClient, {
+      ...props, initialConnections: [queued],
+    }), { requireButton: false });
+    cleanup = rendered.cleanup;
+    mocks.requestHostedOnboardingJson.mockResolvedValueOnce({
+      ok: true, connectionId: queued.connectionId, status: "disconnected",
+    });
+    await clickButton(rendered, "Disconnect");
+    const confirm = Array.from(rendered.container.querySelectorAll("button")).filter(button => button.textContent === "Disconnect").at(-1);
+    assert.ok(confirm);
+    await act(async () => confirm.click());
+    expect(mocks.refresh).toHaveBeenCalledOnce();
+
+    await rendered.rerender(createElement(RecordsPageClient, {
+      ...props, initialConnections: [{ ...connection, status: "disconnected", canImport: true }],
+    }));
+    expect(rendered.container.textContent).toContain("Reconnect");
   });
 
   it("ignores a stale disconnect response after BFCache restore", async () => {
@@ -1243,7 +1302,11 @@ describe("Clinical Records status page", () => {
     expect(rendered.container.textContent).toContain("3 records added");
     expect(rendered.container.textContent).toContain("2 items saved for reference");
     expect(rendered.container.querySelector('a[href="/biomarkers"]')).toBeNull();
-    expect(Array.from(rendered.container.querySelectorAll("a")).find((link) => link.textContent === "Reconnect")?.getAttribute("href")).toBe("/records/connect?launch=clinical-records");
+    const reconnect = Array.from(rendered.container.querySelectorAll("a")).find((link) => link.textContent === "Reconnect");
+    expect(reconnect?.getAttribute("href")).toBe("/records/connect?launch=clinical-records");
+    expect(reconnect?.hasAttribute("data-client-navigation")).toBe(false);
+    expect(rendered.container.textContent).toContain("Sign in again to import more records.");
+    expect(rendered.container.textContent).not.toContain("Daily updates");
     const reauthorizationBadge = Array.from(rendered.container.querySelectorAll("span"))
       .find((span) => span.textContent === "Portal access ended");
     assert.ok(reauthorizationBadge);
@@ -1311,7 +1374,7 @@ describe("Clinical Records status page", () => {
           importedCount: 0,
           reviewCount: 0,
           runId: "crr_1",
-          status: "importing",
+          status: "retrieving",
         },
       }],
       initialLoadError: false,
@@ -1328,7 +1391,7 @@ describe("Clinical Records status page", () => {
     cleanup = rendered.cleanup;
 
     expect(rendered.container.textContent).toContain(
-      "Murph is saving the records into your private vault.",
+      "Getting records from your patient portal. You can leave this page.",
     );
     expect(rendered.container.querySelector('[role="status"]')?.textContent).toContain("Loading");
     await act(async () => {
@@ -1365,7 +1428,7 @@ describe("Clinical Records status page", () => {
     cleanup = rendered.cleanup;
 
     expect(rendered.container.textContent).not.toContain(
-      "Murph is saving the records into your private vault.",
+      "Getting records from your patient portal. You can leave this page.",
     );
     expect(rendered.container.querySelector('[role="status"]')?.textContent).not.toContain("Loading");
 
@@ -1384,7 +1447,7 @@ describe("Clinical Records status page", () => {
       createElement(RecordsPageClient, {
         authenticated: true,
         initialCallback: null,
-        initialConnections: [makeImportingConnection()],
+        initialConnections: [makeRetrievingConnection()],
         initialLoadError: false,
       }),
       { location: makeRecordsLocation(), requireButton: false },
@@ -1421,7 +1484,7 @@ describe("Clinical Records status page", () => {
       createElement(RecordsPageClient, {
         authenticated: true,
         initialCallback: null,
-        initialConnections: [makeImportingConnection()],
+        initialConnections: [makeRetrievingConnection()],
         initialLoadError: false,
       }),
       { location: makeRecordsLocation(), requireButton: false },
@@ -1462,7 +1525,7 @@ describe("Clinical Records status page", () => {
         initialLoadError: false,
       });
     const rendered = await renderClientComponent(
-      renderWithConnection(makeImportingConnection()),
+      renderWithConnection(makeRetrievingConnection()),
       { location: makeRecordsLocation(), requireButton: false },
     );
     cleanup = rendered.cleanup;
@@ -1484,7 +1547,7 @@ describe("Clinical Records status page", () => {
     }));
 
     expect(rendered.container.textContent).not.toContain(
-      "Murph is saving the records into your private vault.",
+      "Getting records from your patient portal. You can leave this page.",
     );
     expect(rendered.container.querySelector('[role="status"]')?.textContent).not.toContain("Loading");
     await act(async () => {
@@ -1502,7 +1565,7 @@ describe("Clinical Records status page", () => {
       createElement(RecordsPageClient, {
         authenticated: true,
         initialCallback: null,
-        initialConnections: [makeImportingConnection()],
+        initialConnections: [makeRetrievingConnection()],
         initialLoadError: false,
       }),
       { location: makeRecordsLocation(), requireButton: false },
@@ -1582,7 +1645,7 @@ function setInputValue(
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
 }
 
-function makeImportingConnection(): ClinicalRecordConnectionContract {
+function makeRetrievingConnection(): ClinicalRecordConnectionContract {
   return {
     ...makeConnection(),
     lastSyncCompletedAt: null,
@@ -1591,7 +1654,7 @@ function makeImportingConnection(): ClinicalRecordConnectionContract {
       importedCount: 0,
       reviewCount: 0,
       runId: "crr_1",
-      status: "importing",
+      status: "retrieving",
     },
   };
 }

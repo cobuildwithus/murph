@@ -8,6 +8,7 @@ import { eventRecordSchema, safeParseContract } from "@murphai/contracts";
 import * as contracts from "@murphai/contracts";
 
 import * as eventLedger from "../src/event-ledger-storage.ts";
+import { ReconciliationMap } from "../src/reconciliation-map.ts";
 import * as publication from "../src/operations/write-batch.ts";
 
 import {
@@ -16,6 +17,7 @@ import {
   initializeVault,
   readEvent,
   readIntegrationIngestById,
+  withDeviceBatchImportPass,
   type DeviceBatchImportTiming,
 } from "../src/index.ts";
 
@@ -114,7 +116,7 @@ test("deferred committed rows give the next warm import the same owners as a fre
   }));
 });
 
-test("separate drains reuse identity rows without visiting unrelated history", async () => {
+test("unscoped imports reuse identity rows without visiting unrelated history", async () => {
   await withTempVault(async (vaultRoot) => {
     const seed = await importDeviceBatch({
       vaultRoot, provider: "synthetic", importedAt: "2026-01-01T00:00:00.000Z",
@@ -142,7 +144,7 @@ test("separate drains reuse identity rows without visiting unrelated history", a
           assert.equal(visited, 1_000);
           visited = 0;
         } else {
-          assert.equal(visited, 0, "the second drain must not scan unrelated identity rows");
+          assert.equal(visited, 0, "the second import must not scan unrelated identity rows");
         }
       }
     } finally {
@@ -151,7 +153,7 @@ test("separate drains reuse identity rows without visiting unrelated history", a
   });
 });
 
-test.skipIf(process.env.MURPH_IDENTITY_BENCH !== "1")("measures two drains over 70k identity rows", async () => {
+test.skipIf(process.env.MURPH_IDENTITY_BENCH !== "1")("measures two imports in one drain over 70k identity rows", async () => {
   await withTempVault(async (vaultRoot) => {
     const seed = await importDeviceBatch({ vaultRoot, provider: "synthetic",
       importedAt: "2026-01-01T00:00:00.000Z",
@@ -170,12 +172,15 @@ test.skipIf(process.env.MURPH_IDENTITY_BENCH !== "1")("measures two drains over 
       await fs.writeFile(path.join(vaultRoot, shardPath), rows.map((record) => JSON.stringify(record)).join("\n") + "\n");
     }
     const timings: DeviceBatchImportTiming[] = [];
-    for (const day of [2, 3]) {
-      const at = `2026-01-0${day}T00:00:00.000Z`;
-      await importDeviceBatch({ vaultRoot, provider: "synthetic", importedAt: at,
-        events: [buildObservation(`drain-${day}`, at, day)],
-      }, { onTiming: (timing) => timings.push(timing) });
-    }
+    await withDeviceBatchImportPass(async () => {
+      for (const day of [2, 3]) {
+        const at = `2026-01-0${day}T00:00:00.000Z`;
+        await importDeviceBatch({ vaultRoot, provider: "synthetic", importedAt: at,
+          events: [buildObservation(`drain-${day}`, at, day)],
+        }, { onTiming: (timing) => timings.push(timing) });
+      }
+    });
+    assert.deepEqual(timings.map((timing) => timing.eventIdentityIndexCacheHit), [false, true]);
     process.stdout.write(JSON.stringify({ rows: 70_000, shards: 55, identityMs: timings.map((t) => t.eventIdentityIndexElapsedMs), hits: timings.map((t) => t.eventIdentityIndexCacheHit) }) + "\n");
   });
 });
@@ -301,8 +306,35 @@ test("does not seed an empty event identity cache from a sample-only import", as
   });
 });
 
+test("staged revision lookups match a full clone and preserve the original on discard", () => {
+  const baseline = new Map<string, ReadonlySet<number>>([
+    ["shared", new Set([1])],
+    ["moved", new Set([1, 2])],
+    ["changed", new Set([1])],
+    ["removed", new Set([1, 2, 3])],
+  ]);
+  const original = structuredClone(baseline);
+  const fullClone = structuredClone(baseline);
+  const enumerateBaseline = vi.spyOn(baseline, Symbol.iterator);
+  const staged = new ReconciliationMap(baseline);
+
+  for (const index of [fullClone, staged]) {
+    index.set("changed", new Set(index.get("changed")).add(2));
+    index.set("new", new Set([1]));
+    index.delete("removed");
+    index.delete("moved");
+    assert.equal(index.get("moved"), undefined);
+    index.set("moved", new Set([3]));
+  }
+  assert.equal(enumerateBaseline.mock.calls.length, 0);
+  enumerateBaseline.mockRestore();
+  assert.deepEqual([...staged.entries()], [...fullClone]);
+  assert.equal(staged.get("shared"), baseline.get("shared"));
+  assert.deepEqual(baseline, original);
+});
+
 test("keeps the cached baseline isolated from reconciliation and discards it after rejection", async () => {
-  await withTempVault(async (vaultRoot) => {
+  await withTempVault((vaultRoot) => withDeviceBatchImportPass(async () => {
     const originalAt = "2026-01-01T00:00:00.000Z";
     const original = await importDeviceBatch({
       vaultRoot, provider: "synthetic", importedAt: originalAt,
@@ -330,10 +362,16 @@ test("keeps the cached baseline isolated from reconciliation and discards it aft
     assert.equal(correction.events[0]?.lifecycle?.revision, 2);
     assert.equal(disjoint.events[0]?.lifecycle?.revision ?? 1, 1);
 
+    const shard = path.join(vaultRoot, original.eventShardPaths[0]!);
+    const beforeFailure = await fs.readFile(shard);
     await assert.rejects(importDeviceBatch({
       vaultRoot, provider: "synthetic", importedAt: fourthAt,
-      events: [{ ...buildObservation("invalid", fourthAt, 5), timeZone: "Invalid/Zone" }],
-    }, options));
+      events: [
+        buildObservation("disjoint", fourthAt, 8),
+        { ...buildObservation("existing", fourthAt, 9), externalRefUpdatePolicy: "immutable" },
+      ],
+    }, options), /Immutable device event externalRef/);
+    assert.deepEqual(await fs.readFile(shard), beforeFailure);
     const recovered = await importDeviceBatch({
       vaultRoot, provider: "synthetic", importedAt: correctionAt,
       events: [buildObservation("existing", correctionAt, 3)],
@@ -348,7 +386,7 @@ test("keeps the cached baseline isolated from reconciliation and discards it aft
     assert.ok(persisted.event.kind === "observation");
     assert.equal(persisted.event.value, 3);
     assert.equal(persisted.event.lifecycle?.revision, 2);
-  });
+  }));
 });
 
 test("does not fail a committed import when the timing observer throws", async () => {

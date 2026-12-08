@@ -3,7 +3,7 @@ const mocks = vi.hoisted(() => ({ record: vi.fn(), auth: vi.fn() }));
 vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({ requireHostedCloudflareCallbackJsonRequest: mocks.auth }));
 vi.mock("@/src/lib/hosted-execution/product-feedback", () => ({ recordHostedProductFeedback: mocks.record }));
 import { POST } from "../app/api/internal/hosted-execution/usage/feedback/route";
-const audit = { idempotencyKey: "a".repeat(64), kind: "feature_request", relatedChangelogItemIds: [], summary: "Usage optimization audit: Reduce repeated large outputs." };
+const audit = { idempotencyKey: "a".repeat(64), kind: "feature_request", summary: "Usage optimization audit: Reduce repeated large outputs." };
 function request(feedback: unknown) { return new Request("https://synthetic.example/api/internal/hosted-execution/usage/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ feedback }) }); }
 describe("dedicated usage feedback consumer", () => {
   beforeEach(() => {
@@ -20,7 +20,6 @@ describe("dedicated usage feedback consumer", () => {
   it.each([
     { ...audit, summary: "Ordinary feedback" },
     { ...audit, kind: "frustration", summary: "Support escalation: Contact support." },
-    { ...audit, relatedChangelogItemIds: ["some-feature"] },
     { ...audit, summary: "Usage optimization audit:" },
     { ...audit, summary: "Usage optimization audit:" + "x".repeat(1800) },
   ])("rejects other authority and malformed audit shapes", async feedback => {

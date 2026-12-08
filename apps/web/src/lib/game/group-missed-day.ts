@@ -2,13 +2,12 @@ import "server-only";
 
 import { Prisma } from "@prisma/client";
 import { GAME_MISSED_ROOM_MAX_GAMES, gameGroupMissedCheckInPolicySchema, type HostedGameGroupMissedCheckInPolicy } from "@murphai/hosted-execution/runtime-control";
-import { isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { logHostedOnboardingWarning } from "../hosted-onboarding/logging";
 import { getPrisma } from "../prisma";
-import { acquireHostedMailboxCausalAppendLockTx, readHostedMailboxMaxSeqByLane, readHostedMailboxWakeByDedupeKey } from "../hosted-mailbox/store";
-import { isGameOn } from "./access";
+import { readHostedMailboxWakeByDedupeKey } from "../hosted-mailbox/store";
+import { isGameEnabled } from "./access";
 import { gameGroupLoreFingerprint } from "./audience";
-import { GameChatAudienceError, readGroupGameChatAuthority, sameGamePlayers, type GameChatAudience } from "./chat-membership";
+import { readGameChatAudienceRefusal, readGameChatAuthority, readGameChatAudience, type GameChatAudience } from "./chat-membership";
 import { gameGroupMissedDayEventId, reserveGameMissedDayTx } from "./chat-lifecycle-receipt";
 import { gameMissedCheckInHorizons, gameMissedCheckInRuns, isMissedCheckInDueNow } from "./missed-check-in";
 import { currentTerms, remainingPlayers } from "./rules";
@@ -24,21 +23,19 @@ export async function readGroupMissedDayRoom(roomId: string, gameIds?: readonly 
   if (ids.length > GAME_MISSED_ROOM_MAX_GAMES) return null;
   const candidates = await loadGameMissedCheckInGames(prisma, ids);
   if (!worthProving(candidates)) return null;
-  let audience: GameChatAudience | undefined;
+  const audience = await readGameChatAudience(roomId);
   const games: Games = [];
   for (const game of candidates.filter(game => game.row.maxPlayers === 10)) {
-    if (game.row.status !== "live" || game.row.chatContainerMemberId !== roomId || !isGameOn(game.row)) continue;
-    const allowed = await readGroupGameChatAuthority(game.row, roomId, audience);
+    if (game.row.status !== "live" || game.row.chatContainerMemberId !== roomId || !isGameEnabled()) continue;
+    const allowed = await readGameChatAuthority(game.row, roomId, audience);
     if (!allowed) continue;
-    audience = allowed;
     games.push(game);
   }
   if (!audience || games.length === 0) return null;
-  // A mixed two-contact room may include pair facts, never the pair's notebook.
+  // Mixed rooms may include each eligible pair's facts, never its notebook.
   for (const game of candidates.filter(game => game.row.maxPlayers === 2)) {
-    if (game.row.status === "live" && game.row.chatContainerMemberId === roomId && isGameOn(game.row)
-      && audience.contacts.length === 2 && sameGamePlayers(game.row.players.map(player => player.memberId), audience.memberIds)
-      && game.row.players.every(player => !player.leftAt)) games.push(game);
+    if (game.row.status === "live" && game.row.chatContainerMemberId === roomId && isGameEnabled()
+      && await readGameChatAuthority(game.row, roomId, audience)) games.push(game);
   }
   const fingerprints = new Set(games.filter(game => game.row.maxPlayers === 10).map(game => gameGroupLoreFingerprint(game.row.audienceKey!)));
   if (fingerprints.size !== 1) return null;
@@ -53,12 +50,12 @@ function freezeBatch(games: Games, firstMissedDate: string, now: Date): HostedGa
   })).sort((a, b) => a.gameId.localeCompare(b.gameId));
 }
 
-const AMBIGUOUS_IDENTITY_CODES = ["HOSTED_MEMBER_IDENTITY_LOOKUP_AMBIGUOUS", "HOSTED_MEMBER_VERIFIED_EMAIL_LOOKUP_AMBIGUOUS"];
 
 /** A room proven unsendable gets no check-in and waits for its next shard. Outages, defects and unreadable responses still stop the sweep. */
 function skipUnprovableRoom(error: unknown): null {
-  const reason = error instanceof GameChatAudienceError ? error.reason
-    : isHostedOnboardingError(error) && AMBIGUOUS_IDENTITY_CODES.includes(error.code) ? "identity_ambiguous" : null;
+  const reason = readGameChatAudienceRefusal(error);
+  // A bound room with no route can't be sent to, so it is skipped like any other refusal. A pair game is live before its
+  // chat is created, which can wait a day for line capacity, and the removed-line repair detaches a live group's route.
   if (!reason) throw error;
   logHostedOnboardingWarning("game.missed-day.room-skipped", { reason });
   return null;
@@ -86,51 +83,45 @@ export async function reserveGroupGameMissedDay(roomId: string, gameIds: readonl
     const policy = gameGroupMissedCheckInPolicySchema.parse({ kind: "game_group_missed_check_in", roomId, firstMissedDate,
       eventId: gameGroupMissedDayEventId(roomId, firstMissedDate), batch, pairFingerprint: room.pairFingerprint, conversationLaneSeq: "0" });
     const added = await getPrisma().$transaction(tx => reserveGameMissedDayTx({ roomId, firstMissedDate, dueAt, now, tx,
-      pairMemberIds: room.audience.contacts.length === 2 ? room.audience.memberIds : [],
-      beforeClaim: tx => isGroupMissedDayBatchCurrentTx(policy, room.audience, tx, now, false),
+      beforeClaim: tx => isGroupMissedDayBatchCurrentTx(policy, room.audience, tx, now),
     }));
     if (added) reserved += 1;
   }
   return reserved;
 }
 
-/** Freeze the transcript at the mailbox's conversation boundary, before decryption. */
 export async function prepareGroupMissedDay(roomId: string, firstMissedDate: string, now: Date) {
   const room = await readGroupMissedDayRoom(roomId);
   if (!room) return null;
   const batch = freezeBatch(room.games, firstMissedDate, now);
   if (!batch.some(game => game.misses.length)) return null;
-  const [watermark] = await readHostedMailboxMaxSeqByLane({ userId: roomId, lanes: ["conversation"] });
   const policy = gameGroupMissedCheckInPolicySchema.parse({ kind: "game_group_missed_check_in", roomId, firstMissedDate,
-    eventId: gameGroupMissedDayEventId(roomId, firstMissedDate), batch, pairFingerprint: room.pairFingerprint, conversationLaneSeq: watermark.maxSeq });
+    eventId: gameGroupMissedDayEventId(roomId, firstMissedDate), batch, pairFingerprint: room.pairFingerprint, conversationLaneSeq: "0" });
   return { ...room, policy };
 }
 
-/** Locks remain held by the caller through publication or the provider dispatch claim. */
+/**
+ * Locks remain held by the caller through publication or the provider dispatch claim.
+ * Game facts decide currentness. Chat never does: what people said is the model's evidence, not a gate.
+ */
 export async function isGroupMissedDayBatchCurrentTx(policy: HostedGameGroupMissedCheckInPolicy, audience: GameChatAudience,
-  tx: Prisma.TransactionClient, now: Date, checkConversation = true): Promise<boolean> {
+  tx: Prisma.TransactionClient, now: Date): Promise<boolean> {
   const ids = policy.batch.map(game => game.gameId).sort();
   await tx.$queryRaw`SELECT id FROM game WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`;
   const games = await loadGameMissedCheckInGames(tx, ids);
   if (games.length !== ids.length) return false;
   let groupCount = 0;
   for (const { row } of games) {
-    if (row.status !== "live" || row.chatContainerMemberId !== policy.roomId || !isGameOn(row)) return false;
+    if (row.status !== "live" || row.chatContainerMemberId !== policy.roomId || !isGameEnabled()) return false;
     if (row.maxPlayers === 10) {
-      if (!row.audienceKey || gameGroupLoreFingerprint(row.audienceKey) !== policy.pairFingerprint
-        || !await readGroupGameChatAuthority(row, policy.roomId, audience, tx)) return false;
+      if (!row.audienceKey || gameGroupLoreFingerprint(row.audienceKey) !== policy.pairFingerprint) return false;
       groupCount += 1;
-    } else if (audience.contacts.length !== 2 || !sameGamePlayers(row.players.map(player => player.memberId), audience.memberIds)
-      || row.players.some(player => player.leftAt)) return false;
+    }
+    if (!await readGameChatAuthority(row, policy.roomId, audience, tx)) return false;
   }
-  if (groupCount === 0 || JSON.stringify(freezeBatch(games, policy.firstMissedDate, now))
-    !== JSON.stringify([...policy.batch].sort((a, b) => a.gameId.localeCompare(b.gameId)).map(game => ({ ...game,
-      remainingMemberIds: [...game.remainingMemberIds].sort(), misses: [...game.misses].sort((a, b) => a.memberId.localeCompare(b.memberId)) })))) return false;
-  if (!checkConversation) return true;
-  // Inbound appends use this same lock. Notification-lane writes do not change the watermark.
-  await acquireHostedMailboxCausalAppendLockTx({ tx, userId: policy.roomId });
-  const [watermark] = await readHostedMailboxMaxSeqByLane({ prisma: tx, userId: policy.roomId, lanes: ["conversation"] });
-  return watermark.maxSeq === policy.conversationLaneSeq;
+  return groupCount > 0 && JSON.stringify(freezeBatch(games, policy.firstMissedDate, now))
+    === JSON.stringify([...policy.batch].sort((a, b) => a.gameId.localeCompare(b.gameId)).map(game => ({ ...game,
+      remainingMemberIds: [...game.remainingMemberIds].sort(), misses: [...game.misses].sort((a, b) => a.memberId.localeCompare(b.memberId)) })));
 }
 
 /** Egress trusts only the exact encrypted mailbox envelope, never caller-supplied batch facts. */
@@ -144,7 +135,7 @@ export async function readGroupMissedDayDeliveryAuthority(eventId: string, roomI
   const games = await loadGameMissedCheckInGames(getPrisma(), parsed.batch.map(game => game.gameId));
   const group = games.find(game => game.row.maxPlayers === 10);
   if (!group || group.row.chatContainerMemberId !== roomId) return null;
-  const audience = await readGroupGameChatAuthority(group.row, roomId);
+  const audience = await readGameChatAuthority(group.row, roomId);
   if (!audience || target != null && audience.threadId !== target) return null;
   return { audience, policy: parsed };
 }

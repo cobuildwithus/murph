@@ -11,12 +11,15 @@ import {
 } from "@murphai/hosted-execution/assistant-usage";
 
 const compactWarmCodexThread = vi.fn();
+const clearAssistantSessionCodexContextDigestsByThreadId = vi.fn();
 const runAssistantCodexResumeRetention = vi.fn();
 const runAssistantTranscriptContentRetention = vi.fn();
 vi.mock("@murphai/assistant-engine/assistant-codex", () => ({
   compactWarmCodexThread: (input: unknown) => compactWarmCodexThread(input),
 }));
 vi.mock("@murphai/assistant-engine/assistant-store", () => ({
+  clearAssistantSessionCodexContextDigestsByThreadId: (vault: unknown, threadId: unknown) =>
+    clearAssistantSessionCodexContextDigestsByThreadId(vault, threadId),
   runAssistantCodexResumeRetention: (input: unknown) => runAssistantCodexResumeRetention(input),
   runAssistantTranscriptContentRetention: (input: unknown) =>
     runAssistantTranscriptContentRetention(input),
@@ -110,6 +113,7 @@ async function waitForAtomicArchiveTempFile(
 }
 
 beforeEach(() => {
+  clearAssistantSessionCodexContextDigestsByThreadId.mockReset().mockResolvedValue(false);
   runHostedMealMediaMaintenance.mockReset();
   runAssistantCodexResumeRetention.mockReset().mockResolvedValue(undefined);
   runMealPhotoMaintenance.mockReset().mockResolvedValue({ thumbnailCount: 0, retiredPhotoCount: 0, blockedMealCount: 0, hasMore: false, nextEligibleAt: null });
@@ -212,7 +216,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       }
       const input = {
         credentialSource: "platform" as const,
-        memberId: "synthetic-member", model: null, pendingWork: false,
+        memberId: "synthetic-member", pendingWork: false,
         providerName: null, recordUsage: null, resolveAssistantSessionId: null,
         shutdownSignal: null, vaultRoot, wakeSignal: null,
       };
@@ -242,7 +246,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
         usage: { inputTokens: 100_000, outputTokens: null, cachedInputTokens: null, totalTokens: 100_000, source: "estimated" },
       });
       const outcome = await runHostedIdleCheckpointMaintenance({
-        credentialSource: "platform", memberId: "member_routine", model: "gpt-6.1-sol",
+        credentialSource: "platform", memberId: "member_routine",
         mealMedia: {
           budget: { remaining: 10, deadlineMs: null, uploaded: 0, fullPhotosRetired: 0, pending: null },
           mediaStore: { get: vi.fn(), put: vi.fn() },
@@ -282,12 +286,11 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     expect(HOSTED_IDLE_ARCHIVE_TIMEOUT_MS).toBe(30_000);
   });
 
-  it("skips on shutdown, missing model, and missing provider without touching the engine", async () => {
+  it("skips on shutdown and missing provider without touching the engine", async () => {
     expect(
       await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -301,21 +304,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: null,
-        providerName: "hosted-openai",
-        pendingWork: false,
-        recordUsage: null,
-        resolveAssistantSessionId: null,
-        shutdownSignal: null,
-        wakeSignal: null,
-      }),
-    ).toEqual({ kind: "skipped", reason: "missing_model", threadContextTokensBefore: null });
-
-    expect(
-      await runHostedIdleCheckpointMaintenance({
-        credentialSource: "platform",
-        memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: " ",
         pendingWork: false,
         recordUsage: null,
@@ -339,13 +327,13 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     };
     compactWarmCodexThread.mockResolvedValue({
       kind, reason: "timeout", durationMs: 1200, threadContextTokensBefore: 140_000,
-      threadId: "thread_xyz", serviceTier: "flex", model: "gpt-6.1-sol",
+      threadId: "thread_xyz", serviceTier: "flex", model: "gpt-6.2-sol",
       usage: { cachedInputTokens: 1800, inputTokens: 2800, outputTokens: 180, totalTokens: 2980,
         source: "measured", responses: [response, { ...response, responseId: "resp_compact_synthetic_2" }] },
     });
     const recorded: AssistantUsageRecord[] = [];
     await runHostedIdleCheckpointMaintenance({
-      credentialSource: "platform", memberId: "member_1", model: "gpt-6.1-sol",
+      credentialSource: "platform", memberId: "member_1",
       providerName: "hosted-openai", pendingWork: false,
       recordUsage: async (record) => {
         recorded.push(record);
@@ -358,7 +346,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     expect(recorded[0]).toMatchObject({
       providerRequestId: response.responseId, providerRequestOutcome: kind === "failed" ? "failed" : "succeeded",
       cacheWriteTokens: 100, cachedInputTokens: 900, inputTokens: 1400, outputTokens: 90,
-      reasoningTokens: 30, totalTokens: 1490, requestedModel: "gpt-6.1-sol", servedModel: null,
+      reasoningTokens: 30, totalTokens: 1490, requestedModel: "gpt-6.2-sol", servedModel: null,
       tokenPricingBasis: "openai-flex", usageExtractionSourcePath: "rawResponse.completed.usage",
       usageExtractionVersion: "codex-idle-compaction-raw-v1",
       rawUsageJson: { cacheWrite12hInputTokens: 40 },
@@ -373,7 +361,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       threadContextTokensBefore: 140_000,
       threadId: "thread_xyz",
       serviceTier: "flex",
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       usage: {
         cachedInputTokens: 96_000,
         inputTokens: 140_000,
@@ -387,7 +375,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "member",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "openai-local-test",
       pendingWork: false,
       recordUsage: async (record) => {
@@ -419,7 +406,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       outputTokens: 900,
       providerName: "hosted-openai",
       providerRequestId: "thread_xyz",
-      requestedModel: "gpt-6.1-sol",
+      requestedModel: "gpt-6.2-sol",
       sessionId: "asst_real_session",
       tokenPricingBasis: "openai-flex",
       totalTokens: 140_900,
@@ -441,7 +428,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage,
@@ -472,7 +458,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
         wakes.push(now);
         const outcome = await runHostedIdleCheckpointMaintenance({
           credentialSource: "platform", memberId: "member_synthetic_retention",
-          model: null, providerName: null, pendingWork: false,
+          providerName: null, pendingWork: false,
           recordUsage: null, resolveAssistantSessionId: null,
           shutdownSignal: null, vaultRoot, wakeSignal: null,
         });
@@ -516,7 +502,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
         vi.setSystemTime(now + day * 24 * 60 * 60 * 1000);
         const outcome = await runHostedIdleCheckpointMaintenance({
           credentialSource: "platform", memberId: "member_synthetic_retention",
-          model: null, providerName: null, pendingWork: false,
+          providerName: null, pendingWork: false,
           recordUsage: null, resolveAssistantSessionId: null,
           shutdownSignal: null, vaultRoot, wakeSignal: null,
         });
@@ -541,7 +527,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     try {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform", memberId: "member_synthetic_retention",
-        model: null, providerName: null, pendingWork: false,
+        providerName: null, pendingWork: false,
         recordUsage: null, resolveAssistantSessionId: null,
         shutdownSignal: null, vaultRoot: "/vault", wakeSignal: null,
       });
@@ -564,7 +550,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     try {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform", memberId: "member_synthetic_retention",
-        model: null, providerName: null, pendingWork: false,
+        providerName: null, pendingWork: false,
         recordUsage: null, resolveAssistantSessionId: null,
         shutdownSignal: null, vaultRoot: "/vault", wakeSignal: null,
       });
@@ -585,7 +571,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     runInboxMediaRetention.mockRejectedValueOnce(new Error("synthetic private fixture content"));
     const input = {
       credentialSource: "platform" as const, memberId: "member_synthetic_retention",
-      model: null, providerName: null, pendingWork: false,
+      providerName: null, pendingWork: false,
       recordUsage: null, reportRetentionIssue, resolveAssistantSessionId: null,
       shutdownSignal: null, vaultRoot: "/vault", wakeSignal: null,
     };
@@ -617,7 +603,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     try {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform", memberId: "member_synthetic_retention",
-        model: null, providerName: null, pendingWork: false,
+        providerName: null, pendingWork: false,
         recordUsage: null, resolveAssistantSessionId: null,
         shutdownSignal: null, vaultRoot: "/vault", wakeSignal: null,
       });
@@ -641,7 +627,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -681,7 +666,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -721,7 +705,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -773,7 +756,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       credentialSource: "platform",
       materializeRetentionCandidatePaths,
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       protectedAttachmentIds: ["att_pending"],
       protectedCaptureIds: ["cap_pending"],
@@ -829,7 +811,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await expect(runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -906,7 +887,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       await expect(runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_synthetic_retention_1",
-        model: null,
         pendingWork: true, foregroundWorkPending: true,
         providerName: null,
         recordUsage: null,
@@ -965,7 +945,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       credentialSource: "platform",
       generatedImageRetentionMaxCaptures: 7,
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -995,7 +974,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
         credentialSource: "platform",
         generatedImageRetentionMaxCaptures: 0,
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         pendingWork: false,
         persistGeneratedImageRetention,
         providerName: "hosted-openai",
@@ -1038,7 +1016,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: null,
@@ -1077,7 +1054,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: null,
@@ -1113,7 +1089,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: null,
@@ -1143,7 +1118,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: true, foregroundWorkPending: true,
       recordUsage: null,
@@ -1178,7 +1152,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -1217,7 +1190,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: null,
@@ -1258,7 +1230,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -1308,7 +1279,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const interrupted = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -1336,7 +1306,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const resumed = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -1377,7 +1346,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       protectedAttachmentIds: ["att_active_01"],
       protectedCaptureIds: ["cap_active"],
@@ -1409,7 +1377,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       threadContextTokensBefore: 140_000,
       threadId: "thread_xyz",
       serviceTier: null,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       usage: {
         cachedInputTokens: null,
         inputTokens: 140_000,
@@ -1423,7 +1391,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: async (record) => {
@@ -1446,7 +1413,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       outputTokens: null,
       providerName: "hosted-openai",
       providerRequestId: "thread_xyz",
-      requestedModel: "gpt-6.1-sol",
+      requestedModel: "gpt-6.2-sol",
       sessionId: "asst_real_session",
       surface: "hosted-runtime",
       tokenPricingBasis: "standard",
@@ -1464,7 +1431,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       threadContextTokensBefore: 120_000,
       threadId: "thread_xyz",
       serviceTier: null,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       usage: {
         cachedInputTokens: 0,
         inputTokens: 120_000,
@@ -1477,7 +1444,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: async () => {
@@ -1517,7 +1483,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: true,
         foregroundWorkPending: false,
@@ -1560,7 +1525,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: true,
       foregroundWorkPending: false,
@@ -1578,7 +1542,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: true, foregroundWorkPending: true,
         recordUsage: null,
@@ -1606,7 +1569,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const outcome = await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_retention_scope",
-        model: null,
         pendingWork: false,
         processingMode,
         providerName: null,
@@ -1645,7 +1607,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -1661,7 +1622,10 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       vaultRoot: "/vault",
     });
     expect(archiveClosedIntegrationIngestShards).toHaveBeenCalledOnce();
-    expect(archiveClosedIntegrationIngestShards.mock.calls[0]?.[0]?.archiveCurrentMonth).toBe(true);
+    expect(archiveClosedIntegrationIngestShards).toHaveBeenCalledWith({
+      signal: expect.any(AbortSignal),
+      vaultRoot: "/vault",
+    });
     const eventSignal = archiveClosedEventLedgerShards.mock.calls[0]?.[0]?.signal;
     const integrationSignal = archiveClosedIntegrationIngestShards.mock.calls[0]?.[0]?.signal;
     expect(integrationSignal).toBe(eventSignal);
@@ -1712,7 +1676,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       await expect(runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_event_archive",
-        model: "gpt-6.1-sol",
         pendingWork: false,
         providerName: "hosted-openai",
         recordUsage: null,
@@ -1783,7 +1746,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       const maintenance = runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_event_archive_wake",
-        model: "gpt-6.1-sol",
         pendingWork: false,
         providerName: "hosted-openai",
         recordUsage: null,
@@ -1826,7 +1788,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await expect(runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -1856,7 +1817,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await expect(runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -1887,7 +1847,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await expect(runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -1919,7 +1878,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     await expect(runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       pendingWork: false,
       providerName: "hosted-openai",
       recordUsage: null,
@@ -1952,7 +1910,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
         runHostedIdleCheckpointMaintenance({
           credentialSource: "platform",
           memberId: "member_1",
-          model: "gpt-6.1-sol",
           pendingWork: true, foregroundWorkPending: true,
           protectedCaptureIds: ["cap_pending"],
           providerName: "hosted-openai",
@@ -2002,7 +1959,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-unpriced-experimental",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -2020,7 +1976,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       await runHostedIdleCheckpointMaintenance({
         credentialSource: "platform",
         memberId: "member_1",
-        model: "gpt-6.1-sol",
         providerName: "hosted-openai",
         pendingWork: false,
         recordUsage: null,
@@ -2038,7 +1993,7 @@ describe("runHostedIdleCheckpointMaintenance", () => {
       threadContextTokensBefore: 110_000,
       threadId: "thread_orphan",
       serviceTier: null,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       usage: {
         cachedInputTokens: 0,
         inputTokens: 110_000,
@@ -2051,7 +2006,6 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     const outcome = await runHostedIdleCheckpointMaintenance({
       credentialSource: "platform",
       memberId: "member_1",
-      model: "gpt-6.1-sol",
       providerName: "hosted-openai",
       pendingWork: false,
       recordUsage: async (record) => {
@@ -2066,5 +2020,44 @@ describe("runHostedIdleCheckpointMaintenance", () => {
     expect(outcome.kind).toBe("compacted");
     // No ambiguous identity ever reaches the ledger.
     expect(recorded).toHaveLength(0);
+  });
+
+  it("clears cached thread room-model and game-rule digests when idle compaction succeeds", async () => {
+    compactWarmCodexThread.mockResolvedValue({
+      kind: "compacted",
+      durationMs: 500,
+      threadContextTokensBefore: 95_000,
+      threadId: "thread_group_compacted",
+      serviceTier: null,
+      model: "gpt-6.2-sol",
+      usage: {
+        cachedInputTokens: 80_000,
+        inputTokens: 95_000,
+        outputTokens: 300,
+        totalTokens: 95_300,
+      },
+    });
+    const vaultRoot = await fs.mkdtemp(path.join(os.tmpdir(), "murph-idle-clear-digests-"));
+    try {
+      await initializeVault({ vaultRoot });
+      const outcome = await runHostedIdleCheckpointMaintenance({
+        credentialSource: "platform",
+        memberId: "member_group_1",
+        pendingWork: false,
+        providerName: "hosted-openai",
+        recordUsage: null,
+        resolveAssistantSessionId: null,
+        shutdownSignal: null,
+        vaultRoot,
+        wakeSignal: null,
+      });
+      expect(outcome.kind).toBe("compacted");
+      expect(clearAssistantSessionCodexContextDigestsByThreadId).toHaveBeenCalledWith(
+        vaultRoot,
+        "thread_group_compacted",
+      );
+    } finally {
+      await fs.rm(vaultRoot, { recursive: true, force: true });
+    }
   });
 });

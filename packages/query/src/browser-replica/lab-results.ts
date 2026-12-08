@@ -1,4 +1,6 @@
+import { BLOOD_TEST_FASTING_STATUSES, TEST_RESULT_STATUSES } from "@murphai/contracts/constants";
 import {
+  isWholeBloodSpecimen,
   normalizeMetricKey,
   normalizeUnit,
   resolveLabResultMetricDefinition,
@@ -6,6 +8,7 @@ import {
 } from "@murphai/health-metrics";
 
 import type { CanonicalEntity } from "../canonical-entities.ts";
+import { fnv1a64Hex } from "../metrics/fnv1a64.ts";
 import type {
   BrowserVaultLabResultFilters,
   BrowserVaultLabResultReferenceRange,
@@ -14,6 +17,19 @@ import type {
 } from "./shared.ts";
 
 export const BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA = "murph.browser-vault.lab-result-row.v1" as const;
+
+export function labFastingStatus(value: unknown): BrowserVaultLabResultRow["fastingStatus"] {
+  return BLOOD_TEST_FASTING_STATUSES.find((status) => status === value) ?? "unknown";
+}
+
+export function labParentResultStatus(value: unknown): BrowserVaultLabResultRow["parentResultStatus"] {
+  return TEST_RESULT_STATUSES.find((status) => status === value) ?? "unknown";
+}
+
+function labTimestamps(collection: unknown, reportedAt: string | null) {
+  const collectedAt = readOptionalString(collection);
+  return { ...(collectedAt && { collectedAt }), ...(reportedAt && { reportedAt }) };
+}
 
 export function toBrowserVaultLabResultRows(input: {
   entities: readonly CanonicalEntity[];
@@ -38,35 +54,24 @@ export function toBrowserVaultLabResultRows(input: {
     const test = testsById.get(point.source.recordId) ?? null;
     if (!test) continue;
     const result = readRecord(readArray(test.attributes.results)[resultIndex]);
-    const definition = resolveLabResultMetricDefinition(point.metricKey);
-    const canonicalValue = readFiniteNumber(point.canonicalValue);
-    const canUseRawComparableValue = definition === null || definition.canonicalUnit === null;
-    const comparableValue = value === null
-      ? null
-      : canonicalValue ?? (canUseRawComparableValue ? value : null);
-    const comparableUnit = comparableValue === null
-      ? null
-      : readOptionalString(point.canonicalUnit)
-        ?? (canUseRawComparableValue ? normalizeUnit(point.unit) : null);
-    const normalizedValue = comparableUnit === null ? null : comparableValue;
-    const normalizedUnit = normalizedValue === null ? null : comparableUnit;
     const row: BrowserVaultLabResultRow = {
+      ...labTimestamps(test.attributes.collectedAt, point.reportedAt),
       analyte: readOptionalString(result?.analyte) ?? point.metricKey,
       biomarkerKey: readOptionalString(point.biomarkerKey),
       comparator: point.comparator,
       date: point.effectiveDate,
+      drawId: `draw:${fnv1a64Hex(test.entityId)}`,
+      fastingStatus: labFastingStatus(test.attributes.fastingStatus),
       flag: readOptionalString(point.context.flag),
       id: `lab-result-row:${point.id}`,
-      labName: readOptionalString(point.provenance.labName)
-        ?? readOptionalString(test.attributes.labName),
+      labName: readOptionalString(point.provenance.labName) ?? readOptionalString(test.attributes.labName),
       metricKey: point.metricKey,
-      normalizedUnit,
-      normalizedValue,
+      ...comparableLabResult(point, value, test.attributes.specimenType),
       observedAt: point.observedAt,
+      parentResultStatus: labParentResultStatus(test.attributes.resultStatus),
       referenceRange: readReferenceRange(point.context.referenceRange),
       rowSchema: BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA,
       sourceLabel: readOptionalString(point.provenance.sourceLabel),
-      specimenKind: readLabSpecimenKind(test.attributes.specimenType),
       textValue,
       unit: readOptionalString(point.unit),
       value,
@@ -77,10 +82,39 @@ export function toBrowserVaultLabResultRows(input: {
   return sortBrowserVaultLabResultRows([...rowsById.values()]);
 }
 
+function comparableLabResult(point: MetricPoint, value: number | null, specimen: unknown) {
+  const definition = resolveLabResultMetricDefinition(point.metricKey);
+  const canonicalValue = readFiniteNumber(point.canonicalValue);
+  const canUseRawComparableValue = definition === null || definition.canonicalUnit === null;
+  const comparableValue =
+    value === null ? null : (canonicalValue ?? (canUseRawComparableValue ? value : null));
+  const comparableUnit =
+    comparableValue === null
+      ? null
+      : (readOptionalString(point.canonicalUnit) ??
+        (canUseRawComparableValue ? normalizeUnit(point.unit) : null));
+  const bloodCount = definition?.key === "white-blood-cell-count";
+  const specimenKind = bloodCount && isWholeBloodSpecimen(specimen) ? "whole_blood" : readLabSpecimenKind(specimen);
+  // Keep the reported value available even when it cannot be compared as a circulating cell count.
+  const incompatibleCount = bloodCount && specimen != null && specimenKind !== "whole_blood"
+    && !(namesBlood(specimen) && normalizeUnit(point.unit) === "10^3/uL");
+  const normalizedValue = comparableUnit === null || incompatibleCount ? null : comparableValue;
+  const normalizedUnit = normalizedValue === null ? null : comparableUnit;
+  return { normalizedUnit, normalizedValue, specimenKind };
+}
+
+/**
+ * A report that names blood beside other specimens ("blood_and_urine") cannot say which one a result came from. A
+ * white cell count there is the blood count only in thousands per microlitre: a urinalysis counts white cells per
+ * microlitre or per microscope field.
+ */
+function namesBlood(specimen: unknown) {
+  return typeof specimen === "string" && specimen.toLowerCase().split(/[^a-z]+/u).includes("blood");
+}
+
 function readLabSpecimenKind(value: unknown): BrowserVaultLabSpecimenKind | null {
-  return value === "serum" || value === "plasma" || value === "whole_blood"
-    ? value
-    : null;
+  const kind = typeof value === "string" ? value.trim().toLowerCase() : null;
+  return kind === "serum" || kind === "plasma" || kind === "whole_blood" ? kind : null;
 }
 
 export function labResultRowMatchesFilters(
@@ -105,8 +139,7 @@ export function sortBrowserVaultLabResultRows(
 }
 
 function normalizeMetricFilterKey(metricKey: string): string {
-  return resolveLabResultMetricDefinition(metricKey)?.key
-    ?? normalizeMetricKey(metricKey);
+  return resolveLabResultMetricDefinition(metricKey)?.key ?? normalizeMetricKey(metricKey);
 }
 
 function readArray(value: unknown): unknown[] {
@@ -115,7 +148,7 @@ function readArray(value: unknown): unknown[] {
 
 function readRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
+    ? (value as Record<string, unknown>)
     : null;
 }
 

@@ -1,12 +1,16 @@
+import { notificationHistoryIntent } from './notification-history-fixtures.ts'
 import { SYNTHETIC_SLEEP_CARD } from './support/sleep-card-fixture.js'
 import { MURPH_WEEKLY_USAGE_OPTIMIZER_AUTOMATION } from '../src/assistant/weekly-usage-optimizer.ts'
 import { readTestMurphDynamicToolRequest } from './support/codex-app-server.ts'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { extractCodexAssistantProviderUsage } from '../src/assistant/providers/helpers.js'
+import { normalizeAssistantProviderConfig } from '@murphai/operator-config/assistant/provider-config'
+import { pruneHostedCodexHomeToSessionReferencedRollouts, resolveAssistantStatePaths } from '@murphai/runtime-state/node'
 import { tmpdir } from 'node:os'
 
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import type {
   AssistantProviderSessionOptions,
@@ -209,6 +213,16 @@ const AVAILABILITY_CONFLICT_INSTRUCTIONS = [
   AVAILABILITY_CONFLICT_BLOCK_END,
 ].join('\n')
 
+const listNotificationPriorDeliveries = vi.fn<() => Promise<ReturnType<typeof notificationHistoryIntent>[]>>()
+
+beforeEach(() => {
+  listNotificationPriorDeliveries.mockReset().mockResolvedValue([])
+  vi.doMock('../src/assistant/outbox/store.js', async (importOriginal) => ({
+    ...await importOriginal<typeof import('../src/assistant/outbox/store.js')>(),
+    listAssistantOutboxIntentsForAutoReplyRoute: listNotificationPriorDeliveries,
+  }))
+})
+
 afterEach(() => {
   vi.resetModules()
   vi.unstubAllEnvs()
@@ -219,6 +233,7 @@ afterEach(() => {
   vi.doUnmock('../src/assistant/runtime-state-service.js')
   vi.doUnmock('../src/assistant/execution-context.js')
   vi.doUnmock('../src/assistant/outbox.js')
+  vi.doUnmock('../src/assistant/outbox/store.js')
   vi.doUnmock('../src/assistant/store.js')
   vi.doUnmock('../src/assistant/session-resolution.js')
   vi.doUnmock('../src/assistant/turn-plan.js')
@@ -319,14 +334,16 @@ test('connected-channel greeting selects isolated output-only continuation and r
     expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledOnce()
     const request = mocks.executeCodexTurnWithRecovery.mock.calls[0]![0]
     expect(request.profile).toEqual({
-      nativeResumePolicy: 'disabled', promptProfile: 'operator-message',
+      promptProfile: 'operator-message',
       threadScope: 'isolated-thread', toolProfile: 'output-only-turn',
     })
     expect(request.input.prompt).toContain('Do not restart onboarding')
     expect(request.input.prompt).not.toContain('PREMADE_WELCOME_SENTINEL')
     expect(request.hostedToolContext).toBeNull()
     expect(deliverMessage).toHaveBeenCalledOnce()
-    expect(mocks.applyAssistantSessionCodexResumeStateAction).not.toHaveBeenCalled()
+    expect(mocks.persistAssistantTurnAndSession).toHaveBeenCalledWith(expect.objectContaining({
+      providerResumeStateAction: 'preserve-existing',
+    }))
   } finally {
     await rm(vault, { recursive: true, force: true })
   }
@@ -587,7 +604,7 @@ test('sendAssistantNotificationLocal persists the turn before outbound delivery 
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -667,7 +684,7 @@ test('sendAssistantNotificationLocal persists the turn before outbound delivery 
   }))
 
   const hostedDefaultTarget = createCodexTarget({
-    model: 'gpt-6.1-sol-mini',
+    model: 'gpt-6.2-sol-mini',
   })
   const { sendAssistantNotificationLocal } = await import(
     '../src/assistant/notification-turn.ts'
@@ -829,6 +846,7 @@ test('sendAssistantNotificationLocal aborts before outbound delivery when the pr
 
   expect(deliverMessage).not.toHaveBeenCalled()
   expect(mocks.persistAssistantTurnAndSession).not.toHaveBeenCalled()
+  expect(mocks.clearAssistantSessionCodexResumeState).not.toHaveBeenCalled()
   expect(mocks.createAssistantRuntimeStateService).not.toHaveBeenCalled()
 })
 
@@ -1171,7 +1189,7 @@ test('sendAssistantNotificationLocal sends required exact text without a provide
         notificationMode: 'deterministic-exact-text',
       },
       provider: 'codex-cli',
-      providerModel: 'gpt-6.1-sol',
+      providerModel: 'gpt-6.2-sol',
       sessionId: initialSession.sessionId,
       turnId: 'turn-exact',
     }),
@@ -1845,7 +1863,8 @@ test('an organic same-route reply supersedes the exact-text signup welcome throu
   }
 })
 
-test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery keys centrally', async () => {
+async function sendHostedLinqNotificationText(text: string, deliveryIdempotencyKey?: string,
+  authorizeBubble = (_key?: string) => true, staged: string[] = []) {
   const linqSession = createAssistantSession({
     binding: {
       actorId: 'actor-linq',
@@ -1864,18 +1883,19 @@ test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery 
     response: JSON.stringify({
       kind: 'send_message',
       privateSummary: 'summary',
-      text: 'Hosted Linq notification',
+      text,
     }),
     session: linqSession,
   })
-  const deliverMessage = vi.fn(async () => ({
-    delivery: null,
-    intent: {
-      intentId: 'intent-hosted-linq-notification',
-    },
-    kind: 'queued',
-    session: linqSession,
-  }))
+  const deliverMessage = vi.fn(async (input: Record<string, unknown>) => {
+    staged.push(String(input.deliveryIdempotencyKey))
+    return {
+      delivery: null,
+      intent: { intentId: 'intent-hosted-linq-notification' },
+      kind: 'queued',
+      session: linqSession,
+    }
+  })
   const mocks = {
     createAssistantRuntimeStateService: vi.fn(() => ({
       outbox: {
@@ -1901,7 +1921,7 @@ test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery 
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -1958,9 +1978,7 @@ test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery 
   vi.doMock('../src/assistant/service-turn-routes.js', () => ({
     resolveAssistantTurnRoute: mocks.resolveAssistantTurnRoute,
   }))
-  vi.doMock('../src/assistant/turns.js', () => ({
-    createAssistantTurnId: () => 'turn-hosted-linq-notification',
-  }))
+  vi.doUnmock('../src/assistant/turns.js')
   vi.doMock('../src/assistant/channel-adapters.js', async () => {
     const actual = await vi.importActual<
       typeof import('../src/assistant/channel-adapters.ts')
@@ -1980,9 +1998,13 @@ test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery 
   )
 
   await sendAssistantNotificationLocal({
+    deliveryIdempotencyKey,
+    threadId: 'thread-linq',
     executionContext: {
       hosted: {
         memberId: 'member-hosted',
+        resolveScheduledLinqRoute: async request => ({ clinicalReplyAuthorized: authorizeBubble(request.idempotencyKey),
+          target: 'thread-linq', threadIsDirect: true }),
         userEnvKeys: [],
       },
     },
@@ -1996,13 +2018,59 @@ test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery 
     vault: '/vaults/test',
   })
 
-  expect(deliverMessage).toHaveBeenCalledWith(
+  return deliverMessage.mock.calls.map(([call]) => call)
+}
+
+test('sendAssistantNotificationLocal derives hosted Linq deterministic delivery keys centrally', async () => {
+  const calls = await sendHostedLinqNotificationText('Hosted Linq notification')
+
+  expect(calls).toEqual([
     expect.objectContaining({
       channel: 'linq',
       deliveryIdempotencyKey: expect.stringMatching(/^sha256:[0-9a-f]{64}$/u),
       deliveryTransportIdempotent: true,
+      message: 'Hosted Linq notification',
     }),
+  ])
+})
+
+test('sendAssistantNotificationLocal sends each --- bubble of a Linq notification as its own message', async () => {
+  const calls = await sendHostedLinqNotificationText(
+    'Sleep held steady all week.\n---\nRecovery bounced back by Sunday.',
   )
+
+  expect(calls.map((call) => call.message)).toEqual([
+    'Sleep held steady all week.',
+    'Recovery bounced back by Sunday.',
+  ])
+  const finalKey = String(calls[1]!.deliveryIdempotencyKey)
+  expect(finalKey).toMatch(/^sha256:[0-9a-f]{64}$/u)
+  expect(calls[0]).toEqual(expect.objectContaining({
+    answeredMailboxItemIds: [],
+    dedupeToken: `${finalKey}:bubble:0`,
+    deliveryIdempotencyKey: `${finalKey}:bubble:0`,
+    deliveryTransportIdempotent: true,
+  }))
+  expect(calls[1]).toEqual(expect.objectContaining({
+    deliveryTransportIdempotent: true,
+  }))
+})
+
+
+test('private scheduled detail stamps each outbox bubble with the originating run', async () => {
+  const finalKey = 'clinical-change:v1:synthetic-run:detail'
+  const calls = await sendHostedLinqNotificationText('Synthetic first.\n---\nSynthetic second.\n---\nSynthetic last.', finalKey)
+  const key = calls.at(-1)!.deliveryIdempotencyKey
+  expect(key).toMatch(/^clinical-change:v1:synthetic-run:detail:turn_[a-f0-9]{32}$/u)
+  expect(calls.map(call => call.deliveryIdempotencyKey)).toEqual([`${key}:bubble:0`, `${key}:bubble:1`, key])
+})
+
+test('a downgrade between detail bubbles leaves just the first reply in the outbox', async () => {
+  const finalKey = 'clinical-change:v1:synthetic-run:detail'
+  const staged: string[] = []
+  await expect(sendHostedLinqNotificationText('Synthetic first.\n---\nSynthetic second.\n---\nSynthetic last.', finalKey,
+    key => Boolean(key?.endsWith(':bubble:0')), staged)).rejects.toThrow()
+  expect(staged).toEqual([expect.stringMatching(/^clinical-change:v1:synthetic-run:detail:turn_[a-f0-9]{32}:bubble:0$/u)])
 })
 
 test('sendAssistantNotificationLocal derives hosted notification keys from resolved delivery target', async () => {
@@ -2079,7 +2147,7 @@ test('sendAssistantNotificationLocal derives hosted notification keys from resol
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -2260,7 +2328,7 @@ test('sendAssistantNotificationLocal passes user-facing provider text through be
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -2427,7 +2495,7 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -2555,7 +2623,6 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
         turnTrigger: 'manual-deliver',
       }),
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'system-notification',
         threadScope: 'isolated-thread',
         toolProfile: 'output-only-turn',
@@ -2584,8 +2651,12 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
   expect(scheduledNewsletterResult.postTurnDeliveryExpectations).toBeUndefined()
 
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledWith(
-    expect.not.objectContaining({
-      profile: expect.anything(),
+    expect.objectContaining({
+      profile: {
+        promptProfile: 'conversation',
+        threadScope: 'isolated-thread',
+        toolProfile: 'provider-turn',
+      },
     }),
   )
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledWith(
@@ -2598,7 +2669,7 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
   expect(mocks.persistAssistantTurnAndSession).toHaveBeenCalledWith(
     expect.objectContaining({
       assistantTranscriptStandaloneContext: true,
-      providerResumeStateAction: 'persist-from-provider-turn',
+      providerResumeStateAction: 'preserve-existing',
     }),
   )
 
@@ -2621,7 +2692,6 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledWith(
     expect.objectContaining({
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'conversation',
         threadScope: 'isolated-thread',
         toolProfile: 'provider-turn',
@@ -2676,7 +2746,6 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
       // top-level; the message-input copy alone never fires in production.
       onProviderRequestStarted: expect.any(Function),
       profile: expect.objectContaining({
-        nativeResumePolicy: 'disabled',
         threadScope: 'isolated-thread',
         toolProfile: 'maintenance-turn',
       }),
@@ -2738,7 +2807,6 @@ test('sendAssistantNotificationLocal isolates detached provider results without 
         ),
       }),
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'maintenance',
         threadScope: 'isolated-thread',
         toolProfile: 'maintenance-turn',
@@ -3370,7 +3438,10 @@ test('sendAssistantNotificationLocal keeps scheduled group reads and offers mode
         .toBe(groupPermissionOfferTool)
       expect(hostedToolContext?.groupSharedReader).toBe(groupSharedReader)
       expect(hostedToolContext?.groupTool).toBeNull()
-      expect(providerInput.profile).toBeUndefined()
+      expect(providerInput.profile).toEqual({
+        promptProfile: 'conversation',
+        threadScope: 'isolated-thread', toolProfile: 'provider-turn',
+      })
       expect(groupSharedRead).not.toHaveBeenCalled()
 
       await providerInput.onProviderRequestStarted?.({
@@ -3482,7 +3553,7 @@ test('sendAssistantNotificationLocal keeps scheduled group reads and offers mode
   expect(providerStartHook).toHaveBeenCalledTimes(1)
 })
 
-test('sendAssistantNotificationLocal forwards one hosted context and leaves audience gating to the ordinary planner', async () => {
+test('sendAssistantNotificationLocal forwards one hosted context and leaves audience gating to the isolated conversation planner', async () => {
   const providerResult = createProviderResult({
     response: '```json\n{"kind":"skip","privateSummary":"No group update required."}\n```',
   })
@@ -3509,7 +3580,10 @@ test('sendAssistantNotificationLocal forwards one hosted context and leaves audi
       expect(providerInput.hostedToolContext?.groupSharedReader).toEqual({
         request: groupSharedRead,
       })
-      expect(providerInput.profile).toBeUndefined()
+      expect(providerInput.profile).toEqual({
+        promptProfile: 'conversation',
+        threadScope: 'isolated-thread', toolProfile: 'provider-turn',
+      })
       return {
         kind: 'succeeded',
         providerTurn: providerResult,
@@ -3541,7 +3615,7 @@ test.each(['authorized', 'ordinary', 'wrong-occurrence', 'wrong-trigger', 'not-h
     const occurrenceAt = '2030-01-10T12:00:00.000Z'
     const providerResult = createProviderResult({
       codexThreadId: 'synthetic-review-thread',
-      response: '{"kind":"skip","privateSummary":"Biweekly usage review completed."}',
+      response: '{"kind":"skip","privateSummary":"Monthly usage review completed."}',
     })
     const sharedPlan = createSharedPlan()
     sharedPlan.conversationPolicy.audience.threadIsDirect = scenario !== 'group'
@@ -3560,12 +3634,12 @@ test.each(['authorized', 'ordinary', 'wrong-occurrence', 'wrong-trigger', 'not-h
       vault: '/vaults/synthetic-review',
     })
     const providerInput = mocks.executeCodexTurnWithRecovery.mock.calls[0]?.[0]
-    expect(providerInput?.profile).toEqual(scenario === 'authorized' ? {
-      nativeResumePolicy: 'disabled', promptProfile: 'conversation',
+    expect(providerInput?.profile).toEqual({
+      promptProfile: 'conversation',
       threadScope: 'isolated-thread', toolProfile: 'provider-turn',
-    } : undefined)
+    })
     expect(mocks.persistAssistantTurnAndSession).toHaveBeenCalledWith(expect.objectContaining({
-      providerResumeStateAction: scenario === 'authorized' ? 'preserve-existing' : 'persist-from-provider-turn',
+      providerResumeStateAction: 'preserve-existing',
     }))
     expect(result.response).toBeNull()
     expect(deliverMessage).not.toHaveBeenCalled()
@@ -3599,10 +3673,10 @@ test('usage optimizer isolation preserves foreground resume on terminal failure'
     providerOutcome: {
       acceptedNoReplyDeliveryContextOrdinals: [], additionalUsages: [],
       assistantContractFingerprint: providerResult.assistantContractFingerprint,
-      attemptCount: 1, codexContinuation: providerResult.codexContinuation,
+      codexContinuation: providerResult.codexContinuation,
       codexRolloutRelativePath: null, codexThreadId: 'synthetic-review-thread',
       error: providerError, kind: 'failed_terminal', providerRequestOutcome: 'failed',
-      providerTurnId: null, rawEvents: [], reactions: [], route: providerResult.route,
+      rawEvents: [], reactions: [], route: providerResult.route,
       session: providerResult.session, usage: null, usageAttribution: null,
     },
   })
@@ -3614,9 +3688,8 @@ test('usage optimizer isolation preserves foreground resume on terminal failure'
     scheduledOccurrenceAt: occurrenceAt, turnTrigger: 'automation-cron',
     vault: '/vaults/synthetic-review',
   })).rejects.toBe(providerError)
-  expect(mocks.applyAssistantSessionCodexResumeStateAction).toHaveBeenCalledWith(expect.objectContaining({
-    action: 'preserve-existing', session: providerResult.session,
-  }))
+  expect(mocks.persistAssistantTurnAndSession).not.toHaveBeenCalled()
+  expect(mocks.createAssistantRuntimeStateService).not.toHaveBeenCalled()
 })
 
 test('a private device-activity run reaches its event-keyed effects, and no poll, through the real tool context', async () => {
@@ -3696,7 +3769,7 @@ test('a private device-activity run reaches its event-keyed effects, and no poll
     deviceActivityOccurrence: occurrence,
     executionContext: {
       hosted: {
-        clinicalRecordsConnectLinkTool: { createConnectLink },
+        clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
         memberId: 'member-sync-run',
         phoneCalls: { start: startCall, status: vi.fn(), stop: vi.fn() },
         pollTool: { request: pollRequest },
@@ -4262,7 +4335,7 @@ test('manual meal estimation has isolated vault tools and one private reply', as
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledWith(
     expect.objectContaining({
       profile: {
-        nativeResumePolicy: 'disabled', promptProfile: 'conversation',
+        promptProfile: 'conversation',
         threadScope: 'isolated-thread', toolProfile: 'provider-turn',
       },
     }),
@@ -4327,7 +4400,6 @@ test('sendAssistantNotificationLocal delivers ordinary context handoff text thro
         sandbox: 'danger-full-access',
       }),
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'conversation',
         threadScope: 'isolated-thread',
         toolProfile: 'output-only-turn',
@@ -4342,7 +4414,7 @@ test('sendAssistantNotificationLocal delivers ordinary context handoff text thro
   expect(mocks.persistAssistantTurnAndSession).toHaveBeenCalledWith(
     expect.objectContaining({
       assistantTranscriptText: response,
-      providerResumeStateAction: 'clear',
+      providerResumeStateAction: 'preserve-existing',
     }),
   )
   expect(mocks.recordAssistantUsageEvent).toHaveBeenCalledTimes(1)
@@ -4424,8 +4496,209 @@ test.each(['send_message', 'skip'] as const)('group missed-day notifications iso
   if (kind === 'skip') expect(deliverMessage).not.toHaveBeenCalled()
   else expect(deliverMessage).toHaveBeenCalledWith(expect.objectContaining({ message: 'Alex, your reading post is missing from yesterday.', card: null, media: [] }))
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledWith(expect.objectContaining({ profile: {
-    nativeResumePolicy: 'disabled', promptProfile: 'conversation', threadScope: 'isolated-thread', toolProfile: 'game-host-turn',
+    promptProfile: 'conversation', threadScope: 'isolated-thread', toolProfile: 'game-host-turn',
   } }))
+})
+
+test('recap capacity retries retain the generation, native thread and usage basis across the twenty-minute boundary', async () => {
+  const vault = await mkdtemp(path.join(tmpdir(), 'recap-capacity-'))
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const start = Date.parse('2036-08-25T18:00:00Z')
+  vi.setSystemTime(start)
+  try {
+    const scope = { eventId: 'game-recap:game_synthetic', gameId: 'game_synthetic', pairFingerprint: '0123456789abcdef0123456789abcdef', show: true as const }
+    const request = vi.fn().mockResolvedValue({ result: { status: 'ok', recapGame: { recovered: false } } })
+    const recordUsage = vi.fn(async (_record: import('@murphai/hosted-execution/assistant-usage').AssistantUsageRecord) => undefined)
+    const providerResult = createProviderResult()
+    const nativeThreadId = '00000000-0000-4000-8000-000000000001'
+    const rolloutRelativePath = `sessions/2036/08/25/rollout-2036-08-25T18-00-00-${nativeThreadId}.jsonl`
+    const error = new VaultCliError('ASSISTANT_CODEX_FAILED', 'Synthetic capacity refusal', { codexErrorInfo: 'flexUnavailable', retryable: true })
+    const nativeThreads: Array<string | null> = []
+    let complete = false
+    const tiers: Array<string | null | undefined> = []
+    const { mocks, deliverMessage, sendAssistantNotificationLocal } = await loadNotificationTurnHarness({
+      providerResult, realUsage: true, turnId: 'recap-attempt',
+      onExecuteCodexTurnWithRecovery: async input => {
+        tiers.push(input.input.serviceTier)
+        nativeThreads.push(input.resolvedSession.codexResume?.threadId ?? null)
+        const usage = extractCodexAssistantProviderUsage({
+          providerConfig: normalizeAssistantProviderConfig({ model: 'gpt-6.2-sol', modelProvider: 'hosted-openai' }),
+          rawEvents: complete ? [{ method: 'thread/tokenUsage/updated', params: { threadId: 'recap-native-thread', turnId: 'recap-turn',
+            tokenUsage: { total: { inputTokens: 100, outputTokens: 20, totalTokens: 120, cachedInputTokens: 0, reasoningOutputTokens: 0 },
+              last: { inputTokens: 100, outputTokens: 20, totalTokens: 120, cachedInputTokens: 0, reasoningOutputTokens: 0 } } } },
+            { method: 'turn/completed', params: { threadId: 'recap-native-thread', turn: { id: 'recap-turn', status: 'completed' } } }] : [],
+          serviceTier: input.input.serviceTier,
+        })
+        if (complete) {
+          input.hostedToolContext?.recordSavedGameRecapChatLine?.('Leo and Ava finished their game.')
+          return { kind: 'succeeded', providerTurn: { ...providerResult, codexThreadId: nativeThreadId, codexRolloutRelativePath: rolloutRelativePath, transcriptBoundary: 'start', usage } }
+        }
+        return { kind: 'failed_terminal', error, providerRequestOutcome: 'failed',
+          assistantContractFingerprint: 'a'.repeat(64), codexContinuation: { kind: 'explicit-structured-history' },
+          codexThreadId: nativeThreadId, codexRolloutRelativePath: rolloutRelativePath, transcriptBoundary: 'start',
+          acceptedNoReplyDeliveryContextOrdinals: [], reactions: [], rawEvents: [],
+          route: providerResult.route, session: input.resolvedSession, additionalUsages: [], usageAttribution: null,
+          usage,
+        }
+      },
+    })
+    const notification: AssistantNotificationInput = {
+      channel: 'linq', deliveryIdempotencyKey: scope.eventId, deliveryTarget: 'synthetic-game-thread',
+      threadId: 'synthetic-game-thread', threadIsDirect: false, serviceTier: 'flex',
+      executionContext: { hosted: { gameRecapScope: scope, groupTool: { request }, memberId: 'synthetic-group', userEnvKeys: [], usageRecorder: { recordUsage } } },
+      instructions: 'Make the game recap.', responsePolicy: { kind: 'require_game_recap', ...scope }, vault,
+    }
+    for (const elapsed of [0, 5 * 60_000, 20 * 60_000 - 1]) {
+      vi.setSystemTime(start + elapsed)
+      await expect(sendAssistantNotificationLocal(notification)).rejects.toBe(error)
+      if (elapsed === 0) {
+        const operatorHomeRoot = path.join(vault, 'synthetic-operator')
+        const rollout = path.join(operatorHomeRoot, '.codex-hosted', rolloutRelativePath)
+        await mkdir(path.dirname(rollout), { recursive: true })
+        await writeFile(rollout, 'synthetic native history\n')
+        await pruneHostedCodexHomeToSessionReferencedRollouts({ operatorHomeRoot,
+          assistantStateRoot: resolveAssistantStatePaths(vault).assistantStateRoot, nativeMemoryRetention: 'read-artifacts' })
+        expect(await readFile(rollout, 'utf8')).toBe('synthetic native history\n')
+        const { listAssistantSessions } = await import('../src/assistant/store.js')
+        expect(await listAssistantSessions(vault)).toEqual([expect.objectContaining({
+          createdAt: new Date(start).toISOString(), binding: expect.objectContaining({ channel: null, threadId: null }),
+          codexResume: expect.objectContaining({ threadId: nativeThreadId }),
+        })])
+      }
+    }
+    expect(tiers).toEqual(['flex', 'flex', 'flex'])
+    expect(nativeThreads).toEqual([null, nativeThreadId, nativeThreadId])
+    expect(recordUsage.mock.calls.map(call => call[0])).toEqual([
+      ...Array.from({ length: 3 }, () => expect.objectContaining({ tokenPricingBasis: 'openai-flex', providerRequestOutcome: 'failed' })),
+    ])
+    expect(request.mock.calls.every(call => call[0].recapRead.failed === undefined)).toBe(true)
+    expect(deliverMessage).not.toHaveBeenCalled()
+    expect(providerResult.session.codexResume).toBeNull()
+    complete = true
+    vi.setSystemTime(start + 20 * 60_000)
+    await sendAssistantNotificationLocal(notification)
+    expect(tiers).toEqual(['flex', 'flex', 'flex', null])
+    expect(nativeThreads).toEqual([null, nativeThreadId, nativeThreadId, nativeThreadId])
+    expect(recordUsage).toHaveBeenLastCalledWith(expect.objectContaining({ tokenPricingBasis: 'standard', inputTokens: 100, outputTokens: 20, providerRequestOutcome: 'succeeded' }))
+    request.mockResolvedValue({ result: { status: 'ok', chatLine: 'Leo and Ava finished their game.' } })
+    await sendAssistantNotificationLocal(notification)
+    expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledTimes(4)
+    expect(nativeThreads).toHaveLength(4)
+    // A genuinely new generation has its own budget and native thread.
+    request.mockResolvedValue({ result: { status: 'ok', recapGame: { recovered: false } } })
+    const remake = { ...scope, eventId: `${scope.eventId}:synthetic_request` }
+    await sendAssistantNotificationLocal({ ...notification, deliveryIdempotencyKey: remake.eventId,
+      responsePolicy: { kind: 'require_game_recap', ...remake },
+      executionContext: { hosted: { ...notification.executionContext!.hosted!, gameRecapScope: remake } } })
+    expect(recordUsage).toHaveBeenLastCalledWith(expect.objectContaining({ tokenPricingBasis: 'openai-flex', inputTokens: 100, outputTokens: 20, providerRequestOutcome: 'succeeded' }))
+    expect(new Set(recordUsage.mock.calls.map(([record]) => record.usageId)).size).toBe(5)
+    expect(nativeThreads).toEqual([null, nativeThreadId, nativeThreadId, nativeThreadId, null])
+  } finally {
+    vi.useRealTimers()
+    await rm(vault, { recursive: true, force: true })
+  }
+})
+
+test.each(['initial', 'remake'] as const)('standard-tier recap capacity failure settles the %s generation after the Flex budget', async generation => {
+  const vault = await mkdtemp(path.join(tmpdir(), 'recap-standard-capacity-'))
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const start = Date.parse('2036-08-25T18:00:00Z')
+  vi.setSystemTime(start)
+  try {
+    const eventId = `game-recap:game_synthetic${generation === 'remake' ? ':synthetic_request' : ''}`
+    const scope = { eventId, gameId: 'game_synthetic', pairFingerprint: '0123456789abcdef0123456789abcdef', show: true as const }
+    const chatLine = 'Leo and Ava finished their game.'
+    const request = vi.fn().mockResolvedValue({ result: { status: 'ok', recapGame: { recovered: false } } })
+    const flexError = new VaultCliError('ASSISTANT_CODEX_FAILED', 'Synthetic Flex capacity refusal', { codexErrorInfo: 'flexUnavailable', retryable: true })
+    const standardError = new VaultCliError('ASSISTANT_CODEX_FAILED', 'Synthetic standard capacity refusal', { codexErrorInfo: 'serverOverloaded', retryable: true })
+    const tiers: Array<string | null | undefined> = []
+    const { deliverMessage, mocks, sendAssistantNotificationLocal } = await loadNotificationTurnHarness({
+      providerResult: createProviderResult(), turnId: 'recap-standard-capacity',
+      onExecuteCodexTurnWithRecovery: async input => {
+        tiers.push(input.input.serviceTier)
+        throw input.input.serviceTier === 'flex' ? flexError : standardError
+      },
+    })
+    const notification: AssistantNotificationInput = {
+      channel: 'linq', deliveryIdempotencyKey: eventId, deliveryTarget: 'synthetic-game-thread',
+      threadId: 'synthetic-game-thread', threadIsDirect: false, serviceTier: 'flex',
+      executionContext: { hosted: { gameRecapScope: scope, groupTool: { request }, memberId: 'synthetic-group', userEnvKeys: [] } },
+      instructions: 'Make the game recap.', responsePolicy: { kind: 'require_game_recap', ...scope }, vault,
+    }
+    await expect(sendAssistantNotificationLocal(notification)).rejects.toBe(flexError)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(deliverMessage).not.toHaveBeenCalled()
+    vi.setSystemTime(start + 20 * 60_000)
+    request.mockResolvedValueOnce({ result: { status: 'ok', recapGame: { recovered: false } } })
+      .mockResolvedValueOnce(generation === 'initial'
+        ? { result: { status: 'ok', chatLine } }
+        : { result: { status: 'unavailable', error: 'recap_generation_retired' } })
+    const result = await sendAssistantNotificationLocal(notification)
+    expect(tiers).toEqual(['flex', null])
+    expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledTimes(2)
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(request).toHaveBeenLastCalledWith({ action: 'read_game',
+      origin: { kind: 'game_recap', gameId: scope.gameId, eventId }, recapRead: { kind: 'recover', failed: true } })
+    if (generation === 'initial') {
+      expect(result.response).toBe(chatLine)
+      expect(deliverMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: chatLine }))
+    } else {
+      expect(result.decision.kind).toBe('skip')
+      expect(result.response).toBeNull()
+      expect(deliverMessage).not.toHaveBeenCalled()
+    }
+  } finally {
+    vi.useRealTimers()
+    await rm(vault, { recursive: true, force: true })
+  }
+})
+
+test('recap recovery delivers one accepted fallback line and link without another model turn', async () => {
+  const eventId = 'game-recap:game_synthetic'
+  const chatLine = 'The morning walks made the week.\nWatch the recap: https://recaps.murph.test/recap/game_synthetic'
+  const request = vi.fn()
+    .mockResolvedValueOnce({ result: { status: 'ok', chatLine } })
+  const { deliverMessage, mocks, sendAssistantNotificationLocal } = await loadNotificationTurnHarness({
+    providerResult: createProviderResult({ response: 'The model must not run.' }),
+    turnId: 'turn-recovered-recap',
+  })
+  const scope = { eventId, gameId: 'game_synthetic', pairFingerprint: '0123456789abcdef0123456789abcdef', show: true as const }
+  const result = await sendAssistantNotificationLocal({
+    channel: 'linq', deliveryIdempotencyKey: eventId, deliveryTarget: 'synthetic-game-thread',
+    executionContext: { hosted: { gameRecapScope: scope, groupTool: { request }, memberId: 'synthetic-group', userEnvKeys: [] } },
+    instructions: 'Recover and announce the game recap.',
+    responsePolicy: { kind: 'require_game_recap', ...scope },
+    threadId: 'synthetic-game-thread', threadIsDirect: false, vault: '/synthetic-vault',
+  })
+  expect(result.response).toBe(chatLine)
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(request).toHaveBeenLastCalledWith({ action: 'read_game', origin: { kind: 'game_recap', gameId: scope.gameId, eventId }, recapRead: { kind: 'recover' } })
+  expect(deliverMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: chatLine, card: null, media: [] }))
+  expect(mocks.executeCodexTurnWithRecovery).not.toHaveBeenCalled()
+})
+
+test('failed recap regeneration completes silently using the normal turn profile', async () => {
+  const vault = await mkdtemp(path.join(tmpdir(), 'recap-failure-'))
+  try {
+  const scope = { eventId: 'game-recap:game_synthetic:replacement', gameId: 'game_synthetic', pairFingerprint: '0123456789abcdef0123456789abcdef', show: true as const }
+  const request = vi.fn().mockResolvedValueOnce({ result: { status: 'ok', recapGame: { recovered: false } } })
+    .mockResolvedValueOnce({ result: { status: 'unavailable', error: 'recap_generation_retired' } })
+  const { deliverMessage, mocks, sendAssistantNotificationLocal } = await loadNotificationTurnHarness({
+    providerResult: createProviderResult({ response: 'unused' }), turnId: 'failed-recap-replacement',
+    onExecuteCodexTurnWithRecovery: async () => { throw new Error('Synthetic provider failure') },
+  })
+  const result = await sendAssistantNotificationLocal({ channel: 'linq', deliveryIdempotencyKey: scope.eventId,
+    deliveryTarget: 'synthetic-game-thread', threadId: 'synthetic-game-thread', threadIsDirect: false,
+    executionContext: { hosted: { gameRecapScope: scope, groupTool: { request }, memberId: 'synthetic-group', userEnvKeys: [] } },
+    instructions: 'Make the game recap.', responsePolicy: { kind: 'require_game_recap', ...scope }, vault })
+  expect(result.decision.kind).toBe('skip')
+  expect(result.response).toBeNull()
+  expect(deliverMessage).not.toHaveBeenCalled()
+  expect(request).toHaveBeenLastCalledWith({ action: 'read_game', origin: { kind: 'game_recap', gameId: scope.gameId, eventId: scope.eventId }, recapRead: { kind: 'recover', failed: true } })
+  expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    profile: { promptProfile: 'conversation', threadScope: 'isolated-thread', toolProfile: 'provider-turn' },
+  }))
+  } finally { await rm(vault, { recursive: true, force: true }) }
 })
 
 test.each(['game-recap:game_synthetic', 'game-recap:game_synthetic:synthetic_request'])('game recap notifications deliver and persist the accepted chat line exactly: %s', async (eventId) => {
@@ -4495,7 +4768,6 @@ test.each(['game-recap:game_synthetic', 'game-recap:game_synthetic:synthetic_req
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledWith(
     expect.objectContaining({
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'conversation',
         threadScope: 'isolated-thread',
         toolProfile: 'game-host-turn',
@@ -4770,6 +5042,71 @@ test('sendAssistantNotificationLocal abandons queued delivery when deferred comm
   )
 })
 
+test('sendAssistantNotificationLocal abandons every queued bubble when deferred commit fails', async () => {
+  const providerSession = createAssistantSession({
+    binding: {
+      actorId: 'actor-linq-bubbles',
+      channel: 'linq',
+      conversationKey: null,
+      delivery: { kind: 'thread', target: 'thread-linq-bubbles' },
+      identityId: 'identity-linq-bubbles',
+      threadId: 'thread-linq-bubbles',
+      threadIsDirect: true,
+    },
+  })
+  const providerResult = createProviderResult({
+    response: JSON.stringify({
+      kind: 'send_message',
+      privateSummary: 'Queued two-bubble recap.',
+      text: 'Sleep held steady.\n---\nRecovery bounced back.',
+    }),
+    session: providerSession,
+  })
+  const { deliverMessage, mocks, sendAssistantNotificationLocal } =
+    await loadNotificationTurnHarness({
+      providerResult,
+      turnId: 'turn-notification-deferred-bubbles-commit-failure',
+    })
+  for (const intentId of ['intent-bubble-first', 'intent-bubble-final']) {
+    deliverMessage.mockResolvedValueOnce({
+      delivery: null,
+      deliveryError: null,
+      intent: { intentId },
+      kind: 'queued',
+      session: providerSession,
+    })
+  }
+  const commitError = new Error('durable notification commit failed')
+  mocks.persistAssistantTurnAndSession.mockRejectedValueOnce(commitError)
+
+  await expect(
+    sendAssistantNotificationLocal({
+      deferCommitUntilDeliveryAccepted: true,
+      deliveryDispatchMode: 'queue-only',
+      executionContext: {
+        hosted: null,
+      },
+      instructions: 'Queue this scheduled recap.',
+      vault: '/vaults/deferred-bubbles-commit-failure',
+    }),
+  ).rejects.toBe(commitError)
+
+  expect(deliverMessage).toHaveBeenCalledTimes(2)
+  expect(deliverMessage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    message: 'Sleep held steady.',
+  }))
+  expect(deliverMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    message: 'Recovery bounced back.',
+  }))
+  expect(mocks.markAssistantOutboxIntentMirrorTerminalById).toHaveBeenCalledTimes(2)
+  for (const [index, intentId] of ['intent-bubble-first', 'intent-bubble-final'].entries()) {
+    expect(mocks.markAssistantOutboxIntentMirrorTerminalById).toHaveBeenNthCalledWith(
+      index + 1,
+      expect.objectContaining({ intentId, status: 'abandoned' }),
+    )
+  }
+})
+
 test('sendAssistantNotificationLocal keeps a queued model reply when the terminal diagnostic write fails', async () => {
   const providerSession = createAssistantSession()
   const providerResult = createProviderResult({
@@ -4802,6 +5139,7 @@ test('sendAssistantNotificationLocal keeps a queued model reply when the termina
     transcripts: { append: vi.fn(async () => undefined) },
     sessions: { save: vi.fn(async (session: AssistantSession) => session), resolve: vi.fn(async () => ({ session: providerSession })) },
     outbox: {
+      createIntent: vi.fn(async () => ({ intentId: 'intent-bootstrap' })),
       deliverMessage,
     },
 
@@ -5050,7 +5388,7 @@ test('sendAssistantNotificationLocal surfaces failed delivery results', async ()
   const sharedPlan = createSharedPlan()
   const primaryRoute = createRoute({
     providerOptions: {
-      model: 'gpt-6.1-sol-primary',
+      model: 'gpt-6.2-sol-primary',
     },
     routeId: 'route-primary',
   })
@@ -5095,7 +5433,7 @@ test('sendAssistantNotificationLocal surfaces failed delivery results', async ()
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -5176,7 +5514,7 @@ test('sendAssistantNotificationLocal surfaces failed delivery results', async ()
   expect(mocks.createAssistantRuntimeStateService.mock.results[0]?.value.turns.createReceipt)
     .toHaveBeenCalledWith(expect.objectContaining({
       provider: 'codex-cli',
-      providerModel: 'gpt-6.1-sol-primary',
+      providerModel: 'gpt-6.2-sol-primary',
     }))
   expect((deliveryError as Error & {
     details?: Record<string, unknown>
@@ -5188,7 +5526,7 @@ test('sendAssistantNotificationLocal surfaces failed delivery results', async ()
     assistantNotificationProvider: 'codex-cli',
     assistantNotificationProviderBaseUrlOrigin: null,
     assistantNotificationProviderBaseUrlPath: null,
-    assistantNotificationProviderModel: 'gpt-6.1-sol-primary',
+    assistantNotificationProviderModel: 'gpt-6.2-sol-primary',
     assistantNotificationRouteId: 'route-primary',
     assistantNotificationStage: 'delivery',
   })
@@ -5212,7 +5550,7 @@ test('sendAssistantNotificationLocal forwards provider response media to deliver
   const sharedPlan = createSharedPlan()
   const primaryRoute = createRoute({
     providerOptions: {
-      model: 'gpt-6.1-sol-primary',
+      model: 'gpt-6.2-sol-primary',
     },
     routeId: 'route-primary',
   })
@@ -5262,7 +5600,7 @@ test('sendAssistantNotificationLocal forwards provider response media to deliver
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -5356,29 +5694,31 @@ test('sendAssistantNotificationLocal forwards provider response media to deliver
 })
 
 test('sendAssistantNotificationLocal annotates terminal provider failures with route context', async () => {
-  const providerSession = createAssistantSession()
+  const resolvedSession = createAssistantSession()
+  const providerSession = createAssistantSession({
+    binding: { ...resolvedSession.binding, threadIsDirect: true },
+  })
   const sharedPlan = createSharedPlan()
   const providerError = new Error('provider route returned 404')
   const primaryRoute = createRoute({
     routeId: 'route-primary',
     providerOptions: {
-      model: 'gpt-6.1-sol-primary',
+      model: 'gpt-6.2-sol-primary',
     },
   })
   const route = createRoute({
     routeId: 'route-provider-failure',
     providerOptions: {
-      model: 'gpt-6.1-sol-mini',
+      model: 'gpt-6.2-sol-mini',
     },
   })
   const mocks = {
-    applyAssistantSessionCodexResumeStateAction: vi.fn(
-      async () => providerSession,
-    ),
     executeCodexTurnWithRecovery: vi.fn(async () => ({
+      additionalUsages: [],
       error: providerError,
       kind: 'failed_terminal',
       route,
+      session: providerSession,
     })),
     normalizeAssistantExecutionContext: vi.fn((value) => value),
     resolveAssistantExecutionDefaultTarget: vi.fn((input) =>
@@ -5387,7 +5727,7 @@ test('sendAssistantNotificationLocal annotates terminal provider failures with r
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -5396,7 +5736,7 @@ test('sendAssistantNotificationLocal annotates terminal provider failures with r
       timezone: 'Australia/Sydney',
     })),
     resolveAssistantSessionForMessage: vi.fn(async () => ({
-      session: providerSession,
+      session: resolvedSession,
     })),
     resolveAssistantTurnRoute: vi.fn(() => primaryRoute),
     resolveAssistantTurnSharedPlan: vi.fn(async () => sharedPlan),
@@ -5426,16 +5766,6 @@ test('sendAssistantNotificationLocal annotates terminal provider failures with r
   vi.doMock('../src/assistant/codex-turn-runner.js', () => ({
     executeCodexTurnWithRecovery: mocks.executeCodexTurnWithRecovery,
   }))
-  vi.doMock('../src/assistant/turn-finalizer.js', async (importOriginal) => {
-    const actual = await importOriginal<
-      typeof import('../src/assistant/turn-finalizer.js')
-    >()
-    return {
-      ...actual,
-      applyAssistantSessionCodexResumeStateAction:
-        mocks.applyAssistantSessionCodexResumeStateAction,
-    }
-  })
   vi.doMock('../src/assistant/service-turn-routes.js', () => ({
     resolveAssistantTurnRoute: mocks.resolveAssistantTurnRoute,
   }))
@@ -5465,14 +5795,15 @@ test('sendAssistantNotificationLocal annotates terminal provider failures with r
     assistantNotificationProvider: 'codex-cli',
     assistantNotificationProviderBaseUrlOrigin: null,
     assistantNotificationProviderBaseUrlPath: null,
-    assistantNotificationProviderModel: 'gpt-6.1-sol-mini',
+    assistantNotificationProviderModel: 'gpt-6.2-sol-mini',
     assistantNotificationProviderNonReplayableWork: false,
     assistantNotificationRouteId: 'route-provider-failure',
     assistantNotificationStage: 'provider',
+    assistantNotificationThreadIsDirect: true,
   })
 })
 
-test('sendAssistantNotificationLocal clears rejected resume state before surfacing a terminal provider failure', async () => {
+test('a failed scheduled turn leaves the conversation saved thread untouched', async () => {
   const providerError = new Error('provider rejected stale notification resume')
   const providerSession = createAssistantSession({
     resumeState: {
@@ -5491,14 +5822,12 @@ test('sendAssistantNotificationLocal clears rejected resume state before surfaci
         additionalUsages: [],
         assistantContractFingerprint:
           providerResult.assistantContractFingerprint,
-        attemptCount: 1,
         codexContinuation: providerResult.codexContinuation,
         codexRolloutRelativePath: null,
         codexThreadId: null,
         error: providerError,
         kind: 'failed_terminal',
         providerRequestOutcome: 'failed',
-        providerTurnId: null,
         rawEvents: [],
         reactions: [],
         route: providerResult.route,
@@ -5519,78 +5848,19 @@ test('sendAssistantNotificationLocal clears rejected resume state before surfaci
     }),
   ).rejects.toBe(providerError)
 
-  expect(
-    mocks.applyAssistantSessionCodexResumeStateAction,
-  ).toHaveBeenCalledWith({
-    action: 'clear',
-    assistantContractFingerprint:
-      providerResult.assistantContractFingerprint,
-    codexRolloutRelativePath: null,
-    codexThreadId: null,
-    routeFingerprint: 'route-primary',
-    threadCompatibilityFingerprint: 'route-primary',
-    session: providerSession,
-    vault: '/vaults/notification-rejected-resume',
-  })
-})
-
-test('sendAssistantNotificationLocal persists accepted resume state before surfacing a terminal provider failure', async () => {
-  const providerError = new Error('notification failed after provider start')
-  const providerSession = createAssistantSession()
-  const providerResult = createProviderResult({
-    codexThreadId: 'accepted-notification-thread',
-    session: providerSession,
-  })
-  const { mocks, sendAssistantNotificationLocal } =
-    await loadNotificationTurnHarness({
-      providerOutcome: {
-        acceptedNoReplyDeliveryContextOrdinals: [],
-        additionalUsages: [],
-        assistantContractFingerprint:
-          providerResult.assistantContractFingerprint,
-        attemptCount: 1,
-        codexContinuation: providerResult.codexContinuation,
-        codexRolloutRelativePath:
-          'sessions/2026/07/14/accepted-notification-thread.jsonl',
-        codexThreadId: 'accepted-notification-thread',
-        error: providerError,
-        kind: 'failed_terminal',
-        providerRequestOutcome: 'failed',
-        providerTurnId: 'accepted-notification-turn',
-        rawEvents: [],
-        reactions: [],
-        route: providerResult.route,
-        session: providerSession,
-        usage: null,
-        usageAttribution: null,
-      },
-      providerResult,
-      turnId: 'turn-notification-accepted-resume',
-    })
-
-  await expect(
-    sendAssistantNotificationLocal({
-      executionContext: { hosted: null },
-      instructions: 'Evaluate the scheduled notification',
-      scheduledOccurrenceAt: '2026-07-18T15:00:00.000Z',
-      vault: '/vaults/notification-accepted-resume',
+  expect(mocks.recordAssistantUsageEvent).toHaveBeenCalledWith(expect.objectContaining({
+    providerResult: expect.objectContaining({
+      session: expect.objectContaining({
+        resumeState: {
+          routeFingerprint: 'route-stale-notification-resume',
+          threadId: 'stale-notification-thread',
+        },
+      }),
     }),
-  ).rejects.toBe(providerError)
-
-  expect(
-    mocks.applyAssistantSessionCodexResumeStateAction,
-  ).toHaveBeenCalledWith({
-    action: 'persist-from-provider-turn',
-    assistantContractFingerprint:
-      providerResult.assistantContractFingerprint,
-    codexRolloutRelativePath:
-      'sessions/2026/07/14/accepted-notification-thread.jsonl',
-    codexThreadId: 'accepted-notification-thread',
-    routeFingerprint: 'route-primary',
-    threadCompatibilityFingerprint: 'route-primary',
-    session: providerSession,
-    vault: '/vaults/notification-accepted-resume',
-  })
+  }))
+  expect(mocks.persistAssistantTurnAndSession).not.toHaveBeenCalled()
+  expect(mocks.clearAssistantSessionCodexResumeState).not.toHaveBeenCalled()
+  expect(mocks.createAssistantRuntimeStateService).not.toHaveBeenCalled()
 })
 
 test('sendAssistantNotificationLocal drops generated email thread subjects before outbound delivery dispatch', async () => {
@@ -5651,7 +5921,7 @@ test('sendAssistantNotificationLocal drops generated email thread subjects befor
     resolveAssistantExecutionOperatorDefaults: vi.fn((input) =>
       input.executionContext?.hosted?.defaultTarget
         ? {
-            ...(input.defaults ?? {}),
+            ...input.defaults,
             backend: input.executionContext.hosted.defaultTarget,
           }
         : (input.defaults ?? null),
@@ -5833,7 +6103,7 @@ function createProviderOptions(
   return serializeAssistantProviderSessionOptions({
     approvalPolicy: 'never',
     provider: 'codex-cli',
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider: 'hosted-openai',
     reasoningEffort: 'medium',
     sandbox: 'danger-full-access',
@@ -5851,7 +6121,7 @@ function createRoute(input?: {
     label: 'Primary',
     provider: input?.provider ?? 'codex-cli',
     providerOptions: createProviderOptions(input?.providerOptions),
-    routeId: input?.routeId ?? 'route-primary',
+    routeFingerprint: input?.routeId ?? 'route-primary',
   }
 }
 
@@ -6237,7 +6507,7 @@ function createCodexTarget(
     approvalPolicy: 'never',
     codexCommand: null,
     codexHome: null,
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider: 'hosted-openai',
     oss: false,
     profile: null,
@@ -6276,6 +6546,8 @@ function createSharedPlan(): AssistantTurnSharedPlan {
 }
 
 async function loadNotificationTurnHarness(input: {
+  realUsage?: boolean
+  priorDeliveries?: ReturnType<typeof notificationHistoryIntent>[]
   realChannelTyping?: boolean
   onExecuteCodexTurnWithRecovery?: (
     providerInput: NotificationTurnProviderInput,
@@ -6300,24 +6572,11 @@ async function loadNotificationTurnHarness(input: {
   }))
   const sharedPlan = input.sharedPlan ?? createSharedPlan()
   const mocks = {
-    applyAssistantSessionCodexResumeStateAction: vi.fn(
-      async (actionInput: { session: AssistantSession }) => actionInput.session,
-    ),
-    resolveAssistantProviderResumeStateAction: vi.fn((actionInput: {
-      codexThreadId: string | null
-      threadScope: 'isolated-thread' | 'session-thread'
-    }) => {
-      if (actionInput.threadScope === 'isolated-thread') {
-        return 'preserve-existing' as const
-      }
-      return actionInput.codexThreadId
-        ? 'persist-from-provider-turn' as const
-        : 'clear' as const
-    }),
     createAssistantRuntimeStateService: vi.fn(() => ({
       transcripts: { append: vi.fn(async () => undefined) },
       sessions: { save: vi.fn(async (session: AssistantSession) => session), resolve: vi.fn(async () => ({ session: input.providerResult.session })) },
       outbox: {
+        createIntent: vi.fn(async () => ({ intentId: 'intent-bootstrap' })),
         deliverMessage,
       },
 
@@ -6354,7 +6613,7 @@ async function loadNotificationTurnHarness(input: {
     resolveAssistantExecutionOperatorDefaults: vi.fn((targetInput) =>
       targetInput.executionContext?.hosted?.defaultTarget
         ? {
-            ...(targetInput.defaults ?? {}),
+            ...targetInput.defaults,
             backend: targetInput.executionContext.hosted.defaultTarget,
           }
         : (targetInput.defaults ?? null),
@@ -6382,12 +6641,14 @@ async function loadNotificationTurnHarness(input: {
   vi.doMock('@murphai/operator-config/operator-config', () => ({
     resolveAssistantOperatorDefaults: mocks.resolveAssistantOperatorDefaults,
   }))
-  vi.doMock('@murphai/operator-config/assistant-backend', () => ({
+  vi.doMock('@murphai/operator-config/assistant-backend', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@murphai/operator-config/assistant-backend')>(),
     createDefaultLocalAssistantModelTarget: () => createCodexTarget(),
   }))
   vi.doMock('../src/assistant/runtime-state-service.js', () => ({
     createAssistantRuntimeStateService: mocks.createAssistantRuntimeStateService,
   }))
+  listNotificationPriorDeliveries.mockResolvedValue(input.priorDeliveries ?? [])
   vi.doMock('../src/assistant/outbox.js', async (importOriginal) => {
     const actual = await importOriginal<typeof import('../src/assistant/outbox.js')>()
     return {
@@ -6413,18 +6674,15 @@ async function loadNotificationTurnHarness(input: {
   vi.doMock('../src/assistant/codex-turn-runner.js', () => ({
     executeCodexTurnWithRecovery: mocks.executeCodexTurnWithRecovery,
   }))
-  vi.doMock('../src/assistant/service-usage.js', () => ({
+  vi.doMock('../src/assistant/service-usage.js', async (importOriginal) => input.realUsage
+    ? await importOriginal<typeof import('../src/assistant/service-usage.js')>() : ({
     recordAdditionalAssistantUsageEvents: mocks.recordAdditionalAssistantUsageEvents,
     recordAssistantUsageEvent: mocks.recordAssistantUsageEvent,
   }))
   vi.doMock('../src/assistant/turn-finalizer.js', () => ({
-    applyAssistantSessionCodexResumeStateAction:
-      mocks.applyAssistantSessionCodexResumeStateAction,
     clearAssistantSessionCodexResumeState:
       mocks.clearAssistantSessionCodexResumeState,
     persistAssistantTurnAndSession: mocks.persistAssistantTurnAndSession,
-    resolveAssistantProviderResumeStateAction:
-      mocks.resolveAssistantProviderResumeStateAction,
   }))
   vi.doMock('../src/assistant/service-turn-routes.js', () => ({
     resolveAssistantTurnRoute: mocks.resolveAssistantTurnRoute,
@@ -6433,7 +6691,7 @@ async function loadNotificationTurnHarness(input: {
     const actual = await importOriginal<typeof import('../src/assistant/turns.js')>()
     return {
       ...actual,
-      createAssistantTurnId: () => input.turnId,
+      createAssistantTurnId: input.realUsage ? actual.createAssistantTurnId : () => input.turnId,
     }
   })
   vi.doMock('../src/assistant/channel-typing.js', async (importOriginal) => input.realChannelTyping
@@ -6513,7 +6771,6 @@ function createProviderResult(input?: {
   return {
     assistantContractFingerprint:
       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-    attemptCount: 1,
     provider: 'codex-cli',
     codexContinuation: {
       kind: 'explicit-structured-history',
@@ -6530,7 +6787,6 @@ function createProviderResult(input?: {
     route: input?.route ?? createRoute(),
     session,
     stderr: '',
-    stdout: '',
     transcriptResponse:
       input?.transcriptResponse === undefined
         ? input?.response ?? 'provider response'
@@ -6585,7 +6841,11 @@ describe('game bootstrap notification delivery', () => {
     expect(send).toHaveBeenCalledOnce()
     expect(harness.mocks.executeCodexTurnWithRecovery).toHaveBeenCalledOnce()
     expect(harness.deliverMessage).not.toHaveBeenCalled()
-    expect(result.deliveryOutcome).toMatchObject({ kind: 'sent', intentId: null, delivery: { target: 'provider-chat', providerThreadId: 'provider-chat', sentAt: receipt.acceptedAt } })
+    expect(result.deliveryOutcome).toMatchObject({ kind: 'sent', intentId: 'intent-bootstrap', delivery: { target: 'provider-chat', providerThreadId: 'provider-chat', sentAt: receipt.acceptedAt } })
+    const createdIntents = harness.mocks.createAssistantRuntimeStateService.mock.results.flatMap(result => result.value.outbox.createIntent.mock.calls)
+    expect(createdIntents).toEqual([[expect.objectContaining({
+      turnId: 'turn-bootstrap', message, initialState: { status: 'sent', delivery: expect.objectContaining({ providerMessageId: receipt.providerMessageId }) },
+    })]])
     expect(harness.mocks.persistAssistantTurnAndSession).toHaveBeenCalledOnce()
   })
 
@@ -6651,5 +6911,63 @@ test.each(['note', 'blank', 'malformed', 'skip'] as const)(
     expect(deliverMessage).toHaveBeenCalledWith(expect.objectContaining({ card: SYNTHETIC_SLEEP_CARD, message: expected }))
     expect(mocks.persistAssistantTurnAndSession).toHaveBeenCalledWith(expect.objectContaining({ assistantTranscriptText: expected }))
     expect(expected).not.toMatch(/privateSummary|Synthetic private reasoning|malformed decision/u)
+  },
+)
+
+test.each([
+  { kind: 'allow_send_or_skip', scheduled: false },
+  { kind: 'allow_send_or_skip', scheduled: true },
+  { kind: 'require_send', scheduled: false },
+] as const)('notification $kind (scheduled: $scheduled) receives only its allowed accepted-delivery context', async ({ kind, scheduled }) => {
+  const providerResult = createProviderResult({ response: JSON.stringify({ kind: 'send_message', text: 'A useful new question?', privateSummary: 'Uncovered task.' }) })
+  const sharedPlan = createSharedPlan()
+  sharedPlan.conversationPolicy.audience = { ...sharedPlan.conversationPolicy.audience,
+    channel: 'linq', threadId: 'synthetic-room', threadIsDirect: false,
+    explicitTarget: 'synthetic-room', deliveryPolicy: 'explicit-target-override' }
+  // A prior import must retain the same mock when this harness supplies history.
+  await import('../src/assistant/notification-history.ts')
+  const harness = await loadNotificationTurnHarness({ providerResult, sharedPlan,
+    priorDeliveries: [notificationHistoryIntent()], turnId: 'turn-history' })
+  await harness.sendAssistantNotificationLocal({ channel: 'linq', threadId: 'synthetic-room',
+    threadIsDirect: false, deliveryTarget: 'synthetic-room', responsePolicy: { kind },
+    ...(scheduled ? { scheduledOccurrenceAt: '2030-03-04T20:05:00.000Z' } : {}),
+    instructions: 'Ask one useful question.', vault: '/tmp/synthetic-notification-vault' })
+  const call = harness.mocks.executeCodexTurnWithRecovery.mock.calls[0]![0]
+  if (kind === 'allow_send_or_skip') {
+    expect(call.input.prompt).toContain('Ava, are you taking your walk today?')
+    expect(call.input.prompt).toContain('explicitly requested repeats')
+  } else expect(call.input.prompt).not.toContain('Accepted messages')
+  expect(call.profile).toEqual({ promptProfile: scheduled ? 'conversation' : 'system-notification',
+    threadScope: 'isolated-thread', toolProfile: scheduled ? 'provider-turn' : 'output-only-turn' })
+})
+
+test.each(['game_missed_check_in', 'game_group_missed_check_in', 'game_evening_check_in'] as const)(
+  '%s gets accepted-message history only when a prior question could cover it', async kind => {
+    const pair = { kind: 'game_missed_check_in' as const, gameId: 'game_synthetic', eventId: 'game-missed:game_synthetic:one:2030-03-04',
+      memberId: 'one', firstMissedDate: '2030-03-04', pairFingerprint: 'a'.repeat(32) }
+    const group = { kind: 'game_group_missed_check_in' as const, eventId: 'game-missed:synthetic-group:group:2030-03-04', roomId: 'synthetic-group',
+      firstMissedDate: '2030-03-04', pairFingerprint: 'a'.repeat(32), conversationLaneSeq: '7',
+      batch: [{ gameId: 'game_synthetic', termsVersion: 1, remainingMemberIds: ['one', 'two'], misses: [{ memberId: 'one', missedDates: ['2030-03-04'] }] }] }
+    const evening = { kind: 'game_evening_check_in' as const, eventId: 'game-evening:synthetic-group:2030-03-05', roomId: 'synthetic-group',
+      date: '2030-03-05', expiresAt: '2030-03-06T01:30:00.000Z', conversationLaneSeq: '7',
+      batch: [{ gameId: 'game_synthetic', termsVersion: 1, memberIds: ['one', 'two'], dayIndex: 1 }] }
+    const policy = kind === 'game_missed_check_in' ? pair : kind === 'game_group_missed_check_in' ? group : evening
+    const hosted = { memberId: 'synthetic-group', userEnvKeys: [],
+      ...(kind === 'game_missed_check_in' ? { gameMissedCheckInScope: pair } : kind === 'game_group_missed_check_in' ? { gameMissedCheckInScope: group } : {}) }
+    const sharedPlan = createSharedPlan()
+    sharedPlan.conversationPolicy.audience = { ...sharedPlan.conversationPolicy.audience,
+      channel: 'linq', threadId: 'synthetic-room', threadIsDirect: false,
+      explicitTarget: 'synthetic-room', deliveryPolicy: 'explicit-target-override' }
+    await import('../src/assistant/notification-history.ts')
+    const harness = await loadNotificationTurnHarness({ sharedPlan, turnId: `history-${kind}`,
+      providerResult: createProviderResult({ response: JSON.stringify({ kind: 'skip', privateSummary: 'Synthetic.' }) }),
+      priorDeliveries: [notificationHistoryIntent()] })
+    await harness.sendAssistantNotificationLocal({ channel: 'linq', threadId: 'synthetic-room', threadIsDirect: false,
+      deliveryTarget: 'synthetic-room', deliveryIdempotencyKey: policy.eventId, responsePolicy: policy,
+      executionContext: { hosted },
+      instructions: 'Synthetic game notice.', vault: '/tmp/synthetic-notification-vault' })
+    const prompt = harness.mocks.executeCodexTurnWithRecovery.mock.calls[0]![0].input.prompt
+    if (kind === 'game_evening_check_in') expect(prompt).toContain('Ava, are you taking your walk today?')
+    else expect(prompt).not.toContain('Accepted messages')
   },
 )

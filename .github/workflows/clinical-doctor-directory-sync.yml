@@ -1,0 +1,93 @@
+name: Clinical Doctor Directory Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Re-import all CMS clinicians even when the current CMS and portal directory snapshot matches the doctor directory database.
+        type: boolean
+        default: false
+      dry_run:
+        description: Download and match the full CMS snapshot without writing to the doctor directory database.
+        type: boolean
+        default: false
+  schedule:
+    # Weekly in the middle of the US night: Tuesdays at 08:17 UTC (3:17 AM EST / 12:17 AM PST).
+    - cron: '17 8 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clinical-doctor-directory-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync CMS doctors & clinicians directory
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version: 24.22.1
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download public CMS Care Compare datasets and the NPPES monthly archive
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cms-doctors"
+          pnpm --dir apps/web --silent exec node --import tsx scripts/fetch-cms-clinical-doctors.ts \
+            --out-dir "$RUNNER_TEMP/cms-doctors" \
+            > "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
+          cat "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
+
+      # The directory has its own database; this job never touches the primary database.
+      - name: Import CMS clinicians into the doctor directory database
+        env:
+          MURPH_DOCTOR_DIRECTORY_DB_URL: ${{ !inputs.dry_run && secrets.MURPH_DOCTOR_DIRECTORY_WRITE_DB_URL || '' }}
+          FORCE_IMPORT: ${{ inputs.force && '1' || '0' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" != "1" ] && [ -z "${MURPH_DOCTOR_DIRECTORY_DB_URL}" ]; then
+            echo "::error::MURPH_DOCTOR_DIRECTORY_WRITE_DB_URL is required to sync the doctor directory."
+            exit 1
+          fi
+
+          args=(
+            --clinicians "$RUNNER_TEMP/cms-doctors/clinicians.csv"
+            --affiliations "$RUNNER_TEMP/cms-doctors/affiliations.csv"
+            --facilities "$RUNNER_TEMP/cms-doctors/facilities.csv"
+            --nppes "$RUNNER_TEMP/cms-doctors/nppes.zip"
+            --min-rows 500000
+          )
+          if [ "$DRY_RUN" = "1" ]; then
+            args+=(--dry-run)
+          elif [ "$FORCE_IMPORT" != "1" ]; then
+            args+=(--skip-if-unchanged)
+          fi
+
+          pnpm --dir apps/web --silent exec node --conditions=react-server --import tsx \
+            scripts/import-cms-clinical-doctors.ts "${args[@]}" \
+            > "$RUNNER_TEMP/cms-doctors/import-summary.json"
+          cat "$RUNNER_TEMP/cms-doctors/import-summary.json"
+
+          {
+            echo "## Clinical Doctor Directory Sync"
+            echo '```json'
+            cat "$RUNNER_TEMP/cms-doctors/import-summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

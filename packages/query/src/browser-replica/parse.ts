@@ -1,3 +1,7 @@
+import { medicalSummarySchema } from "../medical-summary-model.ts";
+import { DETAILED_WORKOUT_TYPES } from "./activity-session-types.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { requireNonNegativeDecimalSeq } from "@murphai/contracts/browser-vault";
 import type { CanonicalRecordClass } from "../canonical-entities.ts";
 import type { OverviewWeeklySampleSummary } from "../overview.ts";
 import type { TimelineEntry } from "../timeline.ts";
@@ -12,6 +16,7 @@ import type {
 import { experimentOutcomeSchema } from "@murphai/contracts/experiment-outcome";
 import { parseJournalTiming } from "@murphai/contracts/journal-presentation";
 import { memoryDisplayNameSchema, memoryDemographicsSchema, companionMealsProjectionSchema } from "@murphai/contracts";
+import * as z from "@murphai/contracts/zod-runtime";
 import {
   BROWSER_VAULT_REPLICA_POLICY_ID,
   BROWSER_VAULT_REPLICA_SCHEMA,
@@ -55,14 +60,53 @@ import {
   requireBrowserVaultMetricBucketId,
   type BrowserVaultMetricBucketId,
 } from "./metric-buckets.ts";
-import { BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA } from "./lab-results.ts";
+import { BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA, labFastingStatus, labParentResultStatus } from "./lab-results.ts";
 import { BROWSER_VAULT_METRIC_ROW_SCHEMA } from "./metric-points.ts";
+
+/** Each local day's run distance in the vault, for the last year. Absent on replicas built before it shipped: unknown, never zero. */
+const sleepTimingSchema = z.array(z.object({
+  date: z.iso.date(), startAt: z.isoDateTime({ offset: true }), endAt: z.isoDateTime({ offset: true }),
+  timeZone: z.string().min(1),
+}).strict());
+
+const sessionSchema = z.object({
+  type: z.enum(["run", "walk", "sauna", "hiit", "basketball", "other"]),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
+  minutes: z.number().positive().max(1440),
+  zones: z.object({
+    provider: z.enum(["whoop", "garmin", "apple_watch", "apple_health", "fitbit", "google_health"]),
+    first: z.number().int().min(0).max(20),
+    minutes: z.array(z.number().nonnegative().max(1440)).min(1).max(20),
+    reportedAt: z.isoDateTime({offset:true}).optional(),
+  }).strict().optional(),
+}).strict();
+const strengthSessionsSchema = z.array(z.object({
+  date: z.iso.date(),
+  minutes: z.number().positive().max(1440),
+  provider: z.string(),
+  id: z.string().optional(),
+}));
+const activitySessionsSchema = z.array(sessionSchema);
+const detailedWorkoutsSchema = z.array(sessionSchema.extend({ type: z.enum(DETAILED_WORKOUT_TYPES) }));
+
+const companionRunsProjectionSchema = z.object({
+  schemaVersion: z.literal(1),
+  days: z.array(z.object({
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
+    km: z.number().positive().max(1_000),
+  }).strict()),
+}).strict();
+
+function parseOptionalMedicalSummary(raw: unknown) {
+  const summary = medicalSummarySchema.safeParse(raw);
+  return summary.success ? { medicalSummary: summary.data } : {};
+}
 
 export function parseBrowserVaultReplica(value: unknown, label = "Browser vault replica"): BrowserVaultReplica {
   const record = requireRecord(value, label);
   const schema = requireString(record.schema, `${label}.schema`);
   if (schema !== BROWSER_VAULT_REPLICA_SCHEMA) {
-    throw new TypeError(`${label}.schema must be ${BROWSER_VAULT_REPLICA_SCHEMA}.`);
+    throw new ContractValidationError(`${label}.schema must be ${BROWSER_VAULT_REPLICA_SCHEMA}.`);
   }
   const generatedAt = requireIsoDateTime(record.generatedAt, `${label}.generatedAt`);
   const metricRows = requireArray(record.metricRows, `${label}.metricRows`).map((entry, index) =>
@@ -81,6 +125,14 @@ export function parseBrowserVaultReplica(value: unknown, label = "Browser vault 
     ...(record.generation === undefined
       ? {}
       : { generation: requirePositiveSafeInteger(record.generation, `${label}.generation`) }),
+    ...(record.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            record.memberActionsThrough,
+            `${label}.memberActionsThrough`,
+          ),
+        }),
     hasLabBiomarkers: record.hasLabBiomarkers === undefined
       ? metricRows.some((row) =>
           row.sourceKind === "test-result"
@@ -94,6 +146,13 @@ export function parseBrowserVaultReplica(value: unknown, label = "Browser vault 
     ...(record.demographics === undefined ? {} : { demographics: memoryDemographicsSchema.parse(record.demographics) }),
     ...(record.displayName === undefined ? {} : { displayName: memoryDisplayNameSchema.parse(record.displayName) }),
     ...(record.meals === undefined ? {} : { meals: companionMealsProjectionSchema.parse(record.meals) }),
+    ...(record.sleepTimingProviders === undefined ? {} : { sleepTimingProviders: z.record(z.iso.date(), z.string().min(1)).parse(record.sleepTimingProviders) }),
+    ...(record.sleepTiming === undefined ? {} : { sleepTiming: sleepTimingSchema.parse(record.sleepTiming) }),
+    ...(record.detailedWorkouts === undefined ? {} : { detailedWorkouts: detailedWorkoutsSchema.parse(record.detailedWorkouts) }),
+    ...(record.strengthSessions === undefined ? {} : { strengthSessions: strengthSessionsSchema.parse(record.strengthSessions) }),
+    ...(record.activitySessions === undefined ? {} : { activitySessions: activitySessionsSchema.parse(record.activitySessions) }),
+    ...(record.runs === undefined ? {} : { runs: companionRunsProjectionSchema.parse(record.runs) }),
+    ...parseOptionalMedicalSummary(record.medicalSummary),
     labResultRows: readOptionalArray(record.labResultRows, `${label}.labResultRows`).map((entry, index) =>
       parseLabResultRow(entry, `${label}.labResultRows[${index}]`)
     ),
@@ -136,6 +195,12 @@ export function parseBrowserVaultCoreShard(
     ...(record.demographics === undefined ? {} : { demographics: memoryDemographicsSchema.parse(record.demographics) }),
     ...(record.displayName === undefined ? {} : { displayName: memoryDisplayNameSchema.parse(record.displayName) }),
     ...(record.meals === undefined ? {} : { meals: companionMealsProjectionSchema.parse(record.meals) }),
+    ...(record.sleepTimingProviders === undefined ? {} : { sleepTimingProviders: z.record(z.iso.date(), z.string().min(1)).parse(record.sleepTimingProviders) }),
+    ...(record.sleepTiming === undefined ? {} : { sleepTiming: sleepTimingSchema.parse(record.sleepTiming) }),
+    ...(record.detailedWorkouts === undefined ? {} : { detailedWorkouts: detailedWorkoutsSchema.parse(record.detailedWorkouts) }),
+    ...(record.strengthSessions === undefined ? {} : { strengthSessions: strengthSessionsSchema.parse(record.strengthSessions) }),
+    ...(record.activitySessions === undefined ? {} : { activitySessions: activitySessionsSchema.parse(record.activitySessions) }),
+    ...(record.runs === undefined ? {} : { runs: companionRunsProjectionSchema.parse(record.runs) }),
     policy: parsePolicy(record.policy, `${label}.policy`),
     schema: BROWSER_VAULT_CORE_SHARD_SCHEMA,
     timelineRows: requireArray(record.timelineRows, `${label}.timelineRows`).map((entry, index) =>
@@ -171,7 +236,7 @@ function parseJournalWeekSummary(value: unknown, label: string): JournalWeekSumm
   const record = requireRecord(value, label);
   const activityMinutes = requireFiniteNumber(record.activityMinutes, `${label}.activityMinutes`);
   if (activityMinutes < 0) {
-    throw new TypeError(`${label}.activityMinutes must be non-negative.`);
+    throw new ContractValidationError(`${label}.activityMinutes must be non-negative.`);
   }
   return {
     activityMinutes,
@@ -227,7 +292,7 @@ function parseJournalEventMetrics(
     `${label}.activityMinutes`,
   );
   if (activityMinutes < 0) {
-    throw new TypeError(`${label}.activityMinutes must be non-negative.`);
+    throw new ContractValidationError(`${label}.activityMinutes must be non-negative.`);
   }
   return {
     activityMinutes,
@@ -347,7 +412,7 @@ export async function parseBrowserVaultMetricBucketShard(
   );
   const bucketId = requireBrowserVaultMetricBucketId(record.bucketId, `${label}.bucketId`);
   if (expectedBucketId !== undefined && bucketId !== expectedBucketId) {
-    throw new TypeError(`${label}.bucketId must be ${expectedBucketId}.`);
+    throw new ContractValidationError(`${label}.bucketId must be ${expectedBucketId}.`);
   }
   const series = requireArray(record.series, `${label}.series`).map((entry, index) => {
     const seriesRecord = requireRecord(entry, `${label}.series[${index}]`);
@@ -365,7 +430,7 @@ export async function parseBrowserVaultMetricBucketShard(
   for (const entry of series) {
     const actualBucketId = await getBrowserVaultMetricBucketId(entry.metricKey);
     if (actualBucketId !== bucketId) {
-      throw new TypeError(`${label} contains a metric key assigned to bucket ${actualBucketId}.`);
+      throw new ContractValidationError(`${label} contains a metric key assigned to bucket ${actualBucketId}.`);
     }
   }
   return markBrowserVaultMetricBucketShardVerified({
@@ -385,6 +450,7 @@ export function parseBrowserVaultLabsShard(
 
   return {
     identity: parseShardIdentity(record.identity, `${label}.identity`),
+    ...parseOptionalMedicalSummary(record.medicalSummary),
     labResultRows: requireArray(record.labResultRows, `${label}.labResultRows`).map((entry, index) =>
       parseLabResultRow(entry, `${label}.labResultRows[${index}]`)
     ),
@@ -449,6 +515,14 @@ function parseShardIdentity(
     ...(record.generation === undefined
       ? {}
       : { generation: requirePositiveSafeInteger(record.generation, `${label}.generation`) }),
+    ...(record.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            record.memberActionsThrough,
+            `${label}.memberActionsThrough`,
+          ),
+        }),
     replicaSchema: BROWSER_VAULT_REPLICA_SCHEMA,
     sourceBundleHash: requireString(record.sourceBundleHash, `${label}.sourceBundleHash`),
   };
@@ -458,7 +532,7 @@ function parsePolicy(value: unknown, label: string): BrowserVaultReplicaPolicy {
   const record = requireRecord(value, label);
   const id = requireString(record.id, `${label}.id`);
   if (id !== BROWSER_VAULT_REPLICA_POLICY_ID) {
-    throw new TypeError(`${label}.id must be ${BROWSER_VAULT_REPLICA_POLICY_ID}.`);
+    throw new ContractValidationError(`${label}.id must be ${BROWSER_VAULT_REPLICA_POLICY_ID}.`);
   }
   return {
     bodyPreviewChars: requireNonNegativeInteger(record.bodyPreviewChars, `${label}.bodyPreviewChars`),
@@ -507,27 +581,35 @@ function parseLabResultRow(value: unknown, label: string): BrowserVaultLabResult
   const record = requireRecord(value, label);
   const rowSchema = requireString(record.rowSchema, `${label}.rowSchema`);
   if (rowSchema !== BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA) {
-    throw new TypeError(`${label}.rowSchema must be ${BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA}.`);
+    throw new ContractValidationError(`${label}.rowSchema must be ${BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA}.`);
   }
   const valueNumber = readNullableFiniteNumber(record.value);
   const textValue = readNullableString(record.textValue);
   if (valueNumber === null && textValue === null) {
-    throw new TypeError(`${label} must include a numeric value or textValue.`);
+    throw new ContractValidationError(`${label} must include a numeric value or textValue.`);
   }
   const normalizedValue = readNullableFiniteNumber(record.normalizedValue);
   const normalizedUnit = readNullableString(record.normalizedUnit);
   if ((normalizedValue === null) !== (normalizedUnit === null)) {
-    throw new TypeError(`${label} normalizedValue and normalizedUnit must be provided together.`);
+    throw new ContractValidationError(`${label} normalizedValue and normalizedUnit must be provided together.`);
   }
   if (normalizedValue !== null && valueNumber === null) {
-    throw new TypeError(`${label}.normalizedValue requires a numeric value.`);
+    throw new ContractValidationError(`${label}.normalizedValue requires a numeric value.`);
   }
 
   return {
+    ...(record.collectedAt == null
+      ? {}
+      : { collectedAt: requireString(record.collectedAt, `${label}.collectedAt`) }),
+    ...(record.reportedAt == null
+      ? {}
+      : { reportedAt: requireString(record.reportedAt, `${label}.reportedAt`) }),
     analyte: requireString(record.analyte, `${label}.analyte`),
     biomarkerKey: readNullableString(record.biomarkerKey),
     comparator: readNullableMetricComparator(record.comparator, `${label}.comparator`),
     date: requireString(record.date, `${label}.date`),
+    drawId: record.drawId == null ? null : requireString(record.drawId, `${label}.drawId`),
+    fastingStatus: labFastingStatus(record.fastingStatus),
     flag: readNullableString(record.flag),
     id: requireString(record.id, `${label}.id`),
     labName: readNullableString(record.labName),
@@ -535,6 +617,7 @@ function parseLabResultRow(value: unknown, label: string): BrowserVaultLabResult
     normalizedUnit,
     normalizedValue,
     observedAt: requireString(record.observedAt, `${label}.observedAt`),
+    parentResultStatus: labParentResultStatus(record.parentResultStatus),
     referenceRange: readNullableReferenceRange(record.referenceRange, `${label}.referenceRange`),
     rowSchema,
     sourceLabel: readNullableString(record.sourceLabel),
@@ -551,14 +634,14 @@ function readNullableLabSpecimenKind(
 ): BrowserVaultLabSpecimenKind | null {
   if (value === null || value === undefined) return null;
   if (value === "plasma" || value === "serum" || value === "whole_blood") return value;
-  throw new TypeError(`${label} must be plasma, serum, whole_blood, or null.`);
+  throw new ContractValidationError(`${label} must be plasma, serum, whole_blood, or null.`);
 }
 
 function parseMetricRow(value: unknown, label: string): BrowserVaultMetricRow {
   const record = requireRecord(value, label);
   const rowSchema = requireString(record.rowSchema, `${label}.rowSchema`);
   if (rowSchema !== BROWSER_VAULT_METRIC_ROW_SCHEMA) {
-    throw new TypeError(`${label}.rowSchema must be ${BROWSER_VAULT_METRIC_ROW_SCHEMA}.`);
+    throw new ContractValidationError(`${label}.rowSchema must be ${BROWSER_VAULT_METRIC_ROW_SCHEMA}.`);
   }
   return {
     biomarkerKey: readNullableString(record.biomarkerKey),
@@ -600,7 +683,7 @@ function parseMetricSelectionRow(value: unknown, label: string): BrowserVaultMet
   const record = requireRecord(value, label);
   const selectionSchema = requireString(record.selectionSchema, `${label}.selectionSchema`);
   if (selectionSchema !== "murph.browser-vault.metric-selection.v1") {
-    throw new TypeError(`${label}.selectionSchema must be murph.browser-vault.metric-selection.v1.`);
+    throw new ContractValidationError(`${label}.selectionSchema must be murph.browser-vault.metric-selection.v1.`);
   }
   return {
     biomarkerKey: readNullableString(record.biomarkerKey),
@@ -709,18 +792,18 @@ function parseAssistantSummary(value: unknown, label: string): BrowserVaultAssis
 }
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${label} must be an object.`);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ContractValidationError(`${label} must be an object.`);
   return value as Record<string, unknown>;
 }
 function requireArray(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value)) throw new TypeError(`${label} must be an array.`);
+  if (!Array.isArray(value)) throw new ContractValidationError(`${label} must be an array.`);
   return value.slice();
 }
 function readOptionalArray(value: unknown, label: string): unknown[] {
   return value === undefined ? [] : requireArray(value, label);
 }
 function requireString(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) throw new TypeError(`${label} must be a non-empty string.`);
+  if (typeof value !== "string" || value.length === 0) throw new ContractValidationError(`${label} must be a non-empty string.`);
   return value;
 }
 function requireExpectedSchema<TSchema extends string>(
@@ -729,18 +812,18 @@ function requireExpectedSchema<TSchema extends string>(
   label: string,
 ): TSchema {
   const schema = requireString(value, label);
-  if (schema !== expected) throw new TypeError(`${label} must be ${expected}.`);
+  if (schema !== expected) throw new ContractValidationError(`${label} must be ${expected}.`);
   return expected;
 }
 function requireStringArray(value: unknown, label: string): string[] {
   return requireArray(value, label).map((entry, index) => requireString(entry, `${label}[${index}]`));
 }
 function requireFiniteNumber(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) throw new TypeError(`${label} must be a finite number.`);
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new ContractValidationError(`${label} must be a finite number.`);
   return value;
 }
 function requireBoolean(value: unknown, label: string): boolean {
-  if (typeof value !== "boolean") throw new TypeError(`${label} must be a boolean.`);
+  if (typeof value !== "boolean") throw new ContractValidationError(`${label} must be a boolean.`);
   return value;
 }
 function readNullableFiniteNumber(value: unknown): number | null {
@@ -748,12 +831,12 @@ function readNullableFiniteNumber(value: unknown): number | null {
 }
 function requireNonNegativeInteger(value: unknown, label: string): number {
   const parsed = requireFiniteNumber(value, label);
-  if (!Number.isInteger(parsed) || parsed < 0) throw new TypeError(`${label} must be a non-negative integer.`);
+  if (!Number.isInteger(parsed) || parsed < 0) throw new ContractValidationError(`${label} must be a non-negative integer.`);
   return parsed;
 }
 function requirePositiveSafeInteger(value: unknown, label: string): number {
   const parsed = requireFiniteNumber(value, label);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new TypeError(`${label} must be a positive safe integer.`);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new ContractValidationError(`${label} must be a positive safe integer.`);
   return parsed;
 }
 function readNullableNonNegativeInteger(value: unknown, label: string): number | null {
@@ -761,39 +844,39 @@ function readNullableNonNegativeInteger(value: unknown, label: string): number |
 }
 function readNullableString(value: unknown): string | null {
   if (value === null || value === undefined) return null;
-  if (typeof value !== "string") throw new TypeError("Expected nullable string.");
+  if (typeof value !== "string") throw new ContractValidationError("Expected nullable string.");
   return value;
 }
 function requireIsoDateTime(value: unknown, label: string): string {
   const text = requireString(value, label);
-  if (Number.isNaN(Date.parse(text))) throw new TypeError(`${label} must be an ISO timestamp.`);
+  if (Number.isNaN(Date.parse(text))) throw new ContractValidationError(`${label} must be an ISO timestamp.`);
   return text;
 }
 function requireRecordClass(value: unknown, label: string): CanonicalRecordClass {
   const text = requireString(value, label);
   if (text === "bank" || text === "ledger" || text === "sample" || text === "snapshot") return text;
-  throw new TypeError(`${label} must be a canonical record class.`);
+  throw new ContractValidationError(`${label} must be a canonical record class.`);
 }
 function requireConfidenceLevel(value: unknown, label: string) {
   const text = requireString(value, label);
   if (text === "none" || text === "low" || text === "medium" || text === "high") return text;
-  throw new TypeError(`${label} must be a metric confidence level.`);
+  throw new ContractValidationError(`${label} must be a metric confidence level.`);
 }
 function requireMetricGrain(value: unknown, label: string) {
   const text = requireString(value, label);
   if (text === "instant" || text === "event" || text === "day" || text === "week" || text === "month" || text === "window") return text;
-  throw new TypeError(`${label} must be a metric grain.`);
+  throw new ContractValidationError(`${label} must be a metric grain.`);
 }
 function requireMetricStatistic(value: unknown, label: string) {
   const text = requireString(value, label);
   if (text === "value" || text === "latest" || text === "mean" || text === "median" || text === "min" || text === "max" || text === "sum" || text === "count") return text;
-  throw new TypeError(`${label} must be a metric statistic.`);
+  throw new ContractValidationError(`${label} must be a metric statistic.`);
 }
 function readNullableMetricComparator(value: unknown, label: string) {
   if (value === null || value === undefined) return null;
   const text = requireString(value, label);
   if (text === "<" || text === "<=" || text === ">" || text === ">=") return text;
-  throw new TypeError(`${label} must be a metric comparator.`);
+  throw new ContractValidationError(`${label} must be a metric comparator.`);
 }
 function readNullableReferenceRange(
   value: unknown,
@@ -805,7 +888,7 @@ function readNullableReferenceRange(
   const high = readNullableFiniteNumber(record.high);
   const text = readNullableString(record.text);
   if (low === null && high === null && text === null) {
-    throw new TypeError(`${label} must include low, high, or text.`);
+    throw new ContractValidationError(`${label} must include low, high, or text.`);
   }
   return {
     ...(low !== null ? { low } : {}),
@@ -816,23 +899,23 @@ function readNullableReferenceRange(
 function requireMetricSelectionStatus(value: unknown, label: string) {
   const text = requireString(value, label);
   if (text === "insufficient_data" || text === "no_data" || text === "ready" || text === "stale" || text === "unsupported") return text;
-  throw new TypeError(`${label} must be a metric selection status.`);
+  throw new ContractValidationError(`${label} must be a metric selection status.`);
 }
 function requireMetricGoalStatus(value: unknown, label: string) {
   const text = requireString(value, label);
   if (text === "behind" || text === "met" || text === "no_data" || text === "not_met" || text === "stale" || text === "unsupported") return text;
-  throw new TypeError(`${label} must be a metric goal status.`);
+  throw new ContractValidationError(`${label} must be a metric goal status.`);
 }
 function parseMetricSelectionWarning(value: unknown, label: string): BrowserVaultMetricSelectionRow["warnings"][number] {
   const record = requireRecord(value, label);
   const code = requireString(record.code, `${label}.code`);
   if (code !== "COMPARATOR_VALUE" && code !== "LOW_SAMPLE_COUNT" && code !== "MIXED_SOURCES" && code !== "SOURCE_STALE" && code !== "UNIT_NOT_NORMALIZED" && code !== "METHOD_CHANGED") {
-    throw new TypeError(`${label}.code is not a supported metric selection warning code.`);
+    throw new ContractValidationError(`${label}.code is not a supported metric selection warning code.`);
   }
   return { code, message: requireString(record.message, `${label}.message`) };
 }
 function requireTimelineEntryType(value: unknown, label: string): TimelineEntry["entryType"] {
   const text = requireString(value, label);
   if (text === "assessment" || text === "event" || text === "journal" || text === "sample_summary") return text;
-  throw new TypeError(`${label} must be a timeline entry type.`);
+  throw new ContractValidationError(`${label} must be a timeline entry type.`);
 }

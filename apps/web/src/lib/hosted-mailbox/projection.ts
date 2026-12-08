@@ -1,3 +1,5 @@
+import { parseInput } from "@murphai/hosted-execution/request-input";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   HOSTED_MAILBOX_KINDS,
   HOSTED_MAILBOX_LANES,
@@ -43,6 +45,16 @@ export interface HostedMailboxItemRow {
 
 export type HostedMailboxItemRecord = HostedMailboxItem;
 
+export function committedHostedMailboxWake(item: HostedMailboxItem, expectedUserId: string) {
+  return {
+    expectedUserId,
+    mailboxItemId: item.id,
+    ...(item.lane && item.laneSeq !== undefined && item.userId
+      ? { knownCheckpoint: { lane: item.lane, laneSeq: item.laneSeq, userId: item.userId, ensureWorkspace: true as const } }
+      : {}),
+  };
+}
+
 export interface HostedMailboxRuntimeFetchLaneCursor {
   lane: HostedMailboxLane | string;
   importedSeq: bigint | number | string;
@@ -65,7 +77,7 @@ export async function tryMarkHostedMailboxConversationAiUsageDenied(input: {
       input.afterConversationLaneSeq < 0n
       || input.throughConversationLaneSeq < 0n
     ) {
-      throw new TypeError("Hosted mailbox conversation sequence window is invalid.");
+      throw new ContractValidationError("Hosted mailbox conversation sequence window is invalid.");
     }
     if (
       input.throughConversationLaneSeq <= input.afterConversationLaneSeq
@@ -227,10 +239,10 @@ export async function fetchHostedRuntimeMailboxProjection(input: {
   );
   const retainedAt = new Date(fetchedAt.getTime() - HOSTED_MAILBOX_RETENTION_MS);
   const seenLanes = new Set<HostedMailboxLane>();
-  const lanes = input.lanes.map((cursor, ordinal) => {
+  const lanes = parseInput(input.lanes, () => input.lanes.map((cursor, ordinal) => {
     const lane = requireHostedMailboxLane(cursor.lane);
     if (seenLanes.has(lane)) {
-      throw new TypeError(`Hosted mailbox lane ${JSON.stringify(lane)} was requested more than once.`);
+      throw new ContractValidationError(`Hosted mailbox lane ${JSON.stringify(lane)} was requested more than once.`);
     }
     seenLanes.add(lane);
 
@@ -242,7 +254,7 @@ export async function fetchHostedRuntimeMailboxProjection(input: {
       lane,
       ordinal,
     };
-  });
+  }));
 
   if (lanes.length === 0) {
     return {
@@ -348,7 +360,6 @@ function projectHostedRuntimeMailboxProjectionItem(input: {
   }
 
   return projectHostedMailboxItem({
-    assistantInputLookupKey: null,
     causalSeq: row.itemCausalSeq,
     consumedAt: row.itemConsumedAt,
     createdAt: requireHostedRuntimeMailboxProjectionValue(
@@ -378,7 +389,6 @@ function projectHostedRuntimeMailboxProjectionItem(input: {
       "Hosted mailbox projected item occurredAt",
     ),
     payloadBytes: row.itemPayloadBytes,
-    payloadHash: row.itemPayloadHash,
     payloadInlineCiphertext: row.itemPayloadInlineCiphertext,
     payloadRef: row.itemPayloadRef,
     payloadSchema: requireHostedRuntimeMailboxProjectionValue(
@@ -428,7 +438,7 @@ function requireHostedRuntimeMailboxProjectionValue<T>(
 }
 
 export function projectHostedMailboxItem(
-  record: HostedMailboxItemRow,
+  record: Omit<HostedMailboxItemRow, "assistantInputLookupKey" | "payloadHash">,
   options: {
     payloadAvailabilityAt?: Date | null;
   } = {},
@@ -465,11 +475,11 @@ const HOSTED_MAILBOX_FETCH_LIMIT_MAX = 100;
 // watermark. Exported so cleanup.ts consumes this value rather than restating
 // it. Retention direction is one-way — cleanup depends on the mailbox, never
 // the reverse — so this stays the single definition.
-export const HOSTED_MAILBOX_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+export const HOSTED_MAILBOX_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function normalizeHostedMailboxFetchLimit(value: number): number {
   if (!Number.isSafeInteger(value) || value < 1) {
-    throw new TypeError("Hosted mailbox fetch limit must be a positive integer.");
+    throw new ContractValidationError("Hosted mailbox fetch limit must be a positive integer.");
   }
 
   return Math.min(value, HOSTED_MAILBOX_FETCH_LIMIT_MAX);
@@ -489,7 +499,7 @@ export function normalizeHostedMailboxDate(value: Date | string, label: string):
   const date = value instanceof Date ? value : new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    throw new TypeError(`${label} must be valid.`);
+    throw new ContractValidationError(`${label} must be valid.`);
   }
 
   return date;
@@ -511,7 +521,7 @@ export function normalizeHostedMailboxSeq(
     return BigInt(value);
   }
 
-  throw new TypeError(`${label} must be a non-negative integer.`);
+  throw new ContractValidationError(`${label} must be a non-negative integer.`);
 }
 
 export function requireHostedMailboxLane(value: string): HostedMailboxLane {
@@ -521,7 +531,7 @@ export function requireHostedMailboxLane(value: string): HostedMailboxLane {
     return normalized;
   }
 
-  throw new TypeError(`Hosted mailbox lane is invalid: ${normalized}`);
+  throw new ContractValidationError(`Hosted mailbox lane is invalid: ${normalized}`);
 }
 
 export function requireHostedMailboxKind(value: string): HostedMailboxKind {
@@ -531,7 +541,7 @@ export function requireHostedMailboxKind(value: string): HostedMailboxKind {
     return normalized;
   }
 
-  throw new TypeError(
+  throw new ContractValidationError(
     `Hosted mailbox kind must be one of ${HOSTED_MAILBOX_KINDS.join(", ")}.`,
   );
 }
@@ -540,7 +550,7 @@ export function requireNonEmptyString(value: string, label: string): string {
   const normalized = normalizeNullableString(value);
 
   if (!normalized) {
-    throw new TypeError(`${label} must not be blank.`);
+    throw new ContractValidationError(`${label} must not be blank.`);
   }
 
   return normalized;

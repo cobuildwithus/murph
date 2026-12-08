@@ -74,6 +74,7 @@ export function createHostedRuntimeGroupToolPort(input: {
           buildHostedRuntimeGroupToolPath(),
         ),
         replayOnceOnRetryableFailure: isHostedReplaySafeGroupToolRequest(request),
+        ...(request.action === "read_game" && request.origin.kind === "game_recap" ? { sensitiveResponseBody: { maxBytes: 6 * 1024 * 1024 } } : {}),
         ...(request.action === "read_shared" ? { sensitiveResponseBody: { maxBytes: HOSTED_GROUP_SHARED_READ_RESPONSE_MAX_BYTES } } : {}),
         ...(isParticipantDisplayNameRead
           ? {
@@ -116,11 +117,14 @@ function isHostedReplaySafeGroupToolRequest(
     NonNullable<HostedRuntimePlatform["groupToolPort"]>["request"]
   >[0],
 ): boolean {
-  return request.action === "ask"
+  return request.action === "leave_group"
+    || request.action === "ask"
     || request.action === "handoff"
     || request.action === "ask_current_sender"
     || request.action === "ask_member"
-    || request.action === "record_current_sender_daily_metric";
+    || request.action === "record_current_sender_daily_metric"
+    || request.action === "write_recap"
+    || (request.action === "read_game" && request.origin.kind === "game_recap");
 }
 
 function buildHostedRuntimeGroupToolPath(): string {

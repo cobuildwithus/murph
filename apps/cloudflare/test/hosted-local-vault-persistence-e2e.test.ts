@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -23,6 +23,7 @@ import {
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import { buildAssistantProviderShellCommandCall } from "./helpers/hosted-local-e2e-support.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -38,7 +39,7 @@ const userId = `member_local_vault_persistence_${runId}`;
 const chatId = `chat_local_vault_persistence_${runId}`;
 const linqWebhookSecret = "linq-local-vault-persistence-secret";
 const safeLiveAssistantModel =
-  process.env.MURPH_HOSTED_LOCAL_LIVE_E2E_MODEL?.trim() || "gpt-6.1-sol";
+  process.env.MURPH_HOSTED_LOCAL_LIVE_E2E_MODEL?.trim() || "gpt-6.2-sol";
 const vaultRelativePath = `bank/hosted-e2e/vault-persistence-${runId}.md`;
 const firstMarker = `first-marker-${randomUUID()}`;
 const assistantProviderMode = process.env.MURPH_E2E_ASSISTANT_PROVIDER_MODE === "live"
@@ -221,6 +222,9 @@ function buildRestartCryptoEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
       cryptoEnv[key] = value;
     }
   }
+  if (!cryptoEnv.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM) {
+    throw new Error("Hosted local restart requires a persisted authority signing key.");
+  }
   for (const key of HOSTED_LOCAL_REQUIRED_RESTART_CRYPTO_ENV_KEYS) {
     if (!cryptoEnv[key]?.trim()) {
       throw new Error(`Hosted local restart crypto env is missing ${key}.`);
@@ -234,7 +238,6 @@ const HOSTED_LOCAL_REQUIRED_RESTART_CRYPTO_ENV_KEYS = [
   "HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -249,7 +252,9 @@ const HOSTED_LOCAL_RESTART_CRYPTO_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
+  "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
+  "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -303,28 +308,13 @@ async function readVaultSnapshotText(
   });
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, rawBody, timestamp);
-
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body: rawBody,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
-}
-
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
 }
 
 function buildActivationWake(memberId: string) {

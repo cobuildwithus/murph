@@ -3,6 +3,7 @@ export type {
   HostedBlindIndexParts,
 } from "./contact-privacy-core";
 export {
+  createHostedCustomConnectionActionLookupKeys,
   createHostedGameAudienceLookupKeys,
   createHostedAssistantInputLookupKey,
   createHostedAssistantInputLookupKeyReadCandidates,
@@ -20,6 +21,7 @@ export {
   createHostedLinqChatLookupKeyReadCandidates,
   createHostedLinqMessageLookupKey,
   createHostedLinqMessageLookupKeyReadCandidates,
+  createHostedOpaqueDigest,
   createHostedOpaqueIdentifier,
   createHostedPhoneLookupKey,
   createHostedPhoneLookupKeyReadCandidates,

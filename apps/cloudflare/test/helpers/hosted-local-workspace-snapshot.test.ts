@@ -20,7 +20,7 @@ import {
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
   HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
 } from "@murphai/runtime-state";
 
@@ -28,7 +28,7 @@ import { clearHostedRuntimeCryptoContextEnvelopeCacheForTests } from "../../src/
 import { restoreEncryptedWorkspaceSnapshot } from "../../src/workspace-snapshot-local.ts";
 import {
   createHostedExecutionTestEnv,
-  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
+  TEST_AUTHORITY_PRIVATE_JWK,
   TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
   TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
@@ -301,7 +301,7 @@ async function createFixture() {
 }
 
 async function createSignedRuntimeEnvelope() {
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: "runtime", env: "test", recipient: "cloudflare-automation-secret", rootKeyId, userId,
     }),
@@ -321,15 +321,16 @@ async function createSignedRuntimeEnvelope() {
     wraps: [wrap],
   };
   const signer = await crypto.subtle.importKey(
-    "jwk", { ...TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, key_ops: ["sign"] },
-    { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"],
+    "jwk", { ...TEST_AUTHORITY_PRIVATE_JWK, key_ops: ["sign"] },
+    "ML-DSA-65", false, ["sign"],
   );
   const signature = await crypto.subtle.sign(
-    { name: "ECDSA", hash: "SHA-256" },
+    "ML-DSA-65",
     signer,
     new Uint8Array(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
     signature: Buffer.from(signature).toString("base64"),

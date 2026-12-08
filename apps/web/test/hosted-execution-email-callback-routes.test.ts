@@ -169,13 +169,11 @@ describe("hosted execution email callback routes", () => {
     process.env.HOSTED_EMAIL_SIGNING_SECRET = "test-reply-alias-signing-secret";
 
     const keyPair = await crypto.subtle.generateKey(
-      {
-        name: "ECDSA",
-        namedCurve: "P-256",
-      },
+      "ML-DSA-65",
       true,
       ["sign", "verify"],
     );
+    if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
     const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
     const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
 
@@ -255,6 +253,18 @@ describe("hosted execution email callback routes", () => {
         retryable: false,
       },
     });
+  });
+
+  it("answers 500 when opening stored recipient authority fails", async () => {
+    mocks.readHostedGroupEmailRecipients.mockRejectedValue(new Error("Stored group email authorization grants are invalid."));
+    const response = await groupRecipientsRoute.POST(await createSignedCallbackRequest({
+      body: JSON.stringify({ groupId: "synthetic-group" }),
+      path: HOSTED_EMAIL_GROUP_RECIPIENTS_CALLBACK_PATH,
+      privateJwkJson: currentPrivateJwkJson,
+      userId: "synthetic-runtime",
+    }));
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: { code: "INTERNAL_ERROR" } });
   });
 
   it("keeps transient group-recipient authority unavailability retryable by status", async () => {
@@ -407,35 +417,54 @@ describe("hosted execution email callback routes", () => {
     });
   });
 
-  it("accepts a signed alias-route resolution callback without provider sender authentication", async () => {
+  it.each([
+    { label: "missing proof", authenticatedSender: null, envelopeFrom: "owner@example.com", headerFrom: "owner@example.com", hasRepeatedHeaderFrom: false },
+    { label: "failed proof", authenticatedSender: { dkimAligned: false, dmarcPass: false, spfAligned: false }, envelopeFrom: "owner@example.com", headerFrom: "owner@example.com", hasRepeatedHeaderFrom: false },
+    { label: "mismatched sender", authenticatedSender: AUTHENTICATED_SENDER, envelopeFrom: "outsider@example.com", headerFrom: "owner@example.com", hasRepeatedHeaderFrom: false },
+    { label: "repeated From", authenticatedSender: AUTHENTICATED_SENDER, envelopeFrom: "owner@example.com", headerFrom: "owner@example.com", hasRepeatedHeaderFrom: true },
+  ])("rejects alias input with $label before member lookup", async ({ label: _label, ...sender }) => {
     mocks.readHostedMemberIdByReplyAliasLookupKey.mockResolvedValue("member_123");
-
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
-      body: JSON.stringify({
-        aliasKey: VALID_REPLY_ALIAS_KEY,
-        envelopeFrom: "owner@example.com",
-        hasRepeatedHeaderFrom: false,
-        headerFrom: "Owner <owner@example.com>",
-      }),
+      body: JSON.stringify({ aliasKey: VALID_REPLY_ALIAS_KEY, ...sender }),
       path: HOSTED_EMAIL_RESOLVE_ROUTE_CALLBACK_PATH,
       privateJwkJson: currentPrivateJwkJson,
       userId: HOSTED_EMAIL_ROUTE_RESOLUTION_CALLBACK_USER_ID,
     }));
-
     expect(response.status).toBe(200);
-    expect(mocks.readHostedMemberIdByReplyAliasLookupKey).toHaveBeenCalledWith({
-      prisma: prismaClient,
-      replyAliasLookupKey: VALID_REPLY_ALIAS_KEY,
-    });
-    expect(prismaClient.hostedMember.findUnique).toHaveBeenCalledWith(expect.objectContaining({
-      where: {
-        id: "member_123",
-      },
+    await expect(response.json()).resolves.toEqual({ userId: null });
+    expect(mocks.readHostedMemberIdByReplyAliasLookupKey).not.toHaveBeenCalled();
+    expect(mocks.lookupHostedMemberByVerifiedEmailAddress).not.toHaveBeenCalled();
+  });
+
+  it.each([null, VALID_REPLY_ALIAS_KEY])("rejects comment mailbox confusion before any owner lookup (alias=%s)", async (aliasKey) => {
+    mocks.readHostedMemberIdByReplyAliasLookupKey.mockResolvedValue("member_123");
+    mocks.readHostedMemberIdByAuthorizedDirectPublicSenderAddress.mockResolvedValue("member_123");
+    mocks.lookupHostedMemberByVerifiedEmailAddress.mockResolvedValue({ core: { id: "member_123" } });
+    const response = await resolveRoute.POST(await createSignedCallbackRequest({
+      body: JSON.stringify({ aliasKey, authenticatedSender: AUTHENTICATED_SENDER,
+        envelopeFrom: "owner@example.com", headerFrom: "attacker@evil.test (reply <owner@example.com>)" }),
+      path: HOSTED_EMAIL_RESOLVE_ROUTE_CALLBACK_PATH,
+      privateJwkJson: currentPrivateJwkJson,
+      userId: HOSTED_EMAIL_ROUTE_RESOLUTION_CALLBACK_USER_ID,
     }));
-    expect(mocks.readHostedMemberEmailAuthorization).not.toHaveBeenCalled();
-    await expect(response.json()).resolves.toEqual({
-      userId: "member_123",
-    });
+    await expect(response.json()).resolves.toEqual({ userId: null });
+    expect(mocks.readHostedMemberIdByReplyAliasLookupKey).not.toHaveBeenCalled();
+    expect(mocks.readHostedMemberIdByAuthorizedDirectPublicSenderAddress).not.toHaveBeenCalled();
+    expect(mocks.lookupHostedMemberByVerifiedEmailAddress).not.toHaveBeenCalled();
+  });
+
+  it("accepts authenticated sender proof only for the current verified alias owner", async () => {
+    mocks.readHostedMemberIdByReplyAliasLookupKey.mockResolvedValue("member_123");
+    mocks.lookupHostedMemberByVerifiedEmailAddress.mockResolvedValue({ core: { id: "member_123" } });
+    const response = await resolveRoute.POST(await createSignedCallbackRequest({
+      body: JSON.stringify({ aliasKey: VALID_REPLY_ALIAS_KEY, authenticatedSender: AUTHENTICATED_SENDER,
+        envelopeFrom: "owner@example.com", headerFrom: "Owner <owner@example.com>" }),
+      path: HOSTED_EMAIL_RESOLVE_ROUTE_CALLBACK_PATH,
+      privateJwkJson: currentPrivateJwkJson,
+      userId: HOSTED_EMAIL_ROUTE_RESOLUTION_CALLBACK_USER_ID,
+    }));
+    await expect(response.json()).resolves.toEqual({ userId: "member_123" });
+    expect(mocks.lookupHostedMemberByVerifiedEmailAddress).toHaveBeenCalledWith({ address: "owner@example.com", prisma: prismaClient, projection: "core" });
   });
 
   it("returns userId null for alias-route resolution when the alias lookup misses", async () => {
@@ -460,8 +489,10 @@ describe("hosted execution email callback routes", () => {
     });
   });
 
-  it("uses the signed alias owner instead of trusting envelope or header sender fields", async () => {
+  it.each([null, { core: { id: "other_member" } }])("rejects a missing or different verified owner holding the signed alias (%j)", async (senderMember) => {
     mocks.readHostedMemberIdByReplyAliasLookupKey.mockResolvedValue("member_123");
+
+    mocks.lookupHostedMemberByVerifiedEmailAddress.mockResolvedValue(senderMember);
 
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
@@ -483,11 +514,11 @@ describe("hosted execution email callback routes", () => {
     });
     expect(mocks.readHostedMemberEmailAuthorization).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({
-      userId: "member_123",
+      userId: null,
     });
   });
 
-  it("resolves signed aliases even when raw sender metadata is absent", async () => {
+  it("rejects legacy alias-only callbacks without sender metadata", async () => {
     mocks.readHostedMemberIdByReplyAliasLookupKey.mockResolvedValue("member_123");
 
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
@@ -502,7 +533,7 @@ describe("hosted execution email callback routes", () => {
     expect(response.status).toBe(200);
     expect(mocks.readHostedMemberEmailAuthorization).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({
-      userId: "member_123",
+      userId: null,
     });
   });
 
@@ -521,9 +552,14 @@ describe("hosted execution email callback routes", () => {
       ],
     }));
 
+    mocks.lookupHostedMemberByVerifiedEmailAddress.mockResolvedValue({ core: { id: "member_123" } });
+
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
         aliasKey: VALID_REPLY_ALIAS_KEY,
+        authenticatedSender: AUTHENTICATED_SENDER,
+        envelopeFrom: "owner@example.com",
+        headerFrom: "owner@example.com",
       }),
       path: HOSTED_EMAIL_RESOLVE_ROUTE_CALLBACK_PATH,
       privateJwkJson: currentPrivateJwkJson,
@@ -550,6 +586,7 @@ describe("hosted execution email callback routes", () => {
 
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
+        authenticatedSender: AUTHENTICATED_SENDER,
         envelopeFrom: "member@example.com",
         groupId: "hgrp_123",
         hasRepeatedHeaderFrom: false,
@@ -610,6 +647,7 @@ describe("hosted execution email callback routes", () => {
 
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
+        authenticatedSender: AUTHENTICATED_SENDER,
         envelopeFrom: "member@example.com",
         groupId: "hgrp_123",
         hasRepeatedHeaderFrom: false,
@@ -635,6 +673,7 @@ describe("hosted execution email callback routes", () => {
   it("returns userId null for signed group route callbacks when the From address is not verified", async () => {
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
+        authenticatedSender: AUTHENTICATED_SENDER,
         envelopeFrom: "member@example.com",
         groupId: "hgrp_123",
         hasRepeatedHeaderFrom: false,
@@ -668,6 +707,7 @@ describe("hosted execution email callback routes", () => {
 
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
+        authenticatedSender: AUTHENTICATED_SENDER,
         envelopeFrom: "outsider@example.com",
         groupId: "hgrp_123",
         hasRepeatedHeaderFrom: false,
@@ -698,6 +738,7 @@ describe("hosted execution email callback routes", () => {
 
     const response = await resolveRoute.POST(await createSignedCallbackRequest({
       body: JSON.stringify({
+        authenticatedSender: AUTHENTICATED_SENDER,
         envelopeFrom: "member@example.com",
         groupId: "hgrp_123",
         hasRepeatedHeaderFrom: false,
@@ -745,6 +786,7 @@ describe("hosted execution email callback routes", () => {
     "rejects inactive alias-route resolution when the resolved member is $label",
     async ({ billingStatus, suspendedAt }) => {
       mocks.readHostedMemberIdByReplyAliasLookupKey.mockResolvedValue("member_123");
+      mocks.lookupHostedMemberByVerifiedEmailAddress.mockResolvedValue({ core: { id: "member_123" } });
       prismaClient.hostedMember.findUnique.mockResolvedValue(createHostedMemberAccessState({
         billingStatus,
         suspendedAt,
@@ -764,6 +806,7 @@ describe("hosted execution email callback routes", () => {
       }));
 
       expect(response.status).toBe(200);
+      expect(prismaClient.hostedMember.findUnique).toHaveBeenCalled();
       expect(mocks.readHostedMemberEmailAuthorization).not.toHaveBeenCalled();
       await expect(response.json()).resolves.toEqual({
         userId: null,
@@ -1058,10 +1101,7 @@ async function createHostedCloudflareCallbackHeaders(input: {
   const key = await crypto.subtle.importKey(
     "jwk",
     JSON.parse(input.privateKeyJwkJson) as JsonWebKey,
-    {
-      name: "ECDSA",
-      namedCurve: "P-256",
-    },
+    "ML-DSA-65",
     false,
     ["sign"],
   );
@@ -1077,10 +1117,7 @@ async function createHostedCloudflareCallbackHeaders(input: {
   });
   const signature = new Uint8Array(
     await crypto.subtle.sign(
-      {
-        hash: "SHA-256",
-        name: "ECDSA",
-      },
+      "ML-DSA-65",
       key,
       encodedPayload,
     ),

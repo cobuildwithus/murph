@@ -54,7 +54,6 @@ import {
 import {
   HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV,
   resolveHostedOperatorModelProvider,
-  resolveHostedVoiceModelProvider,
 } from "../src/hosted-runtime/codex-runtime-env.ts";
 import {
   buildHostedRunnerExecutablePath,
@@ -105,7 +104,7 @@ const CURRENT_TIME_REMINDER_PATTERN =
 const HOSTED_CODEX_AUTOCOMPACTION_SUMMARY_SENTINEL =
   "HOSTED_CODEX_AUTOCOMPACTION_SUMMARY_SENTINEL";
 const EXPECTED_MULTI_AGENT_USAGE_HINT = [
-  "When the active route or skill contract permits delegation, proactively spawn a fresh child for bounded multi-pass CLI work that replaces repeated root passes over a large conversation, even when needed for this reply; use fork_turns none and gpt-6.1-sol medium when model overrides are available unless the user selected another child model.",
+  "When the active route or skill contract permits delegation, proactively spawn a fresh child for bounded multi-pass CLI work that replaces repeated root passes over a large conversation, even when needed for this reply; use fork_turns none and gpt-6.2-sol medium when model overrides are available unless the user selected another child model.",
   "Use the child to replace a later root pass, not duplicate work; unless the user requests delegation, skip tiny tasks whose assignment and readback cost exceeds doing them once in the root.",
   "For any delegated result needed to answer, use native wait_agent, then answer in the same turn. Keep independent onboarding saves nonblocking.",
   "Follow the active route or skill contract for the exact leaf assignment and completion proof.",
@@ -176,8 +175,9 @@ testHostedCliTimingE2e("shared CLI timing: built entry uses hosted permissions a
   });
   try {
     const config = buildHostedCodexConfigToml({
+      codexHome,
       exposeSpawnAgentModelOverrides: false,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       reasoningEffort: "low",
       provider: {
         id: HOSTED_LOCAL_TEST_CODEX_MODEL_PROVIDER_ID,
@@ -191,13 +191,13 @@ testHostedCliTimingE2e("shared CLI timing: built entry uses hosted permissions a
     await writeFile(path.join(codexHome, "config.toml"), config, { mode: 0o600 });
     let resumeSessionId: string | undefined;
     for (const route of [
-      { args: ["goal", "list"], command: "goal list", query: false },
-      { args: ["family", "list"], command: "family list", query: false },
-      { args: ["wearables", "latest", "--date", "2026-09-04"], command: "wearables latest", query: true },
+      { args: ["goal", "list"], command: "goal list", full: false, query: false },
+      { args: ["family", "list"], command: "family list", full: true, query: false },
+      { args: ["wearables", "latest", "--date", "2026-09-04"], command: "wearables latest", full: false, query: true },
     ]) {
       command = buildCliTimingParityCommand([
         cliBin, ...route.args, "--vault", vaultRoot, "--format", "json",
-      ], bundled);
+      ], bundled, route.full);
       const priorSessionId = resumeSessionId;
       const stages: string[] = [];
       const requestStart = requests.length;
@@ -262,7 +262,7 @@ function quoteCliTimingShellLiteral(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function buildCliTimingParityCommand(argv: readonly string[], bundled = false): string {
+function buildCliTimingParityCommand(argv: readonly string[], bundled = false, full = false): string {
   // Fixture launcher only: run the ACTUAL built entry under the SAME
   // hosted shell/profile. Packaging happens before the gate, not by copying a
   // source checkout into it. No source loader or extra runtime roots.
@@ -272,7 +272,10 @@ function buildCliTimingParityCommand(argv: readonly string[], bundled = false): 
   const fixture = `
     const { spawnSync } = require("node:child_process");
     if (!process.env.MURPH_CLI_TIMING_ENDPOINT) throw Error("Missing diagnostic admission");
-    const baselineEnv = { ...process.env };
+    const enabledEnv = ${full}
+      ? { ...process.env, COMP_LINE: "vault-cli family " }
+      : { ...process.env };
+    const baselineEnv = { ...enabledEnv };
     delete baselineEnv.MURPH_CLI_TIMING_ENDPOINT;
     function run(env, argv = process.argv.slice(1)) {
       const child = spawnSync(process.execPath, argv, {
@@ -283,7 +286,7 @@ function buildCliTimingParityCommand(argv: readonly string[], bundled = false): 
         stdout: child.stdout?.toString("base64") ?? null,
         stderr: child.stderr?.toString("base64") ?? null };
     }
-    const proof = { baseline: run(baselineEnv), enabled: run(process.env) };
+    const proof = { baseline: run(baselineEnv), enabled: run(enabledEnv) };
     if (${bundled}) {
       const path = require("node:path");
       const argv = process.argv.slice(1);
@@ -427,6 +430,7 @@ test("hosted Codex provider transport diagnostics expose only safe config metada
 
 test("hosted Codex uses one WebSocket attempt before native HTTPS fallback", () => {
   const config = buildHostedCodexConfigToml({
+    codexHome: "/tmp/synthetic-codex-home",
     exposeSpawnAgentModelOverrides: false,
     model: "gpt-5.2",
     provider: {
@@ -870,7 +874,7 @@ test("hosted Codex runtime config uses ChatGPT subscription auth in local dev", 
   const result = await prepareHostedCodexRuntimeEnvironment({
     operatorHomeRoot,
     runtimeEnv: {
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
       [HOSTED_RUNTIME_CODEX_CHATGPT_AUTH_JSON_ENV]: encodeChatGptCodexAuthEnvValue(chatGptAuthJson),
       NODE_ENV: "development",
@@ -898,11 +902,6 @@ test("hosted Codex runtime config uses ChatGPT subscription auth in local dev", 
   const memberProvider = readProviderConfigSection(config, "hosted-chatgpt-openai");
   assert.doesNotMatch(memberProvider, /base_url/u);
   assert.doesNotMatch(memberProvider, /env_key/u);
-  const voiceProvider = resolveHostedVoiceModelProvider(result.runtimeEnv[HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV]);
-  assert.equal(voiceProvider, "hosted-openai");
-  const voiceConfig = readProviderConfigSection(config, voiceProvider);
-  assert.match(voiceConfig, /^env_key = "OPENAI_API_KEY"$/mu);
-  assert.match(voiceConfig, /^requires_openai_auth = false$/mu);
   assert.match(config, /^supports_websockets = true$/mu);
   assert.match(config, /^stream_idle_timeout_ms = 90000$/mu);
   assert.match(config, /^requires_openai_auth = true$/mu);
@@ -1255,7 +1254,6 @@ test(
       prepared.runtimeEnv[HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV],
     );
     assert.equal(operatorProvider, "hosted-openai");
-    assert.equal(resolveHostedVoiceModelProvider(prepared.runtimeEnv[HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV]), "hosted-openai");
     const section = readProviderConfigSection(config, "hosted-openai");
     assert.match(section, /^stream_idle_timeout_ms = 90000$/mu);
     assert.match(section, /^stream_max_retries = 0$/mu);
@@ -1296,7 +1294,7 @@ testHostedCodexAuthE2e("operator diagnostic authenticates through hosted OpenAI 
     const result = await executeOperatorDiagnostic({
       codexHome: prepared.codexHome,
       env: prepared.runtimeEnv,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       modelProvider: resolveHostedOperatorModelProvider(
         prepared.runtimeEnv[HOSTED_CODEX_EFFECTIVE_MODEL_PROVIDER_ID_ENV],
       ),
@@ -1311,7 +1309,7 @@ testHostedCodexAuthE2e("operator diagnostic authenticates through hosted OpenAI 
     assert.ok(authorizationHeaders.every((header) => header === "Bearer synthetic-operator-credential"));
     const modelRequests = requests.filter((body) => body.length > 0);
     assert.equal(modelRequests.length, 1);
-    assert.equal(JSON.parse(modelRequests[0]!).model, "gpt-6.1-sol");
+    assert.equal(JSON.parse(modelRequests[0]!).model, "gpt-6.2-sol");
   } finally {
     await closeHttpServer(server);
   }
@@ -1340,7 +1338,7 @@ testHostedCodexAuthE2e(
       const result = await prepareHostedCodexRuntimeEnvironment({
         operatorHomeRoot,
         runtimeEnv: {
-          HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
           HOSTED_ASSISTANT_PROVIDER: "openai",
           [HOSTED_RUNTIME_CODEX_MODEL_PROVIDER_BASE_URL_ENV]:
             `${readServerBaseUrl(server)}/v1`,
@@ -1564,7 +1562,7 @@ testHostedCodexAuthE2e(
       const result = await prepareHostedCodexRuntimeEnvironment({
         operatorHomeRoot,
         runtimeEnv: {
-          HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
           HOSTED_ASSISTANT_PROVIDER: "openai",
           [HOSTED_RUNTIME_CODEX_MODEL_PROVIDER_BASE_URL_ENV]:
             `${readServerBaseUrl(server)}/v1`,
@@ -1766,7 +1764,7 @@ async function runHostedCodexAutocompactionE2e(
   try {
     await mkdir(vaultRoot, { recursive: true });
     const providerRuntimeEnv = {
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
       OPENAI_API_KEY: "hosted-autocompaction-e2e-key",
     };
@@ -1843,10 +1841,10 @@ async function runHostedCodexAutocompactionE2e(
       true,
       "Expected real Codex app-server to issue a compaction Responses API request.",
     );
-    assert.equal(firstResult.stdout.includes('"method":"rawResponse'), false);
-    assert.equal(secondResult.stdout.includes('"method":"rawResponse'), false);
-    assert.equal(secondResult.jsonEvents.some((event) =>
-      String(parseJsonObject(JSON.stringify(event))?.method).startsWith("rawResponse")), false);
+    for (const result of [firstResult, secondResult]) {
+      assert.equal(result.jsonEvents.some((event) =>
+        String(parseJsonObject(JSON.stringify(event))?.method).startsWith("rawResponse")), false);
+    }
     const firstCompactionRequestIndex = Math.min(...compactionRequestIndexes);
     const modelRequestIndexes = requestUrls
       .map((requestUrl, index) => ({ index: index + 1, requestUrl }))
@@ -1932,7 +1930,8 @@ async function runHostedCodexAutocompactionE2e(
       inputTokens: 300, cachedInputTokens: 0, cacheWriteInputTokens: 0,
       outputTokens: 80, reasoningOutputTokens: 0, totalTokens: 380,
     }]);
-    assert.equal(afterIdle.stdout.includes('"method":"rawResponse'), false);
+    assert.equal(afterIdle.jsonEvents.some((event) =>
+      String(parseJsonObject(JSON.stringify(event))?.method).startsWith("rawResponse")), false);
     // Cold resume has no raw-event opt-in in pinned Codex. Preserve the
     // explicitly estimated path instead of treating missing evidence as zero.
     await stopWarmCodexAppServer("native-compaction-cold-resume");
@@ -2255,6 +2254,7 @@ test("hosted Codex runtime config rejects non-Codex provider env", async () => {
 
 test("hosted Codex config TOML omits credential values and runtime authority headers", () => {
   const config = buildHostedCodexConfigToml({
+    codexHome: "/tmp/synthetic-codex-home",
     exposeSpawnAgentModelOverrides: true,
     model: null,
     provider: {
@@ -2363,6 +2363,7 @@ test("hosted Codex config TOML omits credential values and runtime authority hea
       '"/app" = "read"',
       '":tmpdir" = "write"',
       '":slash_tmp" = "write"',
+      '"/tmp/synthetic-codex-home" = "deny"',
       "glob_scan_max_depth = 64",
       "",
       `[permissions.${MURPH_MEMBER_WORKSPACE_PERMISSION_PROFILE}.filesystem.":workspace_roots"]`,
@@ -2448,8 +2449,9 @@ test("hosted Codex shell policy includes the image-pinned Health Commons package
 
 test("hosted Codex config keeps skill instructions and native memory disabled", () => {
   const config = buildHostedCodexConfigToml({
+    codexHome: "/tmp/synthetic-codex-home",
     exposeSpawnAgentModelOverrides: true,
-    model: "gpt-6.1-sol",
+    model: "gpt-6.2-sol",
     provider: {
       id: "openai",
       name: "OpenAI",
@@ -2498,8 +2500,9 @@ test("hosted Codex config keeps skill instructions and native memory disabled", 
 
 test("hosted Codex config promotes permitted leaf delegation with native per-spawn model selection", () => {
   const config = buildHostedCodexConfigToml({
+    codexHome: "/tmp/synthetic-codex-home",
     exposeSpawnAgentModelOverrides: true,
-    model: "gpt-6.1-sol",
+    model: "gpt-6.2-sol",
     provider: {
       id: "openai",
       name: "OpenAI",
@@ -2511,7 +2514,7 @@ test("hosted Codex config promotes permitted leaf delegation with native per-spa
   });
 
   assert.ok(config.includes(
-    "When the active route or skill contract permits delegation, proactively spawn a fresh child for bounded multi-pass CLI work that replaces repeated root passes over a large conversation, even when needed for this reply; use fork_turns none and gpt-6.1-sol medium when model overrides are available unless the user selected another child model.",
+    "When the active route or skill contract permits delegation, proactively spawn a fresh child for bounded multi-pass CLI work that replaces repeated root passes over a large conversation, even when needed for this reply; use fork_turns none and gpt-6.2-sol medium when model overrides are available unless the user selected another child model.",
   ));
   assert.ok(config.includes(
     "Use the child to replace a later root pass, not duplicate work; unless the user requests delegation, skip tiny tasks",
@@ -2569,8 +2572,13 @@ test("hosted Codex runtime exposes a stable package-owned assistant skill root",
   const configA = await readFile(resultA.codexConfigPath, "utf8");
   const configB = await readFile(resultB.codexConfigPath, "utf8");
 
-  assert.doesNotMatch(configA, /murph-test-a/u);
-  assert.doesNotMatch(configB, /murph-test-b/u);
+  // Per-wake paths belong only to sandbox protection, never skill instructions.
+  for (const result of [resultA, resultB]) {
+    const config = result === resultA ? configA : configB;
+    const deny = `${JSON.stringify(result.codexHome)} = "deny"`;
+    assert.ok(config.includes(deny));
+    assert.doesNotMatch(config.replace(deny, ""), /murph-test-[ab]/u);
+  }
   assert.match(configA, /"MURPH_ASSISTANT_SKILLS_ROOT"/u);
   assert.match(configB, /"MURPH_ASSISTANT_SKILLS_ROOT"/u);
 });
@@ -2791,7 +2799,7 @@ async function startResponsesStubServer(input: {
       response.end(JSON.stringify({
         created_at: Math.floor(Date.now() / 1000),
         id: `resp_hosted_codex_config_${requestIndex}`,
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         output: [
           {
             content: [
@@ -2857,7 +2865,7 @@ async function prepareLegacyBuiltInOpenAiCodexHome(input: {
   await writeFile(
     path.join(codexHome, "config.toml"),
     [
-      'model = "gpt-6.1-sol"',
+      'model = "gpt-6.2-sol"',
       'model_provider = "openai"',
       `openai_base_url = ${JSON.stringify(input.baseUrl)}`,
       'model_reasoning_effort = "medium"',
@@ -2988,8 +2996,8 @@ function enableCodexNativeMemoryForRegression(
       "[memories]",
       "use_memories = true",
       "generate_memories = true",
-      'extract_model = "gpt-5.6-luna"',
-      'consolidation_model = "gpt-6.1-sol"',
+      'extract_model = "gpt-6-luna"',
+      'consolidation_model = "gpt-6.2-sol"',
       "disable_on_external_context = false",
       `min_rollout_idle_hours = ${options.minRolloutIdleHours ?? 1}`,
       "max_rollouts_per_startup = 1",
@@ -3042,7 +3050,7 @@ function writeResponsesStubStream(input: {
   const completedResponse = {
     created_at: Math.floor(Date.now() / 1000),
     id: input.responseId,
-    model: "gpt-6.1-sol",
+    model: "gpt-6.2-sol",
     output: [outputItem],
     status: "completed",
     usage: input.usage,

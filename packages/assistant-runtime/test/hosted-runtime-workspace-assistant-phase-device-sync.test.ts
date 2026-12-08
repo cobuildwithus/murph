@@ -1,4 +1,5 @@
 import {
+  createSentDeliveryOutcome,
   createDeliveryEffect,
   createDueAssistantWorkspace,
   createNoDirtyRuntimeDeviceSyncPortMethods,
@@ -27,6 +28,7 @@ import {
   type HostedRuntimeLatencyTraceRequest,
   type HostedRuntimeLogRequest,
 } from "@murphai/hosted-execution/runtime-control";
+import { parseHostedExecutionDeviceSyncRuntimeSnapshotResponse, type HostedExecutionDeviceSyncRuntimeConnectionSnapshot } from "@murphai/device-syncd/hosted-runtime";
 import { parseHostedRuntimeLogRequest } from "@murphai/hosted-execution/parsers";
 import {
   HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
@@ -460,17 +462,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         publicBaseUrl: "https://device-sync.example.test",
         secret: "synthetic-device-sync-secret",
       },
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions();
@@ -553,17 +545,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         publicBaseUrl: "https://device-sync.example.test",
         secret: "synthetic-device-sync-secret",
       },
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions();
@@ -813,17 +795,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         secret: "synthetic-device-sync-secret",
       },
       shouldYieldBackgroundMaintenance,
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expect(mocks.runHostedDeviceSyncWakeLane).not.toHaveBeenCalled();
@@ -846,17 +818,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         secret: "synthetic-device-sync-secret",
       },
       shouldYieldBackgroundMaintenance,
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions();
@@ -884,17 +846,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         publicBaseUrl: "https://device-sync.example.test",
         secret: "synthetic-device-sync-secret",
       },
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
+      workspace: createDueAssistantWorkspace({
         nextWakeReason: null,
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      }),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions();
@@ -920,17 +874,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         publicBaseUrl: "https://device-sync.example.test",
         secret: "synthetic-device-sync-secret",
       },
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions({
@@ -970,17 +914,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         publicBaseUrl: "https://device-sync.example.test",
         secret: "synthetic-device-sync-secret",
       },
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions();
@@ -1034,10 +968,10 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     }));
 
     expect(result.nextWakeAt).toBe(reminderWakeAt);
-    expect(result).not.toHaveProperty("invocationLocalAssistantWakeAt");
+    expect(result.invocationLocalAssistantWakeAt).toBeNull();
   });
 
-  it("labels a selected foreground retry as invocation-local work", async () => {
+  it.each(["foreground", "background"] as const)("labels a selected %s retry as invocation-local work", async (mode) => {
     const retryWakeAt = "2026-04-27T00:00:30.000Z";
     mocks.runHostedAssistantAutomationLane.mockResolvedValueOnce({
       assistantAutomationCurrentTurnDeliveryIntentIds: [],
@@ -1048,7 +982,8 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     });
 
     const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
-      importedCount: 1,
+      importedCount: mode === "foreground" ? 1 : 0,
+      workspace: createDueAssistantWorkspace(),
       now: () => "2026-04-27T00:00:00.000Z",
     }));
 
@@ -1074,17 +1009,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       importedCount: 0,
       logRequests,
       now: () => "2026-04-27T00:00:00.000Z",
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
+      workspace: createDueAssistantWorkspace({
         nextWakeAt: existingWakeAt,
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      }),
     }));
     await drainHostedRuntimeLogWritesBestEffort();
 
@@ -1171,17 +1098,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         publicBaseUrl: "https://device-sync.example.test",
         secret: "synthetic-device-sync-secret",
       },
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expect(result).toEqual(expect.objectContaining({
@@ -1202,17 +1119,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
       importedCount: 1,
       now: () => "2026-04-27T00:00:00.000Z",
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
+      workspace: createDueAssistantWorkspace({
         nextWakeAt,
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      }),
     }));
 
     expect(result).toEqual(expect.objectContaining({
@@ -1230,17 +1139,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
       importedCount: 1,
       now: () => "2026-04-27T00:00:00.000Z",
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expect(result).toEqual(expect.objectContaining({
@@ -1254,17 +1153,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
       importedCount: 0,
       now: () => "2026-04-27T00:00:00.000Z",
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
-        nextWakeReason: "assistant",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      workspace: createDueAssistantWorkspace({}),
     }));
 
     expect(result).toEqual({
@@ -1290,17 +1179,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     const result = await runHostedWorkspaceAssistantPhase(createPhaseInput({
       importedCount: 1,
       now: () => "2026-04-27T00:00:00.000Z",
-      workspace: {
-        checkpointedAt: "2026-04-27T00:00:00.000Z",
-        createdAt: "2026-04-27T00:00:00.000Z",
-        nextWakeAt: "2026-04-26T23:59:59.000Z",
+      workspace: createDueAssistantWorkspace({
         nextWakeReason: "device-sync.reconcile",
-        redactedStatus: null,
-        snapshotRef: null,
-        updatedAt: "2026-04-27T00:00:00.000Z",
-        userId: "member_synthetic_phase",
-        version: "8",
-      },
+      }),
     }));
 
     expectAssistantLaneCallWithoutDeviceSyncOptions({
@@ -1472,7 +1353,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     const fetchSnapshotRequests: Array<Parameters<RuntimeDeviceSyncPort["fetchSnapshot"]>[0]> = [];
     const reconcileRequests: Array<Parameters<NonNullable<RuntimeDeviceSyncPort["reconcileAccount"]>>[0]> = [];
     const logRequests: HostedRuntimeLogRequest[] = [];
-    const accountSnapshots = Array.from({ length: 33 }, (_, index) => ({
+    const accountSnapshots: HostedExecutionDeviceSyncRuntimeConnectionSnapshot[] = Array.from({ length: 33 }, (_, index) => ({
       connection: {
         accessTokenExpiresAt: "2026-05-01T00:00:00.000Z",
         connectedAt: "2026-04-28T00:00:00.000Z",
@@ -1502,6 +1383,17 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
         nextReconcileAt: null,
       },
     }));
+    accountSnapshots[0]!.sources = [{
+      sourceProviderSlug: "google_health", status: "connected",
+      firstSeenAt: "2026-04-28T23:58:00.000Z", lastSeenAt: "2026-04-29T00:00:00.000Z",
+      lastDataAt: null, displayName: "not-for-assistant", resourceCount: 0,
+      lastErrorCode: null, lastErrorMessage: "not-for-assistant",
+    }, {
+      sourceProviderSlug: "fitbit", status: "connected",
+      firstSeenAt: "2026-04-01T00:00:00.000Z", lastSeenAt: "2026-04-29T00:00:00.000Z",
+      lastDataAt: "2026-04-20T00:00:00.000Z", displayName: "not-for-assistant", resourceCount: 1,
+      lastErrorCode: null, lastErrorMessage: "not-for-assistant",
+    }];
     const accountCursor = {
       createdAt: accountSnapshots[31]!.connection.createdAt,
       id: accountSnapshots[31]!.connection.id,
@@ -1546,14 +1438,14 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       async fetchSnapshot(request) {
         const pageIndex = fetchSnapshotRequests.length;
         fetchSnapshotRequests.push(request);
-        return {
+        return parseHostedExecutionDeviceSyncRuntimeSnapshotResponse({
           connections: pageIndex === 0
             ? accountSnapshots.slice(0, 32)
             : accountSnapshots.slice(32),
           generatedAt: "2026-04-29T00:00:00.000Z",
           nextCursor: pageIndex === 0 ? accountCursor : null,
           userId: "member_synthetic_phase",
-        };
+        });
       },
       async reconcileAccount(request) {
         reconcileRequests.push(request);
@@ -1602,7 +1494,11 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       provider: " whoop ",
       sourceProvider: " whoop_v2 ",
     }, { signal: abortController.signal })).resolves.toEqual({
-      accounts: accountSnapshots.map(({ connection, localState }) => ({
+      accounts: accountSnapshots.map(({ connection, localState, sources }) => ({
+        sources: (sources ?? []).map((source) => ({
+          sourceProvider: source.sourceProviderSlug, status: source.status,
+          firstSeenAt: source.firstSeenAt, lastDataAt: source.lastDataAt,
+        })),
         accountId: connection.id,
         displayName: connection.displayName,
         lastErrorCode: localState.lastErrorCode,
@@ -1886,7 +1782,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     });
   }
 
-  it("exposes the existing Clinical Records link method to the hosted assistant context", async () => {
+  it("exposes the Clinical Records link and directory search methods to the hosted assistant context", async () => {
     const createConnectLink = vi.fn<
       NonNullable<RuntimeClinicalRecordsPort["createConnectLink"]>
     >(async () => ({
@@ -1895,8 +1791,12 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       expiresAt: "2026-07-16T12:15:00.000Z",
       ok: true,
     }));
+    const searchDirectory = vi.fn<RuntimeClinicalRecordsPort["searchDirectory"]>(
+      async () => ({ matches: [], ok: true }),
+    );
     const clinicalRecordsPort: RuntimeClinicalRecordsPort = {
       createConnectLink,
+      searchDirectory,
       async fetchPage() {
         throw new Error("Clinical Records link test should not fetch a page.");
       },
@@ -1920,6 +1820,10 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
       }),
     ).resolves.toMatchObject({ ok: true });
     expect(createConnectLink).toHaveBeenCalledWith({ signal: controller.signal });
+    await expect(hydratedContext?.hosted?.clinicalRecordsConnectLinkTool?.searchDirectory(
+      { query: "Harbor Valley" }, { signal: controller.signal },
+    )).resolves.toEqual({ matches: [], ok: true });
+    expect(searchDirectory).toHaveBeenCalledWith({ query: "Harbor Valley" }, { signal: controller.signal });
   });
 
   it("injects active hosted device connection status as dynamic context for due cron lanes", async () => {
@@ -2786,22 +2690,9 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("skips syste
     ]);
     mocks.drainHostedPreparedAssistantDeliveries.mockResolvedValueOnce([
       {
-        cleanupMessages: [],
-        cleanupTargetAliases: [],
-        deliveryChannel: "telegram",
-        deliveryErrorCode: null,
-        deliveryErrorMessage: null,
-        deliveryStatus: "sent",
-        effectFingerprint: "fingerprint_synthetic",
-        effectId: "effect_synthetic",
-        journalMethod: "PUT",
-        journalStatus: "200",
+        ...createSentDeliveryOutcome(),
         providerMessageId: "provider_synthetic",
-        providerMessageIds: [],
         providerThreadId: null,
-        retryable: false,
-        target: null,
-        targetKind: null,
       },
     ]);
 

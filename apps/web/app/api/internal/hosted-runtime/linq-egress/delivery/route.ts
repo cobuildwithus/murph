@@ -4,7 +4,7 @@ import { after } from "next/server";
 import { lockHostedLinqMessageReceiptsTx } from "@/src/lib/hosted-onboarding/linq-message-receipt-lock";
 
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import {
   formatHostedExecutionSafeLogErrorDetails,
@@ -34,7 +34,7 @@ import {
 import {
   linkHostedIngressLatencyTracesToAcceptedLinqDelivery,
 } from "@/src/lib/hosted-runtime-latency/store";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 import { getPrisma } from "@/src/lib/prisma";
 
 const HOSTED_LINQ_EGRESS_DELIVERY_BODY_LIMIT_BYTES = 8 * 1024;
@@ -46,11 +46,11 @@ const HOSTED_LINQ_DELIVERY_ANSWERED_MAILBOX_ITEM_ID_LIMIT = 100;
 const HOSTED_LINQ_DELIVERY_PROVIDER_MESSAGE_ID_LIMIT = 10;
 
 export const POST = withJsonError(async (request: Request) => {
-  const userId = await requireHostedCloudflareCallbackRequest(request, {
+  const { payload, userId } = await requireHostedCloudflareCallbackJsonRequest(request, {
     maxBodyBytes: HOSTED_LINQ_EGRESS_DELIVERY_BODY_LIMIT_BYTES,
   });
   const runtimeAttemptId = request.headers.get(HOSTED_RUNTIME_ATTEMPT_ID_HEADER)?.trim() ?? "";
-  const body = await readOptionalJsonObject(request);
+  const body = requireJsonObject(payload);
   const prisma = getPrisma();
   const targetKind = parseHostedLinqDeliveryTargetKind(body.targetKind);
   const acceptedAt = parseOptionalHostedLinqDeliveryDate(
@@ -186,10 +186,7 @@ export const POST = withJsonError(async (request: Request) => {
         }
         return recorded;
       }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS)
-    : await recordHostedLinqRuntimeDeliveryOutcomeTx({
-        ...outcomeInput,
-        prisma,
-      });
+    : await recordRuntimeOutcome(outcomeInput, prisma);
 
   await admitHostedLinqTerminalRecovery({ acceptedAt, recorded: result.recorded,
     chatId: linqChatId, messageIds: providerMessageIds, prisma });
@@ -499,4 +496,15 @@ function parseOptionalHostedLinqDeliveryDate(
 function readOptionalBodyString(value: unknown): string | null {
   const normalized = typeof value === "string" ? value.trim() : "";
   return normalized.length > 0 ? normalized : null;
+}
+
+async function recordRuntimeOutcome(input: Omit<Parameters<typeof recordHostedLinqRuntimeDeliveryOutcomeTx>[0], "prisma">,
+  prisma: ReturnType<typeof getPrisma>) {
+  if (!input.idempotencyKey?.startsWith("clinical-change:")) return recordHostedLinqRuntimeDeliveryOutcomeTx({ ...input, prisma });
+  const { recordClinicalProviderAttempt } = await import("@/src/lib/clinical-records/notification");
+  return prisma.$transaction(async tx => {
+    const recorded = await recordHostedLinqRuntimeDeliveryOutcomeTx({ ...input, failureReason: null, prisma: tx });
+    if (recorded.recorded) await recordClinicalProviderAttempt(tx, input.userId, input.idempotencyKey ?? null);
+    return recorded;
+  });
 }

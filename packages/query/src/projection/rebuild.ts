@@ -1,29 +1,35 @@
-import { withCanonicalWriteLock } from "@murphai/core";
-import { withImmediateTransaction } from "@murphai/runtime-state/node";
+import { constants, copyFileSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import path from "node:path";
+
+import { CANONICAL_WRITE_LOCK_DIRECTORY, normalizeVaultRoot, withCanonicalWriteLock } from "@murphai/core";
+import { openSqliteRuntimeDatabase } from "@murphai/runtime-state/node";
 import { startCliPhase, timeCliPhase, timeCliPhaseSync } from "@murphai/runtime-state/node/cli-timing";
 
 import { isDefaultProjectedQueryEntity, isSearchIndexedQueryEntity } from "../query-visibility.ts";
-import { createVaultReadModel } from "../read-model.ts";
+import { createVaultReadModel, type VaultReadModel } from "../read-model.ts";
 import {
   materializeSampleSummarySearchDocuments as materializeSummaryDocuments,
   materializeSearchDocuments,
 } from "../search-shared.ts";
+import { summarizeDailySamples, type DailySampleSummary } from "../summaries.ts";
 import {
   buildMetricProjection,
 } from "../metrics/projection.ts";
 import {
   listCanonicalSourceManifest,
+  listLockedProjectionSources,
   readVaultSourceStrict,
+  type ProjectionLedgerFiles,
   type QuerySourceManifestEntry,
-  type VaultSourceSnapshot,
 } from "../vault-source.ts";
+import type { WearableDataset } from "../wearables/types.ts";
 import { collectWearableDataset } from "../wearables/candidates.ts";
-import type { RebuildQueryProjectionResult } from "../query-projection-types.ts";
 import { insertQueryEntities } from "./entity-store.ts";
 import {
-  isWearableProjectionFresh,
-  resetUnsupportedQueryProjection,
-  writeWearableSourceManifest,
+  encodeSourceManifest,
+  openCertifiedSection,
+  sectionCertificate,
+  readSectionFreshness,
 } from "./freshness.ts";
 import {
   extractMetricTargetsFromCanonicalEntities,
@@ -32,13 +38,18 @@ import {
 } from "./metric-store.ts";
 import { insertSearchDocuments } from "./search-store.ts";
 import {
-  QUERY_PROJECTION_SCHEMA_ID,
+  QUERY_PROJECTION_CERTIFICATE_KEY,
+  QUERY_PROJECTION_SECTION_NAMES,
+  TENTATIVE_CERTIFICATE_PREFIX,
+  certifyQueryProjectionSection,
   currentQueryProjectionLocation,
-  ensureQueryProjectionSchema,
-  openQueryProjectionDatabase,
+  publishQueryProjectionSection,
+  queryProjectionSectionPath,
+  withSectionDatabase,
   writeMeta,
   type DatabaseSync,
   type QueryProjectionLocation,
+  type QueryProjectionSection,
 } from "./schema.ts";
 import {
   buildWearableSummaryProjectionFromDataset,
@@ -46,221 +57,232 @@ import {
 import {
   insertWearableSummaryRows,
   readWearableSummaryRows,
-  type QueryWearableSummaryRow,
   type QueryWearableSummaryRowSet,
   type ReadWearableSummaryRowsFilters,
 } from "./wearable-summary-store.ts";
 
-export async function rebuildQueryProjectionFromCanonicalSource(
-  vaultRoot: string,
-  location: QueryProjectionLocation = currentQueryProjectionLocation(vaultRoot),
-  readSource: (vaultRoot: string) => Promise<VaultSourceSnapshot> = readVaultSourceStrict,
-): Promise<RebuildQueryProjectionResult> {
-  // Source files and their manifest must describe one committed state. Hold the
-  // existing cross-process writer boundary through publication so a query cannot
-  // expose a partially applied import, rollback data, or overwrite a newer view.
-  return await withCanonicalWriteLock(vaultRoot, async () => {
-    await resetUnsupportedQueryProjection(location);
-    const currentManifest = await listCanonicalSourceManifest(vaultRoot);
-    const snapshot = await timeCliPhase("query-source-read", () => readSource(vaultRoot));
-    const projectedEntities = snapshot.entities.filter(isDefaultProjectedQueryEntity);
-    const snapshotReadModel = createVaultReadModel({
-      metadata: snapshot.metadata,
-      vaultRoot,
-      entities: snapshot.entities,
-    });
-    let wearableDataset: ReturnType<typeof collectWearableDataset>;
-    const endDataset = startCliPhase("query-wearable-dataset");
-    try {
-      wearableDataset = collectWearableDataset(snapshotReadModel, {});
-    } finally {
-      endDataset();
-    }
-    let dailySampleSummaries: ReturnType<typeof buildMetricProjection>["dailySampleSummaries"];
-    let metricPoints: ReturnType<typeof buildMetricProjection>["metricPoints"];
-    let metricTargets: ReturnType<typeof extractMetricTargetsFromCanonicalEntities>;
-    const endMetrics = startCliPhase("query-metric-projection");
-    try {
-      // Nested fixed subphases; the shared owner stays free of Node timing.
-      const metricProjection = buildMetricProjection(snapshotReadModel, {
-        startStep: startCliPhase,
-        wearableDataset,
-      });
-      dailySampleSummaries = metricProjection.dailySampleSummaries;
-      metricPoints = metricProjection.metricPoints;
-      metricTargets = timeCliPhaseSync("query-metric-targets",
-        () => extractMetricTargetsFromCanonicalEntities(snapshot.entities));
-    } finally {
-      endMetrics();
-    }
-    // A preceding source-only read may have already published this exact
-    // canonical generation. Global metrics still have their own derivation.
-    let wearableSummaries: ReturnType<typeof buildWearableSummaryProjectionFromDataset> | null = null;
-    if (!(await isWearableProjectionFresh(location, currentManifest))) {
-      const endSummary = startCliPhase("query-wearable-summary");
-      try {
-        wearableSummaries = buildWearableSummaryProjectionFromDataset(wearableDataset);
-      } finally {
-        endSummary();
-      }
-    }
-    let searchDocuments: ReturnType<typeof materializeSearchDocuments>;
-    const endSearch = startCliPhase("query-search-documents");
-    try {
-      const searchableEntities = projectedEntities.filter(isSearchIndexedQueryEntity);
-      searchDocuments = [
-        ...materializeSearchDocuments(searchableEntities),
-        ...materializeSummaryDocuments(dailySampleSummaries),
-      ];
-    } finally {
-      endSearch();
-    }
-    // Include opening/schema setup and close, even when either throws.
-    const endPublication = startCliPhase("query-publication");
-    try {
-      const database = openQueryProjectionDatabase(location, { create: true, wearableOnly: true });
-
-      try {
-        const builtAt = withImmediateTransaction(database, () => {
-          // Schema promotion is atomic too: failed publication must not leave
-          // empty global tables readable by a mixed-version in-flight reader.
-          ensureQueryProjectionSchema(database);
-          database.exec(`
-            DELETE FROM query_entities;
-            DELETE FROM query_metric_points;
-            DELETE FROM query_metric_payloads;
-            DELETE FROM query_metric_targets;
-            DELETE FROM query_source_manifest;
-            DELETE FROM query_search_document;
-          `);
-
-          insertQueryEntities(database, projectedEntities);
-          insertMetricPoints(database, metricPoints);
-          insertMetricTargets(database, metricTargets);
-          if (wearableSummaries !== null) {
-            replaceWearableProjection(database, wearableSummaries, currentManifest);
-          }
-          insertQuerySourceManifest(database, currentManifest);
-          insertSearchDocuments(database, searchDocuments);
-
-          const builtAt = new Date().toISOString();
-          writeMeta(database, "schema_version", QUERY_PROJECTION_SCHEMA_ID);
-          writeMeta(database, "built_at", builtAt);
-          writeMeta(database, "metadata_json", JSON.stringify(snapshot.metadata ?? null));
-          return builtAt;
-        });
-
-        // Full rebuilds already replace the global tables. Repack once here,
-        // after commit and under the canonical writer lock. Fresh reads and
-        // wearable-only publications never pay this cost. Explicit search
-        // INTEGER PRIMARY KEY rowids keep the external-content FTS links stable.
-        database.exec("VACUUM");
-
-        return {
-          dbPath: location.dbPath,
-          exists: true,
-          schemaVersion: QUERY_PROJECTION_SCHEMA_ID,
-          builtAt,
-          entityCount: projectedEntities.length,
-          searchDocumentCount: searchDocuments.length,
-          fresh: true,
-          rebuilt: true,
-        };
-      } finally {
-        database.close();
-      }
-    } finally {
-      endPublication();
-    }
-  });
+export interface PublishQueryProjectionSectionsOptions {
+  /** Republish the requested sections even when their certificates match. */
+  force?: boolean;
+  location?: QueryProjectionLocation;
 }
 
-/** Capture committed stored rows under the existing cross-process reentrant
- * lock. A stale read publishes only wearables, never global query work. */
-export async function readFreshWearableSummaryRows(
+function widestSourceSection(sections: readonly QueryProjectionSection[]): QueryProjectionSection {
+  if (sections.includes("entities")) return "entities";
+  return sections.includes("metrics") ? "metrics" : "wearables";
+}
+
+/** A publication nested inside a canonical writer can see edits that may roll
+ * back. Only a publisher that acquired a new lock generation may certify
+ * those rows for unlocked readers. */
+export async function publishQueryProjectionSections<T>(
   vaultRoot: string,
-  filters: ReadWearableSummaryRowsFilters,
-): Promise<QueryWearableSummaryRowSet> {
-  const endFreshness = startCliPhase("query-freshness");
+  sections: readonly QueryProjectionSection[],
+  capture: (location: QueryProjectionLocation, manifest: readonly QuerySourceManifestEntry[]) => T | Promise<T>,
+  options: PublishQueryProjectionSectionsOptions = {},
+): Promise<T> {
+  const location = options.location ?? currentQueryProjectionLocation(vaultRoot);
+  const lockPath = path.join(normalizeVaultRoot(vaultRoot), CANONICAL_WRITE_LOCK_DIRECTORY);
+  const priorLock = statSync(lockPath, { bigint: true, throwIfNoEntry: false });
   const endWait = startCliPhase("query-wait");
   try {
     return await withCanonicalWriteLock(vaultRoot, async () => {
       endWait();
-      const location = currentQueryProjectionLocation(vaultRoot);
-      const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-      const fresh = await timeCliPhase("query-status", () => isWearableProjectionFresh(location, manifest));
-      if (!fresh) {
-        await timeCliPhase("query-rebuild", async () => {
-          // Keep strict-source failures intact, including empty provider scopes.
-          // Do not destroy an old projection before canonical validation succeeds.
-          const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceStrict(vaultRoot));
-          let dataset: ReturnType<typeof collectWearableDataset>;
-          const endDataset = startCliPhase("query-wearable-dataset");
-          try {
-            dataset = collectWearableDataset(createVaultReadModel({ ...snapshot, vaultRoot }), {});
-          } finally {
-            endDataset();
-          }
-          let rows: ReturnType<typeof buildWearableSummaryProjectionFromDataset>;
-          const endSummary = startCliPhase("query-wearable-summary");
-          try {
-            rows = buildWearableSummaryProjectionFromDataset(dataset);
-          } finally {
-            endSummary();
-          }
-          await resetUnsupportedQueryProjection(location);
-          const endPublication = startCliPhase("query-publication");
-          try {
-            const database = openQueryProjectionDatabase(location, { create: true, wearableOnly: true });
-            try {
-              withImmediateTransaction(database, () => {
-                replaceWearableProjection(database, rows, manifest);
-                writeMeta(database, "schema_version", QUERY_PROJECTION_SCHEMA_ID);
-              });
-            } finally {
-              database.close();
-            }
-          } finally {
-            endPublication();
-          }
-        });
+      const section = widestSourceSection(sections);
+      const sources = await timeCliPhase("query-manifest", () => listLockedProjectionSources(vaultRoot, section));
+      const { manifest } = sources;
+      // Core renames a new directory into place on every acquisition. The
+      // same directory before and after acquisition means we reentered a writer.
+      // A conservative identity collision only requires another locked validation.
+      const held = priorLock && statSync(lockPath, { bigint: true });
+      const tentative = !!held && held.dev === priorLock.dev && held.ino === priorLock.ino
+        && held.birthtimeNs === priorLock.birthtimeNs;
+      const stale = new Map<QueryProjectionSection, string>();
+      const toCertify = new Map<QueryProjectionSection, string>();
+      for (const name of sections) {
+        const certificate = sectionCertificate(manifest, name);
+        const state = options.force ? "stale" : timeCliPhaseSync("query-status", () =>
+          readSectionFreshness(location, name, certificate));
+        if (state === "stale") {
+          stale.set(name, (tentative ? TENTATIVE_CERTIFICATE_PREFIX : "") + certificate);
+        } else if (state === "tentative" && !tentative) {
+          toCertify.set(name, certificate);
+        }
       }
-      // Capture before releasing the lock; composition owns only these rows,
-      // not a pending promise that another lock owner could wait behind.
-      return readWearableSummaryRows(location, filters);
+      if (stale.size || toCertify.size) {
+        await publishSections(location, stale, toCertify, vaultRoot, sources.ledgerFiles);
+      }
+      return await capture(location, manifest);
     });
   } finally {
     endWait();
-    endFreshness();
   }
 }
 
-function replaceWearableProjection(
-  database: DatabaseSync,
-  rows: readonly QueryWearableSummaryRow[],
-  manifest: readonly QuerySourceManifestEntry[],
-): void {
-  database.exec(`
-    DELETE FROM query_wearable_summaries;
-    DELETE FROM query_wearable_summary_shapes;
-  `);
-  insertWearableSummaryRows(database, rows);
-  writeWearableSourceManifest(database, manifest);
+/** Missing/unsupported files go straight to the locked check. A warm read
+ * validates and consumes the same open generation. Capture errors propagate. */
+export async function tryReadFreshSection<T>(
+  vaultRoot: string, section: QueryProjectionSection, read: (database: DatabaseSync) => T,
+  locked = false,
+): Promise<{ value: T } | null> {
+  const location = currentQueryProjectionLocation(vaultRoot);
+  const opened = timeCliPhaseSync("query-status", () => openCertifiedSection(location, section));
+  if (!opened) return null;
+  try {
+    if (opened.certificate === null || (opened.tentative && !locked)) return null;
+    const manifest = await timeCliPhase("query-manifest", () =>
+      listCanonicalSourceManifest(vaultRoot, { section })).catch((error: unknown) => {
+      // A writer may remove a discovered file or rotate an event archive
+      // between directory listing and stat. Reobserve under the writer lock.
+      if (!locked && error instanceof Error && "code" in error
+        && (error.code === "ENOENT" || error.code === "EVENT_LEDGER_SHARD_AMBIGUOUS")) return null;
+      throw error;
+    });
+    if (!manifest || opened.certificate !== encodeSourceManifest(manifest)) return null;
+    return { value: read(opened.database) };
+  } finally {
+    opened.database.close();
+  }
 }
 
-function insertQuerySourceManifest(
-  database: DatabaseSync,
-  currentManifest: readonly QuerySourceManifestEntry[],
-): void {
-  const insertManifestEntry = database.prepare(`
-    INSERT INTO query_source_manifest (
-      relative_path,
-      size_bytes,
-      mtime_ms
-    ) VALUES (?, ?, ?)
-  `);
-
-  currentManifest.forEach((entry) => {
-    insertManifestEntry.run(entry.relativePath, entry.sizeBytes, entry.mtimeMs);
+export function readFreshQueryProjectionSection<T>(
+  vaultRoot: string, section: QueryProjectionSection, read: (database: DatabaseSync) => T,
+): Promise<T> {
+  return timeCliPhase("query-freshness", async () => {
+    const hit = await tryReadFreshSection(vaultRoot, section, read);
+    if (hit) return hit.value;
+    return publishQueryProjectionSections(vaultRoot, [section], location =>
+      withSectionDatabase(location, section, read));
   });
+}
+
+export function readFreshWearableSummaryRows(
+  vaultRoot: string,
+  filters: ReadWearableSummaryRowsFilters,
+): Promise<QueryWearableSummaryRowSet> {
+  return readFreshQueryProjectionSection(vaultRoot, "wearables", database => readWearableSummaryRows(database, filters));
+}
+
+type SectionCertificates = ReadonlyMap<QueryProjectionSection, string>;
+
+async function publishSections(
+  location: QueryProjectionLocation,
+  stale: SectionCertificates,
+  toCertify: SectionCertificates,
+  vaultRoot: string,
+  ledgerFiles: ProjectionLedgerFiles,
+): Promise<void> {
+  const sections = QUERY_PROJECTION_SECTION_NAMES.filter(section => stale.has(section) || toCertify.has(section));
+  const write = (vault?: VaultReadModel) => withStagedSections(location, sections, stage => {
+    if (vault) stageSections(stage, stale, vault);
+    for (const [section, certificate] of toCertify) {
+      timeCliPhaseSync("query-publication", () => stageCertificate(location, stage, section, certificate));
+    }
+  });
+  if (!stale.size) return write();
+  await timeCliPhase("query-rebuild", async () => {
+    const vault = await timeCliPhase("query-source-read", () => readVaultSourceStrict(vaultRoot, {
+      audits: false, section: widestSourceSection([...stale.keys()]), ledgerFiles,
+    })).then(snapshot => createVaultReadModel({ ...snapshot, vaultRoot }));
+    write(vault);
+  });
+}
+
+function stageCertificate(
+  location: QueryProjectionLocation, stage: QueryProjectionLocation, section: QueryProjectionSection, certificate: string,
+): void {
+  if (stage === location) return certifyQueryProjectionSection(location, section, certificate);
+  const file = queryProjectionSectionPath(stage, section);
+  mkdirSync(path.dirname(file), { recursive: true });
+  copyFileSync(queryProjectionSectionPath(location, section), file, constants.COPYFILE_FICLONE);
+  const database = openSqliteRuntimeDatabase(file, { journalMode: "MEMORY" });
+  try {
+    writeMeta(database, QUERY_PROJECTION_CERTIFICATE_KEY, certificate);
+  } finally {
+    database.close();
+  }
+}
+
+function withStagedSections(
+  location: QueryProjectionLocation, sections: QueryProjectionSection[], write: (stage: QueryProjectionLocation) => void,
+): void {
+  const firstPath = queryProjectionSectionPath(location, sections[0]!);
+  // The section writer already stages a single SQLite file before replacement.
+  if (sections.length === 1) {
+    try {
+      write(location);
+    } finally {
+      rmSync(firstPath + ".tmp", { force: true });
+    }
+    return;
+  }
+
+  // Keep staged files on the destination filesystem. All writes, renames and
+  // cleanup run together under the canonical writer lock, including on retry.
+  const stage = { vaultRoot: path.join(path.dirname(firstPath), ".query-staging") };
+  rmSync(stage.vaultRoot, { recursive: true, force: true });
+  try {
+    write(stage);
+    for (const section of sections) {
+      renameSync(queryProjectionSectionPath(stage, section), queryProjectionSectionPath(location, section));
+    }
+  } finally {
+    rmSync(stage.vaultRoot, { recursive: true, force: true });
+  }
+}
+
+function stageSections(stage: QueryProjectionLocation, sections: SectionCertificates, vault: VaultReadModel): void {
+  const summaries = stageMetricAndWearableSections(stage, sections, vault);
+  const certificate = sections.get("entities");
+  if (certificate === undefined) return;
+  const projected = vault.entities.filter(isDefaultProjectedQueryEntity);
+  const documents = timeCliPhaseSync("query-search-documents", () => {
+    const documents = materializeSearchDocuments(projected.filter(isSearchIndexedQueryEntity));
+    for (const document of materializeSummaryDocuments(summaries ?? summarizeDailySamples(vault))) {
+      documents.push(document);
+    }
+    return documents;
+  });
+  timeCliPhaseSync("query-publication", () => publishQueryProjectionSection(stage, "entities", certificate, database => {
+    insertQueryEntities(database, projected);
+    insertSearchDocuments(database, documents);
+    writeMeta(database, "built_at", new Date().toISOString());
+    writeMeta(database, "metadata_json", JSON.stringify(vault.metadata ?? null));
+  }));
+}
+
+function stageMetricAndWearableSections(
+  stage: QueryProjectionLocation, sections: SectionCertificates, vault: VaultReadModel,
+): DailySampleSummary[] | undefined {
+  const metrics = sections.get("metrics");
+  const wearables = sections.get("wearables");
+  if (metrics === undefined && wearables === undefined) return;
+  const dataset = timeCliPhaseSync("query-wearable-dataset", () => collectWearableDataset(vault, {}));
+  const summaries = metrics === undefined ? undefined : stageMetrics(stage, metrics, vault, dataset);
+  if (wearables !== undefined) {
+    const rows = timeCliPhaseSync("query-wearable-summary", () => buildWearableSummaryProjectionFromDataset(dataset));
+    timeCliPhaseSync("query-publication", () => publishQueryProjectionSection(stage, "wearables", wearables, database => {
+      insertWearableSummaryRows(database, rows);
+      if (typeof vault.metadata?.timezone === "string") writeMeta(database, "timezone", vault.metadata.timezone);
+    }));
+  }
+  return summaries;
+}
+
+function stageMetrics(
+  stage: QueryProjectionLocation, certificate: string, vault: VaultReadModel, wearableDataset: WearableDataset,
+): DailySampleSummary[] {
+  const { points, targets, summaries } = timeCliPhaseSync("query-metric-projection", () => {
+    const { dailySampleSummaries, metricPoints } = buildMetricProjection(vault, { startStep: startCliPhase, wearableDataset });
+    return {
+      points: metricPoints,
+      summaries: dailySampleSummaries,
+      targets: timeCliPhaseSync("query-metric-targets", () => extractMetricTargetsFromCanonicalEntities(vault.entities)),
+    };
+  });
+  timeCliPhaseSync("query-publication", () => publishQueryProjectionSection(stage, "metrics", certificate, database => {
+    insertMetricPoints(database, points);
+    insertMetricTargets(database, targets);
+  }));
+  return summaries;
 }

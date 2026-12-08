@@ -3,7 +3,6 @@ import { Buffer } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  lookupHostedGroupParticipantMemberIdByHandle,
   lookupHostedGroupParticipantMemberIdsByHandles,
 } from "@/src/lib/hosted-groups/participant-member";
 import {
@@ -43,58 +42,6 @@ describe("lookupHostedGroupParticipantMemberIdsByHandles", () => {
     vi.clearAllMocks();
     hostedMemberEmailAuthorization.findMany.mockResolvedValue([]);
     hostedMemberIdentity.findMany.mockResolvedValue([]);
-  });
-
-  it("projects a phone handle to only its unique member id", async () => {
-    const [phoneLookupKey] = createHostedLinqParticipantContactLookupKeyReadCandidates({
-      kind: "phone",
-      value: "+15551112222",
-    });
-    hostedMemberIdentity.findMany.mockResolvedValue([
-      { memberId: "member_phone", phoneLookupKey },
-    ]);
-
-    await expect(lookupHostedGroupParticipantMemberIdByHandle({
-      handle: "+15551112222",
-      prisma,
-    })).resolves.toBe("member_phone");
-
-    expect(hostedMemberIdentity.findMany).toHaveBeenCalledWith({
-      select: {
-        memberId: true,
-        phoneLookupKey: true,
-      },
-      where: { phoneLookupKey: { in: expect.any(Array) } },
-    });
-    expect(hostedMemberEmailAuthorization.findMany).not.toHaveBeenCalled();
-  });
-
-  it("requires a verified email binding", async () => {
-    const [verifiedEmailLookupKey] =
-      createHostedLinqParticipantContactLookupKeyReadCandidates({
-        kind: "email",
-        value: "person@example.com",
-      });
-    hostedMemberEmailAuthorization.findMany.mockResolvedValue([
-      { memberId: "member_email", verifiedEmailLookupKey },
-    ]);
-
-    await expect(lookupHostedGroupParticipantMemberIdByHandle({
-      handle: "person@example.com",
-      prisma,
-    })).resolves.toBe("member_email");
-
-    expect(hostedMemberEmailAuthorization.findMany).toHaveBeenCalledWith({
-      select: {
-        memberId: true,
-        verifiedEmailLookupKey: true,
-      },
-      where: {
-        verifiedEmailLookupKey: { in: expect.any(Array) },
-        verifiedEmailVerifiedAt: { not: null },
-      },
-    });
-    expect(hostedMemberIdentity.findMany).not.toHaveBeenCalled();
   });
 
   it("maps a maximum mixed roster with one narrow query per handle kind", async () => {
@@ -247,6 +194,13 @@ describe("lookupHostedGroupParticipantMemberIdsByHandles", () => {
       handles: ["+15551112222"],
       prisma,
     })).resolves.toEqual(new Map([["+15551112222", null]]));
+    expect(hostedMemberEmailAuthorization.findMany).not.toHaveBeenCalled();
+  });
+
+  it("reads only verified-email bindings for an email-only roster", async () => {
+    await lookupHostedGroupParticipantMemberIdsByHandles({ handles: ["roster@example.test"], prisma });
+    expect(hostedMemberEmailAuthorization.findMany).toHaveBeenCalledTimes(1);
+    expect(hostedMemberIdentity.findMany).not.toHaveBeenCalled();
   });
 
   it("preserves verified-email ambiguity across privacy-key read versions", async () => {

@@ -279,6 +279,15 @@ describe("hosted public layout auth", () => {
     });
   });
 
+  it("allows the deletion page to render inside the public shell during suspension", async () => {
+    const { hostedOnboardingError } = await import("@/src/lib/hosted-onboarding/errors");
+    mocks.getHostedAppSession.mockRejectedValue(hostedOnboardingError({
+      code: "HOSTED_MEMBER_SUSPENDED", httpStatus: 403, message: "Suspended.",
+    }));
+    const { getHostedPublicLayoutAuthSnapshot } = await import("@/src/lib/hosted-onboarding/page-auth");
+    expect(await getHostedPublicLayoutAuthSnapshot()).toEqual({ status: "unavailable" });
+  });
+
   it("preserves a session-store outage as unavailable instead of anonymous", async () => {
     mocks.getHostedAppSession.mockRejectedValue(Object.assign(
       new Error("Connection refused while opening a database connection."),
@@ -536,8 +545,18 @@ describe("hosted dashboard page auth", () => {
 
 function createHostedMember(overrides: Partial<HostedMember> = {}): HostedMember {
   return {
+    clinicalRecordMessageMode: "detail",
+    runtimeDormantAt: null,
+    runtimeLastInteractionAt: null,
+    clinicalRecordMessageRevision: 0,
     companionLastContactAt: null,
+    companionAppPlatform: null,
+    companionAppVersion: null,
+    companionAppBuild: null,
+    companionOsVersion: null,
+    companionDeviceModel: null,
     companionLastForegroundAt: null,
+    firstSignInMethod: null,
     groupJournalCaptureConsentRequestedAt: null,
     groupJournalCaptureEnabled: null,
     assistantPersona: null,

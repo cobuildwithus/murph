@@ -1,5 +1,8 @@
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import type {
+  AutomaticMealPhotoCloseoutEventFilters,
+  PublicSourceWindow,
+  PublicSourceWindowRequest,
   QueryCanonicalEntityFilters,
   QueryMetricPointFilters,
   QueryMetricTarget,
@@ -54,6 +57,7 @@ export {
 } from "./vault-source.ts";
 export {
   listCanonicalObservationMetricEntries,
+  readMeasurementEntrySource,
   type CanonicalObservationMetricEntry,
   type CanonicalObservationMetricEntryFilters,
 } from "./canonical-observation-metrics.ts";
@@ -500,12 +504,37 @@ export async function listCanonicalEventEntities(
   return mod.listCanonicalEventEntitiesRuntime(vaultRoot, filters);
 }
 
+/** Event-only automatic meal photo closeout queue: reuse a fresh index, otherwise read only meal events. */
+export async function listAutomaticMealPhotoCloseoutEventEntities(
+  vaultRoot: string,
+  filters: AutomaticMealPhotoCloseoutEventFilters,
+): Promise<CanonicalEntity[]> {
+  const mod = await import("./query-projection.ts");
+  return mod.listAutomaticMealPhotoCloseoutEventEntitiesRuntime(vaultRoot, filters);
+}
+
 export async function listMetricPointsBatch(
   vaultRoot: string,
   filtersList: readonly QueryMetricPointFilters[],
 ): Promise<import("@murphai/health-metrics").MetricPoint[]> {
   const mod = await import("./query-projection.ts");
   return mod.listMetricPointsBatchRuntime(vaultRoot, filtersList);
+}
+
+export type {
+  AutomaticMealPhotoCloseoutEventFilters,
+  PublicSourceWindow,
+  PublicSourceWindowRequest,
+} from "./query-projection-types.ts";
+
+/** Materialize one date window. Selecting a subset later performs no I/O and
+ * propagates a stored-row error only when its metric is requested. */
+export async function readPublicSourceWindow(
+  vaultRoot: string,
+  input: PublicSourceWindowRequest,
+): Promise<PublicSourceWindow> {
+  const mod = await import("./query-projection.ts");
+  return mod.readPublicSourceWindowRuntime(vaultRoot, input);
 }
 
 export async function listMetricPointsByPublicSource(
@@ -522,16 +551,6 @@ export async function listMetricPointsByPublicSource(
 }>> {
   const mod = await import("./query-projection.ts");
   return mod.listMetricPointsByPublicSourceRuntime(vaultRoot, input);
-}
-
-export async function selectMetric(input: {
-  biomarkerKey?: string;
-  metricKey?: string;
-  now?: string;
-  vaultRoot: string;
-}): Promise<import("@murphai/health-metrics").MetricSelection> {
-  const mod = await import("./query-projection.ts");
-  return mod.selectMetricRuntime(input);
 }
 
 export async function listMetricTargets(

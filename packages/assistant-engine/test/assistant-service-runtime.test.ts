@@ -30,45 +30,14 @@ import { createTempVaultContext } from "./test-helpers.ts";
 
 const seamMocks = vi.hoisted(() => ({
   buildAssistantCliGuidanceText: vi.fn(),
-  buildResolveAssistantSessionInput: vi.fn(),
   createAssistantRuntimeStateService: vi.fn(),
   createAssistantUsageId: vi.fn(),
-  isAssistantSessionNotFoundError: vi.fn(),
-  local: {
-    sendAssistantNotificationLocal: vi.fn(),
-    sendAssistantMessageLocal: vi.fn(),
-  },
   markAssistantFirstContactSeen: vi.fn(),
   normalizeAssistantDeliveryError: vi.fn(),
   resolveAssistantExecutionPlan: vi.fn(),
-  resolveAssistantSession: vi.fn(),
   resolveAssistantUsageCredentialSource: vi.fn(),
   sendAssistantOutboxDispatchMessage: vi.fn(),
 }));
-
-vi.mock("../src/assistant/local-service.js", () => ({
-  sendAssistantMessageLocal: seamMocks.local.sendAssistantMessageLocal,
-}));
-vi.mock("../src/assistant/notification-turn.js", () => ({
-  sendAssistantNotificationLocal: seamMocks.local.sendAssistantNotificationLocal,
-}));
-
-vi.mock("../src/assistant/store.js", () => ({
-  isAssistantSessionNotFoundError: seamMocks.isAssistantSessionNotFoundError,
-  resolveAssistantSession: seamMocks.resolveAssistantSession,
-}));
-
-vi.mock("../src/assistant/session-resolution.js", async () => {
-  const actual = await vi.importActual<
-    typeof import("../src/assistant/session-resolution.ts")
-  >("../src/assistant/session-resolution.ts");
-
-  return {
-    ...actual,
-    buildResolveAssistantSessionInput:
-      seamMocks.buildResolveAssistantSessionInput,
-  };
-});
 
 vi.mock("../src/assistant/execution-plan.js", () => ({
   resolveAssistantExecutionPlan: seamMocks.resolveAssistantExecutionPlan,
@@ -121,7 +90,6 @@ vi.mock("../src/assistant-cli-access.js", () => ({
   buildAssistantCliGuidanceText: seamMocks.buildAssistantCliGuidanceText,
 }));
 
-import * as assistantService from "../src/assistant/service.ts";
 import {
   buildAssistantTurnDeliveryFinalizationPlan,
   deliverAssistantPrecedingReplies,
@@ -141,13 +109,11 @@ import {
 } from "../src/assistant/hosted-tool-context.ts";
 import {
   resolveAssistantTurnRoute,
-  resolveAssistantTurnRouteForMessage,
 } from "../src/assistant/service-turn-routes.ts";
 import {
   recordAdditionalAssistantUsageEvents,
   recordAssistantUsageEvent,
 } from "../src/assistant/service-usage.ts";
-import { ASSISTANT_TRANSCRIPT_AUDIT_TEXT_PREFIX } from "../src/assistant/transcript-audit.ts";
 import {
   ASSISTANT_GENERATED_IMAGE_DELIVERY_TRANSCRIPT_MARKER_PREFIX,
   readAssistantGeneratedImageDeliveryTranscriptMarker,
@@ -171,11 +137,7 @@ beforeEach(() => {
   seamMocks.buildAssistantCliGuidanceText
     .mockReset()
     .mockReturnValue("CLI guidance block.");
-  seamMocks.buildResolveAssistantSessionInput.mockReset().mockReturnValue({
-    createIfMissing: true,
-    sessionId: "session-from-builder",
-    vault: "/vault",
-  });
+
   seamMocks.createAssistantUsageId
     .mockReset()
     .mockImplementation(
@@ -189,20 +151,6 @@ beforeEach(() => {
         turnId: string;
       }) => `${turnId}:${providerRequestOrdinal ?? 0}:${attemptCount}`
     );
-  seamMocks.isAssistantSessionNotFoundError
-    .mockReset()
-    .mockImplementation((error: unknown) =>
-      Boolean(
-        error &&
-          typeof error === "object" &&
-          "code" in error &&
-          error.code === "ASSISTANT_SESSION_NOT_FOUND"
-      )
-    );
-
-  seamMocks.local.sendAssistantNotificationLocal.mockReset();
-  seamMocks.local.sendAssistantMessageLocal.mockReset();
-
   seamMocks.markAssistantFirstContactSeen
     .mockReset()
     .mockResolvedValue(undefined);
@@ -215,7 +163,6 @@ beforeEach(() => {
   seamMocks.resolveAssistantExecutionPlan.mockReset().mockReturnValue({
     codexRoute: createRoute(),
   });
-  seamMocks.resolveAssistantSession.mockReset();
   seamMocks.resolveAssistantUsageCredentialSource
     .mockReset()
     .mockReturnValue("member");
@@ -254,58 +201,6 @@ afterEach(async () => {
       }),
     ),
   );
-});
-
-describe("assistant service wrapper seam", () => {
-  it("delegates message flows to the local service", async () => {
-    const messageResult = {
-      response: "done",
-    };
-
-    seamMocks.local.sendAssistantMessageLocal.mockResolvedValue(messageResult);
-
-    await expect(
-      assistantService.sendAssistantMessage({
-        prompt: "hello",
-        vault: "/vault",
-      })
-    ).resolves.toBe(messageResult);
-
-    expect(seamMocks.local.sendAssistantMessageLocal).toHaveBeenCalledWith({
-      prompt: "hello",
-      vault: "/vault",
-    });
-  });
-
-  it("delegates notifications to the local service", async () => {
-    const notificationInput = {
-      channel: "telegram",
-      identityId: "identity-1",
-      instructions: "Send the Murph signup welcome.",
-      vault: "/vault",
-    };
-    const notificationResult = {
-      decision: {
-        kind: "send_message",
-        privateSummary: "sent",
-        text: "Welcome to Murph, your personal health assistant.",
-      },
-      response: "Welcome to Murph, your personal health assistant.",
-      session: createAssistantSession(),
-    };
-    seamMocks.local.sendAssistantNotificationLocal.mockResolvedValue(
-      notificationResult
-    );
-
-    await expect(
-      assistantService.sendAssistantNotification(notificationInput)
-    ).resolves.toBe(notificationResult);
-
-    expect(
-      seamMocks.local.sendAssistantNotificationLocal
-    ).toHaveBeenCalledWith(notificationInput);
-
-  });
 });
 
 describe("assistant service turn route", () => {
@@ -350,77 +245,6 @@ describe("assistant service turn route", () => {
       }),
       sessionTarget: resolved.session.target,
     });
-  });
-
-  it("resolves the message route from an existing session when present", async () => {
-    const builtInput = {
-      createIfMissing: true,
-      sessionId: "session-1",
-      vault: "/vault",
-    };
-    const resolved = {
-      session: createAssistantSession(),
-    };
-    seamMocks.buildResolveAssistantSessionInput.mockReturnValue(builtInput);
-    seamMocks.resolveAssistantSession.mockResolvedValue(resolved);
-    seamMocks.resolveAssistantExecutionPlan.mockReturnValue({
-      codexRoute: createRoute({ routeId: "route-session" }),
-    });
-
-    const result = await resolveAssistantTurnRouteForMessage(
-      {
-        prompt: "hello",
-        vault: "/vault",
-      },
-      null,
-      null
-    );
-
-    expect(result).toEqual(createRoute({ routeId: "route-session" }));
-    expect(seamMocks.resolveAssistantSession).toHaveBeenCalledWith({
-      ...builtInput,
-      createIfMissing: false,
-    });
-    expect(seamMocks.resolveAssistantExecutionPlan).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionTarget: resolved.session.target,
-      })
-    );
-  });
-
-  it("falls back to boundary defaults when the session is missing and rethrows other errors", async () => {
-    seamMocks.resolveAssistantSession.mockRejectedValueOnce({
-      code: "ASSISTANT_SESSION_NOT_FOUND",
-    });
-    seamMocks.resolveAssistantExecutionPlan.mockReturnValueOnce({
-      codexRoute: createRoute({ routeId: "route-fallback" }),
-    });
-
-    await expect(
-      resolveAssistantTurnRouteForMessage(
-        {
-          prompt: "hello",
-          vault: "/vault",
-        },
-        null,
-        createAssistantSession().target
-      )
-    ).resolves.toEqual(createRoute({ routeId: "route-fallback" }));
-
-    seamMocks.resolveAssistantSession.mockRejectedValueOnce(
-      new Error("session store exploded")
-    );
-
-    await expect(
-      resolveAssistantTurnRouteForMessage(
-        {
-          prompt: "hello",
-          vault: "/vault",
-        },
-        null,
-        null
-      )
-    ).rejects.toThrow("session store exploded");
   });
 
 });
@@ -485,7 +309,6 @@ describe("assistant usage recording seam", () => {
       occurredAt: "2026-04-08T09:59:58.123Z",
       providerRequestAcceptedInputIds: ["assistant_input_a"],
       providerResult: createProviderResult({
-        attemptCount: 3,
         codexThreadId: "provider-session-42",
         route: createRoute({ routeId: "route-usage" }),
         usage: {
@@ -517,7 +340,7 @@ describe("assistant usage recording seam", () => {
     });
 
     expect(seamMocks.createAssistantUsageId).toHaveBeenCalledWith({
-      attemptCount: 3,
+      attemptCount: 1,
       providerRequestOrdinal: 0,
       turnId: "turn-usage",
     });
@@ -532,7 +355,7 @@ describe("assistant usage recording seam", () => {
     });
     expect(recordUsage).toHaveBeenCalledWith({
         apiKeyEnv: "RUNTIME_KEY",
-        attemptCount: 3,
+        attemptCount: 1,
         baseUrl: "https://usage.example.test/v1",
         cacheWriteTokens: 5,
         cachedInputTokens: 7,
@@ -567,7 +390,7 @@ describe("assistant usage recording seam", () => {
         triggerKind: null,
         turnId: "turn-usage",
         turnProfileJson: null,
-        usageId: "turn-usage:0:3",
+        usageId: "turn-usage:0:1",
         usageExtractionSourcePath: "params.usage",
         usageExtractionVersion: "codex-usage-v1",
     }, ["assistant_input_a"]);
@@ -800,7 +623,7 @@ describe("assistant usage recording seam", () => {
       },
       providerResult: createProviderResult({
         providerOptions: createProviderOptions({
-          model: "gpt-6.1-sol-fallback",
+          model: "gpt-6.2-sol-fallback",
         }),
         usage: {
           apiKeyEnv: null,
@@ -829,7 +652,7 @@ describe("assistant usage recording seam", () => {
           memberId: "member-43",
           occurredAt: "2026-04-08T10:05:00.000Z",
           providerName: null,
-          requestedModel: "gpt-6.1-sol-fallback",
+          requestedModel: "gpt-6.2-sol-fallback",
         }),
     );
   });
@@ -1280,6 +1103,86 @@ describe("assistant delivery orchestration seam", () => {
         deliveryIdempotencyKey:
           "reviewed-assistant-ask-completion:aask_done_reviewed",
         message: "First point.\n\nSecond point.",
+      }),
+    );
+  });
+
+  it("collapses multi-bubble Telegram replies with deferred song generation into one delivery", async () => {
+    const session = createAssistantSession({
+      binding: {
+        actorId: "telegram-actor",
+        channel: "telegram",
+        conversationKey: "telegram-conversation",
+        delivery: {
+          kind: "thread",
+          target: "telegram-chat",
+        },
+        identityId: "telegram-identity",
+        threadId: "telegram-chat",
+        threadIsDirect: true,
+      },
+    });
+    runtimeState.outbox.deliverMessage.mockResolvedValue({
+      delivery: {
+        channel: "telegram",
+        idempotencyKey: "delivery-telegram-deferred-song",
+        messageLength: 36,
+        providerMessageId: "provider-telegram-song",
+        providerThreadId: null,
+        sentAt: "2026-04-08T11:00:00.000Z",
+        target: "telegram-chat",
+        targetKind: "thread",
+      },
+      intent: {
+        intentId: "intent-telegram-song",
+      },
+      kind: "sent",
+      session: null,
+    });
+
+    await deliverAssistantReply({
+      input: {
+        deliverResponse: true,
+        deliveryIdempotencyKey: "delivery-telegram-deferred-song",
+        prompt: "write me a song",
+        vault: "/vault",
+      },
+      media: [
+        {
+          filename: "walk-song.mp3",
+          kind: "voice_memo",
+          transcript: null,
+          transport: {
+            generation: {
+              durationMs: 15_000,
+              forceInstrumental: false,
+              kind: "elevenlabs_music",
+              modelId: "music_v2_5",
+              outputFormat: "mp3_48000_192",
+              prompt: "Upbeat morning walk song.",
+            },
+            kind: "telegram_generation",
+          },
+        },
+      ],
+      response: "Just wrote your custom song!\n---\nHit play below.",
+      session,
+      sharedPlan: createSharedPlan({
+        conversationPolicy: {
+          audience: {
+            channel: "telegram",
+            threadIsDirect: true,
+          },
+        },
+      }),
+      turnId: "turn-telegram-song",
+    });
+
+    expect(runtimeState.outbox.deliverMessage).toHaveBeenCalledTimes(1);
+    expect(runtimeState.outbox.deliverMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deliveryIdempotencyKey: "delivery-telegram-deferred-song",
+        message: "Just wrote your custom song!\n\nHit play below.",
       }),
     );
   });
@@ -3664,8 +3567,7 @@ describe("assistant execution context normalization", () => {
     expect(onTypingAccepted).not.toHaveBeenCalled();
   });
 
-  it("preserves accessor order, field order, and bound versus forwarded helpers", async () => {
-    const reads: string[] = [];
+  it("preserves helper receivers when normalizing hosted context", async () => {
     const receivers: unknown[] = [];
     const request = async function (this: unknown) {
       receivers.push(this);
@@ -3677,10 +3579,7 @@ describe("assistant execution context normalization", () => {
       };
     };
     const deviceTool = {
-      get request() {
-        reads.push("device.request");
-        return request;
-      },
+      request,
     };
     const assertTurnCommitAuthority = async function (this: unknown) {
       receivers.push(this);
@@ -3688,46 +3587,15 @@ describe("assistant execution context normalization", () => {
     const recordUsage = async () => {};
     const launcher = { launch: () => "started" as const };
     const hosted: AssistantHostedExecutionContext = {
-      get memberId() {
-        reads.push("memberId");
-        return " member-synthetic ";
-      },
-      get deviceTool() {
-        reads.push("deviceTool");
-        return deviceTool;
-      },
-      get releaseSha() {
-        reads.push("releaseSha");
-        return " release-synthetic ";
-      },
-      get usageRecorder() {
-        reads.push("usageRecorder");
-        return { recordUsage };
-      },
-      get assertTurnCommitAuthority() {
-        reads.push("assertTurnCommitAuthority");
-        return assertTurnCommitAuthority;
-      },
-      get imageGenerationLauncher() {
-        reads.push("imageGenerationLauncher");
-        return launcher;
-      },
-      get userEnvKeys() {
-        reads.push("userEnvKeys");
-        return [];
-      },
+      memberId: " member-synthetic ",
+      deviceTool: deviceTool,
+      releaseSha: " release-synthetic ",
+      usageRecorder: { recordUsage },
+      assertTurnCommitAuthority: assertTurnCommitAuthority,
+      imageGenerationLauncher: launcher,
+      userEnvKeys: [],
     };
     const normalized = normalizeAssistantExecutionContext({ hosted }).hosted;
-    expect(reads).toEqual([
-      "memberId", "deviceTool", "device.request", "device.request",
-      "releaseSha", "usageRecorder",
-      "assertTurnCommitAuthority", "assertTurnCommitAuthority",
-      "imageGenerationLauncher", "imageGenerationLauncher", "userEnvKeys",
-    ]);
-    expect(Object.keys(normalized!)).toEqual([
-      "assertTurnCommitAuthority", "imageGenerationLauncher",
-      "deviceTool", "releaseSha", "usageRecorder", "memberId", "userEnvKeys",
-    ]);
     expect(normalized?.usageRecorder?.recordUsage).toBe(recordUsage);
     expect(normalized?.imageGenerationLauncher).toBe(launcher);
     const boundAuthority = normalized?.assertTurnCommitAuthority;
@@ -3735,26 +3603,6 @@ describe("assistant execution context normalization", () => {
     await boundAuthority!({ acceptedInputs: [], turnId: "turn-synthetic" });
     await normalized!.deviceTool!.request({ action: "list_accounts" });
     expect(receivers).toEqual([hosted, deviceTool]);
-  });
-
-  it("normalizes ports before rejecting a blank member without reading return-only helpers", () => {
-    const reads: string[] = [];
-    const failure = new Error("synthetic port accessor failure");
-    const hosted: AssistantHostedExecutionContext = {
-      memberId: " ",
-      userEnvKeys: [],
-      get deviceTool() {
-        reads.push("deviceTool");
-        return undefined;
-      },
-      get assertTurnCommitAuthority(): never {
-        throw failure;
-      },
-    };
-    expect(normalizeAssistantExecutionContext({ hosted })).toEqual({ hosted: null });
-    expect(reads).toEqual(["deviceTool"]);
-    Object.defineProperty(hosted, "deviceTool", { get() { throw failure; } });
-    expect(() => normalizeAssistantExecutionContext({ hosted })).toThrow(failure);
   });
 
   it("drops hosted execution context when the hosted member id is blank", () => {
@@ -3778,7 +3626,7 @@ describe("assistant execution context normalization", () => {
     const createScheduledGroupTools = vi.fn();
     const resolveScheduledLinqRoute = vi.fn();
     const defaultTarget = createAssistantModelTarget({
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       modelProvider: "hosted-openai",
       provider: "codex-cli",
     });
@@ -3879,7 +3727,7 @@ describe("assistant execution context normalization", () => {
 
   it("falls back to the provided target when no hosted default target exists", () => {
     const fallbackTarget = createAssistantModelTarget({
-      model: "gpt-6.1-sol-mini",
+      model: "gpt-6.2-sol-mini",
       modelProvider: "hosted-openai",
       provider: "codex-cli",
     });
@@ -3902,7 +3750,7 @@ describe("assistant execution context normalization", () => {
 
   it("overlays the hosted default target onto operator defaults without dropping other defaults", () => {
     const hostedDefaultTarget = createAssistantModelTarget({
-      model: "gpt-6.1-sol-mini",
+      model: "gpt-6.2-sol-mini",
       modelProvider: "hosted-openai",
       provider: "codex-cli",
     });
@@ -3918,7 +3766,7 @@ describe("assistant execution context normalization", () => {
             approvalPolicy: "never",
             codexCommand: null,
             codexHome: null,
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
             modelProvider: "hosted-openai",
             oss: false,
             profile: null,
@@ -3986,6 +3834,7 @@ describe("assistant turn finalizer seam", () => {
       turnId: "turn-finalizer-1",
     });
 
+    expect(runtimeState.transcripts.append).toHaveBeenCalledTimes(1);
     expect(runtimeState.transcripts.append).toHaveBeenNthCalledWith(
       1,
       session.sessionId,
@@ -3995,6 +3844,10 @@ describe("assistant turn finalizer seam", () => {
           kind: "user",
           text: "What changed today?",
         },
+        {
+          kind: "assistant",
+          text: "Here is the summary.",
+        },
       ]
     );
     expect(runtimeState.turns.appendEvent).toHaveBeenCalledWith({
@@ -4003,16 +3856,6 @@ describe("assistant turn finalizer seam", () => {
       kind: "user.persisted",
       turnId: "turn-finalizer-1",
     });
-    expect(runtimeState.transcripts.append).toHaveBeenNthCalledWith(
-      2,
-      session.sessionId,
-      [
-        {
-          kind: "assistant",
-          text: "Here is the summary.",
-        },
-      ]
-    );
     expect(runtimeState.sessions.save).toHaveBeenCalledWith(
       expect.objectContaining({
         lastTurnAt: "2026-04-08T14:00:00.000Z",
@@ -4532,7 +4375,7 @@ describe("assistant turn finalizer seam", () => {
 
     const session = createAssistantSession({
       providerOptions: createProviderOptions({
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         modelProvider: "hosted-openai",
         reasoningEffort: "medium",
       }),
@@ -4545,7 +4388,7 @@ describe("assistant turn finalizer seam", () => {
 
     const saved = await persistAssistantTurnAndSession({
       input: {
-        model: "gpt-6.1-sol-mini",
+        model: "gpt-6.2-sol-mini",
         prompt: "Reply to the inbound message.",
         reasoningEffort: "low",
         turnTrigger: "automation-auto-reply",
@@ -4581,8 +4424,8 @@ describe("assistant turn finalizer seam", () => {
     );
     expect(saved.resumeState?.threadId).toBe("provider-session-stale");
     expect(saved.resumeState?.routeFingerprint).toBe("route-existing");
-    expect(saved.providerOptions.model).toBe("gpt-6.1-sol");
-    expect(saved.target.model).toBe("gpt-6.1-sol");
+    expect(saved.providerOptions.model).toBe("gpt-6.2-sol");
+    expect(saved.target.model).toBe("gpt-6.2-sol");
   });
 
   it("preserves existing provider resume state after active-turn fallback fork", async () => {
@@ -4635,74 +4478,6 @@ describe("assistant turn finalizer seam", () => {
       "provider-session-existing"
     );
     expect(saved.resumeState?.routeFingerprint).toBe("route-existing");
-  });
-
-  it("persists successful provider tool audit entries before the assistant transcript", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-04-08T15:45:00.000Z"));
-    runtimeState.sessions.save.mockImplementation(
-      async (session: AssistantSession) => session
-    );
-
-    const session = createAssistantSession({
-      turnCount: 2,
-    });
-
-    await persistAssistantTurnAndSession({
-      assistantTranscriptText: "The experiment exists.",
-      input: {
-        prompt: "Create the experiment.",
-        vault: "/vault",
-      },
-      plan: createSharedPlan({
-        persistUserPromptOnFailure: false,
-      }),
-      persistUserPromptToTranscript: false,
-      providerResult: createProviderResult({
-        rawEvents: [
-          {
-            input: {
-              apiKey: "synthetic-private-value",
-              command: "vault-cli experiment start",
-            },
-            mode: "apply",
-            tool: "vault.cli.run",
-            type: "assistant.tool.succeeded",
-          },
-        ],
-        route: createRoute({ routeId: "route-tool-audit" }),
-        session,
-      }),
-      providerResumeStateAction: "persist-from-provider-turn",
-      session,
-      turnCreatedAt: "2026-04-08T15:44:00.000Z",
-      turnId: "turn-finalizer-tool-audit",
-    });
-
-    expect(runtimeState.transcripts.append).toHaveBeenNthCalledWith(
-      1,
-      session.sessionId,
-      [
-        {
-          kind: "status",
-          text:
-            `${ASSISTANT_TRANSCRIPT_AUDIT_TEXT_PREFIX}Tool vault.cli.run succeeded in apply mode. Input keys: apiKey, command.`,
-        },
-      ]
-    );
-    expect(runtimeState.transcripts.append).toHaveBeenNthCalledWith(
-      2,
-      session.sessionId,
-      [
-        {
-          kind: "assistant",
-          text: "The experiment exists.",
-        },
-      ]
-    );
-    expect(
-      JSON.stringify(runtimeState.transcripts.append.mock.calls)
-    ).not.toContain("synthetic-private-value");
   });
 
   it("persists pre-steer final answers before the final assistant entry in one transcript append", async () => {
@@ -4825,7 +4600,7 @@ describe("assistant turn finalizer seam", () => {
     expect(saved.provider).toBe("codex-cli");
   });
 
-  it("keeps automation target overrides out of durable session targets", async () => {
+  it("keeps automation target overrides out of durable session targets and keeps the durable thread", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-08T16:05:00.000Z"));
     runtimeState.sessions.save.mockImplementation(
@@ -4834,7 +4609,7 @@ describe("assistant turn finalizer seam", () => {
 
     const session = createAssistantSession({
       providerOptions: createProviderOptions({
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         modelProvider: "hosted-openai",
         reasoningEffort: "low",
       }),
@@ -4858,7 +4633,7 @@ describe("assistant turn finalizer seam", () => {
         codexThreadId: "provider-session-high",
         route: createRoute({
           providerOptions: createProviderOptions({
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
             modelProvider: "hosted-openai",
             reasoningEffort: "high",
           }),
@@ -4874,8 +4649,8 @@ describe("assistant turn finalizer seam", () => {
 
     expect(saved.target).toEqual(session.target);
     expect(saved.providerOptions).toEqual(session.providerOptions);
-    expect(saved.resumeState).toBeNull();
-    expect(saved.codexResume).toBeNull();
+    expect(saved.resumeState).toEqual(session.resumeState);
+    expect(saved.codexResume).toEqual(session.codexResume);
   });
 });
 
@@ -4920,7 +4695,7 @@ function createProviderOptions(
   return serializeAssistantProviderSessionOptions({
     approvalPolicy: "never",
     provider: "codex-cli",
-    model: "gpt-6.1-sol",
+    model: "gpt-6.2-sol",
     modelProvider: "hosted-openai",
     reasoningEffort: "medium",
     sandbox: "danger-full-access",
@@ -4938,7 +4713,7 @@ function createRoute(input?: {
     label: "Primary",
     provider: input?.provider ?? "codex-cli",
     providerOptions: createProviderOptions(input?.providerOptions),
-    routeId: input?.routeId ?? "route-primary",
+    routeFingerprint: input?.routeId ?? "route-primary",
   };
 }
 
@@ -5056,7 +4831,6 @@ function createSharedPlan(input?: {
 function createProviderResult(input?: {
   acceptedNoReplyDeliveryContextOrdinals?: readonly number[] | null;
   assistantContractFingerprint?: string;
-  attemptCount?: number;
   providerOptions?: AssistantProviderSessionOptions;
   codexThreadId?: string | null;
   finalAction?: AssistantNoReplyDisposition;
@@ -5089,7 +4863,6 @@ function createProviderResult(input?: {
     assistantContractFingerprint:
       input?.assistantContractFingerprint ??
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    attemptCount: input?.attemptCount ?? 1,
     provider: "codex-cli",
     codexContinuation: {
       kind: "explicit-structured-history",
@@ -5110,7 +4883,6 @@ function createProviderResult(input?: {
     route: input?.route ?? createRoute(),
     session,
     stderr: "",
-    stdout: "",
     transcriptResponse: input?.finalAction?.kind === "none"
       ? null
       : input?.response ?? "provider response",

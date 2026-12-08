@@ -227,13 +227,13 @@ test.each((['linq', 'telegram'] as const).flatMap((channel) => [
   const draftReady = createDeferred<void>()
   const draftTypes = draft === 'text' || draft === 'media'
   const selectedReplies = selected === null ? draftTypes : selected === 'text'
-  const stopsAtResumeCleanup: number[] = []
+  const stopsAtCommit: number[] = []
   const result = (kind: string) => ({
     kind: 'succeeded' as const,
     providerTurn: {
       onboardingGuidanceInjected: false,
       codexContinuation: { kind: 'explicit-structured-history' as const },
-      codexThreadId: 'synthetic-held-thread', route: { routeId: 'synthetic-held-route' },
+      codexThreadId: 'synthetic-held-thread', route: { routeFingerprint: 'synthetic-held-route' },
       session, responseDeliveryContextOrdinal: 0,
       response: kind === 'text' ? 'Synthetic reply' : '', transcriptResponse: null,
       ...(kind === 'none' || kind === 'reaction' ? { finalAction: { kind: 'none' as const } } : {}),
@@ -265,10 +265,11 @@ test.each((['linq', 'telegram'] as const).flatMap((channel) => [
       }
       return result(selected)
     })
-    mocks.clearAssistantSessionCodexResumeState.mockImplementationOnce(async (input) => {
-      // The replacement decision stops typing before resume cleanup or commit work.
-      stopsAtResumeCleanup.push(stop.mock.calls.length)
-      return input.session
+    const commit = mocks.finalizeAssistantTurnArtifacts.getMockImplementation()!
+    mocks.finalizeAssistantTurnArtifacts.mockImplementationOnce(async (input) => {
+      // The replacement decision stops typing before commit work.
+      stopsAtCommit.push(stop.mock.calls.length)
+      return commit(input)
     })
   }
   const dispatch = mocks.dispatchAssistantReply.getMockImplementation()!
@@ -305,7 +306,7 @@ test.each((['linq', 'telegram'] as const).flatMap((channel) => [
   await Promise.all([turn, joined])
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledTimes(selected === null ? 1 : 2)
   expect(mocks.dispatchAssistantReply).toHaveBeenCalledTimes(selectedReplies ? 1 : 0)
-  expect(stopsAtResumeCleanup).toEqual(selected === null ? [] : [draftTypes && !selectedReplies ? 1 : 0])
+  expect(stopsAtCommit).toEqual(selected === null ? [] : [draftTypes && !selectedReplies ? 1 : 0])
   expect(startTyping).toHaveBeenCalledTimes(draftTypes ? 1 : 0)
   expect(stop).toHaveBeenCalledTimes(draftTypes ? 1 : 0)
   if (draftTypes) {
@@ -372,4 +373,86 @@ test.each(['setup failure', 'terminal no-reply'] as const)('direct %s before tur
   else await turn
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledOnce()
   expect(startTyping).not.toHaveBeenCalled()
+})
+
+test('does not block turn completion on slow typing teardown when delivery supersedes typing', async () => {
+  const plan = createSharedPlan()
+  plan.conversationPolicy.audience.channel = 'linq'
+  plan.conversationPolicy.audience.threadId = 'synthetic-direct-fast'
+  plan.conversationPolicy.audience.threadIsDirect = true
+  const session = createAssistantSession({
+    binding: {
+      actorId: null,
+      channel: 'linq',
+      conversationKey: null,
+      identityId: null,
+      delivery: { kind: 'thread', target: 'synthetic-direct-fast' },
+      threadId: 'synthetic-direct-fast',
+      threadIsDirect: true,
+    },
+  })
+  const { mocks, sendAssistantMessageLocal } = await loadLocalServiceModule({ plan, session })
+  const adapters = await vi.importActual<typeof import('../src/assistant/channel-adapters.ts')>(
+    '../src/assistant/channel-adapters.ts',
+  )
+  mocks.getAssistantChannelAdapter.mockImplementation(adapters.getAssistantChannelAdapter)
+  const stopGate = createDeferred<void>()
+  const stop = vi.fn(async () => {
+    await stopGate.promise
+  })
+  const startLinqTyping = vi.fn(async () => ({ stop }))
+  mocks.executeCodexTurnWithRecovery.mockImplementationOnce(async (providerInput) => {
+    await providerInput.onProviderRequestStarted?.({
+      providerRequestOrdinal: 0,
+      startedAt: new Date().toISOString(),
+    })
+    return {
+      kind: 'succeeded',
+      providerTurn: {
+        codexContinuation: { kind: 'explicit-structured-history' },
+        codexThreadId: 'synthetic-thread',
+        onboardingGuidanceInjected: false,
+        response: 'Synthetic delivered reply.',
+        responseDeliveryContextOrdinal: 0,
+        responseMedia: [],
+        route: { routeFingerprint: 'synthetic-route' },
+        session,
+        transcriptResponse: 'Synthetic delivered reply.',
+      },
+    }
+  })
+  mocks.dispatchAssistantReply.mockResolvedValueOnce({
+    delivery: null,
+    error: null,
+    intentId: 'outbox_queued_fast',
+    kind: 'queued',
+    media: [],
+    session,
+  })
+
+  const scheduled: Promise<void>[] = []
+  const result = await sendAssistantMessageLocal({
+    channel: 'linq',
+    deliverResponse: true,
+    executionContext: {
+      hosted: {
+        channelTypingDependencies: { startLinqTyping },
+        memberId: 'synthetic-member',
+        scheduleBestEffortDiagnostic: (task) => {
+          scheduled.push(task)
+        },
+        userEnvKeys: [],
+      },
+    },
+    prompt: 'Synthetic input',
+    vault: '/vaults/test',
+  })
+
+  expect(result.response).toBe('Synthetic delivered reply.')
+  expect(startLinqTyping).toHaveBeenCalledOnce()
+  expect(stop).toHaveBeenCalledOnce()
+  expect(stop).toHaveBeenCalledWith({ providerStop: false })
+  expect(scheduled.length).toBeGreaterThanOrEqual(1)
+  stopGate.resolve()
+  await Promise.all(scheduled)
 })

@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "use": "sig",
+      "kty": "RSA",
+      "alg": "RS384",
+      "kid": "athena-preview-2026-11",
+      "n": "tuDt-2Ba2nvcTpoBbE_Gh9NVdsRlPARmSoRcIz9uIgtClMblmnFW42Bk2xygsCU_YogXKEgyW6QP0LDR6kTZNqBgByUyES_lm_QBaZANb5ovZ4onj4Tgqonx1VIOdf6vWO-I1RSnkMc668aqBKkog3c8YbyDUQpa2jp3BMfko7Bw-TdBvGslAKEzcHuKjlz9MfhYosOgorC9GuzkJoG7wX7n2Sg0yOkuwdXXzLcLxI0VFnWBudf_f6_JNRFGHMXR2NHEvwXR58cHtyrdOqAWXJrqhfeyY6Uok8ylbPzrA7FQylCTZ8eIrDxGa7OVHPpK5Tx9D_18vTRPEAgX8X08OhuloSnII5ZAokx5YFK11GIjyxsrpVW4NYTjatPMNhRWAjjwTgVIpCTS2q5us84yLshFVi9jy_cLaqtfGZhai-BuPWjZqk6RSgP93g6lVfWODrOSm6ySvmKYiirGWpuRfoLFGzOOChfJG9LXjxBmOMx3EUfmz-XjUlu0QGWm5cBH",
+      "e": "AQAB"
+    }
+  ]
+}

@@ -2,6 +2,7 @@ import { assistantVaultFileMaxBytes } from "@murphai/operator-config/assistant-c
 import { readVerifiedAssistantVaultImageBytes, resolveAssistantVaultFileResponseMedia, resolveAssistantVaultImageResponseMedia } from "@murphai/assistant-engine/assistant-outbox";
 import { materializeVaultMedia, resolveGenerateImageReferences } from "@murphai/assistant-engine/assistant-codex";
 import { HostedRuntimeMediaReadError } from "../src/hosted-runtime/platform.ts";
+import { createHostedRuntimeArtifactStoreStub } from "./hosted-runtime-test-helpers.ts";
 import { createMealMediaStore } from "./hosted-meal-media.harness.ts";
 import { runHostedMealMediaMaintenance, createHostedMealMediaBudget } from "../src/hosted-runtime/meal-media-maintenance.ts";
 import { HostedRuntimeMediaWriteError } from "../src/hosted-runtime/platform.ts";
@@ -54,16 +55,11 @@ import { createPlatform, createSnapshotFixtureRef, createWorkspaceState } from "
 
 import {
   createHostedArtifactMaterializer,
-  createHostedArtifactUploadSink,
 } from "../src/hosted-runtime/artifacts.ts";
 import {
   externalizeHostedCanonicalWriteMediaPayloads,
   applyHostedCanonicalWriteReceiptWithMedia,
 } from "../src/hosted-runtime/canonical-write-media.ts";
-import {
-  createHostedRuntimeArtifactStoreStub,
-  createHostedWorkspaceArtifactPersistInput,
-} from "./hosted-runtime-test-helpers.ts";
 import type {
   HostedRuntimeMediaStore,
 } from "../src/hosted-runtime/platform.ts";
@@ -134,58 +130,6 @@ test.each(["warm", "restored"])("retires an expired generated capture in a %s wo
     clock.mockRestore();
     await rm(vaultRoot, { recursive: true, force: true });
   }
-});
-
-test("hosted artifact upload sink skips known and already uploaded hashes", async () => {
-  const { artifactStore, putCalls } = createHostedRuntimeArtifactStoreStub();
-  const uploadArtifact = createHostedArtifactUploadSink({
-    artifactStore,
-    knownArtifactHashes: new Set(["sha_known"]),
-  });
-
-  await uploadArtifact(
-    createHostedWorkspaceArtifactPersistInput({
-      bytes: new Uint8Array([1]),
-      sha256: "sha_known",
-    }),
-  );
-  await uploadArtifact(
-    createHostedWorkspaceArtifactPersistInput({
-      bytes: new Uint8Array([2, 3]),
-      sha256: "sha_uploaded",
-    }),
-  );
-  await uploadArtifact(
-    createHostedWorkspaceArtifactPersistInput({
-      bytes: new Uint8Array([4, 5]),
-      sha256: "sha_uploaded",
-    }),
-  );
-
-  assert.equal(putCalls.length, 1);
-  assert.equal(putCalls[0]?.sha256, "sha_uploaded");
-  assert.deepEqual(Array.from(putCalls[0]?.bytes ?? []), [2, 3]);
-});
-
-test("hosted artifact upload sink clones bytes before sending them to the store", async () => {
-  const sourceBytes = new Uint8Array([9, 8, 7]);
-  const { artifactStore, putCalls, storedBytesByHash } = createHostedRuntimeArtifactStoreStub();
-  const uploadArtifact = createHostedArtifactUploadSink({
-    artifactStore,
-    knownArtifactHashes: new Set(),
-  });
-
-  await uploadArtifact(
-    createHostedWorkspaceArtifactPersistInput({
-      bytes: sourceBytes,
-      sha256: "sha_clone",
-    }),
-  );
-  sourceBytes[0] = 0;
-
-  assert.notEqual(putCalls[0]?.bytes, sourceBytes);
-  assert.deepEqual(Array.from(putCalls[0]?.bytes ?? []), [9, 8, 7]);
-  assert.deepEqual(Array.from(storedBytesByHash.get("sha_clone") ?? []), [9, 8, 7]);
 });
 
 test("v2 materialization derives bounded local file availability without a cache index", async () => {
@@ -729,7 +673,7 @@ test.each([
   const restoredRoot = path.join(root, "restored");
   const now = new Date().toISOString();
   const { artifactStore } = createHostedRuntimeArtifactStoreStub();
-  const { mediaStore, getCalls } = createHostedRuntimeMediaStoreStub();
+  const { mediaStore, getCalls, putCalls } = createHostedRuntimeMediaStoreStub();
   let status: ReturnType<typeof hostedCanonicalWriteReceiptLogStatusFields> = {};
   const receipts: HostedCanonicalWritePersistenceInput[] = [];
   const videoBytes = Buffer.from("synthetic video receipt payload");
@@ -739,6 +683,11 @@ test.each([
   );
   try {
     await initializeVault({ vaultRoot, createdAt: now });
+    // The next snapshot owns discovery of previously unpublished captures.
+    const unrelatedPhoto = path.join(root, "unrelated.png");
+    await writeFile(unrelatedPhoto, imageBytes);
+    await addCapture({ vaultRoot, draft: { source: "manual", title: "Archived diagram", note: "Fixture.", occurredAt: now },
+      attachments: [{ role: "photo", sourcePath: unrelatedPhoto }] });
     const snapshot = await snapshotHostedBundleRoots({
       kind: "vault", roots: [{ root: vaultRoot, rootKey: "vault" }],
     });
@@ -787,6 +736,7 @@ test.each([
     });
     const videoPath = capture.stored.attachments.at(-1)?.storedPath;
     assert.ok(videoPath);
+    assert.equal(putCalls.length, scenario.external ? capture.stored.attachments.length : 0);
     await rm(vaultRoot, { recursive: true, force: true });
     const restored = await restoreHostedWorkspaceRuntimeJobWorkspace({
       vaultRoot: restoredRoot,
@@ -1433,11 +1383,18 @@ test("canonical reads, maintenance and reconciliation agree on shard tie-breaks 
       messageId: "history@example.test", occurredAt: "2030-01-01T00:00:00Z", receivedAt: "2030-01-01T00:00:00Z", rawHash: "b".repeat(64), rawSize: 0,
       references: [], replyTo: [], subject: "Synthetic reference", text: "Synthetic history",
     } });
-    await persistCanonicalInboxCapture({ vaultRoot, input: inbox, storedAt: "2030-01-01T00:00:00Z", captureId: "cap_history", eventId: "evt_01HQW7K0M9N8P7Q6R5S4T3V2W3" });
+    const captureReceipts: HostedCanonicalWritePersistenceInput[] = [];
+    await withHostedCanonicalWritePort({ async persistCanonicalWrite(receipt) { captureReceipts.push(receipt); } },
+      () => persistCanonicalInboxCapture({ vaultRoot, input: inbox, storedAt: "2030-01-01T00:00:00Z",
+        captureId: "cap_history", eventId: "evt_01HQW7K0M9N8P7Q6R5S4T3V2W3" }));
     await publishHostedWorkspaceMediaReferencesForSnapshot({ vaultRoot, mediaStore: store.mediaStore });
     const historical = (await readHostedMediaReferenceCatalogue({ vaultRoot })).entries[0]!;
     const note = await upsertEvent({ vaultRoot, payload: { kind: "note", occurredAt: "2030-01-01T00:00:00Z", source: "manual", title: "Historical evidence", note: "Synthetic", rawRefs: [historical.relativePath] } });
     await appendJsonlRecord({ vaultRoot, relativePath: "ledger/events/2030/2030-02.jsonl", record: { ...note.event, rawRefs: [], lifecycle: { revision: 2, state: "deleted" } } });
+    const promoted = await externalizeHostedCanonicalWriteMediaPayloads({ persistence: captureReceipts[0]!, mediaStore: store.mediaStore, vaultRoot });
+    expect(promoted.receipt.actions).toContainEqual(expect.objectContaining({
+      targetRelativePath: historical.relativePath, mediaRef: expect.objectContaining({ expiresAt: null }),
+    }));
     await publishHostedWorkspaceMediaReferencesForSnapshot({ vaultRoot, mediaStore: store.mediaStore });
     expect(store.deleteCalls).not.toContain(historical.mediaId);
     expect((await readHostedMediaReferenceCatalogue({ vaultRoot })).entries).toEqual([expect.objectContaining({ relativePath: historical.relativePath, expiresAt: null })]);
@@ -1512,7 +1469,7 @@ test("downloads past the restore budget are reported, not attempted", async () =
     const materialize = createHostedArtifactMaterializer({ vaultRoot, operatorHomeRoot: vaultRoot, mediaStore: { put: async () => {}, get } });
     const result = await materialize(entries.map(entry => entry.relativePath), { maxTotalDownloadBytes: bytes.length * 2 });
     expect(get).toHaveBeenCalledTimes(2);
-    expect(Object.fromEntries(result.missingArtifactPaths)).toEqual({ [`vault:${entries[2]!.relativePath}`]: "size" });
+    expect(Object.fromEntries(result.missingArtifactPaths)).toEqual({ [`vault:${entries[2]!.relativePath}`]: "download_budget" });
   } finally { await rm(vaultRoot, { recursive: true, force: true }); }
 });
 

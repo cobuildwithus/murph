@@ -11,7 +11,6 @@ import {
 const deadlineAnchors = vi.hoisted(() => [] as number[]);
 
 const mocks = vi.hoisted(() => ({
-  handleGameChatTool: vi.fn(),
   admitHostedGroupDisclosurePermissionAppendTx: vi.fn(),
   requireHostedCloudflareCallbackJsonRequest: vi.fn(),
   assertHostedLinqRecentInboundEngagementForRuntime: vi.fn(),
@@ -88,7 +87,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-vi.mock("@/src/lib/game/chat-tool", () => ({ handleGameChatTool: mocks.handleGameChatTool }));
+vi.mock("@/src/lib/game/chat-tool", () => ({ handleGameChatTool: vi.fn() }));
 
 vi.mock("@/src/lib/hosted-growth/signup-referral", () => ({
   issueHostedSignupReferralLink: mocks.issueHostedSignupReferralLink,
@@ -333,7 +332,6 @@ import {
   buildHostedGroupJoinOfferProviderIdempotencyKey,
   HOSTED_RUNTIME_GROUP_TOOL_ACCESS_CLASSIFICATION,
   handleHostedRuntimeGroupTool,
-  handleHostedRuntimeConversationTool,
 } from "@/src/lib/hosted-groups/group-tool";
 import {
   HOSTED_THREAD_CONTAINER_PARTICIPANT_RECONCILE_MAX,
@@ -715,23 +713,16 @@ describe("handleHostedRuntimeGroupTool", () => {
     });
   });
 
-  it("routes photo writes through the authenticated game handler", async () => {
-    const request = { action: "game_photo" as const, origin: { kind: "accepted_input" as const, assistantInputId: "synthetic-input" }, photo: { operation: "save" as const, gameId: "synthetic-game" } };
-    const result = { action: "game_photo", result: { status: "ok", photoOutcome: "saved" } };
-    mocks.handleGameChatTool.mockResolvedValue(result);
-    expect(await handleHostedRuntimeConversationTool({ memberId: "synthetic-group", request })).toEqual(result);
-    expect(mocks.handleGameChatTool).toHaveBeenCalledExactlyOnceWith({ memberId: "synthetic-group", runtimeIdentity: null, request });
-    expect(mocks.readHostedGroupSharedDataByRuntimeMemberId).not.toHaveBeenCalled();
-    expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-  });
-
   it("classifies group-tool actions by access authority", () => {
     expect(HOSTED_RUNTIME_GROUP_TOOL_ACCESS_CLASSIFICATION).toEqual({
+      leave_group: "participant_aware",
       read_game: "participant_aware",
       update_game: "participant_aware",
       write_recap: "participant_aware",
       game_photo: "participant_aware",
       game_chat_bootstrap: "participant_aware",
+      my_game_reminders: "personal_active",
+      my_game_not_for_me: "personal_active",
       ask: "personal_active",
       handoff: "personal_active",
       ask_current_sender: "participant_aware",
@@ -756,6 +747,7 @@ describe("handleHostedRuntimeGroupTool", () => {
       read_next_group: "personal_active",
       read_participant_display_names: "participant_aware",
       revoke_disclosure_grant: "personal_active",
+      revoke_health_sharing: "personal_active",
       read_usage: "participant_aware",
       read_usage_referral: "participant_aware",
       read_shared: "participant_aware",
@@ -2678,24 +2670,6 @@ describe("handleHostedRuntimeGroupTool", () => {
         group: null,
         status: "unavailable",
         unavailableReason: "not_group_runtime",
-      },
-    });
-
-    expect(mocks.createHostedGroupJoinLinkForOwnedThreadContainerTx).not.toHaveBeenCalled();
-  });
-
-  it("rejects join-link creation when the container owner has no active access", async () => {
-    mocks.readActiveHostedMemberAccess.mockResolvedValue(false);
-
-    await expect(handleHostedRuntimeGroupTool({
-      memberId: "member_group_runtime",
-      request: { action: "create_join_link" },
-    })).resolves.toEqual({
-      action: "create_join_link",
-      result: {
-        group: null,
-        status: "unavailable",
-        unavailableReason: "owner_unavailable",
       },
     });
 
@@ -5933,30 +5907,28 @@ describe("handleHostedRuntimeGroupTool chat-scoped actions", () => {
     });
   });
 
-  it("maps a line_unresolved skip to structured unavailability", async () => {
-    mocks.shareMurphHostedLinqContactCardVcfToChat.mockResolvedValue({
-      status: "skipped",
-      reason: "line_unresolved",
-    });
-
-    await expect(handleHostedRuntimeGroupTool({
-      memberId: "member_container",
-      request: { action: "share_contact_card", linqThread: LINQ_THREAD },
-    })).resolves.toEqual({
-      action: "share_contact_card",
-      result: {
-        status: "unavailable",
-        unavailableReason: "line_unresolved",
+  it.each([
+    {
+      name: "unresolved line",
+      outcome: { status: "skipped", reason: "line_unresolved" },
+      unavailableReason: "line_unresolved",
+    },
+    {
+      name: "failed send",
+      outcome: {
+        status: "failed",
+        reason: "send_failed",
+        error: new Error("upload failed"),
       },
-    });
-  });
-
-  it("maps a send failure to structured unavailability", async () => {
-    mocks.shareMurphHostedLinqContactCardVcfToChat.mockResolvedValue({
-      status: "failed",
-      reason: "send_failed",
-      error: new Error("upload failed"),
-    });
+      unavailableReason: "send_failed",
+    },
+    {
+      name: "unavailable provider",
+      outcome: { status: "skipped", reason: "provider_unavailable" },
+      unavailableReason: "provider_unavailable",
+    },
+  ])("maps $name to structured unavailability", async ({ outcome, unavailableReason }) => {
+    mocks.shareMurphHostedLinqContactCardVcfToChat.mockResolvedValue(outcome);
 
     await expect(handleHostedRuntimeGroupTool({
       memberId: "member_container",
@@ -5965,7 +5937,7 @@ describe("handleHostedRuntimeGroupTool chat-scoped actions", () => {
       action: "share_contact_card",
       result: {
         status: "unavailable",
-        unavailableReason: "send_failed",
+        unavailableReason,
       },
     });
   });
@@ -5990,24 +5962,6 @@ describe("handleHostedRuntimeGroupTool chat-scoped actions", () => {
     expect(mocks.lookupHostedGroupParticipantMemberIdsByHandles).toHaveBeenCalledTimes(1);
     expect(mocks.readHostedMemberActivationProofMemberIds).not.toHaveBeenCalled();
     expect(mocks.hostedThreadContainerParticipantExecuteRaw).not.toHaveBeenCalled();
-  });
-
-  it("maps a provider_unavailable skip to structured unavailability", async () => {
-    mocks.shareMurphHostedLinqContactCardVcfToChat.mockResolvedValue({
-      status: "skipped",
-      reason: "provider_unavailable",
-    });
-
-    await expect(handleHostedRuntimeGroupTool({
-      memberId: "member_container",
-      request: { action: "share_contact_card", linqThread: LINQ_THREAD },
-    })).resolves.toEqual({
-      action: "share_contact_card",
-      result: {
-        status: "unavailable",
-        unavailableReason: "provider_unavailable",
-      },
-    });
   });
 });
 

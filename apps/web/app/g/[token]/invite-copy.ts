@@ -46,13 +46,12 @@ export function describeCheckIn(kind: GameCheckInKind | undefined): string | nul
   return kind === "heart_rate" ? "Prove it with heart rate from a wearable." : "Prove it with a photo.";
 }
 
-/** A closed link, in the app's words. It names nobody but whoever called it off. */
+/** A closed link, in the app's words. It never names anyone. */
 export function closedInviteCopy(preview: Exclude<GameInvitePreview, { status: "open" }> | null): { title: string; detail: string } {
   if (preview?.status === "used") return { detail: "Someone already shook on it. Ask for a new one.", title: "This link is used up." };
   if (preview?.status === "expired") {
     if (preview.reason !== "cancelled") return { detail: "It wasn't shaken on in time. Ask for a new one.", title: "This invite ran out." };
-    const name = preview.inviterFirstName?.trim();
-    return { detail: "Ask for a new one.", title: name ? `${name} called this one off.` : "This invite was called off." };
+    return { detail: "Ask for a new one.", title: "This invite was called off." };
   }
   return { detail: "Check the link, or ask for a new one.", title: "This link isn't available." };
 }
@@ -71,12 +70,14 @@ export function describeStartDate(date: string): string {
 export function inviteShareCopy(preview: GameInvitePreview | null): { title: string; description: string } {
   if (preview?.status !== "open") return { description: "Ask for a new link.", title: CLOSED_INVITE_TITLE };
   if (preview.maxPlayers === 10) {
+    const word = preview.group?.word || "group";
     return {
       description: [
         describeGroupTask(preview),
         ...preview.terms.stakes.map((stake) => `Winner gets ${stake.item}.`),
       ].join(" "),
-      title: `${preview.inviterFirstName} started a ${preview.group?.word || "group"} challenge`,
+      // "an office challenge": by the first letter, which reads right for the words groups use.
+      title: `${preview.inviterFirstName} started ${/^[aeiou]/iu.test(word) ? "an" : "a"} ${word} challenge`,
     };
   }
   return {

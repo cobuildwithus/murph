@@ -15,7 +15,11 @@ import {
   compactAssistantProviderConfigInput,
   serializeAssistantProviderSessionOptions,
 } from '@murphai/operator-config/assistant/provider-config'
-import { buildCodexResumeState } from '@murphai/operator-config/assistant/codex-resume-state'
+import { buildCodexResumeState, type TranscriptSeenThrough } from '@murphai/operator-config/assistant/codex-resume-state'
+import {
+  advanceBookmarkOverOwnEntries,
+  readTranscriptTailAtBookmark,
+} from './transcript-bookmark.js'
 import {
   doesAssistantResumeBindingMatchRoute,
 } from './codex-resume-binding.js'
@@ -88,12 +92,12 @@ export async function persistAssistantNoReplyTranscriptMarkers(input: {
   turnCreatedAt: string
   turnId: string
   vault: string
-}): Promise<void> {
+}): Promise<AssistantTranscriptEntry[]> {
   const ordinals = normalizeAssistantNoReplyDeliveryContextOrdinals(
     input.deliveryContextOrdinals,
   )
   if (ordinals.length === 0) {
-    return
+    return []
   }
 
   const state = createAssistantRuntimeStateService(input.vault)
@@ -121,8 +125,9 @@ export async function persistAssistantNoReplyTranscriptMarkers(input: {
       }),
     }))
   if (entries.length > 0) {
-    await state.transcripts.append(input.sessionId, entries)
+    return await state.transcripts.append(input.sessionId, entries)
   }
+  return []
 }
 
 function readAssistantNoReplyTranscriptMarker(
@@ -200,15 +205,21 @@ export function resolveAssistantResumeStateFromProviderTurn(input: {
   assistantContractFingerprint?: string | null
   codexRolloutRelativePath?: string | null
   codexThreadId: string | null
+  gameRuleDigests?: readonly string[] | null
+  groupRoomModelDigest?: string | null
   routeFingerprint: string
   threadCompatibilityFingerprint?: string | null
+  transcriptSeenThrough?: TranscriptSeenThrough
 }): AssistantSession['resumeState'] {
   return buildCodexResumeState({
     assistantContractFingerprint: input.assistantContractFingerprint,
+    gameRuleDigests: input.gameRuleDigests,
+    groupRoomModelDigest: input.groupRoomModelDigest,
     rolloutRelativePath: input.codexRolloutRelativePath,
     routeFingerprint: input.routeFingerprint,
     threadCompatibilityFingerprint: input.threadCompatibilityFingerprint,
     threadId: input.codexThreadId,
+    transcriptSeenThrough: input.transcriptSeenThrough,
   })
 }
 
@@ -226,45 +237,22 @@ export function resolveAssistantProviderResumeStateAction(input: {
     : 'clear'
 }
 
-export async function applyAssistantSessionCodexResumeStateAction(input: {
-  action: AssistantProviderResumeStateAction
-  assistantContractFingerprint: string
-  codexRolloutRelativePath: string | null
-  codexThreadId: string | null
-  routeFingerprint: string
-  threadCompatibilityFingerprint?: string | null
+// A provider turn that did not complete leaves the saved thread alone: Codex
+// may not have accepted the turn's history, and a thread the turn opened has no
+// bookmark to resume from. The one exception is a saved thread Codex could not
+// resume; it is dropped so the retry starts a new one.
+export async function dropAssistantSessionStaleCodexThread(input: {
+  error: unknown
   session: AssistantSession
   vault: string
 }): Promise<AssistantSession> {
-  switch (input.action) {
-    case 'preserve-existing':
-      return input.session
-    case 'clear':
-      return await clearAssistantSessionCodexResumeState({
+  const code = (input.error as { code?: unknown } | null)?.code
+  return code === 'ASSISTANT_CODEX_RESUME_STALE'
+    ? await clearAssistantSessionCodexResumeState({
         session: input.session,
         vault: input.vault,
       })
-    case 'persist-from-provider-turn': {
-      const resumeState = resolveAssistantResumeStateFromProviderTurn({
-        assistantContractFingerprint: input.assistantContractFingerprint,
-        codexRolloutRelativePath: input.codexRolloutRelativePath,
-        codexThreadId: input.codexThreadId,
-        routeFingerprint: input.routeFingerprint,
-        threadCompatibilityFingerprint: input.threadCompatibilityFingerprint,
-      })
-      if (!resumeState) {
-        return input.session
-      }
-      const state = createAssistantRuntimeStateService(input.vault)
-      const updatedAt = new Date().toISOString()
-      return await state.sessions.save({
-        ...input.session,
-        codexResume: resumeState,
-        resumeState,
-        updatedAt,
-      })
-    }
-  }
+    : input.session
 }
 
 export async function persistAssistantTurnAndSession(input: {
@@ -272,6 +260,8 @@ export async function persistAssistantTurnAndSession(input: {
   assistantTranscriptStandaloneContext?: true
   assistantTranscriptText?: string | null
   input: AssistantMessageInput
+  // Transcript entries the caller wrote for this turn before finalizing.
+  ownTranscriptEntries?: readonly AssistantTranscriptEntry[]
   plan: AssistantTurnSharedPlan
   persistUserPromptToTranscript?: boolean
   // Final answers completed before a steered message in the same turn; each
@@ -291,41 +281,25 @@ export async function persistAssistantTurnAndSession(input: {
     input.assistantTranscriptText === undefined
       ? input.providerResult.response
       : input.assistantTranscriptText
+  const ownEntries: AssistantTranscriptEntry[] = [...(input.ownTranscriptEntries ?? [])]
 
-  if (!input.plan.persistUserPromptOnFailure && persistUserPromptToTranscript) {
-    const startedAt = performance.now()
-    await state.transcripts.append(
-      input.session.sessionId,
-      [
+  const shouldPersistUserPrompt =
+    !input.plan.persistUserPromptOnFailure && persistUserPromptToTranscript
+  const userPromptEntries = shouldPersistUserPrompt
+    ? [
         {
           ...(input.userContentReceivedAt
             ? { contentReceivedAt: input.userContentReceivedAt }
             : {}),
-          kind: 'user',
+          kind: 'user' as const,
           text: input.input.prompt,
           createdAt: input.turnCreatedAt,
         },
-      ],
-    )
-    await state.turns.appendEvent({
-      turnId: input.turnId,
-      kind: 'user.persisted',
-      detail: 'user prompt persisted after provider completion',
-      at: input.turnCreatedAt,
-    })
-    timing.turnTimingUserPersistenceMs = performance.now() - startedAt
-  }
-
+      ]
+    : []
   const auditEntries = buildAssistantProviderTranscriptAuditEntries({
-    rawToolEvents: input.providerResult.rawEvents,
     routeLabel: input.providerResult.route.label,
   })
-  if (auditEntries.length > 0) {
-    const startedAt = performance.now()
-    await state.transcripts.append(input.session.sessionId, auditEntries)
-    timing.turnTimingAuditTranscriptMs = performance.now() - startedAt
-  }
-
   const assistantTranscriptEntries = [
     ...(input.precedingAssistantTranscriptTexts ?? []).map((text) => ({
       kind: 'assistant' as const,
@@ -355,17 +329,29 @@ export async function persistAssistantTurnAndSession(input: {
       turnId: input.turnId,
     })
   timing.turnTimingGeneratedImageMarkersMs = performance.now() - generatedImageMarkersStartedAt
-  const turnTranscriptEntries = [
+  const combinedTranscriptEntries = [
+    ...userPromptEntries,
+    ...auditEntries,
     ...assistantTranscriptEntries,
     ...generatedImageDeliveryEntries,
   ]
-  if (turnTranscriptEntries.length > 0) {
+  if (combinedTranscriptEntries.length > 0) {
     const startedAt = performance.now()
-    await state.transcripts.append(
+    ownEntries.push(...await state.transcripts.append(
       input.session.sessionId,
-      turnTranscriptEntries,
-    )
+      combinedTranscriptEntries,
+    ))
     timing.turnTimingAssistantTranscriptMs = performance.now() - startedAt
+  }
+  if (shouldPersistUserPrompt) {
+    const startedAt = performance.now()
+    await state.turns.appendEvent({
+      turnId: input.turnId,
+      kind: 'user.persisted',
+      detail: 'user prompt persisted after provider completion',
+      at: input.turnCreatedAt,
+    })
+    timing.turnTimingUserPersistenceMs = performance.now() - startedAt
   }
   const acceptedNoReplyDeliveryContextOrdinals =
     normalizeAssistantNoReplyDeliveryContextOrdinals(
@@ -381,18 +367,22 @@ export async function persistAssistantTurnAndSession(input: {
             : []
         )
   const noReplyMarkersStartedAt = performance.now()
-  await persistAssistantNoReplyTranscriptMarkers({
+  ownEntries.push(...await persistAssistantNoReplyTranscriptMarkers({
     deliveryContextOrdinals: noReplyMarkerDeliveryContextOrdinals,
     sessionId: input.session.sessionId,
     turnCreatedAt: input.turnCreatedAt,
     turnId: input.turnId,
     vault: input.input.vault,
-  })
+  }))
   timing.turnTimingNoReplyMarkersMs = performance.now() - noReplyMarkersStartedAt
-  const turnCommittedConversationHistory =
-    persistUserPromptToTranscript ||
-    turnTranscriptEntries.length > 0 ||
-    noReplyMarkerDeliveryContextOrdinals.length > 0
+  const walkedBookmark = await walkCompletedTurnBookmark({
+    action: input.providerResumeStateAction,
+    boundary: input.providerResult.transcriptBoundary,
+    listEntries: () => state.transcripts.list(input.session.sessionId),
+    listTailEntries: (maxBytes) =>
+      state.transcripts.listTail(input.session.sessionId, { maxBytes }),
+    ownEntries,
+  })
 
   const updatedAt = new Date().toISOString()
   const hasTurnScopedTargetOverride =
@@ -413,23 +403,20 @@ export async function persistAssistantTurnAndSession(input: {
         assistantBackendTargetToProviderConfigInput(nextTarget),
       )
     : input.session.providerOptions
-  const resumeStateInput: AssistantNextResumeStateInput = {
+  const nextResumeState = resolveAssistantSessionResumeState({
     action: input.providerResumeStateAction,
     assistantContractFingerprint: input.providerResult.assistantContractFingerprint,
     codexRolloutRelativePath: input.providerResult.codexRolloutRelativePath,
     codexThreadId: input.providerResult.codexThreadId,
+    gameRuleDigests: input.providerResult.gameRuleDigestsInContext,
+    groupRoomModelDigest: input.providerResult.groupRoomModelDigestInContext,
+    overrideDurableTarget: hasTurnScopedTargetOverride ? nextTarget : null,
     routeFingerprint: readCodexThreadRouteFingerprint(input.providerResult.route),
     threadCompatibilityFingerprint:
       readCodexThreadCompatibilityFingerprint(input.providerResult.route),
     sessionResumeState: readAssistantCodexResume(input.session),
-  }
-  const nextResumeState = hasTurnScopedTargetOverride
-    ? resolveAssistantTurnScopedOverrideResumeState({
-        ...resumeStateInput,
-        durableTarget: nextTarget,
-        turnCommittedConversationHistory,
-      })
-    : resolveAssistantNextResumeState(resumeStateInput)
+    walkedBookmark,
+  })
 
   const sessionPersistenceStartedAt = performance.now()
   const savedSession = await state.sessions.save({
@@ -525,61 +512,83 @@ async function resolveAssistantGeneratedImageDeliveryTranscriptEntries(input: {
     }))
 }
 
-type AssistantNextResumeStateInput = {
+// Only a completed provider turn carries a planning boundary. Failed outcomes
+// do not, so their bookmark is never advanced.
+async function walkCompletedTurnBookmark(input: {
+  action: AssistantProviderResumeStateAction
+  boundary: TranscriptSeenThrough | undefined
+  listEntries: () => Promise<readonly AssistantTranscriptEntry[]>
+  listTailEntries?: (maxBytes: number) => Promise<readonly AssistantTranscriptEntry[]>
+  ownEntries: readonly AssistantTranscriptEntry[]
+}): Promise<TranscriptSeenThrough | undefined> {
+  if (input.boundary === undefined || input.action !== 'persist-from-provider-turn') {
+    return undefined
+  }
+  const tail = input.listTailEntries
+    ? await readTranscriptTailAtBookmark(input.boundary, input.listTailEntries)
+    : null
+  return advanceBookmarkOverOwnEntries({
+    boundary: input.boundary,
+    ownEntries: input.ownEntries,
+    entries: tail ?? await input.listEntries(),
+  })
+}
+
+// The one rule for every saved thread binding.
+// - A completed provider turn adopts its thread with the bookmark walked over
+//   what that turn saw and wrote.
+// - A completed turn with no planning boundary keeps the same thread's existing
+//   bookmark; a different thread gets none, so the next turn rebuilds from the
+//   transcript. Unseen entries are replayed, never skipped.
+// - A turn that did not complete never saves a binding
+//   (dropAssistantSessionStaleCodexThread).
+// - A turn-scoped target override replaces the durable binding only when its
+//   thread matches the durable route; otherwise the durable binding is kept.
+function resolveAssistantSessionResumeState(input: {
   action: AssistantProviderResumeStateAction
   assistantContractFingerprint?: string | null
   codexRolloutRelativePath?: string | null
   codexThreadId: string | null
+  gameRuleDigests?: readonly string[] | null
+  groupRoomModelDigest?: string | null
+  overrideDurableTarget: AssistantSession['target'] | null
   routeFingerprint: string
   threadCompatibilityFingerprint?: string | null
   sessionResumeState: AssistantSession['resumeState']
-}
-
-function resolveAssistantTurnScopedOverrideResumeState(
-  input: AssistantNextResumeStateInput & {
-    durableTarget: AssistantSession['target']
-    turnCommittedConversationHistory: boolean
-  },
-): AssistantSession['resumeState'] {
-  if (!input.turnCommittedConversationHistory) {
-    return input.sessionResumeState
+  walkedBookmark: TranscriptSeenThrough | undefined
+}): AssistantSession['resumeState'] {
+  const existing = input.sessionResumeState
+  if (input.action === 'preserve-existing') {
+    return existing
   }
-  if (input.action !== 'persist-from-provider-turn') {
-    return null
+  if (input.action === 'clear') {
+    return input.overrideDurableTarget ? existing : null
   }
 
-  const candidate = resolveAssistantNextResumeState(input)
-  if (!candidate) {
-    return null
-  }
-
-  const durableRoute = resolveAssistantExecutionPlan({
-    defaults: null,
-    sessionTarget: input.durableTarget,
-  }).codexRoute
-  return doesAssistantResumeBindingMatchRoute({
-    resumeState: candidate,
-    route: durableRoute,
+  const candidate = resolveAssistantResumeStateFromProviderTurn({
+    assistantContractFingerprint: input.assistantContractFingerprint,
+    codexRolloutRelativePath: input.codexRolloutRelativePath,
+    codexThreadId: input.codexThreadId,
+    gameRuleDigests: input.gameRuleDigests,
+    groupRoomModelDigest: input.groupRoomModelDigest,
+    routeFingerprint: input.routeFingerprint,
+    threadCompatibilityFingerprint: input.threadCompatibilityFingerprint,
+    transcriptSeenThrough: input.walkedBookmark
+      ?? (existing?.threadId === input.codexThreadId
+        ? existing?.transcriptSeenThrough
+        : undefined),
   })
-    ? candidate
-    : null
-}
-
-function resolveAssistantNextResumeState(
-  input: AssistantNextResumeStateInput,
-): AssistantSession['resumeState'] {
-  switch (input.action) {
-    case 'clear':
-      return null
-    case 'preserve-existing':
-      return input.sessionResumeState
-    case 'persist-from-provider-turn':
-      return resolveAssistantResumeStateFromProviderTurn({
-        assistantContractFingerprint: input.assistantContractFingerprint,
-        codexRolloutRelativePath: input.codexRolloutRelativePath,
-        codexThreadId: input.codexThreadId,
-        routeFingerprint: input.routeFingerprint,
-        threadCompatibilityFingerprint: input.threadCompatibilityFingerprint,
-      })
+  if (!candidate) {
+    return existing
   }
+  if (input.overrideDurableTarget) {
+    const durableRoute = resolveAssistantExecutionPlan({
+      defaults: null,
+      sessionTarget: input.overrideDurableTarget,
+    }).codexRoute
+    if (!doesAssistantResumeBindingMatchRoute({ resumeState: candidate, route: durableRoute })) {
+      return existing
+    }
+  }
+  return candidate
 }

@@ -1,6 +1,7 @@
 /**
  * Owns hosted member messaging-routing lookup and binding surfaces.
  */
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { Prisma } from "@prisma/client";
 import { normalizeHostedEmailReplyAliasLookupKey } from "@murphai/hosted-execution/hosted-email";
 
@@ -180,7 +181,7 @@ export async function resolveHostedMemberReplyAliasRegistrationTx(input: {
     input.fallbackLookupKey,
   );
   if (!fallbackLookupKey) {
-    throw new TypeError("Hosted member reply alias fallback key is invalid.");
+    throw new ContractValidationError("Hosted member reply alias fallback key is invalid.");
   }
   const fallbackGeneration = requireHostedMemberReplyAliasGeneration(
     input.fallbackGeneration,
@@ -240,11 +241,11 @@ export async function upsertHostedMemberReplyAliasLookupKeyTx(input: {
     input.replyAliasLookupKey,
   );
   if (input.replyAliasLookupKey !== null && !lookupKey) {
-    throw new TypeError("Hosted member reply alias lookup key must be current-format lowercase hex.");
+    throw new ContractValidationError("Hosted member reply alias lookup key must be current-format lowercase hex.");
   }
   const generation = input.replyAliasGeneration ?? 0;
   if (!Number.isSafeInteger(generation) || generation < 0 || generation > 2_147_483_647) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted member reply alias generation must be a non-negative 32-bit integer.",
     );
   }
@@ -323,7 +324,7 @@ export async function lookupHostedMemberRoutingByPendingLinqParticipantContact(i
     scopedToGroup
     && (input.linqChatId === undefined || input.recipientPhone === undefined)
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Pending Linq group contact lookup requires both chat and recipient line.",
     );
   }
@@ -389,7 +390,7 @@ export async function lookupHostedMemberCoreByPendingLinqParticipantContact(inpu
     scopedToGroup
     && (input.linqChatId === undefined || input.recipientPhone === undefined)
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Pending Linq group contact lookup requires both chat and recipient line.",
     );
   }
@@ -467,7 +468,7 @@ export async function lookupHostedMemberRoutingByHomeLinqChatId(
   }
 
   if (input.projection === "core") {
-    const resolution = resolveHostedMemberCoreLookup(
+    return resolveHostedHomeLinqCoreLookup(
       await input.prisma.hostedMemberRouting.findMany({
         where: {
           linqChatLookupKey: {
@@ -477,21 +478,6 @@ export async function lookupHostedMemberRoutingByHomeLinqChatId(
         select: hostedMemberRoutingCoreLookupSelect,
       }),
     );
-    if (resolution.status === "ambiguous") {
-      throw hostedOnboardingError({
-        code: "LINQ_HOME_CHAT_ROUTING_LOOKUP_AMBIGUOUS",
-        details: {
-          matchCount: resolution.memberIds.length,
-          matchedBy: "linqChatLookupKey",
-        },
-        httpStatus: 500,
-        message: "Hosted member routing lookup matched multiple members.",
-        retryable: true,
-      });
-    }
-    return resolution.status === "found"
-      ? { core: resolution.core, matchedBy: "linqChatLookupKey" }
-      : null;
   }
 
   const routingRecords = await input.prisma.hostedMemberRouting.findMany({
@@ -509,6 +495,63 @@ export async function lookupHostedMemberRoutingByHomeLinqChatId(
     prisma: input.prisma,
     routingRecords,
   });
+}
+
+/** One locked snapshot for direct admission. Each stored key is unique, but
+ * rotation can yield multiple owners: fetch every candidate and classify the
+ * member, home and pending matches independently. No private fields are opened.
+ */
+export async function readHostedLinqDirectRoutingTx(input: {
+  chatId: string;
+  lockedMember: { memberId: string } | null;
+  prisma: Prisma.TransactionClient;
+}) {
+  // Unprepared first contact retains its existing home-only discovery. Only a
+  // prepared member locked by admission can reuse the combined row snapshot.
+  if (!input.lockedMember) {
+    const home = await lookupHostedMemberRoutingByHomeLinqChatId({
+      linqChatId: input.chatId, prisma: input.prisma, projection: "core",
+    });
+    return { home: home ? { core: home.core, memberId: home.core.id } : null,
+      routingRecord: null, hasForeignPendingOwner: false };
+  }
+  const { memberId } = input.lockedMember;
+  const chatKeys = createHostedLinqChatLookupKeyReadCandidates(input.chatId);
+  const records = await input.prisma.hostedMemberRouting.findMany({
+    where: { OR: [
+      { memberId },
+      { linqChatLookupKey: { in: chatKeys } },
+      { pendingLinqChatLookupKey: { in: chatKeys } },
+    ] },
+    select: hostedMemberRoutingLookupSelect,
+  });
+  const home = resolveHostedHomeLinqCoreLookup(records.filter(
+    (record) => record.linqChatLookupKey !== null && chatKeys.includes(record.linqChatLookupKey),
+  ));
+  return {
+    home: home ? { core: home.core, memberId: home.core.id } : null,
+    routingRecord: records.find((record) => record.memberId === memberId) ?? null,
+    hasForeignPendingOwner: records.some((record) => record.memberId !== memberId
+      && record.pendingLinqChatLookupKey !== null && chatKeys.includes(record.pendingLinqChatLookupKey)),
+  };
+}
+
+function resolveHostedHomeLinqCoreLookup(
+  records: readonly HostedMemberRoutingCoreLookupRecord[],
+): HostedMemberHomeLinqCoreLookup | null {
+  const resolution = resolveHostedMemberCoreLookup(records);
+  if (resolution.status === "ambiguous") {
+    throw hostedOnboardingError({
+      code: "LINQ_HOME_CHAT_ROUTING_LOOKUP_AMBIGUOUS",
+      details: { matchCount: resolution.memberIds.length, matchedBy: "linqChatLookupKey" },
+      httpStatus: 500,
+      message: "Hosted member routing lookup matched multiple members.",
+      retryable: true,
+    });
+  }
+  return resolution.status === "found"
+    ? { core: resolution.core, matchedBy: "linqChatLookupKey" }
+    : null;
 }
 
 export async function lookupHostedMemberRoutingByTelegramUserId(input: {

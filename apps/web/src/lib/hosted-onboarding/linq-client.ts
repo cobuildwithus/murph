@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
 import {
@@ -114,10 +115,10 @@ export async function resendHostedLinqMessage(input: {
 export function validateHostedLinqChatFirstMessage(message: string): ReturnType<typeof splitTrailingHttpsLink> {
   const split = splitTrailingHttpsLink(message);
   if (containsHttpUrlText(split.linkUrl ? split.message : message)) {
-    throw new TypeError("A new Linq chat cannot include URL text in its first message.");
+    throw new ContractValidationError("A new Linq chat cannot include URL text in its first message.");
   }
   if (split.linkUrl && !split.message.trim()) {
-    throw new TypeError("A new Linq chat with a rich link must include caller-supplied text.");
+    throw new ContractValidationError("A new Linq chat with a rich link must include caller-supplied text.");
   }
   normalizeRequiredString(split.message, "message");
   return split;
@@ -647,7 +648,9 @@ export type HostedLinqChatRosterObservation = {
 };
 
 export type HostedLinqChatSummary = HostedLinqChatRosterObservation & {
+  createdAt?: Date | null;
   displayName?: string | null;
+  service?: string | null;
   isGroup: boolean | null;
 };
 
@@ -711,17 +714,6 @@ function isActiveHostedLinqChatHandle(
   return status === null || status === "active";
 }
 
-export type HostedLinqReactionTargetMessage = {
-  chatId: string;
-  id: string;
-  parts: string[];
-};
-
-const HOSTED_LINQ_REACTION_TARGET_MAX_PARTS = 32;
-const HOSTED_LINQ_REACTION_TARGET_TEXT_MAX_CHARS = 512;
-const HOSTED_LINQ_REACTION_TARGET_URL_PATTERN =
-  /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s)"'<>]+|\b(?:blob|cid|data|geo|javascript|magnet|mailto|sms|tel|urn|xmpp):[^\s)"'<>]+|\bwww\.[^\s)"'<>]+|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?(?:[/?#][^\s)"'<>]*)?|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:[/?#][^\s)"'<>]*)?)/giu;
-
 export async function getHostedLinqChatSummary(input: {
   chatId: string;
   signal?: AbortSignal;
@@ -739,8 +731,13 @@ export async function getHostedLinqChatSummary(input: {
     timeoutMs: input.timeoutMs,
   });
 
+  return summarizeHostedLinqChat(payload, observedAt);
+}
+
+function summarizeHostedLinqChat(payload: unknown, observedAt: Date): HostedLinqChatSummary {
   const canonical = readHostedLinqCanonicalChat(payload);
   const displayName = normalizeNullableString(canonical?.display_name);
+  const createdAtMs = Date.parse(canonical?.created_at ?? "");
   const handles: Chat["handles"] = canonical?.handles ?? [];
   const isGroup: Chat["is_group"] | null = canonical?.is_group ?? null;
 
@@ -749,6 +746,8 @@ export async function getHostedLinqChatSummary(input: {
     .filter((handle): handle is HostedLinqChatHandleSummary => handle !== null);
   return {
     displayName,
+    createdAt: Number.isFinite(createdAtMs) ? new Date(createdAtMs) : null,
+    service: canonical?.service ?? null,
     handleCount: handles.length,
     handles: parsedHandles,
     handlesComplete: canonical !== null && parsedHandles.length === handles.length,
@@ -757,85 +756,55 @@ export async function getHostedLinqChatSummary(input: {
   };
 }
 
-export async function getHostedLinqReactionTargetMessage(input: {
-  messageId: string;
-  signal?: AbortSignal;
-}): Promise<HostedLinqReactionTargetMessage> {
-  const payload = await requestHostedLinqSdkOrThrow({
-    operation: "message read",
-    request: (client) => client.messages.retrieve(
-      normalizeRequiredString(input.messageId, "message id"),
-      { signal: input.signal },
-    ),
-    signal: input.signal,
-    timeoutMessage: "Linq message read timed out.",
+/** One bounded inventory page; callers must reject truncation before selecting a chat. */
+export async function listHostedLinqGroupMoveChats(input: { from: string; to: string }) {
+  const observedAt = new Date();
+  const page = await requestHostedLinqSdkOrThrow({
+    operation: "group move chat discovery", maxResponseBytes: 512 * 1024,
+    request: async client => await client.chats.listChats({ from: input.from, to: input.to, limit: 100 }),
+    timeoutMessage: "Linq group discovery timed out.", timeoutMs: 3_000,
   });
+  return { chats: page.chats.map(chat => ({ id: chat.id, createdAt: chat.created_at, roster: summarizeHostedLinqChat(chat, observedAt) })), complete: !page.next_cursor && page.chats.length <= 100 };
+}
 
-  const message = parseHostedLinqReactionTargetMessage(payload);
-  if (!message) {
+/** Mutations have one attempt; the caller settles their effect with a complete roster. */
+async function requestHostedLinqGroupMutation(input: {
+  operation: "ADD" | "REMOVE" | "LEAVE";
+  request: (client: LinqAPIV3) => Promise<unknown>;
+}): Promise<void> {
+  try {
+    await requestHostedLinqSdk({ request: input.request, timeoutMs: 3_000,
+      timeoutMessage: "Linq group operation timed out." });
+  } catch (error) {
+    const status = readLinqApiErrorStatus(error);
+    const payload = readLinqApiErrorPayload(error);
+    const providerError = payload && typeof payload === "object" && "error" in payload ? payload.error : null;
+    const code = providerError && typeof providerError === "object" && "code" in providerError ? providerError.code : null;
+    const providerErrorCode = typeof code === "number" && Number.isInteger(code) && code >= 1_000 && code <= 9_999 ? code : null;
+    const rejected = status !== null && [400, 401, 403, 404, 422].includes(status);
     throw hostedOnboardingError({
-      code: "LINQ_MESSAGE_READ_INVALID",
-      httpStatus: 502,
-      message: "Linq message read returned an invalid canonical response.",
-      retryable: false,
+      code: `LINQ_GROUP_${input.operation}_${rejected ? "REJECTED" : "UNCONFIRMED"}`,
+      details: { ...(status === null ? {} : { status }), ...(providerErrorCode === null ? {} : { providerErrorCode }) },
+      httpStatus: 502, retryable: !rejected, message: "Linq group operation did not confirm success.",
     });
   }
-  return message;
 }
 
-function parseHostedLinqReactionTargetMessage(
-  value: unknown,
-): HostedLinqReactionTargetMessage | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  const record = value as Record<string, unknown>;
-  const id = normalizeNullableString(record.id);
-  const chatId = normalizeNullableString(record.chat_id);
-  if (
-    !id
-    || !chatId
-    || !(record.parts === null || record.parts === undefined || Array.isArray(record.parts))
-  ) {
-    return null;
-  }
-  const parts = Array.isArray(record.parts) ? record.parts : [];
-  return {
-    chatId,
-    id,
-    parts: parts
-      .slice(0, HOSTED_LINQ_REACTION_TARGET_MAX_PARTS)
-      .map(parseHostedLinqReactionTargetPart),
-  };
+export async function addHostedLinqChatParticipant(input: { chatId: string; handle: string }): Promise<void> {
+  await requestHostedLinqGroupMutation({ operation: "ADD",
+    request: client => client.chats.participants.add(input.chatId, { handle: input.handle }) });
 }
-
-function parseHostedLinqReactionTargetPart(value: unknown): string {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return "[unsupported content]";
-  }
-  const record = value as Record<string, unknown>;
-  if (record.type === "text" && typeof record.value === "string") {
-    const text = normalizeNullableString(record.value)
-      ?.slice(0, HOSTED_LINQ_REACTION_TARGET_TEXT_MAX_CHARS)
-      .replace(HOSTED_LINQ_REACTION_TARGET_URL_PATTERN, "[link]")
-      .slice(0, HOSTED_LINQ_REACTION_TARGET_TEXT_MAX_CHARS);
-    return text || "[unsupported content]";
-  }
-  if (record.type === "link") {
-    return "[link]";
-  }
-  if (record.type === "media") {
-    return "[attachment]";
-  }
-  if (record.type === "imessage_app") {
-    return "[iMessage app]";
-  }
-  return "[unsupported content]";
+export async function removeHostedLinqChatParticipant(input: { chatId: string; handle: string }): Promise<void> {
+  await requestHostedLinqGroupMutation({ operation: "REMOVE",
+    request: client => client.chats.participants.remove(input.chatId, { handle: input.handle }) });
+}
+export async function leaveHostedLinqChat(input: { chatId: string }): Promise<void> {
+  await requestHostedLinqGroupMutation({ operation: "LEAVE", request: client => client.chats.leaveChat(input.chatId) });
 }
 
 function readHostedLinqCanonicalChat(
   value: unknown,
-): Pick<Chat, "display_name" | "handles" | "is_group"> | null {
+): (Pick<Chat, "display_name" | "handles" | "is_group"> & { service: string | null; created_at: string | null }) | null {
   if (!value || typeof value !== "object") {
     return null;
   }
@@ -846,9 +815,11 @@ function readHostedLinqCanonicalChat(
   }
 
   return {
+    created_at: normalizeNullableString(record.created_at),
     display_name: normalizeNullableString(record.display_name),
     handles: record.handles,
     is_group: record.is_group,
+    service: normalizeNullableString(record.service),
   };
 }
 
@@ -930,6 +901,7 @@ export async function sendHostedLinqAttachmentMessage(input: {
       body: new Uint8Array(input.bytes).buffer,
       headers: parseHostedLinqAttachmentUploadHeaders(created.required_headers),
       method: "PUT",
+      redirect: "error",
       signal: prepareSignal
         ? AbortSignal.any([prepareSignal, uploadTimeout])
         : uploadTimeout,
@@ -1125,7 +1097,7 @@ function normalizeHostedLinqAttachmentContentType(
     (candidate) => candidate === normalized,
   );
   if (!contentType) {
-    throw new TypeError("attachment content type is not supported by Linq.");
+    throw new ContractValidationError("attachment content type is not supported by Linq.");
   }
   return contentType;
 }
@@ -1208,6 +1180,7 @@ async function requestHostedLinqSdkOrThrow<T>(input: {
     const status = readLinqApiErrorStatus(error);
     if (status !== null) {
       throw buildHostedLinqRequestFailedError({
+        idempotencyKeyReuseConflict: isHostedLinqIdempotencyKeyReuseApiError(error),
         operation: input.operation,
         providerErrorDiagnostics: input.providerErrorDiagnostics
           ? readHostedLinqProviderErrorDiagnostics(readLinqApiErrorPayload(error))
@@ -1378,7 +1351,7 @@ function normalizeRequiredString(value: unknown, label: string): string {
   const normalized = normalizeNullableString(value);
 
   if (!normalized) {
-    throw new TypeError(`${label} is required.`);
+    throw new ContractValidationError(`${label} is required.`);
   }
 
   return normalized;
@@ -1390,10 +1363,10 @@ function normalizeRequiredHttpsUrl(value: unknown, label: string): string {
   try {
     parsed = new URL(normalized);
   } catch {
-    throw new TypeError(`${label} must be an HTTPS URL.`);
+    throw new ContractValidationError(`${label} must be an HTTPS URL.`);
   }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-    throw new TypeError(`${label} must be an HTTPS URL.`);
+    throw new ContractValidationError(`${label} must be an HTTPS URL.`);
   }
   return parsed.toString();
 }
@@ -1401,14 +1374,14 @@ function normalizeRequiredHttpsUrl(value: unknown, label: string): string {
 function normalizeHostedLinqGroupChatIconUrl(value: unknown): string {
   const normalized = normalizeRequiredHttpsUrl(value, "group chat icon url");
   if (normalized.length > HOSTED_RUNTIME_GROUP_CHAT_ICON_URL_MAX_LENGTH) {
-    throw new TypeError("group chat icon url must be a hosted private media URL.");
+    throw new ContractValidationError("group chat icon url must be a hosted private media URL.");
   }
   const parsed = new URL(normalized);
   if (!isHostedRuntimePrivateImageDeliveryUrl(
     parsed,
     readHostedExecutionControlOrigin() ?? undefined,
   )) {
-    throw new TypeError("group chat icon url must be a hosted private media URL.");
+    throw new ContractValidationError("group chat icon url must be a hosted private media URL.");
   }
   return normalized;
 }
@@ -1417,7 +1390,7 @@ function normalizeHostedLinqChatDisplayName(value: unknown): string {
   const normalized = normalizeRequiredString(value, "chat display name")
     .replace(/\s+/gu, " ");
   if (normalized.length > HOSTED_RUNTIME_GROUP_DISPLAY_NAME_MAX_LENGTH) {
-    throw new TypeError("chat display name is too long.");
+    throw new ContractValidationError("chat display name is too long.");
   }
   return normalized;
 }
@@ -1428,7 +1401,7 @@ function normalizeRequiredStringList(values: readonly string[], label: string): 
     .filter((value, index, array) => array.indexOf(value) === index);
 
   if (normalizedValues.length === 0) {
-    throw new TypeError(`${label} list must contain at least one non-empty value.`);
+    throw new ContractValidationError(`${label} list must contain at least one non-empty value.`);
   }
 
   return normalizedValues;

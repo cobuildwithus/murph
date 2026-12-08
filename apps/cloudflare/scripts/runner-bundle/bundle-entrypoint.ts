@@ -31,6 +31,14 @@ import {
 // (e.g. vault-cli PATH candidates) keeps landing on `<bundle>/node_modules`.
 export const RUNNER_ENTRYPOINT_BUNDLE_DIRECTORY_NAME = "dist-bundled";
 
+// The vault-share capture worker is a second entry sharing the runner's
+// chunks. vault-share-background.ts loads it as a sibling of its own chunk;
+// unbundled it would evaluate hundreds of dist modules on every projection.
+export const RUNNER_VAULT_SHARE_CAPTURE_WORKER_BUNDLE_NAME =
+  "hosted-vault-share-capture-worker";
+const RUNNER_VAULT_SHARE_CAPTURE_WORKER_SPECIFIER =
+  "@murphai/assistant-runtime/hosted-vault-share-capture-worker";
+
 // Startup budgets over the esbuild metafile make eager import-graph growth fail
 // assembly instead of silently regressing cold start. Entry and static-closure
 // caps retain their platform-jitter tolerances. Historical total measurements
@@ -325,7 +333,15 @@ export const RUNNER_ENTRYPOINT_BUNDLE_DIRECTORY_NAME = "dist-bundled";
 // chunk-count budgets, and exact-base total-growth guard.
 const RUNNER_ENTRYPOINT_BUNDLE_ENTRY_BASELINE_BYTES = 76_589;
 const RUNNER_ENTRYPOINT_BUNDLE_STATIC_CLOSURE_BASELINE_BYTES = 2_047_343;
-const RUNNER_ENTRYPOINT_BUNDLE_STATIC_CHUNK_COUNT_BUDGET = 24;
+// The recap contracts extracted from the existing game-control schema are now
+// shared with the lazy file/preview tools. Esbuild emits that schema as one
+// additional static chunk (25 total); no provider implementation enters boot.
+// Retain the entry/static byte caps and forbidden-input guards.
+// The bundled vault-share capture worker entry shares part of one boot chunk,
+// so esbuild splits it in two (26 total). Measured against the same tree with
+// only that entry removed: entry +30B, static closure +8,738B, no new boot
+// inputs; total +84,565B for the worker's own modules.
+const RUNNER_ENTRYPOINT_BUNDLE_STATIC_CHUNK_COUNT_BUDGET = 26;
 const RUNNER_ENTRYPOINT_BUNDLE_ENTRY_TOLERANCE_BYTES = 12_000;
 const RUNNER_ENTRYPOINT_BUNDLE_STATIC_CLOSURE_TOLERANCE_BYTES = 96_000;
 // The @murphai package markers are path suffixes, not node_modules-anchored:
@@ -376,7 +392,13 @@ export async function bundleRunnerContainerEntrypoint(
       js: "import { createRequire as __runnerEntrypointCreateRequire } from 'node:module'; const require = __runnerEntrypointCreateRequire(import.meta.url);",
     },
     bundle: true,
-    entryPoints: [entryPath],
+    entryPoints: [
+      { in: entryPath, out: "container-entrypoint" },
+      {
+        in: RUNNER_VAULT_SHARE_CAPTURE_WORKER_SPECIFIER,
+        out: RUNNER_VAULT_SHARE_CAPTURE_WORKER_BUNDLE_NAME,
+      },
+    ],
     external: [...RUNNER_BUNDLE_SHARED_EXTERNALS],
     format: "esm",
     logLevel: "error",
@@ -402,10 +424,12 @@ export async function bundleRunnerContainerEntrypoint(
   assertRunnerEntrypointBundleBoots({
     bundleDir,
     bundleOutDir,
-    lazyChunkOutputPaths: [...collectLazyRunnerEntrypointOutputPaths(
-      buildResult.metafile,
-      entryOutputPath,
-    )],
+    // Evaluating the worker entry on the main thread loads its whole static
+    // graph without starting a capture.
+    lazyChunkOutputPaths: [
+      ...collectLazyRunnerEntrypointOutputPaths(buildResult.metafile, entryOutputPath),
+      `${RUNNER_ENTRYPOINT_BUNDLE_DIRECTORY_NAME}/${RUNNER_VAULT_SHARE_CAPTURE_WORKER_BUNDLE_NAME}.js`,
+    ],
   });
 }
 

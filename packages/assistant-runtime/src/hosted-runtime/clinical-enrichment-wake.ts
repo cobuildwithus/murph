@@ -2,9 +2,32 @@ import type { HostedExecutionClinicalEnrichmentRequestedWake } from "@murphai/ho
 import { parseHostedExecutionWake } from "@murphai/hosted-execution/parsers";
 
 import {
+  readHostedSystemMailboxState,
   updateHostedSystemMailboxState,
   type HostedSystemMailboxPendingItem,
+  type HostedSystemMailboxState,
 } from "./system-mailbox-state.ts";
+
+export function isHostedClinicalEnrichmentWakeItem(item: HostedSystemMailboxPendingItem): boolean {
+  return item.routeAction === "apply-clinical-enrichment";
+}
+
+export function isHostedClinicalSyncWakeItem(item: HostedSystemMailboxPendingItem): boolean {
+  return item.routeAction === "run-clinical-records-sync";
+}
+
+/** A due pointer is the durable successor this invocation would otherwise restore for. */
+export function hasDueHostedClinicalEnrichmentWake(state: HostedSystemMailboxState, nowMs: number): boolean {
+  return state.pending.some((item) => isHostedClinicalEnrichmentWakeItem(item)
+    && item.status === "pending" && Date.parse(item.nextAttemptAt ?? item.occurredAt) <= nowMs);
+}
+
+/** A due clinical retrieval pointer resumes in this container after a receipt-compaction or sibling checkpoint. */
+export function hasDueHostedClinicalSyncWake(state: HostedSystemMailboxState, nowMs: number): boolean {
+  return state.pending.some((item) => isHostedClinicalSyncWakeItem(item)
+    && item.status === "pending"
+    && (item.nextAttemptAt === null || Date.parse(item.nextAttemptAt) <= nowMs));
+}
 
 function enrichmentItemId(jobId: string): string {
   if (!/^[a-f0-9]{64}$/u.test(jobId)) {
@@ -18,10 +41,12 @@ export async function admitHostedClinicalEnrichmentWake(input: {
   vaultRoot: string;
   userId: string;
   jobId: string;
+  changeRun?: HostedExecutionClinicalEnrichmentRequestedWake["changeRun"];
   occurredAt: string;
 }): Promise<{ admitted: boolean; nextWakeAt: string }> {
   const itemId = enrichmentItemId(input.jobId);
   const wake: HostedExecutionClinicalEnrichmentRequestedWake = {
+    ...(input.changeRun ? { changeRun: input.changeRun } : {}),
     eventId: itemId,
     jobId: input.jobId,
     kind: "clinical-records.enrichment-requested",
@@ -72,6 +97,22 @@ export async function makeHostedClinicalEnrichmentWakeDue(input: {
 }): Promise<boolean> {
   const now = (input.now ?? new Date()).toISOString();
   return updateClinicalEnrichmentWakeTime({ ...input, nextAttemptAt: now, onlyEarlier: true });
+}
+
+/**
+ * Makes the job's wake due now. False only while a mailbox claim holds the
+ * pointer; the caller delivers again once that claim settles.
+ */
+export async function deliverHostedClinicalEnrichmentWake(input: {
+  vaultRoot: string;
+  jobId: string;
+  now?: Date;
+}): Promise<boolean> {
+  await makeHostedClinicalEnrichmentWakeDue(input);
+  const itemId = enrichmentItemId(input.jobId);
+  const state = await readHostedSystemMailboxState(input.vaultRoot);
+  const item = state.pending.find((candidate) => candidate.itemId === itemId);
+  return item === undefined || item.status === "pending";
 }
 
 export async function setHostedClinicalEnrichmentWakeNextAttempt(input: {

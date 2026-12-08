@@ -1,12 +1,43 @@
-// One real model turn per enabled production smoke phase; per-PR CI and hosted-local E2E
-// never enable the flag.
+import { HOSTED_ASSISTANT_PRODUCT_MODELS, HOSTED_FLEX_MODELS } from "@murphai/hosted-execution/assistant-model";
+
+// The omitted Responses service_tier is the standard foreground request.
+export const DEPLOY_ADMISSION_TIERS = ["default", "flex", "priority"] as const;
+export type DeployAdmissionTier = (typeof DEPLOY_ADMISSION_TIERS)[number];
+export function isDeployAdmissionTier(value: unknown): value is DeployAdmissionTier {
+  return DEPLOY_ADMISSION_TIERS.some(tier => tier === value);
+}
+export const DEPLOY_MODEL_ADMISSION_PROBES = [
+  ...HOSTED_ASSISTANT_PRODUCT_MODELS.flatMap(model =>
+    (["default", "priority"] as const).map(serviceTier => ({ model, serviceTier })),
+  ),
+  ...HOSTED_FLEX_MODELS.map(model => ({ model, serviceTier: "flex" as const })),
+];
+
+// Live deploy admission exercises only non-Flex tiers because Flex capacity is
+// best-effort and can reject deploys during upstream saturation. Local
+// loopback request-contract measurement still covers every Flex probe above.
+export const DEPLOY_LIVE_MODEL_ADMISSION_PROBES = DEPLOY_MODEL_ADMISSION_PROBES.filter(
+  probe => probe.serviceTier !== "flex",
+);
+
+export function deployAdmissionProbes(reuse: boolean) {
+  return reuse
+    ? [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" as const }]
+    : DEPLOY_LIVE_MODEL_ADMISSION_PROBES;
+}
+
+export function isDeployAdmissionModel(model: unknown, tier: DeployAdmissionTier): model is string {
+  return DEPLOY_MODEL_ADMISSION_PROBES.some(probe => probe.model === model && probe.serviceTier === tier);
+}
+
+// The serving smoke retains its single, inexpensive Luna turn.
 export const DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL = "gpt-6-luna";
 export const DEPLOY_LIVE_MODEL_TURN_SMOKE_PROMPT = "Reply with exactly: OK";
 export const DEPLOY_LIVE_MODEL_TURN_SMOKE_EXPECTED_OUTPUT = "OK";
 
-export function readDeployLiveModelTurnSmokeOpenAiModel(
+export function readDeployLiveModelTurnSmokeRequest(
   rawBody: string,
-): string | null {
+): { model: string; serviceTier: DeployAdmissionTier; web: boolean; image: boolean } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody);
@@ -18,10 +49,28 @@ export function readDeployLiveModelTurnSmokeOpenAiModel(
   }
   const record = parsed as Record<string, unknown>;
   const model = readString(record.model);
-  if (model !== DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL) {
-    return null;
-  }
-  return model;
+  const serviceTier = record.service_tier === undefined ? "default" : record.service_tier;
+  if (!isDeployAdmissionTier(serviceTier) || !isDeployAdmissionModel(model, serviceTier)) return null;
+
+  // A successful request with web disabled cannot prove reserved-tool admission.
+  // Mixed Code Mode can send namespaces in an additional_tools input item.
+  const tools = [
+    ...(Array.isArray(record.tools) ? record.tools : []),
+    ...(Array.isArray(record.input) ? record.input.flatMap(item =>
+      isPlainRecord(item) && item.type === "additional_tools" && Array.isArray(item.tools) ? item.tools : [],
+    ) : []),
+  ];
+  const web = tools.some(tool => isPlainRecord(tool) && tool.type === "namespace" && tool.name === "web"
+    && Array.isArray(tool.tools) && tool.tools.some(child =>
+      isPlainRecord(child) && child.type === "function" && child.name === "run" && isPlainRecord(child.parameters),
+    ));
+  if (!web && model !== DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL) return null;
+  const image = Array.isArray(record.input) && record.input.some(item =>
+    isPlainRecord(item) && item.role === "user" && Array.isArray(item.content) && item.content.some(part =>
+      isPlainRecord(part) && part.type === "input_image" && typeof part.image_url === "string"
+      && part.image_url.startsWith("data:image/"),
+    ));
+  return { model, serviceTier, web, image };
 }
 
 export function readDeployLiveModelTurnSmokeCodexOutputText(stdout: string): string | null {

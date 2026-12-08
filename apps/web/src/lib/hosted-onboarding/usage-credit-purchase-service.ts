@@ -76,6 +76,7 @@ import {
   describeSafeHostedUsageCreditStripeError,
   encryptHostedUsageCreditPurchaseStripeField,
   HOSTED_USAGE_CREDIT_PURCHASE_STRIPE_PRIVATE_FIELDS,
+  isHostedUsageCreditCheckoutFinalNoPayment,
   reconstructHostedUsageCreditStripeCheckoutRequest,
   requireHostedUsageCreditEncryptedValue,
   requireHostedUsageCreditLookupKey,
@@ -96,6 +97,7 @@ import {
   readHostedUsageCreditGrantCapacityTx,
 } from "../hosted-execution/usage-credit-grant-capacity";
 import {
+  HostedUsageCreditBeneficiaryMissingError,
   lockHostedUsageCreditBeneficiaryTx,
   type LockedHostedUsageCreditBeneficiary,
 } from "../hosted-execution/usage-credit-ledger";
@@ -514,9 +516,7 @@ async function createHostedUsageCreditCheckoutForTarget(input: {
       });
     } catch (error) {
       if (
-        error instanceof TypeError
-        && error.message
-          === "Hosted usage-credit beneficiary does not exist."
+        error instanceof HostedUsageCreditBeneficiaryMissingError
       ) {
         throw buildHostedUsageCreditNotEligibleError(input.target.kind);
       }
@@ -1584,8 +1584,11 @@ async function bindHostedUsageCreditCheckoutSession(input: {
       }
       if (current.grantSlotReleasedAt !== null) {
         if (
-          current.status !== HostedUsageCreditPurchaseStatus.expired ||
-          current.paidAt !== null
+          current.paidAt !== null ||
+          !isHostedUsageCreditCheckoutFinalNoPayment({
+            session: input.session,
+            status: current.status,
+          })
         ) {
           throw buildHostedUsageCreditInvariantError(
             "checkout_release_state_invalid",

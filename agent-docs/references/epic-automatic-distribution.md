@@ -4,7 +4,7 @@ Last verified: 2026-09-17
 
 ## Launch contract
 
-The default app is patient-facing, read-only, R4, non-confidential with S256
+The existing public app is patient-facing, read-only, R4, non-confidential with S256
 PKCE and no refresh/offline access. Select USCDI v3 automatic distribution in
 Epic and register only the 44 default APIs below. Provision that app's production
 and non-production IDs in `EPIC_SMART_CLIENT_ID` and
@@ -20,9 +20,10 @@ guarantee of every hospital, every historical record or every document body.
 
 ## Optional persistent registration
 
-Daily checks do not change the automatic API allowlist. A member can request
-ongoing access only when a corresponding confidential patient-facing client
-has been provisioned. The server-only `EPIC_SMART_PERSISTENT_CREDENTIALS` secret
+Daily checks use the same automatic API allowlist. Starts request ongoing access
+when the selected confidential registration and portal support it. For the
+replacement asymmetric registration, use the [sandbox proof and rollout procedure](../product-specs/clinical-records-intake.md#epic-client-authentication-and-sandbox-proof).
+For existing per-organization Basic registrations, the server-only `EPIC_SMART_PERSISTENT_CREDENTIALS` secret
 is a JSON object keyed by exact provider directory ID, with `clientId` and
 `clientSecret` string fields. Leave it unset for the existing one-time flow.
 Use distinct explicit entries for sandbox and production; there is no wildcard
@@ -49,6 +50,18 @@ process data to deliver the service. Do not claim no third-party processing or
 hospital-specific erasure merely to suppress a warning. Link the questionnaire
 to the current privacy policy and deletion instructions. This code change does
 not edit or verify the operator's Epic questionnaire.
+
+Keep the public registration’s existing sharing answer. For the replacement,
+the owner selects the answer that users specifically approve sharing with each
+entity individually. The owner makes this attestation on these conditions.
+
+1. Each member approves OpenAI by name before connecting a hospital. OpenAI reads records to organize them and answer questions. A missing, stale or withdrawn grant stops the next replacement start or hospital read.
+2. The approval screen also names xAI for X search, Google for questions about a shared video, ElevenLabs for voice messages and Mapbox for places and directions. Each receives what Murph sends when it uses that feature, usually because the member asked. No code limits the four to turns the member started, and the owner accepts that reading.
+3. Hosting, storage and message delivery are service providers. The member chooses any connected app, website or other destination for a requested action.
+
+Before submitting, the owner verifies the released screen, deployed routes and
+published subprocessor list. A transfer in flight can finish after withdrawal.
+Previously imported copies remain available to vault-capable turns.
 
 Persistent rollout requires the additive clinical daily-sync migration before
 Web, followed by the runtime extraction-cache build. Existing runtimes accept

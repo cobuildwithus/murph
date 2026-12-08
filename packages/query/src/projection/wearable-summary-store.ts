@@ -1,10 +1,9 @@
 import {
-  assertQueryProjectionTables,
   expectEnumString,
   expectNullableString,
   expectNumber,
   expectString,
-  openQueryProjectionDatabase,
+  withSectionDatabase,
   type DatabaseSync,
   type QueryProjectionLocation,
   type SqliteRow,
@@ -15,9 +14,15 @@ import {
 } from "./provider-scope.ts";
 import {
   createWearableSummaryEncoder,
-  decodeWearableSummaryJson,
+  decodeWearableSummaryValue,
   readWearableSummaryShapes,
 } from "./wearable-summary-shapes.ts";
+
+const decodedWearableSummaryValues = new WeakMap<QueryWearableSummaryRow, unknown>();
+
+export function readDecodedWearableSummaryValue(row: QueryWearableSummaryRow): unknown {
+  return decodedWearableSummaryValues.get(row);
+}
 
 export const QUERY_WEARABLE_SUMMARY_KINDS = [
   "activity",
@@ -82,8 +87,23 @@ export function insertWearableSummaryRows(
   });
 }
 
+/** Provider-filtered views of one ordered row read, with the same scope keys as SQLite. */
+export function groupWearableSummaryRowsByProvider(rows: readonly QueryWearableSummaryRow[]) {
+  const groups = new Map<string, QueryWearableSummaryRow[]>();
+  for (const row of rows) {
+    const group = groups.get(row.providerScopeKey);
+    if (group) group.push(row);
+    else groups.set(row.providerScopeKey, [row]);
+  }
+  return (provider: string): QueryWearableSummaryRowSet => {
+    const providers = normalizeWearableProviders([provider]);
+    const [scopeKey] = wearableProviderRowKeys(providers);
+    return { providerFilterWasProvided: true, providers, rows: scopeKey ? groups.get(scopeKey) ?? [] : [] };
+  };
+}
+
 export function readWearableSummaryRows(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filters: ReadWearableSummaryRowsFilters = {},
 ): QueryWearableSummaryRowSet {
   const providerFilterWasProvided = filters.providers !== undefined;
@@ -103,17 +123,8 @@ export function readWearableSummaryRows(
     };
   }
 
-  const database = openQueryProjectionDatabase(location, {
-    create: false,
-    readOnly: true,
-  });
-
-  try {
-    // Dictionary and rows belong to one generation, even during a concurrent
-    // publication. Closing this read-only connection ends its read transaction.
-    database.exec("BEGIN");
-    assertQueryProjectionTables(database, location, "wearable");
-
+  return withSectionDatabase(source, "wearables", (database) => {
+    // Dictionary and rows come from this one open file, which is one generation.
     return {
       providerFilterWasProvided,
       providers,
@@ -124,9 +135,7 @@ export function readWearableSummaryRows(
         to: filters.to,
       }),
     };
-  } finally {
-    database.close();
-  }
+  });
 }
 
 function readRows(
@@ -173,7 +182,7 @@ function readRows(
   const shapes = readWearableSummaryShapes(database);
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
-  return database.prepare(`
+  const rows = database.prepare(`
     SELECT
       id,
       provider_scope_key AS providerScopeKey,
@@ -185,14 +194,17 @@ function readRows(
     FROM query_wearable_summaries
     ${whereSql}
     ORDER BY summary_kind ASC, summary_date DESC, sort_rank ASC
-  `).all(...parameters).map((row) => {
-    const decoded = decodeQueryWearableSummaryRow(row);
-    return { ...decoded, summaryJson: decodeWearableSummaryJson(decoded.summaryJson, shapes) };
-  });
+  `).iterate(...parameters);
+  return Array.from(rows, row => decodeStoredWearableSummaryRow(row, shapes));
 }
 
-function decodeQueryWearableSummaryRow(row: SqliteRow): QueryWearableSummaryRow {
-  return {
+function decodeStoredWearableSummaryRow(
+  row: SqliteRow,
+  shapes: ReadonlyMap<number, string[]>,
+): QueryWearableSummaryRow {
+  const rawSummaryJson = expectString(row.summaryJson, "query_wearable_summaries.summary_json");
+  const decodedValue = decodeWearableSummaryValue(rawSummaryJson, shapes);
+  const summaryRow: Omit<QueryWearableSummaryRow, "summaryJson"> = {
     id: expectString(row.id, "query_wearable_summaries.id"),
     providerScopeJson: expectString(
       row.providerScopeJson,
@@ -204,11 +216,33 @@ function decodeQueryWearableSummaryRow(row: SqliteRow): QueryWearableSummaryRow 
     ),
     sortRank: expectNumber(row.sortRank, "query_wearable_summaries.sort_rank"),
     summaryDate: expectNullableString(row.summaryDate, "query_wearable_summaries.summary_date"),
-    summaryJson: expectString(row.summaryJson, "query_wearable_summaries.summary_json"),
     summaryKind: expectEnumString(
       row.summaryKind,
       "query_wearable_summaries.summary_kind",
       QUERY_WEARABLE_SUMMARY_KINDS,
     ),
   };
+  let cachedSummaryJson: string | undefined;
+  let customSummaryJson: string | undefined;
+  Object.defineProperty(summaryRow, "summaryJson", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (customSummaryJson !== undefined) {
+        return customSummaryJson;
+      }
+      if (cachedSummaryJson === undefined) {
+        cachedSummaryJson = JSON.stringify(decodedValue);
+      }
+      return cachedSummaryJson;
+    },
+    set(next: string) {
+      customSummaryJson = next;
+      cachedSummaryJson = next;
+      decodedWearableSummaryValues.delete(materialized);
+    },
+  });
+  const materialized = summaryRow as QueryWearableSummaryRow;
+  decodedWearableSummaryValues.set(materialized, decodedValue);
+  return materialized;
 }

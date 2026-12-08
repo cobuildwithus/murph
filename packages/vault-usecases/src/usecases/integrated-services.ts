@@ -1,12 +1,11 @@
+import type { FoodUpsertInput } from './food.js'
 import {
-  type JsonValue,
   type ExperimentStatus,
   resolveSystemTimeZone,
   VAULT_LAYOUT,
 } from "@murphai/contracts"
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors"
 import { ALL_QUERY_ENTITY_FAMILIES } from "@murphai/query/entity-families"
-import { readMemoryDocument as readMemoryDocumentSnapshot } from "@murphai/query"
 
 import type {
   ListFilters,
@@ -21,7 +20,6 @@ import type {
   ImporterServices,
   IntegratedVaultServiceDependencies,
   ProjectAssessmentInput,
-  QueryEntity,
   QueryServices,
   VaultServices,
 } from "./types.js"
@@ -30,7 +28,6 @@ import {
   createExplicitHealthQueryServices,
 } from "./explicit-health-family-services.js"
 import {
-  createUnwiredMethod,
   loadCoreRuntime,
   loadImporterRuntime,
   loadQueryRuntime,
@@ -41,6 +38,7 @@ import {
   describeLookupConstraint,
   inferEntityKind,
   materializeExportPack,
+  genericListIndexedFilters,
   matchesGenericKindFilter,
   normalizeIssues,
   toGenericListItem,
@@ -85,41 +83,6 @@ import {
   upsertRecipeRecordFromInput,
 } from "./recipe.js"
 
-import {
-  applyExperimentOnboardingRecord,
-  analyzeExperimentOutcomeRecord,
-  appendJournalText,
-  attachExperimentSessionRecord,
-  checkpointExperimentRecord,
-  checkpointExperimentRecordFromInput,
-  detachExperimentSessionRecord,
-  logExperimentContextRecord,
-  logExperimentContextRecordFromInput,
-  logExperimentSessionRecord,
-  logExperimentSessionRecordFromInput,
-  listExperimentLifecycleFrontmatterRecords,
-  listExperimentRecords,
-  listJournalRecords,
-  planExperimentRecord,
-  showExperimentFollowupDue,
-  showExperimentProgress,
-  showExperimentProgressCard,
-  showExperimentRecord,
-  showJournalRecord,
-  showVaultStats as showVaultStatsUseCase,
-  showVaultSummary as showVaultSummaryUseCase,
-  startExperimentFromPlanRecord,
-  stopExperimentRecord,
-  updateExperimentRecord,
-  updateVaultSummary,
-  writeExperimentOutcomeRecord,
-  createExperimentRecord,
-  ensureJournalRecord,
-  linkJournalEventIds,
-  linkJournalStreams,
-  unlinkJournalEventIds,
-  unlinkJournalStreams,
-} from "./experiment-journal-vault.js"
 import { addCaptureRecord } from "./capture.js"
 import {
   toAssessmentProjectVaultCliError,
@@ -130,20 +93,9 @@ import {
   toVaultMetadataCliError,
 } from "./vault-usecase-helpers.js"
 
-const PUBLIC_WEARABLE_PROVENANCE_KEYS = new Set([
-  "candidateId",
-  "candidates",
-  "dataOrigin",
-  "externalRef",
-  "paths",
-  "recordIds",
-])
-
-const OMIT_COMPACT_WEARABLE_VALUE = Symbol("omit compact wearable value")
-const COMPACT_WEARABLE_ARRAY_LIMIT = 8
-const COMPACT_WEARABLE_DRIFT_SIGNAL_LIMIT = 8
-const COMPACT_WEARABLE_TREND_POINT_LIMIT = 14
-const COMPACT_WEARABLE_STRING_LENGTH = 160
+function loadExperimentJournalVault() {
+  return import("./experiment-journal-vault.js")
+}
 
 function genericShowFamily(id: string): QueryEntityFamily | null {
   const entityKind = inferEntityKind(id)
@@ -152,309 +104,6 @@ function genericShowFamily(id: string): QueryEntityFamily | null {
   }
 
   return ALL_QUERY_ENTITY_FAMILIES.find((family) => family === entityKind) ?? null
-}
-
-type CompactWearableValue = JsonValue | typeof OMIT_COMPACT_WEARABLE_VALUE
-
-function compactWearableCommandSummary(value: unknown): JsonObject | null {
-  const compact = compactWearableValue(value)
-
-  if (!isJsonObjectRecord(compact)) {
-    return null
-  }
-
-  return compact as JsonObject
-}
-
-function compactWearableCommandSummaryArray(value: readonly unknown[]): JsonObject[] {
-  const compact = compactWearableValue(value)
-
-  if (!Array.isArray(compact)) {
-    return []
-  }
-
-  return compact.filter((entry): entry is JsonObject => isJsonObjectRecord(entry))
-}
-
-function limitedCompactWearableCommandSummaryArray(
-  value: readonly unknown[],
-  limit: number,
-): JsonObject[] {
-  return compactWearableCommandSummaryArray(value).slice(0, limit)
-}
-
-function compactWearableLatestCommandSummary(value: unknown): JsonObject | null {
-  const compact = compactWearableCommandSummary(value)
-
-  if (!isJsonObjectRecord(compact)) {
-    return null
-  }
-
-  const latest = { ...compact }
-  delete latest.activity
-  delete latest.bodyState
-  delete latest.recovery
-  delete latest.sleep
-  delete latest.sourceHealth
-  return latest as JsonObject
-}
-
-function compactWearableDriftCommandSummary(value: unknown): JsonObject | null {
-  const compact = compactWearableCommandSummary(value)
-
-  if (!isJsonObjectRecord(compact)) {
-    return null
-  }
-
-  const drift = { ...compact }
-  const latest = compactWearableLatestCommandSummary(compact.latest)
-
-  if (latest === null) {
-    delete drift.latest
-  } else {
-    drift.latest = latest
-  }
-
-  return drift as JsonObject
-}
-
-function compactWearableValue(value: unknown): CompactWearableValue {
-  if (Array.isArray(value)) {
-    return value
-      .map((entry) => compactWearableValue(entry))
-      .filter((entry): entry is JsonValue => entry !== OMIT_COMPACT_WEARABLE_VALUE)
-  }
-
-  if (!isJsonObjectRecord(value)) {
-    if (typeof value === "string") {
-      const normalized = value.trim()
-      if (normalized.length === 0) {
-        return null
-      }
-
-      return normalized.length <= COMPACT_WEARABLE_STRING_LENGTH
-        ? normalized
-        : `${normalized.slice(0, COMPACT_WEARABLE_STRING_LENGTH - 3).trimEnd()}...`
-    }
-
-    return isJsonValue(value) ? value : null
-  }
-
-  if (isWearableResolvedMetricObject(value)) {
-    return compactWearableResolvedMetric(value)
-  }
-
-  if (isWearableMetricConfidenceObject(value)) {
-    return compactWearableMetricConfidence(value)
-  }
-
-  if (isWearableSummaryConfidenceObject(value)) {
-    return compactWearableSummaryConfidence(value)
-  }
-
-  const redacted: Record<string, unknown> = {}
-
-  for (const [key, child] of Object.entries(value)) {
-    if (PUBLIC_WEARABLE_PROVENANCE_KEYS.has(key)) {
-      continue
-    }
-
-    const compactChild = compactWearableValue(child)
-
-    if (compactChild === OMIT_COMPACT_WEARABLE_VALUE || compactChild === null) {
-      continue
-    }
-
-    if (Array.isArray(compactChild)) {
-      if (
-        compactChild.length === 0
-        && key !== "providers"
-        && key !== "signals"
-        && key !== "points"
-        && key !== "splits"
-      ) {
-        continue
-      }
-
-      redacted[key] = compactChild.slice(0, compactWearableArrayLimitForKey(key))
-      continue
-    }
-
-    redacted[key] = compactChild
-  }
-
-  return redacted as JsonObject
-}
-
-function compactWearableResolvedMetric(metric: Record<string, unknown>): CompactWearableValue {
-  const selection = metric.selection
-  const confidence = metric.confidence
-
-  if (!isJsonObjectRecord(selection) || !isJsonObjectRecord(confidence)) {
-    return OMIT_COMPACT_WEARABLE_VALUE
-  }
-
-  const selectedValue = selection.value
-  const confidenceLevel = typeof confidence.level === "string" ? confidence.level : "none"
-  const conflictingProviders = Array.isArray(confidence.conflictingProviders)
-    ? confidence.conflictingProviders.filter((provider): provider is string => typeof provider === "string" && provider.length > 0)
-    : []
-  const exactDuplicateCount = typeof confidence.exactDuplicateCount === "number"
-    ? confidence.exactDuplicateCount
-    : 0
-  const candidateCount = typeof confidence.candidateCount === "number"
-    ? confidence.candidateCount
-    : 0
-
-  if (
-    selectedValue === null
-    && confidenceLevel === "none"
-    && conflictingProviders.length === 0
-    && exactDuplicateCount === 0
-  ) {
-    return OMIT_COMPACT_WEARABLE_VALUE
-  }
-
-  const compact: JsonObject = {
-    confidence: confidenceLevel,
-    metric: typeof metric.metric === "string" ? metric.metric : "",
-    value: typeof selectedValue === "number" ? selectedValue : null,
-  }
-
-  copyCompactStringField(selection, compact, "unit")
-  copyCompactStringField(selection, compact, "provider")
-  copyCompactStringField(selection, compact, "fallbackFromMetric")
-  copyCompactStringField(selection, compact, "fallbackReason")
-
-  if (candidateCount > 1) {
-    compact.candidateCount = candidateCount
-  }
-
-  if (conflictingProviders.length > 0) {
-    compact.conflictingProviders = conflictingProviders
-  }
-
-  if (exactDuplicateCount > 0) {
-    compact.exactDuplicateCount = exactDuplicateCount
-  }
-
-  return compact
-}
-
-function compactWearableArrayLimitForKey(key: string): number {
-  if (key === "workoutFeatures") {
-    return 32
-  }
-
-  if (key === "splits") {
-    return 64
-  }
-
-  if (key === "signals") {
-    return COMPACT_WEARABLE_DRIFT_SIGNAL_LIMIT
-  }
-
-  if (key === "points") {
-    return COMPACT_WEARABLE_TREND_POINT_LIMIT
-  }
-
-  return COMPACT_WEARABLE_ARRAY_LIMIT
-}
-
-function compactWearableMetricConfidence(confidence: Record<string, unknown>): JsonObject {
-  const compact: JsonObject = {
-    level: typeof confidence.level === "string" ? confidence.level : "none",
-  }
-  const candidateCount = typeof confidence.candidateCount === "number" ? confidence.candidateCount : 0
-  const conflictingProviders = Array.isArray(confidence.conflictingProviders)
-    ? confidence.conflictingProviders.filter((provider): provider is string => typeof provider === "string" && provider.length > 0)
-    : []
-  const exactDuplicateCount = typeof confidence.exactDuplicateCount === "number" ? confidence.exactDuplicateCount : 0
-
-  if (candidateCount > 1) {
-    compact.candidateCount = candidateCount
-  }
-
-  if (conflictingProviders.length > 0) {
-    compact.conflictingProviders = conflictingProviders
-  }
-
-  if (exactDuplicateCount > 0) {
-    compact.exactDuplicateCount = exactDuplicateCount
-  }
-
-  return compact
-}
-
-function compactWearableSummaryConfidence(confidence: Record<string, unknown>): JsonObject {
-  const compact: JsonObject = {
-    level: typeof confidence.level === "string" ? confidence.level : "none",
-  }
-
-  copyCompactStringArrayField(confidence, compact, "selectedProviders")
-  copyCompactStringArrayField(confidence, compact, "conflictingMetrics")
-  copyCompactStringArrayField(confidence, compact, "lowConfidenceMetrics")
-  copyCompactStringArrayField(confidence, compact, "notes")
-
-  return compact
-}
-
-function copyCompactStringField(
-  source: Record<string, unknown>,
-  target: JsonObject,
-  key: string,
-): void {
-  const value = source[key]
-
-  if (typeof value === "string" && value.length > 0) {
-    target[key] = value
-  }
-}
-
-function copyCompactStringArrayField(
-  source: Record<string, unknown>,
-  target: JsonObject,
-  key: string,
-): void {
-  const value = source[key]
-
-  if (!Array.isArray(value)) {
-    return
-  }
-
-  const strings = value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-
-  if (strings.length > 0) {
-    target[key] = strings
-  }
-}
-
-function isWearableResolvedMetricObject(value: Record<string, unknown>): boolean {
-  return "metric" in value && "selection" in value && "confidence" in value
-}
-
-function isWearableMetricConfidenceObject(value: Record<string, unknown>): boolean {
-  return "candidateCount" in value
-    && "conflictingProviders" in value
-    && "exactDuplicateCount" in value
-    && "level" in value
-    && "reasons" in value
-}
-
-function isWearableSummaryConfidenceObject(value: Record<string, unknown>): boolean {
-  return "conflictingMetrics" in value
-    && "lowConfidenceMetrics" in value
-    && "selectedProviders" in value
-    && "level" in value
-    && "notes" in value
-}
-
-function isJsonValue(value: unknown): value is JsonValue {
-  return value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-}
-
-function isJsonObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null
 }
 
 function createIntegratedCoreServices(
@@ -710,35 +359,42 @@ function createIntegratedCoreServices(
       startedOn?: string
       status?: ExperimentStatus
     }) {
+      const { createExperimentRecord } = await loadExperimentJournalVault()
       return createExperimentRecord(input)
     },
     async planExperiment(input: CommandContext & {
       inputFile?: string
       payload?: JsonObject
     }) {
+      const { planExperimentRecord } = await loadExperimentJournalVault()
       return planExperimentRecord(input)
     },
     async startExperiment(input: CommandContext & {
       inputFile?: string
       payload?: JsonObject
     }) {
+      const { startExperimentFromPlanRecord } = await loadExperimentJournalVault()
       return startExperimentFromPlanRecord(input)
     },
     async updateExperiment(input) {
+      const { updateExperimentRecord } = await loadExperimentJournalVault()
       return updateExperimentRecord({
         ...input,
         tags: input.tags === undefined ? undefined : [...input.tags],
       })
     },
     async applyExperimentOnboarding(input) {
+      const { applyExperimentOnboardingRecord } = await loadExperimentJournalVault()
       return applyExperimentOnboardingRecord(input)
     },
     async checkpointExperiment(input) {
+      const { checkpointExperimentRecord } = await loadExperimentJournalVault()
       return checkpointExperimentRecord(input)
     },
     async checkpointExperimentJson(input: CommandContext & {
       inputFile: string
     }) {
+      const { checkpointExperimentRecordFromInput } = await loadExperimentJournalVault()
       return checkpointExperimentRecordFromInput(input)
     },
     async stopExperiment(input: CommandContext & {
@@ -746,41 +402,50 @@ function createIntegratedCoreServices(
       occurredAt?: string
       note?: string
     }) {
+      const { stopExperimentRecord } = await loadExperimentJournalVault()
       return stopExperimentRecord(input)
     },
     async logExperimentSession(input) {
+      const { logExperimentSessionRecord } = await loadExperimentJournalVault()
       return logExperimentSessionRecord(input, dependencies)
     },
     async logExperimentSessionJson(input: CommandContext & {
       lookup: string
       inputFile: string
     }) {
+      const { logExperimentSessionRecordFromInput } = await loadExperimentJournalVault()
       return logExperimentSessionRecordFromInput(input, dependencies)
     },
     async attachExperimentSession(input) {
+      const { attachExperimentSessionRecord } = await loadExperimentJournalVault()
       return attachExperimentSessionRecord(input)
     },
     async detachExperimentSession(input) {
+      const { detachExperimentSessionRecord } = await loadExperimentJournalVault()
       return detachExperimentSessionRecord(input)
     },
     async logExperimentContext(input) {
+      const { logExperimentContextRecord } = await loadExperimentJournalVault()
       return logExperimentContextRecord(input)
     },
     async logExperimentContextJson(input: CommandContext & {
       lookup: string
       inputFile: string
     }) {
+      const { logExperimentContextRecordFromInput } = await loadExperimentJournalVault()
       return logExperimentContextRecordFromInput(input)
     },
     async writeExperimentOutcome(input: CommandContext & {
       lookup: string
       asOf?: string
     }) {
+      const { writeExperimentOutcomeRecord } = await loadExperimentJournalVault()
       return writeExperimentOutcomeRecord(input)
     },
     async ensureJournal(input: CommandContext & {
       date: string
     }) {
+      const { ensureJournalRecord } = await loadExperimentJournalVault()
       const result = await ensureJournalRecord(input)
       return {
         ...result,
@@ -791,30 +456,35 @@ function createIntegratedCoreServices(
       date: string
       text: string
     }) {
+      const { appendJournalText } = await loadExperimentJournalVault()
       return appendJournalText(input)
     },
     async linkJournalEvents(input: CommandContext & {
       date: string
       eventIds: string[]
     }) {
+      const { linkJournalEventIds } = await loadExperimentJournalVault()
       return linkJournalEventIds(input)
     },
     async unlinkJournalEvents(input: CommandContext & {
       date: string
       eventIds: string[]
     }) {
+      const { unlinkJournalEventIds } = await loadExperimentJournalVault()
       return unlinkJournalEventIds(input)
     },
     async linkJournalStreams(input: CommandContext & {
       date: string
       sampleStreams: string[]
     }) {
+      const { linkJournalStreams } = await loadExperimentJournalVault()
       return linkJournalStreams(input)
     },
     async unlinkJournalStreams(input: CommandContext & {
       date: string
       sampleStreams: string[]
     }) {
+      const { unlinkJournalStreams } = await loadExperimentJournalVault()
       return unlinkJournalStreams(input)
     },
     async scaffoldProvider(input: CommandContext) {
@@ -848,9 +518,7 @@ function createIntegratedCoreServices(
         payload: scaffoldFoodPayload(),
       }
     },
-    async upsertFood(input: CommandContext & {
-      inputFile: string
-    }) {
+    async upsertFood(input: CommandContext & FoodUpsertInput) {
       return upsertFoodRecordFromInput(input)
     },
     async renameFood(input: CommandContext & {
@@ -911,6 +579,7 @@ function createIntegratedCoreServices(
       title?: string
       timezone?: string
     }) {
+      const { updateVaultSummary } = await loadExperimentJournalVault()
       return updateVaultSummary(input)
     },
     async projectAssessment(input: ProjectAssessmentInput) {
@@ -1056,9 +725,10 @@ function createIntegratedQueryServices(): QueryServices {
       return { query }
     }),
     async readMemoryDocument(input: CommandContext) {
+      const query = await loadQueryRuntime()
       return {
         vault: input.vault,
-        document: await readMemoryDocumentSnapshot(input.vault),
+        document: await query.readMemoryDocument(input.vault),
       }
     },
     async showDocument(input: CommandContext & {
@@ -1197,17 +867,20 @@ function createIntegratedQueryServices(): QueryServices {
     async showExperiment(input: CommandContext & {
       lookup: string
     }) {
+      const { showExperimentRecord } = await loadExperimentJournalVault()
       return showExperimentRecord(input.vault, input.lookup)
     },
     async listExperiments(input: CommandContext & {
       status?: ExperimentStatus
       limit: number
     }) {
+      const { listExperimentRecords } = await loadExperimentJournalVault()
       return listExperimentRecords(input)
     },
     async listExperimentLifecycleFrontmatter(input: CommandContext & {
       shouldYield?: (() => boolean) | null
     }) {
+      const { listExperimentLifecycleFrontmatterRecords } = await loadExperimentJournalVault()
       return listExperimentLifecycleFrontmatterRecords({
         vault: input.vault,
         shouldYield: input.shouldYield ?? null,
@@ -1217,6 +890,7 @@ function createIntegratedQueryServices(): QueryServices {
       lookup: string
       asOf?: string
     }) {
+      const { showExperimentProgress } = await loadExperimentJournalVault()
       return showExperimentProgress(input)
     },
     async showExperimentProgressCard(input: CommandContext & {
@@ -1224,6 +898,7 @@ function createIntegratedQueryServices(): QueryServices {
       asOf?: string
       confounders?: ReadonlyArray<{ date: string; label: string }>
     }) {
+      const { showExperimentProgressCard } = await loadExperimentJournalVault()
       return showExperimentProgressCard(input)
     },
     async showExperimentFollowupDue(input: CommandContext & {
@@ -1231,17 +906,20 @@ function createIntegratedQueryServices(): QueryServices {
       kind: 'missed-log' | 'weekly-digest'
       date?: string
     }) {
+      const { showExperimentFollowupDue } = await loadExperimentJournalVault()
       return showExperimentFollowupDue(input)
     },
     async analyzeExperimentOutcome(input: CommandContext & {
       lookup: string
       asOf?: string
     }) {
+      const { analyzeExperimentOutcomeRecord } = await loadExperimentJournalVault()
       return analyzeExperimentOutcomeRecord(input)
     },
     async showJournal(input: CommandContext & {
       date: string
     }) {
+      const { showJournalRecord } = await loadExperimentJournalVault()
       return showJournalRecord(input.vault, input.date)
     },
     async listJournals(input: CommandContext & {
@@ -1249,13 +927,16 @@ function createIntegratedQueryServices(): QueryServices {
       to?: string
       limit: number
     }) {
+      const { listJournalRecords } = await loadExperimentJournalVault()
       return listJournalRecords(input)
     },
     async showVault(input: CommandContext) {
-      return showVaultSummaryUseCase(input.vault)
+      const { showVaultSummary } = await loadExperimentJournalVault()
+      return showVaultSummary(input.vault)
     },
     async showVaultStats(input: CommandContext) {
-      return showVaultStatsUseCase(input.vault)
+      const { showVaultStats } = await loadExperimentJournalVault()
+      return showVaultStats(input.vault)
     },
     async show(input: CommandContext & {
       id: string
@@ -1304,20 +985,26 @@ function createIntegratedQueryServices(): QueryServices {
           "record-type",
           ALL_QUERY_ENTITY_FAMILIES,
         ) ?? []
-      const readModel = await query.readVault(vault)
       const streams = normalizeRepeatableFlagOption(stream, "stream") ?? []
       const tags = normalizeRepeatableFlagOption(tag, "tag") ?? []
-      const items = query
-        .listEntities(readModel, {
-          families: recordTypes.length > 0 ? recordTypes : undefined,
-          statuses: status ? [status] : undefined,
-          streams: streams.length > 0 ? streams : undefined,
-          experimentSlug: experiment,
-          from,
-          tags: tags.length > 0 ? tags : undefined,
-          to,
-        })
-        .filter((entity: QueryEntity) => matchesGenericKindFilter(entity, kind))
+      const filters = genericListIndexedFilters(recordTypes.length ? recordTypes : ALL_QUERY_ENTITY_FAMILIES, kind)
+      if (!filters.families.length) {
+        await query.readVaultMetadataSource(vault)
+      }
+      const entities = filters.families.length ? await query.listCanonicalEntities(vault, {
+        families: filters.families,
+        kinds: filters.kinds,
+        kindAliasFamilies: filters.kindAliasFamilies,
+        status,
+        streams,
+        experimentSlug: experiment,
+        from,
+        to,
+        tags,
+        canonicalOrder: true,
+        limit: kind === "blood_test" ? null : limit ?? null,
+      }) : []
+      const items = (kind === "blood_test" ? entities.filter((entity) => matchesGenericKindFilter(entity, kind)) : entities)
         .slice(0, limit)
         .map(toGenericListItem)
 
@@ -1338,15 +1025,19 @@ function createIntegratedQueryServices(): QueryServices {
       providers?: string[]
     }) {
       const normalized = normalizeWearableDayInput(input)
+      const { compactWearableDaySummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableDayRuntime(input.vault, normalized.date, {
         providers: normalizeWearableProviderQueryFilter(input.providers, normalized.filters.providers),
       })
 
+      const compact = compactWearableDaySummary(summary)
+
       return {
         date: normalized.date,
         filters: normalized.filters,
-        summary: summary === null ? null : compactWearableCommandSummary(summary),
+        summary: compact.value,
+        ...(compact.units ? { units: compact.units } : {}),
       }
     },
     async showWearableLatest(input: CommandContext & {
@@ -1356,12 +1047,16 @@ function createIntegratedQueryServices(): QueryServices {
       providers?: string[]
     }) {
       const normalized = normalizeWearableSurfaceInput(input)
+      const { compactWearableLatestSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableLatestRuntime(input.vault, normalized.queryFilters)
 
+      const compact = compactWearableLatestSummary(summary)
+
       return {
         filters: normalized.filters,
-        summary: summary === null ? null : compactWearableLatestCommandSummary(summary),
+        summary: compact.value,
+        ...(compact.units ? { units: compact.units } : {}),
       }
     },
     async showWearableMetricLatest(input: CommandContext & {
@@ -1373,12 +1068,13 @@ function createIntegratedQueryServices(): QueryServices {
       windowDays?: number
     }) {
       const normalized = normalizeWearableMetricInput(input)
+      const { compactWearableMetricSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableMetricLatestRuntime(input.vault, normalized.metric, normalized.queryFilters)
 
       return {
         filters: normalized.filters,
-        summary: summary === null ? null : compactWearableCommandSummary(summary),
+        summary: compactWearableMetricSummary(summary),
       }
     },
     async showWearableMetricTrend(input: CommandContext & {
@@ -1390,12 +1086,13 @@ function createIntegratedQueryServices(): QueryServices {
       windowDays?: number
     }) {
       const normalized = normalizeWearableMetricInput(input)
+      const { compactWearableMetricSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableMetricTrendRuntime(input.vault, normalized.metric, normalized.queryFilters)
 
       return {
         filters: normalized.filters,
-        summary: summary === null ? null : compactWearableCommandSummary(summary),
+        summary: compactWearableMetricSummary(summary),
       }
     },
     async showWearableDrift(input: CommandContext & {
@@ -1409,6 +1106,7 @@ function createIntegratedQueryServices(): QueryServices {
         ...input,
         metric: "drift",
       })
+      const { compactWearableDriftSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.explainWearableDriftRuntime(input.vault, normalized.queryFilters)
 
@@ -1420,7 +1118,7 @@ function createIntegratedQueryServices(): QueryServices {
           providers: normalized.filters.providers,
           windowDays: normalized.filters.windowDays,
         },
-        summary: summary === null ? null : compactWearableDriftCommandSummary(summary),
+        summary: compactWearableDriftSummary(summary),
       }
     },
     async showWearableSleepPattern(input: CommandContext & {
@@ -1448,25 +1146,19 @@ function createIntegratedQueryServices(): QueryServices {
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     }) {
       const normalized = normalizeWearableSummaryInput(input)
       const query = await loadQueryRuntime()
       const rawItems = await query.summarizeWearableSleepRuntime(input.vault, normalized.queryFilters)
-      const items = limitedCompactWearableCommandSummaryArray(rawItems, normalized.filters.limit)
-
-      return {
-        filters: normalized.filters,
-        items,
-        count: items.length,
-      }
+      return wearableListResult(normalized.filters, rawItems)
     },
     async listWearableActivity(input: CommandContext & {
       date?: string
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
       includeWorkoutDetails?: boolean
       includeWorkoutSummaries?: boolean
     }) {
@@ -1476,84 +1168,57 @@ function createIntegratedQueryServices(): QueryServices {
         input.vault,
         normalized.queryFilters,
       )
-      const outputItems = input.includeWorkoutDetails
-        ? rawItems
-        : rawItems.map((item) => {
-            const summary: Record<string, unknown> = { ...item }
-            if (input.includeWorkoutSummaries) {
-              summary.workoutFeatures = item.workoutFeatures.map(({ splits: _splits, ...workout }) => ({
-                ...workout,
-                splitsOmitted: true,
-              }))
-            } else {
-              delete summary.workoutFeatures
-            }
-            return summary
-          })
-      const items = limitedCompactWearableCommandSummaryArray(
-        outputItems,
-        normalized.filters.limit,
-      )
-
-      return {
-        filters: normalized.filters,
-        items,
-        count: items.length,
-      }
+      return wearableListResult(normalized.filters, rawItems, (item) => {
+        if (input.includeWorkoutDetails) {
+          return item
+        }
+        const summary: Record<string, unknown> = { ...item }
+        if (input.includeWorkoutSummaries) {
+          summary.workoutFeatures = item.workoutFeatures.map(({ splits: _splits, ...workout }) => ({
+            ...workout,
+            splitsOmitted: true,
+          }))
+        } else {
+          delete summary.workoutFeatures
+        }
+        return summary
+      })
     },
     async listWearableBodyState(input: CommandContext & {
       date?: string
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     }) {
       const normalized = normalizeWearableSummaryInput(input)
       const query = await loadQueryRuntime()
       const rawItems = await query.summarizeWearableBodyStateRuntime(input.vault, normalized.queryFilters)
-      const items = limitedCompactWearableCommandSummaryArray(rawItems, normalized.filters.limit)
-
-      return {
-        filters: normalized.filters,
-        items,
-        count: items.length,
-      }
+      return wearableListResult(normalized.filters, rawItems)
     },
     async listWearableRecovery(input: CommandContext & {
       date?: string
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     }) {
       const normalized = normalizeWearableSummaryInput(input)
       const query = await loadQueryRuntime()
       const rawItems = await query.summarizeWearableRecoveryRuntime(input.vault, normalized.queryFilters)
-      const items = limitedCompactWearableCommandSummaryArray(rawItems, normalized.filters.limit)
-
-      return {
-        filters: normalized.filters,
-        items,
-        count: items.length,
-      }
+      return wearableListResult(normalized.filters, rawItems)
     },
     async listWearableSources(input: CommandContext & {
       date?: string
       from?: string
       to?: string
       providers?: string[]
-      limit: number
+      limit?: number
     }) {
       const normalized = normalizeWearableSummaryInput(input)
       const query = await loadQueryRuntime()
       const rawItems = await query.summarizeWearableSourceHealthRuntime(input.vault, normalized.queryFilters)
-      const items = limitedCompactWearableCommandSummaryArray(rawItems, normalized.filters.limit)
-
-      return {
-        filters: normalized.filters,
-        items,
-        count: items.length,
-      }
+      return wearableListResult(normalized.filters, rawItems)
     },
     async exportPack(input: CommandContext & {
       from: string
@@ -1607,6 +1272,26 @@ function createIntegratedQueryServices(): QueryServices {
       }
     },
   } satisfies QueryServices
+}
+
+// Lists are newest first. The query returns every summary in the requested
+// range, so a cut page says how many matching summaries it left out.
+async function wearableListResult<TFilters extends { limit: number }, TItem>(
+  filters: TFilters,
+  rawItems: readonly TItem[],
+  projectItem: (item: TItem) => unknown = (item) => item,
+) {
+  const page = rawItems.slice(0, filters.limit)
+  const { compactWearableList } = await import("./wearable-command-output.js")
+  const list = compactWearableList(page.map(projectItem))
+  const remaining = rawItems.length - page.length
+
+  return {
+    filters,
+    ...list,
+    count: list.items.length,
+    ...(remaining > 0 ? { truncated: true as const, remaining } : {}),
+  }
 }
 
 function normalizeWearableDayInput(input: {
@@ -1755,12 +1440,18 @@ function normalizeWearableSleepPatternInput(input: {
   }
 }
 
+// Without --limit, a date range returns every day in it up to this cap
+// (two weeks of the richest summaries stays inside the agent-visible output
+// budget) and an open read returns the newest few.
+const WEARABLE_LIST_RANGE_DEFAULT_LIMIT = 14
+const WEARABLE_LIST_RECENT_DEFAULT_LIMIT = 3
+
 function normalizeWearableSummaryInput(input: {
   date?: string
   from?: string
   to?: string
   providers?: string[]
-  limit: number
+  limit?: number
 }): {
   filters: {
     date: string | null
@@ -1773,11 +1464,13 @@ function normalizeWearableSummaryInput(input: {
     from?: string
     to?: string
     providers?: string[]
-    limit: number
   }
 } {
   const normalized = normalizeWearableSurfaceInput(input)
-  const limit = normalizeWearableLimit(input.limit)
+  const hasDateFilter = normalized.filters.from !== null || normalized.filters.to !== null
+  const limit = input.limit === undefined
+    ? hasDateFilter ? WEARABLE_LIST_RANGE_DEFAULT_LIMIT : WEARABLE_LIST_RECENT_DEFAULT_LIMIT
+    : normalizeWearableLimit(input.limit)
 
   return {
     filters: {
@@ -1795,7 +1488,6 @@ function normalizeWearableSummaryInput(input: {
             to: normalized.queryFilters.to,
           }),
       providers: normalized.queryFilters.providers,
-      limit,
     },
   }
 }
@@ -1847,49 +1539,12 @@ function normalizeOptionalString(value: string | undefined): string | undefined 
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
-function createIntegratedVaultServiceGroups(
+export function createIntegratedVaultServices(
   dependencies: IntegratedVaultServiceDependencies = {},
 ): VaultServices {
   return {
     core: createIntegratedCoreServices(dependencies),
     importers: createIntegratedImporterServices(),
     query: createIntegratedQueryServices(),
-  }
-}
-
-function createUnwiredServiceGroup<
-  TServiceGroup extends object,
->(
-  groupName: string,
-  integratedServices: TServiceGroup,
-): TServiceGroup {
-  const unwiredServices = {} as {
-    [TKey in keyof TServiceGroup]: TServiceGroup[TKey]
-  }
-
-  for (const methodName of Object.keys(integratedServices) as Array<keyof TServiceGroup & string>) {
-    unwiredServices[methodName] = createUnwiredMethod(
-      `${groupName}.${methodName}`,
-    ) as TServiceGroup[typeof methodName]
-  }
-
-  return unwiredServices
-}
-
-export function createIntegratedVaultServices(
-  dependencies: IntegratedVaultServiceDependencies = {},
-): VaultServices {
-  return createIntegratedVaultServiceGroups(dependencies)
-}
-
-export function createUnwiredVaultServices(
-  _dependencies: Record<string, unknown> = {},
-): VaultServices {
-  const integratedServices = createIntegratedVaultServiceGroups()
-
-  return {
-    core: createUnwiredServiceGroup("core", integratedServices.core),
-    importers: createUnwiredServiceGroup("importers", integratedServices.importers),
-    query: createUnwiredServiceGroup("query", integratedServices.query),
   }
 }

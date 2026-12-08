@@ -12,26 +12,28 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/src/components/ui/input";
 import { Label } from "@/src/components/ui/label";
 import { SettingsStatusLine } from "./connected-account-card";
+import { SettingsRow } from "./settings-row";
 import { ApprovalPasskeyStatus } from "./approval-passkey-status";
 
 type Mode = "rotate" | "recover";
 const ROOT = "/api/settings/approval-passkeys";
 
-export function HostedApprovalRecoverySettings({ enabled }: { enabled: boolean }) {
+export function HostedApprovalRecoverySettings({ enabled, recoveryRequired = false }: { enabled: boolean; recoveryRequired?: boolean }) {
   const [open, setOpen] = useState(false);
+  const action = <Button type="button" size="sm" variant="ghost" disabled={!enabled} onClick={() => setOpen(true)}>
+    {recoveryRequired ? "Use a recovery key" : "Recovery key"}
+  </Button>;
   return <>
-    <ApprovalPasskeyStatus action={
-      <Button type="button" size="sm" variant="ghost" disabled={!enabled} onClick={() => setOpen(true)}>Recovery key</Button>
-    } />
-    {open ? <ApprovalRecoveryDialog onClose={() => setOpen(false)} /> : null}
+    {recoveryRequired ? <SettingsRow label="Passkey" value="Replacement required" action={action} /> : <ApprovalPasskeyStatus action={action} />}
+    {open ? <ApprovalRecoveryDialog recoveryRequired={recoveryRequired} onClose={() => setOpen(false)} /> : null}
   </>;
 }
 
-export function ApprovalRecoveryDialog({ onClose }: { onClose: () => void }) {
-  const { openAuthDialog } = useAuth();
+export function ApprovalRecoveryDialog({ onClose, recoveryRequired = false }: { onClose: () => void; recoveryRequired?: boolean }) {
+  const { openAuthDialog, reauthenticate } = useAuth();
   const { authorize } = useSensitiveActionAuthorization();
   const router = useRouter();
-  const [mode, setMode] = useState<Mode>("rotate");
+  const [mode, setMode] = useState<Mode>(recoveryRequired ? "recover" : "rotate");
   const [key, setKey] = useState("");
   const [savedKey, setSavedKey] = useState<string | null>(null);
   const [recovered, setRecovered] = useState(false);
@@ -71,7 +73,11 @@ export function ApprovalRecoveryDialog({ onClose }: { onClose: () => void }) {
     } catch (caught) {
       if (controller.signal.aborted) return;
       if (caught instanceof HostedOnboardingApiError && caught.code === "SENSITIVE_ACTION_FRESH_LOGIN_REQUIRED") {
-        close(); openAuthDialog(); return;
+        close();
+        // Recovery needs a fresh phone or Telegram sign-in to this same account.
+        if (action === "recover" && reauthenticate) void reauthenticate().then(() => router.refresh(), () => undefined);
+        else openAuthDialog();
+        return;
       }
       setError(caught instanceof Error ? caught.message : "Recovery could not finish. Please try again.");
     } finally {
@@ -120,7 +126,7 @@ export function ApprovalRecoveryDialog({ onClose }: { onClose: () => void }) {
       </Button>
       {mode === "rotate"
         ? <Button type="button" size="xl" variant="outline" disabled={pending} onClick={() => { setError(null); setMode("recover"); }}>Use a recovery key</Button>
-        : <Button type="button" size="lg" variant="ghost" disabled={pending} onClick={() => { setError(null); setKey(""); setMode("rotate"); }}>Back</Button>}
+        : !recoveryRequired && <Button type="button" size="lg" variant="ghost" disabled={pending} onClick={() => { setError(null); setKey(""); setMode("rotate"); }}>Back</Button>}
     </>;
   }
 

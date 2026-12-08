@@ -24,7 +24,7 @@ export const GAME_CONTENT_REJECTED = "This can't be posted.";
 
 /** Rejects the command when anything it shares fails the check. */
 export function moderateGameCommand(command: GameCommand): void {
-  if (gameCommandTexts(command).some(({ kind, text }) => isRefused(kind, text))) reject("CONTENT_NOT_ALLOWED", GAME_CONTENT_REJECTED);
+  if (gameCommandTexts(command).some(({ kind, text }) => isGameTextRefused(kind, text))) reject("CONTENT_NOT_ALLOWED", GAME_CONTENT_REJECTED);
 }
 
 /** What a command shares with the other player. Private labels and report notes aren't shared. */
@@ -56,12 +56,19 @@ export function gameCommandTexts(command: GameCommand): GameText[] {
       if (command.kind === "text") texts.push({ kind: "words", text: command.text });
       break;
     case "post":
-      if (command.text) texts.push({ kind: command.kind === "excuse" ? "excuse" : "words", text: command.text });
+    case "setDayCompletion":
+      texts.push(...postText(command));
       break;
     default:
       break;
   }
   return texts;
+}
+
+/** The line a post shows: an excuse, a written check-in, or the player's words for a day counted late. */
+function postText(command: Extract<GameCommand, { type: "post" | "setDayCompletion" }>): GameText[] {
+  if (!command.text) return [];
+  return [{ kind: command.type === "post" && command.kind === "excuse" ? "excuse" : "words", text: command.text }];
 }
 
 // Money: a currency sign, an amount in dollars or bucks, or a payment app.
@@ -94,7 +101,7 @@ const ABUSE = [
   /\b(?:porn\w*|blowjobs?|handjobs?|dildos?|masturbat\w*|orgasms?|cumshots?|send nudes|sex tape|jerk off)\b/u,
 ];
 
-function isRefused(kind: GameTextKind, text: string): boolean {
+export function isGameTextRefused(kind: GameTextKind, text: string): boolean {
   const words = text.normalize("NFKC").toLowerCase().replace(/[’‘]/gu, "'").replace(/\s+/gu, " ");
   const matches = (patterns: readonly RegExp[]) => patterns.some((pattern) => pattern.test(words));
   if (matches(ABUSE)) return true;

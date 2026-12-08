@@ -18,6 +18,7 @@ import {
   HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_BYTES,
   HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES,
   HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_TOTAL_ENTRIES,
+  hostedCanonicalWriteReceiptLogBlocksBackgroundWrites,
   omitHostedCanonicalWriteReceiptLogStatusFields,
   readHostedCanonicalWriteReceiptLog,
   readHostedCanonicalWriteReceiptLogEntries,
@@ -29,15 +30,32 @@ import {
 
 const RECEIPT_LOG_SCHEMA = "murph.hosted-canonical-write-receipt-log.v1";
 
+test("background writes use the log's logical and metadata budgets past its first compaction boundary", () => {
+  const blocks = (entryCount: number, pendingReceiptBytes: number | null) =>
+    hostedCanonicalWriteReceiptLogBlocksBackgroundWrites({ entryCount, pendingReceiptBytes });
+  assert.equal(blocks(10, null), false);
+  // A restored log's metadata size is unknown, so the first boundary still holds.
+  assert.equal(blocks(HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES - 1, null), true);
+  assert.equal(blocks(HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES - 1, 64 * 1024), false);
+  assert.equal(blocks(400, 512 * 1024), false);
+  assert.equal(blocks(HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_TOTAL_ENTRIES - 8, 1024), true);
+  assert.equal(blocks(200, HOSTED_CANONICAL_WRITE_RECEIPT_COMPACTION_MAX_BYTES / 2), true);
+});
+
 test("hosted canonical receipt log accepts the final physical entry without compaction", async () => {
   const seeded = createSeededReceiptLog(
     HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES - 1,
   );
   const { artifactStore, putCalls, storedBytesByHash } =
     createHostedRuntimeArtifactStoreStub(seeded.artifacts);
+  const uploadWaves: number[] = [];
 
   const update = await appendHostedCanonicalWriteReceiptToArtifactLog({
     artifactStore,
+    onArtifactUploadTiming(count, elapsedMs) {
+      assert.ok(elapsedMs >= 0);
+      uploadWaves.push(count);
+    },
     payloads: [],
     previousStatus: createReceiptLogStatus(seeded.log),
     receipt: createReceipt([], "op_final_physical_entry", 63),
@@ -45,6 +63,7 @@ test("hosted canonical receipt log accepts the final physical entry without comp
 
   assert.equal(update.entryCount, HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES);
   assert.equal(putCalls.length, 2);
+  assert.deepEqual(uploadWaves, [2]);
   const log = await readHostedCanonicalWriteReceiptLog({
     artifactStore,
     status: createReceiptLogStatus(update.logRef),
@@ -52,6 +71,27 @@ test("hosted canonical receipt log accepts the final physical entry without comp
   assert.equal(log.entryCount, HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES);
   assert.equal(log.entries.length, HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES);
   assert.ok(storedBytesByHash.has(update.logRef.sha256));
+});
+
+test("hosted canonical receipt log reuses the log it just uploaded through the same store", async () => {
+  const { artifactStore, getCalls, storedBytesByHash } = createHostedRuntimeArtifactStoreStub();
+  let status = null as ReturnType<typeof createReceiptLogStatus> | null;
+  for (let index = 0; index < 3; index += 1) {
+    const update = await appendHostedCanonicalWriteReceiptToArtifactLog({
+      artifactStore,
+      payloads: [],
+      previousStatus: status,
+      receipt: createReceipt([], `op_reuse_${index}`, index),
+    });
+    status = createReceiptLogStatus(update.logRef);
+  }
+  assert.deepEqual(getCalls, []);
+
+  // A later invocation's store still reads the durable log.
+  const restored = createHostedRuntimeArtifactStoreStub(Object.fromEntries(storedBytesByHash));
+  const log = await readHostedCanonicalWriteReceiptLog({ artifactStore: restored.artifactStore, status });
+  assert.equal(log.entryCount, 3);
+  assert.deepEqual(restored.getCalls, [status!.hostedCanonicalWriteReceiptLogSha256]);
 });
 
 test("hosted canonical receipt log compacts a full legacy v1 log without a reader rollout floor", async () => {

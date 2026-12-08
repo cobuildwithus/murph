@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 import { hostedVaultShareRetainedHistoryDays, sharesCompanionContact } from "@murphai/hosted-execution/vault-share";
 
@@ -321,15 +322,6 @@ export function includeLegacyHostedGroupSleepProjectionScopes(
   }));
 }
 
-export function includeSourceAwareHostedGroupSleepProjectionScopes(
-  projectionScopes: readonly HostedVaultShareProjectionScope[],
-): HostedVaultShareProjectionScope[] {
-  return normalizeHostedVaultShareProjectionScopes(projectionScopes.flatMap((scope) => {
-    const sourceAwareScope = sourceAwareHostedGroupSleepProjectionScope(scope);
-    return sourceAwareScope ? [scope, sourceAwareScope] : [scope];
-  }));
-}
-
 export function mergeHostedGroupJoinPolicy(input: {
   existing: unknown;
   offerGeneration?: string | null;
@@ -434,7 +426,7 @@ function baseHostedVaultShareProjectionScopeDisplay(
     };
   }
   if (!isHostedVaultShareSelectableProjectionKind(projectionScope.projectionKind)) {
-    throw new TypeError("Vault-share projection scope is not selectable.");
+    throw new ContractValidationError("Vault-share projection scope is not selectable.");
   }
   return HOSTED_VAULT_SHARE_PROJECTION_DISPLAY[projectionScope.projectionKind];
 }

@@ -16,13 +16,13 @@ const mocks = vi.hoisted(() => ({
   getPrisma: vi.fn(),
   hasHostedMailboxAutomationEngagementSince: vi.fn(),
   hasHostedLinqInboundWithinDays: vi.fn(),
-  hasHostedMemberEstablishedLinqThreadRoute: vi.fn(),
   hasHostedMemberEstablishedLinqHomeRoute: vi.fn(),
   hostedThreadContainerParticipantFindFirst: vi.fn(),
   hostedConsentGrantFindUnique: vi.fn(),
   hostedMemberFindUnique: vi.fn(),
   projectHostedAiUsageLimitNoticeForDelivery: vi.fn(),
   readHostedMailboxConsumedSeqByLane: vi.fn(),
+  readHostedMailboxFirstLiveMemberActionAfterSeq: vi.fn(),
   readHostedMailboxFirstLiveSystemItemAfterSeq: vi.fn(),
   readHostedMailboxLatestPendingConversationItem: vi.fn(),
   readHostedMailboxMaxSeqByLane: vi.fn(),
@@ -68,6 +68,8 @@ vi.mock("@/src/lib/hosted-mailbox/store", () => ({
   hasHostedMailboxAutomationEngagementSince:
     mocks.hasHostedMailboxAutomationEngagementSince,
   readHostedMailboxConsumedSeqByLane: mocks.readHostedMailboxConsumedSeqByLane,
+  readHostedMailboxFirstLiveMemberActionAfterSeq:
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq,
   readHostedMailboxFirstLiveSystemItemAfterSeq:
     mocks.readHostedMailboxFirstLiveSystemItemAfterSeq,
   readHostedMailboxLatestPendingConversationItem:
@@ -118,17 +120,6 @@ vi.mock("@/src/lib/hosted-onboarding/linq-daily-state", async (importOriginal) =
   };
 });
 
-vi.mock("@/src/lib/hosted-routing/thread-route-store", async (importOriginal) => {
-  const original = await importOriginal<
-    typeof import("@/src/lib/hosted-routing/thread-route-store")
-  >();
-
-  return {
-    ...original,
-    hasHostedMemberEstablishedLinqThreadRoute:
-      mocks.hasHostedMemberEstablishedLinqThreadRoute,
-  };
-});
 
 vi.mock("@/src/lib/hosted-workspace/store", () => ({
   readHostedWorkspace: mocks.readHostedWorkspace,
@@ -169,7 +160,6 @@ describe("hosted orchestration reconciliation facts", () => {
     mocks.hostedMemberFindUnique.mockResolvedValue(buildMemberAccessRecord());
     mocks.hostedConsentGrantFindUnique.mockResolvedValue(null);
     mocks.hasHostedMemberEstablishedLinqHomeRoute.mockResolvedValue(false);
-    mocks.hasHostedMemberEstablishedLinqThreadRoute.mockResolvedValue(false);
     mocks.hasHostedMailboxAutomationEngagementSince.mockResolvedValue(false);
     mocks.hasHostedLinqInboundWithinDays.mockImplementation(async () => {
       throw new Error("Configure Linq inbound evidence explicitly for engagement tests.");
@@ -190,6 +180,7 @@ describe("hosted orchestration reconciliation facts", () => {
         lane: "conversation",
       },
     ]);
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq.mockResolvedValue(null);
     mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockResolvedValue(null);
     mocks.readHostedMailboxLatestPendingConversationItem.mockResolvedValue(null);
     mocks.readHostedMailboxPayload.mockResolvedValue(null);
@@ -284,11 +275,7 @@ describe("hosted orchestration reconciliation facts", () => {
       systemMailboxProgressGeneration: "7",
     }));
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.workspace).toMatchObject({
@@ -472,35 +459,36 @@ describe("hosted orchestration reconciliation facts", () => {
     },
   );
 
-  it("imports pending system mailbox work before applying model gates", async () => {
+  it.each([
+    {
+      scenario: "without a retention wake",
+      retentionWakeAt: null,
+      decision: buildUsageLimitExceededGateDecision(),
+    },
+    {
+      scenario: "ahead of due retention",
+      retentionWakeAt: FIXED_NOW,
+      decision: buildHostedAccessInactiveUsageGateDecision(),
+    },
+  ])("imports pending system work before model gates: $scenario", async ({ retentionWakeAt, decision }) => {
     mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      inboxMediaRetentionWakeAt: retentionWakeAt,
       redactedStatusJson: {
         conversationImportedSeq: "0",
         systemImportedSeq: "0",
       },
     }));
     mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "0",
-      },
-      {
-        lane: "system",
-        maxSeq: "1",
-      },
+      { lane: "conversation", maxSeq: "0" },
+      { lane: "system", maxSeq: "1" },
     ]);
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
-      decision: buildUsageLimitExceededGateDecision(),
-      status: "denied",
-    });
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ decision, status: "denied" });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
+    expect(response.status).toBe(200);
     expect(facts.blocked).toBeNull();
+    expect(facts.workspace?.inboxMediaRetentionWakeAt).toBe(retentionWakeAt);
     expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
     expect(mocks.readHostedMailboxLatestPendingConversationItem).not.toHaveBeenCalled();
   });
@@ -519,11 +507,7 @@ describe("hosted orchestration reconciliation facts", () => {
       nextWakeReason: "device-sync.reconcile",
     }));
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toEqual({
       reason: "health_data_consent_withdrawn",
@@ -562,11 +546,7 @@ describe("hosted orchestration reconciliation facts", () => {
       },
     ]);
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.blocked).toBeNull();
@@ -593,43 +573,6 @@ describe("hosted orchestration reconciliation facts", () => {
     expect(mocks.readHostedMailboxLatestPendingConversationItem).not.toHaveBeenCalled();
   });
 
-  it("imports pending system work before a due inbox media retention wake", async () => {
-    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
-      inboxMediaRetentionWakeAt: FIXED_NOW,
-      redactedStatusJson: {
-        conversationImportedSeq: "0",
-        systemImportedSeq: "0",
-      },
-    }));
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "0",
-      },
-      {
-        lane: "system",
-        maxSeq: "1",
-      },
-    ]);
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
-      decision: buildHostedAccessInactiveUsageGateDecision(),
-      status: "denied",
-    });
-
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(facts.blocked).toBeNull();
-    expect(facts.workspace).toMatchObject({
-      inboxMediaRetentionWakeAt: FIXED_NOW,
-    });
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-  });
-
   it.each([null, FIXED_NOW, "2026-05-20T12:14:00.000Z"])("preserves inactive workspace retention clocks for retention-only workflow dispatch (%s)", async (retentionWakeAt) => {
     mocks.readHostedMemberCoreState.mockResolvedValue(buildActiveMemberRecord({
       billingStatus: "not_started",
@@ -641,11 +584,7 @@ describe("hosted orchestration reconciliation facts", () => {
       inboxMediaRetentionWakeAt: retentionWakeAt,
     }));
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.mailboxLag).toEqual([]);
@@ -684,11 +623,7 @@ describe("hosted orchestration reconciliation facts", () => {
     ]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.blocked).toBeNull();
@@ -738,11 +673,7 @@ describe("hosted orchestration reconciliation facts", () => {
         laneSeq: "5",
       });
 
-      const response = await reconciliationRoute.GET(
-        requestForFacts(),
-        routeContext(),
-      );
-      const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+      const { response, facts } = await readReconciliationFacts();
 
       expect(response.status).toBe(200);
       expect(facts.workspace?.systemMailboxFrontier).toBe(expectedFrontier);
@@ -767,8 +698,7 @@ describe("hosted orchestration reconciliation facts", () => {
     mocks.readHostedMailboxFirstLiveSystemItemAfterSeq
       .mockResolvedValueOnce({ dedupeKey: "assistant.ask.completed:synthetic", kind: "assistant.ask.completed", laneSeq: "5" })
       .mockResolvedValueOnce({ dedupeKey: "device-sync.wake:synthetic", kind: "device-sync.wake", laneSeq: "6" });
-    const response = await reconciliationRoute.GET(requestForFacts(), routeContext());
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
     expect(facts.workspace?.systemMailboxFrontier).toBe("model_free");
     expect(facts.workspace?.hostedMailboxSystemHandledThroughSeq).toBe("4");
     expect(mocks.readHostedMailboxFirstLiveSystemItemAfterSeq).toHaveBeenLastCalledWith({
@@ -821,7 +751,7 @@ describe("hosted orchestration reconciliation facts", () => {
         expect(facts.workspace?.hostedMailboxSystemHandledThroughSeq).toBe("4");
         expect(facts.blocked).toEqual({
           reason: "ai_usage_denied",
-          retryAt: buildUsageLimitExceededGateDecision().retryAfter.toISOString(),
+          retryAt: "2026-06-01T00:00:00.000Z",
         });
         vi.advanceTimersByTime(600_000);
       }
@@ -880,6 +810,55 @@ describe("hosted orchestration reconciliation facts", () => {
       expect((await readFacts()).workspace?.systemMailboxFrontier).toBe("model_free");
     },
   );
+
+  it("leaves an imported default head retrying on the runtime's own wake until it is due", async () => {
+    // Production shape from 2026-11-12: a group notification kept failing on a
+    // Web 500, and default_owned made Temporal rerun the idle container every
+    // few seconds between the runtime's one-minute retries.
+    const retryAt = "2026-05-20T12:01:00.000Z";
+    const rows: { dedupeKey: string; kind: string; laneSeq: string }[] = [
+      { dedupeKey: "game-recap:synthetic:sung", kind: "assistant.notification.requested", laneSeq: "5" },
+    ];
+    const workspace = buildWorkspaceRecord({
+      nextWakeAt: retryAt, nextWakeReason: "assistant",
+      nextDefaultProcessingWakeAt: retryAt, nextDefaultProcessingWakeReason: "assistant",
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "4", hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: null, hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    });
+    mocks.readHostedWorkspace.mockResolvedValue(workspace);
+    mocks.readHostedMailboxMaxSeqByLane.mockImplementation(async () => [
+      { lane: "conversation", maxSeq: "0" }, { lane: "system", maxSeq: rows.at(-1)!.laneSeq },
+    ]);
+    mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockImplementation(async (input) =>
+      rows.find((row) => BigInt(row.laneSeq) > BigInt(input.afterSeq)
+        && (!input.modelFreeOnly || row.kind === "device-sync.wake")) ?? null,
+    );
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
+    const readFacts = async () => parseHostedRuntimeReconciliationFacts(
+      await (await reconciliationRoute.GET(requestForFacts(), routeContext())).json(),
+    );
+
+    const waiting = await readFacts();
+    expect(waiting.workspace?.systemMailboxFrontier).toBeNull();
+    expect(waiting.workspace?.nextDefaultProcessingWakeAt).toBe(retryAt);
+    expect(waiting.workspace?.hostedMailboxSystemHandledThroughSeq).toBe("4");
+
+    // A legacy checkpoint cannot vouch for the retry, so it keeps default_owned.
+    workspace.redactedStatusJson = { ...workspace.redactedStatusJson, hostedMailboxSystemModelFreeWakeVersion: "3" };
+    expect((await readFacts()).workspace?.systemMailboxFrontier).toBe("default_owned");
+    workspace.redactedStatusJson = { ...workspace.redactedStatusJson, hostedMailboxSystemModelFreeWakeVersion: "4" };
+
+    // A fresh default row behind the retrying head is runnable now.
+    rows.push({ dedupeKey: "assistant.ask.completed:synthetic", kind: "assistant.ask.completed", laneSeq: "6" });
+    expect((await readFacts()).workspace?.systemMailboxFrontier).toBe("default_owned");
+    rows.pop();
+
+    vi.setSystemTime(new Date(retryAt));
+    expect((await readFacts()).workspace?.systemMailboxFrontier).toBe("default_owned");
+  });
 
   it.each(["member.action.requested", "member.preferences.updated", "clinical-records.sync-requested"])(
     "only projects fresh %s as independent after a confirmed denial", async (kind) => {
@@ -982,16 +961,101 @@ describe("hosted orchestration reconciliation facts", () => {
       laneSeq: "1",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.workspace?.systemMailboxFrontier).toBe("model_free");
     expect(mocks.readHostedMailboxFirstLiveSystemItemAfterSeq).toHaveBeenCalledWith(
       expect.objectContaining({ afterSeq: "0" }),
     );
+  });
+
+  it("prioritizes an unimported member action ahead of a due model-free wake or device-sync head when AI is allowed", async () => {
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      nextWakeAt: FIXED_NOW,
+      nextWakeReason: "device_sync_reconcile",
+      nextDefaultProcessingWakeAt: null,
+      nextDefaultProcessingWakeReason: null,
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "4",
+        hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: FIXED_NOW,
+        hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    }));
+    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
+      { lane: "conversation", maxSeq: "0" },
+      { lane: "system", maxSeq: "6" },
+    ]);
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq.mockResolvedValue({ laneSeq: "6" });
+    mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockResolvedValue({
+      dedupeKey: "device-sync.wake:synthetic",
+      kind: "device-sync.wake",
+      laneSeq: "5",
+    });
+
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
+    const allowed = await readReconciliationFacts();
+    expect(allowed.facts.workspace?.systemMailboxFrontier).toBe("default_owned");
+    expect(mocks.readHostedMailboxFirstLiveMemberActionAfterSeq).toHaveBeenCalledWith({
+      afterSeq: "5",
+      at: new Date(FIXED_NOW),
+      prisma: expect.objectContaining({ kind: "prisma" }),
+      userId: MEMBER_ID,
+    });
+
+    // When AI is blocked by a confirmed usage denial, member actions stay on the model-free lane.
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      nextWakeAt: FIXED_NOW,
+      nextWakeReason: "assistant",
+      nextDefaultProcessingWakeAt: FIXED_NOW,
+      nextDefaultProcessingWakeReason: "assistant",
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "4",
+        hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: FIXED_NOW,
+        hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    }));
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
+      decision: buildUsageLimitExceededGateDecision(),
+      status: "denied",
+    });
+    const denied = await readReconciliationFacts();
+    expect(denied.facts.workspace?.systemMailboxFrontier).toBe("model_free");
+  });
+
+  it("does not re-advertise an already-imported member action behind a retrying model-free head", async () => {
+    const retryAt = "2026-05-20T12:05:00.000Z";
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      nextWakeAt: retryAt,
+      nextWakeReason: "device_sync_reconcile",
+      nextDefaultProcessingWakeAt: null,
+      nextDefaultProcessingWakeReason: null,
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "3",
+        hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: retryAt,
+        hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    }));
+    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
+      { lane: "conversation", maxSeq: "0" },
+      { lane: "system", maxSeq: "5" },
+    ]);
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq.mockResolvedValue({ laneSeq: "5" });
+    mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockImplementation(async (input) =>
+      input.modelFreeOnly
+        ? null
+        : { dedupeKey: "device-sync.wake:synthetic", kind: "device-sync.wake", laneSeq: "4" },
+    );
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
+
+    const { facts } = await readReconciliationFacts();
+    expect(facts.workspace?.systemMailboxFrontier).toBeNull();
+    expect(mocks.readHostedMailboxFirstLiveMemberActionAfterSeq).not.toHaveBeenCalled();
   });
 
   it("authorizes fresh conversation work even while system import is pending", async () => {
@@ -1013,11 +1077,7 @@ describe("hosted orchestration reconciliation facts", () => {
     ]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toBeNull();
     expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
@@ -1039,11 +1099,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "denied",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.blocked).toEqual({
@@ -1062,92 +1118,59 @@ describe("hosted orchestration reconciliation facts", () => {
     });
   });
 
-  it("admits a due model-free assistant delivery retry while managed AI is denied", async () => {
+  it.each([
+    {
+      scenario: "due delivery without conversation work",
+      wakeAt: FIXED_NOW,
+      conversationMax: "2",
+      blocked: null,
+      usageReads: 0,
+    },
+    {
+      scenario: "future delivery ahead of the usage horizon",
+      wakeAt: "2026-05-20T12:05:00.000Z",
+      conversationMax: "3",
+      blocked: "ai_usage_denied",
+      usageReads: 1,
+    },
+    {
+      scenario: "due delivery ahead of denied conversation work",
+      wakeAt: FIXED_NOW,
+      conversationMax: "3",
+      blocked: null,
+      usageReads: 0,
+    },
+  ])("preserves model-free delivery scheduling: $scenario", async ({ wakeAt, conversationMax, blocked, usageReads }) => {
     mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
-      nextWakeAt: FIXED_NOW,
+      nextWakeAt: wakeAt,
       nextWakeReason: HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
+      redactedStatusJson: {
+        conversationImportedSeq: "2",
+        systemImportedSeq: "0",
+      },
     }));
+    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
+      { lane: "conversation", maxSeq: conversationMax },
+      { lane: "system", maxSeq: "0" },
+    ]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
       decision: buildUsageLimitExceededGateDecision(),
       status: "denied",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
-    expect(facts.blocked).toBeNull();
+    expect(facts.blocked).toEqual(blocked === null ? null : {
+      reason: blocked,
+      retryAt: wakeAt,
+    });
     expect(facts.workspace).toMatchObject({
-      nextWakeAt: FIXED_NOW,
+      nextWakeAt: wakeAt,
       nextWakeReason: HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
     });
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-  });
-
-  it("keeps a future assistant delivery retry ahead of the denied usage horizon", async () => {
-    const deliveryRetryAt = "2026-05-20T12:05:00.000Z";
-    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
-      nextWakeAt: deliveryRetryAt,
-      nextWakeReason: HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
-      redactedStatusJson: {
-        conversationImportedSeq: "2",
-        systemImportedSeq: "0",
-      },
-    }));
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      { lane: "conversation", maxSeq: "3" },
-      { lane: "system", maxSeq: "0" },
-    ]);
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
-      decision: buildUsageLimitExceededGateDecision(),
-      status: "denied",
-    });
-
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(facts.blocked).toEqual({
-      reason: "ai_usage_denied",
-      retryAt: deliveryRetryAt,
-    });
-    expect(mocks.tryMarkHostedMailboxConversationAiUsageDenied)
-      .toHaveBeenCalledOnce();
-  });
-
-  it("admits a due assistant delivery retry ahead of fresh denied conversation work", async () => {
-    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
-      nextWakeAt: FIXED_NOW,
-      nextWakeReason: HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
-      redactedStatusJson: {
-        conversationImportedSeq: "2",
-        systemImportedSeq: "0",
-      },
-    }));
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      { lane: "conversation", maxSeq: "3" },
-      { lane: "system", maxSeq: "0" },
-    ]);
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
-      decision: buildUsageLimitExceededGateDecision(),
-      status: "denied",
-    });
-
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(facts.blocked).toBeNull();
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
+    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledTimes(usageReads);
+    expect(mocks.tryMarkHostedMailboxConversationAiUsageDenied).toHaveBeenCalledTimes(usageReads);
   });
 
   it.each(["allowed", "health_data_consent_withdrawn"] as const)(
@@ -1158,8 +1181,7 @@ describe("hosted orchestration reconciliation facts", () => {
       ]);
       mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status });
 
-      const response = await reconciliationRoute.GET(requestForFacts(), routeContext());
-      const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+      const { response, facts } = await readReconciliationFacts();
 
       expect(response.status).toBe(200);
       expect(facts.blocked?.reason ?? null).toBe(
@@ -1331,11 +1353,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "in_flight",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toEqual({
       reason: "ai_usage_denied",
@@ -1381,11 +1399,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "sent",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toEqual({
       reason: "ai_usage_denied",
@@ -1425,11 +1439,7 @@ describe("hosted orchestration reconciliation facts", () => {
       buildPendingConversationItem({ laneSeq: "2" }),
     );
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toEqual({
       reason: "ai_usage_denied",
@@ -1472,11 +1482,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "denied",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toBeNull();
     expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
@@ -1521,11 +1527,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "sent",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toEqual({
       reason: "ai_usage_denied",
@@ -1575,11 +1577,7 @@ describe("hosted orchestration reconciliation facts", () => {
       nextWakeReason: "assistant_due",
     }));
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toBeNull();
     expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
@@ -1598,11 +1596,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "denied",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.blocked?.reason).toBe("ai_usage_denied");
@@ -1635,11 +1629,7 @@ describe("hosted orchestration reconciliation facts", () => {
       participantMemberId: "member_active_participant",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { response, facts } = await readReconciliationFacts();
 
     expect(response.status).toBe(200);
     expect(facts.blocked).toBeNull();
@@ -1673,14 +1663,12 @@ describe("hosted orchestration reconciliation facts", () => {
           : { decision: buildUsageLimitExceededGateDecision(), status: "denied" },
       );
 
-      const response = await reconciliationRoute.GET(requestForFacts(), routeContext());
-      const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+      const { response, facts } = await readReconciliationFacts();
       expect(response.status).toBe(200);
       expect(facts.blocked?.reason ?? null).toBe(
         usageStatus === "allowed" ? null : "ai_usage_denied",
       );
       expect(mocks.hasHostedMemberEstablishedLinqHomeRoute).not.toHaveBeenCalled();
-      expect(mocks.hasHostedMemberEstablishedLinqThreadRoute).not.toHaveBeenCalled();
       expect(mocks.hasHostedLinqInboundWithinDays).not.toHaveBeenCalled();
       expect(mocks.hasHostedMailboxAutomationEngagementSince).not.toHaveBeenCalled();
       expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
@@ -1715,11 +1703,7 @@ describe("hosted orchestration reconciliation facts", () => {
       status: "denied",
     });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked?.reason).toBe("ai_usage_denied");
     expect(facts.mailboxLag).toContainEqual({
@@ -1760,37 +1744,16 @@ describe("hosted orchestration reconciliation facts", () => {
     mocks.hasHostedLinqInboundWithinDays.mockResolvedValue(false);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts.blocked).toBeNull();
     expect(mocks.hasHostedMemberEstablishedLinqHomeRoute).not.toHaveBeenCalled();
-    expect(mocks.hasHostedMemberEstablishedLinqThreadRoute).not.toHaveBeenCalled();
     expect(mocks.hasHostedLinqInboundWithinDays).not.toHaveBeenCalled();
     expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
       mode: "read_first",
       now: new Date(FIXED_NOW),
       userId: MEMBER_ID,
     });
-  });
-
-  it("admits due model-capable workspace wakes for active access", async () => {
-    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
-      nextWakeAt: "2026-05-20T11:59:59.000Z",
-      nextWakeReason: "assistant_due",
-    }));
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
-
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
-
-    expect(facts.blocked).toBeNull();
   });
 
   it("blocks inactive members while preserving workspace facts", async () => {
@@ -1801,11 +1764,7 @@ describe("hosted orchestration reconciliation facts", () => {
       billingStatus: "not_started",
     }));
 
-    const response = await reconciliationRoute.GET(
-      requestForFacts(),
-      routeContext(),
-    );
-    const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+    const { facts } = await readReconciliationFacts();
 
     expect(facts).toEqual({
       blocked: {
@@ -1826,6 +1785,12 @@ describe("hosted orchestration reconciliation facts", () => {
     expect(mocks.hostedMemberFindUnique).toHaveBeenCalledTimes(1);
   });
 });
+
+async function readReconciliationFacts(search = "") {
+  const response = await reconciliationRoute.GET(requestForFacts(search), routeContext());
+  const facts = parseHostedRuntimeReconciliationFacts(await response.json());
+  return { response, facts };
+}
 
 function requestForFacts(search = ""): Request {
   return new Request(

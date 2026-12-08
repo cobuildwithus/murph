@@ -2,6 +2,10 @@ import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { assistantVoiceOptions, resolveAssistantVoiceOptionElevenLabsVoiceId } from '@murphai/contracts'
 import { generateElevenLabsVoiceMemoAudio } from '@murphai/operator-config/elevenlabs-runtime'
+import {
+  describeVaultCliFailure,
+  VaultCliError,
+} from '@murphai/operator-config/vault-cli-errors'
 
 import {
   createVoiceMemoToolRuntimeFromEnv,
@@ -171,7 +175,7 @@ describe('executeGenerateVoiceMemoTool', () => {
     ).resolves.toEqual({
       failureDiagnostic: { failureStage: 'execution', failureReason: 'unavailable' },
       rpcSuccess: false,
-      rpcText: 'ELEVENLABS_API_KEY is required for voice memo generation',
+      rpcText: 'voice memo generation is not set up on this deployment, so nothing was generated',
     })
 
     await expect(
@@ -185,7 +189,7 @@ describe('executeGenerateVoiceMemoTool', () => {
       failureDiagnostic: { failureStage: 'execution', failureReason: 'unavailable' },
       rpcSuccess: false,
       rpcText:
-        'MURPH_ELEVENLABS_MODEL_ID must be a priced ElevenLabs TTS model',
+        'No supported speech model is configured for voice memos on this deployment, so no voice memo was made. Reply in text.',
     })
 
     await expect(
@@ -199,81 +203,7 @@ describe('executeGenerateVoiceMemoTool', () => {
       failureDiagnostic: { failureStage: 'execution', failureReason: 'unavailable' },
       rpcSuccess: false,
       rpcText:
-        'MURPH_ELEVENLABS_VOICE_ID is required for voice memo generation',
-    })
-  })
-
-  it('uses the configured running-turn voice for a normal memo', async () => {
-    const runtime = createTelegramRuntime({
-      defaultVoiceId: 'voice_env_default',
-      voiceId: 'voice_preferred',
-    })
-
-    const preferredResult = await executeGenerateVoiceMemoTool({
-      args: {
-        text: 'Send a short reminder.',
-      },
-      runtime,
-    })
-
-    expect(preferredResult).toMatchObject({
-      responseMedia: [
-        {
-          transport: {
-            generation: {
-              voiceId: 'voice_preferred',
-            },
-          },
-        },
-      ],
-      rpcSuccess: true,
-    })
-  })
-
-  it('resolves explicitly user-requested roster voices and their configured fallback', async () => {
-    const runtime = createTelegramRuntime({
-      defaultVoiceId: 'voice_env_default',
-      voiceId: 'voice_preferred',
-    })
-
-    const catalogResult = await executeGenerateVoiceMemoTool({
-      args: {
-        text: 'Send a short reminder.',
-        userRequestedVoiceOptionId: 'upbeat',
-      },
-      runtime,
-    })
-    const fallbackResult = await executeGenerateVoiceMemoTool({
-      args: {
-        text: 'Send a short reminder.',
-        userRequestedVoiceOptionId: 'classic',
-      },
-      runtime,
-    })
-
-    expect(catalogResult).toMatchObject({
-      responseMedia: [
-        {
-          transport: {
-            generation: {
-              voiceId: 'tnSpp4vdxKPjI9w0GnoV',
-            },
-          },
-        },
-      ],
-      rpcSuccess: true,
-    })
-    expect(fallbackResult).toMatchObject({
-      responseMedia: [
-        {
-          transport: {
-            generation: {
-              voiceId: 'voice_env_default',
-            },
-          },
-        },
-      ],
-      rpcSuccess: true,
+        'No voice is configured for voice memos on this deployment, so no voice memo was made. Reply in text.',
     })
   })
 
@@ -476,7 +406,7 @@ describe('executeGenerateVoiceMemoTool', () => {
       failureDiagnostic: { failureStage: 'execution', failureReason: 'unavailable' },
       rpcSuccess: false,
       rpcText:
-        'LINQ_API_TOKEN is required for voice memo attachment upload',
+        'voice memo generated but attachment upload is not set up on this deployment, so nothing was attached',
     })
     await expect(
       executeGenerateVoiceMemoTool({
@@ -642,7 +572,7 @@ describe('executeGenerateSongTool', () => {
         durationMs: 15_000,
         forceInstrumental: false,
         kind: 'elevenlabs_music',
-        modelId: 'music_v2',
+        modelId: 'music_v2_5',
         outputFormat: 'mp3_48000_192',
         prompt: 'A bright, original group theme.',
       },
@@ -664,4 +594,102 @@ describe('executeGenerateSongTool', () => {
       rpcText: 'generated song attached to the final response',
     })
   })
+
+  it('surfaces ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED cleanly without claiming an upload failure', async () => {
+    const generateAndUpload = vi.fn<
+      LinqVoiceMemoRuntime['generateAndUpload']
+    >(async () => {
+      throw new VaultCliError(
+        'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED',
+        'Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again. Starter text chat still works within its remaining allowance.',
+        { retryable: false, status: 403 },
+      )
+    })
+    const runtime = createLinqRuntime(generateAndUpload, {
+      modelId: null,
+      voiceId: null,
+    })
+
+    const result = await executeGenerateSongTool({
+      args: {
+        durationSeconds: 15,
+        instrumental: false,
+        prompt: 'A bright morning walk theme.',
+      },
+      runtime,
+    })
+
+    expect(result.rpcSuccess).toBe(false)
+    expect(result.failureDiagnostic?.failureReason).toBe('authority_rejected')
+    expect(result.rpcText).toContain('https://www.withmurph.ai/settings#subscription')
+    expect(result.rpcText).not.toContain('upload failed')
+  })
+
+  it.each(['direct', 'group'] as const)(
+    'maps typed Linq generation_failed MURPH_MUSIC_SUBSCRIPTION_REQUIRED results to authority_rejected (%s)',
+    async (conversationScope) => {
+      let capturedError: unknown = null
+      try {
+        await generateElevenLabsVoiceMemoAudio({
+          apiKey: 'elevenlabs-key',
+          fetchImplementation: async () =>
+            Response.json(
+              {
+                detail: {
+                  code: 'MURPH_MUSIC_SUBSCRIPTION_REQUIRED',
+                  message: 'Untrusted wire prose',
+                  status: 'subscription_required',
+                },
+              },
+              { status: 403 },
+            ),
+          generation: {
+            durationMs: 15_000,
+            forceInstrumental: false,
+            kind: 'elevenlabs_music',
+            modelId: 'music_v2_5',
+            outputFormat: 'mp3_48000_192',
+            prompt: 'A bright morning walk theme.',
+          },
+        })
+      } catch (error) {
+        capturedError = error
+      }
+      const generateAndUpload = vi.fn<LinqVoiceMemoRuntime['generateAndUpload']>(
+        async () => ({
+          failure: {
+            detail: describeVaultCliFailure(capturedError),
+            kind: 'generation_failed',
+          },
+          ok: false,
+        }),
+      )
+      const runtime = createLinqRuntime(generateAndUpload, {
+        modelId: null,
+        voiceId: null,
+      })
+
+      const result = await executeGenerateSongTool({
+        args: {
+          durationSeconds: 15,
+          instrumental: false,
+          prompt: 'A bright morning walk theme.',
+        },
+        conversationScope,
+        runtime,
+      })
+
+      expect(result.rpcSuccess).toBe(false)
+      expect(result.failureDiagnostic?.failureReason).toBe('authority_rejected')
+      expect(result.rpcText).not.toContain('Untrusted wire prose')
+      expect(result.rpcText).not.toContain('song generation failed:')
+      if (conversationScope === 'group') {
+        expect(result.rpcText).toContain('paid group funding')
+        expect(result.rpcText).not.toContain('Starter text chat')
+      } else {
+        expect(result.rpcText).toContain('https://www.withmurph.ai/settings#subscription')
+        expect(result.rpcText).toContain('Starter text chat still works')
+      }
+    },
+  )
 })

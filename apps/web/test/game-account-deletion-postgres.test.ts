@@ -1,4 +1,8 @@
+import { recapGenerationId } from '@/src/lib/game/recap-media';
+import { claimHostedRuntimeResourceCleanup } from '@/src/lib/hosted-execution/runtime-resource-cleanup';
 import { cleanupGameFixtures } from "./support/game-fixture-cleanup";
+import { registerRecapAssetsTx } from "@/src/lib/game/recap-retirement";
+import { recapReferencesCurrent } from "@/src/lib/game/recap-asset-access";
 import { randomUUID } from "node:crypto";
 
 import { afterAll, beforeEach, afterEach, describe, expect, it, vi } from "vitest";
@@ -10,19 +14,21 @@ import { setHostedSecureBoxStringTestCodecForTests } from "@/src/lib/hosted-cryp
 import { createHostedLinqDeliveryIdempotencyLookupKey } from "@/src/lib/hosted-onboarding/linq-observability-identifiers";
 import type { GameCommand, GameTermsInput } from "@/src/lib/game/contract";
 import { applyGameAccountDeletionTx, prepareGameAccountDeletion } from "@/src/lib/game/account-deletion";
-import { devSettleNow, devStartNow, readGame, readHome, runGameCommand } from "@/src/lib/game/service";
+import { devSettleNow, devStartNow, readGame, readHome, readGameInviteForMember, runGameCommand } from "@/src/lib/game/service";
 import { labelTarget, sealGameText, openGameTexts } from "@/src/lib/game/crypto";
 import { getPrisma } from "@/src/lib/prisma";
+import { upsertHostedMemberIdentity } from "@/src/lib/hosted-onboarding/hosted-member-identity-store";
+import { buildHostedMemberPhoneIdentityFields } from "@/src/lib/hosted-onboarding/member-identity-fields";
 
 vi.mock("@/src/lib/hosted-crypto/env", async () => {
   const { generateKeyPairSync } = await import("node:crypto");
   const { createHostedAuthorityVerifyKeyring } = await vi.importActual<typeof import("@murphai/runtime-state")>("@murphai/runtime-state");
   const { createHostedGcpKmsClientFromEnv } = await vi.importActual<typeof import("@/src/lib/hosted-crypto/gcp-kms")>("@/src/lib/hosted-crypto/gcp-kms");
   const authoritySignKeyVersionName = "projects/example/locations/global/keyRings/hosted/cryptoKeys/authority/cryptoKeyVersions/1";
-  const authorityKey = generateKeyPairSync("ec", { namedCurve: "prime256v1", privateKeyEncoding: { format: "jwk" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const authorityKey = generateKeyPairSync("ml-dsa-65", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
   const gcpKms = createHostedGcpKmsClientFromEnv({
     HOSTED_CRYPTO_ENV: "test", HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"), NODE_ENV: "test",
   });
   return {
@@ -111,19 +117,63 @@ async function deleteAccount(memberId: string) {
 }
 
 describe.skipIf(!runPostgresProof)("weekly game when a player deletes their account", () => {
+  it("keeps the departure notice when deletion voids the first shared game", async () => {
+    const { readFriendCohort } = await import("@/src/lib/game/progress/friend-cohort");
+    const owner = await member("Nora"), friend = await member("Leo");
+    await live(owner, friend);
+    expect((await readFriendCohort(owner)).people).toHaveLength(2);
+    await deleteAccount(friend);
+    const cohort = await readFriendCohort(owner);
+    expect(cohort.people.map(person => person.memberId)).toEqual([owner]);
+    expect(cohort.departureNotice).toContain("left Murph");
+  });
+
+  it.each(["owner", "subject"] as const)("revokes contact-photo recaps and retires their media when the %s deletes", async role => {
+    const owner = await member("Owner"), subject = await member("Subject"), db = getPrisma();
+    const gameId = await live(owner, subject);
+    await devSettleNow(gameId, owner);
+    const key = "synthetic-contact-photo";
+    const where = { ownerMemberId_subjectMemberId: { ownerMemberId: owner, subjectMemberId: subject } };
+    await db.gameContactLabel.update({ where, data: { photoKey: key } });
+    const assets = [{ references: [{ kind: "contact" as const, memberId: subject, key }] }];
+    expect(await recapReferencesCurrent(db, gameId, assets)).toBe(true);
+    const generationId = recapGenerationId(`synthetic-contact:${gameId}`);
+    await db.$transaction(tx => registerRecapAssetsTx(tx, { gameId, generationId, ownerMemberId: owner,
+      storageKeys: [`recap/${generationId}/${"a".repeat(64)}.jpg`], acceptedAt: new Date(), recoveryUntil: new Date(Date.now() + 600_000) }));
+    await deleteAccount(role === "owner" ? owner : subject);
+    expect(await recapReferencesCurrent(db, gameId, assets)).toBe(false);
+    expect(await db.gameContactLabel.findUnique({ where })).toBeNull();
+    const receipts = await db.gameRecapAsset.findMany({ where: { resourceId: { startsWith: `${gameId}|` } } });
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0].retiredAt).not.toBeNull();
+    await db.gameRecapAsset.deleteMany({ where: { resourceId: { startsWith: `${gameId}|` } } });
+  });
+
   it("uses the actor and type index for the paged note selector", async () => {
+    const owner = await member("Planner");
+    const [gameId] = await seedHistory(owner, 1);
+    const actors = [randomUUID(), randomUUID()];
     const rollback = new Error("Roll back the query plan proof");
     let plan: unknown;
     await expect(getPrisma().$transaction(async tx => {
-      await tx.$executeRaw`SET LOCAL enable_seqscan = off`;
-      plan = await tx.$queryRaw`EXPLAIN (FORMAT JSON)
+      await tx.game.update({ where: { id: gameId }, data: { maxPlayers: 10 } });
+      // Empty-table costs can favor the primary key even with seqscan disabled.
+      // A selective, analyzed fixture proves the real paged query uses its index.
+      await tx.gameEvent.createMany({ data: [
+        ...Array.from({ length: 2048 }, (_, i) => ({ gameId, actor: `synthetic-peer-${i % 128}`,
+          type: i % 2 === 0 ? "talk_requested" : "created", payload: {} })),
+        ...actors.map(actor => ({ gameId, actor, type: "talk_requested", payload: {} })),
+      ] });
+      await tx.$executeRaw`ANALYZE game_event, game`;
+      plan = await tx.$queryRaw`EXPLAIN (ANALYZE, FORMAT JSON)
         SELECT e.id, e.game_id, e.actor, e.command_key, e.payload FROM game_event e
-        WHERE e.actor IN (${randomUUID()}, ${randomUUID()}) AND e.type = 'talk_requested'
+        WHERE e.actor IN (${actors[0]}, ${actors[1]}) AND e.type = 'talk_requested'
           AND EXISTS (SELECT 1 FROM game g WHERE g.id = e.game_id AND g.max_players = 10)
         ORDER BY e.id ASC LIMIT 100`;
       throw rollback;
     })).rejects.toBe(rollback);
     expect(JSON.stringify(plan)).toContain('"Index Name":"game_event_actor_type_idx"');
+    expect(plan).toMatchObject([{ "QUERY PLAN": [{ Plan: { "Actual Rows": 2 } }] }]);
   });
   afterAll(async () => {
     await cleanupGameFixtures(getPrisma(), memberIds);
@@ -162,6 +212,11 @@ describe.skipIf(!runPostgresProof)("weekly game when a player deletes their acco
     await words(leo, gameId, "Leo day one");
     await words(ava, gameId, "Ava day one");
     await getPrisma().game.update({ where: { id: gameId }, data: { recapEncrypted: "synthetic-must-clear" } });
+    const recapEventId = `synthetic-recap:${gameId}`;
+    // A scene, the song and one part of the recap video: every stored kind leaves with the recap.
+    const storageKeys = ['jpg', 'mp3', 'mp4'].map((extension, index) => `recap/${recapGenerationId(recapEventId)}/${String(index + 1).repeat(64)}.${extension}`);
+    await getPrisma().$transaction(tx => registerRecapAssetsTx(tx, { gameId, generationId: recapGenerationId(recapEventId), ownerMemberId: leo,
+      storageKeys, acceptedAt: new Date(), recoveryUntil: new Date(Date.now() + 600_000) }));
     const [gone, stays] = leaver === "creator" ? [leo, ava] : [ava, leo];
     expect(await deleteAccount(gone)).toEqual({ calledOff: 2, deleted: 0, kept: 2 });
     expect(await readGame(secondGame, stays)).toMatchObject({ status: "void" });
@@ -169,6 +224,16 @@ describe.skipIf(!runPostgresProof)("weekly game when a player deletes their acco
     const view = (await readGame(gameId, stays))!;
     expect(view).toMatchObject({ status: "void", result: null, tickets: [], settlesAt: null });
     expect((await getPrisma().game.findUniqueOrThrow({ where: { id: gameId } })).recapEncrypted).toBeNull();
+    const receipts = await getPrisma().gameRecapAsset.findMany({ where: { resourceId: { startsWith: `${gameId}|` } } });
+    expect(receipts).toHaveLength(3);
+    for (const receipt of receipts) {
+      expect(receipt.retiredAt).not.toBeNull();
+      expect(receipt.userId).toBe(leo);
+      expect(storageKeys.some(key => receipt.objectKey.endsWith(`${key}.json.enc`))).toBe(true);
+    }
+    const claimed = await claimHostedRuntimeResourceCleanup({ prisma: getPrisma(), now: new Date() });
+    expect(claimed.orphans.filter(row => row.kind === 'game_recap' && row.resourceId.startsWith(`${gameId}|`))).toHaveLength(3);
+    await getPrisma().gameRecapAsset.deleteMany({ where: { userId: leo } });
     const left = view.players.find((player) => player.left);
     // The name the remaining player knew them by: Leo's own label for Ava, or Leo's own name.
     expect(left).toMatchObject({ memberId: null, firstName: leaver === "creator" ? "Leo" : "Bestie", seat: leaver === "creator" ? 0 : 1, avatarUrl: null });
@@ -186,11 +251,64 @@ describe.skipIf(!runPostgresProof)("weekly game when a player deletes their acco
 
   it("deletes a creator's open invite that nobody joined, and its link stops working", async () => {
     const leo = await member("Leo");
-    const { gameId, token } = await invite(leo);
+    const { gameId, token } = await invite(leo, { inviteeRecipient: { kind: "phone", value: "+14155550190" } });
+    expect(await getPrisma().gameInvitee.findFirst({ where: { gameId } })).toMatchObject({ recipientLookupKey: expect.any(String) });
     expect(await deleteAccount(leo)).toEqual({ calledOff: 0, deleted: 1, kept: 0 });
     expect(await getPrisma().game.findUnique({ where: { id: gameId } })).toBeNull();
+    expect(await getPrisma().gameInvitee.count({ where: { gameId } })).toBe(0);
     const ava = await member("Ava");
     expect(await run(ava, { termsVersion: 1, timeZone: "America/New_York", token, type: "join" })).toMatchObject({ ok: false, error: { code: "INVITE_NOT_FOUND" } });
+  });
+
+  it("forgets all rotation keys on contact-only pair invites without treating the contact as a player", async () => {
+    const ava = await member("Ava"), leo = await member("Leo");
+    const db = getPrisma();
+    const recipient = { kind: "phone" as const, value: "+14155550191" };
+    const verify = (memberId: string) => db.$transaction(tx => upsertHostedMemberIdentity({
+      ...buildHostedMemberPhoneIdentityFields(recipient.value), memberId, prisma: tx,
+      phoneNumberVerifiedAt: new Date(), signupPhoneNumber: null,
+    }));
+    const v1 = `v1:${Buffer.alloc(32, 7).toString("base64url")}`;
+    vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", v1);
+    vi.stubEnv("HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION", "v1");
+    try {
+      await verify(ava);
+      const first = await invite(leo, { inviteeFirstName: "Ava", inviteeRecipient: recipient });
+      // The key rotates: the prior version stays readable beside the new one.
+      vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", `${v1},v2:${Buffer.alloc(32, 8).toString("base64url")}`);
+      vi.stubEnv("HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION", "v2");
+      const second = await invite(leo, { inviteeFirstName: "Ava", inviteeRecipient: recipient });
+      const group = await invite(leo, { inviteeFirstName: "Ava", inviteeRecipient: recipient });
+      await db.game.update({ where: { id: group.gameId }, data: { maxPlayers: 10 } });
+      const unrelated = await invite(leo, { inviteeFirstName: "Sam", inviteeRecipient: { kind: "phone", value: "+14155550192" } });
+      const ids = [first, second, group, unrelated].map(game => game.gameId);
+      const before = await db.game.findMany({ where: { id: { in: ids } }, orderBy: { id: "asc" }, include: { invitees: true, players: true, events: true } });
+      expect(before.find(row => row.id === first.gameId)!.invitees[0].recipientLookupKey)
+        .not.toBe(before.find(row => row.id === second.gameId)!.invitees[0].recipientLookupKey);
+      expect(await readGameInviteForMember(ava)).not.toBeNull();
+      expect(await prepareGameAccountDeletion({ memberIds: [ava], prisma: db })).toMatchObject({ games: [], more: false });
+      expect(await deleteAccount(ava)).toEqual({ calledOff: 0, deleted: 0, kept: 0 });
+      const after = await db.game.findMany({ where: { id: { in: ids } }, orderBy: { id: "asc" }, include: { invitees: true, players: true, events: true } });
+      expect(after).toEqual(before.map(row => row.id === first.gameId || row.id === second.gameId
+        ? { ...row, invitees: row.invitees.map(seat => ({ ...seat, recipientLookupKey: null })) } : row));
+      const maya = await member("Maya");
+      await verify(maya);
+      expect(await readGameInviteForMember(maya)).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("revalidates contact ownership before clearing a contact-only key", async () => {
+    const ava = await member("Ava"), leo = await member("Leo");
+    const db = getPrisma();
+    const recipient = { kind: "phone" as const, value: "+14155550193" };
+    await db.$transaction(tx => upsertHostedMemberIdentity({ ...buildHostedMemberPhoneIdentityFields(recipient.value),
+      memberId: ava, prisma: tx, phoneNumberVerifiedAt: new Date(), signupPhoneNumber: null }));
+    const game = await invite(leo, { inviteeFirstName: "Ava", inviteeRecipient: recipient });
+    const before = await db.gameInvitee.findFirstOrThrow({ where: { gameId: game.gameId } });
+    const prepared = await prepareGameAccountDeletion({ memberIds: [ava], prisma: db });
+    await db.hostedMemberIdentity.update({ where: { memberId: ava }, data: { phoneNumberVerifiedAt: null } });
+    await db.$transaction(tx => applyGameAccountDeletionTx({ memberIds: [ava], now: new Date(), prepared, tx }));
+    expect(await db.gameInvitee.findFirst({ where: { gameId: game.gameId } })).toEqual(before);
   });
 
   it.each(["creator", "invitee"] as const)("calls off an open addressed rematch when the %s deletes", async (leaver) => {
@@ -210,6 +328,16 @@ describe.skipIf(!runPostgresProof)("weekly game when a player deletes their acco
     // The old link can't start anything.
     const third = await member("Kat");
     expect(await run(third, { termsVersion: 1, timeZone: "America/New_York", token: rematch.inviteToken ?? "missing", type: "join" })).toMatchObject({ ok: false });
+  });
+
+  it("keeps the earned pair result and ticket when deletion is the first read after the deadline", async () => {
+    const survivor = await member("Maya"), leaver = await member("Priya");
+    const gameId = await live(survivor, leaver);
+    await words(survivor, gameId, "Finished my circuit");
+    await getPrisma().game.update({ where: { id: gameId }, data: { devClockOffsetMs: 14n * 86_400_000n } });
+    expect(await deleteAccount(leaver)).toMatchObject({ calledOff: 0 });
+    expect(await readGame(gameId, survivor)).toMatchObject({ status: "settled", result: { outcome: "won" },
+      tickets: [{ youHold: true, left: true }] });
   });
 
   it.each(["winner deletes (creator)", "loser deletes (invitee)"] as const)("keeps a finished game and its tickets as history when the %s", async (label) => {

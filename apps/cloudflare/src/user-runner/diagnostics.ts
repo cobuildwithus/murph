@@ -12,6 +12,7 @@ import {
   isHostedRuntimeFailurePhaseCode,
   type HostedRuntimeFailurePhaseCode,
   type HostedRuntimeLogRequest,
+  type HostedRuntimeOrchestrationLatencyDiagnostics,
   type HostedRuntimeRedactedJson,
 } from "@murphai/hosted-execution/runtime-control";
 
@@ -24,6 +25,8 @@ export interface RuntimeProcessingDiagnostics {
     | "active_wake" | "liveness" | "fresh_start";
   details: HostedRuntimeRedactedJson;
   wakeDetails?: HostedRuntimeRedactedJson;
+  /** Step timings and target path the direct response reports to Web. */
+  orchestration?: HostedRuntimeOrchestrationLatencyDiagnostics;
 }
 
 export function observeRuntimeProcessingFence(
@@ -172,13 +175,17 @@ export function buildRuntimeProcessingSummaryEntry(
   enteredAtEpochMs: number,
 ): HostedRuntimeLogRequest["entries"][number] {
   const retryAtEpochMs = result?.kind === "retry_later" ? Date.parse(result.retryAt) : NaN;
+  const retryReason = diagnostics.details.runtimeProcessingRetryReason;
+  const expectedDeferral = result?.kind === "retry_later"
+    && (retryReason === "starting_fence_preserved" || retryReason === "processing_mode_conflict")
+    && !diagnostics.details.runtimeProcessingLastObservedFailedOperation;
   return {
     at: new Date().toISOString(),
     ...(diagnostics.attemptId ? { attemptId: diagnostics.attemptId } : {}),
     ...(diagnostics.leaseGeneration ? { leaseGeneration: diagnostics.leaseGeneration } : {}),
     component: "runner" as const,
     eventCode: "runner.processing_finished" as const,
-    level: result?.kind === "runtime_processing_accepted" ? "info" as const : "warn" as const,
+    level: result?.kind === "runtime_processing_accepted" || expectedDeferral ? "info" as const : "warn" as const,
     phase: "invoke" as const,
     redactedJson: {
       ...diagnostics.details,

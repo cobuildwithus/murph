@@ -45,7 +45,6 @@ export type Deferred<T> = {
 }
 
 type LocalServiceMockName =
-  | 'applyAssistantSessionCodexResumeStateAction'
   | 'appendAssistantTranscriptEntries'
   | 'appendAssistantTranscriptEntriesWithRefs'
   | 'appendAssistantTurnReceiptEvent'
@@ -54,6 +53,7 @@ type LocalServiceMockName =
   | 'deliverAssistantPrecedingReplies'
   | 'deliverAssistantProgressUpdate'
   | 'deliverAssistantReaction'
+  | 'dropAssistantSessionStaleCodexThread'
   | 'dispatchAssistantReply'
   | 'executeCodexTurnWithRecovery'
   | 'finalizeAssistantTurnArtifacts'
@@ -254,7 +254,7 @@ export async function loadLocalServiceModule(input?: {
           rawEvents?: unknown[]
           productFeedbackCandidate?: HostedRuntimeProductFeedbackRecord | null
           route?: {
-            routeId?: string
+            routeFingerprint?: string
           }
           response: string
           responseContextReferences?: readonly {
@@ -320,7 +320,7 @@ export async function loadLocalServiceModule(input?: {
         response: 'assistant response',
         responseDeliveryContextOrdinal: 0,
         route: {
-          routeId: 'route-default',
+          routeFingerprint: 'route-default',
         },
         session,
         transcriptResponse: 'assistant response',
@@ -464,44 +464,18 @@ export async function loadLocalServiceModule(input?: {
         >[0],
       ) => finalizeInput.session,
     ),
-    applyAssistantSessionCodexResumeStateAction: vi.fn(
+    dropAssistantSessionStaleCodexThread: vi.fn(
       async (
-        actionInput: Parameters<
-          typeof import('../src/assistant/turn-finalizer.js').applyAssistantSessionCodexResumeStateAction
+        dropInput: Parameters<
+          typeof import('../src/assistant/turn-finalizer.js').dropAssistantSessionStaleCodexThread
         >[0],
-      ) => {
-        if (actionInput.action === 'preserve-existing') {
-          return actionInput.session
-        }
-        if (actionInput.action === 'clear') {
-          return await mocks.clearAssistantSessionCodexResumeState({
-            session: actionInput.session,
-            vault: actionInput.vault,
-          })
-        }
-        if (!actionInput.codexThreadId || !actionInput.routeFingerprint) {
-          return actionInput.session
-        }
-        const resumeState = {
-          ...(actionInput.assistantContractFingerprint
-            ? {
-                assistantContractFingerprint:
-                  actionInput.assistantContractFingerprint,
-              }
-            : {}),
-          ...(actionInput.codexRolloutRelativePath
-            ? { rolloutRelativePath: actionInput.codexRolloutRelativePath }
-            : {}),
-          routeFingerprint: actionInput.routeFingerprint,
-          threadId: actionInput.codexThreadId,
-        }
-        return await mocks.saveAssistantSession(actionInput.vault, {
-          ...actionInput.session,
-          codexResume: resumeState,
-          resumeState,
-          updatedAt: new Date().toISOString(),
-        })
-      },
+      ) =>
+        (dropInput.error as { code?: unknown } | null)?.code === 'ASSISTANT_CODEX_RESUME_STALE'
+          ? await mocks.clearAssistantSessionCodexResumeState({
+              session: dropInput.session,
+              vault: dropInput.vault,
+            })
+          : dropInput.session,
     ),
     clearAssistantSessionCodexResumeState: vi.fn(
       async (
@@ -865,8 +839,8 @@ export async function loadLocalServiceModule(input?: {
     supportsAssistantCurrentAudienceMessageReaction: vi.fn(() => false),
   }))
   vi.doMock('../src/assistant/turn-finalizer.js', () => ({
-    applyAssistantSessionCodexResumeStateAction:
-      mocks.applyAssistantSessionCodexResumeStateAction,
+    dropAssistantSessionStaleCodexThread:
+      mocks.dropAssistantSessionStaleCodexThread,
     clearAssistantSessionCodexResumeState:
       mocks.clearAssistantSessionCodexResumeState,
     persistAssistantNoReplyTranscriptMarkers:
@@ -885,6 +859,7 @@ export async function loadLocalServiceModule(input?: {
       codexRolloutRelativePath?: string | null
       codexThreadId: string | null
       routeFingerprint: string
+      transcriptSeenThrough?: import('@murphai/operator-config/assistant/codex-resume-state').TranscriptSeenThrough
     }) => input.codexThreadId && input.routeFingerprint
       ? {
           ...(input.assistantContractFingerprint
@@ -895,6 +870,7 @@ export async function loadLocalServiceModule(input?: {
             : {}),
           routeFingerprint: input.routeFingerprint,
           threadId: input.codexThreadId,
+          ...(input.transcriptSeenThrough !== undefined ? { transcriptSeenThrough: input.transcriptSeenThrough } : {}),
         }
       : null,
   }))
@@ -1100,7 +1076,7 @@ export function createAssistantSession(input?: {
       codexHome: null,
       continuityFingerprint: 'fingerprint-codex',
       executionDriver: 'codex-app-server',
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       modelProvider: 'hosted-openai',
       oss: false,
       profile: null,
@@ -1128,7 +1104,7 @@ export function createCodexTarget(
     approvalPolicy: 'never',
     codexCommand: null,
     codexHome: null,
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider: 'hosted-openai',
     oss: false,
     profile: null,

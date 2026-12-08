@@ -13,11 +13,13 @@ import {
 } from "../src/parsers.ts";
 
 describe("hosted runtime log contracts", () => {
-  it("accepts only fixed thread rotation labels and numeric automation preparation timings", () => {
-    for (const reason of [null, "binding_absent", "route_mismatch", "contract_mismatch", "profile_isolated", "native_resume_disabled"]) {
+  it("keeps known thread rotation labels, drops unknown ones, and accepts numeric automation preparation timings", () => {
+    for (const reason of [null, "binding_absent", "route_mismatch", "contract_mismatch", "profile_isolated", "native_resume_disabled", "transcript_bookmark_missing"]) {
       expect(parseHostedRuntimeRedactedJson({ threadRotationReason: reason }, "log")).toEqual({ threadRotationReason: reason });
     }
-    for (const value of ["private-unrecognized-reason", 7, {}, true]) {
+    // A newer runner's label must not reject the batch, and its text is not kept.
+    expect(parseHostedRuntimeRedactedJson({ threadRotationReason: "private-unrecognized-reason" }, "log")).toEqual({ threadRotationReason: null });
+    for (const value of [7, {}, true]) {
       expect(() => parseHostedRuntimeRedactedJson({ threadRotationReason: value }, "log")).toThrow();
     }
     for (const key of ["automationGroupAndOperationScopeMs", "automationTerminalEvidenceMs", "automationSessionPreflightMs", "automationCrossSessionContextMs", "automationPromptPreparationMs"]) {
@@ -65,6 +67,29 @@ describe("hosted runtime log contracts", () => {
         "u",
       ),
     );
+  });
+
+  it("keeps a log batch whose provider plan carries a rotation reason this reader does not know", () => {
+    const plan = {
+      at: "2026-04-26T00:00:03.000Z",
+      component: "runner",
+      eventCode: "runner.processing_finished",
+      level: "info",
+      phase: "invoke",
+      redactedJson: { threadRotationReason: "reason_from_newer_runner" },
+    };
+    const ordinary = {
+      at: "2026-04-26T00:00:03.100Z",
+      component: "device-sync",
+      eventCode: "device-sync.legacy_platform_env_present",
+      level: "info",
+      phase: "invoke",
+      redactedJson: { junctionPlatformEnvPresent: true, legacyPlatformEnvKeyCount: 4 },
+    };
+
+    expect(parseHostedRuntimeLogRequest({ entries: [plan, ordinary] })).toEqual({
+      entries: [{ ...plan, redactedJson: { threadRotationReason: null } }, ordinary],
+    });
   });
 
   it("accepts retired device-sync environment logs from warm runners", () => {
@@ -190,7 +215,7 @@ describe("hosted runtime log contracts", () => {
         jsonType: "object",
         jsonValid: true,
         methodKind: "POST",
-        modelKind: "gpt-6.1-sol",
+        modelKind: "gpt-6.2-sol",
         previousResponseFingerprint: `hmac-sha256:${"c".repeat(64)}`,
         previousResponseFingerprintPresent: true,
         previousResponsePresent: true,
@@ -717,6 +742,20 @@ describe("hosted runtime log contracts", () => {
         Array.from({ length: 97 }, (_, index) => [`count${index}`, index]),
       ),
     })).toThrow(/at most 96 fields/u);
+    expect(Object.keys(parseHostedRuntimeLogEntry({
+      ...entry,
+      eventCode: "device-sync.pass_finished",
+      redactedJson: Object.fromEntries(
+        Array.from({ length: 128 }, (_, index) => [`count${index}`, index]),
+      ),
+    }).redactedJson ?? {})).toHaveLength(128);
+    expect(() => parseHostedRuntimeLogEntry({
+      ...entry,
+      eventCode: "device-sync.pass_finished",
+      redactedJson: Object.fromEntries(
+        Array.from({ length: 129 }, (_, index) => [`count${index}`, index]),
+      ),
+    })).toThrow(/at most 128 fields/u);
     expect(() => parseHostedRuntimeLogEntry({
       ...entry,
       redactedJson: {
@@ -738,9 +777,15 @@ describe("hosted runtime log contracts", () => {
     expect(parseHostedRuntimeLogEntry({
       ...entry,
       redactedJson: {
+        codexActionSlowDurationMs: [123, 60],
+        codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+        codexActionSlowOutputBytes: [64, 32],
+        codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
         codexActionToolSummaries: [
           {
             callCount: 1,
+            durationMsMax: 123,
+            durationMsTotal: 123,
             kind: "dynamic.tool.call",
             namespacePresent: true,
             outputBytesMax: 64,
@@ -749,16 +794,25 @@ describe("hosted runtime log contracts", () => {
           },
           {
             callCount: 1,
+            durationMsMax: 60,
+            durationMsTotal: 60,
             kind: "command.execution",
             outputBytesMax: 32,
             outputBytesTotal: 32,
+            tool: "vault-cli.wearables.day",
           },
         ],
       },
     }).redactedJson).toEqual({
+      codexActionSlowDurationMs: [123, 60],
+      codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+      codexActionSlowOutputBytes: [64, 32],
+      codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
       codexActionToolSummaries: [
         {
           callCount: 1,
+          durationMsMax: 123,
+          durationMsTotal: 123,
           kind: "dynamic.tool.call",
           namespacePresent: true,
           outputBytesMax: 64,
@@ -767,9 +821,12 @@ describe("hosted runtime log contracts", () => {
         },
         {
           callCount: 1,
+          durationMsMax: 60,
+          durationMsTotal: 60,
           kind: "command.execution",
           outputBytesMax: 32,
           outputBytesTotal: 32,
+          tool: "vault-cli.wearables.day",
         },
       ],
     });

@@ -40,4 +40,5 @@ apps/cloudflare/.deploy/*
 !apps/cloudflare/.deploy/runner-bundle/**
 *.zip
 *.patch
-!patches/codex-public-live.patch
+!patches/codex-websocket-ack.patch
+!patches/codex-prompt-cache-retention.patch

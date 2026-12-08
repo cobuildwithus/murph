@@ -1,4 +1,5 @@
-import { Buffer } from "node:buffer";
+import { parseInput, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
+import { committedHostedMailboxWake } from "@/src/lib/hosted-mailbox/projection";
 
 import {
   buildHostedExecutionEmailConversationMessageWake,
@@ -9,24 +10,28 @@ import {
   requireHostedCloudflareCallbackRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import {
-  appendHostedMailboxEnvelopeTx,
+  appendHostedMailboxEnvelopeWithPreparedCryptoTx,
+  runWithPreparedHostedMailboxItemAppendCrypto,
 } from "@/src/lib/hosted-mailbox/store";
 import {
   signalHostedMailboxAppendRuntime,
 } from "@/src/lib/hosted-orchestration/signal-runtime";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
-import { readOptionalJsonObject, readRawBodyBuffer } from "@/src/lib/http";
+import { parseRequestJson, readRawBodyBuffer, requireJsonObject } from "@/src/lib/http";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
+import { lockHostedMemberRow } from "@/src/lib/hosted-onboarding/shared";
+import { interactionMemberId } from "@/src/lib/hosted-execution/runtime-dormancy";
 import { getPrisma } from "@/src/lib/prisma";
 
 const HOSTED_EMAIL_INGRESS_CALLBACK_MAX_BODY_BYTES = 64 * 1024;
 
 export const POST = withJsonError(async (request: Request) => {
-  const boundedRequest = await readBoundedHostedEmailIngressRequest(request);
-  const userId = await requireHostedCloudflareCallbackRequest(boundedRequest, {
+  const payloadText = await readBoundedHostedEmailIngressText(request);
+  const userId = await requireHostedCloudflareCallbackRequest(request, {
+    payloadText,
     maxBodyBytes: HOSTED_EMAIL_INGRESS_CALLBACK_MAX_BODY_BYTES,
   });
-  const body = parseHostedEmailIngressWakeAppendRequest(await readOptionalJsonObject(boundedRequest));
+  const body = parseInput(requireJsonObject(payloadText.trim() ? parseRequestJson(payloadText) : {}), parseHostedEmailIngressWakeAppendRequest);
   const envelope = buildHostedExecutionEmailConversationMessageWake({
     ...(body.assistantStyleSettingsAuthorized === undefined
       ? {}
@@ -51,31 +56,28 @@ export const POST = withJsonError(async (request: Request) => {
     userId,
   });
 
-  const response = await getPrisma().$transaction((tx) => {
-    return appendHostedMailboxEnvelopeTx({
-      envelope,
-      tx,
-    });
+  const prisma = getPrisma();
+  const response = await runWithPreparedHostedMailboxItemAppendCrypto({
+    prisma,
+    signal: request.signal,
+    userId,
+    append: (prepared) => prisma.$transaction(async (tx) => {
+      if (interactionMemberId(envelope)) await lockHostedMemberRow(tx, userId, { noKeyUpdate: true });
+      return appendHostedMailboxEnvelopeWithPreparedCryptoTx({ envelope, prepared, tx });
+    }),
   });
-  const mailboxItemId = response.item.id;
-
-  await signalHostedMailboxAppendRuntime({
-    expectedUserId: userId,
-    mailboxItemId,
-  });
+  await signalHostedMailboxAppendRuntime(committedHostedMailboxWake(response.item, userId));
 
   return jsonOk(response);
 });
 
-async function readBoundedHostedEmailIngressRequest(request: Request): Promise<Request> {
-  let body: Buffer;
-
+async function readBoundedHostedEmailIngressText(request: Request): Promise<string> {
   try {
-    body = await readRawBodyBuffer(request, {
+    return (await readRawBodyBuffer(request, {
       limitBytes: HOSTED_EMAIL_INGRESS_CALLBACK_MAX_BODY_BYTES,
-    });
+    })).toString("utf8");
   } catch (error) {
-    if (error instanceof RangeError) {
+    if (error instanceof RequestBodyTooLargeError) {
       throw hostedOnboardingError({
         code: "HOSTED_EMAIL_INGRESS_CALLBACK_BODY_TOO_LARGE",
         message: "Hosted email ingress callback body is too large.",
@@ -85,10 +87,4 @@ async function readBoundedHostedEmailIngressRequest(request: Request): Promise<R
 
     throw error;
   }
-
-  return new Request(request.url, {
-    body: body.toString("utf8"),
-    headers: request.headers,
-    method: request.method,
-  });
 }

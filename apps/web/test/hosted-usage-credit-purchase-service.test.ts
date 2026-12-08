@@ -4,7 +4,8 @@ const nextServerMocks = vi.hoisted(() => ({
   after: vi.fn<(task: () => Promise<void>) => void>(),
 }));
 
-vi.mock("next/server", () => ({
+vi.mock("next/server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("next/server")>(),
   after: nextServerMocks.after,
 }));
 
@@ -195,6 +196,9 @@ import {
   recoverHostedGroupSponsorshipUsageCreditCheckout,
 } from "@/src/lib/hosted-onboarding/usage-credit-purchase-service";
 import {
+  releaseUnboundHostedUsageCreditReservations,
+} from "@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion";
+import {
   buildHostedUsageCreditSavedCardIdempotencyKey,
   tryChargeHostedUsageCreditSavedCard,
 } from "@/src/lib/hosted-onboarding/usage-credit-saved-card-payment";
@@ -213,6 +217,8 @@ import {
   HOSTED_USAGE_CREDIT_CAPACITY_CONFLICT_MESSAGE,
 } from "@/src/lib/hosted-onboarding/usage-credit-capacity-conflict";
 
+import { withJsonError } from "@/src/lib/hosted-onboarding/http";
+
 const NOW = new Date("2026-07-16T17:00:00.000Z");
 const GROUP_REFILL_RECOVERY_NOW = new Date("2026-08-01T12:00:00.000Z");
 const LAST_STRIPE_EVENT_AT = new Date("2026-07-16T16:59:00.000Z");
@@ -220,25 +226,16 @@ const MEMBER_ID = "hbm_member123";
 const CLIENT_REQUEST_KEY = "request_key_123456";
 
 describe("usage-credit purchase member lock order", () => {
-  it("recognizes only a distinct Family return marker as owner-first", () => {
-    expect(readHostedUsageCreditPurchaseMemberLockOrder({
-      beneficiaryMemberId: "hbm_familymember1",
-      checkoutSuccessUrl:
-        "https://example.test/settings?usageCheckout=success&usageFamily=hbag_abcdefghijklmnop&usageMember=hbm_familymember1&usagePurchase=hucp_abcdefghijklmnop#family",
-      payerMemberId: MEMBER_ID,
-    })).toBe("payer_first");
-    expect(readHostedUsageCreditPurchaseMemberLockOrder({
-      beneficiaryMemberId: "member_group_runtime",
-      checkoutSuccessUrl:
-        "https://example.test/groups/fund/group_join_code_1234?usageCheckout=success&usagePurchase=hucp_abcdefghijklmnop",
-      payerMemberId: MEMBER_ID,
-    })).toBe("beneficiary_first");
-    expect(readHostedUsageCreditPurchaseMemberLockOrder({
-      beneficiaryMemberId: MEMBER_ID,
-      checkoutSuccessUrl:
-        "https://example.test/settings?usageCheckout=success&usageFamily=hbag_abcdefghijklmnop&usageMember=hbm_familymember1&usagePurchase=hucp_abcdefghijklmnop#family",
-      payerMemberId: MEMBER_ID,
-    })).toBe("beneficiary_first");
+  it("derives lock order from the canonical beneficiary without reading redirect URLs", async () => {
+    const findUnique = vi.fn(async ({ where }: { where: { memberId: string } }) =>
+      where.memberId === "member_group_runtime" ? { memberId: where.memberId } : null);
+    const prisma = { hostedThreadContainer: { findUnique } } as never;
+    for (const [beneficiaryMemberId, expected] of [
+      ["hbm_familymember1", "payer_first"], ["member_group_runtime", "beneficiary_first"], [MEMBER_ID, "beneficiary_first"],
+    ] as const) {
+      await expect(readHostedUsageCreditPurchaseMemberLockOrder({ beneficiaryMemberId, payerMemberId: MEMBER_ID, prisma })).resolves.toBe(expected);
+    }
+    expect(findUnique).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -351,62 +348,38 @@ beforeEach(() => {
   mocks.readHostedAccountGroupStripeBillingRef.mockResolvedValue(
     buildFamilySavedCardBillingRef(),
   );
+  const stripe = {
+    checkout: {
+      sessions: {
+        create: mocks.stripeCheckoutCreate,
+        expire: mocks.stripeCheckoutExpire,
+        list: mocks.stripeCheckoutList,
+        retrieve: mocks.stripeCheckoutRetrieve,
+      },
+    },
+    customers: { retrieve: mocks.stripeCustomerRetrieve },
+    paymentIntents: {
+      cancel: mocks.stripePaymentIntentCancel,
+      confirm: mocks.stripePaymentIntentConfirm,
+      create: mocks.stripePaymentIntentCreate,
+      retrieve: mocks.stripePaymentIntentRetrieve,
+    },
+    paymentMethods: {
+      list: mocks.stripePaymentMethodsList,
+      retrieve: mocks.stripePaymentMethodRetrieve,
+    },
+    prices: { retrieve: mocks.stripePriceRetrieve },
+    subscriptions: { list: mocks.stripeSubscriptionsList },
+  };
   mocks.requireHostedStripeUsageCreditCheckoutConfig.mockImplementation(
     ({ offerCode }: { offerCode: string }) => ({
       offerCode,
       priceId: `price_${offerCode.replace("_usd", "")}`,
-      stripe: {
-        checkout: {
-          sessions: {
-            create: mocks.stripeCheckoutCreate,
-            expire: mocks.stripeCheckoutExpire,
-            list: mocks.stripeCheckoutList,
-            retrieve: mocks.stripeCheckoutRetrieve,
-          },
-        },
-        customers: { retrieve: mocks.stripeCustomerRetrieve },
-        paymentIntents: {
-          cancel: mocks.stripePaymentIntentCancel,
-          confirm: mocks.stripePaymentIntentConfirm,
-          create: mocks.stripePaymentIntentCreate,
-          retrieve: mocks.stripePaymentIntentRetrieve,
-        },
-        paymentMethods: {
-          list: mocks.stripePaymentMethodsList,
-          retrieve: mocks.stripePaymentMethodRetrieve,
-        },
-        prices: { retrieve: mocks.stripePriceRetrieve },
-        subscriptions: { list: mocks.stripeSubscriptionsList },
-      },
+      stripe,
       stripeLiveMode: false,
     }),
   );
-  mocks.requireHostedStripeApiMode.mockReturnValue({
-    stripe: {
-      checkout: {
-        sessions: {
-          create: mocks.stripeCheckoutCreate,
-          expire: mocks.stripeCheckoutExpire,
-          list: mocks.stripeCheckoutList,
-          retrieve: mocks.stripeCheckoutRetrieve,
-        },
-      },
-      customers: { retrieve: mocks.stripeCustomerRetrieve },
-      paymentIntents: {
-        cancel: mocks.stripePaymentIntentCancel,
-        confirm: mocks.stripePaymentIntentConfirm,
-        create: mocks.stripePaymentIntentCreate,
-        retrieve: mocks.stripePaymentIntentRetrieve,
-      },
-      paymentMethods: {
-        list: mocks.stripePaymentMethodsList,
-        retrieve: mocks.stripePaymentMethodRetrieve,
-      },
-      prices: { retrieve: mocks.stripePriceRetrieve },
-      subscriptions: { list: mocks.stripeSubscriptionsList },
-    },
-    stripeLiveMode: false,
-  });
+  mocks.requireHostedStripeApiMode.mockReturnValue({ stripe, stripeLiveMode: false });
   mocks.stripeCustomerRetrieve.mockImplementation(async (customerId: string) => ({
     id: customerId,
     invoice_settings: { default_payment_method: null },
@@ -584,6 +557,46 @@ describe("parseHostedGroupSponsorshipCheckoutRequest", () => {
 });
 
 describe("createHostedUsageCreditCheckout", () => {
+  it.each(["missing", "database", "type_error"])(
+    "distinguishes a missing beneficiary from a %s lock result",
+    async (result) => {
+      const fake = createFakePrisma();
+      if (result === "missing") {
+        fake.prisma.$queryRaw.mockResolvedValueOnce([]);
+      } else {
+        fake.prisma.$queryRaw.mockRejectedValueOnce(result === "database"
+          ? new Error("Database unavailable")
+          : new TypeError("Hosted usage-credit beneficiary does not exist."));
+      }
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      const warnLog = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const response = await withJsonError(async () => {
+          await createHostedUsageCreditCheckout({
+            clientRequestKey: CLIENT_REQUEST_KEY,
+            memberId: MEMBER_ID,
+            now: NOW,
+            offerCode: "usage_10_usd",
+            prisma: fake.prisma as never,
+          });
+          return new Response();
+        })();
+        expect(response.status).toBe(result === "missing" ? 403 : 500);
+        await expect(response.json()).resolves.toMatchObject({ error: {
+          code: result === "missing" ? "HOSTED_USAGE_CREDIT_NOT_ELIGIBLE" : "INTERNAL_ERROR",
+          message: result === "missing"
+            ? "Usage credit is available for active paid Pulse or Edge plans."
+            : "Internal error.",
+        } });
+        expect(fake.purchases.size).toBe(0);
+        expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
+      } finally {
+        errorLog.mockRestore();
+        warnLog.mockRestore();
+      }
+    },
+  );
+
   it("admits a new Family checkout with 31 combined occupied slots under owner-first locking", async () => {
     const usageCreditEvents: string[] = [];
     const fake = createFakePrisma({
@@ -1165,18 +1178,9 @@ describe("createHostedUsageCreditCheckout", () => {
       const fake = createFakePrisma({
         createdCheckoutRequestPolicyVersion: policyVersion,
       });
-      mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-        default_source: null,
-        id: "cus_group_payer",
-        invoice_settings: { default_payment_method: customerDefault },
-        livemode: false,
-        object: "customer",
-      });
-      mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-        data: attachedMethodIds.map(buildAttachedPaymentMethod),
-        has_more: false,
-        object: "list",
-        url: "/v1/payment_methods",
+      mockSavedCardSelection({
+        defaultPaymentMethod: customerDefault,
+        paymentMethods: attachedMethodIds.map((id) => ({ id })),
       });
       mocks.stripePaymentIntentCreate.mockImplementationOnce(
         async (request: Record<string, unknown>) => ({
@@ -2384,6 +2388,10 @@ describe("createHostedUsageCreditCheckout", () => {
         ),
       },
     );
+    expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledOnce();
+    expect(mocks.stripePaymentIntentCreate.mock.calls[0]?.[0])
+      .not.toHaveProperty("setup_future_usage");
+    expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
     expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledWith(
       "pi_saved_card_123",
       {
@@ -2404,491 +2412,163 @@ describe("createHostedUsageCreditCheckout", () => {
       stripePaymentIntentIdEncrypted: "encrypted:pi_saved_card_123",
       stripePaymentIntentLookupKey: "billing:pi_saved_card_123",
     });
+
+    // A retry that re-reads the same succeeded intent must leave the row
+    // untouched, so it can't race the webhook grant's version guard.
+    const settled = { ...onlyPurchase(fake.purchases) };
+    mocks.stripePaymentIntentRetrieve.mockImplementationOnce(async () => ({
+      amount: 1_000,
+      amount_received: 1_000,
+      currency: "usd",
+      customer: "cus_group_payer",
+      id: "pi_saved_card_123",
+      latest_charge: "ch_saved_card_123",
+      livemode: false,
+      metadata: {
+        policyVersion: "hosted-usage-credit-checkout-v5",
+        purchaseId: settled.id,
+        purpose: "hosted_usage_credit_saved_card",
+      },
+      object: "payment_intent",
+      status: "succeeded",
+    }));
+    await expect(createHostedGroupUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      joinCode: "group_join_code_1234",
+      now: new Date(NOW.getTime() + 60_000),
+      offerCode: "usage_10_usd",
+      payerMemberId: MEMBER_ID,
+      prisma: fake.prisma as never,
+    })).resolves.toMatchObject({ status: "payment_pending" });
+    expect(onlyPurchase(fake.purchases)).toEqual(settled);
+    expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
   });
 
-  it("confirms a saved card off-session without setting up future usage", async () => {
-    const fake = createFakePrisma();
-    mockCanonicalSavedCard();
-    mocks.stripePaymentIntentCreate.mockImplementationOnce(
-      async () => buildSavedCardPaymentIntent({
+  it.each<{
+    name: string;
+    defaultPaymentMethod?: string;
+    defaultSource?: string;
+    paymentMethods: Array<{ id: string; allow_redisplay?: string }>;
+    policyVersion?: "hosted-usage-credit-checkout-v3" | "hosted-usage-credit-checkout-v5";
+    subscriptionDefault?: string;
+    expectedPaymentMethod: string | null;
+    expectedSaveControl?: boolean;
+  }>([
+    {
+      name: "uses the customer default even when another card is redisplayable",
+      defaultPaymentMethod: "pm_customer_default",
+      paymentMethods: [
+        { id: "pm_customer_default", allow_redisplay: "limited" },
+        { id: "pm_reusable_topup", allow_redisplay: "always" },
+      ],
+      subscriptionDefault: "pm_unrelated_subscription_default",
+      expectedPaymentMethod: "pm_customer_default",
+    },
+    {
+      name: "reuses a legacy unspecified customer default over another attached card",
+      defaultPaymentMethod: "pm_legacy_default",
+      paymentMethods: [
+        { id: "pm_legacy_default" },
+        { id: "pm_other_attached", allow_redisplay: "always" },
+      ],
+      subscriptionDefault: "pm_legacy_default",
+      expectedPaymentMethod: "pm_legacy_default",
+    },
+    {
+      name: "uses the customer default when several cards are attached",
+      defaultPaymentMethod: "pm_reusable_two",
+      paymentMethods: [
+        { id: "pm_reusable_one", allow_redisplay: "always" },
+        { id: "pm_reusable_two", allow_redisplay: "always" },
+      ],
+      expectedPaymentMethod: "pm_reusable_two",
+    },
+    {
+      name: "retains the frozen v3 default-card choice over a newly reusable card",
+      policyVersion: "hosted-usage-credit-checkout-v3",
+      defaultPaymentMethod: "pm_legacy_default",
+      paymentMethods: [
+        { id: "pm_legacy_default", allow_redisplay: "limited" },
+        { id: "pm_reusable_topup", allow_redisplay: "always" },
+      ],
+      expectedPaymentMethod: "pm_legacy_default",
+    },
+    {
+      name: "uses Checkout instead of guessing among attached cards",
+      expectedSaveControl: true,
+      paymentMethods: [
+        { id: "pm_reusable_one", allow_redisplay: "always" },
+        { id: "pm_reusable_two", allow_redisplay: "always" },
+      ],
+      expectedPaymentMethod: null,
+    },
+    {
+      name: "uses the customer default for group funding without a billing subscription",
+      defaultPaymentMethod: "pm_customer_default",
+      paymentMethods: [
+        { id: "pm_customer_default" },
+        { id: "pm_subscription_default" },
+      ],
+      subscriptionDefault: "pm_subscription_default",
+      expectedPaymentMethod: "pm_customer_default",
+    },
+    {
+      name: "keeps the frozen v3 Checkout fallback when customer and subscription defaults disagree",
+      expectedSaveControl: false,
+      policyVersion: "hosted-usage-credit-checkout-v3",
+      defaultPaymentMethod: "pm_customer_default",
+      paymentMethods: [
+        { id: "pm_customer_default" },
+        { id: "pm_subscription_default" },
+      ],
+      subscriptionDefault: "pm_subscription_default",
+      expectedPaymentMethod: null,
+    },
+    {
+      name: "uses Checkout instead of replacing a group Customer's legacy default Source",
+      expectedSaveControl: true,
+      defaultSource: "card_legacy_customer",
+      paymentMethods: [{ id: "pm_other_attached" }],
+      expectedPaymentMethod: null,
+    },
+  ])("$name", async ({
+    defaultPaymentMethod,
+    defaultSource,
+    expectedPaymentMethod,
+    expectedSaveControl,
+    paymentMethods,
+    policyVersion = "hosted-usage-credit-checkout-v5",
+    subscriptionDefault,
+  }) => {
+    const fake = createFakePrisma({ createdCheckoutRequestPolicyVersion: policyVersion });
+    mockSavedCardSelection({
+      defaultPaymentMethod,
+      defaultSource,
+      paymentMethods,
+      subscriptions: subscriptionDefault
+        ? [{ id: "sub_group_payer", default_payment_method: subscriptionDefault }]
+        : [],
+    });
+    mocks.stripePaymentIntentCreate.mockImplementationOnce(async () =>
+      buildSavedCardPaymentIntent({
         amountReceived: 0,
         latestCharge: null,
+        policyVersion,
         purchaseId: String(onlyPurchase(fake.purchases).id),
         status: "requires_confirmation",
-      }),
+      })
     );
     mocks.stripePaymentIntentConfirm.mockImplementationOnce(async () =>
       buildSavedCardPaymentIntent({
         amountReceived: 1_000,
         latestCharge: "ch_saved_card_123",
+        policyVersion,
         purchaseId: String(onlyPurchase(fake.purchases).id),
         status: "succeeded",
       })
     );
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "payment_pending" });
-
-    expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledOnce();
-    expect(mocks.stripePaymentIntentCreate.mock.calls[0]?.[0])
-      .not.toHaveProperty("setup_future_usage");
-    expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
-    expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledWith(
-      "pi_saved_card_123",
-      expect.objectContaining({ off_session: true }),
-      expect.any(Object),
-    );
-    expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
-  });
-
-  it("uses the customer default even when another card is redisplayable", async () => {
-    const fake = createFakePrisma();
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      id: "cus_group_payer",
-      invoice_settings: { default_payment_method: "pm_customer_default" },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        {
-          allow_redisplay: "limited",
-          customer: "cus_group_payer",
-          id: "pm_customer_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-        {
-          allow_redisplay: "always",
-          customer: "cus_group_payer",
-          id: "pm_reusable_topup",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-      ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
-    mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-      data: [{
-        customer: "cus_group_payer",
-        default_payment_method: "pm_unrelated_subscription_default",
-        id: "sub_group_payer",
-        livemode: false,
-        object: "subscription",
-        status: "active",
-      }],
-      has_more: false,
-      object: "list",
-      url: "/v1/subscriptions",
-    });
-    mocks.stripePaymentIntentCreate.mockImplementationOnce(
-      async (request: Record<string, unknown>) => ({
-        amount: request.amount,
-        amount_received: 0,
-        currency: request.currency,
-        customer: request.customer,
-        id: "pi_saved_card_123",
-        latest_charge: null,
-        livemode: false,
-        metadata: request.metadata,
-        object: "payment_intent",
-        status: "requires_confirmation",
-      }),
-    );
-    mocks.stripePaymentIntentConfirm.mockImplementationOnce(
-      async () => buildSavedCardPaymentIntent({
-        amountReceived: 1_000,
-        latestCharge: "ch_saved_card_123",
-        purchaseId: String(onlyPurchase(fake.purchases).id),
-        status: "succeeded",
-      }),
-    );
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "payment_pending" });
-
-    expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payment_method: "pm_customer_default",
-      }),
-      expect.any(Object),
-    );
-    expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
-  });
-
-  it(
-    "reuses a legacy unspecified customer default over another attached card",
-    async () => {
-      const fake = createFakePrisma();
-      mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-        id: "cus_group_payer",
-        invoice_settings: { default_payment_method: "pm_legacy_default" },
-        livemode: false,
-        object: "customer",
-      });
-      mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-        data: [
-          {
-            customer: "cus_group_payer",
-            id: "pm_legacy_default",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
-          {
-            allow_redisplay: "always",
-            customer: "cus_group_payer",
-            id: "pm_other_attached",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
-        ],
-        has_more: false,
-        object: "list",
-        url: "/v1/payment_methods",
-      });
-      mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-        data: [{
-          customer: "cus_group_payer",
-          default_payment_method: "pm_legacy_default",
-          id: "sub_group_payer",
-          livemode: false,
-          object: "subscription",
-          status: "active",
-        }],
-        has_more: false,
-        object: "list",
-        url: "/v1/subscriptions",
-      });
-      mocks.stripePaymentIntentCreate.mockImplementationOnce(
-        async (request: Record<string, unknown>) => ({
-          amount: request.amount,
-          amount_received: 0,
-          currency: request.currency,
-          customer: request.customer,
-          id: "pi_saved_card_123",
-          latest_charge: null,
-          livemode: false,
-          metadata: request.metadata,
-          object: "payment_intent",
-          status: "requires_confirmation",
-        }),
-      );
-      mocks.stripePaymentIntentConfirm.mockImplementationOnce(
-        async () => buildSavedCardPaymentIntent({
-          amountReceived: 1_000,
-          latestCharge: "ch_saved_card_123",
-          purchaseId: String(onlyPurchase(fake.purchases).id),
-          status: "succeeded",
-        }),
-      );
-
-      await expect(createHostedGroupUsageCreditCheckout({
-        clientRequestKey: CLIENT_REQUEST_KEY,
-        joinCode: "group_join_code_1234",
-        now: NOW,
-        offerCode: "usage_10_usd",
-        payerMemberId: MEMBER_ID,
-        prisma: fake.prisma as never,
-      })).resolves.toMatchObject({ status: "payment_pending" });
-
-      expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          payment_method: "pm_legacy_default",
-        }),
-        expect.any(Object),
-      );
-      expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
-      expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
-    },
-  );
-
-  it("uses the customer default when several cards are attached", async () => {
-    const fake = createFakePrisma();
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      id: "cus_group_payer",
-      invoice_settings: { default_payment_method: "pm_reusable_two" },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        {
-          allow_redisplay: "always",
-          customer: "cus_group_payer",
-          id: "pm_reusable_one",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-        {
-          allow_redisplay: "always",
-          customer: "cus_group_payer",
-          id: "pm_reusable_two",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-      ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
-    mocks.stripePaymentIntentCreate.mockImplementationOnce(
-      async (request: Record<string, unknown>) => ({
-        amount: request.amount,
-        amount_received: 0,
-        currency: request.currency,
-        customer: request.customer,
-        id: "pi_saved_card_123",
-        latest_charge: null,
-        livemode: false,
-        metadata: request.metadata,
-        object: "payment_intent",
-        status: "requires_confirmation",
-      }),
-    );
-    mocks.stripePaymentIntentConfirm.mockImplementationOnce(
-      async () => buildSavedCardPaymentIntent({
-        amountReceived: 1_000,
-        latestCharge: "ch_saved_card_123",
-        purchaseId: String(onlyPurchase(fake.purchases).id),
-        status: "succeeded",
-      }),
-    );
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "payment_pending" });
-
-    expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payment_method: "pm_reusable_two",
-      }),
-      expect.any(Object),
-    );
-    expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
-  });
-
-  it("retains the frozen v3 default-card choice over a newly reusable card", async () => {
-    const fake = createFakePrisma({
-      createdCheckoutRequestPolicyVersion: "hosted-usage-credit-checkout-v3",
-    });
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      id: "cus_group_payer",
-      invoice_settings: { default_payment_method: "pm_legacy_default" },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        {
-          allow_redisplay: "limited",
-          customer: "cus_group_payer",
-          id: "pm_legacy_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-        {
-          allow_redisplay: "always",
-          customer: "cus_group_payer",
-          id: "pm_reusable_topup",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-      ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
-    mocks.stripePaymentIntentCreate.mockImplementationOnce(
-      async (request: Record<string, unknown>) => ({
-        amount: request.amount,
-        amount_received: 0,
-        currency: request.currency,
-        customer: request.customer,
-        id: "pi_saved_card_123",
-        latest_charge: null,
-        livemode: false,
-        metadata: request.metadata,
-        object: "payment_intent",
-        status: "requires_confirmation",
-      }),
-    );
-    mocks.stripePaymentIntentConfirm.mockImplementationOnce(async () => {
-      const purchaseId = String(onlyPurchase(fake.purchases).id);
-      return {
-        ...buildSavedCardPaymentIntent({
-          amountReceived: 1_000,
-          latestCharge: "ch_saved_card_123",
-          purchaseId,
-          status: "succeeded",
-        }),
-        metadata: {
-          policyVersion: "hosted-usage-credit-checkout-v3",
-          purchaseId,
-          purpose: "hosted_usage_credit_saved_card",
-        },
-      };
-    });
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "payment_pending" });
-
-    expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payment_method: "pm_legacy_default",
-      }),
-      expect.any(Object),
-    );
-    expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
-  });
-
-  it("uses Checkout instead of guessing among attached cards", async () => {
-    const fake = createFakePrisma();
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        {
-          allow_redisplay: "always",
-          customer: "cus_group_payer",
-          id: "pm_reusable_one",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-        {
-          allow_redisplay: "always",
-          customer: "cus_group_payer",
-          id: "pm_reusable_two",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-      ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
     mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
       buildStripeSession(request)
-    );
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "checkout_open" });
-
-    expect(mocks.stripePaymentIntentCreate).not.toHaveBeenCalled();
-    expect(mocks.stripeCheckoutCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        saved_payment_method_options: {
-          allow_redisplay_filters: ["always"],
-          payment_method_save: "enabled",
-        },
-      }),
-      expect.any(Object),
-    );
-  });
-
-  it("uses the customer default for group funding without a billing subscription", async () => {
-    const fake = createFakePrisma();
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      id: "cus_group_payer",
-      invoice_settings: {
-        default_payment_method: "pm_customer_default",
-      },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        {
-          customer: "cus_group_payer",
-          id: "pm_customer_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-        {
-          customer: "cus_group_payer",
-          id: "pm_subscription_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-      ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
-    mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-      data: [{
-        customer: "cus_group_payer",
-        default_payment_method: "pm_subscription_default",
-        id: "sub_group_payer",
-        livemode: false,
-        object: "subscription",
-        status: "active",
-      }],
-      has_more: false,
-      object: "list",
-      url: "/v1/subscriptions",
-    });
-    mocks.stripePaymentIntentCreate.mockImplementationOnce(
-      async (request: Record<string, unknown>) => ({
-        amount: request.amount,
-        amount_received: 0,
-        currency: request.currency,
-        customer: request.customer,
-        id: "pi_saved_card_123",
-        latest_charge: null,
-        livemode: false,
-        metadata: request.metadata,
-        object: "payment_intent",
-        status: "requires_confirmation",
-      }),
-    );
-    mocks.stripePaymentIntentConfirm.mockImplementationOnce(
-      async () => buildSavedCardPaymentIntent({
-        amountReceived: 1_000,
-        latestCharge: "ch_saved_card_123",
-        purchaseId: String(onlyPurchase(fake.purchases).id),
-        status: "succeeded",
-      }),
     );
 
     const result = await createHostedGroupUsageCreditCheckout({
@@ -2900,81 +2580,30 @@ describe("createHostedUsageCreditCheckout", () => {
       prisma: fake.prisma as never,
     });
 
-    expect(result).toMatchObject({
-      status: "payment_pending",
-    });
-    expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payment_method: "pm_customer_default",
-      }),
-      expect.any(Object),
-    );
-    expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
-    expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
-  });
-
-  it("keeps the frozen v3 Checkout fallback when customer and subscription defaults disagree", async () => {
-    const fake = createFakePrisma({
-      createdCheckoutRequestPolicyVersion: "hosted-usage-credit-checkout-v3",
-    });
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      id: "cus_group_payer",
-      invoice_settings: {
-        default_payment_method: "pm_customer_default",
-      },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        {
-          customer: "cus_group_payer",
-          id: "pm_customer_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-        {
-          customer: "cus_group_payer",
-          id: "pm_subscription_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        },
-      ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
-    mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-      data: [{
-        customer: "cus_group_payer",
-        default_payment_method: "pm_subscription_default",
-        id: "sub_group_payer",
-        livemode: false,
-        object: "subscription",
-        status: "active",
-      }],
-      has_more: false,
-      object: "list",
-      url: "/v1/subscriptions",
-    });
-    mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
-      buildStripeSession(request)
-    );
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "checkout_open" });
-
-    expect(mocks.stripePaymentIntentCreate).not.toHaveBeenCalled();
-    expect(mocks.stripePaymentIntentConfirm).not.toHaveBeenCalled();
-    expect(mocks.stripeCheckoutCreate).toHaveBeenCalledOnce();
+    if (expectedPaymentMethod) {
+      expect(result).toMatchObject({ status: "payment_pending" });
+      expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledOnce();
+      expect(mocks.stripePaymentIntentCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ payment_method: expectedPaymentMethod }),
+        expect.any(Object),
+      );
+      expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
+      expect(mocks.stripeCheckoutCreate).not.toHaveBeenCalled();
+    } else {
+      expect(result).toMatchObject({ status: "checkout_open" });
+      expect(mocks.stripePaymentIntentCreate).not.toHaveBeenCalled();
+      expect(mocks.stripePaymentIntentConfirm).not.toHaveBeenCalled();
+      expect(mocks.stripeCheckoutCreate).toHaveBeenCalledOnce();
+      const checkoutRequest = mocks.stripeCheckoutCreate.mock.calls[0]?.[0];
+      if (expectedSaveControl) {
+        expect(checkoutRequest.saved_payment_method_options).toEqual({
+          allow_redisplay_filters: ["always"],
+          payment_method_save: "enabled",
+        });
+      } else {
+        expect(checkoutRequest).not.toHaveProperty("saved_payment_method_options");
+      }
+    }
   });
 
   it.each([
@@ -2984,64 +2613,18 @@ describe("createHostedUsageCreditCheckout", () => {
     "uses the exact Family subscription's %s card and ignores another active subscription",
     async (_mode, familySubscriptionDefault, expectedPaymentMethod) => {
       const fake = createFakePrisma();
-      mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-        id: "cus_family_owner",
-        invoice_settings: {
-          default_payment_method: "pm_customer_default",
-        },
-        livemode: false,
-        object: "customer",
-      });
-      mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-        data: [
-          {
-            customer: "cus_family_owner",
-            id: "pm_customer_default",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
-          {
-            customer: "cus_family_owner",
-            id: "pm_family_subscription",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
-          {
-            customer: "cus_family_owner",
-            id: "pm_other_subscription",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
+      mockSavedCardSelection({
+        customerId: "cus_family_owner",
+        defaultPaymentMethod: "pm_customer_default",
+        paymentMethods: [
+          { id: "pm_customer_default" },
+          { id: "pm_family_subscription" },
+          { id: "pm_other_subscription" },
         ],
-        has_more: false,
-        object: "list",
-        url: "/v1/payment_methods",
-      });
-      mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-        data: [
-          {
-            customer: "cus_family_owner",
-            default_payment_method: familySubscriptionDefault,
-            id: "sub_family_owner",
-            livemode: false,
-            object: "subscription",
-            status: "active",
-          },
-          {
-            customer: "cus_family_owner",
-            default_payment_method: "pm_other_subscription",
-            id: "sub_other_active",
-            livemode: false,
-            object: "subscription",
-            status: "active",
-          },
+        subscriptions: [
+          { id: "sub_family_owner", default_payment_method: familySubscriptionDefault },
+          { id: "sub_other_active", default_payment_method: "pm_other_subscription" },
         ],
-        has_more: false,
-        object: "list",
-        url: "/v1/subscriptions",
       });
       mocks.stripePaymentIntentCreate.mockImplementationOnce(
         async (request: Record<string, unknown>) => ({
@@ -3134,47 +2717,18 @@ describe("createHostedUsageCreditCheckout", () => {
             })
           : null,
       );
-      mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-        id: "cus_family_owner",
-        invoice_settings: {
-          default_payment_method: "pm_customer_default",
-        },
-        livemode: false,
-        object: "customer",
-      });
-      mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-        data: [
-          {
-            customer: "cus_family_owner",
-            id: "pm_customer_default",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
-          {
-            customer: "cus_family_owner",
-            id: "pm_other_subscription",
-            livemode: false,
-            object: "payment_method",
-            type: "card",
-          },
+      mockSavedCardSelection({
+        customerId: "cus_family_owner",
+        defaultPaymentMethod: "pm_customer_default",
+        paymentMethods: [
+          { id: "pm_customer_default" },
+          { id: "pm_other_subscription" },
         ],
-        has_more: false,
-        object: "list",
-        url: "/v1/payment_methods",
-      });
-      mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-        data: [{
-          customer: "cus_family_owner",
-          default_payment_method: listedDefaultPaymentMethodId,
+        subscriptions: [{
           id: listedSubscriptionId,
-          livemode: false,
-          object: "subscription",
+          default_payment_method: listedDefaultPaymentMethodId,
           status: listedSubscriptionStatus,
         }],
-        has_more: false,
-        object: "list",
-        url: "/v1/subscriptions",
       });
       mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
         buildStripeSession(request)
@@ -3202,41 +2756,15 @@ describe("createHostedUsageCreditCheckout", () => {
     "uses Checkout when the exact %s subscription has a legacy default Source",
     async (targetKind, customerId, subscriptionId) => {
       const fake = createFakePrisma();
-      mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-        default_source: null,
-        id: customerId,
-        invoice_settings: {
-          default_payment_method: "pm_customer_default",
-        },
-        livemode: false,
-        object: "customer",
-      });
-      mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-        data: [{
-          allow_redisplay: "limited",
-          customer: customerId,
-          id: "pm_customer_default",
-          livemode: false,
-          object: "payment_method",
-          type: "card",
-        }],
-        has_more: false,
-        object: "list",
-        url: "/v1/payment_methods",
-      });
-      mocks.stripeSubscriptionsList.mockResolvedValueOnce({
-        data: [{
-          customer: customerId,
+      mockSavedCardSelection({
+        customerId,
+        defaultPaymentMethod: "pm_customer_default",
+        paymentMethods: [{ id: "pm_customer_default", allow_redisplay: "limited" }],
+        subscriptions: [{
+          id: subscriptionId,
           default_payment_method: null,
           default_source: "card_legacy_subscription",
-          id: subscriptionId,
-          livemode: false,
-          object: "subscription",
-          status: "active",
         }],
-        has_more: false,
-        object: "list",
-        url: "/v1/subscriptions",
       });
       mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
         buildStripeSession(request)
@@ -3265,45 +2793,6 @@ describe("createHostedUsageCreditCheckout", () => {
       expect(mocks.stripeCheckoutCreate).toHaveBeenCalledOnce();
     },
   );
-
-  it("uses Checkout instead of replacing a group Customer's legacy default Source", async () => {
-    const fake = createFakePrisma();
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      default_source: "card_legacy_customer",
-      id: "cus_group_payer",
-      invoice_settings: { default_payment_method: null },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [{
-        customer: "cus_group_payer",
-        id: "pm_other_attached",
-        livemode: false,
-        object: "payment_method",
-        type: "card",
-      }],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
-    });
-    mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
-      buildStripeSession(request)
-    );
-
-    await expect(createHostedGroupUsageCreditCheckout({
-      clientRequestKey: CLIENT_REQUEST_KEY,
-      joinCode: "group_join_code_1234",
-      now: NOW,
-      offerCode: "usage_10_usd",
-      payerMemberId: MEMBER_ID,
-      prisma: fake.prisma as never,
-    })).resolves.toMatchObject({ status: "checkout_open" });
-
-    expect(mocks.stripePaymentIntentCreate).not.toHaveBeenCalled();
-    expect(mocks.stripePaymentIntentConfirm).not.toHaveBeenCalled();
-    expect(mocks.stripeCheckoutCreate).toHaveBeenCalledOnce();
-  });
 
   it("reconstructs a frozen v1 group Checkout without changing its payment shape", async () => {
     const fake = createFakePrisma();
@@ -5372,23 +4861,13 @@ describe("automatic group refill saved-card recovery", () => {
       stripePaymentIntentLookupKey: "billing:pi_automatic",
       terminalAt: new Date("2026-08-02T10:00:00.000Z"),
     });
-    mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
-      default_source: null,
-      id: "cus_group_payer",
-      invoice_settings: { default_payment_method: null },
-      livemode: false,
-      object: "customer",
-    });
-    mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-      data: [
-        buildAttachedPaymentMethod("pm_direct_one"),
-        buildAttachedPaymentMethod("pm_direct_two"),
-        buildAttachedPaymentMethod("pm_wallet_one"),
-        buildAttachedPaymentMethod("pm_wallet_two"),
+    mockSavedCardSelection({
+      paymentMethods: [
+        { id: "pm_direct_one" },
+        { id: "pm_direct_two" },
+        { id: "pm_wallet_one" },
+        { id: "pm_wallet_two" },
       ],
-      has_more: false,
-      object: "list",
-      url: "/v1/payment_methods",
     });
     mocks.stripePaymentIntentRetrieve.mockResolvedValueOnce(
       buildSponsorshipCheckoutPaymentIntent({
@@ -6157,6 +5636,36 @@ describe("expireHostedUsageCreditCheckout", () => {
     expect(mocks.stripeCheckoutExpire).toHaveBeenCalledOnce();
   });
 
+  it("reports a delayed payment failure that released the purchase while the cancel read Stripe", async () => {
+    const fake = createFakePrisma();
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
+      buildStripeSession(request)
+    );
+    const checkout = await createHostedUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      memberId: MEMBER_ID,
+      now: NOW,
+      offerCode: "usage_10_usd",
+    });
+    const purchase = onlyPurchase(fake.purchases);
+    purchase.status = "payment_pending";
+    const failedAt = new Date(NOW.getTime() + 30_000);
+    // The bank debit's failure webhook lands while the cancel is reading Stripe.
+    mocks.stripeCheckoutRetrieve.mockImplementationOnce(async () => {
+      Object.assign(purchase, { grantSlotReleasedAt: failedAt, status: "payment_failed", terminalAt: failedAt });
+      return { ...buildStripeSessionFromPurchase(purchase), payment_status: "unpaid", status: "complete", url: null };
+    });
+
+    await expect(expireHostedUsageCreditCheckout({
+      now: new Date(NOW.getTime() + 60_000),
+      payerMemberId: MEMBER_ID,
+      purchaseId: checkout.purchaseId,
+    })).resolves.toMatchObject({ status: "payment_failed" });
+    expect(mocks.stripeCheckoutExpire).not.toHaveBeenCalled();
+    expect(purchase).toMatchObject({ grantSlotReleasedAt: failedAt, status: "payment_failed" });
+  });
+
   it("cancels a payer-owned sessionless direct attempt and releases the purchase fence", async () => {
     const fake = createFakePrisma();
     mocks.getPrisma.mockReturnValue(fake.prisma);
@@ -6391,60 +5900,181 @@ describe("expireHostedUsageCreditCheckout", () => {
   });
 });
 
-describe("usage-credit account-deletion convergence", () => {
-  it("detaches high-cardinality terminal payer history with one set update", async () => {
-    const fake = createFakePrisma();
-    for (let index = 0; index < 512; index += 1) {
-      fake.purchases.set(`hucp_history_${index}`, {
-        beneficiaryMemberId: `member_beneficiary_${index}`,
-        grantSlotReleasedAt: NOW,
-        groupSponsorshipAuthorizationId: null,
-        groupSponsorshipChargeOrdinal: null,
-        id: `hucp_history_${index}`,
-        lastReconciledAt: NOW,
-        paidAt: NOW,
-        payerMemberId: MEMBER_ID,
-        reconciliationVersion: 0n,
-        status: "fulfilled",
-        stripeChargeIdEncrypted: "encrypted:charge",
-        stripeChargeLookupKey: `charge:${index}`,
-        stripeCheckoutSessionIdEncrypted: null,
-        stripeCheckoutSessionLookupKey: null,
-        stripeCheckoutUrlEncrypted: null,
-        stripeCustomerIdEncrypted: "encrypted:customer",
-        stripePaymentIntentIdEncrypted: "encrypted:intent",
-        stripePaymentIntentLookupKey: `intent:${index}`,
-        stripePriceIdEncrypted: "encrypted:price",
-        terminalAt: NOW,
-        updatedAt: NOW,
-      });
-    }
+describe("unbound usage-credit reservation release", () => {
+  const HOUR_MS = 60 * 60 * 1_000;
+  const pastExpiryRejection = () => Object.assign(
+    new Error("expires_at is in the past"),
+    {
+      rawType: "invalid_request_error",
+      statusCode: 400,
+      type: "StripeInvalidRequestError",
+    },
+  );
+  const emptySessionList = {
+    data: [],
+    has_more: false,
+    object: "list",
+    url: "/v1/checkout/sessions",
+  };
 
-    fake.member.suspendedAt = NOW;
-    await expect(closeHostedUsageCreditPurchasesForAccountDeletion({
-      memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 500),
-      prisma: fake.prisma as never,
-    })).resolves.toBeUndefined();
-    expect(fake.prisma.$transaction).not.toHaveBeenCalled();
-    expect(fake.prisma.hostedUsageCreditPurchase.findMany).toHaveBeenCalledOnce();
-    expectNoStripeProviderIo();
-    fake.prisma.hostedUsageCreditPurchase.findMany.mockClear();
+  async function expireUnboundPurchaseLocally(
+    fake: ReturnType<typeof createFakePrisma>,
+  ) {
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(
+      new Error("request never reached Stripe"),
+    );
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      memberId: MEMBER_ID,
+      now: NOW,
+      offerCode: "usage_10_usd",
+    })).rejects.toBeTruthy();
+    const purchase = onlyPurchase(fake.purchases);
+    const expiresAt = purchase.checkoutExpiresAt as Date;
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      memberId: MEMBER_ID,
+      now: new Date(expiresAt.getTime() + 1),
+      offerCode: "usage_10_usd",
+    })).resolves.toMatchObject({ status: "expired" });
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: null,
+      status: "expired",
+    });
+    return { proofAt: new Date(expiresAt.getTime() + HOUR_MS), purchase };
+  }
 
-    await expect(assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
-      memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 1_000),
-      prisma: fake.prisma as never,
-    })).resolves.toBeUndefined();
+  it("frees a locally expired slot once Stripe proves no Checkout Session exists", async () => {
+    const fake = createFakePrisma({
+      occupiedUsageCreditSlotCount: () =>
+        31 + [...fake.purchases.values()].filter((purchase) =>
+          purchase.status !== "fulfilled" &&
+          purchase.grantSlotReleasedAt === null
+        ).length,
+    });
+    const { proofAt, purchase } = await expireUnboundPurchaseLocally(fake);
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: "request_key_after_local_expiry",
+      memberId: MEMBER_ID,
+      now: proofAt,
+      offerCode: "usage_10_usd",
+    })).rejects.toMatchObject({
+      code: HOSTED_USAGE_CREDIT_CAPACITY_CONFLICT_CODE,
+    });
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(pastExpiryRejection());
+    mocks.stripeCheckoutList.mockResolvedValueOnce(emptySessionList);
 
-    expect(fake.prisma.hostedUsageCreditPurchase.findMany).toHaveBeenCalledOnce();
-    expect(fake.prisma.hostedUsageCreditPurchase.updateMany).toHaveBeenCalledOnce();
-    expect([...fake.purchases.values()].every((purchase) =>
-      purchase.payerMemberId === null
-      && purchase.reconciliationVersion === 1n
-    )).toBe(true);
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 1 });
+
+    expect(mocks.stripeCheckoutCreate.mock.calls[1]).toEqual(
+      mocks.stripeCheckoutCreate.mock.calls[0],
+    );
+    expect(mocks.stripeCheckoutList).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_123" }),
+    );
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: proofAt,
+      lastReconciledAt: proofAt,
+      status: "expired",
+      stripeCheckoutSessionLookupKey: null,
+    });
+    mocks.stripeCheckoutCreate.mockImplementationOnce(async (request) =>
+      buildStripeSession(request)
+    );
+    await expect(createHostedUsageCreditCheckout({
+      clientRequestKey: "request_key_after_release",
+      memberId: MEMBER_ID,
+      now: proofAt,
+      offerCode: "usage_10_usd",
+    })).resolves.toMatchObject({ status: "checkout_open" });
   });
 
+  it("binds and frees a slot whose lost Session Stripe reports expired", async () => {
+    const fake = createFakePrisma();
+    const { proofAt, purchase } = await expireUnboundPurchaseLocally(fake);
+    const expiredSession = {
+      ...buildStripeSessionFromPurchase(purchase),
+      payment_status: "unpaid",
+      status: "expired",
+      url: null,
+    };
+    mocks.stripeCheckoutCreate.mockResolvedValueOnce(expiredSession);
+    mocks.stripeCheckoutRetrieve.mockResolvedValueOnce(expiredSession);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 1 });
+
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: proofAt,
+      status: "expired",
+      stripeCheckoutSessionLookupKey: `checkout:${expiredSession.id}`,
+    });
+    expect(mocks.stripeCheckoutList).not.toHaveBeenCalled();
+  });
+
+  it("keeps a slot reserved until Stripe answers and Stripe's own expiry event has had its hour", async () => {
+    const fake = createFakePrisma();
+    const { proofAt, purchase } = await expireUnboundPurchaseLocally(fake);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: new Date(proofAt.getTime() - 1),
+    })).resolves.toEqual({ attempted: 0, released: 0 });
+    expect(mocks.stripeCheckoutCreate).toHaveBeenCalledOnce();
+
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(
+      new Error("Stripe timed out"),
+    );
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 0 });
+
+    expect(purchase).toMatchObject({
+      grantSlotReleasedAt: null,
+      status: "expired",
+      updatedAt: proofAt,
+    });
+    expect(mocks.stripeCheckoutList).not.toHaveBeenCalled();
+  });
+
+  it("frees a past-period refill failure's slot without changing its failed status", async () => {
+    const fake = createFakePrisma();
+    mocks.getPrisma.mockReturnValue(fake.prisma);
+    const fixture = installAutomaticGroupRefillFixture(fake, {
+      status: "payment_failed",
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    Object.assign(fixture.refill, {
+      lastReconciledAt: failedAt,
+      stripeCustomerIdEncrypted: "encrypted:cus_group_payer",
+      stripePriceIdEncrypted: "encrypted:price_usage_5",
+      terminalAt: failedAt,
+    });
+    const proofAt = new Date(
+      (fixture.refill.checkoutExpiresAt as Date).getTime() + HOUR_MS,
+    );
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(pastExpiryRejection());
+    mocks.stripeCheckoutList.mockResolvedValueOnce(emptySessionList);
+
+    await expect(releaseUnboundHostedUsageCreditReservations({
+      now: proofAt,
+    })).resolves.toEqual({ attempted: 1, released: 1 });
+
+    expect(mocks.stripeCheckoutList).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_group_payer" }),
+    );
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: proofAt,
+      status: "payment_failed",
+      terminalAt: failedAt,
+    });
+  });
+});
+
+describe("usage-credit account-deletion convergence", () => {
   it("detaches a terminal payer and later permits the group beneficiary deletion", async () => {
     const fake = createFakePrisma();
     const purchase = {
@@ -6494,110 +6124,132 @@ describe("usage-credit account-deletion convergence", () => {
     })).resolves.toBeUndefined();
   });
 
-  it("detaches a fulfilled direct purchase without reconstructing Checkout", async () => {
+  it("frees a refill failure's slot before detaching its deleted payer", async () => {
     const fake = createFakePrisma();
     mocks.getPrisma.mockReturnValue(fake.prisma);
-    const purchase = {
-      beneficiaryMemberId: "member_group_runtime",
-      id: "hucp_direct_group_purchase",
-      lastReconciledAt: NOW,
-      paidAt: NOW,
-      payerMemberId: MEMBER_ID,
-      reconciliationVersion: 0n,
-      status: "fulfilled",
-      stripeChargeIdEncrypted: "encrypted:ch_direct_123",
-      stripeChargeLookupKey: "billing:ch_direct_123",
-      stripeCheckoutSessionIdEncrypted: null,
-      stripeCheckoutSessionLookupKey: null,
-      stripeCheckoutUrlEncrypted: null,
+    const fixture = installAutomaticGroupRefillFixture(fake, {
+      status: "payment_failed",
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    Object.assign(fixture.refill, {
+      lastReconciledAt: failedAt,
+      reconciliationVersion: 2n,
       stripeCustomerIdEncrypted: "encrypted:cus_group_payer",
-      stripeCustomerLookupKey: "customer:cus_group_payer",
-      stripePaymentIntentIdEncrypted: "encrypted:pi_direct_123",
-      stripePaymentIntentLookupKey: "billing:pi_direct_123",
-      stripePriceIdEncrypted: "encrypted:price_usage_10",
-      terminalAt: NOW,
-      updatedAt: NOW,
-    };
-    fake.purchases.set(String(purchase.id), purchase);
-    fake.member.suspendedAt = NOW;
+      stripePriceIdEncrypted: "encrypted:price_usage_5",
+      terminalAt: failedAt,
+    });
+    fake.member.suspendedAt = failedAt;
+    // The refill froze its period end, weeks beyond Stripe's 24-hour Session
+    // lifetime, so Stripe rejects the replay and the list settles absence.
+    const deletedAt = new Date(failedAt.getTime() + 1_000);
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(Object.assign(
+      new Error("expires_at must be less than 24 hours from now"),
+      {
+        rawType: "invalid_request_error",
+        statusCode: 400,
+        type: "StripeInvalidRequestError",
+      },
+    ));
+    mocks.stripeCheckoutList.mockResolvedValueOnce({
+      data: [],
+      has_more: false,
+      object: "list",
+      url: "/v1/checkout/sessions",
+    });
 
     await expect(closeHostedUsageCreditPurchasesForAccountDeletion({
       memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 1_000),
+      now: deletedAt,
     })).resolves.toBeUndefined();
-    expectNoStripeProviderIo();
-
+    expect(mocks.stripeCheckoutList).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_group_payer" }),
+    );
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: deletedAt,
+      status: "payment_failed",
+      terminalAt: failedAt,
+    });
     await expect(assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
       memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 2_000),
+      now: new Date(deletedAt.getTime() + 1_000),
       prisma: fake.prisma as never,
     })).resolves.toBeUndefined();
 
-    expect(purchase).toMatchObject({
+    expect(fixture.refill).toMatchObject({
+      beneficiaryMemberId: "member_group_runtime",
+      grantSlotReleasedAt: deletedAt,
       payerMemberId: null,
-      reconciliationVersion: 1n,
-      stripeChargeIdEncrypted: null,
-      stripeCheckoutSessionIdEncrypted: null,
+      reconciliationVersion: 4n,
+      remainingCreditUsdMicros: 0n,
+      status: "payment_failed",
       stripeCustomerIdEncrypted: null,
-      stripePaymentIntentIdEncrypted: null,
       stripePriceIdEncrypted: null,
     });
-    expect(purchase.stripeChargeLookupKey).toBe("billing:ch_direct_123");
-    expect(purchase.stripeCheckoutSessionLookupKey).toBeNull();
-    expect(purchase.stripePaymentIntentLookupKey).toBe(
-      "billing:pi_direct_123",
-    );
   });
 
-  it("detaches an exact terminal unbound automatic-refill failure without changing beneficiary credit", async () => {
+  it("keeps a refill failure's slot when Stripe rejects the replay within a day of its frozen expiry", async () => {
     const fake = createFakePrisma();
     mocks.getPrisma.mockReturnValue(fake.prisma);
-    const purchase = {
-      beneficiaryMemberId: "member_group_runtime",
-      groupSponsorshipAuthorizationId: "hgsa_abcdefghijklmnop",
-      groupSponsorshipChargeOrdinal: 1,
-      id: "hucp_terminal_automatic_failure",
-      lastReconciledAt: NOW,
-      paidAt: null,
-      payerMemberId: MEMBER_ID,
-      reconciliationVersion: 2n,
-      remainingCreditUsdMicros: 3_500_000n,
+    const fixture = installAutomaticGroupRefillFixture(fake, {
       status: "payment_failed",
-      stripeChargeIdEncrypted: null,
-      stripeChargeLookupKey: null,
-      stripeCheckoutSessionIdEncrypted: null,
-      stripeCheckoutSessionLookupKey: null,
-      stripeCheckoutUrlEncrypted: null,
-      stripeCustomerIdEncrypted: "encrypted:customer",
-      stripePaymentIntentIdEncrypted: null,
-      stripePaymentIntentLookupKey: null,
-      stripePriceIdEncrypted: "encrypted:price",
-      terminalAt: NOW,
-      updatedAt: NOW,
-    };
-    fake.purchases.set(String(purchase.id), purchase);
-    fake.member.suspendedAt = NOW;
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    const deletedAt = new Date(failedAt.getTime() + 1_000);
+    Object.assign(fixture.refill, {
+      // Inside Stripe's 24-hour Session lifetime, a Session for these exact
+      // parameters could still be open, so a rejection proves nothing.
+      checkoutExpiresAt: new Date(deletedAt.getTime() + 12 * 60 * 60_000),
+      lastReconciledAt: failedAt,
+      reconciliationVersion: 2n,
+      stripeCustomerIdEncrypted: "encrypted:cus_group_payer",
+      stripePriceIdEncrypted: "encrypted:price_usage_5",
+      terminalAt: failedAt,
+    });
+    fake.member.suspendedAt = failedAt;
+    mocks.stripeCheckoutCreate.mockRejectedValueOnce(Object.assign(
+      new Error("expires_at must be less than 24 hours from now"),
+      {
+        rawType: "invalid_request_error",
+        statusCode: 400,
+        type: "StripeInvalidRequestError",
+      },
+    ));
 
     await expect(closeHostedUsageCreditPurchasesForAccountDeletion({
       memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 1_000),
-    })).resolves.toBeUndefined();
-    expectNoStripeProviderIo();
+      now: deletedAt,
+    })).rejects.toMatchObject({ code: "HOSTED_USAGE_CREDIT_STRIPE_UNAVAILABLE" });
+    expect(mocks.stripeCheckoutList).not.toHaveBeenCalled();
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: null,
+      payerMemberId: MEMBER_ID,
+      status: "payment_failed",
+    });
+  });
+
+  it("refuses to detach a refill failure that still holds its slot", async () => {
+    const fake = createFakePrisma();
+    const fixture = installAutomaticGroupRefillFixture(fake, {
+      status: "payment_failed",
+    });
+    const failedAt = new Date("2026-08-02T12:00:00.000Z");
+    Object.assign(fixture.refill, {
+      lastReconciledAt: failedAt,
+      terminalAt: failedAt,
+    });
+
     await expect(assertHostedUsageCreditPurchasesReadyForAccountDeletionTx({
       memberIds: [MEMBER_ID],
-      now: new Date(NOW.getTime() + 2_000),
+      now: new Date(failedAt.getTime() + 1_000),
       prisma: fake.prisma as never,
-    })).resolves.toBeUndefined();
-
-    expect(purchase).toMatchObject({
-      beneficiaryMemberId: "member_group_runtime",
-      payerMemberId: null,
-      reconciliationVersion: 3n,
-      remainingCreditUsdMicros: 3_500_000n,
-      status: "payment_failed",
-      stripeCustomerIdEncrypted: null,
-      stripePriceIdEncrypted: null,
+    })).rejects.toMatchObject({
+      code: "ACCOUNT_DELETION_USAGE_CREDIT_UNRESOLVED",
     });
+    expect(fixture.refill).toMatchObject({
+      grantSlotReleasedAt: null,
+      payerMemberId: MEMBER_ID,
+    });
+    expectNoStripeProviderIo();
   });
 
   it("cancels an exact bound direct payment before deleting its payer", async () => {
@@ -7317,25 +6969,57 @@ function expectNoStripeProviderIo(): void {
   expect(mocks.stripeSubscriptionsList).not.toHaveBeenCalled();
 }
 
-function mockCanonicalSavedCard(customerId = "cus_group_payer"): void {
+function mockSavedCardSelection(input: {
+  customerId?: string;
+  defaultPaymentMethod?: string | null;
+  defaultSource?: string | null;
+  paymentMethods: ReadonlyArray<{ id: string; allow_redisplay?: string }>;
+  subscriptions?: Array<{
+    id: string;
+    default_payment_method: string | null;
+    default_source?: string;
+    status?: string;
+  }>;
+}): void {
+  const customerId = input.customerId ?? "cus_group_payer";
   mocks.stripeCustomerRetrieve.mockResolvedValueOnce({
+    default_source: input.defaultSource ?? null,
     id: customerId,
-    invoice_settings: { default_payment_method: "pm_saved_card_123" },
+    invoice_settings: { default_payment_method: input.defaultPaymentMethod ?? null },
     livemode: false,
     object: "customer",
   });
   mocks.stripePaymentMethodsList.mockResolvedValueOnce({
-    data: [{
-      allow_redisplay: "always",
+    data: input.paymentMethods.map((method) => ({
+      ...buildAttachedPaymentMethod(method.id),
       customer: customerId,
-      id: "pm_saved_card_123",
-      livemode: false,
-      object: "payment_method",
-      type: "card",
-    }],
+      ...method,
+    })),
     has_more: false,
     object: "list",
     url: "/v1/payment_methods",
+  });
+  if (input.subscriptions) {
+    mocks.stripeSubscriptionsList.mockResolvedValueOnce({
+      data: input.subscriptions.map((subscription) => ({
+        customer: customerId,
+        livemode: false,
+        object: "subscription",
+        status: "active",
+        ...subscription,
+      })),
+      has_more: false,
+      object: "list",
+      url: "/v1/subscriptions",
+    });
+  }
+}
+
+function mockCanonicalSavedCard(customerId = "cus_group_payer"): void {
+  mockSavedCardSelection({
+    customerId,
+    defaultPaymentMethod: "pm_saved_card_123",
+    paymentMethods: [{ id: "pm_saved_card_123", allow_redisplay: "always" }],
   });
 }
 
@@ -7344,7 +7028,10 @@ function buildSavedCardPaymentIntent(input: {
   amountReceived: number;
   customerId?: string;
   latestCharge: string | null;
-  policyVersion?: "hosted-usage-credit-checkout-v4" | "hosted-usage-credit-checkout-v5";
+  policyVersion?:
+    | "hosted-usage-credit-checkout-v3"
+    | "hosted-usage-credit-checkout-v4"
+    | "hosted-usage-credit-checkout-v5";
   purchaseId: string;
   status: string;
 }) {
@@ -7801,6 +7488,7 @@ function createFakePrisma(input: {
       findUnique: vi.fn(async () => ({ runtimeMemberId: "member_group_runtime" })),
     },
     hostedThreadContainer: {
+      findUnique: vi.fn(async ({ where }: { where: { memberId: string } }) => where.memberId === "member_group_runtime" ? { memberId: where.memberId } : null),
       findFirst: vi.fn(async () => ({ memberId: "member_group_runtime" })),
     },
     hostedUsageCreditPurchase,

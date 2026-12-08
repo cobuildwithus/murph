@@ -12,7 +12,7 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   normalizeRepeatableEnumFlagOption,
   normalizeRepeatableFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/option-utils'
 import { assertOrderedDateRange } from './command-factory-primitives.js'
 
 const recordTypeValues = ALL_QUERY_ENTITY_FAMILIES
@@ -26,42 +26,24 @@ const timelineEntryTypeValues = [
   'sample_summary',
 ] as const
 
+// Search and timeline rows are model-facing: they omit request echoes, storage
+// paths, ranking internals, null stream or experiment fields, and id lists that
+// only repeat the row id. Follow up with `show <id>` for the record.
 const searchHitSchema = z.object({
   recordId: z.string().min(1),
-  aliasIds: z.array(z.string().min(1)),
+  aliasIds: z.array(z.string().min(1)).optional(),
   recordType: z.enum(recordTypeValues),
   kind: z.string().min(1).nullable(),
-  stream: z.string().min(1).nullable(),
+  stream: z.string().min(1).optional(),
   title: z.string().min(1).nullable(),
   occurredAt: z.string().min(1).nullable(),
   date: localDateSchema.nullable(),
-  experimentSlug: z.string().min(1).nullable(),
+  experimentSlug: z.string().min(1).optional(),
   tags: z.array(z.string().min(1)),
-  path: pathSchema,
   snippet: z.string(),
-  score: z.number(),
-  matchedTerms: z.array(z.string().min(1)),
-  citation: z.object({
-    path: pathSchema,
-    recordId: z.string().min(1),
-    aliasIds: z.array(z.string().min(1)),
-  }),
 })
 
 const searchResultSchema = z.object({
-  vault: pathSchema,
-  query: z.string().min(1),
-  filters: z.object({
-    text: z.string().min(1),
-    recordTypes: z.array(z.enum(recordTypeValues)),
-    kinds: z.array(z.string().min(1)),
-    streams: z.array(z.string().min(1)),
-    experiment: slugSchema.nullable(),
-    from: localDateSchema.nullable(),
-    to: localDateSchema.nullable(),
-    tags: z.array(z.string().min(1)),
-    limit: z.number().int().positive().max(200),
-  }),
   total: z.number().int().nonnegative(),
   hits: z.array(searchHitSchema),
 })
@@ -73,25 +55,16 @@ const timelineEntrySchema = z.object({
   date: localDateSchema,
   title: z.string().min(1),
   kind: z.string().min(1),
-  stream: z.string().min(1).nullable(),
-  experimentSlug: z.string().min(1).nullable(),
-  path: pathSchema.nullable(),
-  relatedIds: z.array(z.string().min(1)),
+  stream: z.string().min(1).optional(),
+  experimentSlug: z.string().min(1).optional(),
+  relatedIds: z.array(z.string().min(1)).optional(),
   tags: z.array(z.string().min(1)),
 })
 
+// `limit` appears only when the page is full, the one sign that older entries exist.
 const timelineResultSchema = z.object({
-  vault: pathSchema,
-  filters: z.object({
-    from: localDateSchema.nullable(),
-    to: localDateSchema.nullable(),
-    experiment: slugSchema.nullable(),
-    kinds: z.array(z.string().min(1)),
-    streams: z.array(z.string().min(1)),
-    entryTypes: z.array(z.enum(timelineEntryTypeValues)),
-    limit: z.number().int().positive().max(500),
-  }),
   items: z.array(timelineEntrySchema),
+  limit: z.number().int().positive().optional(),
 })
 
 const queryProjectionStatusSchema = z.object({
@@ -146,6 +119,71 @@ function normalizeSearchQueryInput(input: {
   }
 
   return text
+}
+
+function hasOtherIds(ids: readonly string[], ownId: string): boolean {
+  return ids.some((id) => id !== ownId)
+}
+
+async function loadTimelineVaultReadModel(input: {
+  vault: string
+  from?: string
+  to?: string
+  experiment?: string
+  kinds: readonly string[]
+  streams: readonly string[]
+  includeJournal: boolean
+  includeEvents: boolean
+  includeAssessments: boolean
+  includeDailySampleSummaries: boolean
+}) {
+  const query = await loadQueryRuntime()
+  const includeSampleEntities =
+    input.includeDailySampleSummaries &&
+    (input.kinds.length === 0 || input.kinds.includes('sample_summary'))
+  const families = [
+    ...(input.includeJournal ? (['journal'] as const) : []),
+    ...(input.includeEvents ? (['event'] as const) : []),
+    ...(input.includeAssessments ? (['assessment'] as const) : []),
+    ...(includeSampleEntities ? (['sample'] as const) : []),
+  ]
+  if (families.length === 0) {
+    // Still validate through the projection without loading unrelated families.
+    await query.listCanonicalEntities(input.vault, {
+      families: ['sample'],
+      kinds: ['sample_summary'],
+      limit: 1,
+    })
+    return {
+      query,
+      vault: query.createVaultReadModel({ vaultRoot: input.vault, entities: [] }),
+    }
+  }
+  // Assessments have no experiment affiliation and buildTimeline includes
+  // them even when an experiment filter is supplied. Journals, assessments,
+  // and sample summaries also derive timeline kind in buildTimeline, so only
+  // push kinds to SQL for event-only reads.
+  const pushDownKinds =
+    input.includeEvents &&
+    !input.includeJournal &&
+    !input.includeAssessments &&
+    !includeSampleEntities &&
+    input.kinds.length > 0
+  const pushDownStreams =
+    !input.includeJournal && !input.includeAssessments && input.streams.length > 0
+  const entities = await query.listCanonicalEntities(input.vault, {
+    families,
+    kinds: pushDownKinds ? [...input.kinds] : undefined,
+    streams: pushDownStreams ? [...input.streams] : undefined,
+    experimentSlug: input.includeAssessments ? undefined : input.experiment,
+    from: input.from,
+    to: input.to,
+    limit: null,
+  })
+  return {
+    query,
+    vault: query.createVaultReadModel({ vaultRoot: input.vault, entities }),
+  }
 }
 
 export function registerSearchCommands(cli: Cli.Cli) {
@@ -271,21 +309,20 @@ export function registerSearchCommands(cli: Cli.Cli) {
       )
 
       return {
-        vault: options.vault,
-        query: result.query,
-        filters: {
-          text,
-          recordTypes,
-          kinds,
-          streams,
-          experiment: options.experiment ?? null,
-          from: options.from ?? null,
-          to: options.to ?? null,
-          tags,
-          limit: options.limit,
-        },
         total: result.total,
-        hits: result.hits as z.infer<typeof searchResultSchema>['hits'],
+        hits: result.hits.map((hit) => ({
+          recordId: hit.recordId,
+          ...(hasOtherIds(hit.aliasIds, hit.recordId) ? { aliasIds: hit.aliasIds } : {}),
+          recordType: hit.recordType as z.infer<typeof searchHitSchema>['recordType'],
+          kind: hit.kind,
+          ...(hit.stream === null ? {} : { stream: hit.stream }),
+          title: hit.title,
+          occurredAt: hit.occurredAt,
+          date: hit.date,
+          ...(hit.experimentSlug === null ? {} : { experimentSlug: hit.experimentSlug }),
+          tags: hit.tags,
+          snippet: hit.snippet,
+        })),
       }
     },
   })
@@ -298,7 +335,7 @@ export function registerSearchCommands(cli: Cli.Cli) {
 
   const projection = Cli.create('projection', {
     description:
-      'Inspect and rebuild the shared local query projection under .runtime/projections/query.sqlite.',
+      'Inspect and rebuild the shared local query projection under .runtime/projections/query-*.sqlite.',
   })
 
   projection.command('status', {
@@ -405,34 +442,36 @@ export function registerSearchCommands(cli: Cli.Cli) {
             timelineEntryTypeValues,
           ) ?? []
         const entryTypeSet = entryTypes.length > 0 ? new Set(entryTypes) : null
-        const query = await loadQueryRuntime()
-        const vault = await query.readVault(options.vault)
+        const includeJournal = entryTypeSet ? entryTypeSet.has('journal') : true
+        const includeEvents = entryTypeSet ? entryTypeSet.has('event') : true
+        const includeAssessments = entryTypeSet ? entryTypeSet.has('assessment') : true
+        const includeDailySampleSummaries = !entryTypeSet || entryTypeSet.has('sample_summary')
+        const { query, vault } = await loadTimelineVaultReadModel({
+          vault: options.vault,
+          from: options.from,
+          to: options.to,
+          experiment: options.experiment,
+          kinds,
+          streams,
+          includeJournal,
+          includeEvents,
+          includeAssessments,
+          includeDailySampleSummaries,
+        })
         const items = query.buildTimeline(vault, {
           from: options.from,
           to: options.to,
           experimentSlug: options.experiment,
           kinds: kinds.length > 0 ? kinds : undefined,
           streams: streams.length > 0 ? streams : undefined,
-          includeJournal: entryTypeSet ? entryTypeSet.has('journal') : true,
-          includeEvents: entryTypeSet ? entryTypeSet.has('event') : true,
-          includeAssessments: entryTypeSet ? entryTypeSet.has('assessment') : true,
-          includeDailySampleSummaries: entryTypeSet
-            ? entryTypeSet.has('sample_summary')
-            : true,
+          includeJournal,
+          includeEvents,
+          includeAssessments,
+          includeDailySampleSummaries,
           limit: options.limit,
         })
 
         return {
-          vault: options.vault,
-          filters: {
-            from: options.from ?? null,
-            to: options.to ?? null,
-            experiment: options.experiment ?? null,
-            kinds,
-            streams,
-            entryTypes,
-            limit: options.limit,
-          },
           items: items.map((item) => ({
             id: item.id,
             entryType: item.entryType,
@@ -440,12 +479,12 @@ export function registerSearchCommands(cli: Cli.Cli) {
             date: item.date,
             title: item.title,
             kind: item.kind,
-            stream: item.stream,
-            experimentSlug: item.experimentSlug,
-            path: item.path,
-            relatedIds: item.relatedIds,
+            ...(item.stream === null ? {} : { stream: item.stream }),
+            ...(item.experimentSlug === null ? {} : { experimentSlug: item.experimentSlug }),
+            ...(hasOtherIds(item.relatedIds, item.id) ? { relatedIds: item.relatedIds } : {}),
             tags: item.tags,
           })),
+          ...(items.length >= options.limit ? { limit: options.limit } : {}),
         }
       },
     },

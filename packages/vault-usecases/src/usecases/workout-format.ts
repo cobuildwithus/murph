@@ -93,35 +93,8 @@ function valueAsString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
-function toWorkoutFormatEntity(record: WorkoutFormatRecord, includeMarkdown: boolean) {
+function toWorkoutFormatEntity(record: WorkoutFormatRecord) {
   return {
-    id: record.workoutFormatId,
-    kind: 'workout_format',
-    title: record.title,
-    occurredAt: null,
-    path: record.relativePath,
-    markdown: includeMarkdown ? record.markdown : null,
-    data: {
-      workoutFormatId: record.workoutFormatId,
-      slug: record.slug,
-      title: record.title,
-      status: record.status,
-      summary: record.summary,
-      activityType: record.activityType,
-      durationMinutes: record.durationMinutes,
-      distanceKm: record.distanceKm,
-      template: record.template,
-      tags: record.tags,
-      note: record.note,
-      text: record.templateText,
-      templateText: record.templateText,
-    },
-    links: [],
-  }
-}
-
-function toWorkoutFormatListEntity(record: WorkoutFormatRecord) {
-  return toListEntity({
     id: record.workoutFormatId,
     kind: 'workout_format',
     title: record.title,
@@ -144,7 +117,7 @@ function toWorkoutFormatListEntity(record: WorkoutFormatRecord) {
       templateText: record.templateText,
     },
     links: [],
-  })
+  }
 }
 
 async function loadWorkoutFormats(vault: string): Promise<WorkoutFormatRecord[]> {
@@ -348,7 +321,7 @@ export async function showWorkoutFormat(vault: string, name: string) {
 
   return {
     vault,
-    entity: toWorkoutFormatEntity(record, true),
+    entity: toWorkoutFormatEntity(record),
   }
 }
 
@@ -357,7 +330,7 @@ export async function listWorkoutFormats(input: {
   limit: number
 }) {
   const records = await loadWorkoutFormats(input.vault)
-  const items = records.slice(0, input.limit).map(toWorkoutFormatListEntity)
+  const items = records.slice(0, input.limit).map((record) => toListEntity(toWorkoutFormatEntity(record)))
 
   return asListEnvelope(
     input.vault,

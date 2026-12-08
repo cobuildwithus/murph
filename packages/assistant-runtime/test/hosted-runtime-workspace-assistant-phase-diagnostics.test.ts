@@ -117,6 +117,10 @@ vi.mock("../src/hosted-runtime/maintenance.ts", () => ({
   runHostedAssistantAutomationLane: mocks.runHostedAssistantAutomationLane,
 }));
 
+vi.mock("../src/hosted-runtime/device-sync-wake-projection.ts", () => ({
+  resolveHostedDeviceSyncNextWakeAt: mocks.resolveHostedDeviceSyncNextWakeAt,
+}));
+
 vi.mock("../src/hosted-runtime/device-sync-maintenance-import.ts", () => ({
   isHostedDeviceSyncMaintenanceModuleLoadError: vi.fn(() => false),
   loadHostedDeviceSyncMaintenanceModule: vi.fn(async () => ({
@@ -531,145 +535,7 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
     );
   });
 
-  it("revalidates Codex resume-failure diagnostics before durable logging", async () => {
-    const logRequests: HostedRuntimeLogRequest[] = [];
-    mocks.runHostedAssistantAutomationLane.mockResolvedValueOnce({
-      deviceSyncProcessed: 0,
-      deviceSyncSkipped: true,
-      nextWakeAt: null,
-      parserProcessed: 0,
-      postCheckpointRecord: null,
-      progressed: false,
-      redactedLogEntries: [{
-        component: "runtime.provider",
-        level: "info",
-        message: "Hosted assistant Codex resume-failure diagnostics captured.",
-        phase: "wake.running",
-        redacted: {
-          ...Object.fromEntries(
-            Array.from({ length: 48 }, (_, index) => [
-              `genericResumeOverflow${index}Count`,
-              index,
-            ]),
-          ),
-          codexResumeFailureCodexAbortRequested: false,
-          codexResumeFailureCodexExitSignal: "SIGKILL",
-          codexResumeFailureCodexFailureStage: "turn_failed",
-          codexResumeFailureCodexTurnStatus: "failed",
-          codexResumeFailureCodexJsonEventCount: 3,
-          codexResumeFailureCodexLifecycleStage: "turn_running",
-          codexResumeFailureCodexLiveTurnOpen: true,
-          codexResumeFailureCodexPendingRpcCount: 1,
-          codexResumeFailureCodexPendingRpcMethod: "turn/start",
-          codexResumeFailureCodexProcessGroupPresent: true,
-          codexResumeFailureCodexProcessLifetimeMs: 2041,
-          codexResumeFailureCodexProviderRequestStarted: true,
-          codexResumeFailureCodexShutdownRequested: false,
-          codexResumeFailureCodexStderrBytes: 128,
-          codexResumeFailureCodexTerminationSignalSent: null,
-          codexResumeFailureErrorCode: "ASSISTANT_CODEX_FAILED",
-          codexResumeFailureErrorKind: "turn-failed",
-          codexResumeFailureErrorMessage:
-            "Codex app-server turn failed. status failed. Bearer test-token-value at /tmp/provider",
-          codexResumeFailureErrorMessageLength: 251,
-          codexResumeFailureErrorMessagePresent: true,
-          codexResumeFailureErrorPhrases: [
-            "codex-turn-failed",
-            "status-failed",
-          ],
-          codexResumeFailureErrorPreview: "private text should not persist",
-          codexResumeFailureEventCount: 2,
-          codexResumeFailureEventKinds: ["message", "private"],
-          codexResumeFailureEventMethods: ["turn/completed"],
-          codexResumeFailureEventStatuses: ["failed", "turn_failed"],
-          codexResumeFailureOutputArrayLengths: [3],
-          codexResumeFailureOutputKinds: ["array", "object"],
-          codexResumeFailureOutputObjectKeys: [
-            "[key],text,type",
-            "privateField,privateName",
-          ],
-          codexResumeFailureOutputPartTypes: ["input_text", "process_exit"],
-          codexResumeFailureOutputStringLengths: [48, -1],
-          codexResumeFailureParamKeys: ["output,[key]"],
-          codexResumeFailurePhase: "resume-failed",
-          codexResumeFailureProviderActionCount: 0,
-          codexResumeFailureResumeMatchesFailureSession: true,
-          codexResumeFailureResumeSessionPresent: true,
-          codexResumeFailureRetryable: false,
-          codexResumeFailureSessionPresent: true,
-          codexResumeFailureTraceType: "failure",
-          codexResumeFailureTurnPresent: true,
-          providerTraceKind: "codex.resume_failure",
-          schema: "murph.assistant-codex-resume-failure-diagnostics.v1",
-        },
-      }],
-    });
-
-    await runHostedWorkspaceAssistantPhase(createPhaseInput({ logRequests }));
-    await drainHostedRuntimeLogWritesBestEffort();
-    const filteredLogRequests = withoutAssistantTurnTimingLogs(logRequests);
-
-    expect(filteredLogRequests[0]?.entries[0]).toEqual(expect.objectContaining({
-      component: "assistant",
-      eventCode: "assistant.automation_detail",
-      redactedJson: expect.objectContaining({
-        codexResumeFailureCodexAbortRequested: false,
-        codexResumeFailureCodexExitSignal: "SIGKILL",
-        codexResumeFailureCodexJsonEventCount: 3,
-        codexResumeFailureCodexLifecycleStage: "turn_running",
-        codexResumeFailureCodexLiveTurnOpen: true,
-        codexResumeFailureCodexPendingRpcCount: 1,
-        codexResumeFailureCodexPendingRpcMethod: "turn/start",
-        codexResumeFailureCodexProcessGroupPresent: true,
-        codexResumeFailureCodexProcessLifetimeMs: 2041,
-        codexResumeFailureCodexProviderRequestStarted: true,
-        codexResumeFailureCodexShutdownRequested: false,
-        codexResumeFailureCodexStderrBytes: 128,
-        codexResumeFailureCodexTerminationSignalSent: null,
-        codexResumeFailureErrorCode: "ASSISTANT_CODEX_FAILED",
-        codexResumeFailureErrorKind: "turn-failed",
-        codexResumeFailureErrorMessage:
-          "Codex app-server turn failed. status failed. Bearer [redacted] at <REDACTED_PATH>",
-        codexResumeFailureErrorMessageLength: 251,
-        codexResumeFailureErrorMessagePresent: true,
-        codexResumeFailureErrorPhrases: [
-          "codex-turn-failed",
-          "status-failed",
-        ],
-        codexResumeFailureEventMethods: ["turn/completed"],
-        codexResumeFailureEventKinds: ["message", "private"],
-        codexResumeFailureEventStatuses: ["failed", "turn_failed"],
-        codexResumeFailureOutputArrayLengths: [3],
-        codexResumeFailureOutputKinds: ["array", "object"],
-        codexResumeFailureOutputObjectKeys: [
-          "[key],text,type",
-          "privateField,privateName",
-        ],
-        codexResumeFailureOutputPartTypes: ["input_text", "process_exit"],
-        codexResumeFailureOutputStringLengths: [48, -1],
-        codexResumeFailureParamKeys: ["output,[key]"],
-        codexResumeFailurePhase: "resume-failed",
-        codexResumeFailureProviderActionCount: 0,
-        codexResumeFailureTraceType: "failure",
-        providerTraceKind: "codex.resume_failure",
-        schema: "murph.assistant-codex-resume-failure-diagnostics.v1",
-      }),
-    }));
-    expect(filteredLogRequests[0]?.entries[0]?.redactedJson).not.toEqual(
-      expect.objectContaining({
-        codexResumeFailureErrorPreview: expect.anything(),
-      }),
-    );
-    expect(filteredLogRequests[0]?.entries[0]?.redactedJson).not.toEqual(
-      expect.objectContaining({
-        genericResumeOverflow0Count: expect.anything(),
-      }),
-    );
-    expect(JSON.stringify(logRequests)).not.toContain("private text should not persist");
-    expect(JSON.stringify(logRequests)).not.toContain("test-token-value");
-  });
-
-  it.each(["fallback_instructions", "follow_up_context", "assistant_context_snapshot_refresh"])("preserves route-planning tail stage %s in durable logs", async (stage) => {
+  it.each(["follow_up_context", "assistant_context_snapshot_refresh"])("preserves route-planning tail stage %s in durable logs", async (stage) => {
     const logRequests: HostedRuntimeLogRequest[] = [];
     mocks.runHostedAssistantAutomationLane.mockResolvedValueOnce({
       deviceSyncProcessed: 0,
@@ -689,14 +555,10 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
           routePlanningElapsedMs: 71_000,
           routePlanningFollowUpContextElapsedMs: 101,
           routePlanningAssistantContextSnapshotRefreshElapsedMs: 202,
-          routePlanningFallbackInstructionsElapsedMs: 66_000,
           routePlanningMeasuredElapsedMs: 70_990,
-          routePlanningMemoryOverviewElapsedMs: 900,
-          routePlanningPrimaryInstructionsElapsedMs: 70,
           routePlanningPrimarySystemPromptElapsedMs: 70,
           routePlanningSlowestStage: stage,
           routePlanningSlowestStageElapsedMs: 66_000,
-          routePlanningVaultOverviewElapsedMs: 900,
           schema: "murph.assistant-provider-plan.v1",
         },
       }],
@@ -714,10 +576,7 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
         routePlanningElapsedMs: 71_000,
         routePlanningFollowUpContextElapsedMs: 101,
         routePlanningAssistantContextSnapshotRefreshElapsedMs: 202,
-        routePlanningFallbackInstructionsElapsedMs: 66_000,
         routePlanningMeasuredElapsedMs: 70_990,
-        routePlanningMemoryOverviewElapsedMs: 900,
-        routePlanningPrimaryInstructionsElapsedMs: 70,
         routePlanningSlowestStage: stage,
         routePlanningSlowestStageElapsedMs: 66_000,
       }),
@@ -725,7 +584,6 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
     expect(filteredLogRequests[0]?.entries[0]?.redactedJson).not.toEqual(
       expect.objectContaining({
         routePlanningPrimarySystemPromptElapsedMs: expect.anything(),
-        routePlanningVaultOverviewElapsedMs: expect.anything(),
       }),
     );
   });
@@ -772,11 +630,15 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
           codexActionReasoningOutputUnitMax: 300,
           codexActionSlowDurationMs: [123, 60],
           codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+          codexActionSlowOutputBytes: [64, 32],
+          codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
           codexActionStartedCount: 2,
           codexActionThreadIdPresent: true,
           codexActionToolSummaries: [
             {
               callCount: 1,
+              durationMsMax: 123,
+              durationMsTotal: 123,
               kind: "dynamic.tool.call",
               namespacePresent: true,
               outputBytesMax: 64,
@@ -785,9 +647,12 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
             },
             {
               callCount: 1,
+              durationMsMax: 60,
+              durationMsTotal: 60,
               kind: "command.execution",
               outputBytesMax: 32,
               outputBytesTotal: 32,
+              tool: "vault-cli.wearables.day",
             },
           ],
           codexActionTotalUnitMax: 82500,
@@ -802,7 +667,7 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
     if (!providerEntry?.redacted) {
       throw new Error("Expected a synthetic Codex action diagnostics entry.");
     }
-    expect(Object.keys(providerEntry.redacted)).toHaveLength(40);
+    expect(Object.keys(providerEntry.redacted)).toHaveLength(42);
     mocks.runHostedAssistantAutomationLane.mockResolvedValueOnce({
       deviceSyncProcessed: 0,
       deviceSyncSkipped: true,
@@ -828,9 +693,13 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
         codexActionProgressUpdateFirstCallElapsedMs: 2_400,
         codexActionProgressUpdateSentCount: 1,
         codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+        codexActionSlowOutputBytes: [64, 32],
+        codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
         codexActionToolSummaries: [
           {
             callCount: 1,
+            durationMsMax: 123,
+            durationMsTotal: 123,
             kind: "dynamic.tool.call",
             namespacePresent: true,
             outputBytesMax: 64,
@@ -839,9 +708,12 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
           },
           {
             callCount: 1,
+            durationMsMax: 60,
+            durationMsTotal: 60,
             kind: "command.execution",
             outputBytesMax: 32,
             outputBytesTotal: 32,
+            tool: "vault-cli.wearables.day",
           },
         ],
         codexActionTurnCorrelation: 281_474_976_710_655,

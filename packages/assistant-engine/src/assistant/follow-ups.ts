@@ -31,7 +31,7 @@ export async function registerDeliveredAssistantFollowUp(input: {
     schedule: { kind: 'at', at: dueAt.toISOString() },
     activeUntil: activeUntil.toISOString(),
     continuityPolicy: 'preserve',
-    assistantTargetOverride: { model: 'gpt-6.1-sol' },
+    assistantTargetOverride: { model: 'gpt-6.2-sol' },
     contextReferences: intent.automationContextReferences ?? [],
     route: {
       channel: intent.channel ?? intent.delivery.channel,
@@ -62,7 +62,10 @@ export async function readAssistantPendingFollowUps(input: {
   vault: string
   session: Pick<AssistantSession, 'binding'>
 }): Promise<AutomationQueryRecord[]> {
-  const records = await listAutomations(input.vault, { status: ['active', 'paused'] }).catch(() => [])
+  const records = await listAutomations(input.vault, {
+    followUpsOnly: true,
+    status: ['active', 'paused'],
+  }).catch(() => [])
   return records.filter((record) => record.followUpSourceIntentId
     && record.activeUntil && Date.parse(record.activeUntil) > Date.now()
     && assistantFollowUpMatchesSession(record, input.session)).slice(0, 2)
@@ -121,18 +124,15 @@ export async function resolveAssistantFollowUpTurnContext(input: {
   session: Pick<AssistantSession, 'binding'>
   privateConversation: boolean
   interactiveConversation: boolean
-  systemNotification: boolean
-  outputOnly: boolean
   providerTools: boolean
   onboardingGoalCheckin: boolean
-  supportsNativeResume: boolean
 }) {
   const record = input.privateConversation
     ? await readAssistantFollowUpForInvocation(input.message.vault, input.message.scheduledInvocationAuthority?.automationId)
     : null
   const invocation = record !== null
   const attachmentAllowed = input.privateConversation && !invocation
-    && !input.systemNotification && !input.outputOnly && !input.onboardingGoalCheckin && input.providerTools
+    && !input.onboardingGoalCheckin && input.providerTools
   const pending = input.privateConversation && input.interactiveConversation
     && !input.message.scheduledInvocationAuthority
     ? await readAssistantPendingFollowUps({ vault: input.message.vault, session: input.session })
@@ -143,7 +143,6 @@ export async function resolveAssistantFollowUpTurnContext(input: {
   return {
     invocation, attachmentAllowed, context,
     requiresExplicitHistory: invocation || input.onboardingGoalCheckin,
-    supportsNativeResume: input.supportsNativeResume && !invocation,
   }
 }
 

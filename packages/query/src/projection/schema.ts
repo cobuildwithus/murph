@@ -1,10 +1,12 @@
+import { constants, copyFileSync, existsSync, renameSync, rmSync } from "node:fs";
+import path from "node:path";
+
 import {
-  QUERY_DB_RELATIVE_PATH,
-  applySqliteRuntimeMigrations,
+  QUERY_PROJECTION_SECTION_RELATIVE_PATHS,
   openSqliteRuntimeDatabase,
   readSqliteRuntimeUserVersion,
   resolveRuntimePaths,
-  tableExists,
+  withImmediateTransaction,
 } from "@murphai/runtime-state/node";
 
 import type { QueryProjectionStatus } from "../query-projection-types.ts";
@@ -34,11 +36,19 @@ export const QUERY_PROJECTION_SCHEMA_ID = "murph.query-projection";
 // 34: Share wearable JSON field dictionaries and pin search rowids for rebuild compaction.
 // 35: Index allowlisted clinical-fact fields in private search.
 // 36: Cluster metric points by metric and descending time without a sort index.
-export const QUERY_PROJECTION_SQLITE_VERSION = 36;
+// 37: Rebuild device-first wearable selections and their daily metric provenance.
+// 38: Certify entities, metrics and wearables separately; drop the manifest table.
+// 39: One write-once SQLite file per section, replaced by rename.
+// 40: Rebuild steps selections with each stored total's day-end freshness.
+// 41: Rebuild daily steps after excluding invalid competing totals.
+// 42: Rebuild projections without individual Apple Health streams on combined-count days.
+// 43: Section-scoped source manifests and the reporting timezone in wearable generations.
+// 44: Present witnessed cross-source clinical parents before building entities and metrics.
+export const QUERY_PROJECTION_SQLITE_VERSION = 44;
 
+/** The absolute vault root whose projection section files are read or published. */
 export interface QueryProjectionLocation {
-  absolutePath: string;
-  dbPath: string;
+  vaultRoot: string;
 }
 
 interface QueryProjectionMetaRow {
@@ -97,55 +107,115 @@ export function parseJsonValue<TValue>(
   }
 }
 
-export function openQueryProjectionDatabase(
-  location: QueryProjectionLocation,
-  options: { create?: boolean; readOnly?: boolean; wearableOnly?: boolean } = {},
-): DatabaseSync {
-  const { wearableOnly = false, ...runtimeOptions } = options;
-  const database = openSqliteRuntimeDatabase(location.absolutePath, { ...runtimeOptions, pageSize: 8192 });
-
-  if (!(options.readOnly ?? false)) {
-    // Rebuilds replace whole tables. Zero retired payloads so compressed
-    // workspace snapshots do not carry bytes from earlier generations.
-    database.exec("PRAGMA secure_delete = ON;");
-    applySqliteRuntimeMigrations(database, {
-      migrations: [{
-        version: QUERY_PROJECTION_SQLITE_VERSION,
-        migrate(candidateDatabase) {
-          if (wearableOnly) ensureWearableQueryProjectionSchema(candidateDatabase);
-          else ensureQueryProjectionSchema(candidateDatabase);
-        },
-      }],
-      schemaVersion: QUERY_PROJECTION_SQLITE_VERSION,
-      storeName: "query projection",
-    });
-  }
-
-  return database;
-}
-
-/** Supported wearable core/version; global completeness is checked separately. */
-export function hasCurrentQueryProjectionSchema(database: DatabaseSync): boolean {
-  if (!hasWearableQueryProjectionTables(database)) return false;
-
-  return (
-    readMeta(database, "schema_version") === QUERY_PROJECTION_SCHEMA_ID &&
-    readSqliteRuntimeUserVersion(database) === QUERY_PROJECTION_SQLITE_VERSION
-  );
-}
-
 export function currentQueryProjectionLocation(vaultRoot: string): QueryProjectionLocation {
-  const runtimePaths = resolveRuntimePaths(vaultRoot);
+  return { vaultRoot: resolveRuntimePaths(vaultRoot).absoluteVaultRoot };
+}
 
-  return {
-    absolutePath: runtimePaths.queryDbPath,
-    dbPath: QUERY_DB_RELATIVE_PATH,
-  };
+export function queryProjectionSectionPath(
+  location: QueryProjectionLocation,
+  section: QueryProjectionSection,
+): string {
+  return path.join(location.vaultRoot, QUERY_PROJECTION_SECTION_RELATIVE_PATHS[section]);
+}
+
+/** Open one published section read-only. A section file is never modified
+ * after it is renamed into place, so an open handle is one whole generation. */
+export function openQueryProjectionSection(
+  location: QueryProjectionLocation,
+  section: QueryProjectionSection,
+): DatabaseSync {
+  const sectionPath = queryProjectionSectionPath(location, section);
+  if (!existsSync(sectionPath)) {
+    throw new Error(
+      `Query projection at ${QUERY_PROJECTION_SECTION_RELATIVE_PATHS[section]} is missing. Rebuild the projection and try again.`,
+    );
+  }
+  return openSqliteRuntimeDatabase(sectionPath, { create: false, readOnly: true });
+}
+
+/** A freshness-checked reader already owns its open generation. Direct store
+ * callers open the section at their supplied location for the duration of the read. */
+export function withSectionDatabase<T>(
+  source: QueryProjectionLocation | DatabaseSync,
+  section: QueryProjectionSection,
+  read: (database: DatabaseSync) => T,
+): T {
+  if (!("vaultRoot" in source)) return read(source);
+  const database = openQueryProjectionSection(source, section);
+  try {
+    return read(database);
+  } finally {
+    database.close();
+  }
+}
+
+/** Whether this build wrote the open section file. */
+export function isCurrentQueryProjectionSection(database: DatabaseSync): boolean {
+  return readSqliteRuntimeUserVersion(database) === QUERY_PROJECTION_SQLITE_VERSION
+    && readMeta(database, "schema_version") === QUERY_PROJECTION_SCHEMA_ID;
+}
+
+/** Write one section as a new file, then rename it over the published one.
+ * Rows, certificate and version commit together in the new file, and a reader
+ * opens either the previous whole file or this one. A failure leaves the
+ * published file as it was. */
+export function publishQueryProjectionSection(
+  location: QueryProjectionLocation,
+  section: QueryProjectionSection,
+  certificate: string,
+  insertRows: (database: DatabaseSync) => void,
+): void {
+  const sectionPath = queryProjectionSectionPath(location, section);
+  const buildPath = `${sectionPath}.tmp`;
+  // An interrupted publication leaves its build file behind.
+  rmSync(buildPath, { force: true });
+  // Nothing reads the build file before the rename, so its rollback journal
+  // stays in memory and no sidecar file is written.
+  const database = openSqliteRuntimeDatabase(buildPath, { journalMode: "MEMORY", pageSize: 8192 });
+  try {
+    database.exec("PRAGMA temp_store = MEMORY;");
+    withImmediateTransaction(database, () => {
+      database.exec(`
+        CREATE TABLE query_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        ${QUERY_PROJECTION_SECTION_SCHEMA_SQL[section]}
+        PRAGMA user_version = ${QUERY_PROJECTION_SQLITE_VERSION};
+      `);
+      insertRows(database);
+      database.exec(QUERY_PROJECTION_SECTION_INDEX_SQL[section]);
+      writeMeta(database, QUERY_PROJECTION_CERTIFICATE_KEY, certificate);
+      writeMeta(database, "schema_version", QUERY_PROJECTION_SCHEMA_ID);
+    });
+  } finally {
+    database.close();
+  }
+  renameSync(buildPath, sectionPath);
+}
+
+// Only a publisher holding a new lock generation can certify a matching
+// tentative file for unlocked reads. Keep pinned readers on their old inode.
+export const TENTATIVE_CERTIFICATE_PREFIX = "tentative:";
+
+export function certifyQueryProjectionSection(
+  location: QueryProjectionLocation,
+  section: QueryProjectionSection,
+  certificate: string,
+): void {
+  const published = queryProjectionSectionPath(location, section);
+  const buildPath = `${published}.tmp`;
+  rmSync(buildPath, { force: true });
+  copyFileSync(published, buildPath, constants.COPYFILE_FICLONE);
+  const database = openSqliteRuntimeDatabase(buildPath, { journalMode: "MEMORY" });
+  try {
+    writeMeta(database, QUERY_PROJECTION_CERTIFICATE_KEY, certificate);
+  } finally {
+    database.close();
+  }
+  renameSync(buildPath, published);
 }
 
 export function emptyQueryProjectionStatus(): QueryProjectionStatus {
   return {
-    dbPath: QUERY_DB_RELATIVE_PATH,
+    dbPath: QUERY_PROJECTION_SECTION_RELATIVE_PATHS.entities,
     exists: false,
     schemaVersion: null,
     builtAt: null,
@@ -155,48 +225,15 @@ export function emptyQueryProjectionStatus(): QueryProjectionStatus {
   };
 }
 
-// A partial store deliberately omits global tables. Even an older reader that
-// passed its freshness check before a version reset fails its table guard,
-// rather than reading empty global results from a newly published partial store.
-function ensureWearableQueryProjectionSchema(database: DatabaseSync): void {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS query_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
+export type QueryProjectionSection = keyof typeof QUERY_PROJECTION_SECTION_RELATIVE_PATHS;
 
-    CREATE TABLE IF NOT EXISTS query_wearable_summary_shapes (
-      shape_id INTEGER PRIMARY KEY,
-      keys_json TEXT NOT NULL
-    );
+/** `query_meta` key holding the canonical source manifest a section file was built from. */
+export const QUERY_PROJECTION_CERTIFICATE_KEY = "source_manifest";
 
-    CREATE TABLE IF NOT EXISTS query_wearable_summaries (
-      id TEXT PRIMARY KEY,
-      provider_scope_key TEXT NOT NULL,
-      provider_scope_json TEXT NOT NULL,
-      summary_kind TEXT NOT NULL,
-      summary_date TEXT,
-      sort_rank INTEGER NOT NULL,
-      summary_json TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS query_wearable_summaries_scope_kind_date_idx
-      ON query_wearable_summaries(provider_scope_key, summary_kind, summary_date DESC);
-    CREATE INDEX IF NOT EXISTS query_wearable_summaries_kind_date_idx
-      ON query_wearable_summaries(summary_kind, summary_date DESC);
-  `);
-}
-
-function hasWearableQueryProjectionTables(database: DatabaseSync): boolean {
-  return tableExists(database, "query_meta")
-    && tableExists(database, "query_wearable_summaries")
-    && tableExists(database, "query_wearable_summary_shapes");
-}
-
-export function ensureQueryProjectionSchema(database: DatabaseSync): void {
-  ensureWearableQueryProjectionSchema(database);
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS query_entities (
+/** The projection is three independently published sections, one file each. */
+const QUERY_PROJECTION_SECTION_SCHEMA_SQL: Record<QueryProjectionSection, string> = {
+  entities: `
+    CREATE TABLE query_entities (
       entity_id TEXT PRIMARY KEY,
       sort_rank INTEGER NOT NULL,
       primary_lookup_id TEXT NOT NULL,
@@ -213,15 +250,42 @@ export function ensureQueryProjectionSchema(database: DatabaseSync): void {
       entity_json TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS query_entities_family_idx ON query_entities(family);
-    CREATE INDEX IF NOT EXISTS query_entities_kind_idx ON query_entities(kind);
+    CREATE TABLE query_search_document (
+      rowid INTEGER PRIMARY KEY,
+      record_id TEXT NOT NULL UNIQUE,
+      alias_ids_json TEXT NOT NULL,
+      record_type TEXT NOT NULL,
+      kind TEXT,
+      stream TEXT,
+      title TEXT,
+      occurred_at TEXT,
+      date TEXT,
+      experiment_slug TEXT,
+      tags_json TEXT NOT NULL,
+      path TEXT NOT NULL,
+      title_text TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      tags_text TEXT NOT NULL,
+      structured_text TEXT NOT NULL
+    );
 
-    CREATE TABLE IF NOT EXISTS query_metric_payloads (
+    CREATE VIRTUAL TABLE query_search_fts USING fts5(
+      title_text,
+      body_text,
+      tags_text,
+      structured_text,
+      content = 'query_search_document',
+      content_rowid = 'rowid',
+      tokenize = 'unicode61 remove_diacritics 2 tokenchars ''-_'''
+    );
+  `,
+  metrics: `
+    CREATE TABLE query_metric_payloads (
       payload_id INTEGER PRIMARY KEY,
       metric_point_json TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS query_metric_points (
+    CREATE TABLE query_metric_points (
       id TEXT NOT NULL,
       metric_key TEXT NOT NULL,
       biomarker_key TEXT,
@@ -247,11 +311,7 @@ export function ensureQueryProjectionSchema(database: DatabaseSync): void {
       PRIMARY KEY (metric_key, effective_date DESC, observed_at DESC, id)
     ) WITHOUT ROWID;
 
-    CREATE INDEX IF NOT EXISTS query_metric_points_biomarker_latest_idx
-      ON query_metric_points(biomarker_key, effective_date DESC, observed_at DESC)
-      WHERE biomarker_key IS NOT NULL;
-
-    CREATE TABLE IF NOT EXISTS query_metric_targets (
+    CREATE TABLE query_metric_targets (
       id TEXT PRIMARY KEY,
       goal_id TEXT NOT NULL,
       metric_key TEXT NOT NULL,
@@ -261,81 +321,51 @@ export function ensureQueryProjectionSchema(database: DatabaseSync): void {
       target_unit TEXT NOT NULL,
       target_json TEXT NOT NULL
     );
-
-    CREATE INDEX IF NOT EXISTS query_metric_targets_goal_idx ON query_metric_targets(goal_id);
-    CREATE INDEX IF NOT EXISTS query_metric_targets_metric_idx ON query_metric_targets(metric_key);
-    CREATE INDEX IF NOT EXISTS query_metric_targets_biomarker_idx ON query_metric_targets(biomarker_key);
-
-    CREATE TABLE IF NOT EXISTS query_source_manifest (
-      relative_path TEXT PRIMARY KEY,
-      size_bytes INTEGER NOT NULL,
-      mtime_ms REAL NOT NULL
+  `,
+  wearables: `
+    CREATE TABLE query_wearable_summary_shapes (
+      shape_id INTEGER PRIMARY KEY,
+      keys_json TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS query_search_document (
-      rowid INTEGER PRIMARY KEY,
-      record_id TEXT NOT NULL UNIQUE,
-      alias_ids_json TEXT NOT NULL,
-      record_type TEXT NOT NULL,
-      kind TEXT,
-      stream TEXT,
-      title TEXT,
-      occurred_at TEXT,
-      date TEXT,
-      experiment_slug TEXT,
-      tags_json TEXT NOT NULL,
-      path TEXT NOT NULL,
-      title_text TEXT NOT NULL,
-      body_text TEXT NOT NULL,
-      tags_text TEXT NOT NULL,
-      structured_text TEXT NOT NULL
+    CREATE TABLE query_wearable_summaries (
+      id TEXT PRIMARY KEY,
+      provider_scope_key TEXT NOT NULL,
+      provider_scope_json TEXT NOT NULL,
+      summary_kind TEXT NOT NULL,
+      summary_date TEXT,
+      sort_rank INTEGER NOT NULL,
+      summary_json TEXT NOT NULL
     );
+  `,
+};
 
-    CREATE INDEX IF NOT EXISTS query_search_document_record_type_idx ON query_search_document(record_type);
-    CREATE INDEX IF NOT EXISTS query_search_document_kind_idx ON query_search_document(kind);
-    CREATE INDEX IF NOT EXISTS query_search_document_stream_idx ON query_search_document(stream);
-    CREATE INDEX IF NOT EXISTS query_search_document_experiment_idx ON query_search_document(experiment_slug);
+const QUERY_PROJECTION_SECTION_INDEX_SQL: Record<QueryProjectionSection, string> = {
+  entities: `
+    CREATE INDEX query_entities_family_idx ON query_entities(family);
+    CREATE INDEX query_entities_kind_idx ON query_entities(kind);
+    CREATE INDEX query_search_document_record_type_idx ON query_search_document(record_type);
+    CREATE INDEX query_search_document_kind_idx ON query_search_document(kind);
+    CREATE INDEX query_search_document_stream_idx ON query_search_document(stream);
+    CREATE INDEX query_search_document_experiment_idx ON query_search_document(experiment_slug);
+  `,
+  metrics: `
+    CREATE INDEX query_metric_points_biomarker_latest_idx
+      ON query_metric_points(biomarker_key, effective_date DESC, observed_at DESC)
+      WHERE biomarker_key IS NOT NULL;
+    CREATE INDEX query_metric_targets_goal_idx ON query_metric_targets(goal_id);
+    CREATE INDEX query_metric_targets_metric_idx ON query_metric_targets(metric_key);
+    CREATE INDEX query_metric_targets_biomarker_idx ON query_metric_targets(biomarker_key);
+  `,
+  wearables: `
+    CREATE INDEX query_wearable_summaries_scope_kind_date_idx
+      ON query_wearable_summaries(provider_scope_key, summary_kind, summary_date DESC);
+    CREATE INDEX query_wearable_summaries_kind_date_idx
+      ON query_wearable_summaries(summary_kind, summary_date DESC);
+  `,
+};
 
-    CREATE VIRTUAL TABLE IF NOT EXISTS query_search_fts USING fts5(
-      title_text,
-      body_text,
-      tags_text,
-      structured_text,
-      content = 'query_search_document',
-      content_rowid = 'rowid',
-      tokenize = 'unicode61 remove_diacritics 2 tokenchars ''-_'''
-    );
-  `);
-}
-
-export function hasQueryProjectionTables(database: DatabaseSync): boolean {
-  return (
-    tableExists(database, "query_entities") &&
-    tableExists(database, "query_metric_points") &&
-    tableExists(database, "query_metric_payloads") &&
-    tableExists(database, "query_metric_targets") &&
-    tableExists(database, "query_wearable_summaries") &&
-    tableExists(database, "query_wearable_summary_shapes") &&
-    tableExists(database, "query_source_manifest") &&
-    tableExists(database, "query_search_document") &&
-    tableExists(database, "query_search_fts")
-  );
-}
-
-export function assertQueryProjectionTables(
-  database: DatabaseSync,
-  location: QueryProjectionLocation,
-  scope: "global" | "wearable" = "global",
-): void {
-  const hasTables = scope === "wearable"
-    ? hasWearableQueryProjectionTables(database)
-    : hasQueryProjectionTables(database);
-  if (!hasTables) {
-    throw new Error(
-      `Query projection at ${location.dbPath} is missing required tables. Rebuild the projection and try again.`,
-    );
-  }
-}
+export const QUERY_PROJECTION_SECTION_NAMES = Object.keys(QUERY_PROJECTION_SECTION_SCHEMA_SQL) as QueryProjectionSection[];
 
 export function readMeta(database: DatabaseSync, key: string): string | null {
   const row = database.prepare("SELECT value FROM query_meta WHERE key = ?").get(key);

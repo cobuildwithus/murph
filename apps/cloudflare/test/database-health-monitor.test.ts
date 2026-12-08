@@ -57,7 +57,8 @@ interface LinqRequestBody {
       value: string;
     }>;
   };
-  to: string[];
+  /** The chat the page was sent into, read from the request path. */
+  chatId: string;
 }
 
 describe("database health monitor", () => {
@@ -341,13 +342,13 @@ describe("database health monitor", () => {
     const first = await readLinqRequestBody(harness.primaryLinqRequests[0]);
     const second = await readLinqRequestBody(harness.primaryLinqRequests[1]);
     expect(new URL(harness.primaryLinqRequests[0]?.url ?? "").pathname)
-      .toBe("/api/partner/v3/messages");
+      .toBe("/api/partner/v3/chats/chat_test/messages");
     expect(harness.primaryLinqRequests[0]?.headers.get("idempotency-key"))
       .toBe(first.message.idempotency_key);
     expect(first.message.parts[0]?.value).toContain("PgBouncer wait 8s");
     expect(first.message.parts[0]?.value).toContain("UTC");
-    expect(first.to).toEqual(["+12025550123"]);
-    expect(first).not.toHaveProperty("from");
+    expect(first.chatId).toBe("chat_test");
+    expect(first).not.toHaveProperty("to");
     expect(second.message.parts[0]?.value).not.toBe(first.message.parts[0]?.value);
     expect(second.message.idempotency_key).not.toBe(first.message.idempotency_key);
     expect(second.message.parts[0]?.value).toContain("PgBouncer wait 12s");
@@ -374,7 +375,7 @@ describe("database health monitor", () => {
     ]);
     expect(harness.primaryLinqRequests.map((request) =>
       new URL(request.url).pathname
-    )).toEqual(["/private/partner/v3/messages"]);
+    )).toEqual(["/private/partner/v3/chats/chat_test/messages"]);
     expect([
       ...harness.primaryLinqHealthRequests,
       ...harness.primaryLinqRequests,
@@ -427,8 +428,8 @@ describe("database health monitor", () => {
     const bodies = await Promise.all(
       harness.allLinqRequests.map(readLinqRequestBody),
     );
-    const primary = bodies.find((body) => body.to[0] === "+12025550123");
-    const secondary = bodies.find((body) => body.to[0] === "+12025550124");
+    const primary = bodies.find((body) => body.chatId === "chat_test");
+    const secondary = bodies.find((body) => body.chatId === "chat_secondary_test");
     expect(primary).toBeDefined();
     expect(secondary).toBeDefined();
     expect(secondary?.message.parts).toEqual(primary?.message.parts);
@@ -578,10 +579,10 @@ describe("database health monitor", () => {
       harness.allLinqRequests.map(readLinqRequestBody),
     );
     const primaryBodies = bodies.filter(
-      (body) => body.to[0] === "+12025550123",
+      (body) => body.chatId === "chat_test",
     );
     const secondaryBodies = bodies.filter(
-      (body) => body.to[0] === "+12025550124",
+      (body) => body.chatId === "chat_secondary_test",
     );
     expect(primaryBodies).toHaveLength(2);
     expect(secondaryBodies).toHaveLength(2);
@@ -604,62 +605,7 @@ describe("database health monitor", () => {
     expect(harness.primaryLinqRequests).toHaveLength(1);
     await expect(
       readLinqRequestBody(harness.primaryLinqRequests[0]),
-    ).resolves.toMatchObject({ to: ["+12025550123"] });
-  });
-
-  it("attempts the healthy secondary when primary identity is known but its chat is unhealthy", async () => {
-    const harness = createMonitorHarness({
-      linqChatHealthStatus: "AT_RISK",
-      metricsBody: buildMetricsBody({
-        branchId: BRANCH_ID,
-        clientWaitSeconds: 8,
-      }),
-    });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-      .toMatchObject({ outcome: "alert_failed" });
-    expect(harness.allLinqRequests).toHaveLength(1);
-    await expect(
-      readLinqRequestBody(harness.allLinqRequests[0]),
-    ).resolves.toMatchObject({
-      message: {
-        idempotency_key: "murph-db-1-1-recipient-2",
-      },
-      to: ["+12025550124"],
-    });
-    expect(harness.monitor.readAlertState()).toMatchObject({
-      pendingAlertIdempotencyKey: "murph-db-1-1",
-      pendingAlertMessage: expect.any(String),
-    });
-  });
-
-  it("attempts the healthy secondary when primary identity is known but its line health is unavailable", async () => {
-    const harness = createMonitorHarness({
-      linqHealthResponses: [
-        () => Response.json(createLinqChatResponseBody()),
-        () => new Response(null, { status: 503 }),
-      ],
-      metricsBody: buildMetricsBody({
-        branchId: BRANCH_ID,
-        clientWaitSeconds: 8,
-      }),
-    });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-      .toMatchObject({ outcome: "alert_failed" });
-    expect(harness.allLinqRequests).toHaveLength(1);
-    await expect(
-      readLinqRequestBody(harness.allLinqRequests[0]),
-    ).resolves.toMatchObject({
-      message: {
-        idempotency_key: "murph-db-1-1-recipient-2",
-      },
-      to: ["+12025550124"],
-    });
-    expect(harness.monitor.readAlertState()).toMatchObject({
-      pendingAlertIdempotencyKey: "murph-db-1-1",
-      pendingAlertMessage: expect.any(String),
-    });
+    ).resolves.toMatchObject({ chatId: "chat_test" });
   });
 
   it("replays stable per-recipient keys after an unhealthy primary recovers", async () => {
@@ -716,20 +662,24 @@ describe("database health monitor", () => {
     });
   });
 
-  it("fails closed when the secondary direct chat is missing", () => {
-    expect(() =>
-      createMonitorHarness({ omitSecondaryLinqChatId: true })
-    ).toThrowError(
-      "HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID is required.",
-    );
-  });
+  it.each([
+    { label: "missing", omitSecondaryLinqChatId: true },
+    { label: "blank", secondaryLinqChatId: "   " },
+  ])("pages only the primary chat when the secondary is $label", async ({ label: _label, ...input }) => {
+    const harness = createMonitorHarness({
+      ...input,
+      metricsBody: buildMetricsBody({ branchId: BRANCH_ID, clientWaitSeconds: 8 }),
+    });
 
-  it("fails closed when the secondary direct chat is blank", () => {
-    expect(() =>
-      createMonitorHarness({ secondaryLinqChatId: "   " })
-    ).toThrowError(
-      "HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID is required.",
-    );
+    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
+      .toMatchObject({ outcome: "alert_sent" });
+    expect(harness.allLinqRequests).toHaveLength(1);
+    await expect(readLinqRequestBody(harness.allLinqRequests[0])).resolves
+      .toMatchObject({ chatId: "chat_test", message: { idempotency_key: "murph-db-1-1" } });
+    expect(harness.monitor.readAlertState()).toMatchObject({
+      pendingAlertIdempotencyKey: null,
+      pendingAlertMessage: null,
+    });
   });
 
   it("rejects duplicate direct-chat configuration", () => {
@@ -830,51 +780,39 @@ describe("database health monitor", () => {
     ).toContain("Checked 00:45 UTC");
   });
 
-  it.each(["AT_RISK", "CRITICAL", "OPTED_OUT"] as const)(
-    "suppresses the message post when Linq chat health is %s",
-    async (linqChatHealthStatus) => {
-      const harness = createMonitorHarness({
-        linqChatHealthStatus,
-        metricsBody: buildMetricsBody({
-          branchId: BRANCH_ID,
-          clientWaitSeconds: 8,
-        }),
-      });
-
-      await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-        .toMatchObject({ outcome: "alert_failed" });
-
-      expect(harness.primaryLinqHealthRequests).toHaveLength(2);
-      expect(harness.primaryLinqRequests).toEqual([]);
-      expect(harness.allLinqRequests).toHaveLength(1);
-      await expect(
-        readLinqRequestBody(harness.allLinqRequests[0]),
-      ).resolves.toMatchObject({ to: ["+12025550124"] });
+  it.each([
+    { label: "at-risk chat", linqChatHealthStatus: "AT_RISK" },
+    { label: "critical chat", linqChatHealthStatus: "CRITICAL" },
+    { label: "opted-out chat", linqChatHealthStatus: "OPTED_OUT" },
+    { label: "at-risk line", linqLineReputationStatus: "AT_RISK" },
+    { label: "critical line", linqLineReputationStatus: "CRITICAL" },
+    {
+      label: "unavailable line health",
+      linqHealthResponses: [
+        () => Response.json(createLinqChatResponseBody()),
+        () => new Response(null, { status: 503 }),
+      ],
     },
-  );
+  ] as const)("preserves the pending page and sends only to the healthy secondary for $label", async (input) => {
+    const harness = createMonitorHarness({
+      ...input,
+      metricsBody: buildMetricsBody({ branchId: BRANCH_ID, clientWaitSeconds: 8 }),
+    });
 
-  it.each(["AT_RISK", "CRITICAL"] as const)(
-    "suppresses the message post when Linq line reputation is %s",
-    async (linqLineReputationStatus) => {
-      const harness = createMonitorHarness({
-        linqLineReputationStatus,
-        metricsBody: buildMetricsBody({
-          branchId: BRANCH_ID,
-          clientWaitSeconds: 8,
-        }),
-      });
-
-      await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-        .toMatchObject({ outcome: "alert_failed" });
-
-      expect(harness.primaryLinqHealthRequests).toHaveLength(2);
-      expect(harness.primaryLinqRequests).toEqual([]);
-      expect(harness.allLinqRequests).toHaveLength(1);
-      await expect(
-        readLinqRequestBody(harness.allLinqRequests[0]),
-      ).resolves.toMatchObject({ to: ["+12025550124"] });
-    },
-  );
+    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
+      .toMatchObject({ outcome: "alert_failed" });
+    expect(harness.primaryLinqHealthRequests).toHaveLength(2);
+    expect(harness.primaryLinqRequests).toEqual([]);
+    expect(harness.allLinqRequests).toHaveLength(1);
+    await expect(readLinqRequestBody(harness.allLinqRequests[0])).resolves.toMatchObject({
+      message: { idempotency_key: "murph-db-1-1-recipient-2" },
+      chatId: "chat_secondary_test",
+    });
+    expect(harness.monitor.readAlertState()).toMatchObject({
+      pendingAlertIdempotencyKey: "murph-db-1-1",
+      pendingAlertMessage: expect.any(String),
+    });
+  });
 
   it.each([
     {
@@ -982,7 +920,7 @@ describe("database health monitor", () => {
       expect(harness.allLinqRequests).toHaveLength(1);
       await expect(
         readLinqRequestBody(harness.allLinqRequests[0]),
-      ).resolves.toMatchObject({ to: ["+12025550124"] });
+      ).resolves.toMatchObject({ chatId: "chat_secondary_test" });
     },
   );
 
@@ -1004,73 +942,26 @@ describe("database health monitor", () => {
     expect(harness.allLinqRequests).toEqual([]);
   });
 
-  it("cancels a Linq health body whose declared length exceeds the response cap", async () => {
+  it.each([
+    { label: "declared oversized body", contentLength: 256 * 1_024 + 1, chunkSizes: [1] },
+    { label: "underreported stream", contentLength: 1, chunkSizes: [256 * 1_024, 1] },
+  ])("cancels a Linq health $label at the response cap", async ({ contentLength, chunkSizes }) => {
     const cancelBody = vi.fn();
     const harness = createMonitorHarness({
-      linqHealthResponses: [
-        () =>
-          new Response(
-            new ReadableStream<Uint8Array>({
-              cancel: cancelBody,
-              start(controller) {
-                controller.enqueue(new Uint8Array([123]));
-              },
-            }),
-            {
-              headers: {
-                "content-length": String(256 * 1_024 + 1),
-              },
-              status: 200,
-            },
-          ),
-      ],
-      metricsBody: buildMetricsBody({
-        branchId: BRANCH_ID,
-        clientWaitSeconds: 8,
-      }),
+      linqHealthResponses: [() => new Response(
+        new ReadableStream<Uint8Array>({
+          cancel: cancelBody,
+          start(controller) {
+            for (const size of chunkSizes) controller.enqueue(new Uint8Array(size));
+          },
+        }),
+        { headers: { "content-length": String(contentLength) }, status: 200 },
+      )],
+      metricsBody: buildMetricsBody({ branchId: BRANCH_ID, clientWaitSeconds: 8 }),
     });
 
     await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
       .toMatchObject({ outcome: "alert_failed" });
-
-    expect(cancelBody).toHaveBeenCalledTimes(1);
-    expect(harness.allLinqRequests).toEqual([]);
-    expect(harness.monitor.readAlertState()).toMatchObject({
-      pendingAlertIdempotencyKey: expect.any(String),
-      pendingAlertMessage: expect.any(String),
-    });
-  });
-
-  it("cancels an underreported Linq health stream after it crosses the response cap", async () => {
-    const cancelBody = vi.fn();
-    const harness = createMonitorHarness({
-      linqHealthResponses: [
-        () =>
-          new Response(
-            new ReadableStream<Uint8Array>({
-              cancel: cancelBody,
-              start(controller) {
-                controller.enqueue(new Uint8Array(256 * 1_024));
-                controller.enqueue(new Uint8Array(1));
-              },
-            }),
-            {
-              headers: {
-                "content-length": "1",
-              },
-              status: 200,
-            },
-          ),
-      ],
-      metricsBody: buildMetricsBody({
-        branchId: BRANCH_ID,
-        clientWaitSeconds: 8,
-      }),
-    });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-      .toMatchObject({ outcome: "alert_failed" });
-
     expect(cancelBody).toHaveBeenCalledTimes(1);
     expect(harness.allLinqRequests).toEqual([]);
     expect(harness.monitor.readAlertState()).toMatchObject({
@@ -1371,19 +1262,20 @@ describe("database health monitor", () => {
     expect(harness.primaryLinqRequests).toEqual([]);
   });
 
-  it("retries a safe partial scrape when the connection-error family is missing", async () => {
+  it.each([
+    "planetscale_edge_postgres_connection_errors_total",
+    "planetscale_postgres_connection_state",
+  ])("confirms a safe missing %s family before counting the check", async (missingMetric) => {
     const completeMetricsBody = buildMetricsBody({ branchId: BRANCH_ID });
     const partialMetricsBody = completeMetricsBody.replace(
-      /^planetscale_edge_postgres_connection_errors_total.*$/gmu,
+      new RegExp(`^${missingMetric}.*$`, "gmu"),
       "",
     );
     let scrapeAttempt = 0;
     const harness = createMonitorHarness({
       readMetricsBody() {
         scrapeAttempt += 1;
-        return scrapeAttempt === 1
-          ? partialMetricsBody
-          : completeMetricsBody;
+        return scrapeAttempt === 1 ? partialMetricsBody : completeMetricsBody;
       },
     });
 
@@ -1392,7 +1284,6 @@ describe("database health monitor", () => {
       outcome: "healthy",
       sampleStatus: "ok",
     });
-
     expect(harness.planetScaleRequests).toHaveLength(4);
     expect(harness.retryWaits).toEqual([1_000]);
     expect(harness.monitor.readRecentSamples()).toEqual([
@@ -1403,32 +1294,6 @@ describe("database health monitor", () => {
       }),
     ]);
     expect(harness.primaryLinqRequests).toEqual([]);
-  });
-
-  it("confirms a safe missing Postgres-state family before counting the check", async () => {
-    const completeMetricsBody = buildMetricsBody({ branchId: BRANCH_ID });
-    const partialMetricsBody = completeMetricsBody.replace(
-      /^planetscale_postgres_connection_state.*$/gmu,
-      "",
-    );
-    let scrapeAttempt = 0;
-    const harness = createMonitorHarness({
-      readMetricsBody() {
-        scrapeAttempt += 1;
-        return scrapeAttempt === 1
-          ? partialMetricsBody
-          : completeMetricsBody;
-      },
-    });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves.toEqual({
-      conditions: [],
-      outcome: "healthy",
-      sampleStatus: "ok",
-    });
-
-    expect(harness.planetScaleRequests).toHaveLength(4);
-    expect(harness.retryWaits).toEqual([1_000]);
     expect(harness.monitor.readAlertState()).toMatchObject({
       consecutiveScrapeFailures: 0,
       incidentOpen: false,
@@ -2543,28 +2408,6 @@ describe("database health monitor", () => {
     expect(harness.retryWaits).toEqual([1_000]);
   });
 
-  it("pages an available unsafe signal without retrying a missing connection-error family", async () => {
-    const partialMetricsBody = buildMetricsBody({
-      branchId: BRANCH_ID,
-      clientWaitSeconds: 8,
-    }).replace(
-      /^planetscale_edge_postgres_connection_errors_total.*$/gmu,
-      "",
-    );
-    const harness = createMonitorHarness({ metricsBody: partialMetricsBody });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-      .toMatchObject({
-        conditions: [{ kind: "client_wait", seconds: 8 }],
-        outcome: "alert_sent",
-        sampleStatus: "failed",
-      });
-
-    expect(harness.planetScaleRequests).toHaveLength(2);
-    expect(harness.retryWaits).toEqual([]);
-    expect(harness.primaryLinqRequests).toHaveLength(1);
-  });
-
   it("does not delay a known pooled delta when the direct port is missing", async () => {
     let metricsBody = buildMetricsBody({
       branchId: BRANCH_ID,
@@ -3084,67 +2927,35 @@ describe("database health monitor", () => {
     });
   });
 
-  it("keeps an available unsafe signal when a present family lacks its required pod label", async () => {
-    const completeMaxConnectionsLine =
-      "planetscale_postgres_settings_max_connections{"
-      + `planetscale_database_branch_id="${BRANCH_ID}",`
-      + 'planetscale_pod="pod-primary",planetscale_role="primary"} 50';
-    const structurallyIncompleteMetricsBody = buildMetricsBody({
-      branchId: BRANCH_ID,
-      clientWaitSeconds: 8,
-    }).replace(
-      completeMaxConnectionsLine,
-      "planetscale_postgres_settings_max_connections{"
-      + `planetscale_database_branch_id="${BRANCH_ID}",`
-      + 'planetscale_role="primary"} 50',
-    );
-    const harness = createMonitorHarness({
-      metricsBody: structurallyIncompleteMetricsBody,
-    });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-      .toMatchObject({
-        conditions: [
-          {
-            kind: "client_wait",
-            seconds: 8,
-            waitingConnections: 3,
-          },
-        ],
-        outcome: "alert_sent",
-        sampleStatus: "failed",
-      });
-    expect(harness.monitor.readRecentSamples()[0]).toMatchObject({
-      clientWaitSeconds: 8,
-      failureCode: "required_metrics_missing",
+  it.each([
+    {
+      label: "missing connection errors",
+      pattern: /^planetscale_edge_postgres_connection_errors_total.*$/gmu,
+      replacement: "",
+      postgresMaxConnections: 50,
+    },
+    {
+      label: "missing max connections",
+      pattern: /^planetscale_postgres_settings_max_connections.*$/gmu,
+      replacement: "",
       postgresMaxConnections: null,
-      scrapeStatus: "failed",
+    },
+    {
+      label: "max connections without a pod label",
+      pattern: /^(planetscale_postgres_settings_max_connections\{[^\n]*)planetscale_pod="pod-primary",/gmu,
+      replacement: "$1",
+      postgresMaxConnections: null,
+    },
+  ])("pages available pressure without retrying $label", async ({ pattern, replacement, postgresMaxConnections }) => {
+    const metricsBody = buildMetricsBody({ branchId: BRANCH_ID, clientWaitSeconds: 8 })
+      .replace(pattern, replacement);
+    const harness = createMonitorHarness({ metricsBody });
+
+    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves.toMatchObject({
+      conditions: [{ kind: "client_wait", seconds: 8, waitingConnections: 3 }],
+      outcome: "alert_sent",
+      sampleStatus: "failed",
     });
-  });
-
-  it("still pages an available unsafe signal when another metric is missing", async () => {
-    const partialMetricsBody = buildMetricsBody({
-      branchId: BRANCH_ID,
-      clientWaitSeconds: 8,
-    }).replace(
-      /^planetscale_postgres_settings_max_connections.*$/mu,
-      "",
-    );
-    const harness = createMonitorHarness({ metricsBody: partialMetricsBody });
-
-    await expect(harness.runScheduledCheck(FIVE_MINUTES_MS)).resolves
-      .toMatchObject({
-        conditions: [
-          {
-            kind: "client_wait",
-            seconds: 8,
-            waitingConnections: 3,
-          },
-        ],
-        outcome: "alert_sent",
-        sampleStatus: "failed",
-      });
-
     expect(harness.primaryLinqRequests).toHaveLength(1);
     expect(harness.planetScaleRequests).toHaveLength(2);
     expect(harness.retryWaits).toEqual([]);
@@ -3153,7 +2964,7 @@ describe("database health monitor", () => {
     expect(harness.monitor.readRecentSamples()[0]).toMatchObject({
       clientWaitSeconds: 8,
       failureCode: "required_metrics_missing",
-      postgresMaxConnections: null,
+      postgresMaxConnections,
       scrapeStatus: "failed",
     });
   });
@@ -3292,9 +3103,9 @@ describe("database health monitor", () => {
         body.message.parts[0]?.value
         === combinedAlert.message.parts[0]?.value,
     );
-    expect(combinedAttempts.map((body) => body.to[0]).sort()).toEqual([
-      "+12025550123",
-      "+12025550124",
+    expect(combinedAttempts.map((body) => body.chatId).sort()).toEqual([
+      "chat_secondary_test",
+      "chat_test",
     ]);
   });
 
@@ -3398,9 +3209,9 @@ describe("database health monitor", () => {
       (body) =>
         body.message.parts[0]?.value === pressurePending.pendingAlertMessage,
     );
-    expect(pressureAttempts.map((body) => body.to[0]).sort()).toEqual([
-      "+12025550123",
-      "+12025550124",
+    expect(pressureAttempts.map((body) => body.chatId).sort()).toEqual([
+      "chat_secondary_test",
+      "chat_test",
     ]);
     expect(pressureAttempts.map(
       (body) => body.message.idempotency_key,
@@ -3526,9 +3337,9 @@ describe("database health monitor", () => {
       (body) =>
         body.message.parts[0]?.value === pressurePending.pendingAlertMessage,
     );
-    expect(pressureAttempts.map((body) => body.to[0]).sort()).toEqual([
-      "+12025550123",
-      "+12025550124",
+    expect(pressureAttempts.map((body) => body.chatId).sort()).toEqual([
+      "chat_secondary_test",
+      "chat_test",
     ]);
     expect(pressureAttempts.map(
       (body) => body.message.idempotency_key,
@@ -3647,9 +3458,9 @@ describe("database health monitor", () => {
       (body) =>
         body.message.parts[0]?.value === mixedPending.pendingAlertMessage,
     );
-    expect(mixedAttempts.map((body) => body.to[0]).sort()).toEqual([
-      "+12025550123",
-      "+12025550124",
+    expect(mixedAttempts.map((body) => body.chatId).sort()).toEqual([
+      "chat_secondary_test",
+      "chat_test",
     ]);
     expect(mixedAttempts.map(
       (body) => body.message.idempotency_key,
@@ -3802,11 +3613,11 @@ describe("database health monitor", () => {
       || body.message.parts[0]?.value
       === secondTelemetryAlert.message.parts[0]?.value
     );
-    expect(telemetryAttempts.map((body) => body.to[0]).sort()).toEqual([
-      "+12025550123",
-      "+12025550123",
-      "+12025550124",
-      "+12025550124",
+    expect(telemetryAttempts.map((body) => body.chatId).sort()).toEqual([
+      "chat_secondary_test",
+      "chat_secondary_test",
+      "chat_test",
+      "chat_test",
     ]);
     expect(secondTelemetryAlert.message.idempotency_key)
       .not.toBe(firstTelemetryAlert.message.idempotency_key);
@@ -4961,7 +4772,7 @@ describe("database health monitor", () => {
 function createMonitorHarness(input: {
   linqApiBaseUrl?: string;
   linqChatHealthStatus?: "AT_RISK" | "CRITICAL" | "HEALTHY" | "OPTED_OUT";
-  linqHealthResponses?: Array<() => Response | Promise<Response>>;
+  linqHealthResponses?: ReadonlyArray<() => Response | Promise<Response>>;
   linqLineReputationStatus?: "AT_RISK" | "CRITICAL" | "HEALTHY";
   linqPhoneNumbersBody?: unknown;
   linqResponses?: Array<() => Response | Promise<Response>>;
@@ -5082,7 +4893,7 @@ function createMonitorHarness(input: {
       }
       allLinqRequests.push(request);
       const body = await readLinqRequestBody(request);
-      if (body.to[0] === "+12025550124") {
+      if (body.chatId === secondaryLinqChatId) {
         const next = secondaryLinqResponses.shift();
         return next ? await next() : new Response(null, { status: 202 });
       }
@@ -5275,7 +5086,11 @@ async function readLinqRequestBody(
   if (!request) {
     throw new Error("Expected a Linq request.");
   }
-  return await request.clone().json() as LinqRequestBody;
+  const chatId = /\/chats\/([^/]+)\/messages$/u.exec(new URL(request.url).pathname)?.[1];
+  if (!chatId) {
+    throw new Error("Expected a Linq chat message request.");
+  }
+  return { ...await request.clone().json() as Omit<LinqRequestBody, "chatId">, chatId };
 }
 
 function expectObservationScopedDatabaseOpening(

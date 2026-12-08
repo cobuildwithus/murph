@@ -59,24 +59,3 @@ for (const route of ["/clubs", "/security", "/refer", "/compare"]) {
   });
 }
 
-test("changelog archive navigates to older editions and back", async ({ page }) => {
-  test.setTimeout(180_000);
-  await page.goto("/changelog");
-  const editions = page.locator('[id^="edition-"]');
-  const currentEditionIds = await editions.evaluateAll((elements) => elements.map((element) => element.id));
-  expect(currentEditionIds.length).toBeGreaterThan(0);
-  const pagination = page.getByRole("navigation", { name: "Changelog pages" });
-  const older = pagination.getByRole("link", { name: "Older", exact: true });
-  const olderHref = await older.getAttribute("href");
-  expect(olderHref).toBeTruthy();
-  const olderUrl = new URL(olderHref!, page.url()).toString();
-  await older.click();
-  await expect(page).toHaveURL(olderUrl);
-  await expect(pagination.getByRole("link", { name: "Page 2", exact: true })).toHaveAttribute("aria-current", "page");
-  const olderEditionIds = await editions.evaluateAll((elements) => elements.map((element) => element.id));
-  expect(olderEditionIds.length).toBeGreaterThan(0);
-  expect(olderEditionIds.every((id) => !currentEditionIds.includes(id))).toBe(true);
-  await pagination.getByRole("link", { name: "Newer", exact: true }).click();
-  await expect(page).toHaveURL(/\/changelog$/u);
-  await expect.poll(() => editions.evaluateAll((elements) => elements.map((element) => element.id))).toEqual(currentEditionIds);
-});

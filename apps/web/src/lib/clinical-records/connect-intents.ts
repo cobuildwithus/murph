@@ -27,18 +27,9 @@ export interface ClinicalRecordConnectIntent {
 export async function createClinicalRecordConnectIntent(input: {
   memberId: string;
   now?: Date;
-  providerDirectoryEntryId?: string | null;
   request: Request;
 }): Promise<{ claim: string; connectUrl: string; expiresAt: string }> {
   const now = input.now ?? new Date();
-  const providerDirectoryEntryId = normalizeProviderEntryId(input.providerDirectoryEntryId);
-  if (input.providerDirectoryEntryId && !providerDirectoryEntryId) {
-    throw clinicalRecordsError({
-      code: "CLINICAL_RECORD_PROVIDER_NOT_FOUND",
-      httpStatus: 404,
-      message: "The selected Clinical Records provider is unavailable.",
-    });
-  }
   const claim = `${CLAIM_PREFIX}${randomBytes(CLAIM_BYTES).toString("base64url")}`;
   const claimHash = hashClaim(claim);
   const expiresAt = new Date(now.getTime() + CLAIM_TTL_MS);
@@ -54,7 +45,7 @@ export async function createClinicalRecordConnectIntent(input: {
       `;
       await tx.clinicalRecordOauthSession.updateMany({
         data: { consumedAt: now },
-        where: { consumedAt: null, memberId: input.memberId },
+        where: { appReturn: null, consumedAt: null, memberId: input.memberId },
       });
       await tx.clinicalRecordConnectIntent.deleteMany({
         where: {
@@ -66,7 +57,6 @@ export async function createClinicalRecordConnectIntent(input: {
         data: {
           claimHash,
           memberId: input.memberId,
-          providerDirectoryEntryId,
           createdAt: now,
           expiresAt,
         },
@@ -100,7 +90,7 @@ export async function claimClinicalRecordConnectIntentForStart(input: {
 }): Promise<ClinicalRecordConnectIntent> {
   const now = input.now ?? new Date();
   const claimHash = normalizeClaimHash(input.claim);
-  const providerDirectoryEntryId = normalizeProviderEntryId(input.providerDirectoryEntryId);
+  const providerDirectoryEntryId = resolveClinicalProviderDirectoryEntry(input.providerDirectoryEntryId, input.memberId)?.id;
   if (!claimHash || !providerDirectoryEntryId) {
     throw invalidIntentError();
   }
@@ -192,12 +182,6 @@ export async function completeClinicalRecordConnectIntent(
 
 export function normalizeClinicalRecordConnectIntentClaim(claim: string): string | null {
   return normalizeClaimHash(claim);
-}
-
-function normalizeProviderEntryId(value: string | null | undefined): string | null {
-  if (value === null || value === undefined || !value.trim()) return null;
-  const entry = resolveClinicalProviderDirectoryEntry(value);
-  return entry?.id ?? null;
 }
 
 function normalizeClaimHash(claim: string): string | null {

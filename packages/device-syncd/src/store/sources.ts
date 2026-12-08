@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type { DatabaseSync } from "node:sqlite";
 
 import { withImmediateTransaction } from "@murphai/runtime-state/node";
@@ -116,7 +117,7 @@ function hasOwnInputProperty<T extends object>(
 
 function expectString(value: unknown, field: string): string {
   if (typeof value !== "string") {
-    throw new TypeError(`Expected ${field} to be a string.`);
+    throw new ContractValidationError(`Expected ${field} to be a string.`);
   }
 
   return value;
@@ -132,7 +133,7 @@ function expectNullableString(value: unknown, field: string): string | null {
 
 function expectPositiveInteger(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-    throw new TypeError(`Expected ${field} to be a positive integer.`);
+    throw new ContractValidationError(`Expected ${field} to be a positive integer.`);
   }
   return value;
 }
@@ -154,7 +155,7 @@ function expectDeviceConnectionSourceStatus(
     return value;
   }
 
-  throw new TypeError(`Expected ${field} to be a supported device connection source status.`);
+  throw new ContractValidationError(`Expected ${field} to be a supported device connection source status.`);
 }
 
 function normalizeRequiredBoundedString(
@@ -163,16 +164,16 @@ function normalizeRequiredBoundedString(
   maxLength: number,
 ): string {
   if (typeof value !== "string") {
-    throw new TypeError(`${field} must be a string.`);
+    throw new ContractValidationError(`${field} must be a string.`);
   }
 
   const normalized = value.trim();
   if (!normalized) {
-    throw new TypeError(`${field} must not be empty.`);
+    throw new ContractValidationError(`${field} must not be empty.`);
   }
 
   if (normalized.length > maxLength) {
-    throw new TypeError(`${field} must be ${maxLength} characters or fewer.`);
+    throw new ContractValidationError(`${field} must be ${maxLength} characters or fewer.`);
   }
 
   return normalized;
@@ -186,7 +187,7 @@ function normalizeRequiredSourceSlug(
   const normalized = normalizeRequiredBoundedString(value, field, maxLength);
 
   if (!SAFE_SOURCE_SLUG_PATTERN.test(normalized)) {
-    throw new TypeError(`${field} must be a stable opaque lowercase slug.`);
+    throw new ContractValidationError(`${field} must be a stable opaque lowercase slug.`);
   }
 
   return normalized;
@@ -202,7 +203,7 @@ function normalizeNullableBoundedString(
   }
 
   if (typeof value !== "string") {
-    throw new TypeError(`${field} must be a string or null.`);
+    throw new ContractValidationError(`${field} must be a string or null.`);
   }
 
   const normalized = value.trim();
@@ -211,7 +212,7 @@ function normalizeNullableBoundedString(
   }
 
   if (normalized.length > maxLength) {
-    throw new TypeError(`${field} must be ${maxLength} characters or fewer.`);
+    throw new ContractValidationError(`${field} must be ${maxLength} characters or fewer.`);
   }
 
   return normalized;
@@ -309,20 +310,20 @@ function parseStoredSourceAvailabilitySummary(
   try {
     parsed = JSON.parse(value);
   } catch (error) {
-    throw new TypeError("device_connection_source.resource_availability_summary_json is not valid JSON.", {
+    throw new ContractValidationError("device_connection_source.resource_availability_summary_json is not valid JSON.", {
       cause: error,
     });
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new TypeError("device_connection_source.resource_availability_summary_json must be a JSON object.");
+    throw new ContractValidationError("device_connection_source.resource_availability_summary_json must be a JSON object.");
   }
 
   const summary: DeviceConnectionSourceResourceAvailabilitySummary = {};
 
   for (const [key, rawValue] of Object.entries(parsed)) {
     if (Object.keys(summary).length >= SOURCE_AVAILABILITY_MAX_ENTRIES) {
-      throw new TypeError("device_connection_source.resource_availability_summary_json has too many entries.");
+      throw new ContractValidationError("device_connection_source.resource_availability_summary_json has too many entries.");
     }
 
     const normalizedKey = key.trim();
@@ -331,12 +332,12 @@ function parseStoredSourceAvailabilitySummary(
       || normalizedKey.length > SOURCE_AVAILABILITY_KEY_MAX_LENGTH
       || isBlockedAvailabilityKey(normalizedKey)
     ) {
-      throw new TypeError("device_connection_source.resource_availability_summary_json contains a blocked key.");
+      throw new ContractValidationError("device_connection_source.resource_availability_summary_json contains a blocked key.");
     }
 
     const value = normalizeSourceAvailabilitySummaryValue(rawValue);
     if (value === undefined) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "device_connection_source.resource_availability_summary_json must contain only scalar values.",
       );
     }
@@ -736,16 +737,6 @@ export function upsertConnectionSource(
   });
 }
 
-export function upsertConnectionSourceInTransaction(
-  database: DatabaseSync,
-  input: UpsertDeviceConnectionSourceInput,
-): StoredDeviceConnectionSource {
-  return upsertPreparedConnectionSourceInTransaction(
-    database,
-    prepareConnectionSourceWriteInTransaction(database, input),
-  );
-}
-
 export function upsertPreparedConnectionSourceInTransaction(
   database: DatabaseSync,
   prepared: ReturnType<typeof prepareConnectionSourceWriteInTransaction>,
@@ -854,62 +845,6 @@ export function upsertPreparedConnectionSourceInTransaction(
     normalized.connectionId,
     normalized.sourceInstanceKey,
   )!;
-}
-
-/**
- * Records that an inbound payload carried data for this source. Matching is by
- * provider slug because that is what the webhook envelope names; a connection
- * can hold more than one instance of the same provider, and every one of them
- * is fed by the same upstream carrier.
- *
- * This never creates a source row. A payload that arrives before the connect
- * projection has recorded the source leaves nothing to stamp, and staleness
- * evaluation falls back to `first_seen_at` for a source that has never
- * delivered.
- */
-export function markConnectionSourceDataReceived(
-  database: DatabaseSync,
-  input: {
-    connectionId: string;
-    now: string;
-    sourceProviderSlug: string;
-  },
-): number {
-  const connectionId = normalizeRequiredBoundedString(
-    input.connectionId,
-    "connectionId",
-    SOURCE_INSTANCE_KEY_MAX_LENGTH,
-  );
-  const requestedSourceProviderSlug = normalizeRequiredSourceSlug(
-    input.sourceProviderSlug,
-    "sourceProviderSlug",
-    SOURCE_PROVIDER_SLUG_MAX_LENGTH,
-  );
-  const isJunctionConnection = readConnectionProvider(database, connectionId) === "junction";
-  const canonicalProviderSlug = isJunctionConnection
-    ? canonicalizeJunctionProviderSlug(requestedSourceProviderSlug) ?? requestedSourceProviderSlug
-    : requestedSourceProviderSlug;
-  const junctionSlugs = isJunctionConnection
-    ? listJunctionSourceIdentitySlugs(canonicalProviderSlug)
-    : null;
-  const sourcePredicate = junctionSlugs
-    ? `source_provider_slug in (${junctionSlugs.map(() => "?").join(", ")})`
-    : "source_provider_slug = ?";
-  const sourceParams = junctionSlugs
-    ? junctionSlugs
-    : [canonicalProviderSlug];
-  const now = toIsoTimestamp(input.now);
-
-  const result = database.prepare(`
-    update device_connection_source
-    set last_data_at = ?,
-        updated_at = ?
-    where connection_id = ?
-      and ${sourcePredicate}
-      and (last_data_at is null or last_data_at < ?)
-  `).run(now, now, connectionId, ...sourceParams, now);
-
-  return Number(result.changes ?? 0);
 }
 
 export function listConnectionSources(

@@ -56,16 +56,18 @@ export * from "./phone-calls.ts";
 export * from "./physical-notes.ts";
 export * from "./email-ingress.ts";
 export * from "./voice-input.ts";
-export * from "./voice-control.ts";
 export * from "./env.ts";
 export * from "./group-reactions.ts";
 export * from "./hosted-email.ts";
 export * from "./hosted-codex-subscription-auth.ts";
 export * from "./observability.ts";
 export * from "./orchestration-control.ts";
+export { nextAgeTextAttempt } from "./age-ready-text.ts";
 export * from "./operator-task-control.ts";
 export * from "./routes.ts";
 export * from "./return-contact.ts";
 export * from "./side-effects.ts";
 
 export { createHostedMediaReferenceId } from "./media-reference.ts";
+
+export * from "./custom-connections.ts";

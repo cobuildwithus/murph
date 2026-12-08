@@ -26,16 +26,19 @@ import {
 } from "./device-sync-maintenance-import.ts";
 import {
   HOSTED_DEVICE_SYNC_PASS_TIMEOUT_MS,
+  resolveHostedDeviceSyncYieldRetryAt,
 } from "./device-sync-maintenance-limits.ts";
 import {
   loadHostedClinicalRecordsMaintenanceModule,
 } from "./clinical-records-maintenance-import.ts";
+import type { HostedClinicalRecordsSyncMetrics } from "./clinical-records-maintenance.ts";
 import type {
   HostedMailboxExecutionMetrics,
   NormalizedHostedAssistantRuntimeConfig,
 } from "./models.ts";
 import {
   HOSTED_ASSISTANT_WAKE_REASON,
+  HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
   HOSTED_DEVICE_SYNC_RECONCILE_WAKE_REASON,
   createHostedRuntimeWakeCandidate,
   selectHostedRuntimeWakeCandidate,
@@ -83,6 +86,9 @@ export async function executeHostedMailboxEvent(input: {
     };
   }
 
+  if (input.wake.kind === "clinical-records.change-recorded") {
+    return executeClinicalChange(input, input.wake);
+  }
   if (input.wake.kind === "clinical-records.enrichment-requested") {
     const { executeHostedClinicalEnrichmentWake } = await import("./events/clinical-enrichment.ts");
     const outcome = await executeHostedClinicalEnrichmentWake({
@@ -153,8 +159,30 @@ export async function executeHostedMailboxEvent(input: {
   };
 }
 
+async function executeClinicalChange(input: Parameters<typeof executeHostedMailboxEvent>[0],
+  wake: Extract<HostedExecutionWake, { kind: "clinical-records.change-recorded" }>): Promise<HostedMailboxExecutionMetrics> {
+  const { generation, runId, occurredAt } = wake;
+  const port = input.runtime.platform.clinicalRecordsPort;
+  if (!port?.readNotification) throw new Error("Clinical notification policy reader is unavailable.");
+  const decision = await port.readNotification({ generation, runId }, { signal: input.signal });
+  const { queueClinicalChange } = await import("@murphai/assistant-engine/assistant-cron");
+  const queued = await queueClinicalChange({ decision, occurredAt, runId, vault: input.vaultRoot });
+  if (queued?.savedReplyResult) {
+    await port.readNotification({ generation, runId, savedReplyResult: queued.savedReplyResult }, { signal: input.signal });
+  }
+  if (!queued || queued.savedReplyResult) return { bootstrapResult: null,
+    ...createNoopMailboxEffect({ conversationMetrics: null, mailboxLane: "clinical-records" }) };
+  return { bootstrapResult: null, ...createNoopMailboxEffect({
+    conversationMetrics: null, mailboxLane: "clinical-records", nextWakeAt: occurredAt,
+    // A replayed saved reply is outbox work. Its delivery wake can run while model allowance is exhausted.
+    ...(queued.deliveryIntentIds.length
+      ? { deliveryIntentIds: queued.deliveryIntentIds, nextWakeReason: HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON }
+      : {}),
+  }) };
+}
+
 async function handleHostedMailboxEvent(input: {
-  wake: Exclude<HostedExecutionWake, { kind: "clinical-records.enrichment-requested" }>;
+  wake: Exclude<HostedExecutionWake, { kind: "clinical-records.enrichment-requested" | "clinical-records.change-recorded" }>;
   executionContext: AssistantExecutionContext;
   forceQueueOnlyAssistantNotification: boolean;
   operatorHomeRoot: string | null;
@@ -200,8 +228,36 @@ async function handleHostedMailboxEvent(input: {
   });
 }
 
+async function executeHostedClinicalWake(input: {
+  runtime: Pick<NormalizedHostedAssistantRuntimeConfig, "platform">;
+  shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  shouldYieldDeviceImportPreparation?: (() => boolean) | null;
+  signal: AbortSignal | null;
+  vaultRoot: string;
+  wake: Extract<HostedExecutionSystemWake, { kind: "clinical-records.apple-batch" | "clinical-records.sync-requested" }>;
+}): Promise<HostedMailboxOutcome> {
+  if (input.wake.kind === "clinical-records.apple-batch") {
+    const { importAppleClinicalWake } = await import("./events/apple-clinical.ts");
+    return importAppleClinicalWake(input.wake, input.runtime.platform.clinicalRecordsPort, input.vaultRoot, input.signal);
+  }
+  const { runHostedClinicalRecordsSyncWakeLane } = await loadHostedClinicalRecordsMaintenanceModule();
+  const clinicalRecordsMetrics = await runHostedClinicalRecordsSyncWakeLane({
+    clinicalRecordsPort: input.runtime.platform.clinicalRecordsPort ?? null,
+    ...(input.shouldYieldBackgroundMaintenance
+      ? { shouldYieldClinicalRecords: input.shouldYieldBackgroundMaintenance }
+      : {}),
+    ...(input.shouldYieldDeviceImportPreparation
+      ? { shouldYieldForegroundAdmission: input.shouldYieldDeviceImportPreparation }
+      : {}),
+    signal: input.signal,
+    vaultRoot: input.vaultRoot,
+    wake: input.wake,
+  });
+  return createHostedClinicalRecordsSyncEffect(clinicalRecordsMetrics);
+}
+
 async function executeHostedSystemWake(input: {
-  wake: Exclude<HostedExecutionSystemWake, { kind: "clinical-records.enrichment-requested" }>;
+  wake: Exclude<HostedExecutionSystemWake, { kind: "clinical-records.enrichment-requested" | "clinical-records.change-recorded" }>;
   executionContext: AssistantExecutionContext;
   forceQueueOnlyAssistantNotification: boolean;
   operatorHomeRoot: string | null;
@@ -305,43 +361,32 @@ async function executeHostedSystemWake(input: {
         vaultRoot: input.vaultRoot,
       });
     }
-    case "clinical-records.sync-requested": {
-      const {
-        runHostedClinicalRecordsSyncWakeLane,
-      } = await loadHostedClinicalRecordsMaintenanceModule();
-      const clinicalRecordsMetrics = await runHostedClinicalRecordsSyncWakeLane({
-        clinicalRecordsPort: input.runtime.platform.clinicalRecordsPort ?? null,
-        ...(input.shouldYieldBackgroundMaintenance
-          ? { shouldYieldClinicalRecords: input.shouldYieldBackgroundMaintenance }
-          : {}),
-        signal: input.signal,
-        vaultRoot: input.vaultRoot,
-        wake: input.wake,
-      });
-      return createNoopMailboxEffect({
-        conversationMetrics: null,
-        mailboxLane: "clinical-records",
-        ...(clinicalRecordsMetrics.outcome
-          ? {
-              postCheckpointRecord: {
-                kind: "clinical-records.outcome-recorded",
-                request: clinicalRecordsMetrics.outcome,
-              },
-            }
-          : {}),
-      });
-    }
+    case "clinical-records.apple-batch":
+    case "clinical-records.sync-requested":
+      return executeHostedClinicalWake({ ...input, wake: input.wake });
     case "device-sync.wake":
-      const {
-        runHostedDeviceSyncWakeLane,
-      } = await loadHostedDeviceSyncMaintenanceModule().catch((error: unknown) => {
+      const shouldStopDeviceWork = () => input.signal?.aborted === true
+        || input.shouldYieldBackgroundMaintenance?.() === true;
+      const maintenance = await loadHostedDeviceSyncMaintenanceModule({
+        shouldDeferFirstLoad: input.shouldYieldDeviceImportPreparation,
+        shouldStop: shouldStopDeviceWork,
+      }).catch((error: unknown) => {
         emitHostedDeviceSyncMaintenanceModuleLoadFailureLog({
           error,
           wake: input.wake,
         });
         throw error;
       });
-      const deviceSyncMetrics = await runHostedDeviceSyncWakeLane({
+      if (!maintenance) {
+        return createNoopMailboxEffect({
+          backgroundMaintenanceYielded: true,
+          conversationMetrics: null,
+          mailboxLane: "device-sync",
+          nextWakeAt: resolveHostedDeviceSyncYieldRetryAt(),
+          nextWakeReason: HOSTED_DEVICE_SYNC_RECONCILE_WAKE_REASON,
+        });
+      }
+      const deviceSyncMetrics = await maintenance.runHostedDeviceSyncWakeLane({
         deviceSyncPort: input.runtime.platform.deviceSyncPort ?? null,
         platformEnv: input.runtime.platformEnv,
         retainFollowUpWakeUntilCheckpoint: true,
@@ -356,9 +401,7 @@ async function executeHostedSystemWake(input: {
         vaultRoot: input.vaultRoot,
         wake: input.wake,
       });
-      const shouldSkipActivityAutomation = deviceSyncMetrics.deviceSyncSkipped
-        || input.signal?.aborted === true
-        || input.shouldYieldBackgroundMaintenance?.() === true;
+      const shouldSkipActivityAutomation = deviceSyncMetrics.deviceSyncSkipped || shouldStopDeviceWork();
       const activityAutomation = shouldSkipActivityAutomation
         ? { matched: 0, nextWakeAt: null, scheduled: 0 }
         : await scheduleDeviceActivityTriggeredAutomations({
@@ -510,5 +553,31 @@ function emitHostedDeviceSyncMaintenanceModuleLoadFailureLog(input: {
     message: "Hosted device-sync wake failed to load the maintenance module.",
     phase: "wake.running",
     wake: input.wake,
+  });
+}
+
+function createHostedClinicalRecordsSyncEffect(
+  metrics: HostedClinicalRecordsSyncMetrics,
+): HostedMailboxOutcome {
+  if (metrics.status === "yielded") {
+    // Due again at once: the provider access token keeps running out meanwhile.
+    return createNoopMailboxEffect({
+      backgroundMaintenanceYielded: true,
+      conversationMetrics: null,
+      mailboxLane: "clinical-records",
+      nextWakeAt: new Date().toISOString(),
+    });
+  }
+  return createNoopMailboxEffect({
+    conversationMetrics: null,
+    mailboxLane: "clinical-records",
+    ...(metrics.outcome
+      ? {
+          postCheckpointRecord: {
+            kind: "clinical-records.outcome-recorded",
+            request: metrics.outcome,
+          },
+        }
+      : {}),
   });
 }

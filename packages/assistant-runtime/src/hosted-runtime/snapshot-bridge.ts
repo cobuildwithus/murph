@@ -49,6 +49,7 @@ import type {
   HostedWorkspaceCheckpointResponse,
   HostedWorkspaceInvocationRequest,
 } from "@murphai/hosted-execution/runtime-control";
+import { HOSTED_OUTBOX_QUIESCENT_SNAPSHOT_STATUS_KEY } from "@murphai/hosted-execution/runtime-control";
 
 import {
   HostedRuntimeBridgeCheckpointLeaseError,
@@ -131,6 +132,7 @@ export interface HostedWorkspaceSnapshotArchiveBuilder {
     compression: typeof HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION;
     encryptedByteSize: number;
     encryptedFilePath: string;
+    encryptedMd5: string;
     encryptedObjectSha256: string;
     fileCount: number;
     plaintextArchiveSha256: string;
@@ -525,8 +527,7 @@ async function createHostedWorkspaceV2Snapshot(
           },
           level:
             generatedDeliveryCleanupSkipped ||
-            generatedDeliveryActiveFilesMissing ||
-            generatedDeliveryNestedEntriesRetained
+            generatedDeliveryActiveFilesMissing
               ? "warn"
               : "info",
           message: generatedDeliveryCleanupSkipped
@@ -686,31 +687,16 @@ async function createHostedWorkspaceV2Snapshot(
     encryptedByteSize = encrypted.encryptedByteSize;
     workspaceSnapshotFileCount = encrypted.fileCount;
     workspaceSnapshotPlainBytes = encrypted.totalPlainBytes;
-    const warnEncryptedBytes = Math.min(
-      activeSnapshotSession.limits.warnEncryptedBytes,
-      HOSTED_WORKSPACE_SNAPSHOT_WARN_BYTES,
-    );
-    if (encryptedByteSize >= warnEncryptedBytes) {
-      emitHostedExecutionStructuredLog({
-        component: "runner",
-        details: {
-          encryptedByteSize,
-          fileCount: encrypted.fileCount,
-          maxSinglePartEncryptedBytes:
-            activeSnapshotSession.limits.maxSinglePartEncryptedBytes,
-          snapshotMode: HOSTED_WORKSPACE_V2_SNAPSHOT_MODE,
-          totalPlainBytes: encrypted.totalPlainBytes,
-          warnEncryptedBytes,
-          ...createHostedWorkspaceSnapshotSizeDiagnosticLogDetails(
-            workspaceSnapshotSizeDiagnostics,
-          ),
-        },
-        level: "warn",
-        message: "Hosted workspace snapshot exceeded the warning threshold.",
-        phase: "checkpoint",
-        userId: input.userId,
-      });
-    }
+    emitHostedWorkspaceSnapshotArchiveSizeLog({
+      encrypted,
+      maxSinglePartEncryptedBytes: activeSnapshotSession.limits.maxSinglePartEncryptedBytes,
+      sizeDiagnostics: workspaceSnapshotSizeDiagnostics,
+      userId: input.userId,
+      warnEncryptedBytes: Math.min(
+        activeSnapshotSession.limits.warnEncryptedBytes,
+        HOSTED_WORKSPACE_SNAPSHOT_WARN_BYTES,
+      ),
+    });
 
     snapshotStage = "upload";
     leaseCheckCount += 1;
@@ -729,6 +715,7 @@ async function createHostedWorkspaceV2Snapshot(
       key: "snapshotDirectR2UploadElapsedMs",
       run: async () =>
         await workspaceSnapshotPort.putSnapshotObjectDirect({
+          encryptedMd5: encrypted.encryptedMd5,
           encryptedByteSize: encrypted.encryptedByteSize,
           encryptedObjectSha256: encrypted.encryptedObjectSha256,
           objectKey: activeSnapshotSession.objectKey,
@@ -789,6 +776,15 @@ async function createHostedWorkspaceV2Snapshot(
       run: async () => await workspaceSnapshotPort.completeSnapshotSession({
         checkpointRequest: {
           ...checkpointRequest,
+          ...(assistantGeneratedDeliveryPruneResult?.clinicalReplies?.length
+            ? { clinicalReplies: assistantGeneratedDeliveryPruneResult.clinicalReplies } : {}),
+          redactedStatus: {
+            ...checkpointRequest.redactedStatus,
+            // Never carry a prior snapshot's witness forward. Failed or
+            // incomplete cleanup cannot certify an empty canonical outbox.
+            [HOSTED_OUTBOX_QUIESCENT_SNAPSHOT_STATUS_KEY]:
+              assistantGeneratedDeliveryPruneResult?.outboxQuiescent === true ? snapshotRef.snapshotId : null,
+          },
           snapshotRef,
         },
         ref: snapshotRef,
@@ -799,6 +795,13 @@ async function createHostedWorkspaceV2Snapshot(
     checkpoint = completed.checkpoint;
     releaseHostedPhotoIntents(input.vaultRoot, [...mediaReferences.pendingPhotoMediaIds, ...mediaReferences.retirementPendingMediaIds], checkpoint.checkpointed);
     localWorkspaceCleanForWarmReuse = true;
+    encryptedTemporaryDirectoryPath = await handOffCommittedHostedWorkspaceSnapshotArchive({
+      checkpointed: checkpoint.checkpointed,
+      dataKey: activeSnapshotSession.encryption.dataKeyBase64,
+      encrypted,
+      port: workspaceSnapshotPort,
+      ref: snapshotRef,
+    });
   } catch (error) {
     snapshotFailureObserved = true;
     const activeInterruptionError = input.signal?.aborted === true
@@ -1328,6 +1331,61 @@ function normalizeHostedWorkspaceSnapshotDiagnosticsHashSecret(
   return HOSTED_WORKSPACE_SNAPSHOT_PATH_HASH_SECRET_PATTERN.test(normalized)
     ? normalized
     : null;
+}
+
+type HostedWorkspaceEncryptedSnapshot =
+  Awaited<ReturnType<HostedWorkspaceSnapshotArchiveBuilder["buildEncryptedSnapshot"]>>;
+
+// Every archive reports its size-by-class breakdown; only the level depends on
+// the warning threshold.
+function emitHostedWorkspaceSnapshotArchiveSizeLog(input: {
+  encrypted: HostedWorkspaceEncryptedSnapshot;
+  maxSinglePartEncryptedBytes: number;
+  sizeDiagnostics: HostedWorkspaceSnapshotSizeDiagnostics | null;
+  userId: string;
+  warnEncryptedBytes: number;
+}): void {
+  const exceededWarnEncryptedBytes = input.encrypted.encryptedByteSize >= input.warnEncryptedBytes;
+  emitHostedExecutionStructuredLog({
+    component: "runner",
+    details: {
+      encryptedByteSize: input.encrypted.encryptedByteSize,
+      fileCount: input.encrypted.fileCount,
+      maxSinglePartEncryptedBytes: input.maxSinglePartEncryptedBytes,
+      snapshotMode: HOSTED_WORKSPACE_V2_SNAPSHOT_MODE,
+      totalPlainBytes: input.encrypted.totalPlainBytes,
+      warnEncryptedBytes: input.warnEncryptedBytes,
+      ...createHostedWorkspaceSnapshotSizeDiagnosticLogDetails(input.sizeDiagnostics),
+    },
+    level: exceededWarnEncryptedBytes ? "warn" : "info",
+    message: exceededWarnEncryptedBytes
+      ? "Hosted workspace snapshot exceeded the warning threshold."
+      : "Hosted workspace snapshot archive built.",
+    phase: "checkpoint",
+    userId: input.userId,
+  });
+}
+
+// A committed archive moves to the port, so a later reader of this exact ref
+// (the vault-share projection) restores it instead of downloading it again.
+// Returns the directory the bridge still owns and must delete.
+async function handOffCommittedHostedWorkspaceSnapshotArchive(input: {
+  checkpointed: boolean;
+  dataKey: string;
+  encrypted: HostedWorkspaceEncryptedSnapshot;
+  port: NonNullable<HostedWorkspaceRuntimeJobOptions["platform"]["workspaceSnapshotPort"]>;
+  ref: HostedWorkspaceSnapshotV2Ref;
+}): Promise<string | null> {
+  if (!input.checkpointed || !input.port.retainCommittedSnapshotArchive) {
+    return input.encrypted.temporaryDirectoryPath;
+  }
+  await input.port.retainCommittedSnapshotArchive({
+    dataKey: input.dataKey,
+    encryptedFilePath: input.encrypted.encryptedFilePath,
+    ref: input.ref,
+    temporaryDirectoryPath: input.encrypted.temporaryDirectoryPath,
+  });
+  return null;
 }
 
 function createHostedWorkspaceSnapshotSizeDiagnosticLogDetails(

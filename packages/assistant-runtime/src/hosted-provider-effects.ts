@@ -1,4 +1,6 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
+  assertClinicalTextTransportAvailable,
   sendLinqMessage,
   sendLinqVoiceMemoMessage,
   sendTelegramMessage,
@@ -42,6 +44,7 @@ import type {
 } from "./hosted-runtime/platform.ts";
 
 export interface HostedProviderEffectDependencies {
+  clinicalReplyTarget?: string;
   appCardCapabilityFetchImplementation?: typeof fetch;
   appCardTextFallbackFetchImplementation?: typeof fetch;
   loadVaultFile?: (media: AssistantVaultFileResponseMedia) => Promise<Uint8Array>;
@@ -62,6 +65,7 @@ export interface HostedProviderEffectDependencies {
 }
 
 interface HostedProviderEffectContext {
+  clinicalReplyTarget?: string;
   appCardCapabilityFetchImplementation?: typeof fetch;
   appCardTextFallbackFetchImplementation?: typeof fetch;
   loadVaultFile?: (media: AssistantVaultFileResponseMedia) => Promise<Uint8Array>;
@@ -156,6 +160,8 @@ export async function sendHostedProviderLinqMessage(
   request: HostedRuntimeLinqSendRequest,
   dependencies: HostedProviderEffectDependencies,
 ): Promise<HostedRuntimeLinqSendResponse> {
+  assertClinicalTextTransportAvailable(request.idempotencyKey, request.targetKind === "thread"
+    && !request.homeRouteFallbackAllowed && request.target === dependencies.clinicalReplyTarget);
   let effectiveRequest = request;
   const context = createHostedProviderEffectContext(
     dependencies,
@@ -284,7 +290,7 @@ export async function sendHostedProviderLinqChatAction(
     return;
   }
 
-  throw new TypeError("Hosted provider Linq chat action must be typing or typing_stop.");
+  throw new ContractValidationError("Hosted provider Linq chat action must be typing or typing_stop.");
 }
 
 export async function markHostedProviderLinqRead(
@@ -322,7 +328,7 @@ export async function deleteHostedProviderLinqMessages(
 
 function assertTypingAction(action: string): asserts action is "typing" {
   if (action !== "typing") {
-    throw new TypeError("Hosted provider chat action must be typing.");
+    throw new ContractValidationError("Hosted provider chat action must be typing.");
   }
 }
 
@@ -337,6 +343,7 @@ async function sendHostedProviderLinqMessageDirect(
     media: request.media ?? null,
     message: request.message,
     ...(request.nativeReplyRequested === true ? { nativeReplyRequested: true } : {}),
+    ...(request.preparedAttachmentIds?.length ? { preparedAttachmentIds: request.preparedAttachmentIds } : {}),
     replyToMessageId: request.replyToMessageId ?? null,
     target: request.target,
     ...(request.targetKind === null || request.targetKind === undefined
@@ -358,6 +365,7 @@ async function sendHostedProviderLinqMessageDirect(
             context.appCardTextFallbackFetchImplementation,
         }
       : {}),
+    clinicalReplyTarget: context.clinicalReplyTarget,
     env: context.env,
     fetchImplementation: context.fetchImplementation,
     signal: context.signal,
@@ -382,6 +390,7 @@ function createHostedProviderEffectContext(
   const { publicFetchImplementation, ...providerDependencies } = dependencies;
   return {
     ...requireHostedProviderFetchDependencies(providerDependencies, operation),
+    clinicalReplyTarget: dependencies.clinicalReplyTarget,
     ...(dependencies.appCardCapabilityFetchImplementation
       ? {
           appCardCapabilityFetchImplementation:

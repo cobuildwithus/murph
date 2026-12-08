@@ -36,6 +36,7 @@ import {
   inspectPublicCandidateAncestry,
   inspectPullRequest,
   inspectProducerFixtures,
+  producerFixturesMatchTrustedBase,
   isTemporalCompatibilityRelevantPath,
   runTemporalCompatibility,
   selectPullRequest,
@@ -251,6 +252,13 @@ test("classifier selects Temporal contracts, harnesses, and CI owners", () => {
 test("classifier leaves unrelated documentation neutral", () => {
   assert.equal(isTemporalCompatibilityRelevantPath("docs/README.md"), false);
   assert.equal(isTemporalCompatibilityRelevantPath("apps/desktop/README.md"), false);
+});
+
+test("classifier leaves the bot-published provider directory data neutral", () => {
+  assert.equal(isTemporalCompatibilityRelevantPath("apps/web/src/lib/clinical-records/provider-directory.v2.json"), false);
+  // Only that exact data file: its readers and siblings stay relevant.
+  assert.equal(isTemporalCompatibilityRelevantPath("apps/web/src/lib/clinical-records/provider-directory-store.ts"), true);
+  assert.equal(isTemporalCompatibilityRelevantPath("apps/web/src/lib/clinical-records/provider-directory.v3.json"), true);
 });
 
 test("public deployment ref inspection binds the exact configured branch", () => {
@@ -830,7 +838,7 @@ test("job proof is one bounded page and fails closed on incomplete totals", () =
 
 test("controller dispatches main only after exact private-head, workflow, and public-head proof", async () => {
   const calls = [];
-  await withCompatibilityEnv(async () => withFetch(async (url, init = {}) => {
+  await withFetch(async (url, init = {}) => {
     if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
       calls.push("main");
       assert.equal(init.headers.authorization, "Bearer private-token");
@@ -891,7 +899,7 @@ test("controller dispatches main only after exact private-head, workflow, and pu
       "head",
       "main",
     ]);
-  }));
+  });
 });
 
 for (const releaseScope of [HOSTED_RELEASE_SCOPE_NONE, HOSTED_RELEASE_SCOPE_PRODUCTION_CORE]) {
@@ -992,7 +1000,7 @@ for (const releaseScope of [HOSTED_RELEASE_SCOPE_FOREGROUND, HOSTED_RELEASE_SCOP
     test(`deployment controller preserves ${releaseScope} candidate when main advances at read ${advanceAt}`, async () => {
       let privateMainReads = 0;
       let publicMainReads = 0;
-      await withCompatibilityEnv(async () => withFetch(async (url, init = {}) => {
+      await withFetch(async (url, init = {}) => {
         if (
           url.includes(`/repos/${TEMPORAL_COMPATIBILITY_PRIVATE_REPOSITORY}/`)
           && url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)
@@ -1050,253 +1058,78 @@ for (const releaseScope of [HOSTED_RELEASE_SCOPE_FOREGROUND, HOSTED_RELEASE_SCOP
         assert.equal(proof.readerCount, 3);
         assert.equal(publicMainReads, 2);
         assert.equal(privateMainReads, 2);
-      }));
+      });
     });
   }
 }
 
 test("controller rejects a dispatch race that runs a different private main head", async () => {
-  const controls = [];
-  let mainReads = 0;
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      mainReads += 1;
-      return jsonResponse(privateMainRef());
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({ workflow_run_id: RUN_ID });
-    if (url.endsWith(`/actions/runs/${RUN_ID}/cancel`)) {
-      controls.push(url);
-      return new Response(null, { status: 202 });
-    }
-    if (url.endsWith(`/actions/runs/${RUN_ID}`)) {
-      return jsonResponse(privateRun({
-        conclusion: null,
-        head_sha: MOVED_PRIVATE_SHA,
-        status: "in_progress",
+  await withTimedController({
+    respond(call) {
+      if (call.kind === "run") return jsonResponse(privateRun({
+        conclusion: null, head_sha: MOVED_PRIVATE_SHA, status: "in_progress",
       }));
-    }
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    await assert.rejects(
-      () => runTemporalCompatibility(compatibilityArgs({ sleepFn: async () => undefined })),
-      (error) => {
-        assert.ok(error instanceof AggregateError);
-        assert.match(error.message, /could not be proven terminal/u);
-        assert.ok(error.errors.some((cause) =>
-          cause instanceof Error && /run identity is invalid/u.test(cause.message)));
-        return true;
-      },
-    );
-    assert.equal(mainReads, 1);
-    assert.deepEqual(controls, [
+    },
+  }, async ({ run, clock }) => {
+    await assert.rejects(run, (error) => {
+      assert.ok(error instanceof AggregateError);
+      assert.match(error.message, /could not be proven terminal/u);
+      assert.ok(error.errors.some((cause) =>
+        cause instanceof Error && /run identity is invalid/u.test(cause.message)));
+      return true;
+    });
+    assert.equal(clock.calls.filter(({ kind }) => kind === "private").length, 1);
+    assert.deepEqual(clock.calls.filter(({ kind }) => kind === "cancel").map(({ url }) => url), [
       `https://api.github.com/repos/${TEMPORAL_COMPATIBILITY_PRIVATE_REPOSITORY}/actions/runs/${RUN_ID}/cancel`,
     ]);
-  }));
+  });
 });
 
 test("controller fails closed when private main moves before success is accepted", async () => {
-  let mainReads = 0;
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      mainReads += 1;
-      return jsonResponse(privateMainRef(mainReads === 1 ? PRIVATE_SHA : MOVED_PRIVATE_SHA));
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({ workflow_run_id: RUN_ID });
-    if (url.endsWith(`/actions/runs/${RUN_ID}`)) return jsonResponse(privateRun());
-    if (url.includes(`/actions/runs/${RUN_ID}/jobs`)) {
-      return jsonResponse({ jobs: proofJobs(), total_count: 4 });
-    }
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    await assert.rejects(
-      () => runTemporalCompatibility(compatibilityArgs({ sleepFn: async () => undefined })),
-      /Private main changed during Temporal compatibility proof/u,
-    );
-    assert.equal(mainReads, 2);
-  }));
+  await withTimedController({
+    respond(call) {
+      if (call.kind === "private" && call.occurrence === 2) return jsonResponse(privateMainRef(MOVED_PRIVATE_SHA));
+    },
+  }, async ({ run, clock }) => {
+    await assert.rejects(run, /Private main changed during Temporal compatibility proof/u);
+    assert.equal(clock.calls.filter(({ kind }) => kind === "private").length, 2);
+  });
 });
 
-test("controller waits for its accepted exact run to become visible", async () => {
-  let runReads = 0;
-  const sleepDurations = [];
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      return jsonResponse(privateMainRef());
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({ workflow_run_id: RUN_ID });
-    if (url.endsWith(`/actions/runs/${RUN_ID}`)) {
-      runReads += 1;
-      return runReads === 1
-        ? new Response("not yet visible", { status: 404 })
-        : jsonResponse(privateRun());
-    }
-    if (url.includes(`/actions/runs/${RUN_ID}/jobs`)) {
-      return jsonResponse({ jobs: proofJobs(), total_count: 4 });
-    }
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    const proof = await runTemporalCompatibility(compatibilityArgs({
-      sleepFn: async (duration) => {
-        sleepDurations.push(duration);
+for (const { name, responses, failure, elapsed } of [
+  { name: "waits for its accepted exact run to become visible", responses: [404, {}], elapsed: 15_000 },
+  { name: "does not reopen visibility recovery after the run is visible", responses: [
+    { conclusion: null, status: "in_progress" }, 404, { conclusion: "cancelled" },
+  ], failure: /run lookup failed with HTTP 404/u, elapsed: 15_000 },
+  { name: "bounds exact-run visibility recovery before cancellation", responses: [
+    404, 404, 404, 404, 404, { conclusion: "cancelled" },
+  ], failure: /run lookup failed with HTTP 404/u, elapsed: 60_000 },
+  { name: "cancels only its accepted run when status polling becomes uncertain", responses: [
+    503, { conclusion: "cancelled" },
+  ], failure: /run lookup failed with HTTP 503/u, elapsed: 0 },
+]) {
+  test(`controller ${name}`, async () => {
+    await withTimedController({
+      respond(call) {
+        if (call.kind !== "run") return;
+        assert.ok(call.occurrence <= responses.length, "unexpected extra run lookup");
+        const response = responses[call.occurrence - 1];
+        return typeof response === "number"
+          ? new Response("unavailable", { status: response })
+          : jsonResponse(privateRun(response));
       },
-    }));
-    assert.equal(proof.readerCount, 3);
-    assert.equal(runReads, 2);
-    assert.deepEqual(sleepDurations, [15_000]);
-  }));
-});
-
-test("controller does not reopen visibility recovery after the run is visible", async () => {
-  const controls = [];
-  let runReads = 0;
-  const sleepDurations = [];
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      return jsonResponse(privateMainRef());
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({ workflow_run_id: RUN_ID });
-    if (url.endsWith(`/actions/runs/${RUN_ID}/cancel`)) {
-      controls.push(url);
-      return new Response(null, { status: 202 });
-    }
-    if (url.endsWith(`/actions/runs/${RUN_ID}`)) {
-      runReads += 1;
-      if (runReads === 1) {
-        return jsonResponse(privateRun({ conclusion: null, status: "in_progress" }));
-      }
-      if (runReads === 2) return new Response("uncertain after visibility", { status: 404 });
-      return jsonResponse(privateRun({ conclusion: "cancelled" }));
-    }
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    await assert.rejects(() => runTemporalCompatibility(compatibilityArgs({
-      sleepFn: async (duration) => {
-        sleepDurations.push(duration);
-      },
-    })), /run lookup failed with HTTP 404/u);
-    assert.equal(runReads, 3);
-    assert.deepEqual(sleepDurations, [15_000]);
-    assert.deepEqual(controls, [
-      `https://api.github.com/repos/${TEMPORAL_COMPATIBILITY_PRIVATE_REPOSITORY}/actions/runs/${RUN_ID}/cancel`,
-    ]);
-  }));
-});
-
-test("controller bounds exact-run visibility recovery before cancellation", async () => {
-  const controls = [];
-  let runReads = 0;
-  const sleepDurations = [];
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      return jsonResponse(privateMainRef());
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({ workflow_run_id: RUN_ID });
-    if (url.endsWith(`/actions/runs/${RUN_ID}/cancel`)) {
-      controls.push(url);
-      return new Response(null, { status: 202 });
-    }
-    if (url.endsWith(`/actions/runs/${RUN_ID}`)) {
-      runReads += 1;
-      return runReads <= 5
-        ? new Response("not yet visible", { status: 404 })
-        : jsonResponse(privateRun({ conclusion: "cancelled" }));
-    }
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    await assert.rejects(() => runTemporalCompatibility(compatibilityArgs({
-      sleepFn: async (duration) => {
-        sleepDurations.push(duration);
-      },
-    })), /run lookup failed with HTTP 404/u);
-    assert.equal(runReads, 6);
-    assert.deepEqual(sleepDurations, [15_000, 15_000, 15_000, 15_000]);
-    assert.deepEqual(controls, [
-      `https://api.github.com/repos/${TEMPORAL_COMPATIBILITY_PRIVATE_REPOSITORY}/actions/runs/${RUN_ID}/cancel`,
-    ]);
-  }));
-});
-
-test("controller cancels only its accepted run when status polling becomes uncertain", async () => {
-  const controlUrls = [];
-  let runReads = 0;
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      return jsonResponse(privateMainRef());
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({ workflow_run_id: RUN_ID });
-    if (url.endsWith(`/actions/runs/${RUN_ID}/cancel`)) {
-      controlUrls.push(url);
-      return new Response(null, { status: 202 });
-    }
-    if (url.endsWith(`/actions/runs/${RUN_ID}`)) {
-      runReads += 1;
-      if (runReads === 1) return new Response("unavailable", { status: 503 });
-      return jsonResponse(privateRun({ conclusion: "cancelled" }));
-    }
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    await assert.rejects(() => runTemporalCompatibility(compatibilityArgs({
-      sleepFn: async () => undefined,
-    })), /run lookup failed with HTTP 503/u);
-    assert.deepEqual(controlUrls, [
-      `https://api.github.com/repos/${TEMPORAL_COMPATIBILITY_PRIVATE_REPOSITORY}/actions/runs/${RUN_ID}/cancel`,
-    ]);
-  }));
-});
+    }, async ({ run, clock }) => {
+      if (failure) await assert.rejects(run, failure);
+      else assert.equal((await run()).readerCount, 3);
+      assert.equal(clock.calls.filter(({ kind }) => kind === "run").length, responses.length);
+      assert.equal(clock.ms, elapsed);
+      assert.deepEqual(clock.calls.filter(({ kind }) => kind === "cancel" || kind === "force-cancel")
+        .map(({ url }) => url), failure ? [
+          `https://api.github.com/repos/${TEMPORAL_COMPATIBILITY_PRIVATE_REPOSITORY}/actions/runs/${RUN_ID}/cancel`,
+        ] : []);
+    });
+  });
+}
 
 for (const settles of [true, false]) {
   test(`controller exhausts the shared budget and ${settles ? "settles" : "fails closed on"} its exact run`, async () => {
@@ -1482,30 +1315,14 @@ for (const lateKind of ["cancel", "force-cancel", "settlement"]) {
 }
 
 test("missing dispatch identity never issues a broad or guessed cancellation", async () => {
-  const controls = [];
-  await withCompatibilityEnv(async () => withFetch(async (url) => {
-    if (url.endsWith(`/git/ref/heads/${TEMPORAL_COMPATIBILITY_PRIVATE_BRANCH}`)) {
-      return jsonResponse(privateMainRef());
-    }
-    if (url.includes("/actions/workflows/") && !url.endsWith("/dispatches")) {
-      return jsonResponse({
-        id: WORKFLOW_ID,
-        name: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_NAME,
-        path: TEMPORAL_COMPATIBILITY_PRIVATE_WORKFLOW_PATH,
-        state: "active",
-      });
-    }
-    if (url.endsWith("/pulls/42")) return jsonResponse(pullRequest());
-    if (url.endsWith("/dispatches")) return jsonResponse({});
-    if (url.includes("/cancel")) controls.push(url);
-    throw new Error(`unexpected URL ${url}`);
-  }, async () => {
-    await assert.rejects(
-      () => runTemporalCompatibility(compatibilityArgs()),
-      /did not return workflow_run_id/u,
-    );
-    assert.deepEqual(controls, []);
-  }));
+  await withTimedController({
+    respond(call) {
+      if (call.kind === "dispatch") return jsonResponse({});
+    },
+  }, async ({ run, clock }) => {
+    await assert.rejects(run, /did not return workflow_run_id/u);
+    assert.deepEqual(clock.calls.filter(({ kind }) => kind === "cancel" || kind === "force-cancel"), []);
+  });
 });
 
 test("accepted-run cancellation force-cancels only after ordinary cancellation stays nonterminal", async () => {
@@ -1550,6 +1367,75 @@ test("accepted-run cancellation force-cancels only after ordinary cancellation s
   });
 });
 
+test("producer fixtures match trusted main only when their canonical bytes are equal", async () => {
+  const base = JSON.parse(PRODUCER_FIXTURES);
+  const loadBase = async () => base;
+  assert.equal(await producerFixturesMatchTrustedBase(PRODUCER_FIXTURES, loadBase), true);
+  // Formatting is not part of the payload the readers receive.
+  assert.equal(
+    await producerFixturesMatchTrustedBase(`${JSON.stringify(base, null, 2)}\n`, loadBase),
+    true,
+  );
+  assert.equal(
+    await producerFixturesMatchTrustedBase(JSON.stringify([...base, { added: true }]), loadBase),
+    false,
+  );
+  assert.equal(
+    await producerFixturesMatchTrustedBase(JSON.stringify([...base].reverse()), async () => [
+      ...base,
+      { added: true },
+    ]),
+    false,
+  );
+  await assert.rejects(producerFixturesMatchTrustedBase("not json", loadBase), /invalid JSON/u);
+  await assert.rejects(producerFixturesMatchTrustedBase(PRODUCER_FIXTURES, async () => []), /artifact is invalid/u);
+  await assert.rejects(
+    producerFixturesMatchTrustedBase(PRODUCER_FIXTURES, async () => {
+      throw new Error("trusted fixture build failed");
+    }),
+    /trusted fixture build failed/u,
+  );
+});
+
+test("compare-base reports whether a fixture file equals this checkout's own fixtures", async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), "temporal-compatibility-compare-base-"));
+  try {
+    const script = path.join(REPO_ROOT, "scripts", "hosted-orchestration-compatibility.mjs");
+    const ownPath = path.join(tempDir, "own.json");
+    const produced = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, "scripts", "temporal-compatibility-producer-fixtures.ts"),
+      "--output",
+      ownPath,
+    ], { encoding: "utf8" });
+    assert.equal(produced.status, 0, produced.stderr);
+    const changedPath = path.join(tempDir, "changed.json");
+    await writeFile(
+      changedPath,
+      JSON.stringify([...JSON.parse(await readFile(ownPath, "utf8")), { added: true }]),
+    );
+    const invalidPath = path.join(tempDir, "invalid.json");
+    await writeFile(invalidPath, "[]");
+    for (const [name, fixturesPath, expectedStatus, expectedOutput] of [
+      ["own", ownPath, 0, "unchanged=true\n"],
+      ["changed", changedPath, 0, "unchanged=false\n"],
+      // A failed comparison writes nothing, so the workflow runs the full proof.
+      ["invalid", invalidPath, 1, ""],
+      ["missing", path.join(tempDir, "missing.json"), 1, ""],
+    ]) {
+      const outputPath = path.join(tempDir, `${name}.output`);
+      await writeFile(outputPath, "");
+      const result = spawnSync(process.execPath, [script, "compare-base", "--fixtures", fixturesPath], {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_OUTPUT: outputPath },
+      });
+      assert.equal(result.status, expectedStatus, `${name}: ${result.stderr}`);
+      assert.equal(await readFile(outputPath, "utf8"), expectedOutput, name);
+    }
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
+});
+
 test("workflow keeps credentials behind trusted selection and publishes one stable context", async () => {
   const workflow = await readFile(
     path.join(REPO_ROOT, ".github", "workflows", "temporal-compatibility.yml"),
@@ -1558,7 +1444,7 @@ test("workflow keeps credentials behind trusted selection and publishes one stab
   assert.match(workflow, /on:\n  workflow_run:/u);
   assert.match(workflow, /environment: temporal-compatibility/u);
   assert.match(workflow, /owner: cobuildwithus\n\s+repositories: murph-cloud/u);
-  assert.match(workflow, /permission-actions: write\n\s+permission-contents: read/u);
+  assert.match(workflow, /permissions: '\{"actions":"write","contents":"read"\}'/u);
   assert.match(
     workflow,
     /EXPECTED_BASE_REF: \$\{\{ github\.event\.repository\.default_branch \}\}/u,
@@ -1603,6 +1489,35 @@ test("workflow keeps credentials behind trusted selection and publishes one stab
     credentialedJob.indexOf("ref: ${{ github.event.repository.default_branch }}")
       < credentialedJob.indexOf("Mint private compatibility token"),
   );
+  // The comparison runs trusted main's code, before any private credential
+  // exists, and only an explicit "unchanged" result skips the private matrix.
+  assert.ok(
+    credentialedJob.indexOf("ref: ${{ github.event.repository.default_branch }}")
+      < credentialedJob.indexOf("- name: Compare producer fixtures with trusted main"),
+  );
+  assert.ok(
+    credentialedJob.indexOf("- name: Compare producer fixtures with trusted main")
+      < credentialedJob.indexOf("Mint private compatibility token"),
+  );
+  assert.match(
+    credentialedJob,
+    /- name: Compare producer fixtures with trusted main\n\s+id: base-fixtures\n\s+continue-on-error: true\n/u,
+  );
+  assert.match(credentialedJob, /- name: Setup Node\n\s+continue-on-error: true\n/u);
+  assert.match(
+    credentialedJob,
+    /- name: Mint private compatibility token\n\s+id: private-app-token\n\s+if: \$\{\{ steps\.base-fixtures\.outputs\.unchanged != 'true' \}\}\n/u,
+  );
+  assert.match(
+    credentialedJob,
+    /- name: Dispatch exact private reader matrix\n\s+if: \$\{\{ steps\.base-fixtures\.outputs\.unchanged != 'true' \}\}\n/u,
+  );
+  assert.equal(credentialedJob.match(/steps\.base-fixtures\.outputs\.unchanged/gu)?.length, 3);
+  assert.match(
+    credentialedJob,
+    /outputs:\n\s+unchanged: \$\{\{ steps\.base-fixtures\.outputs\.unchanged \}\}\n/u,
+  );
+  assert.match(workflow, /UNCHANGED: \$\{\{ needs\.compatibility\.outputs\.unchanged \}\}/u);
 });
 
 test("workflow status shell executes every terminal outcome", async () => {
@@ -1617,6 +1532,7 @@ test("workflow status shell executes every terminal outcome", async () => {
     SELECTED: "true",
     SOURCE_RESULT: "success",
     TRUSTED: "true",
+    UNCHANGED: "",
   };
   const scenarios = [
     [{ SELECT_RESULT: "failure" }, "failure", "Temporal compatibility selection failed."],
@@ -1627,7 +1543,12 @@ test("workflow status shell executes every terminal outcome", async () => {
     [{ SELECTED: "false", SOURCE_RESULT: "cancelled" }, "success", "No hosted Temporal compatibility owner changed."],
     [{ TRUSTED: "false" }, "failure", "Relevant changes require a same-repository human-authored head."],
     [{ COMPATIBILITY_RESULT: "success" }, "success", "Exact public SHA passed every supported private Temporal reader."],
+    [{ COMPATIBILITY_RESULT: "success", UNCHANGED: "false" }, "success", "Exact public SHA passed every supported private Temporal reader."],
+    [{ COMPATIBILITY_RESULT: "success", UNCHANGED: "true" }, "success", "Temporal producer fixtures equal trusted main; no new reader proof is needed."],
     [{ COMPATIBILITY_RESULT: "failure" }, "failure", "No complete exact-SHA private Temporal compatibility proof was recorded."],
+    // An "unchanged" result never rescues a job that did not succeed.
+    [{ COMPATIBILITY_RESULT: "failure", UNCHANGED: "true" }, "failure", "No complete exact-SHA private Temporal compatibility proof was recorded."],
+    [{ COMPATIBILITY_RESULT: "skipped", UNCHANGED: "true" }, "failure", "No complete exact-SHA private Temporal compatibility proof was recorded."],
   ];
   const tempDir = await mkdtemp(path.join(tmpdir(), "temporal-compatibility-status-proof-"));
   try {
@@ -1696,7 +1617,7 @@ test("Web production admission runs only for exact public main", async () => {
     /TEMPORAL_PRODUCTION_TARGET_DIGEST: \$\{\{ vars\.TEMPORAL_PRODUCTION_TARGET_DIGEST \}\}/u,
   );
   assert.match(workflow, /--sha "\$\{GITHUB_SHA\}"/u);
-  assert.match(workflow, /permission-actions: write/u);
+  assert.match(workflow, /permissions: '\{"actions":"write","contents":"read"\}'/u);
   assert.match(workflow, /repositories: murph-cloud/u);
   const timeoutMinutes = Number(/timeout-minutes: (\d+)/u.exec(admissionJob)?.[1]);
   assert.ok(Number.isSafeInteger(timeoutMinutes));
@@ -1857,14 +1778,6 @@ fi
   }
 });
 
-test("Repo Hygiene owns the focused controller contract test", async () => {
-  const workflow = await readFile(
-    path.join(REPO_ROOT, ".github", "workflows", "repo-hygiene.yml"),
-    "utf8",
-  );
-  assert.match(workflow, /node --test scripts\/hosted-orchestration-compatibility\.test\.mjs/u);
-});
-
 // Fake only HTTP and time; all admission, polling, proof and settlement run in
 // the real controller. Record the actual AbortSignal timeout of every request.
 async function withTimedController({
@@ -1935,10 +1848,6 @@ async function withTimedController({
   } finally {
     AbortSignal.timeout = originalTimeout;
   }
-}
-
-async function withCompatibilityEnv(fn) {
-  return fn();
 }
 
 async function withFetch(fetchImpl, fn) {

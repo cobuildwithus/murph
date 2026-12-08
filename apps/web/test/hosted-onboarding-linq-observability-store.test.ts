@@ -14,10 +14,8 @@ import {
   claimHostedLinqDeliveryProviderDispatchTx,
   hasHostedLinqInviteSignupLiveDeliveryTx,
   hasHostedLinqGroupLineRecoveryAuthorityTx,
-  releaseStaleHostedLinqInstantFirstTurnAndCheckConflictTx,
   hasUnresolvedHostedLinqProviderDispatchForChatTx,
   HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
-  HOSTED_LINQ_INSTANT_FIRST_TURN_RETRY_REJECTED_FAILURE_CODE,
   markHostedAiUsageLimitNoticeDeliveryRetryableTx,
   markHostedLinqDeliveryAcceptedTx,
   markHostedLinqDeliverySendFailedTx,
@@ -301,21 +299,81 @@ describe("hosted Linq observability stores", () => {
     expect(fixture.hostedLinqAlertCreateMany).not.toHaveBeenCalled();
   });
 
-  it("records failed provider events, updates projections, and claims one event-scoped alert", async () => {
+  it.each([
+    { chat: "synthetic-chat", pendingChat: "synthetic-chat", redact: true },
+    { chat: "synthetic-chat", pendingChat: "synthetic-other", redact: false },
+    { chat: null, pendingChat: "synthetic-other", redact: true },
+    { chat: "synthetic-chat", pendingChat: null, redact: false },
+  ])("accepts an unowned receipt in $chat with a pending clinical dispatch in $pendingChat", async ({ chat, pendingChat, redact }) => {
+    const fixture = createObservabilityPrismaFixture();
+    const pendingKey = pendingChat && createHostedLinqChatLookupKey(pendingChat);
+    fixture.hostedLinqDeliveryFindFirst.mockImplementation(async ({ where }) => {
+      if (where.template !== "clinical_change" || where.status !== "provider_dispatch_started") return null;
+      if (!pendingKey || (where.linqChatLookupKey && !where.linqChatLookupKey.in.includes(pendingKey))) return null;
+      return { id: "synthetic-pending" };
+    });
+    const event = requireParsedProviderEvent(buildProviderEvent({
+      eventId: "synthetic-early",
+      eventType: "message.failed",
+      data: {
+        ...(chat ? { chat_id: chat } : {}),
+        message_id: "synthetic-message",
+        error: { message: "synthetic failure" }, reason: "synthetic provider reason",
+      },
+    }));
+
+    const result = await ingestHostedLinqProviderEventTx({ event, prisma: fixture.prisma as never });
+    const reasons = {
+      failureReason: redact ? null : "synthetic failure",
+      providerReason: redact ? null : "synthetic provider reason",
+    };
+    expect(result.duplicate).toBe(false);
+    expect(fixture.hostedLinqProviderEventCreateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining(reasons) }),
+    );
+    expect(fixture.hostedLinqAlertCreateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ detailsJson: expect.objectContaining(reasons) }) }),
+    );
+  });
+
+  it("checks the pending dispatch before resolving an unlocked sent receipt", async () => {
+    const fixture = createObservabilityPrismaFixture();
+    fixture.hostedLinqDeliveryFindFirst.mockResolvedValueOnce({ id: "synthetic-pending" }).mockResolvedValueOnce(null);
+    const event = requireParsedProviderEvent(buildProviderEvent({
+      eventId: "synthetic-early-sent", eventType: "message.sent",
+      data: { chat_id: "synthetic-chat", message_id: "synthetic-message", reason: "synthetic provider reason" },
+    }));
+
+    const result = await ingestHostedLinqProviderEventTx({ event, prisma: fixture.prisma as never });
+    expect(result.duplicate).toBe(false);
+    expect(fixture.queryRaw).not.toHaveBeenCalled();
+    expect(fixture.hostedLinqDeliveryFindFirst).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({ template: "clinical_change", status: "provider_dispatch_started" }),
+    }));
+    expect(fixture.hostedLinqProviderEventCreateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ failureReason: null, providerReason: null }) }),
+    );
+  });
+
+  it.each([null, "clinical_change"])("projects permitted failure diagnostics for delivery template %s", async template => {
+    const failureReason = template ? null : "carrier filtered <redacted-phone>";
+    const providerReason = template ? null : "carrier policy";
     const fixture = createObservabilityPrismaFixture();
     fixture.hostedLinqDeliveryFindFirst.mockResolvedValue({
       id: "hld_attempt_123",
       idempotencyKey: null,
       phoneNumberLookupKey: null,
       sourceRef: null,
-      template: null,
+      template,
     });
     const event = requireParsedProviderEvent(buildProviderEvent({
       data: {
         error: {
           code: "30007",
-          message: "carrier filtered +15551234567 provider_msg_123 private text",
+          message: "carrier filtered +15551234567",
         },
+        reason: "carrier policy",
+        parts: [{ type: "text", value: "Synthetic outbound text sentinel" }],
         message_id: "msg_failed_123",
         phone_number: "+15550000000",
         service: "sms",
@@ -340,9 +398,7 @@ describe("hosted Linq observability stores", () => {
           eventId: createHostedLinqProviderEventLookupKey("evt_failed_123"),
           eventType: "message.failed",
           failureCode: "30007",
-          // The provider's wording is the operator's evidence for why the send
-          // failed, so it survives; the phone number inside it does not.
-          failureReason: "carrier filtered <redacted-phone> provider_msg_123 private text",
+          failureReason, providerReason,
         }),
         skipDuplicates: true,
       }),
@@ -355,7 +411,7 @@ describe("hosted Linq observability stores", () => {
         data: expect.objectContaining({
           healthStatus: "warning",
           lastFailureCode: "30007",
-          lastFailureReason: "carrier filtered <redacted-phone> provider_msg_123 private text",
+          lastFailureReason: failureReason,
           lastReceiptEventId: createHostedLinqProviderEventLookupKey("evt_failed_123"),
           totalFailedCount: { increment: 1 },
         }),
@@ -365,7 +421,7 @@ describe("hosted Linq observability stores", () => {
       expect.objectContaining({
         data: expect.objectContaining({
           failureCode: "30007",
-          failureReason: "carrier filtered <redacted-phone> provider_msg_123 private text",
+          failureReason,
           status: "failed",
         }),
         where: expect.objectContaining({
@@ -379,11 +435,16 @@ describe("hosted Linq observability stores", () => {
           deliveryId: "hld_attempt_123",
           eventId: createHostedLinqProviderEventLookupKey("evt_failed_123"),
           kind: "message_failed",
+          detailsJson: expect.objectContaining({ failureReason, providerReason }),
           status: "pending",
         }),
         skipDuplicates: true,
       }),
     );
+    for (const write of [fixture.hostedLinqProviderEventCreateMany, fixture.hostedLinqLineUpdateMany,
+      fixture.hostedLinqDeliveryUpdateMany, fixture.hostedLinqAlertCreateMany]) {
+      expect(JSON.stringify(write.mock.calls)).not.toContain("Synthetic outbound text sentinel");
+    }
   });
 
   it("names the line on a message.failed alert whose payload carries no phone number", async () => {
@@ -432,6 +493,63 @@ describe("hosted Linq observability stores", () => {
           }),
         }),
         skipDuplicates: true,
+      }),
+    );
+  });
+
+  it.each([
+    { code: "4006", marksWarning: false },
+    { code: "4001", marksWarning: true },
+  ])("records a $code failure on its line and marks it warning only for a definite failure", async ({ code, marksWarning }) => {
+    const fixture = createObservabilityPrismaFixture();
+    fixture.hostedLinqDeliveryFindFirst.mockResolvedValue({
+      id: "hld_attempt_789",
+      idempotencyKey: null,
+      phoneNumberLookupKey: "hbidx:phone:runtime-line",
+      sourceRef: null,
+      template: null,
+    });
+    fixture.hostedLinqLineFindUnique.mockResolvedValue({
+      phoneNumberHint: "*** 2523",
+      phoneNumberLookupKey: "hbidx:phone:runtime-line",
+    });
+    // Production 4006 receipts carry no line phone, so the delivery receipt
+    // resolves the line, the same path a definite failure takes.
+    const event = requireParsedProviderEvent(buildProviderEvent({
+      data: {
+        chat_id: "chat_failed_789",
+        error: { code, message: "Delivery uncertain. Message may still go out." },
+        message_id: "msg_failed_789",
+      },
+      eventId: `evt_failed_${code}`,
+      eventType: "message.failed",
+    }));
+
+    await ingestHostedLinqProviderEventTx({
+      event,
+      prisma: fixture.prisma as never,
+      receivedAt: new Date("2026-03-26T12:00:02.000Z"),
+    });
+
+    const lineFailureWrites = fixture.hostedLinqLineUpdateMany.mock.calls
+      .map(([args]) => args as { data: Record<string, unknown>; where: Record<string, unknown> })
+      .filter(({ data }) => data.lastFailureCode === code);
+    expect(lineFailureWrites).toHaveLength(1);
+    expect(lineFailureWrites[0]).toMatchObject({
+      data: {
+        lastReceiptEventId: createHostedLinqProviderEventLookupKey(`evt_failed_${code}`),
+        totalFailedCount: { increment: 1 },
+      },
+      where: { phoneNumberLookupKey: "hbidx:phone:runtime-line" },
+    });
+    if (marksWarning) {
+      expect(lineFailureWrites[0]?.data.healthStatus).toBe("warning");
+    } else {
+      expect(lineFailureWrites[0]?.data).not.toHaveProperty("healthStatus");
+    }
+    expect(fixture.hostedLinqDeliveryUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ failureCode: code, status: "failed" }),
       }),
     );
   });
@@ -1428,160 +1546,6 @@ describe("hosted Linq observability stores", () => {
     });
   });
 
-  it("detects another unresolved instant first-turn obligation in the chat", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    fixture.hostedLinqDeliveryFindMany.mockResolvedValueOnce([
-      { ...buildInstantFirstTurnDeliveryFixture(), attemptedAt: new Date() },
-    ]);
-
-    await expect(releaseStaleHostedLinqInstantFirstTurnAndCheckConflictTx({
-      eventId: "evt_current",
-      linqChatId: "chat_123",
-      prisma: fixture.prisma as never,
-    })).resolves.toBe(true);
-
-    expect(fixture.hostedLinqDeliveryFindMany).toHaveBeenCalledWith({
-      select: expect.objectContaining({ id: true, attemptedAt: true, payloadCiphertext: true, status: true }),
-      where: expect.objectContaining({
-        acceptedAt: null,
-        deliveredAt: null,
-        linqChatLookupKey: {
-          in: createHostedLinqChatLookupKeyReadCandidates("chat_123"),
-        },
-        skippedAt: null,
-        sourceRef: {
-          not: createHostedLinqDeliverySourceRefLookupKey("evt_current"),
-        },
-        template: HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
-        OR: [
-          { failedAt: null, status: "attempted" },
-          {
-            payloadCiphertext: { not: null },
-            status: "provider_dispatch_started",
-          },
-          {
-            payloadCiphertext: { not: null },
-            status: "failed",
-            OR: [
-              { failureCode: null },
-              { failureCode: { not: HOSTED_LINQ_INSTANT_FIRST_TURN_RETRY_REJECTED_FAILURE_CODE } },
-            ],
-          },
-        ],
-      }),
-    });
-  });
-
-  it.each([
-    {
-      expected: "defer",
-      label: "attempted Web ownership",
-      row: {
-        acceptedAt: null,
-        deliveredAt: null,
-        failedAt: null,
-        failureCode: null,
-        lastReceiptAt: null,
-        messageLookupKey: null,
-        payloadCiphertext: null, payloadOwnerMemberId: null,
-        payloadSchema: null,
-        skippedAt: null,
-        status: "attempted",
-      },
-    },
-    {
-      expected: "defer",
-      label: "ambiguous encrypted Web ownership",
-      row: {
-        acceptedAt: null,
-        deliveredAt: null,
-        failedAt: new Date("2026-03-26T12:00:01.000Z"),
-        failureCode: "LINQ_SEND_FAILED",
-        lastReceiptAt: null,
-        messageLookupKey: null,
-        payloadCiphertext: "sealed-reply", payloadOwnerMemberId: "member_synthetic",
-        payloadSchema: "murph.hosted-linq-delivery-payload.instant-first-turn.v1",
-        skippedAt: null,
-        status: "failed",
-      },
-    },
-    {
-      expected: "already_answered",
-      label: "accepted Web delivery",
-      row: {
-        acceptedAt: new Date("2026-03-26T12:00:01.000Z"),
-        deliveredAt: null,
-        failedAt: null,
-        failureCode: null,
-        lastReceiptAt: null,
-        messageLookupKey: "hbidx:linq-message:accepted",
-        payloadCiphertext: null, payloadOwnerMemberId: null,
-        payloadSchema: null,
-        skippedAt: null,
-        status: "accepted",
-      },
-    },
-    {
-      expected: "available",
-      label: "skipped Web fallback",
-      row: {
-        acceptedAt: null,
-        deliveredAt: null,
-        failedAt: null,
-        failureCode: null,
-        lastReceiptAt: null,
-        messageLookupKey: null,
-        payloadCiphertext: null, payloadOwnerMemberId: null,
-        payloadSchema: null,
-        skippedAt: new Date("2026-03-26T12:00:01.000Z"),
-        status: "skipped",
-      },
-    },
-    {
-      expected: "available",
-      label: "certified first-dispatch rejected Web fallback",
-      row: {
-        acceptedAt: null,
-        deliveredAt: null,
-        failedAt: new Date("2026-03-26T12:00:01.000Z"),
-        failureCode: "HOSTED_LINQ_INSTANT_FIRST_TURN_FIRST_DISPATCH_REJECTED",
-        lastReceiptAt: null,
-        messageLookupKey: null,
-        payloadCiphertext: null, payloadOwnerMemberId: null,
-        payloadSchema: null,
-        skippedAt: null,
-        status: "failed",
-      },
-    },
-  ] as const)("returns $expected for $label", async ({ expected, row }) => {
-    const fixture = createObservabilityPrismaFixture();
-    fixture.hostedLinqDeliveryFindFirst.mockResolvedValueOnce({ attemptedAt: new Date(), ...row });
-
-    await expect(
-      resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx({
-        eventId: "evt_exact_first_turn",
-        linqChatId: "chat_123",
-        prisma: fixture.prisma as never,
-      }),
-    ).resolves.toBe(expected);
-
-    expect(fixture.hostedLinqDeliveryFindFirst).toHaveBeenCalledWith({
-      select: expect.objectContaining({
-        payloadCiphertext: true,
-        status: true,
-      }),
-      where: {
-        linqChatLookupKey: {
-          in: createHostedLinqChatLookupKeyReadCandidates("chat_123"),
-        },
-        sourceRef: createHostedLinqDeliverySourceRefLookupKey(
-          "evt_exact_first_turn",
-        ),
-        template: HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
-      },
-    });
-  });
-
   it.each([
     {
       expectedReplay: "completed",
@@ -1646,18 +1610,6 @@ describe("hosted Linq observability stores", () => {
     expect(fixture.hostedLinqDeliveryUpdateMany).not.toHaveBeenCalled();
   });
 
-  it("leaves an inbound with no exact Web delivery available to the runtime", async () => {
-    const fixture = createObservabilityPrismaFixture();
-
-    await expect(
-      resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx({
-        eventId: "evt_next_inbound",
-        linqChatId: "chat_123",
-        prisma: fixture.prisma as never,
-      }),
-    ).resolves.toBe("available");
-  });
-
   it.each(["awaiting_generation", "generation_queued"])("advances a reserved %s game intent through the same provider receipt", async (status) => {
     const fixture = createObservabilityPrismaFixture();
     const delivery = buildGroupSetupDeliveryFixture({ source: "game_lifecycle", sourceRef: "game", template: "game_started", status });
@@ -1695,65 +1647,6 @@ describe("hosted Linq observability stores", () => {
       source: "hosted_runtime_linq_delivery", status: "provider_dispatch_started", targetKind: "thread",
     })).resolves.toMatchObject({ claimed: false, id: delivery.id });
     expect(fixture.hostedLinqDeliveryUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it("advances only the exact owned pre-provider attempt before sending", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const attemptedAt = new Date("2026-03-26T12:00:00.000Z");
-    const updatedAt = new Date("2026-03-26T12:00:00.100Z");
-    fixture.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({
-      acceptedAt: null,
-      attemptedAt,
-      deliveredAt: null,
-      failureCode: null,
-      failedAt: null,
-      groupJoinOutreachId: null,
-      groupJoinReplyOccurredAt: null,
-      id: "hld_instant_first_turn",
-      lastReceiptAt: null,
-      linqChatLookupKey:
-        createHostedLinqChatLookupKeyReadCandidates("chat_123")[0],
-      messageLookupKey: null,
-      payloadCiphertext: null, payloadOwnerMemberId: null, payloadSchema: null,
-      phoneNumberLookupKey: null,
-      retryAfterAt: null,
-      skippedAt: null,
-      source: "hosted_web_instant_first_turn",
-      sourceRef:
-        createHostedLinqDeliverySourceRefLookupKey("evt_first_turn"),
-      status: "attempted",
-      targetKind: "thread",
-      template: HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
-      updatedAt,
-    });
-    fixture.hostedLinqDeliveryUpdateMany.mockResolvedValueOnce({ count: 1 });
-
-    await expect(claimHostedLinqDeliveryProviderDispatchTx({
-      expectedAttemptedAt: attemptedAt,
-      attemptedAt: new Date("2026-03-26T12:00:01.000Z"),
-      idempotencyKey: "linq-instant-first-turn-v1:event",
-      linqChatId: "chat_123",
-      prisma: fixture.prisma as never,
-      reclaimStalePreProviderAttempt: true,
-      source: "hosted_web_instant_first_turn",
-      sourceRef: "evt_first_turn",
-      status: "provider_dispatch_started",
-      targetKind: "thread",
-      template: HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
-    })).resolves.toEqual({
-      claimed: true,
-      attemptedAt: new Date("2026-03-26T12:00:01.000Z"),
-      id: "hld_instant_first_turn",
-    });
-
-    expect(fixture.hostedLinqDeliveryUpdateMany).toHaveBeenCalledWith({
-      data: expect.objectContaining({ status: "provider_dispatch_started" }),
-      where: expect.objectContaining({
-        attemptedAt,
-        id: "hld_instant_first_turn",
-        status: "attempted",
-      }),
-    });
   });
 
   it("claims provider dispatch by creating the delivery idempotency row", async () => {
@@ -2277,46 +2170,18 @@ describe("hosted Linq observability stores", () => {
     );
   });
 
-  it("does not reclaim retry-after failed Telegram usage notice rows before their not-before time", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const attemptedAt = new Date("2026-03-26T12:14:30.000Z");
-    const failedAt = new Date("2026-03-26T12:00:01.000Z");
-    const retryAt = new Date("2026-03-26T12:15:01.000Z");
-    fixture.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({
-      acceptedAt: null,
-      attemptedAt: new Date("2026-03-26T12:00:00.000Z"),
-      deliveredAt: null,
+  it.each([
+    {
+      label: "retry-after",
       failureCode: "HostedRuntimeTelegramUsageLimitNoticeRetryAfterError",
-      failedAt,
       id: "hld_retry_after_telegram_notice",
-      lastReceiptAt: null,
-      messageLookupKey: null,
-      phoneNumberLookupKey: null,
-      retryAfterAt: retryAt,
-      skippedAt: null,
-      source: "hosted_runtime_ai_usage_limit_notice",
-      status: "failed",
-    });
-    fixture.hostedLinqDeliveryUpdateMany.mockResolvedValueOnce({ count: 1 });
-
-    await expect(claimHostedLinqDeliveryProviderDispatchTx({
-      attemptedAt,
-      idempotencyKey: "ai-usage-gate:member_123:2026-03",
-      prisma: fixture.prisma as never,
-      source: "hosted_runtime_ai_usage_limit_notice",
-      sourceRef: "telegram_event_runtime_denied",
-      targetKind: "telegram_thread",
-      template: "ai_usage_quota",
-    })).resolves.toEqual({
-      claimed: false,
-      id: "hld_retry_after_telegram_notice",
-      retryAt,
-    });
-
-    expect(fixture.hostedLinqDeliveryUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it("does not reclaim unavailable failed Telegram usage notice rows before their not-before time", async () => {
+    },
+    {
+      label: "unavailable",
+      failureCode: "HostedRuntimeTelegramUsageLimitNoticeUnavailableError",
+      id: "hld_unavailable_telegram_notice",
+    },
+  ])("does not reclaim a $label Telegram notice before its not-before time", async ({ failureCode, id }) => {
     const fixture = createObservabilityPrismaFixture();
     const attemptedAt = new Date("2026-03-26T12:14:30.000Z");
     const failedAt = new Date("2026-03-26T12:00:01.000Z");
@@ -2325,9 +2190,9 @@ describe("hosted Linq observability stores", () => {
       acceptedAt: null,
       attemptedAt: new Date("2026-03-26T12:00:00.000Z"),
       deliveredAt: null,
-      failureCode: "HostedRuntimeTelegramUsageLimitNoticeUnavailableError",
+      failureCode,
       failedAt,
-      id: "hld_unavailable_telegram_notice",
+      id,
       lastReceiptAt: null,
       messageLookupKey: null,
       phoneNumberLookupKey: null,
@@ -2348,7 +2213,7 @@ describe("hosted Linq observability stores", () => {
       template: "ai_usage_quota",
     })).resolves.toEqual({
       claimed: false,
-      id: "hld_unavailable_telegram_notice",
+      id,
       retryAt,
     });
 
@@ -3967,51 +3832,6 @@ describe("hosted Linq observability stores", () => {
     );
   });
 
-  it("keeps a new two-part group accept out of missing-receipt status", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const acceptedAt = new Date("2026-03-26T12:00:01.000Z");
-    fixture.hostedLinqDeliveryFindUnique
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({
-        failedAt: null,
-        failureCode: null,
-        failureReason: null,
-        status: "sent_no_receipt_expected",
-      });
-    fixture.hostedLinqDeliveryMessageFindMany.mockResolvedValueOnce([
-      buildAcceptedOwnedDeliveryMessageState(),
-      buildAcceptedOwnedDeliveryMessageState(),
-    ]);
-
-    await recordHostedLinqRuntimeDeliveryOutcomeTx({
-      acceptedAt,
-      attemptedAt: new Date("2026-03-26T12:00:00.000Z"),
-      idempotencyKey: "assistant-outbox:intent_group_two_part",
-      linqChatId: "linq_chat_group",
-      messageIds: ["provider_message_group_text", "provider_message_group_link"],
-      prisma: fixture.prisma as never,
-      sourceRef: "intent_group_two_part",
-      targetKind: "thread",
-      threadIsDirect: false,
-      userId: "member_123",
-    });
-
-    expect(fixture.hostedLinqDeliveryCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          status: "sent_no_receipt_expected",
-        }),
-      }),
-    );
-    expect(fixture.hostedLinqDeliveryUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          status: "sent_no_receipt_expected",
-        }),
-      }),
-    );
-  });
-
   it("does not create or project a runtime raw sender line that is not already known", async () => {
     const fixture = createObservabilityPrismaFixture();
 
@@ -4043,221 +3863,6 @@ describe("hosted Linq observability stores", () => {
     );
     expect(fixture.hostedLinqLineUpdate).not.toHaveBeenCalled();
     expect(fixture.hostedLinqLineUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it("does not stamp answered mailbox rows for failed runtime outcomes", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const failedAt = new Date("2026-03-26T12:00:02.000Z");
-
-    await expect(recordHostedLinqRuntimeDeliveryOutcomeTx({
-      answeredMailboxItemIds: ["mailbox_item_should_not_consume"],
-      attemptedAt: new Date("2026-03-26T12:00:00.000Z"),
-      failedAt,
-      failureCode: "synthetic_failure",
-      idempotencyKey: "assistant-outbox:intent_failed",
-      linqChatId: "linq_chat_123",
-      phoneNumber: "+15550000000",
-      prisma: fixture.prisma as never,
-      sourceRef: "intent_failed",
-      targetKind: "thread",
-      userId: "member_123",
-    })).resolves.toEqual({
-      deliveryId: expect.stringMatching(/^hld_[a-f0-9]{32}$/u),
-      recorded: true,
-    });
-
-    expect(fixture.hostedLinqDeliveryCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          failedAt,
-          status: "failed",
-        }),
-      }),
-    );
-    expect(fixture.hostedMailboxItemUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it("records a failed runtime rich-link outcome with its accepted primary identity", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const failedAt = new Date("2026-03-26T12:00:02.000Z");
-    const answeredMailboxItemIds = ["mailbox_item_primary_answered"];
-
-    await expect(recordHostedLinqRuntimeDeliveryOutcomeTx({
-      answeredMailboxItemIds,
-      attemptedAt: new Date("2026-03-26T12:00:00.000Z"),
-      failedAt,
-      failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-      idempotencyKey: "assistant-outbox:intent_partial_link",
-      linqChatId: "linq_chat_123",
-      messageId: "linq_text_accepted",
-      messageIds: ["linq_text_accepted"],
-      prisma: fixture.prisma as never,
-      sourceRef: "intent_partial_link",
-      targetKind: "thread",
-      userId: "member_123",
-    })).resolves.toEqual({
-      deliveryId: expect.stringMatching(/^hld_[a-f0-9]{32}$/u),
-      recorded: true,
-    });
-
-    expect(fixture.hostedLinqDeliveryCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          failedAt,
-          messageIdSuffix: "cepted",
-          messageLookupKey:
-            createHostedLinqMessageLookupKey("linq_text_accepted"),
-          status: "failed",
-        }),
-      }),
-    );
-    expect(fixture.hostedLinqDeliveryMessageCreateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: [
-          expect.objectContaining({
-            messageLookupKey:
-              createHostedLinqMessageLookupKey("linq_text_accepted"),
-            ordinal: 0,
-          }),
-        ],
-      }),
-    );
-    expect(fixture.hostedMailboxItemUpdateMany).not.toHaveBeenCalled();
-  });
-
-  it("supersedes only the matching rich-link checkpoint after both identities recover", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const acceptedAt = new Date("2026-03-26T12:05:02.000Z");
-    const primaryMessageId = "linq_text_accepted";
-    const linkMessageId = "linq_link_recovered";
-    const primaryMessageLookupKey =
-      createHostedLinqMessageLookupKey(primaryMessageId);
-    fixture.hostedLinqDeliveryFindUnique
-      .mockResolvedValueOnce({
-        acceptedAt: null,
-        deliveredAt: null,
-        failedAt: new Date("2026-03-26T12:00:02.000Z"),
-        failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-        id: "hld_partial_link",
-        lastReceiptAt: null,
-        messageLookupKey: primaryMessageLookupKey,
-        skippedAt: null,
-        status: "failed",
-      })
-      .mockResolvedValueOnce({
-        failedAt: null,
-        failureCode: null,
-        failureReason: null,
-        status: "accepted",
-      });
-
-    await expect(recordHostedLinqRuntimeDeliveryOutcomeTx({
-      acceptedAt,
-      answeredMailboxItemIds: ["mailbox_item_primary_answered"],
-      attemptedAt: new Date("2026-03-26T12:05:01.000Z"),
-      idempotencyKey: "assistant-outbox:intent_partial_link",
-      linqChatId: "linq_chat_123",
-      messageIds: [primaryMessageId, linkMessageId],
-      prisma: fixture.prisma as never,
-      sourceRef: "intent_partial_link",
-      targetKind: "thread",
-      userId: "member_123",
-    })).resolves.toEqual({
-      deliveryId: expect.stringMatching(/^hld_[a-f0-9]{32}$/u),
-      recorded: true,
-    });
-
-    expect(fixture.hostedLinqDeliveryUpdateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          acceptedAt,
-          failedAt: null,
-          failureCode: null,
-          status: "accepted",
-        }),
-        where: expect.objectContaining({
-          OR: expect.arrayContaining([
-            expect.objectContaining({
-              failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-              messageLookupKey: primaryMessageLookupKey,
-              status: "failed",
-            }),
-          ]),
-        }),
-      }),
-    );
-    expect(fixture.hostedLinqDeliveryMessageCreateMany).toHaveBeenCalledWith({
-      data: [
-        expect.objectContaining({ ordinal: 0 }),
-        expect.objectContaining({ ordinal: 1 }),
-      ],
-      skipDuplicates: true,
-    });
-    expect(fixture.hostedMailboxItemUpdateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: { consumedAt: acceptedAt },
-      }),
-    );
-  });
-
-  it("keeps a recovered two-part group accept out of missing-receipt status", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const acceptedAt = new Date("2026-03-26T12:05:02.000Z");
-    const primaryMessageId = "linq_group_text_accepted";
-    const linkMessageId = "linq_group_link_recovered";
-    const primaryMessageLookupKey =
-      createHostedLinqMessageLookupKey(primaryMessageId);
-    fixture.hostedLinqDeliveryFindUnique
-      .mockResolvedValueOnce({
-        acceptedAt: null,
-        deliveredAt: null,
-        failedAt: new Date("2026-03-26T12:00:02.000Z"),
-        failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-        id: "hld_group_partial_link",
-        lastReceiptAt: null,
-        messageLookupKey: primaryMessageLookupKey,
-        skippedAt: null,
-        status: "failed",
-      })
-      .mockResolvedValueOnce({
-        failedAt: null,
-        failureCode: null,
-        failureReason: null,
-        status: "sent_no_receipt_expected",
-      });
-    fixture.hostedLinqDeliveryMessageFindMany.mockResolvedValueOnce([
-      buildAcceptedOwnedDeliveryMessageState(),
-      buildAcceptedOwnedDeliveryMessageState(),
-    ]);
-
-    await recordHostedLinqRuntimeDeliveryOutcomeTx({
-      acceptedAt,
-      attemptedAt: new Date("2026-03-26T12:05:01.000Z"),
-      idempotencyKey: "assistant-outbox:intent_group_partial_link",
-      linqChatId: "linq_chat_group",
-      messageIds: [primaryMessageId, linkMessageId],
-      prisma: fixture.prisma as never,
-      sourceRef: "intent_group_partial_link",
-      targetKind: "thread",
-      threadIsDirect: false,
-      userId: "member_123",
-    });
-
-    expect(fixture.hostedLinqDeliveryUpdateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          acceptedAt,
-          status: "sent_no_receipt_expected",
-        }),
-      }),
-    );
-    expect(fixture.hostedLinqDeliveryUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          status: "sent_no_receipt_expected",
-        }),
-      }),
-    );
   });
 
   it("does not double-count outbound totals when the provider echo lands before runtime acceptance", async () => {
@@ -5449,38 +5054,6 @@ describe("hosted Linq signup-link delivery attempts", () => {
     })).resolves.toBeNull();
   });
 
-  it("reopens the onboarding link when the accepted milestone replays a buffered failure receipt", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    fixture.hostedLinqProviderEventFindMany.mockResolvedValueOnce([{
-      deliveryStatus: "failed",
-      eventId: "evt_failed_buffered",
-      failureCode: "30007",
-      failureReason: "carrier filtered",
-      phoneNumberLookupKey: null,
-      providerCreatedAt: new Date("2026-03-26T12:02:00.000Z"),
-      service: "sms",
-    }]);
-    fixture.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({
-      groupJoinOutreachId: "hgrpjoa_buffered",
-      groupJoinReplyOccurredAt: new Date("2026-03-26T12:01:00.000Z"),
-      sourceRef: BASE_EFFECT_ID,
-      template: "invite_signup",
-    });
-
-    await expect(markHostedLinqDeliveryAcceptedTx({
-      idempotencyKey: BASE_EFFECT_ID,
-      linqChatId: "chat_123",
-      messageId: "provider_msg_123",
-      prisma: fixture.prisma as never,
-    })).resolves.toEqual({
-      deliveryStatus: "failed",
-      restoreOnboardingLink: null,
-    });
-    expect(fixture.hostedLinqDailyStateUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: { onboardingLinkSentAt: null }, where: expect.objectContaining({ memberId: "member_123" }),
-    }));
-  });
-
   it("does not reopen the daily marker when a buffered generic failure replays after a distinct group success", async () => {
     const fixture = createObservabilityPrismaFixture();
     fixture.hostedLinqProviderEventFindMany.mockResolvedValueOnce([{
@@ -5544,85 +5117,6 @@ describe("hosted Linq signup-link delivery attempts", () => {
         service: "sms",
       },
     });
-  });
-
-  it("reopens failed group context, releases lone suppression, and restores both when delivery later wins", async () => {
-    const fixture = createObservabilityPrismaFixture();
-    const repliedAt = "2026-03-26T12:01:00.000Z";
-    const sourceRef = BASE_EFFECT_ID;
-    fixture.hostedLinqDeliveryFindFirst
-      .mockResolvedValueOnce({
-        id: "hld_group_failed",
-        idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(BASE_EFFECT_ID),
-        groupJoinOutreachId: "hgrpjoa_receipt",
-        groupJoinReplyOccurredAt: new Date(repliedAt),
-        phoneNumberLookupKey: null,
-        sourceRef,
-        template: "invite_signup",
-      })
-      .mockResolvedValueOnce({
-        id: "hld_group_delivered",
-        idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(BASE_EFFECT_ID),
-        groupJoinOutreachId: "hgrpjoa_receipt",
-        groupJoinReplyOccurredAt: new Date(repliedAt),
-        phoneNumberLookupKey: null,
-        sourceRef,
-        template: "invite_signup",
-      });
-
-    await ingestHostedLinqProviderEventTx({
-      event: requireParsedProviderEvent(buildProviderEvent({
-        createdAt: "2026-03-26T12:02:00.000Z",
-        data: {
-          error: { code: "30007", message: "carrier filtered" },
-          message_id: "provider_msg_group",
-          phone_number: "+15550000000",
-          service: "sms",
-        },
-        eventId: "evt_group_failed",
-        eventType: "message.failed",
-      })),
-      prisma: fixture.prisma as never,
-    });
-    await ingestHostedLinqProviderEventTx({
-      event: requireParsedProviderEvent(buildProviderEvent({
-        createdAt: "2026-03-26T12:03:00.000Z",
-        data: {
-          message_id: "provider_msg_group",
-          phone_number: "+15550000000",
-          service: "sms",
-        },
-        eventId: "evt_group_delivered",
-        eventType: "message.delivered",
-      })),
-      prisma: fixture.prisma as never,
-    });
-
-    expect(fixture.hostedGroupJoinOutreachUpdateMany).not.toHaveBeenCalled();
-    expect(fixture.hostedLinqDailyStateUpdateMany)
-      .toHaveBeenNthCalledWith(1, {
-        data: {
-          onboardingLinkSentAt: null,
-        },
-        where: {
-          dayUtc: new Date("2026-03-26T00:00:00.000Z"),
-          memberId: "member_123",
-          onboardingLinkSentAt: {
-            not: null,
-          },
-        },
-      });
-    expect(fixture.hostedLinqDailyStateUpdateMany)
-      .toHaveBeenNthCalledWith(2, {
-      data: {
-        onboardingLinkSentAt: expect.any(Date),
-      },
-      where: {
-        dayUtc: new Date("2026-03-26T00:00:00.000Z"),
-        memberId: "member_123",
-        onboardingLinkSentAt: null,
-      },
-      });
   });
 
   it("checks member/day liveness before suppressing stale failure reopen", async () => {
@@ -6004,118 +5498,6 @@ describe("owned multi-part Linq delivery receipts", () => {
     );
   });
 
-  it.each(["delivered", "failed"] as const)(
-    "keeps a parent-only rich-link partial absorbing when its known provider message is %s",
-    async (messageStatus) => {
-      const fixture = createObservabilityPrismaFixture();
-      fixture.hostedLinqDeliveryFindFirst.mockResolvedValueOnce({
-        failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-        groupJoinOutreachId: null,
-        groupJoinReplyOccurredAt: null,
-        id: "hld_parent_only_partial",
-        idempotencyKey: "payment-message:evt_parent_only",
-        phoneNumberLookupKey: null,
-        sourceRef: null,
-        status: "failed",
-        template: null,
-      });
-
-      await expect(applyHostedLinqDeliveryReceiptTx({
-        event: requireParsedProviderEvent(buildProviderEvent({
-          data: {
-            message_id: "msg_known_partial",
-            phone_number: "+15550000000",
-            service: "iMessage",
-          },
-          eventId: `evt_parent_only_${messageStatus}`,
-          eventType: `message.${messageStatus}`,
-        })),
-        prisma: fixture.prisma as never,
-      })).resolves.toEqual({
-        advanced: false,
-        deliveryId: "hld_parent_only_partial",
-        phoneNumberLookupKey: null,
-        restoreOnboardingLink: null,
-      });
-
-      expect(fixture.hostedLinqDeliveryUpdateMany).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["delivered", "failed"] as const)(
-    "attaches a buffered %s receipt after recording an incomplete rich-link child without promoting the parent",
-    async (messageStatus) => {
-      const fixture = createObservabilityPrismaFixture();
-      const partialFailedAt = new Date("2026-03-26T11:59:59.000Z");
-      const partialFailureReason =
-        "Linq could not confirm both rich-link provider identities.";
-      const receiptAt = new Date("2026-03-26T12:00:00.000Z");
-      fixture.hostedLinqDeliveryFindUnique
-        .mockResolvedValueOnce({ id: "hld_partial_catchup" })
-        .mockResolvedValueOnce({
-          failedAt: partialFailedAt,
-          failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-          failureReason: partialFailureReason,
-          status: "failed",
-        });
-      fixture.hostedLinqDeliveryMessageFindFirst.mockResolvedValueOnce({
-        id: "hldm_partial_catchup",
-      });
-      fixture.hostedLinqDeliveryMessageUpdateMany.mockResolvedValueOnce({
-        count: 1,
-      });
-      fixture.hostedLinqDeliveryMessageFindMany.mockResolvedValueOnce([
-        buildOwnedDeliveryMessageState(
-          messageStatus,
-          `evt_buffered_${messageStatus}`,
-        ),
-      ]);
-      fixture.hostedLinqProviderEventFindMany.mockResolvedValueOnce([{
-        deliveryStatus: messageStatus,
-        eventId: `evt_buffered_${messageStatus}`,
-        failureCode: messageStatus === "failed" ? "provider_rejected" : null,
-        failureReason:
-          messageStatus === "failed" ? "Provider rejected message." : null,
-        phoneNumberLookupKey: null,
-        providerCreatedAt: receiptAt,
-        service: "iMessage",
-      }]);
-
-      await markHostedLinqDeliverySendFailedTx({
-        failedAt: partialFailedAt,
-        failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-        failureReason: partialFailureReason,
-        idempotencyKey: "payment-message:evt_partial_catchup",
-        linqChatId: "chat_partial_catchup",
-        messageIds: ["msg_known_partial"],
-        prisma: fixture.prisma as never,
-      });
-
-      expect(fixture.hostedLinqDeliveryMessageUpdateMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            status: messageStatus,
-          }),
-          where: expect.objectContaining({
-            id: "hldm_partial_catchup",
-          }),
-        }),
-      );
-      expect(fixture.hostedLinqDeliveryUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            deliveredAt: null,
-            failedAt: partialFailedAt,
-            failureCode: "ASSISTANT_LINQ_RICH_LINK_PARTIAL_DELIVERY",
-            failureReason: partialFailureReason,
-            status: "failed",
-          }),
-          where: { id: "hld_partial_catchup" },
-        }),
-      );
-    },
-  );
-
   it("records ordered primary and link identities with the link as the scalar owner key", async () => {
     const fixture = createObservabilityPrismaFixture();
     fixture.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({
@@ -6176,19 +5558,6 @@ function buildOwnedDeliveryMessageState(
     lastReceiptAt: occurredAt,
     service: "iMessage",
     status,
-  };
-}
-
-function buildAcceptedOwnedDeliveryMessageState() {
-  return {
-    deliveredAt: null,
-    failedAt: null,
-    failureCode: null,
-    failureReason: null,
-    lastProviderEventId: null,
-    lastReceiptAt: null,
-    service: null,
-    status: "accepted",
   };
 }
 

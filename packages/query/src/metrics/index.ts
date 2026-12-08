@@ -1,5 +1,5 @@
 import { isRetiredDeviceFeature } from "../retired-device-features.ts";
-import { HOSTED_MAILBOX_CAUSAL_SEQ_QUALIFIER } from "@murphai/contracts";
+import { combineStationBounds, HOSTED_MAILBOX_CAUSAL_SEQ_QUALIFIER } from "@murphai/contracts";
 import {
   METRIC_POINT_SCHEMA_VERSION,
   createCustomMetricDefinition,
@@ -24,10 +24,12 @@ import {
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import {
   deriveWearableObservationEffectiveDate,
+  excludeShadowedAppleHealthStreams,
   inferWearableObservationGrain,
 } from "../wearables/observation.ts";
 import { isDeletionSentinelObservation } from "../observation-sentinels.ts";
 import { buildSampleSummaryId } from "../sample-summary-id.ts";
+import { fnv1a64Hex } from "./fnv1a64.ts";
 
 export { parseGoalMetricTargets } from "./goals.ts";
 
@@ -114,8 +116,16 @@ export interface SampleSummaryMetricEvidence {
   unit: string | null;
 }
 
-export function extractMetricPointsFromMetricRows(rows: readonly MetricRowEvidence[]): MetricPoint[] {
-  return dedupeMetricPoints(rows.flatMap(metricPointFromMetricRow)).sort(compareMetricPointDesc);
+export function extractMetricPointsFromMetricRows(
+  rows: readonly MetricRowEvidence[],
+  metricKeys?: ReadonlySet<string>,
+): MetricPoint[] {
+  const points: MetricPoint[] = [];
+  for (const row of rows) {
+    const point = metricPointFromMetricRow(row);
+    if (point && (!metricKeys || metricKeys.has(point.metricKey))) points.push(point);
+  }
+  return dedupeMetricPoints(points).sort(compareMetricPointDesc);
 }
 
 export function extractMetricPointsFromSampleSummaries(summaries: readonly SampleSummaryMetricEvidence[]): MetricPoint[] {
@@ -123,7 +133,8 @@ export function extractMetricPointsFromSampleSummaries(summaries: readonly Sampl
 }
 
 export function extractMetricPointsFromCanonicalEntities(entities: readonly CanonicalEntity[]): MetricPoint[] {
-  return dedupeMetricPoints(entities.flatMap(metricPointsFromCanonicalEntity)).sort(compareMetricPointDesc);
+  const records = excludeShadowedAppleHealthStreams(entities);
+  return dedupeMetricPoints(records.flatMap(metricPointsFromCanonicalEntity)).sort(compareMetricPointDesc);
 }
 
 export function extractMetricPoints(input: {
@@ -199,15 +210,15 @@ function metricPointFromSampleSummary(summary: SampleSummaryMetricEvidence): Met
   })];
 }
 
-function metricPointFromMetricRow(row: MetricRowEvidence): MetricPoint[] {
+function metricPointFromMetricRow(row: MetricRowEvidence): MetricPoint | null {
   if (typeof row.value !== "number" || !Number.isFinite(row.value)) {
-    return [];
+    return null;
   }
   const definition = resolveMetricDefinition(row.metricKey) ?? createCustomMetricDefinition(row.metricKey, row.unit);
 
   const observedAt = row.date.includes("T") ? row.date : `${row.date}T00:00:00.000Z`;
   const normalized = normalizeMetricValue({ metricKey: definition.key, unit: row.unit ?? definition.displayUnit, value: row.value });
-  return [createMetricPoint({
+  return createMetricPoint({
     biomarkerKey: definition.biomarkerKey,
     canonicalUnit: normalized.canonicalUnit,
     canonicalValue: normalized.canonicalValue,
@@ -242,7 +253,7 @@ function metricPointFromMetricRow(row: MetricRowEvidence): MetricPoint[] {
     textValue: null,
     unit: row.unit ?? definition.displayUnit,
     value: row.value,
-  })];
+  });
 }
 
 function metricPointsFromCanonicalEntity(entity: CanonicalEntity): MetricPoint[] {
@@ -462,7 +473,10 @@ function measurementMetricPoints(entity: CanonicalEntity, sourceKind: MetricSour
     const unit = readString(record?.unit);
     if (!metric || value === null) return [];
     // Reported VO2 estimates are dated readings consumed by daily shares and Numbers.
-    const reportedDaily = resolveMetricDefinition(metric)?.key === "estimated-vo2-max";
+    const definition = resolveMetricDefinition(metric);
+    const reportedDaily = definition?.key === "estimated-vo2-max"
+      || definition?.key === "systolic-blood-pressure" || definition?.key === "diastolic-blood-pressure"
+      || Object.hasOwn(combineStationBounds, metric.replaceAll("-", "_"));
 
     return [scalarMetricPoint({
       confidence: eventConfidence(entity),
@@ -636,21 +650,6 @@ function metricPointIdentityTuple(point: Omit<MetricPoint, "id" | "schemaVersion
   ];
 }
 
-const FNV_64_OFFSET_BASIS = 0xcbf29ce484222325n;
-const FNV_64_PRIME = 0x100000001b3n;
-const FNV_64_MASK = 0xffffffffffffffffn;
-
-function fnv1a64Hex(value: string): string {
-  let hash = FNV_64_OFFSET_BASIS;
-
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= BigInt(value.charCodeAt(index));
-    hash = (hash * FNV_64_PRIME) & FNV_64_MASK;
-  }
-
-  return hash.toString(16).padStart(16, "0");
-}
-
 function resolveNonEmptyMetricKey(metric: string): string {
   const normalized = normalizeMetricKey(metric);
   return normalized || `custom-${fnv1a64Hex(metric.normalize("NFKC").toLowerCase())}`;
@@ -667,6 +666,13 @@ function entityObservedAt(entity: CanonicalEntity): string {
 }
 
 function sourceLabelForEntity(entity: CanonicalEntity): string | null {
+  // Daily mindful-minute observations arrive as "device". Keep their provider
+  // so the profile can select Apple Health without mixing other sources.
+  if (entity.kind === "observation" && entity.attributes.metric === "mindfulness-minutes") {
+    const origin = readRecord(entity.attributes.dataOrigin);
+    const provider = readString(origin?.sourceProviderSlug);
+    if (provider) return humanize(provider);
+  }
   const labName = readString(entity.attributes.labName);
   if (labName) return labName;
   const source = readString(entity.attributes.source) ?? entity.status;

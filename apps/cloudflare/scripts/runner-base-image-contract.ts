@@ -2,7 +2,7 @@ export const hostedRunnerBaseImageRepository =
   "ghcr.io/cobuildwithus/murph-cloudflare-runner-base";
 
 export const hostedRunnerBaseImageVersionTag =
-  "node24.22.1-codex0.166.0-live1";
+  "node24.22.1-codex0.173.0-runtime1";
 
 export const hostedRunnerBaseImageRemoteTag =
   `${hostedRunnerBaseImageRepository}:${hostedRunnerBaseImageVersionTag}`;
@@ -16,7 +16,7 @@ export function hostedRunnerBaseImageFingerprintTag(fingerprint: string): string
   return `${hostedRunnerBaseImageRepository}:source-${fingerprint}`;
 }
 
-// Only the protected-main image publisher writes this cache. PRs and local
-// builds import it; the complete Dockerfile/patch fingerprint still admits images.
+// The protected-main publisher and authorized local prebuilds write this cache.
+// Ordinary local/PR builds import it; full source fingerprints still admit images.
 export const hostedRunnerBaseImageBuildCacheTag =
   `${hostedRunnerBaseImageRepository}:buildcache-main`;

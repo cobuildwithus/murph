@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { redactHostedRuntimeDiagnosticText } from "@murphai/hosted-execution";
 import { isObjectRecord } from "./deploy-automation/shared.ts";
+import { RETIRED_WORKER_SECRET_NAMES } from "./deploy-retired-inference-secrets.ts";
 import { runnerApplicationMatches, runnerApplicationResources, type RunnerApplicationSpecification } from "./runner-release-application.ts";
 
 /** Native admission and release evidence. Provider failures never permit a Worker switch. */
@@ -134,12 +135,21 @@ export function createRunnerReleaseProvider(input: {
       const response = await request("Read Worker version", `/workers/scripts/${encodeURIComponent(workerName)}/versions/${encodeURIComponent(versionId)}`);
       return response.result;
     },
-    async readRecentWorkerVersionIds(workerName: string): Promise<string[]> {
+    async assertRollbackHistory(workerName: string, liveId: string, rejectedIds: string[]): Promise<void> {
+      const response = await request("Read rollback deployments", `/workers/scripts/${encodeURIComponent(workerName)}/deployments`);
+      const deployments = isObjectRecord(response.result) ? response.result.deployments : null;
+      const expected = [liveId, ...rejectedIds, liveId];
+      if (!Array.isArray(deployments) || !expected.every((id, index) => {
+        const versions = deployments[index]?.versions;
+        return Array.isArray(versions) && versions.length === 1 && versions[0]?.percentage === 100 && versions[0]?.version_id === id;
+      })) throw unavailable("Rollback does not follow the exact staged Worker deployments.");
+    },
+    async readRecentWorkerVersionIds(workerName: string, limit: 2 | 3 = 2): Promise<string[]> {
       const response = await request("Read recent Worker versions",
-        `/workers/scripts/${encodeURIComponent(workerName)}/versions?per_page=2`, "GET", undefined, [workerName]);
+        `/workers/scripts/${encodeURIComponent(workerName)}/versions?per_page=${limit}`, "GET", undefined, [workerName]);
       const items = isObjectRecord(response.result) ? response.result.items : undefined;
       const invalid = () => unavailable("Recent Worker version metadata is invalid.");
-      if (!Array.isArray(items) || items.length === 0 || items.length > 2) throw invalid();
+      if (!Array.isArray(items) || items.length === 0 || items.length > limit) throw invalid();
       const ids = new Set<string>();
       for (const item of items) {
         if (!isObjectRecord(item) || typeof item.id !== "string" || !item.id.trim()
@@ -148,10 +158,10 @@ export function createRunnerReleaseProvider(input: {
       }
       return [...ids];
     },
-    async removeRetiredInferenceSecrets(input: { workerName: string; versionMessage: string; versionTag: string }): Promise<string> {
+    async removeRetiredInferenceSecrets(input: { workerName: string; versionMessage: string; versionTag: string; retainedSecrets?: Readonly<Record<string, { type: "inherit"; version_id: string }>> }): Promise<string> {
       const response = await request("Retire inference secrets",
         `/workers/workers/${encodeURIComponent(input.workerName)}/versions/latest`, "PATCH", {
-          env: { VENICE_API_KEY: null, VERCEL_AI_API_KEY: null },
+          env: { ...input.retainedSecrets, ...Object.fromEntries(RETIRED_WORKER_SECRET_NAMES.map(name => [name, null])) },
           annotations: { "workers/message": input.versionMessage, "workers/tag": input.versionTag },
         }, [input.workerName, input.versionMessage, input.versionTag], "application/merge-patch+json");
       const version = response.result;

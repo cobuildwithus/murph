@@ -199,6 +199,7 @@ describe("json input helpers", () => {
 describe("repeatable option normalization", () => {
   it("trims, deduplicates, and drops empty repeated options", () => {
     expect(normalizeRepeatedOption(undefined)).toBeUndefined();
+    expect(normalizeRepeatedOption([])).toBeUndefined();
     expect(normalizeRepeatedOption([" goal ", "goal", "", " next "])).toEqual([
       "goal",
       "next",

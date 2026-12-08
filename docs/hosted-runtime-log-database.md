@@ -30,16 +30,14 @@ another database.
 
 ## Data model
 
-The isolated schema is intentionally small:
-
-- `hosted_runtime_log` owns bounded redacted diagnostic rows keyed by a
-  namespace-scoped SHA-256 digest of the random hosted member id.
-- Transaction-scoped advisory locks are derived from that digest; there is no
-  permanent subject or deletion-tombstone table.
-
-The isolated database does not store the raw hosted member id and has no
-cross-database foreign key. Attempt ids and other existing redacted operational
-correlation fields retain their current contract and limits.
+The subject key is a namespace-scoped SHA-256 digest of a random hosted
+member ID. It supplies the advisory lock identity without a subject table,
+deletion tombstone, raw member ID, or cross-database foreign key.
+The [Prisma schema](../apps/web/prisma/runtime-logs/schema.prisma) defines
+the stored columns. Changes require an explicit
+[privacy classification](../apps/web/test/runtime-log-migration.test.ts).
+The [runtime-log parser](../packages/hosted-execution/src/parsers/runtime-log.ts)
+validates event payloads before storage.
 
 ### Telegram text acceptance timing
 
@@ -104,18 +102,11 @@ built notification's claim commits, through Next.js `after()`, so neither the
 email send nor the cron response waits for it. Retries that reuse the persisted
 message write nothing, so a later sample is never bound to an earlier incident.
 
-Each entry is scoped to its runtime's subject key and uses existing columns:
-`at` equals the email's `Checked` admission time, `mailbox_lane` and
-`mailbox_seq_start`/`mailbox_seq_end` hold the sampled head's lane sequence,
-level is `warn` (14-day retention), and phase is the Web-origin `invoke`.
-`redactedJson` contains only `alertIncidentId` (the incident's existing opaque
-UUID), `healthCheckedAt` (the actual sampling instant, which precedes `at`),
-`sampleCount`, `sampleOverflowCount` and `scanTruncated`. At most 20 of the
-oldest stalled lanes are written, grouped per subject. Writes are sequential;
-no new write starts after a 10-second budget. That budget is not an end-to-end
-timeout: each started write keeps the store's existing connection and statement
-bounds across its lock, active-member check, insert and commit. If `after()`
-cannot schedule the task, the observation is dropped.
+Use the Web warning's 14-day retention window. The row time is the alert's
+admission time and its lane sequence identifies the sampled head. The sample time precedes admission. Web writes at most 20 of
+the oldest stalled lanes sequentially. After ten seconds it starts no more
+writes. Each started write retains the existing connection, lock and statement
+bounds. If scheduling fails, Web drops the observation.
 
 Locate an alert's entries by event code and its exact `Checked` timestamp, then
 group by `alertIncidentId`. Fewer entries than `sampleCount`, a positive
@@ -182,8 +173,8 @@ pass outcome, a later attempt count of one, and queue-set fingerprints cannot
 answer that: cold handoff restarts the local attempt counter, and a set
 fingerprint does not show which member completed.
 
-`device-sync.job_failed` now carries the same typed `attemptId`,
-`leaseGeneration`, and `workspaceVersion` columns as the pass markers, plus:
+Use the attempt, generation and workspace version to correlate failure rows
+with their pass. Two fields describe lineage:
 
 - `failureJobLineage`: digests of every row whose failure transition committed
   in that attempt (each row of a failed batch).
@@ -436,35 +427,12 @@ the typed columns. A new fence with an older reply lacking optional metadata
 must not inherit the prior fence's observations. This summary is not a history
 of every target visited during convergence.
 
-Finite `runtimeProcessingStage` values are `consent_queue`, `state_bind`,
-`state_read`, `admission`, `active_wake`, `liveness`, and `fresh_start`.
-`runtimeProcessingOutcome` preserves the public result kind or `threw`;
-`runtimeProcessingAction` is present only for accepted results.
-`activeWakeRpcDispatchedAtEpochMs` marks invocation of the child RPC by the
-caller, not child receipt. `activeWakeRpcOutcome` is `returned`, `caller_timeout`,
-or `rpc_error`. `returned` is not acceptance: it can include a child-reported
-timeout. `caller_timeout` uses the existing command-budget timeout classifier;
-an already-expired budget can prevent dispatch altogether. These fields do not
-cancel the child, suppress late accepted work, or reinterpret the final result.
-`runtimeProcessingRetryAtEpochMs` preserves the actual returned retry time; it
-does not show when the external scheduler will next run.
-`runtimeProcessingRetryReason` preserves the existing retry taxonomy, with
-`admission_denied` for authoritative denial. `runtimeLivenessOutcome` and its
-optional finite reason distinguish exact-active, inactive, mismatch, and
-indeterminate observations. A local exact-active pointer is not a fresh TCP
-health check. No exception text is added by this event.
-
-`wakeStage` is one of `admission`, `dispatch`, `drain`, `acknowledgement`,
-`legacy_health`, or `exiting_owner`. It and the transport timestamps are
-optional across revisions, closed-picked RPC metadata, not control inputs.
-Updated RunnerContainer responses always include observations; no request flag
-is needed. The authoritative ensure-processing response JSON is unchanged.
-The existing TCP handler adds numeric receipt and acceptance timing headers, which are relayed
-without logging any arbitrary headers. Receipt precedes request-body parsing;
-acceptance follows the wake decision. `wakePending=true` means the entrypoint
-retained a wake before callback readiness, **not** that the runtime consumer
-was notified. `wakeAccepted=true` describes headers; a later drain failure can
-still produce `retry_later`. The final outcome must always be read with it.
+Read the final processing outcome alongside the wake evidence. A caller
+timeout can occur before dispatch. A returned RPC can report a child timeout.
+An exact-active local pointer does not establish fresh TCP health. The retry
+time is the time returned to the scheduler. A retained pending wake can
+precede consumer notification, and an accepted response header can precede a
+body-drain failure. Transport observations are optional across revisions.
 
 Use the existing foreground latency milestones (`runtimeWakeNotifiedAtEpochMs`,
 `foregroundWaitResolvedAtEpochMs`, and import/delivery phases) for work after
@@ -1165,44 +1133,11 @@ callbacks. The unscoped read-only reader used by detached asks is not instrument
 is queued through the existing nonblocking info buffer after the read settles;
 it is never awaited, and an observer throw or rejection cannot change the read.
 
-`redacted_json` holds `type = 'hosted_group_shared_read_timing'`,
-`schema = 'murph.hosted-group-shared-read-timing.v1'`, a fixed `detailLabel`,
-and only:
-
-- `groupSharedReadLane`: `interactive` or `scheduled`
-- `groupSharedReadFreshnessRequested`: the caller supplied freshness
-  requirements for the initial Web read. It does not prove that a request was
-  sent or accepted (a pre-aborted read makes zero Web calls) or that a refresh
-  completed.
-- `groupSharedReadWaitBudgetMs`: the configured deadline for the existing
-  sleep-and-reread loop (15,000 interactive, 300,000 scheduled, 0 read-only).
-  It bounds when another poll may start; it is not a callback timeout, so total
-  time can exceed it.
-- `groupSharedReadElapsedMs`: monotonic total from acceptance to settlement
-- `groupSharedReadCallbackCount`, `groupSharedReadCallbackElapsedMs`,
-  `groupSharedReadCallbackMaxElapsedMs`: Web callback attempts (including an
-  older-producer fallback) and their cumulative and longest wall time
-- `groupSharedReadPollCount`, `groupSharedReadPollElapsedMs`: intentional
-  freshness waits between rereads and their wall time, including timer
-  scheduling and abort latency (a canceled wait counts its partial time)
-- `groupSharedReadOutcome`: `ok`, `none`, `unavailable`, `error`, or
-  `canceled`. `ok`, `none` (Web found no shared data), and `unavailable` are
-  the returned result's own `status`; `unavailable` includes runtime-built
-  unavailable results such as an invalid response or failed fallback.
-- `groupSharedReadDecision`: the terminal reason. `not_ok` through `deadline`
-  follow the polling loop's original short-circuit order:
-  - `no_freshness`: no requirements were supplied
-  - `not_ok`: the current result was not `ok`
-  - `not_needed`: Web reported `refreshStatus = 'not_needed'`
-  - `refresh_unavailable`: Web reported `unavailable` or omitted freshness
-  - `satisfied`: the existing wearable-recovery predicate is false. That is
-    narrower than every requested or historical date being populated.
-  - `deadline`: the polling deadline passed while recovery was still needed
-  - `invalid`: Web returned a non-`read_shared` response
-  - `fallback`: the initial or a poll callback threw and an ordinary reread
-    succeeded
-  - `error`: the request and any fallback failed
-  - `canceled`: the operation signal aborted
+Group shared-read timing counts callback attempts, including fallbacks, and
+intentional waits, including canceled waits. The poll budget limits the start
+of another poll. A callback can outlast it. Supplying freshness requirements
+does not prove a request or refresh completed. A satisfied wearable-recovery
+predicate can still leave historical dates incomplete.
 
 There are no dates, scope keys, health cardinalities, member or participant
 identifiers, values, arguments, results, or exception text. `canceled` means the
@@ -1249,29 +1184,12 @@ The route query's existing `assistant.automation_detail` row (`type =
 'assistant.input_candidates.listed'`) carries that same call's exact-lookup
 observation. It adds no new row and does not count against the input-query cap.
 
-- `exactLookupCalled`: whether the exact lookup ran.
-  - `false` with `exactLookupRequestedCount = 0` means no notified inputs were
-    pending.
-  - `false` with a positive count means the source has no exact lookup.
-- `exactLookupRequestedCount`: the notified inputs not already known to the call.
-- `exactLookupReturnedCount`: how many came back, or null when the lookup did not
-  run.
-- `exactLookupExclusionSummary`: `reason:count` pairs naming the existing lookup
-  step that left each requested input out, or `none`.
-  - Reasons: `missing_event`, `no_cursor`, `anchor_unavailable`,
-    `at_or_before_cursor`, `not_grouped_with_anchor`, `projection_pending`,
-    `not_replyable`, `replyability_not_evaluated`, `not_batch_successor`,
-    `after_earlier_exclusion`, `known_input`, `source_mismatch`, `over_limit`.
-  - Within the successor walk, only the first failing check is named, in the
-    existing check order.
-  - `replyability_not_evaluated`: a requested input was missing, so the batch's
-    replyable filter never ran. It is not a replyability rejection.
-  - `not_grouped_with_anchor` covers every grouping exclusion. It does not tell
-    an affirmative reaction from a route, session or conversation mismatch.
-  - Null means the source did not report reasons, not that nothing was excluded.
-  - `invalid` means the reported reasons were not usable: an undeclared code, a
-    count that is not a non-negative safe integer, or a total above the
-    requested count. Only declared codes are ever emitted.
+A skipped lookup with pending inputs means the source lacks exact lookup.
+With zero pending inputs, there was nothing to look up. A missing requested
+input prevents batch replyability evaluation. A grouping exclusion alone
+cannot distinguish a reaction from a route, session or conversation mismatch.
+Read null exclusion reasons as unreported and invalid reasons as unusable.
+The successor walk reports the first failing check for each input.
 
 Missing fields mean the row carried no admission observation: a pass-start
 listing, an admission that ended before the route query, or one whose route
@@ -1308,6 +1226,10 @@ rows, or at least 20 `runner.processing_finished` rows with outcome
 `retry_later`, or at least 30 `checkpoint.snapshot_finished` rows in the
 trailing 60 minutes opens the shared operational email
 incident.
+The same incident also opens when fleet-wide invocations in the trailing hour
+reach three times the median of the same hour on at least four of the previous
+seven days and exceed that median by at least 100. Missing baseline days do not
+count toward the four-day minimum.
 Every Worker ensure-processing call writes one `runner.processing_finished` row
 and calls Web, so the second count catches retry storms that never start a run
 (normal members stay under 20 per hour). The retry count isolates waste from
@@ -1319,14 +1241,17 @@ loops inside a single invocation. Seven-day calibration across 5,904 member-hour
 found p99.9 of 20 snapshots and a non-runaway maximum of 21; runaway hours reached
 123 and 379. Thresholds and window are named constants; recipient
 and timezone configuration is shared with the latency monitor. Reminders use
-the existing six-hour interval and jitter, including quiet hours like the runtime
-progress monitor. A healthy evaluation clears the incident without a recovery
+a 30-minute interval plus jitter, including quiet hours. Each email leads with
+the current invocation rate and estimated daily cost when available. A healthy
+evaluation clears the incident without a recovery
 email. Missing local log configuration skips the monitor; read failures cannot
 clear an existing incident.
 
-Each evaluation uses one aggregate over the existing `(at, id)` time index,
+Each evaluation uses the existing subject aggregate plus one fleet aggregate
+over eight separate one-hour ranges on the `(at, id)` time index,
 including the incident owner's fresh pre-send evaluation. It returns the total
-qualifying subject count and at most ten highest-count subjects. Email and
+qualifying subject count, the highest invocation count, and at most ten
+highest-ranked subjects. Email and
 incident details contain only counts, eight-character digest prefixes, and
 dominant allowlisted `processingMode`/`nextWakeReason` labels plus the dominant
 processing outcome (`retry_later:<allowlisted reason>`, a bare outcome, or
@@ -1425,6 +1350,35 @@ only when alerting, a second one for failed scheduled attempts by error code.
 Email and incident details contain only counts per allowlisted managed
 automation slug (other slugs, which members can name, read `member_automation`)
 and per allowlisted error code (`other` otherwise).
+
+### Provider request rejection alert
+
+The same five-minute cron runs the provider request rejection monitor. It
+exists because a provider that refuses every request for a model leaves those
+members with no reply at all, and no other monitor reads foreground reply
+failures. A rejected reply is an `assistant.automation_detail` row of type
+`input.reply-failed` with error code `ASSISTANT_CODEX_FAILED` (the `errorCode`
+JSON key, else the `error_code` column), `failureCodexFailureStage:
+"turn_failed"`, `failureRetryable: false` and a numeric
+`failureProviderActionCount` of zero: the provider refused the turn before
+doing any work, so a retry meets the same refusal. Process exits, retryable
+failures and turns that ran a provider action are not counted.
+
+Any rejected reply in the trailing 30 minutes opens one fleet-wide incident
+(`hosted-provider-request-rejection-monitor:v1`), so one bad deploy or provider
+change sends one email, not one per message. It sends during quiet hours,
+reminds after one hour plus jitter while rejections continue, and clears
+without a recovery email once the window holds none. Recipients and timezone
+follow the latency monitor's configuration. Read failures cannot clear an
+existing incident. Each evaluation runs one time-indexed aggregate.
+
+Email and incident details contain only the rejected reply count, the distinct
+member count, the first and last failure times, and counts per allowlisted
+`failureCodexErrorInfo` (`other` for another string, `none` when missing) and
+`failureCodexErrorHttpStatusCode` (a JSON integer from 100 through 599, `other`
+for anything else, `none` when missing). They never contain
+`safeErrorMessage`, subject keys, member identifiers or message text; the
+provider's error text stays in the runner's container logs.
 
 ### Bounded event inventories
 
@@ -1611,10 +1565,19 @@ Warm loaded threads may ignore resume overrides, so the endpoint lasts for the
 existing process, not one thread/resume. There is no awaited bind/send/flush,
 filesystem spool, retry, external request, daemon, collector service or keepalive.
 One best-effort datagram is sent when a root CLI scope naturally finishes. Neither
-stdout, stderr, native results nor prompts carry diagnostic text. An attempt with
+stdout, stderr, native results nor prompts carry diagnostic text in the hosted configuration. An attempt with
 no native source events does not receive a diagnostic-only event: telemetry cannot
 turn an empty startup failure into provider activity. No caller flag
-or `--full-output` is required. Without the endpoint, the scope is a no-op.
+or `--full-output` is required.
+
+For a local invocation, `MURPH_CLI_TIMING_STDERR=1` writes one compact timing
+line to stderr on completion or an observed terminating exit. Use `json` for
+the same fields in JSON. The local reporter works with
+or without UDP. With both sinks disabled the scope is a no-op. The local line
+contains the registered command, outcome, total milliseconds and each completed
+phase's inclusive milliseconds and count. A completed batch also lists its
+bounded child summaries grouped by command and outcome. The hosted shell
+allowlist admits only the UDP endpoint.
 
 The complete route is:
 
@@ -1642,7 +1605,8 @@ unchanged; there is no new subject/correlation label.
 ### Shared lazy load phases
 
 `service-runtime-load` measures the native integrated-services import for the
-call that creates its cached promise. `query-runtime-load` measures the native
+call that creates its cached promise and each native import in the general
+core service loader, including module-cache hits. `query-runtime-load` measures the native
 query import for the call that creates that process-scoped promise. Waiters
 have absent samples, not zero wait. Failed imports preserve the original error
 and the existing retry/reset behavior. These shared phases remain independent
@@ -1650,6 +1614,18 @@ of individual commands; they add no cache, retry owner, or persisted state.
 Legacy Patterns phase names remain accepted only for draining older runtimes'
 optional timing reports; no current producer emits them. Remove those names
 after all old runtime/CLI producers have been replaced.
+
+Direct experiment reads measure canonical lock acquisition in `query-wait` and
+the strict snapshot in `query-source-read`. The first metric request for that
+snapshot measures projection and its nested steps. Observation, meal and goal
+family reads, tolerant snapshots, exact event-ID shard reads and raw sample
+ledger scans also contribute to `query-source-read`. The streaming sample span
+includes the caller's row processing between yields.
+
+The reader catalog also admits command registration, full manifest loading,
+entity SQL, meal, sample and experiment reads, and external HTTP. Producers
+remain limited to the previously deployed catalog until all readers have rolled
+out. A pre-admission reader drops a whole timing report containing a new name.
 
 ### Timing semantics and completeness
 
@@ -2174,8 +2150,8 @@ UDP and body-budget paths. No database migration or new telemetry sink is needed
 ### Private weekly usage audit rejection
 
 The existing caught `submit-product-feedback` classification may add one optional
-`productFeedbackAuditRejection` scalar: `wrong_kind`, `changelog_linked`,
-`missing_prefix`, `summary_too_long`, or `empty_report`. The canonical boolean
+`productFeedbackAuditRejection` scalar: `wrong_kind`, `missing_prefix`,
+`summary_too_long`, or `empty_report`. The canonical boolean
 audit validator remains the sole acceptance owner and reports the first failing
 rule in its existing short-circuit order. Its unchanged 1,800-character bound
 runs after the prefix check and before the empty-report check, emitting
@@ -2225,7 +2201,7 @@ WITH anchor AS (
   CROSS JOIN LATERAL (
     SELECT CASE WHEN release_sha ~ '^[a-f0-9]{40}$' THEN release_sha END AS release_sha,
       CASE WHEN details_json->>'productFeedbackAuditRejection' IN
-      ('wrong_kind', 'changelog_linked', 'missing_prefix', 'summary_too_long', 'empty_report')
+      ('wrong_kind', 'missing_prefix', 'summary_too_long', 'empty_report')
       THEN details_json->>'productFeedbackAuditRejection' END AS rejection
     FROM hosted_assistant_runtime_issue
     WHERE environment = 'hosted'
@@ -2244,7 +2220,6 @@ WITH anchor AS (
 )
 SELECT w.period, s.release_sha, count(s.period) AS sampled_caught_failure_rows,
        count(*) FILTER (WHERE s.rejection = 'wrong_kind') AS wrong_kind,
-       count(*) FILTER (WHERE s.rejection = 'changelog_linked') AS changelog_linked,
        count(*) FILTER (WHERE s.rejection = 'missing_prefix') AS missing_prefix,
        count(*) FILTER (WHERE s.rejection = 'summary_too_long') AS summary_too_long,
        count(*) FILTER (WHERE s.rejection = 'empty_report') AS empty_report,
@@ -3556,24 +3531,29 @@ an existing skip or deferral and do not change retry, reply, or alert decisions.
 
 ## Container CPU attribution
 
-The container entrypoint starts two process-lifetime diagnostics before serving
-requests. These events use structured container stdout and Cloudflare logs;
-they are not new `hosted_runtime_log` database records or a runtime-control
-protocol extension. Neither opens an inspector TCP port or writes a raw CPU profile.
+The container entrypoint starts `entrypoint-cpu-watchdog` before serving
+requests, and starts the V8 sampling profiler when
+`HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1` is configured on the Worker (which
+`RunnerContainer` forwards into newly started container environments).
+These events use structured container stdout and Cloudflare logs; they are not
+new `hosted_runtime_log` database records or a runtime-control protocol
+extension. Neither opens an inspector TCP port or writes a raw CPU profile.
 
-- `entrypoint-cpu-watchdog` retains the existing cgroup CPU/throttling counters
-  and top three per-process CPU deltas. Use it to distinguish Node, Codex and
-  other allowlisted executables, including CPU outside the main Node process.
-  Processes that start and exit between scans remain unattributed; cgroup totals
-  still include their work.
-- `entrypoint-cpu-profiler-started` confirms V8 sampling at 10,000 microseconds
-  (100 Hz), with nominal ten-second windows. `entrypoint-cpu-profile` reports a
-  window with at least 500 ms of Node process CPU or 100 ms maximum event-loop
-  delay. A quiet container emits its latest window roughly once per minute
-  while the event loop is running; this is not a cumulative minute profile.
-- `entrypoint-cpu-profiler-unavailable` marks setup or rotation failure. The
-  sampler disconnects its own session and stops; serving continues. A new
-  container process starts a fresh sampler.
+- `entrypoint-cpu-watchdog` retains the existing always-on cgroup CPU/throttling
+  counters and top three per-process CPU deltas. Use it to distinguish Node,
+  Codex and other allowlisted executables, including CPU outside the main Node
+  process. Processes that start and exit between scans remain unattributed;
+  cgroup totals still include their work.
+- `entrypoint-cpu-profiler-started` (opt-in via
+  `HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1`) confirms V8 sampling at 10,000
+  microseconds (100 Hz), with nominal ten-second windows.
+  `entrypoint-cpu-profile` reports a window with at least 500 ms of Node process
+  CPU or 100 ms maximum event-loop delay. A quiet container emits its latest
+  window roughly once per minute while the event loop is running; this is not a
+  cumulative minute profile.
+- `entrypoint-cpu-profiler-unavailable` marks setup or rotation failure when
+  profiling is enabled. The sampler disconnects its own session and stops;
+  serving continues. A new container process starts a fresh sampler.
 
 Correlate container placement and timestamp, then `pid` and `windowStartedAt`
 with adjacent job/wake/checkpoint logs. Reports include `intervalMs`, actual

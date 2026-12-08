@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   buildHostedExecutionAssistantNotificationRequestedWake,
   buildHostedExecutionDeviceSyncWake,
+  buildHostedExecutionMemberActionRequestedWake,
 } from "@murphai/hosted-execution";
 import {
   HOSTED_RUNTIME_DEVICE_SYNC_CONTINUATION_OWNER_MAX_COUNT,
@@ -19,6 +20,7 @@ import {
   readHostedSystemMailboxProgress,
   removeHostedSystemMailboxPendingItemIfCurrent,
   resolveHostedSystemMailboxHandledThroughSeq,
+  resolveHostedSystemMailboxMemberActionsThrough,
   resolveHostedSystemMailboxProgress,
   resolveHostedSystemMailboxNextWakeCandidate,
   resolveHostedSystemMailboxWakeCandidates,
@@ -28,6 +30,8 @@ import {
   type HostedSystemMailboxPendingItem,
   type HostedSystemMailboxState,
 } from "../src/hosted-runtime/system-mailbox-state.ts";
+import { retireHostedCoveredDeviceHintsAfterImport } from "../src/hosted-runtime/system-mailbox.ts";
+import { admitHostedClinicalEnrichmentWake } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
 import {
   HOSTED_MAILBOX_IMPORT_STATE_RELATIVE_PATH,
   HOSTED_MAILBOX_IMPORT_STATE_SCHEMA,
@@ -426,6 +430,30 @@ describe("hosted runtime system mailbox state", () => {
     } finally { await rm(vaultRoot, { recursive: true, force: true }); }
   });
 
+  it("puts the member-action watermark below the first unapplied member action only", () => {
+    const action = (itemId: string, mailboxLaneSeq: string) =>
+      buildPendingMemberActionMailboxItem({ actionId: crypto.randomUUID(), itemId, mailboxLaneSeq });
+    const through = (...pending: HostedSystemMailboxPendingItem[]) =>
+      resolveHostedSystemMailboxMemberActionsThrough({ importedSeq: "9", state: { pending } });
+
+    expect(through()).toBe("9");
+    expect(through(action("a7", "7"), action("a4", "4"))).toBe("3");
+    // Background wakes never hold back member actions.
+    expect(through(buildPendingDeviceSyncMailboxItem({ itemId: "device", mailboxLaneSeq: "2" }))).toBe("9");
+    // An action whose outcome is already recorded has mutated the vault.
+    const recorded: HostedSystemMailboxPendingItem = {
+      ...action("a5", "5"),
+      status: "recording",
+      postCheckpointRecord: {
+        kind: "member-action.outcome-recorded",
+        outcome: { actionId: crypto.randomUUID(), completedAt: "2026-04-27T00:00:00.000Z", reason: null, schemaVersion: 1, status: "applied" },
+      },
+    };
+    expect(through(recorded, action("a8", "8"))).toBe("7");
+    // A pending action without a lane position settles nothing.
+    expect(through({ ...action("unknown", "6"), mailboxLaneSeq: null })).toBe("0");
+  });
+
   it("acknowledges only the contiguous imported prefix before pending system work", () => {
     expect(resolveHostedSystemMailboxHandledThroughSeq({
       importedSeq: "9",
@@ -688,6 +716,38 @@ describe("hosted runtime system mailbox state", () => {
       firstPendingSeq: "4",
       handledThroughSeq: "3",
     });
+  });
+
+  it("does not let runtime-local clinical enrichment hold back the Web system lane", async () => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-hosted-clinical-enrichment-lane-"));
+    try {
+      await admitHostedClinicalEnrichmentWake({
+        jobId: "a".repeat(64),
+        occurredAt: "2026-04-08T00:00:00.000Z",
+        userId: "member_123",
+        vaultRoot,
+      });
+      const state = await readHostedSystemMailboxState(vaultRoot);
+      expect(state.pending).toHaveLength(1);
+      expect(resolveHostedSystemMailboxProgress({ importedSeq: "9", state })).toEqual({
+        deviceSyncContinuationSeqs: [],
+        firstPendingClassifierFailures: null,
+        firstPendingSeq: null,
+        handledThroughSeq: "9",
+      });
+      // Real Web work still holds the lane at its own seq.
+      expect(resolveHostedSystemMailboxProgress({
+        importedSeq: "9",
+        state: {
+          pending: [
+            ...state.pending,
+            buildPendingSystemMailboxItem({ itemId: "pending_5", mailboxLaneSeq: "5" }),
+          ],
+        },
+      })).toMatchObject({ firstPendingSeq: "5", handledThroughSeq: "4" });
+    } finally {
+      await rm(vaultRoot, { force: true, recursive: true });
+    }
   });
 
   it("blocks legacy unsequenced work without letting synthetic retention wakes block the lane", async () => {
@@ -1029,6 +1089,94 @@ describe("hosted runtime system mailbox state", () => {
     }
   });
 
+  it("prioritizes due member actions ahead of device sync while preserving action serialization and continuation precedence", async () => {
+    const now = "2026-04-27T00:00:00.000Z";
+    const deviceWake = buildPendingDeviceSyncMailboxItem({
+      itemId: "pending_device_sync_ahead",
+      mailboxLaneSeq: "1",
+    });
+    const memberActionA = buildPendingMemberActionMailboxItem({
+      actionId: "11111111-1111-4111-8111-111111111111",
+      itemId: "pending_member_action_a",
+      mailboxLaneSeq: "2",
+    });
+    const memberActionB = buildPendingMemberActionMailboxItem({
+      actionId: "22222222-2222-4222-8222-222222222222",
+      itemId: "pending_member_action_b",
+      mailboxLaneSeq: "3",
+    });
+    const approvedContinuation = buildPendingApprovalContinuationMailboxItem({
+      effectId: "effect_approved_ahead_of_action",
+      itemId: "pending_approved_ahead_of_action",
+      mailboxLaneSeq: "4",
+    });
+
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: null,
+      now,
+      state: { pending: [deviceWake, memberActionA, memberActionB] },
+    })).toEqual(memberActionA);
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: ["run-device-sync-wake", "apply-member-action"],
+      now,
+      state: { pending: [deviceWake, memberActionA, memberActionB] },
+    })).toEqual(memberActionA);
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: null,
+      now,
+      state: { pending: [deviceWake, memberActionA, approvedContinuation] },
+    })).toEqual(approvedContinuation);
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: null,
+      now,
+      state: {
+        pending: [
+          { ...memberActionA, nextAttemptAt: "2026-04-27T00:01:00.000Z" },
+          deviceWake,
+          memberActionB,
+        ],
+      },
+    })).toEqual(deviceWake);
+
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-member-action-priority-"));
+    try {
+      await updateHostedSystemMailboxState(vaultRoot, () => ({
+        pending: [deviceWake, memberActionA, memberActionB],
+      }));
+      await expect(resolveHostedSystemMailboxWakeCandidates({
+        now: () => now,
+        vaultRoot,
+      })).resolves.toEqual({
+        defaultOwned: {
+          at: now,
+          reason: "assistant",
+        },
+        next: {
+          at: now,
+          executionClass: "default_owned",
+          reason: "assistant",
+        },
+      });
+      await expect(resolveHostedSystemMailboxWakeCandidates({
+        assistantExecutionBlocked: true,
+        now: () => now,
+        vaultRoot,
+      })).resolves.toEqual({
+        defaultOwned: {
+          at: null,
+          reason: null,
+        },
+        next: {
+          at: now,
+          executionClass: "model_free",
+          reason: "mailbox",
+        },
+      });
+    } finally {
+      await rm(vaultRoot, { force: true, recursive: true });
+    }
+  });
+
   it("uses the selected model-free frontier as mailbox wake authority", async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-hosted-system-mailbox-state-"));
     const earlierDefaultOwned = buildPendingRuntimeControlMailboxItem({
@@ -1148,6 +1296,53 @@ describe("hosted runtime system mailbox state", () => {
       await expect(resolveHostedSystemMailboxWakeCandidates({ now: () => now, vaultRoot }))
         .resolves.toMatchObject({ next: { at: now, executionClass: "default_owned", reason: "assistant" } });
       expect(await readHostedSystemMailboxState(vaultRoot)).toEqual(before);
+    } finally {
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { reason: "fitbit_migration_successor_arrival", retired: true },
+    { reason: "future_work_kind", retired: false },
+  ])("retires only covered legacy migration hints behind an exact retry ($reason)", async ({ reason, retired }) => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-legacy-device-hint-"));
+    const now = "2026-04-27T00:00:00.000Z";
+    const retryAt = "2026-04-28T00:00:00.000Z";
+    const connectionId = "synthetic_connection";
+    const owner = buildRetainedDeviceSyncMailboxItem({
+      connectionId, itemId: "retained", mailboxLaneSeq: "1", retryAt,
+    });
+    const eventId = "device-sync:fitbit-migration-successor-arrival:synthetic";
+    const hint: HostedSystemMailboxPendingItem = {
+      ...buildPendingDeviceSyncMailboxItem({ itemId: "legacy_hint", mailboxLaneSeq: "2" }),
+      mailboxDedupeKey: eventId,
+      nextAttemptAt: retryAt,
+      wake: buildHostedExecutionDeviceSyncWake({
+        connectionId,
+        eventId,
+        expectedConnectedAt: "2026-04-01T00:00:00.000Z",
+        hint: { reason },
+        occurredAt: now,
+        provider: "junction",
+        reason: "webhook_hint",
+        userId: "member_123",
+      }),
+    };
+    try {
+      await writeHostedMailboxImportState({
+        vaultRoot,
+        state: { ...createEmptyHostedMailboxImportState(), watermarks: { conversation: "0", system: "2" } },
+      });
+      await updateHostedSystemMailboxState(vaultRoot, () => ({ pending: [owner, hint] }));
+      expect(resolveHostedSystemMailboxProgress({
+        importedSeq: "2", now, state: await readHostedSystemMailboxState(vaultRoot),
+      })).toMatchObject({ handledThroughSeq: "1", firstPendingSeq: "2", deviceSyncContinuationSeqs: ["1"] });
+
+      await retireHostedCoveredDeviceHintsAfterImport({ now, vaultRoot });
+      const state = await readHostedSystemMailboxState(vaultRoot);
+      expect(state.pending).toEqual(retired ? [owner] : [owner, hint]);
+      expect(resolveHostedSystemMailboxProgress({ importedSeq: "2", now, state }).handledThroughSeq)
+        .toBe(retired ? "2" : "1");
     } finally {
       await rm(vaultRoot, { recursive: true, force: true });
     }
@@ -2123,5 +2318,44 @@ function buildPendingReportedDailyMetricMailboxItem(input: {
       occurredAt: "2026-04-27T00:00:00.000Z",
       userId: "member_123",
     },
+  };
+}
+
+function buildPendingMemberActionMailboxItem(input: {
+  actionId: string;
+  itemId: string;
+  mailboxLaneSeq: string;
+}): HostedSystemMailboxPendingItem {
+  const mailboxDedupeKey = `member.action.requested:${input.actionId}`;
+  return {
+    attemptCount: 0,
+    itemId: input.itemId,
+    lastAttemptAt: null,
+    lastErrorCode: null,
+    lastErrorMessage: null,
+    mailboxDedupeKey,
+    mailboxLaneSeq: input.mailboxLaneSeq,
+    nextAttemptAt: null,
+    occurredAt: "2026-04-27T00:00:00.000Z",
+    postCheckpointRecord: null,
+    preferenceCausalSeq: null,
+    requestId: null,
+    routeAction: "apply-member-action",
+    status: "pending",
+    wake: buildHostedExecutionMemberActionRequestedWake({
+      eventId: mailboxDedupeKey,
+      memberId: "member_123",
+      occurredAt: "2026-04-27T00:00:00.000Z",
+      request: {
+        action: {
+          kind: "demographics.set",
+          patch: { biologicalSex: "female" },
+          version: 1,
+        },
+        actionId: input.actionId,
+        requestedAt: "2026-04-27T00:00:00.000Z",
+        schemaVersion: 1,
+      },
+    }),
   };
 }

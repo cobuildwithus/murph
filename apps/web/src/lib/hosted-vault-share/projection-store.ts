@@ -1,3 +1,5 @@
+import { parseInput } from "@murphai/hosted-execution/request-input";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
 import { createHash } from "node:crypto";
@@ -12,6 +14,7 @@ import {
   HOSTED_VAULT_SHARE_KNOWN_PROJECTION_SCOPES,
   isHostedVaultShareRuntimeProjectedKind,
   type HostedVaultShareDeliveryRecord,
+  type HostedVaultShareAgeGroup,
   type HostedVaultShareProjectionKind,
   type HostedVaultShareProjectionMode,
   type HostedVaultShareProjectionScope,
@@ -68,7 +71,7 @@ export async function findActiveHostedVaultSharePage(input: {
   sourceWorkspaceVersion: string;
 }): Promise<ActiveHostedVaultSharePage> {
   const prisma = input.prisma ?? getPrisma();
-  const continuation = parseHostedVaultShareDeliveryContinuation(input.continuation);
+  const continuation = parseInput(input.continuation, parseHostedVaultShareDeliveryContinuation);
   const projectionScopeKey = buildHostedVaultShareProjectionScopeKey(
     input.projectionScope,
   );
@@ -338,7 +341,7 @@ function parseHostedVaultShareDeliveryContinuation(value: unknown): string | nul
     return null;
   }
   if (!isHostedRuntimeVaultShareDeliverContinuation(value)) {
-    throw new TypeError("Hosted vault-share delivery continuation is invalid.");
+    throw new ContractValidationError("Hosted vault-share delivery continuation is invalid.");
   }
   return value;
 }
@@ -359,6 +362,7 @@ export type HostedVaultShareReplacementDeferralReason =
  */
 export async function replaceHostedVaultShareProjectionSnapshot(input: {
   memberTimeZone?: string;
+  memberAgeGroup?: HostedVaultShareAgeGroup;
   deadlineAtEpochMs?: number;
   onDeferral?: (reason: HostedVaultShareReplacementDeferralReason) => void;
   prisma?: PrismaClient;
@@ -372,6 +376,7 @@ export async function replaceHostedVaultShareProjectionSnapshot(input: {
   const projectionSnapshotCiphertext =
     await encryptHostedVaultShareProjectionSnapshot({
       memberTimeZone: input.memberTimeZone,
+      ...(input.memberAgeGroup ? { memberAgeGroup: input.memberAgeGroup } : {}),
       prisma,
       records: input.records,
       share: input.share,

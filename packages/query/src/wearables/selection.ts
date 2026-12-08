@@ -8,7 +8,7 @@ import {
   resourceTypeScore,
   sourceFamilyScore,
 } from "./provider-policy.ts";
-import { normalizeWearableOriginSourceSlug } from "./origin.ts";
+import { MERGED_WEARABLE_SOURCE_TYPE, isAppleWatchWearableSource, normalizeWearableOriginSourceSlug, resolveWearablePublicSourceProvider } from "./origin.ts";
 import {
   scoreMetricPolicy,
 } from "./metric-policies.ts";
@@ -27,6 +27,10 @@ import type {
 
 const JUNCTION_UNSUPPORTED_SOURCE_PRIORITY_BOOST = 3;
 const JUNCTION_DIRECT_DUPLICATE_PENALTY = -1_000;
+const HEALTH_STORE_FALLBACK_PENALTY = -1_000;
+const HEALTH_STORES: ReadonlySet<string> = new Set([
+  "apple-health", "apple-health-kit", "google-health", "google-fit", "health-connect", "samsung-health",
+]);
 
 export function resolveMetric(
   metric: WearableMetricKey,
@@ -192,10 +196,12 @@ function rankMetricCandidates(
     candidates.map((candidate) => candidate.recordedAt ?? candidate.occurredAt),
   );
   const scorecards = new Map<string, WearableMetricScorecard>();
+  const healthStoreFallbackScore = buildHealthStoreFallbackScore(candidates);
 
   for (const candidate of candidates) {
     const providerScore =
-      (providerScores.get(candidate.provider) ?? 0) + scoreJunctionSourcePolicy(candidate, candidates);
+      (providerScores.get(candidate.provider) ?? 0) + scoreJunctionSourcePolicy(candidate, candidates)
+      + (metric === "steps" ? 0 : healthStoreFallbackScore(candidate));
     const resourceScore = resourceTypeScore(metric, candidate.externalRef?.resourceType);
     const familyScore = sourceFamilyScore(candidate.sourceFamily);
     const recencyScore = recencyScores.get(candidate.recordedAt ?? candidate.occurredAt ?? "") ?? 0;
@@ -275,10 +281,12 @@ function rankSleepWindows(
   const durationScores = buildNumberRankScores(eligibleCandidates.map((candidate) => candidate.durationMinutes));
   const maxDurationMinutes = Math.max(0, ...eligibleCandidates.map((candidate) => candidate.durationMinutes));
   const scorecards = new Map<string, WearableSleepWindowScorecard>();
+  const healthStoreFallbackScore = buildHealthStoreFallbackScore(eligibleCandidates);
 
   for (const candidate of eligibleCandidates) {
     const providerScore =
-      (providerScores.get(candidate.provider) ?? 0) + scoreJunctionSourcePolicy(candidate, eligibleCandidates);
+      (providerScores.get(candidate.provider) ?? 0) + scoreJunctionSourcePolicy(candidate, eligibleCandidates)
+      + healthStoreFallbackScore(candidate);
     const recencyScore = recencyScores.get(candidate.recordedAt ?? candidate.endAt ?? candidate.startAt ?? "") ?? 0;
     const durationScore = durationScores.get(candidate.durationMinutes) ?? 0;
     const agreementScore = scoreSleepWindowAgreement(candidate, eligibleCandidates);
@@ -347,6 +355,46 @@ function buildProviderRankScores(
   });
 
   return scores;
+}
+
+/** Health stores can contain a copy of a wearable's own reading. A later sync
+ * or agreement with another copy must not displace the device on the same day.
+ * Steps keep their separate worn-coverage policy, including partial-day fallback.
+ * One ranking scores every candidate against the same list, so each
+ * candidate's role is resolved once per list instead of once per pair. */
+function buildHealthStoreFallbackScore<
+  TCandidate extends WearableMetricCandidate | WearableSleepWindowCandidate,
+>(candidates: readonly TCandidate[]): (candidate: TCandidate) => number {
+  const roles = new Map<TCandidate, "store" | "device" | null>();
+  const roleOf = (item: TCandidate) => {
+    let role = roles.get(item);
+    if (role === undefined) {
+      role = resolveHealthStoreFallbackRole(item);
+      roles.set(item, role);
+    }
+    return role;
+  };
+  return (candidate) =>
+    roleOf(candidate) === "store"
+      && candidates.some((other) => other.date === candidate.date && roleOf(other) === "device")
+      ? HEALTH_STORE_FALLBACK_PENALTY
+      : 0;
+}
+
+function resolveHealthStoreFallbackRole(
+  item: WearableMetricCandidate | WearableSleepWindowCandidate,
+): "store" | "device" | null {
+  const provider = resolveWearablePublicSourceProvider(item);
+  const sourceType = normalizeWearableOriginSourceSlug(item.dataOrigin?.sourceType);
+  if (
+    !isAppleWatchWearableSource(item)
+    && (HEALTH_STORES.has(provider) || sourceType === MERGED_WEARABLE_SOURCE_TYPE)
+  ) {
+    return "store";
+  }
+  return sourceType === "watch" || sourceType === "ring" || hasDirectWearableProviderForSource(provider)
+    ? "device"
+    : null;
 }
 
 function scoreJunctionSourcePolicy(

@@ -68,6 +68,7 @@ const mocks = vi.hoisted(() => ({
   hasPendingAssistantOutboxMessageVolumeReceipt: vi.fn(),
   listAssistantCronPendingDeliveryIntentIds: vi.fn(),
   listAssistantOutboxIntents: vi.fn(),
+  listAssistantOutboxIntentsForTurns: vi.fn(),
   linqProviderFetchAttemptCount: vi.fn(() => 1),
   markAssistantOutboxIntentMirrorTerminalById: vi.fn(),
   markAssistantOutboxMessageVolumeReceiptRecorded: vi.fn(),
@@ -127,6 +128,7 @@ vi.mock("@murphai/assistant-engine", async () => {
     listAssistantCronPendingDeliveryIntentIds:
       mocks.listAssistantCronPendingDeliveryIntentIds,
     listAssistantOutboxIntents: mocks.listAssistantOutboxIntents,
+    listAssistantOutboxIntentsForTurns: mocks.listAssistantOutboxIntentsForTurns,
     markAssistantOutboxIntentMirrorTerminalById:
       mocks.markAssistantOutboxIntentMirrorTerminalById,
     markAssistantOutboxMessageVolumeReceiptRecorded:
@@ -584,6 +586,7 @@ beforeEach(() => {
   mocks.readAssistantOutboxIntent.mockResolvedValue(null);
   mocks.listAssistantCronPendingDeliveryIntentIds.mockResolvedValue([]);
   mocks.listAssistantOutboxIntents.mockResolvedValue([]);
+  mocks.listAssistantOutboxIntentsForTurns.mockImplementation((vaultRoot) => mocks.listAssistantOutboxIntents(vaultRoot));
   mocks.readAssistantVaultFileMedia.mockReturnValue(null);
   mocks.readVerifiedAssistantVaultFileBytes.mockResolvedValue(
     new Uint8Array([1, 2, 3]),
@@ -615,15 +618,8 @@ beforeEach(() => {
     ownsDispatch: true,
     preparedDispatchToken: PREPARED_DISPATCH_TOKEN,
     previousDispatchState: {
-      attemptCount: 0,
-      deliveryConfirmationPending: false,
+      ...createPreparedPreviousDispatchState(),
       deliveryIdempotencyKey: "assistant-outbox:intent_123",
-      deliveryTransportIdempotent: false,
-      lastAttemptAt: null,
-      lastError: null,
-      nextAttemptAt: null,
-      preparedDispatchToken: null,
-      status: "pending",
     },
   });
 });
@@ -2542,7 +2538,6 @@ describe("hosted runtime callbacks", () => {
     });
     const welcome = createPendingHostedDeliveryIntent({
       actorId: null,
-      bindingDelivery: null,
       channel: "email",
       createdAt: "2026-04-08T00:10:00.000Z",
       deliveryIdempotencyKey: destinationScoped ? buildHostedMemberChannelWelcomeDeliveryIdentity({
@@ -2560,7 +2555,6 @@ describe("hosted runtime callbacks", () => {
       replyToMessageId: null,
       status: "retryable",
       threadId: null,
-      threadIsDirect: true,
       turnId: "turn_recovered_email_signup_welcome",
     });
     const earlierAutoReply = createPendingHostedDeliveryIntent({
@@ -2634,7 +2628,6 @@ describe("hosted runtime callbacks", () => {
     });
     const welcome = createPendingHostedDeliveryIntent({
       actorId: null,
-      bindingDelivery: null,
       channel: "email",
       createdAt: "2026-04-08T00:10:00.000Z",
       deliveryIdempotencyKey: "signup-welcome:member_placeholder",
@@ -2646,7 +2639,6 @@ describe("hosted runtime callbacks", () => {
       replyToMessageId: null,
       status: "retryable",
       threadId: null,
-      threadIsDirect: true,
       turnId: "turn_recovered_email_signup_welcome",
     });
     const earlierGroupReply = createPendingHostedDeliveryIntent({
@@ -3318,52 +3310,24 @@ describe("hosted runtime callbacks", () => {
 
   it("dispatches earlier same-turn steered segments before the preferred final reply", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
-        lastError: null,
         message: "earlier steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -3388,75 +3352,31 @@ describe("hosted runtime callbacks", () => {
 
   it("uses steered segment ordinals when same-boundary intents share a timestamp", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment_1",
         deliveryIdempotencyKey: "delivery-final:segment:1",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_a_segment_1",
-        lastError: null,
         message: "second steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      }),
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_m_final",
-        lastError: null,
         message: "later final reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
         replyToMessageId: "message-three",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_three",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      }),
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment_0",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_z_segment_0",
-        lastError: null,
         message: "first steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -3606,52 +3526,24 @@ describe("hosted runtime callbacks", () => {
 
   it("uses steered segment ordinals before timestamps for same-boundary intents", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_segment_0",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
-        lastError: null,
         message: "earlier steered segment",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -3668,52 +3560,25 @@ describe("hosted runtime callbacks", () => {
 
   it("dispatches fallback-key steered segments before same-boundary final replies", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_final",
         deliveryIdempotencyKey: null,
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_segment_0",
         deliveryIdempotencyKey: "assistant-segment:turn_steered:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
-        lastError: null,
         message: "earlier steered segment",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -3730,52 +3595,25 @@ describe("hosted runtime callbacks", () => {
 
   it("does not treat unrelated same-boundary segment-looking keys as steered predecessors", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_older",
         deliveryIdempotencyKey: "custom-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_older",
-        lastError: null,
         message: "older same-boundary reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_custom_segment",
         deliveryIdempotencyKey: "custom:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_custom_segment",
-        lastError: null,
         message: "later custom-key reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -3791,55 +3629,29 @@ describe("hosted runtime callbacks", () => {
 
   it("keeps retryable same-turn predecessors before pending final replies", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastError: {
           code: "TELEGRAM_TEMPORARY_FAILURE",
           message: "temporary provider failure",
         },
         message: "earlier steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "retryable",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -3859,16 +3671,9 @@ describe("hosted runtime callbacks", () => {
       intent.intentId !== "intent_segment"
     );
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastError: {
           code: "TELEGRAM_TEMPORARY_FAILURE",
@@ -3876,38 +3681,20 @@ describe("hosted runtime callbacks", () => {
         },
         message: "earlier steered segment",
         nextAttemptAt: "2026-04-08T00:11:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "retryable",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4089,16 +3876,9 @@ describe("hosted runtime callbacks", () => {
       intent.intentId !== "intent_segment"
     );
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastError: {
           code: "TELEGRAM_TEMPORARY_FAILURE",
@@ -4106,38 +3886,20 @@ describe("hosted runtime callbacks", () => {
         },
         message: "earlier steered segment",
         nextAttemptAt: "2026-04-08T00:11:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "retryable",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4151,55 +3913,29 @@ describe("hosted runtime callbacks", () => {
 
   it("orders due background same-boundary retryable predecessors before pending final replies", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastError: {
           code: "TELEGRAM_TEMPORARY_FAILURE",
           message: "temporary provider failure",
         },
         message: "earlier steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "retryable",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4215,55 +3951,29 @@ describe("hosted runtime callbacks", () => {
 
   it("does not block preferred replies behind confirmation-pending predecessors with no wake path", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastError: {
           code: "ASSISTANT_DELIVERY_CONFIRMATION_PENDING",
           message: "delivery confirmation is still pending",
         },
         message: "ambiguous earlier steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "retryable",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4405,55 +4115,29 @@ describe("hosted runtime callbacks", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-08T00:10:00.000Z"));
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         delivery: null,
         deliveryConfirmationPending: true,
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastAttemptAt: "2026-04-08T00:00:00.000Z",
-        lastError: null,
         message: "stale sending earlier steered segment",
         nextAttemptAt: null,
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "sending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValue(
       createMirrorState(
@@ -4488,11 +4172,8 @@ describe("hosted runtime callbacks", () => {
 
   it("does not promote same-turn Linq replies from another delivery source", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
+      createPendingHostedDeliveryIntent({
         channel: "linq",
-        createdAt: "2026-04-08T00:01:00.000Z",
         dedupeKey: "dedupe_first_source",
         deliveryIdempotencyKey: "delivery-first-source",
         deliverySource: {
@@ -4501,23 +4182,14 @@ describe("hosted runtime callbacks", () => {
         },
         deliveryTransportIdempotent: true,
         explicitTarget: "+15550009999",
-        identityId: "identity_1",
         intentId: "intent_first_source",
-        lastError: null,
         message: "first source reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
         replyToMessageId: null,
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_same_linq_recipient",
         threadId: "linq-thread",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
+      }),
+      createPendingHostedDeliveryIntent({
         channel: "linq",
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_second_source",
@@ -4528,20 +4200,14 @@ describe("hosted runtime callbacks", () => {
         },
         deliveryTransportIdempotent: true,
         explicitTarget: "+15550009999",
-        identityId: "identity_1",
         intentId: "intent_second_source",
-        lastError: null,
         message: "second source reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: null,
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_same_linq_recipient",
         threadId: "linq-thread",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4558,52 +4224,26 @@ describe("hosted runtime callbacks", () => {
 
   it("preserves preferred order for multiple same-turn delivery boundaries", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_first_boundary",
         deliveryIdempotencyKey: "delivery-first-boundary",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_first_boundary",
-        lastError: null,
         message: "first boundary reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
-        targetFingerprint: "target_chat_1",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_second_boundary",
         deliveryIdempotencyKey: "delivery-second-boundary",
-        deliveryTransportIdempotent: false,
         explicitTarget: "chat_2",
-        identityId: "identity_1",
         intentId: "intent_second_boundary",
-        lastError: null,
         message: "second boundary reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_2",
         threadId: "thread_2",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4620,52 +4260,27 @@ describe("hosted runtime callbacks", () => {
 
   it("does not group delivery boundaries by delimiter-colliding field values", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
+      createPendingHostedDeliveryIntent({
         channel: "telegram\u0000identity_1",
         createdAt: "2026-04-08T00:00:00.000Z",
         dedupeKey: "dedupe_other",
         deliveryIdempotencyKey: "delivery-other:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
         identityId: null,
         intentId: "intent_other_boundary",
-        lastError: null,
         message: "other boundary reply",
         nextAttemptAt: "2026-04-08T00:00:00.000Z",
         replyToMessageId: "message-other",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_other",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      }),
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "preferred boundary reply",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
         replyToMessageId: "message-final",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_final",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -4681,75 +4296,36 @@ describe("hosted runtime callbacks", () => {
 
   it("does not promote malformed same-turn intents for another target", async () => {
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
+      createPendingHostedDeliveryIntent({
         actorId: "actor_foreign",
-        bindingDelivery: null,
-        channel: "telegram",
         createdAt: "2026-04-08T00:00:59.000Z",
         dedupeKey: "dedupe_foreign",
         deliveryIdempotencyKey: "delivery-foreign",
-        deliveryTransportIdempotent: false,
         explicitTarget: "chat_2",
-        identityId: "identity_1",
         intentId: "intent_foreign",
-        lastError: null,
         message: "foreign same-turn reply",
         nextAttemptAt: "2026-04-08T00:00:59.000Z",
         replyToMessageId: "message-foreign",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_2",
         threadId: "thread_2",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      }),
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
-        lastError: null,
         message: "earlier steered segment",
-        nextAttemptAt: "2026-04-08T00:01:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
-        targetFingerprint: "target_chat_1",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
-        targetFingerprint: "target_chat_1",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const sideEffects = await collectHostedAssistantDeliverySideEffects({
@@ -5224,16 +4800,9 @@ describe("hosted runtime callbacks", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-08T00:01:00.000Z"));
     mocks.listAssistantOutboxIntents.mockResolvedValue([
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
-        createdAt: "2026-04-08T00:01:00.000Z",
+      createPendingHostedDeliveryIntent({
         dedupeKey: "dedupe_segment",
         deliveryIdempotencyKey: "delivery-final:segment:0",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_segment",
         lastError: {
           code: "TELEGRAM_TEMPORARY_FAILURE",
@@ -5241,38 +4810,20 @@ describe("hosted runtime callbacks", () => {
         },
         message: "earlier steered segment",
         nextAttemptAt: "2026-04-08T00:11:00.000Z",
-        replyToMessageId: "message-one",
-        sessionId: "session_1",
         status: "retryable",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_one",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
-      {
-        actorId: "actor_1",
-        bindingDelivery: null,
-        channel: "telegram",
+      }),
+      createPendingHostedDeliveryIntent({
         createdAt: "2026-04-08T00:01:01.000Z",
         dedupeKey: "dedupe_final",
-        deliveryIdempotencyKey: "delivery-final",
-        deliveryTransportIdempotent: false,
-        explicitTarget: "chat_1",
-        identityId: "identity_1",
         intentId: "intent_final",
-        lastError: null,
         message: "later final reply",
         nextAttemptAt: "2026-04-08T00:01:01.000Z",
         replyToMessageId: "message-two",
-        sessionId: "session_1",
-        status: "pending",
-        subject: null,
         targetFingerprint: "target_chat_1_reply_two",
-        threadId: "thread_1",
-        threadIsDirect: true,
         turnId: "turn_steered",
-      },
+      }),
     ]);
 
     const wakeAt = await resolveHostedAssistantOutboxNextWakeAt({
@@ -5370,63 +4921,67 @@ describe("hosted runtime callbacks", () => {
     },
   );
 
-  it("forwards selected voice delivery through the invocation port and liveness fence", async () => {
-    const effect = createEffect({
-      channel: "voice", bindingDeliveryKind: "thread", bindingDeliveryTarget: "call_synthetic",
-      explicitTarget: "call_synthetic", answeredMailboxItemIds: ["accepted_one", "accepted_two"],
-    });
-    const order: string[] = [];
-    const speak = vi.fn(async () => { order.push("speech"); });
-    const assertLiveness = vi.fn(async () => { order.push("fence"); });
+  it("terminally refuses historical voice delivery after retirement", async () => {
     mocks.dispatchAssistantOutboxIntent.mockImplementationOnce(async ({ dependencies }) => {
-      await dependencies.sendVoice({
-        callId: "call_synthetic", message: effect.payload.message,
-        answeredMailboxItemIds: effect.payload.answeredMailboxItemIds,
+      await expect(dependencies.sendVoice({
+        callId: "call_synthetic", message: "Selected result", answeredMailboxItemIds: ["accepted_one"],
+      })).rejects.toMatchObject({
+        code: "ASSISTANT_VOICE_DELIVERY_UNAVAILABLE", deliveryMayHaveSucceeded: false, retryable: false,
       });
-      return createDispatchResult({ delivery: createDelivery({ channel: "voice" }), intentId: effect.effectId, status: "sent" });
-    });
-    await drainHostedPreparedAssistantDeliveries({
-      assistantDeliveryEffects: [effect], wake: HOSTED_WAKE.wake,
-      effectsPort: createHostedRuntimeEffectsPortStub(), vaultRoot: HOSTED_WAKE.vaultRoot,
-      platform: { voicePort: { speak } }, assertLiveness,
-    });
-    expect(speak).toHaveBeenCalledExactlyOnceWith({
-      callId: "call_synthetic", message: effect.payload.message,
-      answeredMailboxItemIds: ["accepted_one", "accepted_two"],
-    });
-    expect(order.slice(-3)).toEqual(["fence", "speech", "fence"]);
-  });
-
-  it.each(["missing-call", "revoked-owner"] as const)("refuses voice provider entry for %s", async (reason) => {
-    const speak = vi.fn(async () => {});
-    const abort = new AbortController();
-    const failure = new Error("Synthetic runtime owner revoked");
-    mocks.dispatchAssistantOutboxIntent.mockImplementationOnce(async ({ dependencies }) => {
-      if (reason === "revoked-owner") abort.abort(failure);
-      const result = dependencies.sendVoice({ callId: "call_synthetic", message: "Selected result", answeredMailboxItemIds: ["accepted_one"] });
-      if (reason === "missing-call") {
-        await expect(result).rejects.toMatchObject({
-          code: "ASSISTANT_VOICE_DELIVERY_UNAVAILABLE", deliveryMayHaveSucceeded: false, retryable: false,
-        });
-      } else {
-        await expect(result).rejects.toBe(failure);
-      }
       return createDispatchResult({ delivery: null, intentId: "intent_123", status: "failed" });
     });
-    const drain = drainHostedPreparedAssistantDeliveries({
+    await drainHostedPreparedAssistantDeliveries({
       assistantDeliveryEffects: [createEffect({ channel: "voice" })], wake: HOSTED_WAKE.wake,
       effectsPort: createHostedRuntimeEffectsPortStub(), vaultRoot: HOSTED_WAKE.vaultRoot,
-      platform: reason === "missing-call" ? null : { voicePort: { speak } }, signal: abort.signal,
     });
-    if (reason === "revoked-owner") await expect(drain).rejects.toBe(failure);
-    else await drain;
     expect(mocks.dispatchAssistantOutboxIntent).toHaveBeenCalledOnce();
-    expect(speak).not.toHaveBeenCalled();
   });
 
   it("does not expose speech on hosted progress delivery", () => {
     const dependencies = createHostedAssistantProgressDeliveryDependencies({});
     expect(dependencies).not.toHaveProperty("sendVoice");
+  });
+
+  it.each(["revoked", "second recipient", "opted out", "line blocked"] as const)("refuses clinical outbox preflight for %s without sending text to Web", async reason => {
+    const idempotencyKey = "clinical-change:v1:synthetic-run:detail:turn_" + "b".repeat(32);
+    const target = "synthetic-private-thread";
+    const effect = createEffect({ channel: "linq", idempotencyKey, threadId: target, threadIsDirect: true,
+      bindingDeliveryKind: "thread", bindingDeliveryTarget: reason === "second recipient" ? "synthetic-alternate-thread" : target, message: "Synthetic message." });
+    const intent = createPendingHostedDeliveryIntent({ channel: "linq", deliveryIdempotencyKey: idempotencyKey,
+      bindingDelivery: { kind: "thread", target }, explicitTarget: null,
+      threadId: target, threadIsDirect: true, answeredMailboxItemIds: [], replyToMessageId: null,
+      intentId: effect.effectId, message: effect.payload.message });
+    mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(createMirrorState(intent));
+    mocks.dispatchAssistantOutboxIntent.mockImplementationOnce(async ({ dispatchHooks }) => {
+      const result = await dispatchHooks.preflightDispatchIntent({ intent, now: new Date(), vault: HOSTED_WAKE.vaultRoot });
+      expect(result.action).toBe("stop");
+      return createDispatchResult(result.intent);
+    });
+    const check = vi.fn(async () => reason === "line blocked" ? { deliveryBlockCode: "operator_disabled" as const }
+      : reason === "opted out" ? { deliveryBlockCode: "chat_opted_out" as const }
+      : reason === "revoked" ? { deliveryBlockCode: "clinical_authority_unavailable" as const }
+      : { clinicalReplyAuthorized: true as const, resolvedRoute: { target, targetKind: "thread" as const, threadIsDirect: true,
+          conversationThreadId: null, directRecipientPhoneNumber: null, fromPhoneNumber: null } });
+    await drainHostedPreparedAssistantDeliveries({ ...HOSTED_WAKE, assistantDeliveryEffects: [effect],
+      effectsPort: createHostedRuntimeEffectsPortStub({ assertLinqRecentInboundEngagement: check }) });
+    if (reason === "line blocked") {
+      expect(mocks.saveAssistantOutboxIntentIfUnchanged).toHaveBeenCalledWith(expect.objectContaining({
+        intent: expect.objectContaining({ nextAttemptAt: null, status: "retryable",
+          lastError: expect.objectContaining({ code: "ASSISTANT_CLINICAL_REPLY_DEFERRED" }) }),
+      }));
+      expect(mocks.markAssistantOutboxIntentMirrorTerminalById).not.toHaveBeenCalled();
+    } else {
+      const code = { revoked: "CLINICAL_AUTHORITY_UNAVAILABLE", "opted out": "CHAT_OPTED_OUT",
+        "second recipient": "CLINICAL_IMESSAGE_ONLY_UNAVAILABLE" }[reason];
+      expect(mocks.markAssistantOutboxIntentMirrorTerminalById).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        error: expect.objectContaining({ code: "ASSISTANT_LINQ_EGRESS_" + code, retryable: false }),
+        intentId: intent.intentId, onlyCurrentStatuses: ["pending", "retryable"], status: "failed", vault: HOSTED_WAKE.vaultRoot,
+      }));
+    }
+    expect(check).toHaveBeenCalledWith(expect.objectContaining({ idempotencyKey, target, authorityCheckOnly: true,
+      targetKind: "thread", homeRouteFallbackAllowed: false }), expect.anything());
+    expect(JSON.stringify(check.mock.calls)).not.toContain(effect.payload.message);
+    expect(mocks.sendLinqMessage).not.toHaveBeenCalled();
   });
 
   it("returns sent without re-dispatching when the outbox mirror already has a sent record", async () => {
@@ -9129,7 +8684,6 @@ describe("hosted runtime callbacks", () => {
         automationAuthority: null,
         bindingDelivery: { kind: "thread", target },
         card,
-        channel: "telegram",
         deliveryIdempotencyKey: idempotencyKey,
         deliverySource: null,
         emailHtml: null,
@@ -9141,9 +8695,7 @@ describe("hosted runtime callbacks", () => {
         message: responseText,
         operation: null,
         reviewedAssistantAskCompletionExpiresAt: null,
-        subject: null,
         threadId: "hid_telegram_direct_rich_123",
-        threadIsDirect: true,
       }) as AssistantOutboxIntent;
       mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
         createMirrorState(storedIntent),
@@ -9733,7 +9285,6 @@ describe("hosted runtime callbacks", () => {
       automationAuthority: null,
       bindingDelivery: { kind: "thread", target },
       card: null,
-      channel: "telegram",
       deliveryIdempotencyKey: idempotencyKey,
       deliverySource: null,
       emailHtml: null,
@@ -9745,9 +9296,7 @@ describe("hosted runtime callbacks", () => {
       message: responseText,
       operation: null,
       reviewedAssistantAskCompletionExpiresAt: expiresAt,
-      subject: null,
       threadId: "hid_telegram_direct_123",
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -9960,7 +9509,6 @@ describe("hosted runtime callbacks", () => {
       automationAuthority: null,
       bindingDelivery: { kind: "thread", target },
       card: null,
-      channel: "telegram",
       deliveryIdempotencyKey: idempotencyKey,
       deliverySource: null,
       emailHtml: null,
@@ -9973,9 +9521,7 @@ describe("hosted runtime callbacks", () => {
       operation: null,
       reviewedAssistantAskCompletionExpiresAt:
         "2099-04-08T00:15:00.000Z",
-      subject: null,
       threadId: "hid_telegram_direct_123",
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -10061,7 +9607,6 @@ describe("hosted runtime callbacks", () => {
       automationAuthority: null,
       bindingDelivery: { kind: "thread", target },
       card: null,
-      channel: "telegram",
       deliveryIdempotencyKey: idempotencyKey,
       deliverySource: null,
       emailHtml: null,
@@ -10074,9 +9619,7 @@ describe("hosted runtime callbacks", () => {
       operation: null,
       reviewedAssistantAskCompletionExpiresAt:
         "2099-04-08T00:15:00.000Z",
-      subject: null,
       threadId: "hid_telegram_direct_retry",
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -10178,9 +9721,7 @@ describe("hosted runtime callbacks", () => {
       message: responseText,
       operation: null,
       reviewedAssistantAskCompletionExpiresAt: expiresAt,
-      subject: null,
       threadId: "hid_linq_direct_123",
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -10289,9 +9830,7 @@ describe("hosted runtime callbacks", () => {
       message: responseText,
       operation: null,
       reviewedAssistantAskCompletionExpiresAt: expiresAt,
-      subject: null,
       threadId: "hid_linq_direct_stale",
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -10408,9 +9947,7 @@ describe("hosted runtime callbacks", () => {
       message: responseText,
       operation: null,
       reviewedAssistantAskCompletionExpiresAt: expiresAt,
-      subject: null,
       threadId: "hid_linq_direct_123",
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -10498,8 +10035,6 @@ describe("hosted runtime callbacks", () => {
       operation: null,
       reviewedAssistantAskCompletionExpiresAt:
         "2099-04-08T00:15:00.000Z",
-      subject: null,
-      threadIsDirect: true,
     }) as AssistantOutboxIntent;
     mocks.readAssistantOutboxIntentMirrorState.mockResolvedValueOnce(
       createMirrorState(storedIntent),
@@ -16946,18 +16481,11 @@ describe("hosted runtime callbacks", () => {
       vaultRoot: HOSTED_WAKE.vaultRoot,
     });
 
+    expect(assertRecentInbound).toHaveBeenCalledOnce();
     expect(assertRecentInbound).toHaveBeenLastCalledWith({
       authorityCheckOnly: false,
       directRecipientPhoneNumber: "+15550001",
-      expectedResolvedRoute: {
-        conversationThreadId: null,
-        directRecipientPhoneNumber: "+15550001",
-        fromPhoneNumber: "+15550002",
-        target: "linq_chat_current",
-        targetKind: "thread",
-        threadIsDirect: true,
-      },
-      fromPhoneNumber: "+15550002",
+      fromPhoneNumber: null,
       homeRouteFallbackAllowed: false,
       idempotencyKey: "assistant-outbox:intent_hashed_target",
       intentId: "intent_123",
@@ -16969,7 +16497,7 @@ describe("hosted runtime callbacks", () => {
     });
     expect(assertRecentInbound.mock.calls.map(([request]) =>
       request.authorityCheckOnly
-    )).toEqual([true, false]);
+    )).toEqual([false]);
     expect(assertRecentInbound.mock.invocationCallOrder[0] ?? 0)
       .toBeLessThan(mocks.sendLinqMessage.mock.invocationCallOrder[0] ?? 0);
     expect(outcomes).toEqual([
@@ -17067,17 +16595,10 @@ describe("hosted runtime callbacks", () => {
     });
     await drainHostedAssistantLinqDeliveryOutcomeWritesBestEffort();
 
+    expect(assertRecentInbound).toHaveBeenCalledOnce();
     expect(assertRecentInbound).toHaveBeenLastCalledWith({
       authorityCheckOnly: false,
       directRecipientPhoneNumber: "+15550000001",
-      expectedResolvedRoute: {
-        conversationThreadId: null,
-        directRecipientPhoneNumber: "+15550000001",
-        fromPhoneNumber: "+15559990000",
-        target: "linq_chat_a",
-        targetKind: "thread",
-        threadIsDirect: true,
-      },
       fromPhoneNumber: "+15559990000",
       homeRouteFallbackAllowed: false,
       idempotencyKey: "assistant-outbox:intent_123",
@@ -17198,7 +16719,7 @@ describe("hosted runtime callbacks", () => {
       wake: HOSTED_WAKE.wake,
     });
 
-    expect(assertRecentInbound).toHaveBeenCalledTimes(2);
+    expect(assertRecentInbound).toHaveBeenCalledOnce();
     for (const [request] of assertRecentInbound.mock.calls) {
       expect(request).toMatchObject({
         answeredMailboxItemIds: [
@@ -17463,18 +16984,11 @@ describe("hosted runtime callbacks", () => {
       vaultRoot: HOSTED_WAKE.vaultRoot,
     });
 
+    expect(assertRecentInbound).toHaveBeenCalledOnce();
     expect(assertRecentInbound).toHaveBeenLastCalledWith({
       authorityCheckOnly: false,
       directRecipientPhoneNumber: "+15550001",
-      expectedResolvedRoute: {
-        conversationThreadId: null,
-        directRecipientPhoneNumber: "+15550001",
-        fromPhoneNumber: "+15550002",
-        target: "linq_chat_current",
-        targetKind: "thread",
-        threadIsDirect: true,
-      },
-      fromPhoneNumber: "+15550002",
+      fromPhoneNumber: null,
       homeRouteFallbackAllowed: false,
       idempotencyKey: "assistant-outbox:intent_hashed_target",
       intentId: "intent_123",
@@ -17688,7 +17202,7 @@ describe("hosted runtime callbacks", () => {
     ]);
 
     expect(mocks.sendLinqMessage).toHaveBeenCalledTimes(1);
-    expect(assertRecentInbound).toHaveBeenCalledTimes(3);
+    expect(assertRecentInbound).toHaveBeenCalledTimes(2);
   });
 
   it("authorizes routed Linq sends before vault-file approval or reads", async () => {
@@ -20492,7 +20006,6 @@ describe("hosted runtime callbacks", () => {
   });
 });
 
-
 it.each(["telegram", "linq"] as const)("hydrates approved %s files after a cold restore without changing approval identity", async (channel) => {
   const actual = await vi.importActual<typeof import("@murphai/assistant-engine/assistant-outbox")>("@murphai/assistant-engine/assistant-outbox");
   for (const scenario of ["available", "expired", "missing", "changed"] as const) {
@@ -20590,6 +20103,7 @@ it.each(["telegram", "linq"] as const)("hydrates approved %s files after a cold 
 it.each(["telegram", "linq"] as const)("recovers interrupted %s file delivery with fresh preparation through the real outbox dispatcher", async (channel) => {
   const actual = await vi.importActual<typeof import("@murphai/assistant-engine/assistant-outbox")>("@murphai/assistant-engine/assistant-outbox");
   mocks.listAssistantOutboxIntents.mockImplementation(actual.listAssistantOutboxIntents);
+  mocks.listAssistantOutboxIntentsForTurns.mockImplementation(actual.listAssistantOutboxIntentsForTurns);
   mocks.dispatchAssistantOutboxIntent.mockImplementation(actual.dispatchAssistantOutboxIntent);
   mocks.readAssistantOutboxIntentMirrorState.mockImplementation(actual.readAssistantOutboxIntentMirrorState);
   mocks.readAssistantOutboxIntent.mockImplementation(actual.readAssistantOutboxIntent);
@@ -20766,4 +20280,49 @@ it.each(["telegram", "linq"] as const)("recovers interrupted %s file delivery wi
       await rm(root, { recursive: true, force: true });
     }
   }
+});
+
+it.each(["preparation", "exhausted", "ambiguous"] as const)("settles email %s through the real outbox dispatcher", async scenario => {
+  const actual = await vi.importActual<typeof import("@murphai/assistant-engine/assistant-outbox")>("@murphai/assistant-engine/assistant-outbox");
+  mocks.dispatchAssistantOutboxIntent.mockImplementation(actual.dispatchAssistantOutboxIntent);
+  mocks.readAssistantOutboxIntentMirrorState.mockImplementation(actual.readAssistantOutboxIntentMirrorState);
+  mocks.readAssistantOutboxIntent.mockImplementation(actual.readAssistantOutboxIntent);
+  mocks.saveAssistantOutboxIntentIfUnchanged.mockImplementation(actual.saveAssistantOutboxIntentIfUnchanged);
+  mocks.beginAssistantOutboxIntentMirrorPreparedDispatch.mockImplementation(actual.beginAssistantOutboxIntentMirrorPreparedDispatch);
+  mocks.resetAssistantOutboxPreparedDispatchById.mockImplementation(actual.resetAssistantOutboxPreparedDispatchById);
+  mocks.shouldDispatchAssistantOutboxIntent.mockImplementation(actual.shouldDispatchAssistantOutboxIntent);
+  const root = await mkdtemp(path.join(tmpdir(), "email-preparation-proof-"));
+  try {
+    await initializeVault({ vaultRoot: root, timezone: "UTC" });
+    const target = "synthetic-recipient";
+    const intent = await actual.createAssistantOutboxIntent({ vault: root, channel: "email", explicitTarget: target,
+      threadIsDirect: true, message: "Synthetic message.", sessionId: "synthetic-session", turnId: "synthetic-turn" });
+    const effect = buildHostedAssistantDeliveryEffect({ effectId: intent.intentId, dedupeKey: intent.dedupeKey,
+      payload: createPayload({ channel: "email", explicitTarget: target, bindingDeliveryKind: null, bindingDeliveryTarget: null,
+        threadId: null, threadIsDirect: true, message: intent.message, sessionId: intent.sessionId, turnId: intent.turnId }) });
+    await actual.saveAssistantOutboxIntent(root, { ...intent, dedupeKey: effect.fingerprint,
+      ...(scenario === "exhausted" ? { attemptCount: 47 } : {}) });
+    // This is the existing pre-provider HTTP envelope, after effects-port decoding.
+    // The no-evidence control models a lost response after provider entry.
+    const failure = scenario === "ambiguous" ? new Error("Synthetic lost response.")
+      : Object.assign(new Error("Hosted email delivery failed before provider entry."), {
+          code: "ASSISTANT_EMAIL_PROVIDER_ENTRY_FAILED", deliveryMayHaveSucceeded: false, retryable: true,
+        });
+    const sendEmail = vi.fn(async () => { throw failure; });
+    const effectsPort = createHostedRuntimeEffectsPortStub({ sendEmail,
+      resolveCurrentVerifiedEmailRecipient: vi.fn(async () => target) });
+    const prepared = await prepareHostedAssistantDeliveryEffectsForDispatch({
+      assistantDeliveryEffects: [effect], selectedNonIdempotentEffectIds: [effect.effectId], vaultRoot: root,
+    });
+    expect(prepared.preparedDispatches).toHaveLength(1);
+    await drainHostedPreparedAssistantDeliveries({ assistantDeliveryEffects: [effect], effectsPort,
+      vaultRoot: root, wake: HOSTED_WAKE.wake, ...prepared, allowPreparedSending: true });
+    expect(sendEmail).toHaveBeenCalledOnce();
+    const settled = await actual.readAssistantOutboxIntent(root, intent.intentId);
+    expect(settled?.status).toBe(scenario === "ambiguous" ? "abandoned" : scenario === "exhausted" ? "failed" : "retryable");
+    expect(settled?.delivery).toBeNull();
+    if (scenario !== "ambiguous") {
+      expect(settled?.lastError?.code).not.toBe("ASSISTANT_DELIVERY_AMBIGUOUS");
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

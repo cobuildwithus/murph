@@ -2,7 +2,7 @@
  * Exact JSON-RPC envelope boundary for the pinned Codex app-server protocol.
  *
  * Payload-specific readers own the fields they consume. This module admits
- * only the canonical server-to-client envelopes emitted by Codex 0.166.0, so
+ * only the canonical server-to-client envelopes emitted by the pinned Codex release, so
  * legacy `type`/`event`, dotted-method, snake-case-method, and alternate
  * top-level payload shapes cannot enter the runtime.
  */
@@ -107,15 +107,6 @@ export function readCodexRpcSuccessResponse(
     : null
 }
 
-export function readCodexRpcErrorResponse(
-  value: unknown,
-): CodexRpcErrorResponse | null {
-  const message = parseCodexAppServerMessage(value)
-  return message && Object.hasOwn(message, 'error')
-    ? message as CodexRpcErrorResponse
-    : null
-}
-
 export function isCodexRpcId(value: unknown): value is CodexRpcId {
   return (
     typeof value === 'string' ||
@@ -181,8 +172,10 @@ export function readCodexTokenUsageBreakdown(
     cacheWrite12hInputTokens > cacheWriteInputTokens ||
     cachedInputTokens === null ||
     inputTokens === null ||
+    cachedInputTokens + cacheWriteInputTokens > inputTokens ||
     outputTokens === null ||
     reasoningOutputTokens === null ||
+    reasoningOutputTokens > outputTokens ||
     totalTokens === null
   ) {
     return null

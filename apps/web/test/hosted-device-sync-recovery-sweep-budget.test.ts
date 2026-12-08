@@ -82,7 +82,7 @@ async function fixture({ wakeMs = 10, handoffMs = 10 } = {}) {
         id: "synthetic-root-row", domain: "ingress", userId: "synthetic-deferred", status: "active",
         rootKeyId: root.envelope.rootKeyId, signedEnvelopeJson: root.envelope, updatedAt: now,
       }] : [];
-      if (sql.includes("INSERT INTO hosted_mailbox_lane_counter")) return [{ seq: 1n }];
+      if (sql.includes("INSERT INTO hosted_mailbox_lane_counter")) return [{ causalSeq: 1n, laneSeq: 1n }];
       if (sql.includes("INSERT INTO hosted_mailbox_item")) {
         events.push({ kind: "write", id: "deferred", at: elapsed() });
         return [{ id: "deferred-mailbox", userId: "synthetic-deferred", kind: "device-sync.wake", lane: "system", laneSeq: 1n,
@@ -108,6 +108,7 @@ async function fixture({ wakeMs = 10, handoffMs = 10 } = {}) {
       hostedMailboxSystemHandledThroughSeq: "1", hostedMailboxSystemFirstPendingSeq: null,
       hostedMailboxSystemDeviceSyncContinuationSeqs: [],
     } })) },
+    clinicalRecordRetrievalRun: { findMany: vi.fn(async () => []) },
     clinicalRecordConnection: { findMany: vi.fn(async () => clinical), updateMany: writes },
   };
   leaves.prisma.mockReturnValue({ ...tx,
@@ -159,27 +160,50 @@ async function fixture({ wakeMs = 10, handoffMs = 10 } = {}) {
   const config = cryptoEnv.getHostedWebCryptoConfig();
   vi.spyOn(cryptoEnv, "getHostedWebCryptoConfig").mockReturnValue(config);
   const decrypt = config.gcpKms.decrypt.bind(config.gcpKms);
+  // Local KMS decrypts with WebCrypto on the thread pool, in real time. The
+  // drive loop waits for it, so a busy machine can't push the fake clock on.
+  let realWork = 0;
   vi.spyOn(config.gcpKms, "decrypt").mockImplementation(async (input) => {
     expect(input.signal).toBeInstanceOf(AbortSignal);
     events.push({ kind: "deferred-unwrap", id: "deferred", at: elapsed() });
-    return decrypt(input);
+    realWork++;
+    try {
+      return await decrypt(input);
+    } finally {
+      realWork--;
+    }
   });
   leaves.unwrap.mockImplementation(async ({ userId, signal }) => {
     await work("unwrap", userId, 40_000, signal);
     throw new Error("Synthetic unwrap unavailable");
   });
-  return { events, active, rows, writes, elapsed };
+  // The domain-root verify, key imports and payload crypto also run WebCrypto
+  // on the thread pool in real time. Count every call, or a busy CI runner
+  // advances the fake clock past the budget while one is still in flight.
+  const subtle = globalThis.crypto.subtle;
+  for (const name of ["decrypt", "deriveBits", "digest", "encrypt", "importKey", "sign", "unwrapKey", "verify", "wrapKey"] as const) {
+    const original = subtle[name].bind(subtle) as (...args: unknown[]) => Promise<unknown>;
+    vi.spyOn(subtle, name).mockImplementation((async (...args: unknown[]) => {
+      realWork++;
+      try {
+        return await original(...args);
+      } finally {
+        realWork--;
+      }
+    }) as never);
+  }
+  return { events, active, rows, writes, elapsed, realWork: () => realWork };
 }
 
 beforeAll(() => {
-  const authority = generateKeyPairSync("ec", { namedCurve: "prime256v1", privateKeyEncoding: { format: "jwk" }, publicKeyEncoding: { format: "pem", type: "spki" } });
-  const automation = generateKeyPairSync("ec", { namedCurve: "prime256v1", publicKeyEncoding: { format: "jwk" }, privateKeyEncoding: { format: "jwk" } });
+  const authority = generateKeyPairSync("ml-dsa-65", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const automation = generateKeyPairSync("ml-kem-768", { publicKeyEncoding: { format: "jwk" }, privateKeyEncoding: { format: "jwk" } });
   for (const [key, value] of Object.entries({
     HOSTED_CRYPTO_ENV: "test", HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME: "projects/murph-test/locations/global/keyRings/test/cryptoKeys/web-wrap",
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: "projects/murph-test/locations/global/keyRings/test/cryptoKeys/authority/cryptoKeyVersions/1",
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: authority.publicKey,
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: JSON.stringify(authority.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: authority.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 23).toString("base64"),
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "synthetic-budget",
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(automation.publicKey),
@@ -202,7 +226,11 @@ async function runRoute(f: Awaited<ReturnType<typeof fixture>>) {
   let responseAt = 0;
   const run = POST(new Request("https://example.test/recovery", { method: "POST", body: "{}" }))
     .then((value) => { response = value; activeAtResponse = { ...f.active }; responseAt = f.elapsed(); });
-  for (let t = 0; t < CALLER_HTTP_TIMEOUT_MS && !response; t += 25) await vi.advanceTimersByTimeAsync(25);
+  for (let t = 0; t < CALLER_HTTP_TIMEOUT_MS && !response; t += 25) {
+    // setImmediate is real here: it lets thread-pool callbacks land.
+    while (f.realWork() > 0) await new Promise((resolve) => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(25);
+  }
   expect(response, "handler must join and return before the caller aborts").toBeDefined();
   expect(responseAt).toBeLessThan(CALLER_HTTP_TIMEOUT_MS);
   expect(responseAt).toBeLessThanOrEqual(BUDGET_MS + 100);

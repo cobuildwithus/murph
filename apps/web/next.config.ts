@@ -33,6 +33,38 @@ interface HostedWebWebpackContext {
 }
 
 const HOSTED_WEB_HEADER_SOURCE = "/(.*)";
+/** Pages whose own document may ask for the browser's location. Every other page blocks it. */
+export const HOSTED_WEB_GEOLOCATION_PAGES = ["/records/connect"] as const;
+
+/**
+ * Search engines may index only the public pages the sitemap lists, the home
+ * page, and the files that describe the site. Every other path, including every
+ * private link Murph sends (recaps, invites, approvals, shares) and every route
+ * added later, answers with `X-Robots-Tag: noindex` without having to opt in.
+ */
+export const HOSTED_WEB_INDEXABLE_PAGES = [
+  "about",
+  "clubs",
+  "compare",
+  "consumer-health-data-privacy-policy",
+  "contact",
+  "legal",
+  "measurement-methods",
+  "refer",
+  "security",
+  "subprocessors",
+] as const;
+/** Public pages whose child pages are public too (no tokens below them). */
+export const HOSTED_WEB_INDEXABLE_SECTIONS = ["compare", "legal", "measurement-methods"] as const;
+const HOSTED_WEB_INDEXABLE_FILES = ["llms\\.txt", "robots\\.txt", "sitemap\\.xml", "icon\\.svg", "opengraph-image"];
+export const HOSTED_WEB_NOINDEX_HEADER_SOURCE = `/:path((?!(?:${[
+  ...HOSTED_WEB_INDEXABLE_PAGES,
+  ...HOSTED_WEB_INDEXABLE_FILES,
+].join("|")})$|(?:${HOSTED_WEB_INDEXABLE_SECTIONS.join("|")})/|_next/).+)`;
+export const HOSTED_WEB_NOINDEX_HEADER = {
+  key: "X-Robots-Tag",
+  value: "noindex, nofollow, noarchive, nosnippet, noimageindex",
+};
 const HOSTED_PUBLIC_BASE_URL_ENV_KEYS = [
   "HOSTED_ONBOARDING_PUBLIC_BASE_URL",
   "HOSTED_WEB_BASE_URL",
@@ -63,6 +95,12 @@ const OG_SHARE_ASSET_TRACE_INCLUDES = [
   "app/fonts/*.ttf",
   "public/logo.svg",
 ];
+// The connect link's preview joins the Murph icon and a source's own icon,
+// both read from public/ at render time.
+const CONNECT_LINK_OG_ICON_TRACE_INCLUDES = [
+  "public/brand-logos/connect/**/*.png",
+  "public/brand-logos/murph-logo-avatar-light.png",
+];
 // The App Review game seed posts these synthetic site images as its opponent's photos.
 const APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES = [
   "public/design-assets/hero-morning-outdoor-light-exposure.jpeg",
@@ -76,7 +114,7 @@ const MURPH_CONTACT_CARD_AVATAR_TRACE_INCLUDES = [
 // The footer availability indicator reads the incident.io status-page summary
 // from the browser, so the status-page origin must be reachable client-side.
 const STATUS_PAGE_CONNECT_SOURCES = ["https://status.withmurph.ai"] as const;
-const HOSTED_WEB_SERVER_EXTERNAL_PACKAGES = ["@temporalio/client"];
+const HOSTED_WEB_SERVER_EXTERNAL_PACKAGES = ["@temporalio/client", "pdfkit"];
 
 const appDir = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -161,11 +199,7 @@ export function buildHostedWebSecurityHeaders(
       key: "X-Frame-Options",
       value: "DENY",
     },
-    {
-      key: "Permissions-Policy",
-      // Browser voice calls require same-origin microphone permission.
-      value: "camera=(), geolocation=(), microphone=(self)",
-    },
+    buildHostedWebPermissionsPolicyHeader(),
   ];
 
   if (environment.NODE_ENV === "production") {
@@ -178,6 +212,14 @@ export function buildHostedWebSecurityHeaders(
   return headers;
 }
 
+export function buildHostedWebPermissionsPolicyHeader({ geolocation = false } = {}): StaticHeader {
+  return {
+    key: "Permissions-Policy",
+    // Browser voice calls require same-origin microphone permission.
+    value: `camera=(), geolocation=${geolocation ? "(self)" : "()"}, microphone=(self)`,
+  };
+}
+
 function hasOptionalModule(specifier: string): boolean {
   try {
     require.resolve(specifier);
@@ -188,7 +230,11 @@ function hasOptionalModule(specifier: string): boolean {
 }
 
 export function buildHostedWebTurbopackConfig(): NextConfig["turbopack"] {
-  const resolveAlias: Record<string, string> = {};
+  const resolveAlias: Record<string, string> = {
+    // The recap song check's MP3 decoder imports a worker shim Turbopack can't
+    // bundle (a dynamic `import(mod)`); it is never constructed on the server.
+    "@eshaz/web-worker": "./src/lib/server-web-worker.ts",
+  };
 
   if (!hasOptionalModule("@farcaster/mini-app-solana")) {
     resolveAlias["@farcaster/mini-app-solana"] = "./src/lib/empty-module.ts";
@@ -196,7 +242,7 @@ export function buildHostedWebTurbopackConfig(): NextConfig["turbopack"] {
 
   return {
     root: path.resolve(appDir, "../.."),
-    ...(Object.keys(resolveAlias).length > 0 ? { resolveAlias } : {}),
+    resolveAlias,
   };
 }
 
@@ -272,7 +318,25 @@ export function buildHostedWebNextConfig(
     allowedDevOrigins: ["local.withmurph.ai"],
     distDir: resolveHostedWebDistDir(phase, environment),
     env: buildHostedWebClientEnv(environment),
+    images: {
+      // Optimized images enter a shared cache. Only shipped public assets belong here.
+      localPatterns: [
+        "/brand-logos/connect/*",
+        "/brand-logos/murph-logo-avatar-light.png",
+        "/compare/logos/*",
+        "/design-assets/*",
+        "/personas/*",
+        "/doorstep-delivery.jpg",
+        "/meal-snap-2.jpg",
+        "/icons/murph-mark.svg",
+        "/logo-dark.svg",
+        "/logo-mark.svg",
+        "/logo.svg",
+      ].map((pathname) => ({ pathname, search: "" })),
+    },
     experimental: {
+      // Next 16.5 manages upgrade reminders independently of agentRules.
+      agentUpgrade: false,
       cpus: HOSTED_WEB_PRODUCTION_BUILD_CPUS,
       // Next otherwise renders up to eight static pages in each of two export
       // workers. Cap each worker at two pages, for four composed renders.
@@ -291,6 +355,13 @@ export function buildHostedWebNextConfig(
       webpackMemoryOptimizations: true,
     },
     outputFileTracingIncludes: {
+      "/api/clinical-records/companion/summary-pdf": [
+        "./app/fonts/Fraunces-600.ttf", "./app/fonts/DMSans-400.ttf", "./app/fonts/DMSans-600.ttf",
+        // A real store path: a traced file under a pnpm symlink such as
+        // apps/web/node_modules/<pkg> fails Vercel's function packaging.
+        "../../node_modules/.pnpm/unicode-properties@*/node_modules/unicode-properties/data.trie",
+      ],
+      "/api/internal/hosted-execution/groups/tool": ["../../agent-docs/assets/murph-character-sheet-v1.png"],
       "/measurement-methods/[measurementMethodId]": [
         "../../packages/health-commons/generated/web/routes/index.json",
         "../../packages/health-commons/generated/web/bundles/measurement_method/**/*.json",
@@ -301,10 +372,14 @@ export function buildHostedWebNextConfig(
       // dynamic invite/group/biomarker unfurls that are never
       // prerendered. Share-card route handlers are keyed explicitly.
       "/opengraph-image": OG_SHARE_ASSET_TRACE_INCLUDES,
-      "/changelog/card/v1/[items]": OG_SHARE_ASSET_TRACE_INCLUDES,
+      "/connect/*/opengraph-image": CONNECT_LINK_OG_ICON_TRACE_INCLUDES,
+      "/connect/medical-records/card": OG_SHARE_ASSET_TRACE_INCLUDES,
       "/api/murph-contact-card": MURPH_CONTACT_CARD_AVATAR_TRACE_INCLUDES,
       "/api/ops/app-review-game": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,
+      "/api/game/v1/home": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,
       "/imessage/card/v1/[payload]": OG_SHARE_ASSET_TRACE_INCLUDES,
+      "/api/game/v1/health/posts/*/cards/*/picture": OG_SHARE_ASSET_TRACE_INCLUDES,
+      "/api/game/v1/health/wins/*/picture": OG_SHARE_ASSET_TRACE_INCLUDES,
     },
     outputFileTracingRoot: path.resolve(appDir, "../.."),
     // Temporal clients use process-bound transport state. Keep one physical
@@ -319,11 +394,23 @@ export function buildHostedWebNextConfig(
       tsconfigPath: HOSTED_WEB_NEXT_TSCONFIG_PATH,
     },
     webpack: (config, context) => configureHostedWebWebpack(config, context, environment),
+    // Redirect before account layouts or client auth mount; Next preserves queries.
+    redirects: async () => ["/training", "/history", "/journal", "/labs", "/overview"].map((source) => ({
+      source,
+      destination: "/settings",
+      permanent: true,
+    })),
     headers: async () => [
       {
         source: HOSTED_WEB_HEADER_SOURCE,
         headers: buildHostedWebSecurityHeaders(environment),
       },
+      // A later rule replaces the same header, so only these documents allow location.
+      ...HOSTED_WEB_GEOLOCATION_PAGES.map((source) => ({
+        source,
+        headers: [buildHostedWebPermissionsPolicyHeader({ geolocation: true })],
+      })),
+      { source: HOSTED_WEB_NOINDEX_HEADER_SOURCE, headers: [HOSTED_WEB_NOINDEX_HEADER] },
     ],
   };
 }

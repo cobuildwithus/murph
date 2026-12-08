@@ -1,3 +1,7 @@
+import { buildHostedLobPhysicalNoteUsageRecord } from "@/src/lib/hosted-execution/usage-lob";
+import { buildHostedLiveUsageRecord } from "@murphai/hosted-execution/assistant-usage";
+import { jsonError } from "@/src/lib/hosted-onboarding/http";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { readHostedImageGenerationAccess } from "@/src/lib/hosted-onboarding/image-generation-access";
 import { HostedBillingStatus } from "@prisma/client";
 import {
@@ -5,6 +9,7 @@ import {
 } from "@murphai/hosted-execution/runtime-control";
 import {
   buildHostedGeminiVideoAnalysisUsageRecord,
+  buildHostedElevenLabsMusicUsageRecord,
   buildHostedTranscriptionUsageRecord,
   buildHostedXaiSearchUsageRecord,
   parseAssistantUsageRecord,
@@ -50,7 +55,6 @@ import {
   priceHostedAiUsageForAllowance,
   readHostedAiUsageGate,
   readHostedAiUsageGateSnapshots,
-  reconcileHostedAiUsageAllowancePeriodForMemberTx,
   reconcileHostedAiUsageGateForBillingModeChangeTx,
   resolveHostedAiUsageGate,
   settleHostedAiUsageForAllowanceTx,
@@ -396,10 +400,12 @@ function buildAggregateOnlyOpenAiImageUsageRecord(): AssistantUsageRecord {
 describe("hosted AI usage allowance pricing", () => {
   it.each([
     ["gpt-6.1-terra", 855_000n, 1_547_500n],
+    ["gpt-6.2-astra", 6_840_000n, 12_380_000n],
+    ["gpt-6.2-sol", 1_710_000n, 3_095_000n],
     ["gpt-6.1-sol", 1_710_000n, 3_095_000n],
     ["gpt-6-sol", 1_720_000n, 3_115_000n],
     ["gpt-6-luna", 86_000n, 155_750n],
-  ] as const)("prices %s with published cache and service-tier rates", (model, shortCost, longCost) => {
+  ] as const)("prices %s with its configured cache and service-tier rates", (model, shortCost, longCost) => {
     for (const [tokenPricingBasis, numerator, denominator] of [
       ["standard", 1n, 1n], ["openai-flex", 1n, 2n], ["openai-priority", 2n, 1n],
     ] as const) {
@@ -417,7 +423,9 @@ describe("hosted AI usage allowance pricing", () => {
         expect(priced).toMatchObject({
           costUsdMicros: expected * numerator / denominator,
           counted: true,
-          pricingVersion: model === "gpt-6.1-terra"
+          pricingVersion: model.startsWith("gpt-6.2-")
+            ? `${tokenPricingBasis === "openai-flex" ? "murph-estimate" : "openai-api-pricing"}-2026-11-17-${model}-${tokenPricingBasis}`
+            : model === "gpt-6.1-terra"
             ? `openai-api-pricing-2026-10-26-gpt-6.1-terra-${tokenPricingBasis}`
             : model === "gpt-6.1-sol"
             ? `openai-api-pricing-2026-09-29-gpt-6.1-sol-${tokenPricingBasis}`
@@ -711,7 +719,7 @@ describe("hosted AI usage allowance pricing", () => {
     });
   });
 
-  it.each(["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.6-flare"])("prices %s image generation text, image, and output tokens", (model) => {
+  it.each(["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"])("prices %s image generation text, image, and output tokens", (model) => {
     const generatedImage = {
       ...BASE_USAGE_RECORD,
       cachedInputTokens: 0,
@@ -1513,6 +1521,29 @@ describe("hosted AI usage allowance pricing", () => {
     }
   });
 
+  it.each(["music_v2", "music_v2_5"] as const)("prices %s by generated duration without changing the rate or pricing version", model => {
+    const record = buildHostedElevenLabsMusicUsageRecord({
+      memberId: "member_123", model, durationMs: 45_000,
+      occurredAt: "2026-11-14T12:00:00.000Z", providerRequestId: "synthetic-music-request",
+    });
+    for (const modelSource of ["requested", "served"] as const) {
+      const usage = modelSource === "served" ? { ...record, requestedModel: null, servedModel: model } : record;
+      expect(priceHostedAiUsageForAllowance(parseAssistantUsageRecord(usage))).toMatchObject({
+        costUsdMicros: 112_500n, counted: true,
+        pricingSnapshot: {
+          model, modelSource,
+          audio: { durationMs: "45000", usdMicrosPerGeneratedMinute: "150000" },
+        },
+        pricingVersion: "elevenlabs-music-pricing-2026-06-24",
+      });
+      for (const unsupported of ["music_v1", "unknown-model"]) {
+        expect(() => priceHostedAiUsageForAllowance({
+          ...usage, requestedModel: unsupported, servedModel: unsupported,
+        })).toThrow("pricing is missing");
+      }
+    }
+  });
+
   it("prices ElevenLabs TTS by character count for allowance accounting", () => {
     const voiceMemo = {
       ...BASE_USAGE_RECORD,
@@ -2039,78 +2070,6 @@ describe("accountHostedAiUsageForAllowanceTx", () => {
     }))).resolves.toEqual([null, null]);
   });
 
-  it("keeps late pre-reset usage in history without charging the new allowance or credits", async () => {
-    const planResetAt = new Date("2026-03-29T12:00:02.000Z");
-    const updateMany = vi.fn(async () => ({ count: 1 }));
-    const executeRaw = vi.fn<AllowanceExecuteRaw>(async () => 1);
-    const tx = createAllowanceTx({
-      billingPlanCode: "launch_edge_monthly",
-      billingRefUpdatedAt: planResetAt,
-      executeRaw,
-      hostedAiUsageUpdateMany: updateMany,
-      limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      planResetAt,
-      spentUsdMicros: 0n,
-      usageCreditBalanceUsdMicros: 5_000n,
-      usageCreditLedgerVersion: 4n,
-    });
-
-    await expect(accountHostedAiUsageForAllowanceTx({
-      memberId: "member_123",
-      now: new Date("2026-03-29T12:00:05.000Z"),
-      record: BASE_USAGE_RECORD,
-      tx: tx as never,
-    })).resolves.toBeNull();
-
-    expect(updateMany).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        allowanceAccountedAt: new Date("2026-03-29T12:00:05.000Z"),
-        allowanceCounted: false,
-        allowancePeriodEnd: new Date("2026-04-01T00:00:00.000Z"),
-        allowancePeriodStart: new Date("2026-03-01T00:00:00.000Z"),
-        allowancePricingSnapshotJson: expect.objectContaining({
-          allowanceDisposition: "forgiven_plan_reset",
-          planResetAt: planResetAt.toISOString(),
-        }),
-      }),
-      where: {
-        allowanceAccountedAt: null,
-        id: BASE_USAGE_RECORD.usageId,
-      },
-    });
-    expect(executeRaw).not.toHaveBeenCalled();
-    expect(usageCreditMocks.settleHostedUsageCreditForUsageTx).not.toHaveBeenCalled();
-  });
-
-  it("charges usage that starts after the persisted plan reset", async () => {
-    const planResetAt = new Date("2026-03-29T11:59:59.000Z");
-    const updateMany = vi.fn(async () => ({ count: 1 }));
-    const executeRaw = vi.fn<AllowanceExecuteRaw>(async () => 1);
-    const tx = createAllowanceTx({
-      billingPlanCode: "launch_edge_monthly",
-      billingRefUpdatedAt: planResetAt,
-      executeRaw,
-      hostedAiUsageUpdateMany: updateMany,
-      limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      planResetAt,
-      spentUsdMicros: 0n,
-    });
-
-    await expect(accountHostedAiUsageForAllowanceTx({
-      memberId: "member_123",
-      now: new Date("2026-03-29T12:00:05.000Z"),
-      record: BASE_USAGE_RECORD,
-      tx: tx as never,
-    })).resolves.toBeNull();
-
-    expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        allowanceCounted: true,
-      }),
-    }));
-    expect(executeRaw).toHaveBeenCalledTimes(1);
-  });
-
   it("forgives usage predating a paid reset without reconstructing the retired trial window", async () => {
     const trialStart = new Date("2026-03-01T00:00:00.000Z");
     const trialEnd = new Date("2026-03-08T00:00:00.000Z");
@@ -2568,7 +2527,7 @@ function countPeriodMetadataUpdateCalls(tx: { $executeRaw: ReturnType<typeof vi.
   }).length;
 }
 
-describe("reconcileHostedAiUsageAllowancePeriodForMemberTx", () => {
+describe("reconcileHostedAiUsageGateForBillingModeChangeTx", () => {
   const periodStart = new Date(0);
   const periodEnd = new Date("2099-12-31T23:59:59.999Z");
   const now = new Date("2026-07-09T12:00:00.000Z");
@@ -2585,7 +2544,7 @@ describe("reconcileHostedAiUsageAllowancePeriodForMemberTx", () => {
       usageCreditLedgerVersion: 1n,
     });
 
-    await expect(reconcileHostedAiUsageAllowancePeriodForMemberTx({
+    await expect(reconcileHostedAiUsageGateForBillingModeChangeTx({
       memberId: "member_123",
       now,
       tx: tx as never,
@@ -2654,7 +2613,7 @@ describe("reconcileHostedAiUsageAllowancePeriodForMemberTx", () => {
       usageCreditLedgerVersion: 2n,
     });
 
-    await expect(reconcileHostedAiUsageAllowancePeriodForMemberTx({
+    await expect(reconcileHostedAiUsageGateForBillingModeChangeTx({
       memberId: "member_123",
       now,
       tx: tx as never,
@@ -2776,7 +2735,7 @@ describe("resolveHostedAiUsageGate", () => {
       throw new Error("Expected exhausted Max usage to return a user notice");
     }
     expect(decision.userNotice.message).toContain(
-      "https://withmurph.ai/settings?usageRecovery=true#subscription",
+      "https://www.withmurph.ai/settings?usageRecovery=true#subscription",
     );
     expect(decision.userNotice.message).not.toMatch(/Pulse|Edge|addUsage=true/iu);
   });
@@ -3037,7 +2996,7 @@ describe("resolveHostedAiUsageGate", () => {
       userNotice: {
         code: "starter_usage_limit_reached",
         message: expect.stringContaining(
-          "https://withmurph.ai/settings?usageRecovery=true#subscription",
+          "https://www.withmurph.ai/settings?usageRecovery=true#subscription",
         ),
       },
     });
@@ -3336,132 +3295,6 @@ describe("resolveHostedAiUsageGate", () => {
     });
   });
 
-  it("resets current-period spend when Pulse upgrades to Edge", async () => {
-    const planResetAt = new Date("2026-03-29T11:59:00.000Z");
-    const update = vi.fn(async (args: {
-      data: {
-        billingPlanCode: string;
-        blockedAt: Date | null;
-        highestBillingPlanCode: string;
-        limitUsdMicros: bigint;
-        periodEnd: Date;
-        planResetAt?: Date;
-        spentUsdMicros?: bigint;
-      };
-    }) => ({
-      billingPlanCode: args.data.billingPlanCode,
-      blockedAt: args.data.blockedAt,
-      highestBillingPlanCode: args.data.highestBillingPlanCode,
-      limitUsdMicros: args.data.limitUsdMicros,
-      periodEnd: args.data.periodEnd,
-      periodStart: new Date("2026-03-01T00:00:00.000Z"),
-      planResetAt: args.data.planResetAt ?? null,
-      spentUsdMicros: args.data.spentUsdMicros ?? 6_000_000n,
-    }));
-    const prisma = createGatePrisma({
-      billingPlanCode: "launch_edge_monthly",
-      billingRefUpdatedAt: planResetAt,
-      findUniquePeriod: {
-        billingPlanCode: "launch_monthly",
-        blockedAt: new Date("2026-03-28T12:00:00.000Z"),
-        limitUsdMicros: DIRECT_PULSE_ALLOWANCE_USD_MICROS,
-        periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-        periodStart: new Date("2026-03-01T00:00:00.000Z"),
-        spentUsdMicros: 6_000_000n,
-      },
-      periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-      periodStart: new Date("2026-03-01T00:00:00.000Z"),
-      spentUsdMicros: 6_000_000n,
-      update,
-    });
-
-    await expect(resolveHostedAiUsageGate({
-      memberId: "member_123",
-      now: "2026-03-29T12:00:00.000Z",
-      prisma: prisma as never,
-    })).resolves.toMatchObject({
-      allowed: true,
-      billingPlanCode: "launch_edge_monthly",
-      limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      remainingUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      planResetAt,
-      spentUsdMicros: 0n,
-    });
-    expect(update).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        billingPlanCode: "launch_edge_monthly",
-        blockedAt: null,
-        highestBillingPlanCode: "launch_edge_monthly",
-        limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-        planResetAt,
-        spentUsdMicros: 0n,
-      }),
-    }));
-  });
-
-  it("adopts an old writer's reset epoch without erasing later Edge spend", async () => {
-    const planResetAt = new Date("2026-03-29T11:59:00.000Z");
-    const postResetSpendUsdMicros = 700_000n;
-    const update = vi.fn(async (args: {
-      data: {
-        billingPlanCode?: string;
-        blockedAt?: Date | null;
-        highestBillingPlanCode?: string;
-        limitUsdMicros?: bigint;
-        periodEnd?: Date;
-        planResetAt?: Date;
-      };
-    }) => ({
-      billingPlanCode: args.data.billingPlanCode ?? "launch_edge_monthly",
-      blockedAt: args.data.blockedAt ?? null,
-      highestBillingPlanCode:
-        args.data.highestBillingPlanCode ?? "launch_monthly",
-      limitUsdMicros:
-        args.data.limitUsdMicros ?? DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      periodEnd:
-        args.data.periodEnd ?? new Date("2026-04-01T00:00:00.000Z"),
-      periodStart: new Date("2026-03-01T00:00:00.000Z"),
-      planResetAt: args.data.planResetAt ?? null,
-      spentUsdMicros: postResetSpendUsdMicros,
-    }));
-    const prisma = createGatePrisma({
-      billingPlanCode: "launch_edge_monthly",
-      billingRefUpdatedAt: planResetAt,
-      findUniquePeriod: {
-        billingPlanCode: "launch_edge_monthly",
-        highestBillingPlanCode: "launch_monthly",
-        limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-        periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-        periodStart: new Date("2026-03-01T00:00:00.000Z"),
-        planResetAt: null,
-        spentUsdMicros: postResetSpendUsdMicros,
-      },
-      periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-      periodStart: new Date("2026-03-01T00:00:00.000Z"),
-      spentUsdMicros: postResetSpendUsdMicros,
-      update,
-    });
-
-    await expect(resolveHostedAiUsageGate({
-      memberId: "member_123",
-      now: "2026-03-29T12:00:00.000Z",
-      prisma: prisma as never,
-    })).resolves.toMatchObject({
-      planResetAt,
-      spentUsdMicros: postResetSpendUsdMicros,
-    });
-    expect(update).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        highestBillingPlanCode: "launch_edge_monthly",
-        planResetAt,
-      }),
-    }));
-    const updateData = (update.mock.calls[0]?.[0] as {
-      data: Record<string, unknown>;
-    }).data;
-    expect(updateData).not.toHaveProperty("spentUsdMicros");
-  });
-
   it("keeps the authoritative cutover when unrelated billing bookkeeping changes later", async () => {
     const planResetAt = new Date("2026-03-29T11:55:00.000Z");
     const prisma = createGatePrisma({
@@ -3543,133 +3376,6 @@ describe("resolveHostedAiUsageGate", () => {
     expect(updateData).not.toHaveProperty("spentUsdMicros");
   });
 
-  it("does not grant Family Edge twice after a same-period downgrade and re-upgrade", async () => {
-    const update = vi.fn(async (args: {
-      data: {
-        billingPlanCode: string;
-        blockedAt: Date | null;
-        highestBillingPlanCode: string;
-        limitUsdMicros: bigint;
-        periodEnd: Date;
-        planResetAt?: Date;
-        spentUsdMicros?: bigint;
-      };
-    }) => ({
-      billingPlanCode: args.data.billingPlanCode,
-      blockedAt: args.data.blockedAt,
-      highestBillingPlanCode: args.data.highestBillingPlanCode,
-      limitUsdMicros: args.data.limitUsdMicros,
-      periodEnd: args.data.periodEnd,
-      periodStart: new Date("2026-03-01T00:00:00.000Z"),
-      planResetAt: args.data.planResetAt ?? new Date("2026-03-10T12:00:00.000Z"),
-      spentUsdMicros: args.data.spentUsdMicros ?? 3_000_000n,
-    }));
-    const prisma = createGatePrisma({
-      billingPlanCode: "launch_monthly",
-      billingStatus: HostedBillingStatus.not_started,
-      familyAccessActive: true,
-      familyPlanCode: "edge",
-      familyUpdatedAt: new Date("2026-03-29T12:00:00.000Z"),
-      findUniquePeriod: {
-        billingPlanCode: "launch_monthly",
-        blockedAt: null,
-        highestBillingPlanCode: "launch_edge_monthly",
-        limitUsdMicros: FAMILY_PULSE_ALLOWANCE_USD_MICROS,
-        periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-        periodStart: new Date("2026-03-01T00:00:00.000Z"),
-        planResetAt: new Date("2026-03-10T12:00:00.000Z"),
-        spentUsdMicros: 3_000_000n,
-      },
-      periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-      periodStart: new Date("2026-03-01T00:00:00.000Z"),
-      spentUsdMicros: 3_000_000n,
-      update,
-    });
-
-    await expect(resolveHostedAiUsageGate({
-      memberId: "member_123",
-      now: "2026-03-29T12:00:00.000Z",
-      prisma: prisma as never,
-    })).resolves.toMatchObject({
-      allowed: true,
-      billingPlanCode: "launch_edge_monthly",
-      limitUsdMicros: FAMILY_EDGE_ALLOWANCE_USD_MICROS,
-      remainingUsdMicros: FAMILY_EDGE_ALLOWANCE_USD_MICROS - 3_000_000n,
-      spentUsdMicros: 3_000_000n,
-    });
-
-    const updateData = (update.mock.calls[0]?.[0] as {
-      data: Record<string, unknown>;
-    }).data;
-    expect(updateData.highestBillingPlanCode).toBe("launch_edge_monthly");
-    expect(updateData).not.toHaveProperty("planResetAt");
-    expect(updateData).not.toHaveProperty("spentUsdMicros");
-  });
-
-  it("resets trial spend when a same-period Pulse Trial converts to paid Pulse", async () => {
-    const periodStart = new Date("2026-04-01T12:00:00.000Z");
-    const paidPeriodEnd = new Date("2026-05-01T12:00:00.000Z");
-    const update = vi.fn(async (args: {
-      data: {
-        billingPlanCode: string;
-        blockedAt: Date | null;
-        limitUsdMicros: bigint;
-        periodEnd: Date;
-        spentUsdMicros?: bigint;
-      };
-    }) => ({
-      billingPlanCode: args.data.billingPlanCode,
-      blockedAt: args.data.blockedAt,
-      limitUsdMicros: args.data.limitUsdMicros,
-      periodEnd: args.data.periodEnd,
-      periodStart,
-      spentUsdMicros: args.data.spentUsdMicros ?? 4_000_000n,
-    }));
-    const prisma = createGatePrisma({
-      billingPhase: "paid",
-      billingRefUpdatedAt: new Date("2026-04-08T11:59:59.000Z"),
-      checkoutOffer: "pulse_trial_7d",
-      findUniquePeriod: {
-        billingPlanCode: "launch_monthly",
-        blockedAt: new Date("2026-04-07T12:00:00.000Z"),
-        limitUsdMicros: 4_500_000n,
-        periodEnd: new Date("2026-04-08T12:00:00.000Z"),
-        periodStart,
-        spentUsdMicros: 4_000_000n,
-      },
-      periodEnd: paidPeriodEnd,
-      periodStart,
-      pulseTrialPolicyVersion: "pulse-trial-2026-06-30-v2",
-      pulseTrialRedeemedAt: periodStart,
-      spentUsdMicros: 4_000_000n,
-      trialEndsAt: new Date("2026-04-08T12:00:00.000Z"),
-      trialStartedAt: periodStart,
-      update,
-    });
-
-    await expect(resolveHostedAiUsageGate({
-      memberId: "member_123",
-      now: "2026-04-08T12:00:00.000Z",
-      prisma: prisma as never,
-    })).resolves.toMatchObject({
-      allowed: true,
-      billingPlanCode: "launch_monthly",
-      limitUsdMicros: DIRECT_PULSE_ALLOWANCE_USD_MICROS,
-      periodEnd: paidPeriodEnd,
-      remainingUsdMicros: DIRECT_PULSE_ALLOWANCE_USD_MICROS,
-      spentUsdMicros: 0n,
-    });
-    expect(update).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        billingPlanCode: "launch_monthly",
-        blockedAt: null,
-        limitUsdMicros: DIRECT_PULSE_ALLOWANCE_USD_MICROS,
-        periodEnd: paidPeriodEnd,
-        spentUsdMicros: 0n,
-      }),
-    }));
-  });
-
   it("does not reset an ordinary paid Pulse allowance change", async () => {
     const periodStart = new Date("2026-04-08T12:00:00.000Z");
     const periodEnd = new Date("2026-05-08T12:00:00.000Z");
@@ -3724,37 +3430,6 @@ describe("resolveHostedAiUsageGate", () => {
       data?: Record<string, unknown>;
     } | undefined)?.data;
     expect(updateData).not.toHaveProperty("spentUsdMicros");
-  });
-
-  it("preserves spend after the upgraded Edge period is already reconciled", async () => {
-    const update = vi.fn();
-    const prisma = createGatePrisma({
-      billingPlanCode: "launch_edge_monthly",
-      billingRefUpdatedAt: new Date("2026-03-29T11:59:00.000Z"),
-      findUniquePeriod: {
-        billingPlanCode: "launch_edge_monthly",
-        limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-        periodEnd: new Date("2026-04-01T00:00:00.000Z"),
-        periodStart: new Date("2026-03-01T00:00:00.000Z"),
-        spentUsdMicros: 2_000_000n,
-      },
-      limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      spentUsdMicros: 2_000_000n,
-      update,
-    });
-
-    await expect(resolveHostedAiUsageGate({
-      memberId: "member_123",
-      now: "2026-03-29T12:00:00.000Z",
-      prisma: prisma as never,
-    })).resolves.toMatchObject({
-      allowed: true,
-      billingPlanCode: "launch_edge_monthly",
-      limitUsdMicros: DIRECT_EDGE_ALLOWANCE_USD_MICROS,
-      remainingUsdMicros: 14_000_000n,
-      spentUsdMicros: 2_000_000n,
-    });
-    expect(update).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -5103,11 +4778,12 @@ function createAllowanceTx(input: {
 
 describe("image access through the canonical usage gate", () => {
   it.each([
-    { funding: "house allowance only", sponsored: false, purchased: false, credit: 0n, allowed: false },
-    { funding: "ops credit only", sponsored: false, purchased: false, credit: 5_000_000n, allowed: false },
-    { funding: "active sponsorship", sponsored: true, purchased: false, credit: 0n, allowed: true },
-    { funding: "remaining paid credit", sponsored: false, purchased: true, credit: 5_000_000n, allowed: true },
-  ])("checks group image funding with $funding", async ({ sponsored, purchased, credit, allowed }) => {
+    { funding: "house allowance only", sponsored: false, purchased: false, ownerPaid: false, credit: 0n, allowed: false },
+    { funding: "ops credit only", sponsored: false, purchased: false, ownerPaid: false, credit: 5_000_000n, allowed: false },
+    { funding: "active sponsorship", sponsored: true, purchased: false, ownerPaid: false, credit: 0n, allowed: true },
+    { funding: "remaining paid credit", sponsored: false, purchased: true, ownerPaid: false, credit: 5_000_000n, allowed: true },
+    { funding: "a paid owner", sponsored: false, purchased: false, ownerPaid: true, credit: 0n, allowed: true },
+  ])("checks group image funding with $funding", async ({ sponsored, purchased, ownerPaid, credit, allowed }) => {
     const prisma = {
       ...createGatePrisma({
         threadContainerLimitUsdMicros: 4_500_000n,
@@ -5117,6 +4793,18 @@ describe("image access through the canonical usage gate", () => {
       }),
       hostedGroupSponsorshipAuthorization: {
         findFirst: vi.fn(async () => sponsored ? { id: "sponsorship_synthetic" } : null),
+      },
+      hostedThreadContainer: {
+        findUnique: vi.fn(async () => ({
+          owner: {
+            id: "member_owner",
+            billingStatus: ownerPaid ? HostedBillingStatus.active : HostedBillingStatus.not_started,
+            suspendedAt: null,
+            billingRef: ownerPaid
+              ? { currentBillingPhase: "paid", currentCheckoutOffer: null, stripeSubscriptionLookupKey: null }
+              : null,
+          },
+        })),
       },
       hostedUsageCreditPurchase: {
         findFirst: vi.fn(async () => purchased ? { id: "purchase_synthetic" } : null),
@@ -5427,7 +5115,7 @@ describe("operator-funded allowance accounting", () => {
     const tx = { hostedOperatorTask: { findUnique: vi.fn().mockResolvedValue({ memberId: "member_other" }) } };
     await expect(settleHostedAiUsageForAllowanceTx({
       memberId: "member_123", record: { ...BASE_USAGE_RECORD, operatorTaskId: `opt_${"a".repeat(64)}` }, tx: tx as never,
-    })).rejects.toThrow("authorized task");
+    })).rejects.toThrow("Invalid request.");
   });
 });
 
@@ -5452,8 +5140,262 @@ it.each([
   expect(priceHostedAiUsageForAllowance({ ...record, rawUsageJson: null }).costUsdMicros)
     .toBe(240_000n * numerator / denominator);
 });
+// Matches the two native Responses completions in assistant-codex-scripted-runtime:
+// native usage -> helpers.ts -> parseAssistantUsageRecord -> allowance pricing.
+it("prices the native reply lifetime record at the twelve-hour rate", () => {
+  const record = parseAssistantUsageRecord({
+    ...BASE_USAGE_RECORD, requestedModel: "gpt-6.1-sol", servedModel: "gpt-6.1-sol",
+    inputTokens: 200_000, cachedInputTokens: 100_000, cacheWriteTokens: 60_000,
+    outputTokens: 14, totalTokens: 200_014,
+    rawUsageJson: { cacheWriteInputTokens: 60_000, cacheWrite12hInputTokens: 40_000 },
+  });
+  expect(priceHostedAiUsageForAllowance(record).costUsdMicros).toBe(340_140n);
+});
+
 it("rejects a twelve-hour write subset exceeding aggregate writes", () => {
   expect(() => priceHostedAiUsageForAllowance({
     ...BASE_USAGE_RECORD, cacheWriteTokens: 10, rawUsageJson: { cacheWrite12hInputTokens: 11 },
   })).toThrow("Twelve-hour cache writes exceed total cache writes");
+});
+
+it.each([
+  { ...BASE_USAGE_RECORD, cacheWriteTokens: 10, rawUsageJson: { cacheWrite12hInputTokens: 11 } },
+  { ...BASE_USAGE_RECORD, providerName: "anthropic", tokenPricingBasis: "openai-flex" as const },
+])("marks settlement consistency checks after the member read: %#", async record => {
+  const update = vi.fn(async () => ({ count: 1 }));
+  const tx = createAllowanceTx({ executeRaw: vi.fn(async () => 1), hostedAiUsageUpdateMany: update });
+  const error = await settleHostedAiUsageForAllowanceTx({ memberId: "member_123", record, tx: tx as never }).catch(error => error);
+  const response = jsonError(error);
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+  expect(tx.hostedMember.findUnique).toHaveBeenCalledOnce();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it.each(["storage", "pricing", "operator-missing", "operator-storage"])("preserves settlement failure ownership: %s", async kind => {
+  const tx = { ...createAllowanceTx({ executeRaw: vi.fn(async () => 1), hostedAiUsageUpdateMany: vi.fn() }),
+    hostedOperatorTask: { findUnique: vi.fn().mockResolvedValue(null) } };
+  const failure = new ContractValidationError("Synthetic stored state failure.");
+  if (kind === "storage") tx.hostedMember.findUnique.mockRejectedValueOnce(failure);
+  if (kind === "operator-storage") tx.hostedOperatorTask.findUnique.mockRejectedValueOnce(failure);
+  const record = { ...BASE_USAGE_RECORD,
+    ...(kind.startsWith("operator") ? { operatorTaskId: `opt_${"a".repeat(64)}` } : {}),
+    ...(kind === "pricing" ? { requestedModel: "synthetic-unpriced", servedModel: "synthetic-unpriced" } : {}),
+  };
+  const error = await settleHostedAiUsageForAllowanceTx({ memberId: "member_123", record, tx: tx as never }).catch(error => error);
+  const response = jsonError(error);
+  expect(response.status).toBe(kind === "operator-missing" ? 400 : 500);
+  expect(await response.json()).toMatchObject({ error: { code: kind === "operator-missing" ? "INVALID_REQUEST" : "INTERNAL_ERROR" } });
+  expect(tx.hostedAiUsage.updateMany).not.toHaveBeenCalled();
+});
+
+it.each(["audio", "image", "lob", "tts", "music", "retell", "xai", "gemini", "live", "live-interval", "denied"])("rejects caller pricing inconsistency in %s settlement", async kind => {
+  const nullTokens = { cacheWriteTokens: null, cachedInputTokens: null, inputTokens: null,
+    outputTokens: null, reasoningTokens: null, totalTokens: null };
+  const memberId = "member_123", occurredAt = BASE_USAGE_RECORD.occurredAt;
+  let record: AssistantUsageRecord;
+  switch (kind) {
+    case "audio": record = { ...BASE_USAGE_RECORD, ...nullTokens, provider: "workers-ai", featureKey: "audio-transcription", requestedModel: "@cf/openai/whisper-large-v3-turbo", servedModel: null, usageExtractionSourcePath: "workers-ai.transcribe", usageExtractionVersion: "workers-ai-transcribe-v1", rawUsageJson: { durationMs: 60_000, audioBytes: 1024 } }; break;
+    case "image": record = buildAggregateOnlyOpenAiImageUsageRecord(); break;
+    case "lob": record = buildHostedLobPhysicalNoteUsageRecord({ memberId, occurredAt: new Date(occurredAt), physicalNoteId: "synthetic-note", providerLetterId: "synthetic-letter", providerCostUsdMicros: 100, providerPricingVersion: "synthetic-pricing" }); break;
+    case "tts": record = { ...BASE_USAGE_RECORD, ...nullTokens, provider: "elevenlabs", requestedModel: "eleven_multilingual_v2", servedModel: null, usageExtractionSourcePath: "elevenlabs.text_to_speech", rawUsageJson: { characterCount: 4 } }; break;
+    case "music": record = buildHostedElevenLabsMusicUsageRecord({ memberId, occurredAt, model: "music_v2", durationMs: 45_000, providerRequestId: "synthetic-music" }); break;
+    case "retell": record = buildHostedRetellPhoneCallUsageRecord({ memberId, occurredAt: new Date(occurredAt), combinedCostUsdMicros: 100, phoneCallId: "synthetic-call", providerCallId: "synthetic-provider-call" }); break;
+    case "xai": record = parseAssistantUsageRecord(HOSTED_XAI_SEARCH_USAGE_WIRE_FIXTURE.usage); break;
+    case "gemini": record = buildHostedGeminiVideoAnalysisUsageRecord({ memberId, occurredAt, model: "gemini-3.8-flash", providerRequestId: "synthetic-video", usage: { promptTokenCount: 320, candidatesTokenCount: 80, totalTokenCount: 400 } }); break;
+    case "live":
+    case "live-interval": record = buildHostedLiveUsageRecord({ memberId, occurredAt, sessionId: "synthetic-live", startDurationMs: 0, endDurationMs: 60_000 }); break;
+    default: record = { ...BASE_USAGE_RECORD, providerName: "anthropic" };
+  }
+  record = { ...record, tokenPricingBasis: "openai-flex" };
+  if (kind === "live-interval") record = { ...record, tokenPricingBasis: "standard", rawUsageJson: { startDurationMs: 1000, endDurationMs: 999 } };
+  const update = vi.fn(async () => ({ count: 1 }));
+  const tx = createAllowanceTx({ executeRaw: vi.fn(async () => 1), hostedAiUsageUpdateMany: update });
+  if (kind === "denied") tx.hostedMember.findUnique.mockResolvedValueOnce({ billingRef: null, billingStatus: HostedBillingStatus.not_started, suspendedAt: null, threadContainer: null } as never);
+  // The route's structural parser accepts these records; settlement owns the remaining constraints.
+  if (kind !== "lob" && kind !== "retell") record = parseAssistantUsageRecord(record);
+  const error = await settleHostedAiUsageForAllowanceTx({ memberId, record, tx: tx as never }).catch(error => error);
+  const response = jsonError(error);
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+  expect(tx.hostedMember.findUnique).toHaveBeenCalledOnce();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("resolves family sponsorship in memory from preloaded accountGroupMemberships without an extra DB lookup", async () => {
+  const periodStart = new Date("2026-03-10T00:00:00.000Z");
+  const periodEnd = new Date("2026-04-10T00:00:00.000Z");
+  const familyFindFirst = vi.fn(async () => {
+    throw new Error("Should not query hostedAccountGroupMembership when preloaded on memberState.");
+  });
+  const basePrisma = {
+    hostedAccountGroupMembership: { findFirst: familyFindFirst },
+    hostedAiUsagePeriod: { findUnique: vi.fn(async () => null) },
+    hostedMember: { findUnique: vi.fn() },
+  };
+
+  // 1. Preloaded active Family Edge sponsorship resolves in memory in DB-ordered precedence (first active sponsored row wins).
+  const sponsoredDecision = await readHostedAiUsageGate({
+    memberId: "member_family",
+    memberState: {
+      accountGroupMemberships: [
+        {
+          group: {
+            billingRef: {
+              currentBillingPhase: "paid",
+              currentBillingPlanCode: "launch_family_monthly",
+              currentPeriodEnd: periodEnd,
+              currentPeriodStart: periodStart,
+            },
+            billingStatus: HostedBillingStatus.active,
+            suspendedAt: null,
+          },
+          planCode: "edge",
+          status: "active",
+          usagePlanTransitionAt: null,
+          usagePlanTransitionFromCode: null,
+          usagePlanTransitionKind: null,
+          usagePlanTransitionToCode: null,
+        },
+        {
+          group: {
+            billingRef: {
+              currentBillingPhase: "paid",
+              currentBillingPlanCode: "launch_family_monthly",
+              currentPeriodEnd: periodEnd,
+              currentPeriodStart: periodStart,
+            },
+            billingStatus: HostedBillingStatus.active,
+            suspendedAt: null,
+          },
+          planCode: "max",
+          status: "active",
+          usagePlanTransitionAt: null,
+          usagePlanTransitionFromCode: null,
+          usagePlanTransitionKind: null,
+          usagePlanTransitionToCode: null,
+        },
+      ],
+      billingRef: null,
+      billingStatus: HostedBillingStatus.not_started,
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    },
+    now: new Date("2026-03-15T00:00:00.000Z"),
+    prisma: basePrisma as never,
+  });
+  expect(sponsoredDecision).toMatchObject({
+    allowed: true,
+    allowanceSource: "family_sponsored_plan",
+    limitUsdMicros: FAMILY_EDGE_ALLOWANCE_USD_MICROS,
+    periodEnd,
+    periodStart,
+  });
+
+  // 2. Preloaded empty memberships skips the family sponsorship lookup too.
+  const starterDecision = await readHostedAiUsageGate({
+    memberId: "member_starter",
+    memberState: {
+      accountGroupMemberships: [],
+      billingRef: null,
+      billingStatus: HostedBillingStatus.active,
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 1_000_000n,
+      usageCreditLedgerVersion: 1n,
+    },
+    now: new Date("2026-03-15T00:00:00.000Z"),
+    prisma: basePrisma as never,
+  });
+  expect(starterDecision.allowed).toBe(true);
+  expect(familyFindFirst).not.toHaveBeenCalled();
+
+  // 3. When accountGroupMemberships is omitted (partial caller), falls back to DB query cleanly.
+  const fallbackFindFirst = vi.fn(async () => null);
+  const fallbackDecision = await readHostedAiUsageGate({
+    memberId: "member_fallback",
+    memberState: {
+      billingRef: null,
+      billingStatus: HostedBillingStatus.active,
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 1_000_000n,
+      usageCreditLedgerVersion: 1n,
+    },
+    now: new Date("2026-03-15T00:00:00.000Z"),
+    prisma: {
+      ...basePrisma,
+      hostedAccountGroupMembership: { findFirst: fallbackFindFirst },
+    } as never,
+  });
+  expect(fallbackDecision.allowed).toBe(true);
+  expect(fallbackFindFirst).toHaveBeenCalledOnce();
+});
+
+it("rejects contradictory token buckets where cached + cache-write exceeds input tokens", () => {
+  expect(() =>
+    priceHostedAiUsageForAllowance({
+      ...BASE_USAGE_RECORD,
+      cachedInputTokens: 90_000,
+      cacheWriteTokens: 30_000,
+      inputTokens: 100_000,
+      outputTokens: 500,
+      requestedModel: "gpt-6.2-sol",
+      servedModel: "gpt-6.2-sol",
+      rawUsageJson: {
+        cachedInputTokens: 90_000,
+        cacheWriteInputTokens: 30_000,
+        inputTokens: 100_000,
+        outputTokens: 500,
+      },
+      usageExtractionSourcePath: "rawResponse.completed.usage",
+    }),
+  ).toThrow(ContractValidationError);
+});
+
+it("keeps operator-funded malformed image generation out of member allowance", async () => {
+  const updateMany = vi.fn().mockResolvedValueOnce({ count: 1 });
+  const base = createAllowanceTx({
+    executeRaw: vi.fn<AllowanceExecuteRaw>(async () => 1),
+    hostedAiUsageUpdateMany: updateMany,
+    spentUsdMicros: 5_000n,
+  });
+  const tx = {
+    ...base,
+    hostedOperatorTask: {
+      findUnique: vi.fn().mockResolvedValue({
+        memberId: "member_123",
+        kind: "diagnostic",
+        status: "completed",
+        createdAt: new Date("2026-03-29T11:59:00Z"),
+        expiresAt: new Date("2026-03-29T12:09:00Z"),
+      }),
+    },
+  };
+  const [malformedImageRecord] = buildMalformedOpenAiImageUsageRecords();
+  expect(malformedImageRecord).toBeDefined();
+  const settled = await settleHostedAiUsageForAllowanceTx({
+    memberId: "member_123",
+    now: new Date("2026-03-29T12:01:00Z"),
+    record: {
+      ...malformedImageRecord!,
+      operatorTaskId: `opt_${"b".repeat(64)}`,
+    },
+    tx: tx as never,
+  });
+  expect(settled.platformAiUsageAllowedAfter).toBe(true);
+  expect(updateMany).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({
+        allowanceCostUsdMicros: 0n,
+        allowanceCounted: false,
+        allowancePricingSnapshotJson: expect.objectContaining({
+          fundingSource: "operator_task",
+        }),
+      }),
+    }),
+  );
+  expect(base.hostedAiUsagePeriod.update).not.toHaveBeenCalled();
 });

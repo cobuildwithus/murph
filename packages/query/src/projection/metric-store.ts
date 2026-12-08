@@ -17,16 +17,16 @@ import {
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import { parseGoalMetricTargets } from "../metrics/index.ts";
 import type {
+  PublicSourceWindowRequest,
   QueryMetricPointFilters,
   QueryMetricTargetRow,
 } from "../query-projection-types.ts";
 import {
-  assertQueryProjectionTables,
   expectEnumString,
   expectNullableString,
   expectNumber,
   expectString,
-  openQueryProjectionDatabase,
+  withSectionDatabase,
   parseJsonValue,
   type DatabaseSync,
   type QueryProjectionLocation,
@@ -172,46 +172,73 @@ export function insertMetricTargets(
 }
 
 export function listStoredMetricPoints(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filters: QueryMetricPointFilters,
 ): MetricPoint[] {
-  return listStoredMetricPointsBatch(location, [filters]);
+  return listStoredMetricPointsBatch(source, [filters]);
 }
 
 export function listStoredMetricPointsBatch(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filtersList: readonly QueryMetricPointFilters[],
 ): MetricPoint[] {
-  const database = openQueryProjectionDatabase(location, {
-    create: false,
-    readOnly: true,
-  });
-
-  try {
-    assertQueryProjectionTables(database, location);
-
-    const pointsById = new Map<string, MetricPoint>();
-    for (const filters of filtersList) {
-      for (const point of queryStoredMetricPoints(database, filters)) {
-        pointsById.set(point.id, point);
-      }
-    }
-    return [...pointsById.values()];
-  } finally {
-    database.close();
-  }
+  return withSectionDatabase(source, "metrics", (database) =>
+    queryStoredMetricPointsBatch(database, filtersList));
 }
 
-function queryStoredMetricPoints(
+export function queryStoredMetricPointsBatch(
+  database: DatabaseSync,
+  filtersList: readonly QueryMetricPointFilters[],
+): MetricPoint[] {
+  const pointsById = new Map<string, MetricPoint>();
+  for (const filters of filtersList) {
+    const keys = filters.metricKey ? [filters.metricKey] : [];
+    for (const row of selectStoredMetricPointRows(database, filters, keys)) {
+      const point = decodeStoredMetricPoint(row);
+      pointsById.set(point.id, point);
+    }
+  }
+  return [...pointsById.values()];
+}
+
+/** A bad historical row can force one metric back to a shorter window.
+ * Keep its decode failure with that key while reading the others to completion. */
+export function readStoredMetricPointsForWindow(
+  database: DatabaseSync,
+  request: PublicSourceWindowRequest,
+) {
+  const pointsByMetric = new Map<string, MetricPoint[]>();
+  const errors = new Map<string, unknown>();
+  const filters = { from: request.from, to: request.to, limit: null };
+  const rows = selectStoredMetricPointRows(database, filters, request.metricKeys);
+  for (const row of rows) {
+    try {
+      const point = decodeStoredMetricPoint(row);
+      if (request.includeStoredPoint && !request.includeStoredPoint(point)) continue;
+      const points = pointsByMetric.get(point.metricKey);
+      if (points) points.push(point);
+      else pointsByMetric.set(point.metricKey, [point]);
+    } catch (error) {
+      errors.set(expectString(row.metric_key, "query_metric_points.metric_key"), error);
+    }
+  }
+  return (key: string): MetricPoint[] => {
+    if (errors.has(key)) throw errors.get(key);
+    return pointsByMetric.get(key) ?? [];
+  };
+}
+
+function selectStoredMetricPointRows(
   database: DatabaseSync,
   filters: QueryMetricPointFilters,
-): MetricPoint[] {
+  metricKeys: readonly string[],
+) {
   const whereClauses: string[] = [];
   const parameters: Array<string | number> = [];
 
-  if (filters.metricKey) {
-    whereClauses.push("metric_key = ?");
-    parameters.push(filters.metricKey);
+  if (metricKeys.length > 0) {
+    whereClauses.push(`metric_key IN (${metricKeys.map(() => "?").join(", ")})`);
+    parameters.push(...metricKeys);
   }
   if (filters.biomarkerKey) {
     whereClauses.push("biomarker_key = ?");
@@ -232,7 +259,9 @@ function queryStoredMetricPoints(
     parameters.push(limit);
   }
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
-  const rows = database.prepare(`
+  // A multi-key window streams in the primary key order without sorting all rows.
+  const keyOrder = metricKeys.length ? "metric_key ASC, " : "";
+  return database.prepare(`
     SELECT
       id,
       metric_key,
@@ -259,13 +288,9 @@ function queryStoredMetricPoints(
     FROM query_metric_points
     JOIN query_metric_payloads USING (payload_id)
     ${whereSql}
-    ORDER BY effective_date DESC, observed_at DESC, id ASC
+    ORDER BY ${keyOrder}effective_date DESC, observed_at DESC, id ASC
     ${limitSql}
-  `).all(...parameters);
-
-  return rows
-    .map(decodeStoredMetricPoint)
-    .filter((point): point is MetricPoint => point !== null);
+  `).iterate(...parameters);
 }
 
 export function normalizeMetricPointFilters(filters: QueryMetricPointFilters): QueryMetricPointFilters {
@@ -297,10 +322,8 @@ export function metricPointFiltersForGoalTarget(
   return normalizeMetricPointFilters(filters);
 }
 
-export function listStoredMetricTargets(location: QueryProjectionLocation): QueryMetricTargetRow[] {
-  const database = openQueryProjectionDatabase(location, { create: false, readOnly: true });
-  try {
-    assertQueryProjectionTables(database, location);
+export function listStoredMetricTargets(source: QueryProjectionLocation | DatabaseSync): QueryMetricTargetRow[] {
+  return withSectionDatabase(source, "metrics", (database) => {
     const rows = database.prepare(`
       SELECT id, goal_id AS goalId, target_json AS targetJson
       FROM query_metric_targets
@@ -310,9 +333,7 @@ export function listStoredMetricTargets(location: QueryProjectionLocation): Quer
       const target = parseJsonValue<GoalMetricTarget | null>(row.targetJson, null);
       return target ? [{ goalId: row.goalId, id: row.id, target }] : [];
     });
-  } finally {
-    database.close();
-  }
+  });
 }
 
 export function extractMetricTargetsFromCanonicalEntities(
@@ -381,7 +402,7 @@ function compactStoredMetricPointProvenance(point: MetricPoint): StoredMetricPoi
   return compact;
 }
 
-function decodeStoredMetricPoint(row: SqliteRow): MetricPoint | null {
+function decodeStoredMetricPoint(row: SqliteRow): MetricPoint {
   const sourceKind = expectString(row.source_kind, "query_metric_points.source_kind");
   const payload = readStoredMetricPointPayload(
     expectString(row.metric_point_json, "query_metric_points.metric_point_json"),

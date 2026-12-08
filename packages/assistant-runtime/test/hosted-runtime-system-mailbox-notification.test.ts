@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import * as mailboxState from "../src/hosted-runtime/system-mailbox-state.ts";
-import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -93,6 +98,19 @@ import {
 } from "./hosted-runtime-test-helpers.ts";
 
 const FIXED_NOW = "2026-04-27T00:00:00.000Z";
+
+const DIRECT_LINQ_NOTIFICATION_ROUTE = {
+  actorId: "+15550001111",
+  channel: "linq",
+  delivery: {
+    kind: "thread",
+    target: "linq_thread_123",
+  },
+  identityId: "hbidx:phone:v1:test",
+  threadId: "linq_thread_123",
+  threadIsDirect: true,
+} as const;
+
 
 it.each([
   "pending", "recording", "unmarked", "sending", "unimported-owner", "duplicate-owner",
@@ -260,14 +278,7 @@ type HostedSystemMailboxRuntimeForTest =
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.executeHostedMailboxEvent.mockResolvedValue({
-    bootstrapResult: null,
-    conversationMetrics: null,
-    mailboxLane: "assistant-notification",
-    nextWakeAt: null,
-    postCheckpointRecord: null,
-    redactedLogEntries: [],
-  });
+  mocks.executeHostedMailboxEvent.mockResolvedValue(createAssistantNotificationMailboxMetrics());
 });
 
 describe("game recap generation retirement", () => {
@@ -283,6 +294,77 @@ describe("game recap generation retirement", () => {
   });
   const response = (error?: string) => ({ action: "read_game" as const,
     result: error ? { status: "unavailable" as const, error } : { status: "ok" as const, state: { games: [] } } });
+
+  it.each([false, true])("reads old lore checkpoints as a no-op before completing or resuming: resume=%s", async resume => {
+    const workspace = await createHostedRuntimeWorkspace("recap-checkpoint-");
+    const request = vi.fn<NonNullable<HostedRuntimePlatform["groupToolPort"]>["request"]>().mockResolvedValue(response());
+    const runtime = createRuntime({ groupToolPort: { request } });
+    const generationIds = ["game-recap:synthetic_prior"];
+    mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
+      ...createAssistantNotificationMailboxMetrics(),
+      deliveryIntentIds: [],
+      postCheckpointRecord: { kind: "game.recap-lore-checkpointed", gameId: "synthetic_game", eventId, generationIds, resume },
+    });
+    try {
+      await enqueueHostedSystemMailboxItem({ item: createResolvedNotificationItem({ dedupeKey: eventId }), wake: wake(), vaultRoot: workspace.vaultRoot });
+      const prepared = await prepareHostedSystemMailboxItemForCheckpoint({ executionContext: null, now: () => FIXED_NOW,
+        runtime, runtimeEnv: {}, vaultRoot: workspace.vaultRoot });
+      assert.equal(prepared?.status, "processed");
+      expect(request).toHaveBeenCalledTimes(1);
+      const persisted = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending[0];
+      assert.ok(persisted);
+      expect(await recordHostedSystemMailboxItemAfterCheckpoint({ item: persisted, runtime, vaultRoot: workspace.vaultRoot })).toMatchObject({ failed: 0, recorded: 1 });
+      expect(request).toHaveBeenCalledTimes(1);
+      const remaining = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+      expect(remaining).toEqual(resume ? [expect.objectContaining({ itemId: persisted.itemId, status: "pending", postCheckpointRecord: null })] : []);
+      expect(mocks.executeHostedMailboxEvent).toHaveBeenCalledTimes(1);
+    } finally { await workspace.cleanup(); }
+  });
+
+  it.each([false, true])("carries a recap wake through saved pending state whole: video=%s", async video => {
+    const workspace = await createHostedRuntimeWorkspace("recap-video-wake-");
+    const responsePolicy = { kind: "require_game_recap" as const, gameId: "synthetic_game", eventId, pairFingerprint: "synthetic-pair", show: true as const, ...(video ? { video: true as const } : {}) };
+    // The real builder, the real enqueue (which parses before it writes) and the real reload.
+    const queued = buildHostedExecutionAssistantNotificationRequestedWake({ eventId, memberId: "member_123", occurredAt: FIXED_NOW,
+      notification: { instructions: "Write the synthetic recap.", responsePolicy,
+        route: { channel: "linq", delivery: { kind: "thread", target: "synthetic-chat" }, actorId: null, identityId: null, threadId: null, threadIsDirect: false } } });
+    try {
+      await enqueueHostedSystemMailboxItem({ item: createResolvedNotificationItem({ dedupeKey: eventId }), wake: queued, vaultRoot: workspace.vaultRoot });
+      const [saved] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+      assert.ok(saved);
+      if (saved.wake.kind !== "assistant.notification.requested") throw new Error("Expected the recap wake");
+      expect(saved.wake.notification.responsePolicy).toEqual(responsePolicy);
+      expect("video" in (saved.wake.notification.responsePolicy ?? {})).toBe(video);
+    } finally { await workspace.cleanup(); }
+  });
+
+  it("durably re-wakes the same recap at the capacity backoff without consuming it", async () => {
+    const workspace = await createHostedRuntimeWorkspace("recap-capacity-");
+    const notification = wake();
+    if (notification.notification.responsePolicy?.kind !== "require_game_recap") throw new Error("Expected recap");
+    notification.notification.responsePolicy.show = true;
+    const runtime = createRuntime({ groupToolPort: { request: async () => response() } });
+    mocks.executeHostedMailboxEvent.mockRejectedValue(new VaultCliError("ASSISTANT_CODEX_FAILED", "Synthetic capacity refusal", { codexErrorInfo: "flexUnavailable" }));
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(FIXED_NOW));
+    try {
+      await enqueueHostedSystemMailboxItem({ item: createResolvedNotificationItem({ dedupeKey: eventId }), wake: notification, vaultRoot: workspace.vaultRoot });
+      const result = await prepareHostedSystemMailboxItemForCheckpoint({ executionContext: null, now: () => FIXED_NOW,
+        runtime, runtimeEnv: {}, vaultRoot: workspace.vaultRoot });
+      const retryAt = "2026-04-27T00:05:00.000Z";
+      expect(result).toMatchObject({ status: "retryable_failed", nextWakeAt: retryAt });
+      const [retained] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+      expect(retained).toMatchObject({ wake: notification, status: "pending", attemptCount: 1, nextAttemptAt: retryAt });
+      expect(await prepareHostedSystemMailboxItemForCheckpoint({ executionContext: null, now: () => "2026-04-27T00:04:59.999Z",
+        runtime, runtimeEnv: {}, vaultRoot: workspace.vaultRoot })).toBeNull();
+      vi.mocked(Date.now).mockReturnValue(Date.parse(retryAt));
+      await prepareHostedSystemMailboxItemForCheckpoint({ executionContext: null, now: () => retryAt,
+        runtime, runtimeEnv: {}, vaultRoot: workspace.vaultRoot });
+      expect((await readHostedSystemMailboxState(workspace.vaultRoot)).pending).toEqual([
+        expect.objectContaining({ itemId: retained.itemId, wake: notification, attemptCount: 2, nextAttemptAt: "2026-04-27T00:10:00.000Z" }),
+      ]);
+      expect(mocks.executeHostedMailboxEvent).toHaveBeenCalledTimes(2);
+    } finally { vi.restoreAllMocks(); await workspace.cleanup(); }
+  });
 
   it.each(["retired", "unavailable", "ok", "missing", "other", "mismatch"] as const)("prepares %s recap work before model execution", async scenario => {
     const request = vi.fn<NonNullable<HostedRuntimePlatform["groupToolPort"]>["request"]>().mockResolvedValue(
@@ -454,17 +536,7 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Send the prepared account update.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
@@ -526,6 +598,119 @@ describe("hosted system mailbox notification execution context", () => {
         "assistantNotificationValidationFailureReason",
       );
       expect(JSON.stringify(state)).not.toContain(privateResponseMarker);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it.each([
+    { label: "fresh", occurredAt: FIXED_NOW, expected: [...Array<number>(10).fill(1), 15, 15] },
+    // A late import is old before it fails; it still gets ten fast retries.
+    { label: "late-imported", occurredAt: "2026-04-26T23:00:00.000Z", expected: [...Array<number>(9).fill(1), 15, 15, 15] },
+  ])("slows a persistently failing $label notification only after ten attempts and ten minutes", async ({ occurredAt, expected }) => {
+    const workspace = await createHostedRuntimeWorkspace(
+      "murph-hosted-system-mailbox-retry-backoff-",
+    );
+    const wake = buildHostedExecutionAssistantNotificationRequestedWake({
+      eventId: "assistant.notification.requested:retry-backoff",
+      memberId: "member_123",
+      notification: {
+        instructions: "Send the prepared group update.",
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
+      },
+      occurredAt,
+    });
+    mocks.executeHostedMailboxEvent.mockRejectedValue(
+      new Error("Hosted group tool failed with HTTP 500."),
+    );
+
+    try {
+      await enqueueHostedSystemMailboxItem({
+        item: createResolvedNotificationItem({
+          dedupeKey: wake.eventId,
+          id: "mailbox_notification_retry_backoff",
+          occurredAt,
+        }),
+        vaultRoot: workspace.vaultRoot,
+        wake,
+      });
+      const runtime = createRuntime({});
+      let attemptAt = FIXED_NOW;
+      const delaysMinutes: number[] = [];
+      for (let attempt = 1; attempt <= expected.length; attempt += 1) {
+        const startedAt = attemptAt;
+        const preparation = await prepareHostedSystemMailboxItemForCheckpoint({
+          executionContext: null,
+          now: () => startedAt,
+          runtime,
+          runtimeEnv: {},
+          vaultRoot: workspace.vaultRoot,
+        });
+        expect(preparation).toMatchObject({
+          attemptCount: attempt,
+          errorCode: "HOSTED_SYSTEM_MAILBOX_AMBIGUOUS",
+          status: "retryable_failed",
+        });
+        const [pending] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+        expect(pending).toMatchObject({ attemptCount: attempt, status: "pending" });
+        delaysMinutes.push((Date.parse(pending!.nextAttemptAt!) - Date.parse(startedAt)) / 60_000);
+        // The item stays asleep until its own retry time.
+        await expect(prepareHostedSystemMailboxItemForCheckpoint({
+          executionContext: null,
+          now: () => new Date(Date.parse(pending!.nextAttemptAt!) - 1).toISOString(),
+          runtime,
+          runtimeEnv: {},
+          vaultRoot: workspace.vaultRoot,
+        })).resolves.toBeNull();
+        attemptAt = pending!.nextAttemptAt!;
+      }
+      expect(delaysMinutes).toEqual(expected);
+      expect(mocks.executeHostedMailboxEvent).toHaveBeenCalledTimes(expected.length);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it("delivers a ten-minute notification that recovers at minute eight", async () => {
+    const workspace = await createHostedRuntimeWorkspace(
+      "murph-hosted-system-mailbox-retry-window-",
+    );
+    const wake = buildHostedExecutionAssistantNotificationRequestedWake({
+      eventId: "assistant.notification.requested:retry-window",
+      memberId: "member_123",
+      notification: {
+        instructions: "Send the operator message.",
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
+      },
+      occurredAt: FIXED_NOW,
+    });
+    const outage = new Error("Temporary provider failure.");
+    for (let failure = 0; failure < 8; failure += 1) {
+      mocks.executeHostedMailboxEvent.mockRejectedValueOnce(outage);
+    }
+
+    try {
+      await enqueueHostedSystemMailboxItem({
+        item: createResolvedNotificationItem({
+          dedupeKey: wake.eventId,
+          id: "mailbox_notification_retry_window",
+        }),
+        vaultRoot: workspace.vaultRoot,
+        wake,
+      });
+      const runtime = createRuntime({});
+      // Failures at minutes 0 through 7; service is back for minute 8.
+      for (let minute = 0; minute <= 8; minute += 1) {
+        const preparation = await prepareHostedSystemMailboxItemForCheckpoint({
+          executionContext: null,
+          now: () => new Date(Date.parse(FIXED_NOW) + minute * 60_000).toISOString(),
+          runtime,
+          runtimeEnv: {},
+          vaultRoot: workspace.vaultRoot,
+        });
+        expect(preparation?.status).toBe(minute < 8 ? "retryable_failed" : "processed");
+      }
+      expect((await readHostedSystemMailboxState(workspace.vaultRoot)).pending).toEqual([]);
     } finally {
       await workspace.cleanup();
     }
@@ -671,17 +856,7 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Send the prepared account update.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
@@ -1339,7 +1514,17 @@ describe("hosted system mailbox notification execution context", () => {
     }
   });
 
-  it("persists the context handoff two-attempt fuse across mailbox state reload", async () => {
+  it.each([
+    ["retryable provider error", Object.assign(new Error("Temporary provider failure."), {
+      code: "ASSISTANT_PROVIDER_UNAVAILABLE",
+      retryable: true,
+    })],
+    ["network TypeError", new TypeError("fetch failed")],
+    ["bug TypeError", new TypeError("Cannot read properties of undefined (reading 'result')")],
+    ["explicitly retryable TypeError", Object.assign(new TypeError("fetch failed"), {
+      retryable: true,
+    })],
+  ])("persists the context handoff two-attempt fuse across mailbox state reload for %s", async (_case, transientError) => {
     const workspace = await createHostedRuntimeWorkspace(
       "murph-hosted-system-mailbox-context-handoff-fuse-",
     );
@@ -1348,10 +1533,6 @@ describe("hosted system mailbox notification execution context", () => {
       Date.parse(firstAttemptAt) + 60_000,
     ).toISOString();
     const wake = createGroupContextHandoffWake("d", firstAttemptAt);
-    const transientError = Object.assign(new Error("Temporary provider failure."), {
-      code: "ASSISTANT_PROVIDER_UNAVAILABLE",
-      retryable: true,
-    });
     mocks.executeHostedMailboxEvent
       .mockRejectedValueOnce(transientError)
       .mockRejectedValueOnce(transientError);
@@ -1417,17 +1598,22 @@ describe("hosted system mailbox notification execution context", () => {
     }
   });
 
-  it("terminally removes a context handoff after a non-retryable first failure", async () => {
+  it.each([
+    ["context retryability", new VaultCliError(
+      "invalid_payload",
+      "Synthetic permanent output failure.",
+      { retryable: false },
+    )],
+    ["top-level retryability", Object.assign(new TypeError("Synthetic permanent validation failure."), {
+      retryable: false,
+    })],
+  ])("terminally removes a context handoff after a non-retryable first failure with %s", async (_case, error) => {
     const workspace = await createHostedRuntimeWorkspace(
       "murph-hosted-system-mailbox-context-handoff-terminal-",
     );
     const attemptedAt = new Date().toISOString();
     const wake = createGroupContextHandoffWake("e", attemptedAt);
-    mocks.executeHostedMailboxEvent.mockRejectedValueOnce(new VaultCliError(
-      "invalid_payload",
-      "Synthetic permanent output failure.",
-      { retryable: false },
-    ));
+    mocks.executeHostedMailboxEvent.mockRejectedValueOnce(error);
 
     try {
       await enqueueHostedSystemMailboxItem({
@@ -1455,6 +1641,115 @@ describe("hosted system mailbox notification execution context", () => {
       expect(mocks.executeHostedMailboxEvent).toHaveBeenCalledTimes(1);
       await expect(readHostedSystemMailboxState(workspace.vaultRoot)).resolves
         .toEqual({ pending: [] });
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it.each([
+    "direct route",
+    "mismatched authority",
+    "invalid occurrence time",
+    "operator-task authority",
+    "game-bootstrap authority",
+  ])("terminally removes a context handoff with %s on its first attempt", async (failure) => {
+    const workspace = await createHostedRuntimeWorkspace(
+      "murph-hosted-system-mailbox-context-handoff-invalid-",
+    );
+    const attemptedAt = new Date().toISOString();
+    const wake = createGroupContextHandoffWake("a", attemptedAt);
+    if (failure === "direct route") {
+      wake.notification.route.threadIsDirect = true;
+    } else if (failure === "mismatched authority") {
+      wake.notification.externalThreadRouteAuthority!.threadId = "thread_other";
+    } else if (failure === "invalid occurrence time") {
+      wake.occurredAt = "invalid-time";
+    } else if (failure === "operator-task authority") {
+      wake.notification.operatorTask = {
+        taskId: "opt_synthetic",
+        expiresAt: new Date(Date.parse(attemptedAt) + 60_000).toISOString(),
+      };
+    } else {
+      wake.notification.gameChatBootstrap = {
+        eventId: wake.eventId,
+        gameId: "game_synthetic",
+      };
+    }
+
+    try {
+      await expect(prepareHostedAssistantNotificationSystemMailboxWake({
+        assertExternalThreadRouteAuthority: undefined,
+        executionContext: { hosted: null },
+        mailboxDedupeKey: wake.eventId,
+        signal: null,
+        wake,
+      })).rejects.toMatchObject({
+        name: "ContractValidationError",
+        retryable: false,
+        message: failure === "invalid occurrence time"
+          ? "Hosted group context handoff occurrence time is invalid."
+          : "Hosted group context handoff notification proof is invalid.",
+      });
+      await enqueueHostedSystemMailboxItem({
+        item: createResolvedNotificationItem({
+          dedupeKey: wake.eventId,
+          id: "mailbox_context_handoff_invalid",
+        }),
+        vaultRoot: workspace.vaultRoot,
+        wake,
+      });
+      await expect(prepareHostedSystemMailboxItemForCheckpoint({
+        executionContext: null,
+        now: () => attemptedAt,
+        runtime: createRuntime({}),
+        runtimeEnv: {},
+        vaultRoot: workspace.vaultRoot,
+      })).resolves.toMatchObject({
+        item: { attemptCount: 1, itemId: "mailbox_context_handoff_invalid" },
+        status: "processed",
+      });
+      expect(mocks.executeHostedMailboxEvent).not.toHaveBeenCalled();
+      await expect(readHostedSystemMailboxState(workspace.vaultRoot)).resolves
+        .toEqual({ pending: [] });
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it("keeps ordinary notifications pending beyond the handoff limit even for an explicitly non-retryable TypeError", async () => {
+    const workspace = await createHostedRuntimeWorkspace(
+      "murph-hosted-system-mailbox-ordinary-type-error-",
+    );
+    const wake = buildHostedExecutionAssistantNotificationRequestedWake({
+      eventId: "assistant.notification.requested:ordinary-type-error",
+      memberId: "member_synthetic",
+      notification: {
+        instructions: "Send the synthetic update.",
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
+      },
+      occurredAt: FIXED_NOW,
+    });
+    mocks.executeHostedMailboxEvent.mockRejectedValue(Object.assign(
+      new TypeError("Synthetic validation failure."), { retryable: false },
+    ));
+    try {
+      await enqueueHostedSystemMailboxItem({
+        item: createResolvedNotificationItem({ dedupeKey: wake.eventId }),
+        vaultRoot: workspace.vaultRoot,
+        wake,
+      });
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        await expect(prepareHostedSystemMailboxItemForCheckpoint({
+          executionContext: null,
+          now: () => new Date(Date.parse(FIXED_NOW) + (attempt - 1) * 60_000).toISOString(),
+          runtime: createRuntime({}),
+          runtimeEnv: {},
+          vaultRoot: workspace.vaultRoot,
+        })).resolves.toMatchObject({ attemptCount: attempt, status: "retryable_failed" });
+        await expect(readHostedSystemMailboxState(workspace.vaultRoot)).resolves
+          .toMatchObject({ pending: [{ attemptCount: attempt, status: "pending" }] });
+      }
+      expect(mocks.executeHostedMailboxEvent).toHaveBeenCalledTimes(3);
     } finally {
       await workspace.cleanup();
     }
@@ -1760,17 +2055,7 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Send the prepared account update.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
@@ -1844,25 +2129,13 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Process the dirty ack.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "device-sync",
-      nextWakeAt: null,
       postCheckpointRecord: {
         completedImports: [{
           dirtyPayloadId: "dsp_payload_1",
@@ -1876,7 +2149,6 @@ describe("hosted system mailbox notification execution context", () => {
         processedDirtyPayloadIds: ["dsp_payload_1"],
         processedRevision: "12",
       },
-      redactedLogEntries: [],
     });
 
     try {
@@ -1890,24 +2162,8 @@ describe("hosted system mailbox notification execution context", () => {
 
       const runtime = createRuntime({
         deviceSyncPort: {
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called");
-          },
+          ...createDeviceSyncPortStub(),
           ackDirtyStateProcessed,
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called");
-          },
-          async fetchDirtyStates() {
-            return {
-              hasMore: false,
-              items: [],
-              nextWakeAt: null,
-              userId: "member_123",
-            };
-          },
-          async fetchSnapshot() {
-            throw new Error("fetchSnapshot should not be called");
-          },
         },
       });
       const prepared = await prepareHostedSystemMailboxItemForCheckpoint({
@@ -1952,6 +2208,7 @@ describe("hosted system mailbox notification execution context", () => {
     const localRetryAt = "2026-04-05T00:05:00.000Z";
     const runtime = createRuntime({
       deviceSyncPort: {
+        ...createDeviceSyncPortStub(),
         async ackDirtyStateProcessed() {
           return {
             connectionId: "dsc_dirty_newer_revision",
@@ -1962,23 +2219,6 @@ describe("hosted system mailbox notification execution context", () => {
             stillDirty: true,
             userId: "member_123",
           };
-        },
-        async applyUpdates() {
-          throw new Error("applyUpdates should not be called");
-        },
-        async createConnectLink() {
-          throw new Error("createConnectLink should not be called");
-        },
-        async fetchDirtyStates() {
-          return {
-            hasMore: false,
-            items: [],
-            nextWakeAt: null,
-            userId: "member_123",
-          };
-        },
-        async fetchSnapshot() {
-          throw new Error("fetchSnapshot should not be called");
         },
       },
     });
@@ -2009,17 +2249,7 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Reconcile the prepared clinical outcome.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
@@ -2040,15 +2270,12 @@ describe("hosted system mailbox notification execution context", () => {
       status: "completed" as const,
     };
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "clinical-records",
-      nextWakeAt: null,
       postCheckpointRecord: {
         kind: "clinical-records.outcome-recorded",
         request,
       },
-      redactedLogEntries: [],
     });
 
     try {
@@ -2061,6 +2288,7 @@ describe("hosted system mailbox notification execution context", () => {
       });
       const runtime = createRuntime({
         clinicalRecordsPort: {
+          searchDirectory: vi.fn(),
           async fetchPage() {
             throw new Error("fetchPage should not be called");
           },
@@ -2132,6 +2360,40 @@ describe("hosted system mailbox notification execution context", () => {
     }
   });
 
+  it.each([
+    { status: 403, more: true }, { status: 400, more: false }, { status: 503, more: true }, { status: 503, more: false },
+  ])("keeps enrichment independent of proof rejection ($status, more=$more)", async ({ status, more }) => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-proof-");
+    const changeRun = { runId: "synthetic-run", generation: 2 };
+    const item: HostedSystemMailboxPendingItem = {
+      attemptCount: 1, itemId: "synthetic-enrichment", lastAttemptAt: FIXED_NOW, lastErrorCode: null,
+      lastErrorMessage: null, mailboxDedupeKey: "synthetic-enrichment", mailboxLaneSeq: null,
+      nextAttemptAt: null, occurredAt: FIXED_NOW, requestId: null, routeAction: "apply-clinical-enrichment", status: "recording",
+      wake: { kind: "clinical-records.enrichment-requested", jobId: "a".repeat(64), eventId: "synthetic-enrichment",
+        userId: "synthetic-member", occurredAt: FIXED_NOW, changeRun },
+      postCheckpointRecord: { kind: "clinical-records.outcome-recorded", request: { kind: "change-receipt", ...changeRun },
+        ...(more ? { resumeEnrichmentAt: FIXED_NOW } : {}) },
+    };
+    const recordOutcome = vi.fn().mockRejectedValue(Object.assign(new Error("Synthetic refusal"), { status }));
+    const runtime = createRuntime({ clinicalRecordsPort: { recordOutcome, fetchPage: vi.fn(), readRun: vi.fn(), searchDirectory: vi.fn() } });
+    try {
+      await updateHostedSystemMailboxState(workspace.vaultRoot, () => ({ pending: [item] }));
+      const [stored] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+      if (!stored) throw new Error("Expected the stored enrichment checkpoint.");
+      const result = await recordHostedSystemMailboxItemAfterCheckpoint({ item: stored, runtime, vaultRoot: workspace.vaultRoot });
+      const { pending } = await readHostedSystemMailboxState(workspace.vaultRoot);
+      expect(result).toMatchObject({ failed: !more && status >= 500 ? 1 : 0, recorded: 0 });
+      if (more) {
+        expect(pending).toMatchObject([{ status: "pending", nextAttemptAt: FIXED_NOW, postCheckpointRecord: null }]);
+        expect(pending[0]?.wake).toHaveProperty("jobId", "a".repeat(64));
+        if (status < 500) expect(pending[0]?.wake).not.toHaveProperty("changeRun");
+        else expect(pending[0]?.wake).toHaveProperty("changeRun", changeRun);
+      } else if (status < 500) expect(pending).toEqual([]);
+      else expect(pending).toMatchObject([{ status: "recording", postCheckpointRecord: item.postCheckpointRecord }]);
+      expect(recordOutcome).toHaveBeenCalledOnce();
+    } finally { await workspace.cleanup(); }
+  });
+
   it("aborts a stalled clinical outcome record and preserves it for retry", async () => {
     const workspace = await createHostedRuntimeWorkspace("murph-hosted-system-mailbox-");
     const controller = new AbortController();
@@ -2189,6 +2451,7 @@ describe("hosted system mailbox notification execution context", () => {
     };
     const runtime = createRuntime({
       clinicalRecordsPort: {
+        searchDirectory: vi.fn(),
         async fetchPage() {
           throw new Error("fetchPage should not be called");
         },
@@ -2260,25 +2523,13 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Process the dirty ack batch.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "device-sync",
-      nextWakeAt: null,
       postCheckpointRecord: {
         kind: "device-sync.dirty-processed-batch",
         nextWakeAt: "2026-04-05T00:07:00.000Z",
@@ -2297,7 +2548,6 @@ describe("hosted system mailbox notification execution context", () => {
           },
         ],
       },
-      redactedLogEntries: [],
     });
 
     try {
@@ -2311,24 +2561,8 @@ describe("hosted system mailbox notification execution context", () => {
 
       const runtime = createRuntime({
         deviceSyncPort: {
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called");
-          },
+          ...createDeviceSyncPortStub(),
           ackDirtyStateProcessed,
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called");
-          },
-          async fetchDirtyStates() {
-            return {
-              hasMore: false,
-              items: [],
-              nextWakeAt: null,
-              userId: "member_123",
-            };
-          },
-          async fetchSnapshot() {
-            throw new Error("fetchSnapshot should not be called");
-          },
         },
       });
       const prepared = await prepareHostedSystemMailboxItemForCheckpoint({
@@ -2400,25 +2634,13 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Process the still-dirty ack batch.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "device-sync",
-      nextWakeAt: null,
       postCheckpointRecord: {
         kind: "device-sync.dirty-processed-batch",
         records: [
@@ -2434,7 +2656,6 @@ describe("hosted system mailbox notification execution context", () => {
           },
         ],
       },
-      redactedLogEntries: [],
     });
 
     try {
@@ -2448,24 +2669,8 @@ describe("hosted system mailbox notification execution context", () => {
 
       const runtime = createRuntime({
         deviceSyncPort: {
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called");
-          },
+          ...createDeviceSyncPortStub(),
           ackDirtyStateProcessed,
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called");
-          },
-          async fetchDirtyStates() {
-            return {
-              hasMore: false,
-              items: [],
-              nextWakeAt: null,
-              userId: "member_123",
-            };
-          },
-          async fetchSnapshot() {
-            throw new Error("fetchSnapshot should not be called");
-          },
         },
       });
       const prepared = await prepareHostedSystemMailboxItemForCheckpoint({
@@ -2532,25 +2737,13 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Process the dirty ack batch retry.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: FIXED_NOW,
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "device-sync",
-      nextWakeAt: null,
       postCheckpointRecord: {
         kind: "device-sync.dirty-processed-batch",
         records: [
@@ -2566,7 +2759,6 @@ describe("hosted system mailbox notification execution context", () => {
           },
         ],
       },
-      redactedLogEntries: [],
     });
 
     try {
@@ -2580,24 +2772,8 @@ describe("hosted system mailbox notification execution context", () => {
 
       const runtime = createRuntime({
         deviceSyncPort: {
-          async applyUpdates() {
-            throw new Error("applyUpdates should not be called");
-          },
+          ...createDeviceSyncPortStub(),
           ackDirtyStateProcessed,
-          async createConnectLink() {
-            throw new Error("createConnectLink should not be called");
-          },
-          async fetchDirtyStates() {
-            return {
-              hasMore: false,
-              items: [],
-              nextWakeAt: null,
-              userId: "member_123",
-            };
-          },
-          async fetchSnapshot() {
-            throw new Error("fetchSnapshot should not be called");
-          },
         },
       });
       const prepared = await prepareHostedSystemMailboxItemForCheckpoint({
@@ -2716,12 +2892,9 @@ describe("hosted system mailbox notification execution context", () => {
       },
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "runtime-control",
-      nextWakeAt: null,
       postCheckpointRecord: { kind: "vault-share.projection" },
-      redactedLogEntries: [],
     });
 
     try {
@@ -2830,20 +3003,13 @@ describe("hosted system mailbox notification execution context", () => {
     });
     mocks.executeHostedMailboxEvent
       .mockResolvedValueOnce({
-        bootstrapResult: null,
-        conversationMetrics: null,
+        ...createAssistantNotificationMailboxMetrics(),
         mailboxLane: "runtime-control",
-        nextWakeAt: null,
         postCheckpointRecord: { kind: "vault-share.projection" },
-        redactedLogEntries: [],
       })
       .mockResolvedValueOnce({
-        bootstrapResult: null,
-        conversationMetrics: null,
+        ...createAssistantNotificationMailboxMetrics(),
         mailboxLane: "runtime-control",
-        nextWakeAt: null,
-        postCheckpointRecord: null,
-        redactedLogEntries: [],
       });
 
     try {
@@ -2942,12 +3108,9 @@ describe("hosted system mailbox notification execution context", () => {
       },
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "runtime-control",
-      nextWakeAt: null,
       postCheckpointRecord: { kind: "vault-share.projection" },
-      redactedLogEntries: [],
     });
     try {
       await enqueueHostedSystemMailboxItem({
@@ -3039,12 +3202,9 @@ describe("hosted system mailbox notification execution context", () => {
       },
     });
     mocks.executeHostedMailboxEvent.mockResolvedValueOnce({
-      bootstrapResult: null,
-      conversationMetrics: null,
+      ...createAssistantNotificationMailboxMetrics(),
       mailboxLane: "runtime-control",
-      nextWakeAt: null,
       postCheckpointRecord: { kind: "vault-share.projection" },
-      redactedLogEntries: [],
     });
 
     try {
@@ -5529,17 +5689,7 @@ describe("hosted system mailbox notification execution context", () => {
       memberId: "member_123",
       notification: {
         instructions: "Send the prepared account update.",
-        route: {
-          actorId: "+15550001111",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "linq_thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "linq_thread_123",
-          threadIsDirect: true,
-        },
+        route: DIRECT_LINQ_NOTIFICATION_ROUTE,
       },
       occurredAt: "2026-04-27T00:00:01.000Z",
     });
@@ -5944,12 +6094,8 @@ describe("hosted system mailbox notification execution context", () => {
       mocks.executeHostedMailboxEvent.mockImplementationOnce(async (input) => {
         expect(input.preferenceCausalSeq).toBe("12");
         return {
-          bootstrapResult: null,
-          conversationMetrics: null,
+          ...createAssistantNotificationMailboxMetrics(),
           mailboxLane: "member-preferences-updated",
-          nextWakeAt: null,
-          postCheckpointRecord: null,
-          redactedLogEntries: [],
         };
       });
 
@@ -6030,12 +6176,8 @@ describe("hosted system mailbox notification execution context", () => {
           input.preferenceAppliedAt,
         );
         return {
-          bootstrapResult: null,
-          conversationMetrics: null,
+          ...createAssistantNotificationMailboxMetrics(),
           mailboxLane: "member-preferences-updated",
-          nextWakeAt: null,
-          postCheckpointRecord: null,
-          redactedLogEntries: [],
         };
       });
 
@@ -6175,8 +6317,7 @@ describe("hosted system mailbox notification execution context", () => {
       // Web's skipped empty reservation yields unavailable. The real engine's
       // recovery maps it to skip; the notification owner returns these no-send
       // metrics (covered separately at both boundaries), not a retryable error.
-      mocks.executeHostedMailboxEvent.mockResolvedValue({ bootstrapResult: null, conversationMetrics: null,
-        mailboxLane: "assistant-notification", nextWakeAt: null, postCheckpointRecord: null, redactedLogEntries: [] });
+      mocks.executeHostedMailboxEvent.mockResolvedValue(createAssistantNotificationMailboxMetrics());
       const retryAt = "2026-04-27T00:01:00.000Z";
       expect(await prepare(retryAt)).toMatchObject({ status: "processed", itemId: "bootstrap-old" });
       expect(await prepare(retryAt)).toMatchObject({ status: "processed", itemId: "bootstrap-next" });
@@ -6402,12 +6543,8 @@ describe("hosted system mailbox notification execution context", () => {
           input.preferenceAppliedAt,
         );
         return {
-          bootstrapResult: null,
-          conversationMetrics: null,
+          ...createAssistantNotificationMailboxMetrics(),
           mailboxLane: "member-preferences-updated",
-          nextWakeAt: null,
-          postCheckpointRecord: null,
-          redactedLogEntries: [],
         };
       });
 
@@ -6482,12 +6619,8 @@ describe("hosted system mailbox notification execution context", () => {
           input.preferenceAppliedAt,
         );
         return {
-          bootstrapResult: null,
-          conversationMetrics: null,
+          ...createAssistantNotificationMailboxMetrics(),
           mailboxLane: "member-preferences-updated",
-          nextWakeAt: null,
-          postCheckpointRecord: null,
-          redactedLogEntries: [],
         };
       });
 

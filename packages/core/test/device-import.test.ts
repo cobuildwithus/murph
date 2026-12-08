@@ -17,6 +17,7 @@ import { isDeletedEventLifecycle } from "@murphai/contracts";
 import {
   compactIntegrationIngestReceipt,
   dedupeDeviceEventsByExternalRef,
+  importEventBatch,
   deleteEvent,
   deterministicContractId,
   findEventByExternalRef,
@@ -34,7 +35,7 @@ import {
   stableStringifyWearableRawPayload,
 } from "../src/index.ts";
 import {
-  selectNovelIntegrationIngestEvidence,
+  inspectIntegrationIngestHistory,
 } from "../src/integration-ingests.ts";
 import { prepareInlineRawArtifact, prepareRawArtifact } from "../src/raw.ts";
 
@@ -51,6 +52,18 @@ async function snapshotVaultFiles(vaultRoot: string): Promise<Map<string, Buffer
     }
   }
   return snapshot;
+}
+
+async function assertAmbiguousReplayPreservesVault(
+  input: Parameters<typeof importDeviceBatch>[0],
+): Promise<void> {
+  const beforeReplay = await snapshotVaultFiles(input.vaultRoot);
+  await assert.rejects(
+    importDeviceBatch(input),
+    (error) => error instanceof VaultError
+      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
+  );
+  assert.deepEqual(await snapshotVaultFiles(input.vaultRoot), beforeReplay);
 }
 
 interface DeviceImportManifest {
@@ -614,7 +627,7 @@ test("importDeviceBatch writes inline raw integration payloads and compact recor
     },
   ]);
   assert.equal(result.auditPath, null);
-  assert.deepEqual(ingest.publication, { skippedDuplicateCount: 0, supersededCount: 0, retractedCount: 0 });
+  assert.equal(ingest.publication, undefined);
   for (const relativePath of await walkVaultFiles(vaultRoot, "audit", { extension: ".jsonl" })) {
     const audits = await readJsonlRecords({ vaultRoot, relativePath }) as AuditRecord[];
     assert.ok(audits.every((record) => record.action !== "device_import"));
@@ -2000,7 +2013,7 @@ test("importDeviceBatch dedupes overlapping re-imports by externalRef across uns
   assert.ok(first.eventShardPaths.length > 0);
   assert.deepEqual(second.eventShardPaths, first.eventShardPaths);
   assert.deepEqual(third.eventShardPaths, first.eventShardPaths);
-  assert.equal((await readRequiredIntegrationIngest(vaultRoot, second.ingestId)).publication?.skippedDuplicateCount, 1);
+  assert.equal((await readRequiredIntegrationIngest(vaultRoot, second.ingestId)).publication, undefined);
 });
 
 test("importDeviceBatch rejects changed content for immutable externalRefs while keeping exact replay idempotent", async () => {
@@ -2537,6 +2550,74 @@ test("importDeviceBatch retains only changed evidence from a repeated multi-part
   ].sort((left, right) => (left.id ?? "").localeCompare(right.id ?? "")));
 });
 
+test("importDeviceBatch converges from coarse Junction activity evidence to per-record parts", async () => {
+  const vaultRoot = await makeTempDirectory("murph-device-import-activity-evidence-rollout");
+  try {
+    await initializeVault({ vaultRoot, createdAt: "2026-06-01T00:00:00.000Z" });
+    const coarseRole = "junction-summary-activity";
+    const records = ["2026-06-01", "2026-06-02", "2026-06-03"].map((date, index) => ({
+      date,
+      source: { provider: "garmin", type: "watch" },
+      steps: 1000 + index,
+    }));
+    const parts = records.map((record) => ({
+      role: `${coarseRole}:activity-${record.date}`,
+      fileName: `activity-${record.date}.json`,
+      content: record,
+    }));
+    const input: Parameters<typeof importDeviceBatch>[0] = {
+      vaultRoot,
+      provider: "junction",
+      accountId: "junction-activity-rollout-account",
+      importedAt: "2026-06-04T01:00:00.000Z",
+      events: records.map((record, index) => ({
+        kind: "observation",
+        occurredAt: `${record.date}T00:00:00.000Z`,
+        dayKey: record.date,
+        title: "Junction daily steps",
+        evidenceRoles: [parts[index]!.role],
+        externalRef: {
+          system: "junction",
+          resourceType: "junction-garmin-activity",
+          resourceId: `activity-${record.date}`,
+          facet: "daily-steps",
+        },
+        fields: { metric: "daily-steps", value: record.steps, unit: "count" },
+      })),
+      evidenceParts: parts,
+    };
+    const legacy = await importDeviceBatch({
+      ...input,
+      importedAt: "2026-06-04T00:00:00.000Z",
+      events: input.events?.map((event) => ({ ...event, evidenceRoles: [coarseRole] })),
+      evidenceParts: [{ role: coarseRole, fileName: `${coarseRole}.json`, content: records }],
+    });
+    const split = await importDeviceBatch(input);
+    assert.equal(legacy.persistedEvidencePartCount, 1);
+    assert.equal(split.persistedEvidencePartCount, 3);
+    assert.deepEqual(split.events, legacy.events);
+    const splitIngest = await readRequiredIntegrationIngest(vaultRoot, split.ingestId!);
+    assert.equal(splitIngest.parts.length, 3);
+    for (const event of split.events) {
+      const history = await listIntegrationIngestsForEvent(vaultRoot, event.id);
+      assert.equal(history.length, 2);
+      const output = splitIngest.outputs.events.find((candidate) => candidate.id === event.id);
+      assert.deepEqual(output?.roles, [`${coarseRole}:${event.externalRef?.resourceId}`]);
+      assert.ok(splitIngest.parts.some((part) => part.role === output?.roles[0]));
+    }
+    const beforeReplay = await snapshotVaultFiles(vaultRoot);
+    const replay = await importDeviceBatch({ ...input, importedAt: "2026-06-04T02:00:00.000Z" });
+    assert.equal(replay.applied, false);
+    assert.equal(replay.ingestId, null);
+    assert.equal(replay.persistedEvidencePartCount, 0);
+    assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeReplay);
+    assert.ok(split.ingestShardPath);
+    assert.equal((await readJsonlRecords({ vaultRoot, relativePath: split.ingestShardPath })).length, 2);
+  } finally {
+    await fs.rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
 test("importDeviceBatch retains unchanged evidence for a newly appended event revision", async () => {
   const vaultRoot = await makeTempDirectory("murph-device-import-revised-event-evidence");
   await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
@@ -2903,8 +2984,8 @@ test("importDeviceBatch retains novel raw-only evidence once and skips its repla
   );
 });
 
-test("importDeviceBatch fails open beyond the novelty row budget, then dedupes the new tail proof", async () => {
-  const vaultRoot = await makeTempDirectory("murph-device-import-novelty-tail-row-budget");
+test("importDeviceBatch dedupes evidence stored behind more than 64 newer rows", async () => {
+  const vaultRoot = await makeTempDirectory("murph-device-import-novelty-deep-tail");
   await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
   const buildInput = (importedAt: string) => ({
     vaultRoot,
@@ -2934,13 +3015,40 @@ test("importDeviceBatch fails open beyond the novelty row budget, then dedupes t
     "utf8",
   );
 
-  const outsideBudget = await importDeviceBatch(buildInput("2026-06-04T21:00:00.000Z"));
-  assert.ok(outsideBudget.applied);
-  assert.equal(outsideBudget.persistedEvidencePartCount, 1);
+  const deepReplay = await importDeviceBatch(buildInput("2026-06-04T21:00:00.000Z"));
+  assert.equal(deepReplay.applied, false);
+  assert.equal(deepReplay.persistedEvidencePartCount, 0);
+});
 
-  const tailReplay = await importDeviceBatch(buildInput("2026-06-05T21:00:00.000Z"));
-  assert.equal(tailReplay.applied, false);
-  assert.equal(tailReplay.persistedEvidencePartCount, 0);
+test("importDeviceBatch replays a reconcile cycle wider than 64 payloads as no-ops", async () => {
+  const vaultRoot = await makeTempDirectory("murph-device-import-novelty-wide-cycle");
+  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
+  const cycle = Array.from({ length: 80 }, (_, day) => ({
+    vaultRoot,
+    provider: "junction",
+    accountId: "account-a",
+    importedAt: "2026-06-03T21:00:00.000Z",
+    evidenceParts: [{
+      role: "junction-summary-activity",
+      fileName: "junction-summary-activity.json",
+      content: { day, steps: 1_000 + day },
+    }],
+  }));
+  let shardPath: string | null = null;
+  for (const input of cycle) {
+    const imported = await importDeviceBatch(input);
+    assert.ok(imported.applied);
+    shardPath = imported.ingestShardPath;
+  }
+  assert.ok(shardPath);
+  const beforeReplay = await fs.readFile(path.join(vaultRoot, shardPath));
+
+  for (const input of cycle) {
+    const replay = await importDeviceBatch(input);
+    assert.equal(replay.applied, false);
+    assert.equal(replay.persistedEvidencePartCount, 0);
+  }
+  assert.deepEqual(await fs.readFile(path.join(vaultRoot, shardPath)), beforeReplay);
 });
 
 test("importDeviceBatch makes an exact retry a no-op beyond the novelty row budget", async () => {
@@ -3018,30 +3126,36 @@ test("importDeviceBatch rejects an exact retry when the complete canonical spine
   assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRejectedRepair);
 });
 
-test("exact repair rejects one stored event output claimed by two missing events", async () => {
+test.each([
+  {
+    name: "exact repair rejects one stored event output claimed by two missing events",
+    resourceIds: ["workout-missing-a", "workout-missing-b"],
+    evidenceRoles: ["junction-summary-workouts"],
+    evidenceParts: [{
+      role: "junction-summary-workouts",
+      fileName: "junction-summary-workouts.json",
+      content: { ids: ["workout-missing-a", "workout-missing-b"] },
+    }],
+  },
+  {
+    name: "exact repair rejects one stored empty-role output claimed by two missing events",
+    resourceIds: ["workout-empty-role-a", "workout-empty-role-b"],
+    evidenceRoles: [],
+    evidenceParts: [],
+  },
+] as const)("$name", async ({ resourceIds, evidenceRoles, evidenceParts }) => {
   const vaultRoot = await makeTempDirectory("murph-device-import-ambiguous-stored-output-repair");
   await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-  const sharedEvidenceRole = "junction-summary-workouts";
   const input = {
     vaultRoot,
     provider: "junction",
     accountId: "account-a",
     importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      {
-        ...buildJunctionStyleWorkoutEvent({ resourceId: "workout-missing-a" }),
-        evidenceRoles: [sharedEvidenceRole],
-      },
-      {
-        ...buildJunctionStyleWorkoutEvent({ resourceId: "workout-missing-b" }),
-        evidenceRoles: [sharedEvidenceRole],
-      },
-    ],
-    evidenceParts: [{
-      role: sharedEvidenceRole,
-      fileName: "junction-summary-workouts.json",
-      content: { ids: ["workout-missing-a", "workout-missing-b"] },
-    }],
+    events: resourceIds.map((resourceId) => ({
+      ...buildJunctionStyleWorkoutEvent({ resourceId }),
+      evidenceRoles,
+    })),
+    evidenceParts,
   } as const;
   const first = await importDeviceBatch(input);
   assert.ok(first.applied);
@@ -3050,6 +3164,8 @@ test("exact repair rejects one stored event output claimed by two missing events
   const eventShardPath = first.eventShardPaths[0];
   assert.ok(eventShardPath);
   const stored = await readRequiredIntegrationIngest(vaultRoot, first.ingestId);
+  assert.equal(stored.outputs.events.length, 2);
+  assert.deepEqual(stored.outputs.events.map((output) => output.roles), [evidenceRoles, evidenceRoles]);
   const retainedOutput = stored.outputs.events[0];
   assert.ok(retainedOutput);
   const ambiguousStoredDelivery: IntegrationIngestRecord = {
@@ -3069,81 +3185,7 @@ test("exact repair rejects one stored event output claimed by two missing events
     "utf8",
   );
   await fs.writeFile(path.join(vaultRoot, eventShardPath), "", "utf8");
-  const watchedPaths = [first.ingestShardPath, eventShardPath];
-  const beforeRepair = await Promise.all(
-    watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-  );
-
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(
-    await Promise.all(
-      watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-    ),
-    beforeRepair,
-  );
-});
-
-test("exact repair rejects one stored empty-role output claimed by two missing events", async () => {
-  const vaultRoot = await makeTempDirectory("murph-device-import-empty-role-output-repair");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-  const input = {
-    vaultRoot,
-    provider: "junction",
-    accountId: "account-a",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      {
-        ...buildJunctionStyleWorkoutEvent({ resourceId: "workout-empty-role-a" }),
-        evidenceRoles: [],
-      },
-      {
-        ...buildJunctionStyleWorkoutEvent({ resourceId: "workout-empty-role-b" }),
-        evidenceRoles: [],
-      },
-    ],
-    evidenceParts: [],
-  } as const;
-  const first = await importDeviceBatch(input);
-  assert.ok(first.ingestId);
-  assert.ok(first.ingestShardPath);
-  const eventShardPath = first.eventShardPaths[0];
-  assert.ok(eventShardPath);
-  const stored = await readRequiredIntegrationIngest(vaultRoot, first.ingestId);
-  assert.equal(stored.outputs.events.length, 2);
-  assert.deepEqual(stored.outputs.events.map((output) => output.roles), [[], []]);
-  const retainedOutput = stored.outputs.events[0];
-  assert.ok(retainedOutput);
-  const partialStoredDelivery: IntegrationIngestRecord = {
-    ...stored,
-    outputs: {
-      ...stored.outputs,
-      events: [retainedOutput],
-    },
-    counts: {
-      ...stored.counts,
-      eventCount: 1,
-    },
-  };
-  await fs.writeFile(
-    path.join(vaultRoot, first.ingestShardPath),
-    `${JSON.stringify(partialStoredDelivery)}\n`,
-    "utf8",
-  );
-  await fs.writeFile(path.join(vaultRoot, eventShardPath), "", "utf8");
-  const beforeRepair = await snapshotVaultFiles(vaultRoot);
-
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRepair);
+  await assertAmbiguousReplayPreservesVault(input);
 });
 
 test("exact repair rejects stored event outputs swapped across missing owners", async () => {
@@ -3199,23 +3241,7 @@ test("exact repair rejects stored event outputs swapped across missing owners", 
     "utf8",
   );
   await fs.writeFile(path.join(vaultRoot, eventShardPath), "", "utf8");
-  const watchedPaths = [first.ingestShardPath, eventShardPath];
-  const beforeRepair = await Promise.all(
-    watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-  );
-
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(
-    await Promise.all(
-      watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-    ),
-    beforeRepair,
-  );
+  await assertAmbiguousReplayPreservesVault(input);
 });
 
 test("exact repair rejects an output id owned by an unrelated vault event", async () => {
@@ -3287,23 +3313,7 @@ test("exact repair rejects an output id owned by an unrelated vault event", asyn
       .join("\n") + "\n",
     "utf8",
   );
-  const watchedPaths = [first.ingestShardPath, eventShardPath];
-  const beforeRepair = await Promise.all(
-    watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-  );
-
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(
-    await Promise.all(
-      watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-    ),
-    beforeRepair,
-  );
+  await assertAmbiguousReplayPreservesVault(input);
 });
 
 test("exact repair rejects its prepared id when unrelated content occupies it", async () => {
@@ -3369,28 +3379,7 @@ test("exact repair rejects its prepared id when unrelated content occupies it", 
     "utf8",
   );
   await fs.writeFile(path.join(vaultRoot, eventShardPath), "", "utf8");
-  const watchedPaths = [
-    first.ingestShardPath,
-    eventShardPath,
-    occupantShardPath,
-
-  ];
-  const beforeRepair = await Promise.all(
-    watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-  );
-
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(
-    await Promise.all(
-      watchedPaths.map((relativePath) => fs.readFile(path.join(vaultRoot, relativePath))),
-    ),
-    beforeRepair,
-  );
+  await assertAmbiguousReplayPreservesVault(input);
 });
 
 test("exact corrected replay rejects an unproven surviving prefix and complete spine loss", async () => {
@@ -3443,14 +3432,7 @@ test("exact corrected replay rejects an unproven surviving prefix and complete s
   const watchedPaths = [eventPath, v2.ingestShardPath];
 
   await fs.writeFile(path.join(vaultRoot, eventPath), `${JSON.stringify(v1Row)}\n`, "utf8");
-  const beforeRejectedPrefixRepair = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(v2Input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRejectedPrefixRepair);
+  await assertAmbiguousReplayPreservesVault(v2Input);
 
   await fs.writeFile(path.join(vaultRoot, eventPath), completeEventBytes);
   const beforeConvergedReplay = await Promise.all(
@@ -4593,7 +4575,7 @@ test("concatenated malformed ingest rows cannot hide current or legacy delivery 
   }
 });
 
-test("importDeviceBatch fails open when an incremental marker is beyond the row budget", async () => {
+test("importDeviceBatch finds an incremental delivery stored behind more than 64 newer rows", async () => {
   const vaultRoot = await makeTempDirectory("murph-device-import-partial-retention-retry");
   await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
   const partA = {
@@ -4633,18 +4615,10 @@ test("importDeviceBatch fails open when an incremental marker is beyond the row 
   })}\n`;
   await fs.appendFile(path.join(vaultRoot, filtered.ingestShardPath), unrelatedRow.repeat(65), "utf8");
   const replay = await importDeviceBatch(input);
-  const convergedReplay = await importDeviceBatch(input);
 
-  assert.ok(replay.applied);
-  assert.equal(replay.persistedEvidencePartCount, 2);
-  assert.ok(replay.ingestId);
-  const replayRecord = await readRequiredIntegrationIngest(vaultRoot, replay.ingestId);
-  assert.deepEqual(
-    replayRecord.parts.map((part) => part.role),
-    [partA.role, partB.role],
-  );
-  assert.equal(convergedReplay.applied, false);
-  assert.equal(convergedReplay.ingestId, null);
+  assert.equal(replay.applied, false);
+  assert.equal(replay.persistedEvidencePartCount, 0);
+  assert.equal(replay.ingestId, null);
 });
 
 test.each([
@@ -5018,13 +4992,7 @@ test("exact repair replans when a partial current row hides full legacy member p
       .join("\n") + "\n",
     "utf8",
   );
-  const beforePartialOnlyReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) => error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforePartialOnlyReplay);
+  await assertAmbiguousReplayPreservesVault(input);
 
   await fs.writeFile(
     path.join(vaultRoot, first.ingestShardPath),
@@ -5209,13 +5177,7 @@ test("exact repair rejects unresolved partial associations after full inspection
   );
   const februaryBytesBeforeRepair = await fs.readFile(path.join(vaultRoot, februaryShardPath));
 
-  const beforeUnprovenReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) => error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeUnprovenReplay);
+  await assertAmbiguousReplayPreservesVault(input);
 
   await fs.writeFile(
     path.join(vaultRoot, first.ingestShardPath),
@@ -5228,13 +5190,7 @@ test("exact repair rejects unresolved partial associations after full inspection
     ].join("\n") + "\n",
     "utf8",
   );
-  const beforeUnsafeReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) => error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeUnsafeReplay);
+  await assertAmbiguousReplayPreservesVault(input);
 
   await fs.writeFile(
     path.join(vaultRoot, first.ingestShardPath),
@@ -5329,7 +5285,7 @@ test("importDeviceBatch dedupes replay when JSON escaping expands the tail row p
   assert.equal(replay.persistedEvidencePartCount, 0);
 });
 
-test("importDeviceBatch retains evidence when the newest complete row exceeds the novelty byte budget", async () => {
+test("importDeviceBatch proves redundancy with a full scan beyond an oversized unrelated tail row", async () => {
   const vaultRoot = await makeTempDirectory("murph-device-import-novelty-tail-byte-budget");
   await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
   const buildInput = (importedAt: string) => ({
@@ -5362,8 +5318,8 @@ test("importDeviceBatch retains evidence when the newest complete row exceeds th
   );
 
   const replay = await importDeviceBatch(buildInput("2026-06-04T21:00:00.000Z"));
-  assert.ok(replay.applied);
-  assert.equal(replay.persistedEvidencePartCount, 1);
+  assert.equal(replay.applied, false);
+  assert.equal(replay.persistedEvidencePartCount, 0);
 });
 
 test("importDeviceBatch dedupes evidence retained in an archived target shard", async () => {
@@ -5395,13 +5351,12 @@ test("importDeviceBatch dedupes evidence retained in an archived target shard", 
   const archivePath = `${absoluteShardPath}.gz`;
   const beforeReplay = await fs.readFile(archivePath);
   const replay = await importDeviceBatch(buildInput("2026-06-04T21:00:00.000Z"));
-  const selection = await selectNovelIntegrationIngestEvidence({
-    vaultRoot,
-    provider: "junction",
-    accountId: "account-a",
-    importedAt: "2026-06-04T21:00:00.000Z",
-    parts: [evidencePart],
-  });
+  const inspection = await inspectIntegrationIngestHistory(
+    vaultRoot, "2026-06-04T21:00:00.000Z", new Set(), {
+      evidence: { provider: "junction", accountId: "account-a", parts: [evidencePart] },
+    },
+  );
+  const selection = inspection.selectNovelEvidence();
 
   assert.equal(replay.applied, false);
   assert.equal(replay.ingestId, null);
@@ -6108,52 +6063,88 @@ test("repairJunctionWorkoutHeartRateZones appends corrected revisions idempotent
   assert.equal(recordsAfterSecondApply.length, records.length);
 });
 
-test("repairJunctionWorkoutHeartRateZones inherits provider context from an envelope around nested workout entries", async () => {
-  // Junction can ship workouts inside an envelope where the envelope holds
-  // `source.provider` and the child holds id+hr_zones. The matcher must
-  // propagate the envelope's provider into the child to verify the match.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-envelope");
+const legacyWorkoutRaw = {
+  source: { provider: "garmin" },
+  id: "legacy-workout",
+  hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
+};
+
+async function importLegacyJunctionWorkout({
+  sourceApp = "garmin",
+  evidenceParts = [{
+    role: "junction-summary-workouts",
+    fileName: "junction-summary-workouts.json",
+    content: [legacyWorkoutRaw],
+  }],
+  evidenceRoles,
+}: {
+  sourceApp?: "garmin" | "whoop";
+  evidenceParts?: Parameters<typeof importDeviceBatch>[0]["evidenceParts"];
+  evidenceRoles?: readonly string[];
+} = {}) {
+  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair");
   await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-envelope";
-  const garminWorkoutId = "garmin-envelope-workout-1";
-
-  await importDeviceBatch({
+  const imported = await importDeviceBatch({
     vaultRoot,
     provider: "junction",
     accountId: "jxn_acct_stable",
     importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
+    events: [{
+      ...buildJunctionStyleWorkoutEvent({
+        resourceId: "workouts-legacy",
+        resourceType: sourceApp === "whoop" ? "junction-whoop-v2-workouts" : "junction-garmin-workouts",
+        sourceApp,
+        sourceWorkoutId: legacyWorkoutRaw.id,
         heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
           zone: index + 1,
           durationMinutes,
         })),
       }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            entries: [
-              {
-                id: garminWorkoutId,
-                hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-              },
-            ],
-          },
-        ],
-      },
-    ],
+      evidenceRoles,
+    }],
+    evidenceParts,
   });
+  assert.ok(imported.applied);
+  const event = imported.events[0];
+  const shardPath = imported.eventShardPaths[0];
+  assert.ok(event);
+  assert.ok(shardPath);
+  return { vaultRoot, imported, event, shardAbsolute: path.join(vaultRoot, shardPath) };
+}
 
+test.each([
+  {
+    name: "inherits provider context from an envelope around nested workout entries",
+    sourceApp: "garmin",
+    content: [{
+      source: { provider: "garmin" },
+      entries: [{ id: legacyWorkoutRaw.id, hr_zones: legacyWorkoutRaw.hr_zones }],
+    }],
+  },
+  {
+    name: "accepts raw hr_zones stored as numeric strings",
+    sourceApp: "garmin",
+    content: [{ ...legacyWorkoutRaw, hr_zones: ["600", "1200", "1800", "2400", "3000", "3600"] }],
+  },
+  {
+    name: "repairs non-Garmin Junction-backed providers with matching raw evidence",
+    sourceApp: "whoop",
+    content: [{ ...legacyWorkoutRaw, source: { provider: "whoop" } }],
+  },
+  {
+    name: "repairs connection-backed workouts whose raw row has no inline provider",
+    sourceApp: "garmin",
+    content: [{ id: legacyWorkoutRaw.id, hr_zones: legacyWorkoutRaw.hr_zones }],
+  },
+] as const)("repairJunctionWorkoutHeartRateZones $name", async ({ sourceApp, content }) => {
+  const { vaultRoot } = await importLegacyJunctionWorkout({
+    sourceApp,
+    evidenceParts: [{
+      role: "junction-summary-workouts",
+      fileName: "junction-summary-workouts.json",
+      content,
+    }],
+  });
   const applied = await repairJunctionWorkoutHeartRateZones({
     vaultRoot,
     apply: true,
@@ -6166,661 +6157,115 @@ test("repairJunctionWorkoutHeartRateZones inherits provider context from an enve
   assert.equal(applied.mutated, true);
 });
 
-test("repairJunctionWorkoutHeartRateZones accepts raw hr_zones stored as numeric strings", async () => {
-  // The importer's numeric branch uses finiteNumber, which accepts both
-  // numbers and trimmed numeric strings. Legacy stringified payloads were
-  // normalized into the same 1..6 stored shape and must be repairable.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-numeric-strings");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-stringified";
-  const garminWorkoutId = "garmin-stringified-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: ["600", "1200", "1800", "2400", "3000", "3600"],
-          },
-        ],
-      },
-    ],
-  });
-
+test.each([
+  {
+    name: "refuses candidates from shards with unparseable JSON without aborting the run",
+    row: (_event: EventRecord) => '{"truncated":\n',
+    repairedCount: 0,
+  },
+  {
+    name: "skips malformed ledger rows instead of aborting the run",
+    row: (_event: EventRecord) => `${JSON.stringify({ totally: "not-an-event-record" })}\n`,
+    repairedCount: 1,
+  },
+  {
+    name: "refuses to repair an id that also appears on a schema-invalid revision",
+    row: (event: EventRecord) => `${JSON.stringify({
+      id: event.id,
+      kind: "activity_session",
+      "from-the-future": true,
+    })}\n`,
+    repairedCount: 0,
+  },
+  {
+    name: "refuses an id whose latest revision is a different event kind",
+    row: (event: EventRecord) => `${JSON.stringify({
+      id: event.id,
+      kind: "note",
+      occurredAt: "2026-06-04T10:00:00.000Z",
+      recordedAt: "2026-06-04T10:00:00.000Z",
+      source: "self",
+      title: "renamed",
+      fields: { body: "kind change supersedes the workout row" },
+      lifecycle: { revision: (event.lifecycle?.revision ?? 1) + 1 },
+    })}\n`,
+    repairedCount: 0,
+  },
+])("repairJunctionWorkoutHeartRateZones $name", async ({ row, repairedCount }) => {
+  const { vaultRoot, event, shardAbsolute } = await importLegacyJunctionWorkout();
+  await fs.appendFile(shardAbsolute, row(event));
   const applied = await repairJunctionWorkoutHeartRateZones({
     vaultRoot,
     apply: true,
     now: new Date("2026-06-04T12:00:00.000Z"),
   });
 
-  assert.equal(applied.candidateCount, 1);
-  assert.equal(applied.unverifiedCandidateCount, 0);
-  assert.equal(applied.repairedCount, 1);
-  assert.equal(applied.mutated, true);
+  assert.equal(applied.candidateCount, repairedCount);
+  assert.equal(applied.repairedCount, repairedCount);
+  assert.equal(applied.mutated, repairedCount === 1);
 });
 
-test("repairJunctionWorkoutHeartRateZones refuses candidates from shards with unparseable JSON without aborting the run", async () => {
-  // An unparseable JSONL line in a shard might be a torn later revision
-  // (tombstone, kind change, manual correction) under any id. We can't tell
-  // which id, so we refuse the whole shard's candidates rather than risk
-  // appending a revision over an invisible newer one. The command itself
-  // must still complete — torn lines in one shard don't abort the run.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-torn-jsonl");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-torn-jsonl";
-  const garminWorkoutId = "garmin-torn-jsonl-workout-1";
-
-  const imported = await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
+test.each([
+  {
+    name: "refuses when a contradicting same-provider primitive row coexists with a matching providerless row",
+    content: [
+      { ...legacyWorkoutRaw, hr_zones: [60, 120, 180, 240, 300, 360] },
+      { id: legacyWorkoutRaw.id, hr_zones: legacyWorkoutRaw.hr_zones },
     ],
-    evidenceParts: [
+  },
+  {
+    name: "refuses when a same-id raw duplicate carries object-shaped zones",
+    content: [
+      legacyWorkoutRaw,
       {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
+        ...legacyWorkoutRaw,
+        hr_zones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
+          zone: index + 1,
+          duration: durationMinutes * 60,
+        })),
       },
     ],
+  },
+  {
+    name: "refuses raw evidence whose durations do not match the stored row",
+    content: [{ ...legacyWorkoutRaw, hr_zones: [60, 120, 180, 240, 300, 360] }],
+  },
+  {
+    name: "refuses raw evidence from a different provider row",
+    content: [{ ...legacyWorkoutRaw, source: { provider: "whoop" } }],
+  },
+])("repairJunctionWorkoutHeartRateZones $name", async ({ content }) => {
+  const { vaultRoot } = await importLegacyJunctionWorkout({
+    evidenceParts: [{
+      role: "junction-summary-workouts",
+      fileName: "junction-summary-workouts.json",
+      content,
+    }],
   });
-
-  const shardPath = imported.eventShardPaths[0];
-  assert.ok(typeof shardPath === "string");
-  const shardAbsolute = path.join(vaultRoot, shardPath as string);
-  await fs.appendFile(shardAbsolute, '{"truncated":\n');
-
+  const dryRun = await repairJunctionWorkoutHeartRateZones({ vaultRoot });
   const applied = await repairJunctionWorkoutHeartRateZones({
     vaultRoot,
     apply: true,
     now: new Date("2026-06-04T12:00:00.000Z"),
   });
 
-  assert.equal(applied.candidateCount, 0);
-  assert.equal(applied.repairedCount, 0);
-  assert.equal(applied.mutated, false);
-});
-
-test("repairJunctionWorkoutHeartRateZones skips malformed ledger rows instead of aborting the run", async () => {
-  // Legacy/partially migrated vaults can contain rows the current schema
-  // rejects. A single bad row must not block the repair from reporting and
-  // fixing valid Junction workout candidates elsewhere.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-malformed-row");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-malformed-row";
-  const garminWorkoutId = "garmin-malformed-row-workout-1";
-
-  const imported = await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const shardPath = imported.eventShardPaths[0];
-  assert.ok(typeof shardPath === "string");
-  const shardAbsolute = path.join(vaultRoot, shardPath as string);
-  await fs.appendFile(shardAbsolute, `${JSON.stringify({ totally: "not-an-event-record" })}\n`);
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 1);
-  assert.equal(applied.repairedCount, 1);
-  assert.equal(applied.mutated, true);
-});
-
-test("repairJunctionWorkoutHeartRateZones repairs non-Garmin Junction-backed providers with matching raw evidence", async () => {
-  // The HR-zone normalization bug lives in Junction's provider-agnostic
-  // workout pipeline (buildWorkoutHeartRateZones / readWorkoutHeartRateZoneNumber),
-  // so any Junction-routed provider that delivered primitive-numeric `hr_zones`
-  // arrays carries the same legacy 1..6 corruption. The repair must reach them too.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-non-garmin");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const whoopResourceId = "workouts-whoop-legacy";
-  const whoopWorkoutId = "whoop-legacy-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: whoopResourceId,
-        resourceType: "junction-whoop-v2-workouts",
-        sourceApp: "whoop",
-        sourceWorkoutId: whoopWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "whoop" },
-            id: whoopWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 1);
-  assert.equal(applied.unverifiedCandidateCount, 0);
-  assert.equal(applied.repairedCount, 1);
-  assert.equal(applied.mutated, true);
-});
-
-test("repairJunctionWorkoutHeartRateZones refuses to repair an id that also appears on a schema-invalid revision", async () => {
-  // If the actual latest revision under an id is rejected by today's schema,
-  // a stale older revision would shadow it. Repairing then would append over
-  // unknown current state. We must refuse rather than guess.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-id-shadow");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-id-shadow";
-  const garminWorkoutId = "garmin-id-shadow-workout-1";
-
-  const imported = await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const eventId = imported.events[0]?.id;
-  assert.ok(typeof eventId === "string");
-
-  const shardPath = imported.eventShardPaths[0];
-  assert.ok(typeof shardPath === "string");
-  const shardAbsolute = path.join(vaultRoot, shardPath as string);
-  // Append a schema-invalid row under the same id (e.g. a future schema field
-  // that today's schema rejects). The repair must refuse this id entirely.
-  await fs.appendFile(
-    shardAbsolute,
-    `${JSON.stringify({ id: eventId, kind: "activity_session", "from-the-future": true })}\n`,
-  );
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 0);
-  assert.equal(applied.repairedCount, 0);
-  assert.equal(applied.mutated, false);
-});
-
-test("repairJunctionWorkoutHeartRateZones repairs connection-backed workouts whose raw row has no inline provider", async () => {
-  // Junction's raw sanitizer strips connectionId/sourceId without
-  // re-injecting the resolved sourceProviderSlug, so legacy
-  // connection-resolved workouts can land in raw artifacts with no inline
-  // provider. The candidate event still carries the correct sourceApp from
-  // the importer's connection lookup. When the providerless raw row's
-  // durations bind exactly to the stored durations and no same-id row
-  // contradicts, the repair must still run.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-connection-backed");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const resourceId = "workouts-garmin-connection-backed";
-  const sourceWorkoutId = "garmin-connection-backed-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            // No source.provider / provider field — simulates a raw row that
-            // came from a connection-resolved import and lost the linkage
-            // keys during sanitization.
-            id: sourceWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 1);
-  assert.equal(applied.repairedCount, 1);
-  assert.equal(applied.mutated, true);
-});
-
-test("repairJunctionWorkoutHeartRateZones refuses when a contradicting same-provider primitive row coexists with a matching providerless row", async () => {
-  // A same-id, same-provider primitive numeric row whose durations do not
-  // match the stored row is a contradiction — the artifact carries an
-  // alternate snapshot of the workout. The providerless fallback must not
-  // override that contradiction with a coincidentally-matching providerless
-  // duplicate.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-contradiction");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const resourceId = "workouts-garmin-contradiction";
-  const sourceWorkoutId = "garmin-contradiction-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            // Same provider, same id, primitive — but durations are wrong
-            // (does not match the stored 10..60 minutes after seconds/60).
-            source: { provider: "garmin" },
-            id: sourceWorkoutId,
-            hr_zones: [60, 120, 180, 240, 300, 360],
-          },
-          {
-            // Providerless duplicate that happens to match the stored
-            // durations. Without contradiction handling, this would falsely
-            // verify the candidate via the connection-backed fallback.
-            id: sourceWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
+  assert.equal(dryRun.candidateCount, 0);
+  assert.equal(dryRun.unverifiedCandidateCount, 1);
+  assert.equal(dryRun.repairedCount, 0);
   assert.equal(applied.candidateCount, 0);
   assert.equal(applied.unverifiedCandidateCount, 1);
-  assert.equal(applied.repairedCount, 0);
-  assert.equal(applied.mutated, false);
-});
-
-test("repairJunctionWorkoutHeartRateZones refuses when a same-id raw duplicate carries object-shaped zones", async () => {
-  // Even if a same-id+same-provider primitive numeric raw row matches the
-  // stored durations exactly, a duplicate same-id row whose hr_zones are
-  // object-shaped breaks the proof: we can no longer tell legacy primitive
-  // from explicit object zones for this id, so the repair must refuse.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-same-id-ambiguity");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const resourceId = "workouts-garmin-same-id-ambiguity";
-  const sourceWorkoutId = "garmin-same-id-ambiguity-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: sourceWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-          {
-            source: { provider: "garmin" },
-            id: sourceWorkoutId,
-            hr_zones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-              zone: index + 1,
-              duration: durationMinutes * 60,
-            })),
-          },
-        ],
-      },
-    ],
-  });
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 0);
-  assert.equal(applied.unverifiedCandidateCount, 1);
-  assert.equal(applied.repairedCount, 0);
-  assert.equal(applied.mutated, false);
-});
-
-test("repairJunctionWorkoutHeartRateZones refuses raw evidence whose durations do not match the stored row", async () => {
-  // Raw evidence with the right shape but the wrong durations does not prove
-  // this stored row came from the legacy numeric branch. It could be a stale
-  // same-id raw payload or a manually corrected stored row that coincidentally
-  // retained 1..6 zone indexes. Either way, repairing would corrupt data.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-duration-mismatch");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-duration-mismatch";
-  const garminWorkoutId = "garmin-duration-mismatch-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            // Same id, same provider, but durations that, after seconds/60,
-            // do not match the stored 10,20,30,40,50,60 minutes.
-            hr_zones: [60, 120, 180, 240, 300, 360],
-          },
-        ],
-      },
-    ],
-  });
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 0);
-  assert.equal(applied.unverifiedCandidateCount, 1);
-  assert.equal(applied.repairedCount, 0);
-  assert.equal(applied.mutated, false);
-});
-
-test("repairJunctionWorkoutHeartRateZones refuses an id whose latest revision is a different event kind", async () => {
-  // If the actual latest revision under an event id is a non-activity kind
-  // (tombstone, type change, hand-edited row), selecting the older
-  // activity_session row and appending another revision to it would violate
-  // the event-spine kind invariant and resurrect stale workout state.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-cross-kind");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-cross-kind";
-  const garminWorkoutId = "garmin-cross-kind-workout-1";
-
-  const imported = await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: garminWorkoutId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const eventId = imported.events[0]?.id;
-  assert.ok(typeof eventId === "string");
-  const original = imported.events[0];
-  assert.ok(original);
-  const originalRevision = original.lifecycle?.revision ?? 1;
-  const shardPath = imported.eventShardPaths[0];
-  assert.ok(typeof shardPath === "string");
-  const shardAbsolute = path.join(vaultRoot, shardPath as string);
-
-  // Append a later schema-valid revision under the same id but a different
-  // kind. After this, the spine's latest entry for the id is non-activity.
-  const supersedingRow = {
-    id: eventId,
-    kind: "note",
-    occurredAt: "2026-06-04T10:00:00.000Z",
-    recordedAt: "2026-06-04T10:00:00.000Z",
-    source: "self",
-    title: "renamed",
-    fields: { body: "kind change supersedes the workout row" },
-    lifecycle: { revision: originalRevision + 1 },
-  };
-  await fs.appendFile(shardAbsolute, `${JSON.stringify(supersedingRow)}\n`);
-
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(applied.candidateCount, 0);
   assert.equal(applied.repairedCount, 0);
   assert.equal(applied.mutated, false);
 });
 
 test("repairJunctionWorkoutHeartRateZones refuses when any referenced evidence part is unreadable", async () => {
-  // The joint cross-evidence invariant only holds if every referenced part is
-  // actually inspected. An unreadable part could carry a same-id contradiction
-  // we'd never see, so fail closed.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-unreadable-evidence");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-missing-rawref";
-  const garminWorkoutId = "garmin-missing-rawref-workout-1";
-
-  const imported = await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      {
-        ...buildJunctionStyleWorkoutEvent({
-          resourceId: garminResourceId,
-          resourceType: "junction-garmin-workouts",
-          sourceApp: "garmin",
-          sourceWorkoutId: garminWorkoutId,
-          heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-            zone: index + 1,
-            durationMinutes,
-          })),
-        }),
-        evidenceRoles: ["junction-summary-workouts-present", "junction-summary-workouts-absent"],
-      },
-    ],
+  const { vaultRoot, imported } = await importLegacyJunctionWorkout({
+    evidenceRoles: ["junction-summary-workouts-present", "junction-summary-workouts-absent"],
     evidenceParts: [
       {
         role: "junction-summary-workouts-present",
         fileName: "junction-summary-workouts-present.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
+        content: [legacyWorkoutRaw],
       },
       {
         role: "junction-summary-workouts-absent",
@@ -6829,8 +6274,6 @@ test("repairJunctionWorkoutHeartRateZones refuses when any referenced evidence p
       },
     ],
   });
-
-  assert.ok(imported.applied);
   const ingest = await readRequiredIntegrationIngest(vaultRoot, imported.ingestId);
   const corruptContent = "not-json";
   const corruptedIngest = {
@@ -6862,132 +6305,27 @@ test("repairJunctionWorkoutHeartRateZones refuses when any referenced evidence p
 });
 
 test("repairJunctionWorkoutHeartRateZones decides across all rawRefs jointly", async () => {
-  // A workout's rawRefs can point at multiple artifacts. A matching row in
-  // one artifact must not mask a contradicting same-id row in another:
-  // contradictions disqualify globally, and the providerless uniqueness rule
-  // must apply over the union of evidence.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-multi-rawref");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const garminResourceId = "workouts-garmin-multi-rawref";
-  const garminWorkoutId = "garmin-multi-rawref-workout-1";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      {
-        ...buildJunctionStyleWorkoutEvent({
-          resourceId: garminResourceId,
-          resourceType: "junction-garmin-workouts",
-          sourceApp: "garmin",
-          sourceWorkoutId: garminWorkoutId,
-          heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-            zone: index + 1,
-            durationMinutes,
-          })),
-        }),
-        evidenceRoles: ["junction-summary-workouts-a", "junction-summary-workouts-b"],
-      },
-    ],
+  const { vaultRoot } = await importLegacyJunctionWorkout({
+    evidenceRoles: ["junction-summary-workouts-a", "junction-summary-workouts-b"],
     evidenceParts: [
       {
         role: "junction-summary-workouts-a",
         fileName: "junction-summary-workouts-a.json",
-        content: [
-          {
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
+        content: [legacyWorkoutRaw],
       },
       {
         role: "junction-summary-workouts-b",
         fileName: "junction-summary-workouts-b.json",
-        content: [
-          {
-            // Same provider, same id, primitive — but durations don't match
-            // the stored row. Without joint cross-rawRef analysis the matching
-            // artifact above would mask this contradiction and the repair
-            // would falsely run.
-            source: { provider: "garmin" },
-            id: garminWorkoutId,
-            hr_zones: [60, 120, 180, 240, 300, 360],
-          },
-        ],
+        content: [{ ...legacyWorkoutRaw, hr_zones: [60, 120, 180, 240, 300, 360] }],
       },
     ],
   });
-
   const applied = await repairJunctionWorkoutHeartRateZones({
     vaultRoot,
     apply: true,
     now: new Date("2026-06-04T12:00:00.000Z"),
   });
 
-  assert.equal(applied.candidateCount, 0);
-  assert.equal(applied.unverifiedCandidateCount, 1);
-  assert.equal(applied.repairedCount, 0);
-  assert.equal(applied.mutated, false);
-});
-
-test("repairJunctionWorkoutHeartRateZones refuses raw evidence from a different provider row", async () => {
-  // Junction-summary-workouts artifacts can mix providers, so a Garmin
-  // candidate's rawRef can point at a payload that also contains a non-Garmin
-  // workout whose id collides with `sourceWorkoutId`. Without the provider
-  // gate the repair would treat that foreign primitive-numeric zone array as
-  // proof and rewrite the legitimate explicit Garmin record.
-  const vaultRoot = await makeTempDirectory("murph-hr-zone-repair-cross-provider");
-  await initializeVault({ vaultRoot, createdAt: "2026-06-01T12:00:00.000Z" });
-
-  const collidingId = "collision-workout-id";
-  const garminResourceId = "workouts-garmin-collision";
-
-  await importDeviceBatch({
-    vaultRoot,
-    provider: "junction",
-    accountId: "jxn_acct_stable",
-    importedAt: "2026-06-03T21:00:00.000Z",
-    events: [
-      buildJunctionStyleWorkoutEvent({
-        resourceId: garminResourceId,
-        resourceType: "junction-garmin-workouts",
-        sourceApp: "garmin",
-        sourceWorkoutId: collidingId,
-        heartRateZones: [10, 20, 30, 40, 50, 60].map((durationMinutes, index) => ({
-          zone: index + 1,
-          durationMinutes,
-        })),
-      }),
-    ],
-    evidenceParts: [
-      {
-        role: "junction-summary-workouts",
-        fileName: "junction-summary-workouts.json",
-        content: [
-          {
-            source: { provider: "whoop" },
-            id: collidingId,
-            hr_zones: [600, 1200, 1800, 2400, 3000, 3600],
-          },
-        ],
-      },
-    ],
-  });
-
-  const dryRun = await repairJunctionWorkoutHeartRateZones({ vaultRoot });
-  const applied = await repairJunctionWorkoutHeartRateZones({
-    vaultRoot,
-    apply: true,
-    now: new Date("2026-06-04T12:00:00.000Z"),
-  });
-
-  assert.equal(dryRun.candidateCount, 0);
-  assert.equal(dryRun.unverifiedCandidateCount, 1);
-  assert.equal(dryRun.repairedCount, 0);
   assert.equal(applied.candidateCount, 0);
   assert.equal(applied.unverifiedCandidateCount, 1);
   assert.equal(applied.repairedCount, 0);
@@ -7271,7 +6609,7 @@ test("importDeviceBatch handles mixed duplicate, changed, and new events in one 
     second.events.map((event) => event.id).sort(),
   );
 
-  assert.deepEqual(secondIngest.publication, { skippedDuplicateCount: 1, supersededCount: 1, retractedCount: 0 });
+  assert.equal(secondIngest.publication, undefined);
 });
 
 test("importDeviceBatch does not resurrect a deleted event from an identical re-import", async () => {
@@ -8629,7 +7967,7 @@ test("importDeviceBatch retains member edits while advancing provider siblings a
       { source: "manual", revision: 4, value: 7 },
     ],
   );
-  assert.equal((await readRequiredIntegrationIngest(vaultRoot, update.ingestId)).publication?.supersededCount, 2);
+  assert.equal((await readRequiredIntegrationIngest(vaultRoot, update.ingestId)).publication, undefined);
   const keptLive = collapseEventSpines(keptRows);
   const keptEdited = keptLive.find((event) => event.id === edited.id);
   const keptSibling = keptLive.find((event) =>
@@ -8961,7 +8299,7 @@ test("importDeviceBatch retains omitted member edits above provider tombstones",
       { source: "manual", revision: 4, deleted: false },
     ],
   );
-  assert.equal((await readRequiredIntegrationIngest(vaultRoot, update.ingestId)).publication?.retractedCount, 1);
+  assert.equal((await readRequiredIntegrationIngest(vaultRoot, update.ingestId)).publication, undefined);
   const keptEdited = collapseEventSpines(rows).find((event) => event.id === edited.id);
   assert.equal(keptEdited?.note, "member context");
   assert.equal(keptEdited?.source, "manual");
@@ -10655,13 +9993,7 @@ test("importDeviceBatch replays stale-then-new, shared-role, and empty-role deli
     `${survivingPrefixRows.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeAmbiguousPrefixRepair = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) => error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeAmbiguousPrefixRepair);
+  await assertAmbiguousReplayPreservesVault(input);
   await fs.writeFile(path.join(vaultRoot, eventShardPath), completeEventBytes);
   const survivingRows = (await readJsonlRecords({
     vaultRoot,
@@ -10672,14 +10004,7 @@ test("importDeviceBatch replays stale-then-new, shared-role, and empty-role deli
     `${survivingRows.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeRejectedTailRepair = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRejectedTailRepair);
+  await assertAmbiguousReplayPreservesVault(input);
   await fs.writeFile(path.join(vaultRoot, eventShardPath), completeEventBytes);
 
   const ambiguousInput = {
@@ -10750,14 +10075,7 @@ test("importDeviceBatch replays stale-then-new, shared-role, and empty-role deli
     `${rowsWithoutSharedRoleRevision.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeAmbiguousRepair = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(ambiguousInput),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeAmbiguousRepair);
+  await assertAmbiguousReplayPreservesVault(ambiguousInput);
   await fs.writeFile(
     path.join(vaultRoot, ambiguousWatchedPaths[0] as string),
     completeAmbiguousEventBytes,
@@ -11037,13 +10355,7 @@ test("exact replay rejects sibling incoming-newer members that would share a rev
     `${survivingRows.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(replayInput),
-    (error) => error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeReplay);
+  await assertAmbiguousReplayPreservesVault(replayInput);
 });
 
 test("exact replay rejects a missing accepted middle revision without a stored-proven anchor", async () => {
@@ -11146,13 +10458,7 @@ test("exact replay rejects a missing accepted middle revision without a stored-p
     `${survivingRows.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(replayInput),
-    (error) => error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeReplay);
+  await assertAmbiguousReplayPreservesVault(replayInput);
 });
 
 test.each(["distinct", "shared", "roleless"] as const)(
@@ -11342,14 +10648,7 @@ test("ambiguous shared-role replay rejects a missing incomparable provider revis
     `${survivingRows.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeRejectedReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(sharedInput),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRejectedReplay);
+  await assertAmbiguousReplayPreservesVault(sharedInput);
 });
 
 test("importDeviceBatch replays a newest-then-stale provider spine using only retained roles", async () => {
@@ -11670,14 +10969,7 @@ test("exact replay rejects a missing accepted roleless revision behind a role-be
     `${survivingRows.map((record) => JSON.stringify(record)).join("\n")}\n`,
     "utf8",
   );
-  const beforeRejectedReplay = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRejectedReplay);
+  await assertAmbiguousReplayPreservesVault(input);
 });
 
 test("dedupeDeviceEventsByExternalRef tombstones legacy duplicates and keeps the latest copy", async () => {
@@ -11920,15 +11212,7 @@ test("stale WHOOP replay stays bounded for a huge stored lifecycle revision", as
     })}\n`,
     "utf8",
   );
-  const beforeReplay = await snapshotVaultFiles(vaultRoot);
-
-  await assert.rejects(
-    importDeviceBatch(input),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeReplay);
+  await assertAmbiguousReplayPreservesVault(input);
 });
 
 test("exact replay does not relink evidence to a different-content dedupe survivor", async () => {
@@ -12359,14 +11643,7 @@ test("exact mixed replay rejects a completely missing owner without reverting a 
     payload: { ...protectedEvent, note: "protected user edit", source: "manual" },
   });
 
-  const beforeRejectedRepair = await snapshotVaultFiles(vaultRoot);
-  await assert.rejects(
-    importDeviceBatch(originalInput),
-    (error) =>
-      error instanceof VaultError
-      && error.code === "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
-  );
-  assert.deepEqual(await snapshotVaultFiles(vaultRoot), beforeRejectedRepair);
+  await assertAmbiguousReplayPreservesVault(originalInput);
 });
 
 test("dedupeDeviceEventsByExternalRef does not cross-tombstone distinct facets sharing one resourceId", async () => {
@@ -12575,20 +11852,294 @@ test("dedupeDeviceEventsByExternalRef leaves duplicates with invisible later rev
 });
 
 
-test("legacy receipts without publication metadata still authorize byte-stable exact retry", async () => {
+test("receipts with and without publication metadata authorize byte-stable exact retry", async () => {
   const vaultRoot = await makeTempDirectory("murph-legacy-publication-receipt");
   try {
     await initializeVault({ vaultRoot, createdAt: "2026-01-01T00:00:00.000Z" });
-    const input = { vaultRoot, provider: "synthetic", importedAt: "2026-01-02T00:00:00.000Z",
-      evidenceParts: [{ role: "reading", fileName: "reading.json", content: { value: 12 } }], events: [], samples: [] };
+    const input = { vaultRoot, provider: "synthetic", importedAt: "2026-06-03T21:00:00.000Z",
+      evidenceParts: [{ role: "reading", fileName: "reading.json", content: { value: 12 } }],
+      events: [buildJunctionStyleWorkoutEvent()], samples: [] };
     const first = await importDeviceBatch(input);
     assert.ok(first.applied);
     const record = await readRequiredIntegrationIngest(vaultRoot, first.ingestId);
-    const { publication: _publication, ...legacy } = record;
+    assert.equal(record.publication, undefined);
     const shardPath = path.join(vaultRoot, first.ingestShardPath);
+    const canonicalBytes = await fs.readFile(path.join(vaultRoot, first.eventShardPaths[0]!), "utf8");
+    const newBytes = await fs.readFile(shardPath, "utf8");
+    const replay = await importDeviceBatch(input);
+    assert.equal(replay.applied, false);
+    assert.equal(replay.ingestId, null);
+    assert.equal((await readRequiredIntegrationIngest(vaultRoot, first.ingestId)).id, first.ingestId);
+    assert.deepEqual(replay.events.map((event) => event.id), first.events.map((event) => event.id));
+    assert.equal(await fs.readFile(shardPath, "utf8"), newBytes);
+    assert.equal(await fs.readFile(path.join(vaultRoot, first.eventShardPaths[0]!), "utf8"), canonicalBytes);
+
+    const legacy = { ...record, publication: { skippedDuplicateCount: 0, supersededCount: 0, retractedCount: 0 } };
     const legacyBytes = `${JSON.stringify(legacy)}\n`;
     await fs.writeFile(shardPath, legacyBytes);
-    assert.equal((await importDeviceBatch(input)).applied, false);
+    const legacyReplay = await importDeviceBatch(input);
+    assert.equal(legacyReplay.applied, false);
+    assert.equal(legacyReplay.ingestId, null);
+    assert.equal((await readRequiredIntegrationIngest(vaultRoot, first.ingestId)).id, first.ingestId);
+    assert.deepEqual(legacyReplay.events.map((event) => event.id), first.events.map((event) => event.id));
     assert.equal(await fs.readFile(shardPath, "utf8"), legacyBytes);
+    assert.equal(await fs.readFile(path.join(vaultRoot, first.eventShardPaths[0]!), "utf8"), canonicalBytes);
   } finally { await fs.rm(vaultRoot, { recursive: true, force: true }); }
+});
+
+// Two incoming events that both name one stored legacy record. Only a sleep
+// window ref superseded by session refs resolves that; every other legacy ref
+// still refuses the import.
+function legacyClaimObservation(input: {
+  externalRef: Record<string, string>;
+  legacyExternalRefs?: Record<string, string>[];
+  normalizerVersion: string;
+  value: number;
+}) {
+  return {
+    kind: "observation" as const,
+    occurredAt: "2026-03-01T08:00:00.000Z",
+    recordedAt: "2026-03-01T08:00:00.000Z",
+    dayKey: "2026-03-01",
+    title: "Junction deep sleep",
+    externalRef: input.externalRef,
+    ...(input.legacyExternalRefs ? { legacyExternalRefs: input.legacyExternalRefs } : {}),
+    dataOrigin: {
+      version: 1 as const,
+      aggregatorProvider: "junction",
+      sourceProviderSlug: "garmin",
+      sourceType: "watch",
+      observedAtRaw: "2026-03-01T08:00:00.000Z",
+      timestampSemantics: "utc" as const,
+      normalizerVersion: input.normalizerVersion,
+    },
+    fields: {
+      metric: input.externalRef.facet!,
+      observationGrain: "summary" as const,
+      value: input.value,
+      unit: "minutes",
+    },
+  };
+}
+
+async function importLegacyClaims(input: {
+  legacy: Record<string, string>;
+  primaries: readonly [Record<string, string>, Record<string, string>];
+  normalizerVersion?: string;
+}) {
+  const vaultRoot = await makeTempDirectory("murph-device-import-legacy-claims");
+  await initializeVault({ vaultRoot, createdAt: "2026-03-01T00:00:00.000Z" });
+  const normalizerVersion = input.normalizerVersion ?? "junction-normalizer.v1";
+  const stored = await importDeviceBatch({
+    vaultRoot,
+    provider: "junction",
+    importedAt: "2026-03-01T09:00:00.000Z",
+    events: [legacyClaimObservation({ externalRef: input.legacy, normalizerVersion, value: 50 })],
+  });
+  const claims = {
+    vaultRoot,
+    provider: "junction",
+    importedAt: "2026-03-01T10:00:00.000Z",
+    events: input.primaries.map((externalRef, index) => legacyClaimObservation({
+      externalRef,
+      legacyExternalRefs: [input.legacy],
+      normalizerVersion,
+      value: index === 0 ? 60 : 50,
+    })),
+  };
+  return { claims, storedId: stored.events[0]!.id, vaultRoot };
+}
+
+test("importDeviceBatch refuses two claims on one legacy ref outside a superseded sleep window", async () => {
+  const ref = (resourceType: string, resourceId: string, facet: string) => ({
+    system: "junction", resourceType, resourceId, facet,
+  });
+  for (const [label, legacy, primaries] of [
+    [
+      "a non-sleep ref",
+      ref("junction-garmin-activity", "activity-old", "steps"),
+      [ref("junction-garmin-activity", "activity-a", "steps"), ref("junction-garmin-activity", "activity-b", "steps")],
+    ],
+    [
+      "a window ref under a non-session ref",
+      ref("junction-garmin-sleep", "sleep-stage-window", "sleep-deep-minutes"),
+      [ref("junction-garmin-sleep", "sleep-a", "sleep-deep-minutes"), ref("junction-garmin-sleep", "sleep-b", "sleep-deep-minutes")],
+    ],
+    [
+      "a session ref under a session ref",
+      ref("junction-garmin-sleep", "sleep-session-old", "sleep-deep-minutes"),
+      [ref("junction-garmin-sleep", "sleep-session-a", "sleep-deep-minutes"), ref("junction-garmin-sleep", "sleep-session-b", "sleep-deep-minutes")],
+    ],
+  ] as const) {
+    const { claims, vaultRoot } = await importLegacyClaims({ legacy, primaries });
+    try {
+      const before = await snapshotVaultFiles(vaultRoot);
+      await assert.rejects(
+        importDeviceBatch(claims),
+        (error: unknown) => error instanceof VaultError
+          && error.code === "EVENT_EXTERNAL_REF_ALIAS_CONFLICT"
+          && error.message.includes("matched multiple incoming device events"),
+        label,
+      );
+      assert.deepEqual(await snapshotVaultFiles(vaultRoot), before, label);
+    } finally {
+      await fs.rm(vaultRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test("importDeviceBatch hands a superseded sleep window record to the cycle session holding its values", async () => {
+  const window = {
+    system: "junction",
+    resourceType: "junction-garmin-sleep",
+    resourceId: "sleep-stage-window",
+    facet: "sleep-deep-minutes",
+  };
+  const sessionA = { ...window, resourceId: "sleep-session-a" };
+  const sessionB = { ...window, resourceId: "sleep-session-b" };
+  const { claims, storedId, vaultRoot } = await importLegacyClaims({
+    legacy: window,
+    primaries: [sessionA, sessionB],
+    normalizerVersion: "junction-sleep-stage-cycle-fallback.v1",
+  });
+  try {
+    const imported = await importDeviceBatch(claims);
+    const latest = collapseEventSpines((await Promise.all(imported.eventShardPaths.map((relativePath) =>
+      readJsonlRecords({ vaultRoot, relativePath })
+    ))).flat() as EventRecord[]);
+    assert.deepEqual(
+      latest.map((record) => [
+        record.id === storedId,
+        record.externalRef?.resourceId,
+        record.kind === "observation" ? record.value : null,
+      ]).sort(),
+      [[false, "sleep-session-a", 60], [true, "sleep-session-b", 50]],
+    );
+  } finally {
+    await fs.rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test("Junction workout trust changes append exactly one revision and public edits clear device trust", async () => {
+  const vaultRoot = await makeTempDirectory("workout-revision");
+  await initializeVault({ vaultRoot });
+  const event = buildJunctionStyleWorkoutEvent();
+  const origin = { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "junction-workout.v2" };
+  const ingest = (normalizerVersion: string, edited: boolean) => importDeviceBatch({ vaultRoot, provider: "junction",
+    evidenceParts: [{ role: "workout", fileName: "workout.json", content: { edited } }],
+    importedAt: event.recordedAt, events: [{ ...event, evidenceRoles: ["workout"], dataOrigin: { ...origin, normalizerVersion } }] });
+  for (const [i, stamp] of ["junction-workout.v2","junction-normalizer.v1","junction-workout.v2",
+    "junction-workout.v2","junction-normalizer.v1"].entries()) {
+    const result = await ingest(stamp, i >= 3);
+    const rows = await readJsonlRecords({ vaultRoot, relativePath: result.eventShardPaths[0] ?? "ledger/events/2026/2026-06.jsonl" });
+    assert.equal(rows.length, [1,2,2,2,2][i]);
+    assert.equal(rows.at(-1)?.dataOrigin && (rows.at(-1)?.dataOrigin as typeof origin).normalizerVersion === "junction-workout.v2",i === 0);
+    assert.equal(rows.at(-1)?.id, rows[0]?.id);
+  }
+  const payload = { ...event.fields, kind: event.kind, source: "device", title: "Morning activity",
+    occurredAt: event.occurredAt, externalRef: event.externalRef, dataOrigin: origin, distanceKm: 3.2 };
+  await importEventBatch({ vaultRoot, apply: true, payloads: [payload] });
+  const imported = await findEventByExternalRef({ vaultRoot, ...event.externalRef });
+  assert.ok(imported);
+  assert.equal(imported.dataOrigin?.normalizerVersion, undefined);
+  const edited = await upsertEvent({ vaultRoot, payload: { ...payload, id: imported.id, distanceKm: 3.6 } });
+  assert.equal(edited.event.dataOrigin?.normalizerVersion, undefined);
+});
+
+test("WHOOP upgrades an unstamped same-revision workout and redacts a genuine conflict", async () => {
+  const vaultRoot = await makeTempDirectory("workout-provider-migration");
+  await initializeVault({ vaultRoot });
+  const event = buildJunctionStyleWorkoutEvent();
+  const externalRef = { system: "whoop", resourceType: "workout", resourceId: "summit-track", version: event.recordedAt };
+  const baseline = { ...event, externalRef };
+  const stamp = { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "whoop-typed-workout.v1" };
+  await importDeviceBatch({ vaultRoot, provider: "whoop", events: [baseline] });
+  const upgraded = { ...baseline, dataOrigin: stamp };
+  const batch = { vaultRoot, provider: "whoop", events: [upgraded, { ...baseline, externalRef: { ...externalRef, resourceId: "second-track" } }] };
+  await importDeviceBatch(batch);
+  assert.equal((await findEventByExternalRef({ vaultRoot, ...externalRef }))?.dataOrigin?.normalizerVersion, stamp.normalizerVersion);
+  assert.ok(await findEventByExternalRef({ vaultRoot, ...externalRef, resourceId: "second-track" }));
+  await assert.rejects(() => importDeviceBatch({ ...batch, events: [{ ...upgraded, fields: { ...event.fields, distanceKm: 7 } }] }),
+    (e: unknown) => e instanceof VaultError && e.code === "EVENT_SOURCE_REVISION_CONFLICT" &&
+      !e.message.includes(externalRef.resourceId) && !e.message.includes(externalRef.version));
+});
+
+test.each(["junction","whoop"])("public re-import preserves an identical %s stamped workout", async system => {
+  const vaultRoot = await makeTempDirectory("identical-workout");
+  await initializeVault({vaultRoot});
+  const event = buildJunctionStyleWorkoutEvent();
+  const externalRef = {system,resourceType:"workout",resourceId:"resource-lake",
+    ...(system === "whoop" && {version:event.recordedAt})};
+  const normalizerVersion = system === "whoop" ? "whoop-typed-workout.v1" : "junction-workout.v2";
+  const result = await importDeviceBatch({vaultRoot,provider:system,events:[{...event,externalRef,
+    dataOrigin:{version:1, sourceProviderSlug:"whoop",normalizerVersion}}]});
+  const [saved] = await readJsonlRecords({vaultRoot,relativePath:result.eventShardPaths[0]!});
+  const payload = { ...event.fields, kind:event.kind, occurredAt:event.occurredAt, recordedAt:event.recordedAt,
+    source:"device",title:event.title,externalRef,dataOrigin:{version:1,sourceProviderSlug:"whoop",normalizerVersion},
+    timeZone:saved!.timeZone, rawRefs:saved!.rawRefs };
+  await importEventBatch({vaultRoot,apply:true,payloads:[payload]});
+  const replay = await readJsonlRecords({vaultRoot,relativePath:result.eventShardPaths[0]!});
+  assert.deepEqual(replay,[saved]);
+  if (system === "whoop") await assert.rejects(
+    importEventBatch({vaultRoot,apply:true,payloads:[{...payload,distanceKm:8}]}),
+    (error: unknown) => error instanceof VaultError && error.code === "EVENT_SOURCE_REVISION_CONFLICT" &&
+      !error.message.includes(externalRef.resourceId) && !error.message.includes(event.recordedAt));
+});
+
+test("a stale workout revocation preserves newer measurements and survives a later grant", async () => {
+  const vaultRoot = await makeTempDirectory("stale-workout");
+  await initializeVault({vaultRoot});
+  const event = buildJunctionStyleWorkoutEvent();
+  const ref = { system: "whoop", resourceType: "workout", resourceId: "lake-loop" };
+  const ingest = (version: string, trusted: boolean, distanceKm: number) => importDeviceBatch({
+    vaultRoot, provider: "whoop", events: [{ ...event, externalRef: { ...ref, version },
+      dataOrigin: { version: 1, sourceProviderSlug: "whoop", normalizerVersion: trusted ? "whoop-typed-workout.v1" : "whoop-normalizer.v1" },
+      fields: { ...event.fields, distanceKm, workout: { ...event.fields.workout, deviceWorkoutRevoked: trusted ? undefined : true } } }],
+  });
+  const older = "2029-02-01T10:00:00Z", newer = "2029-02-02T10:00:00Z", latest = "2029-02-03T10:00:00Z";
+  await ingest(newer,true,4);
+  await ingest(older,false,3);
+  const saved = await findEventByExternalRef({vaultRoot,...ref});
+  assert.equal(saved?.externalRef?.version,newer);
+  assert.equal(saved?.kind === "activity_session" && saved.distanceKm,4);
+  assert.notEqual(saved?.dataOrigin?.normalizerVersion,"whoop-typed-workout.v1");
+  await ingest(latest,true,5);
+  const updated = await findEventByExternalRef({vaultRoot,...ref});
+  assert.equal(updated?.kind === "activity_session" && updated.distanceKm,5);
+  assert.notEqual(updated?.dataOrigin?.normalizerVersion,"whoop-typed-workout.v1");
+});
+
+test.each([false,true])("an unscoped correction revokes the earlier Junction resource in either arrival order (correction first %s)", async correctionFirst => {
+  const vaultRoot = await makeTempDirectory("scoped-workout");
+  await initializeVault({vaultRoot});
+  const event = buildJunctionStyleWorkoutEvent();
+  const dataOrigin = {version:1,sourceProviderSlug:"whoop"};
+  const grant = { ...event,dataOrigin:{...dataOrigin,normalizerVersion:"junction-workout.v2"} };
+  const correction = {...event,externalRef:{...event.externalRef,resourceId:"unscoped-session"},dataOrigin,
+    fields:{activityType:"running",workout:{deviceWorkoutRevoked:true,sourceWorkoutId:event.fields.workout.sourceWorkoutId,exercises:[]}}};
+  for (const revision of correctionFirst ? [correction,grant] : [grant,correction,grant]) {
+    await importDeviceBatch({vaultRoot,provider:"junction",events:[revision]});
+  }
+  const saved = await findEventByExternalRef({vaultRoot,...(correctionFirst ? correction : grant).externalRef});
+  assert.ok(saved);
+  assert.notEqual(saved.dataOrigin?.normalizerVersion,"junction-workout.v2");
+});
+
+test("Junction preserves its first canonical reference for a moved workout within one account", async () => {
+  const vaultRoot = await makeTempDirectory("account-workout");
+  await initializeVault({vaultRoot});
+  const base = buildJunctionStyleWorkoutEvent();
+  const event = { ...base, dataOrigin:{ version:1,sourceProviderSlug:"garmin",normalizerVersion:"junction-workout.v2" } };
+  const first = {...event, fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa"}}};
+  const changed = {...event,occurredAt:"2034-04-11T08:45:00Z",externalRef:{...event.externalRef,resourceId:"changed-scope",version:"2034-04-11T10:00:00Z"},
+    fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa"}}};
+  await importDeviceBatch({vaultRoot,provider:"junction",events:[first]});
+  await importDeviceBatch({vaultRoot,provider:"junction",events:[changed]});
+  const saved = await findEventByExternalRef({vaultRoot,...first.externalRef});
+  assert.equal(saved?.occurredAt,new Date(changed.occurredAt).toISOString());
+  assert.equal(saved?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  assert.ok(!await findEventByExternalRef({vaultRoot,...changed.externalRef}));
+  const separate = {...changed,fields:{...changed.fields,workout:{...changed.fields.workout,workoutAccountKey:"cccccccccccccccc"}}};
+  await importDeviceBatch({vaultRoot,provider:"junction",events:[separate]});
+  assert.ok(await findEventByExternalRef({vaultRoot,...separate.externalRef}));
 });

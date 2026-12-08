@@ -41,13 +41,17 @@ type StoredAutomationRecord = {
   summary: string | null
   tags: string[]
   title: string
+  updatedAt?: string
 }
 
 const managedAutomationMocks = vi.hoisted(() => ({
   applyAssistantSelfDeliveryTargetDefaults: vi.fn(),
+  clearAssistantCronCanonicalContinuityBindings: vi.fn(),
   getAssistantChannelAdapter: vi.fn(),
+  inferAssistantBindingDelivery: vi.fn(),
   listAutomations: vi.fn(),
   loadVault: vi.fn(),
+  readAssistantCronCanonicalRuntimeStore: vi.fn(),
   patchAutomation: vi.fn(),
   prepareExperimentLifecycleAutomations: vi.fn(),
   reconcileAutomationSupportSeriesNamespace: vi.fn(),
@@ -58,6 +62,13 @@ const managedAutomationMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@murphai/core', () => ({
+  isVaultError: (error: unknown) => Boolean(
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    error.code.startsWith('VAULT_'),
+  ),
   listAutomations: managedAutomationMocks.listAutomations,
   loadVault: managedAutomationMocks.loadVault,
   patchAutomation: managedAutomationMocks.patchAutomation,
@@ -70,6 +81,12 @@ vi.mock('@murphai/core', () => ({
 vi.mock('../src/assistant/experiment-support-automations.ts', () => ({
   prepareExperimentLifecycleAutomations:
     managedAutomationMocks.prepareExperimentLifecycleAutomations,
+}))
+
+vi.mock('../src/assistant/cron/runtime-state.ts', () => ({
+  clearAssistantCronCanonicalContinuityBindings:
+    managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings,
+  readAssistantCronCanonicalRuntimeStore: managedAutomationMocks.readAssistantCronCanonicalRuntimeStore,
 }))
 
 vi.mock('../src/assistant/cron/authoring.ts', () => ({
@@ -124,7 +141,7 @@ vi.mock('../src/assistant/channel-adapters.ts', () => ({
   getAssistantChannelAdapter: managedAutomationMocks.getAssistantChannelAdapter,
   // The shared route rules in cron/targets.ts resolve binding deliveries
   // through the channel adapters; managed seeds always carry explicit routes.
-  inferAssistantBindingDelivery: vi.fn(() => null),
+  inferAssistantBindingDelivery: managedAutomationMocks.inferAssistantBindingDelivery,
 }))
 
 import {
@@ -189,6 +206,8 @@ const legacyOnboardingFollowupInstructions = [
 ].join('\n')
 
 beforeEach(() => {
+  managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings.mockReset().mockResolvedValue(false)
+  managedAutomationMocks.readAssistantCronCanonicalRuntimeStore.mockReset().mockResolvedValue({ version: 1, jobs: [] })
   managedAutomationMocks.prepareExperimentLifecycleAutomations
     .mockReset()
     .mockResolvedValue({ processedCount: 0, seeds: [] })
@@ -207,6 +226,9 @@ beforeEach(() => {
   managedAutomationMocks.getAssistantChannelAdapter
     .mockReset()
     .mockImplementation((channel) => channel ? { channel } : null)
+  managedAutomationMocks.inferAssistantBindingDelivery
+    .mockReset()
+    .mockImplementation(() => null)
   managedAutomationMocks.applyAssistantSelfDeliveryTargetDefaults
     .mockReset()
     .mockResolvedValue({
@@ -286,6 +308,7 @@ beforeEach(() => {
       assistantTargetOverride?: StoredAutomationRecord['assistantTargetOverride']
       continuityPolicy?: 'fresh' | 'preserve'
       contextReferences?: StoredAutomationRecord['contextReferences']
+      expectedUpdatedAt?: string
       instructions?: string
       lookup: string
       route?: StoredAutomationRecord['route']
@@ -301,7 +324,17 @@ beforeEach(() => {
           record.automationId === input.lookup || record.slug === input.lookup
         )
       if (!existing) {
-        throw new Error('Automation was not found.')
+        throw Object.assign(new Error('Automation was not found.'), {
+          code: 'VAULT_AUTOMATION_MISSING',
+        })
+      }
+      if (
+        input.expectedUpdatedAt !== undefined &&
+        input.expectedUpdatedAt !== existing.updatedAt
+      ) {
+        throw Object.assign(new Error('Automation changed before the patch could be applied.'), {
+          code: 'VAULT_AUTOMATION_CONFLICT',
+        })
       }
 
       const record: StoredAutomationRecord = {
@@ -325,7 +358,9 @@ beforeEach(() => {
         slug: input.slug ?? existing.slug,
         status: input.status ?? existing.status,
         summary: input.summary === undefined ? existing.summary : input.summary,
-        tags: input.tags ?? existing.tags,
+        tags: (input.tags ?? existing.tags).filter(
+          (tag) => tag !== 'system:managed-automation:route-unavailable-pause',
+        ),
         title: input.title ?? existing.title,
       }
 
@@ -363,7 +398,9 @@ beforeEach(() => {
         route: input.route,
         schedule: input.schedule,
         summary: input.summary ?? existing.summary,
-        tags: input.tags ?? existing.tags,
+        tags: (input.tags ?? existing.tags).filter(
+          (tag) => tag !== 'system:managed-automation:route-unavailable-pause',
+        ),
         title: input.title,
       }
       managedAutomationMocks.records.set(record.automationId, record)
@@ -964,7 +1001,7 @@ describe('applyMurphManagedAutomations', () => {
     expect(insightSeed.schedule.expression).toBe('0 12 * * 0')
     expect(insightSeed.instructions).toContain('On this scheduled weekly run')
     expect(insightSeed.assistantTargetOverride).toEqual({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'high',
     })
     expect(insightSeed.instructions).not.toContain('Sunday at noon local time')
@@ -1021,7 +1058,7 @@ describe('applyMurphManagedAutomations', () => {
       'A monthly check for one user-relevant health friction worth offering help with.',
     )
     expect(seed.assistantTargetOverride).toEqual({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'high',
     })
     expect(seed.tags).toContain('murph-managed:monthly-improvement-coach')
@@ -1134,8 +1171,10 @@ describe('applyMurphManagedAutomations', () => {
     expect(seed.continuityPolicy).toBe('fresh')
     expect(seed.hostedRuntimeOnly).toBe(true)
     expect(seed.assistantTargetOverride).toEqual({ reasoningEffort: 'high' })
-    expect(seed.instructions).toContain('lightweight list of likely tips')
-    expect(seed.instructions).toContain('who gets teased about what')
+    expect(seed.instructions).toContain('Only a `user:` entry can add an item or keep one alive')
+    expect(seed.instructions).toContain('## Worn out')
+    expect(seed.instructions).toContain('Murph bringing it up never counts')
+    expect(seed.instructions).toContain('Cleaning an older page')
     expect(seed.instructions).toContain(
       'Never copy a raw handle into the page',
     )
@@ -1143,16 +1182,12 @@ describe('applyMurphManagedAutomations', () => {
     expect(seed.instructions).toContain('`## Explicit setup` section')
     expect(seed.instructions).toContain('preserve that section verbatim')
     expect(seed.instructions).toContain('explicit request to revise or forget it')
-    expect(seed.instructions).toContain('Target roughly 2-6 KiB')
+    expect(seed.instructions).toContain('Target roughly 1-4 KiB')
     expect(seed.instructions).toContain('20 KiB as a generous soft ceiling')
     expect(seed.instructions).toContain('never a write gate')
-    expect(seed.instructions).toContain(
-      'is itself a material maintenance improvement even when no new room lore emerged',
-    )
-    expect(seed.instructions).toContain('Treat the page as advisory')
-    expect(seed.instructions).toContain(
-      'do not encode a blanket "most turns use none" rule',
-    )
+    expect(seed.instructions).toContain('is itself a material improvement')
+    expect(seed.instructions).toContain('The page is advisory')
+    expect(seed.instructions).toContain('It never tells Murph to make a joke')
     expect(seed.instructions).toContain(
       `{"kind":"skip","privateSummary":"${MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_PRIVATE_SUMMARY}"}`,
     )
@@ -1530,7 +1565,7 @@ describe('applyMurphManagedAutomations', () => {
       title: 'Monthly improvement coach',
     })
     expect(improvementCoachRecord?.assistantTargetOverride).toEqual({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'high',
     })
     expect(improvementCoachRecord?.schedule).toEqual({
@@ -1647,7 +1682,7 @@ describe('applyMurphManagedAutomations', () => {
       override: { model: 'gpt-5.6-luna', reasoningEffort: 'high' },
     },
     { label: 'previous Sol low model', override: { model: 'gpt-6-sol', reasoningEffort: 'low' } },
-    { label: 'previous Sol high model', override: { model: 'gpt-6-sol', reasoningEffort: 'high' } },
+    { label: 'previous Sol high model', override: { model: 'gpt-6.1-sol', reasoningEffort: 'high' } },
   ])('reconciles Journal $label to GPT-6 Luna xhigh without changing other jobs or reading member preferences', async ({ override }) => {
     const options = {
       defaultRoute,
@@ -1748,7 +1783,7 @@ describe('applyMurphManagedAutomations', () => {
       route: defaultRoute,
       schedule: {
         kind: 'cron',
-        expression: '0 3 * * 1,3,5',
+        expression: expect.stringMatching(/^\d{1,2} 3 \* \* 1,3,5$/u),
       },
       slug: 'overnight-memory-consolidation',
       status: 'active',
@@ -1823,7 +1858,10 @@ describe('applyMurphManagedAutomations', () => {
       ),
     ).toMatchObject({
       route: groupChatRoute,
-      schedule: { kind: 'cron', expression: '0 4 * * 2,5' },
+      schedule: {
+        kind: 'cron',
+        expression: expect.stringMatching(/^\d{1,2} 4 \* \* 2,5$/u),
+      },
       status: 'active',
     })
     expect(
@@ -2143,7 +2181,7 @@ describe('applyMurphManagedAutomations', () => {
     expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID))
       .toEqual(expect.objectContaining({
         assistantTargetOverride: {
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           reasoningEffort: 'high',
         },
         schedule: {
@@ -3346,5 +3384,414 @@ describe('managed Journal calendar read window', () => {
     for (const occurrence of [null, 'invalid']) {
       expect(buildMurphManagedJournalCalendarWindowInstructions(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID, occurrence)).toBeNull()
     }
+  })
+})
+
+
+describe('morning Journal schedule spread', () => {
+  const seed = resolveMurphManagedAutomationSeed(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)!
+  const options = {
+    defaultRoute,
+    now: new Date('2026-11-17T07:00:00.000Z'),
+    runtimeEnv: { [HOSTED_RUNTIME_PROCESS_ENV]: '1' },
+    seeds: [seed],
+    vaultRoot,
+  }
+
+  it('uses a stable vault slot across dates and moved paths and reaches all 30 minute slots', async () => {
+    await applyMurphManagedAutomations(options)
+    expect(managedAutomationMocks.records.get(seed.automationId)?.schedule)
+      .toEqual({ kind: 'dailyLocal', localTime: '08:10' })
+    managedAutomationMocks.records.clear()
+    await applyMurphManagedAutomations({ ...options, vaultRoot: `${vaultRoot}-moved`, now: new Date('2026-11-18T07:00:00Z') })
+    expect(managedAutomationMocks.records.get(seed.automationId)?.schedule)
+      .toEqual({ kind: 'dailyLocal', localTime: '08:10' })
+
+    const slots = new Set<string>()
+    for (let index = 0; index < 600; index += 1) {
+      managedAutomationMocks.records.clear()
+      managedAutomationMocks.loadVault.mockResolvedValue({ metadata: { vaultId: `vault_journal_synthetic_${index}` } })
+      await applyMurphManagedAutomations(options)
+      const schedule = managedAutomationMocks.records.get(seed.automationId)?.schedule
+      expect(schedule?.kind).toBe('dailyLocal')
+      if (schedule?.kind !== 'dailyLocal') throw new Error('Expected daily Journal schedule')
+      expect(schedule.localTime).toMatch(/^08:[0-2][0-9]$/u)
+      slots.add(schedule.localTime)
+    }
+    expect(slots.size).toBe(30)
+  })
+
+  it('migrates an existing 08:00 record once without flapping', async () => {
+    await applyMurphManagedAutomations(options)
+    const record = managedAutomationMocks.records.get(seed.automationId)!
+    managedAutomationMocks.records.set(seed.automationId, { ...record, schedule: { kind: 'dailyLocal', localTime: '08:00' } })
+    managedAutomationMocks.upsertAutomation.mockClear()
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ updated: 1 })
+    expect(managedAutomationMocks.records.get(seed.automationId)?.schedule).toEqual(record.schedule)
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ updated: 0, skipped: 1 })
+    expect(managedAutomationMocks.upsertAutomation).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['paused', 'archived'] as const)('leaves %s records untouched even without a stable key', async (status) => {
+    await applyMurphManagedAutomations(options)
+    const record = { ...managedAutomationMocks.records.get(seed.automationId)!, status, schedule: { kind: 'dailyLocal' as const, localTime: '08:00' } }
+    managedAutomationMocks.records.set(seed.automationId, record)
+    managedAutomationMocks.loadVault.mockClear().mockRejectedValue(new Error('metadata unavailable'))
+    managedAutomationMocks.upsertAutomation.mockClear()
+    await expect(applyMurphManagedAutomations(options)).resolves.toEqual({ created: 0, updated: 0, skipped: 1 })
+    expect(managedAutomationMocks.records.get(seed.automationId)).toEqual(record)
+    expect(managedAutomationMocks.upsertAutomation).not.toHaveBeenCalled()
+    expect(managedAutomationMocks.loadVault).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('skips and requests retry without a vault id (existing: %s)', async (existing) => {
+    if (existing) {
+      await applyMurphManagedAutomations(options)
+      const record = managedAutomationMocks.records.get(seed.automationId)!
+      managedAutomationMocks.records.set(seed.automationId, { ...record, schedule: { kind: 'dailyLocal', localTime: '08:00' } })
+    }
+    const before = managedAutomationMocks.records.get(seed.automationId)
+    for (const metadata of [{}, { vaultId: '   ' }]) {
+      managedAutomationMocks.loadVault.mockResolvedValue({ metadata })
+      managedAutomationMocks.upsertAutomation.mockClear()
+      await expect(applyMurphManagedAutomations(options)).resolves.toEqual({ created: 0, updated: 0, skipped: 1, stableKeyRetryNeeded: true })
+      expect(managedAutomationMocks.records.get(seed.automationId)).toEqual(before)
+      expect(managedAutomationMocks.upsertAutomation).not.toHaveBeenCalled()
+    }
+    const error = new Error('metadata unavailable')
+    managedAutomationMocks.loadVault.mockRejectedValue(error)
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ skipped: 1, stableKeyRetryNeeded: true, stableKeyFailure: error })
+  })
+})
+
+describe('managed maintenance minute spreading', () => {
+  it.each([
+    {
+      automationId: MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
+      baseExpression: '0 3 * * 1,3,5',
+      label: 'overnight memory consolidation',
+      pattern: /^([0-5]?[0-9]) 3 \* \* 1,3,5$/u,
+      route: defaultRoute,
+    },
+    {
+      automationId: MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
+      baseExpression: '0 4 * * 2,5',
+      label: 'group room model consolidation',
+      pattern: /^([0-5]?[0-9]) 4 \* \* 2,5$/u,
+      route: groupChatRoute,
+    },
+  ])('spreads $label across all 60 minutes deterministically and migrates existing :00 records once', async ({
+    automationId,
+    baseExpression,
+    pattern,
+    route,
+  }) => {
+    const seed = MURPH_MANAGED_AUTOMATIONS.find((entry) => entry.automationId === automationId)!
+    const options = {
+      defaultRoute: route,
+      now: new Date('2026-12-04T12:00:00.000Z'),
+      runtimeEnv: { [HOSTED_RUNTIME_PROCESS_ENV]: '1' },
+      seeds: [seed],
+      vaultRoot,
+    }
+
+    await applyMurphManagedAutomations(options)
+    const first = managedAutomationMocks.records.get(automationId)?.schedule
+    expect(first?.kind).toBe('cron')
+    if (first?.kind !== 'cron') throw new Error('Expected cron maintenance schedule')
+    expect(first.expression).toMatch(pattern)
+
+    // Migrate an existing legacy :00 record once without flapping.
+    managedAutomationMocks.records.set(automationId, {
+      ...managedAutomationMocks.records.get(automationId)!,
+      schedule: { kind: 'cron', expression: baseExpression },
+    })
+    managedAutomationMocks.upsertAutomation.mockClear()
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ updated: 1 })
+    expect(managedAutomationMocks.records.get(automationId)?.schedule).toEqual(first)
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ updated: 0, skipped: 1 })
+    expect(managedAutomationMocks.upsertAutomation).toHaveBeenCalledTimes(1)
+
+    const minutes = new Set<string>()
+    for (let index = 0; index < 800; index += 1) {
+      managedAutomationMocks.records.clear()
+      managedAutomationMocks.loadVault.mockResolvedValue({
+        metadata: { vaultId: `vault_maintenance_spread_${index}` },
+      })
+      await applyMurphManagedAutomations(options)
+      const schedule = managedAutomationMocks.records.get(automationId)?.schedule
+      expect(schedule?.kind).toBe('cron')
+      if (schedule?.kind !== 'cron') throw new Error('Expected cron maintenance schedule')
+      const match = pattern.exec(schedule.expression)
+      expect(match).not.toBeNull()
+      minutes.add(match![1]!)
+    }
+    expect(minutes.size).toBe(60)
+  })
+})
+
+describe('route-unavailable managed automation recovery', () => {
+  const hostPauseTag = 'system:managed-automation:route-unavailable-pause'
+  const staleLinqRoute = {
+    channel: 'linq',
+    deliverySource: null,
+    deliveryTarget: 'stale-linq-chat',
+    identityId: null,
+    participantId: null,
+    threadId: null,
+    threadIsDirect: true,
+  } as const
+  const liveTelegramRoute = {
+    channel: 'telegram',
+    deliverySource: null,
+    deliveryTarget: 'tg-live-77',
+    identityId: null,
+    participantId: null,
+    threadId: 'tg-live-77',
+    threadIsDirect: true,
+  } as const
+
+  it('reactivates and rebinds route-unavailable paused member automations on a live direct foreground route without unpausing user-paused ones', async () => {
+    const hostedEnv = { [HOSTED_RUNTIME_PROCESS_ENV]: '1' }
+    await applyMurphManagedAutomations({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    await ensureAutomaticMealCloseoutAutomation({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+
+    const digest = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)!
+    const journal = managedAutomationMocks.records.get(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)!
+    const mealCloseout = managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)!
+    const insight = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)!
+
+    managedAutomationMocks.records.set(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID, {
+      ...digest,
+      status: 'paused',
+      tags: [...digest.tags, hostPauseTag],
+    })
+    managedAutomationMocks.records.set(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID, {
+      ...journal,
+      status: 'paused',
+      tags: [...journal.tags, hostPauseTag],
+    })
+    managedAutomationMocks.records.set(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, {
+      ...mealCloseout,
+      status: 'paused',
+      tags: [...mealCloseout.tags, hostPauseTag],
+    })
+    // User-paused without the host marker tag must stay paused.
+    managedAutomationMocks.records.set(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID, {
+      ...insight,
+      status: 'paused',
+    })
+
+    // Background pass without an explicit live defaultRoute must not reactivate from stale vault routes.
+    await applyMurphManagedAutomations({
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)?.status).toBe('paused')
+
+    // Unknown audience (threadIsDirect omitted) must not reactivate or clear the marker.
+    await applyMurphManagedAutomations({
+      defaultRoute: {
+        channel: 'telegram',
+        deliverySource: null,
+        deliveryTarget: 'tg-unknown-audience',
+        identityId: null,
+        participantId: null,
+        threadId: 'tg-unknown-audience',
+      },
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)?.tags).toContain(hostPauseTag)
+
+    // Foreground turn with a known direct route reactivates and rebinds all route-unavailable records via versioned patch.
+    await applyMurphManagedAutomations({
+      defaultRoute: liveTelegramRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+
+    for (const automationId of [
+      MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID,
+      MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+    ]) {
+      const updated = managedAutomationMocks.records.get(automationId)
+      expect(updated?.status).toBe('active')
+      expect(updated?.route).toEqual(liveTelegramRoute)
+      expect(updated?.tags).not.toContain(hostPauseTag)
+    }
+    expect(managedAutomationMocks.records.get(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)?.schedule).toEqual(
+      journal.schedule,
+    )
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)?.route).toEqual(staleLinqRoute)
+    expect(managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID }),
+    )
+    expect(managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID }),
+    )
+  })
+
+  it('recovers a host-paused weekly digest with a queued device-activity one-shot without overwriting its payload', async () => {
+    const hostedEnv = { [HOSTED_RUNTIME_PROCESS_ENV]: '1' }
+    await applyMurphManagedAutomations({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    const digest = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)!
+    const queuedSchedule = { at: '2026-12-02T14:30:00.000Z', kind: 'at' as const }
+    const queuedInstructions = 'Deliver the queued post-sleep weekly digest occurrence.'
+    managedAutomationMocks.records.set(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID, {
+      ...digest,
+      instructions: queuedInstructions,
+      schedule: queuedSchedule,
+      status: 'paused',
+      tags: [...digest.tags, 'custom-queued-tag', hostPauseTag],
+      updatedAt: '2026-12-01T12:00:00.000Z',
+    })
+
+    await applyMurphManagedAutomations({
+      defaultRoute: liveTelegramRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+
+    const recovered = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)!
+    expect(recovered.status).toBe('active')
+    expect(recovered.route).toEqual(liveTelegramRoute)
+    expect(recovered.schedule).toEqual(queuedSchedule)
+    expect(recovered.instructions).toBe(queuedInstructions)
+    expect(recovered.tags).toContain('custom-queued-tag')
+    expect(recovered.tags).not.toContain(hostPauseTag)
+    expect(managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID }),
+    )
+  })
+
+  it('recovers meal closeout from capture-envelope threadId-only and verified email routes and respects concurrent version conflicts', async () => {
+    const hostedEnv = { [HOSTED_RUNTIME_PROCESS_ENV]: '1' }
+    await ensureAutomaticMealCloseoutAutomation({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    const initial = managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)!
+
+    // Capture envelope passes threadId with deliveryTarget: null for Linq/Telegram.
+    managedAutomationMocks.inferAssistantBindingDelivery.mockImplementation((input?: {
+      channel?: string | null
+      conversation?: { threadId?: string | null } | null
+    }) => (
+      (input?.channel === 'telegram' || input?.channel === 'linq') && input.conversation?.threadId
+        ? { kind: 'thread', target: input.conversation.threadId }
+        : null
+    ))
+    managedAutomationMocks.records.set(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, {
+      ...initial,
+      status: 'paused',
+      tags: [...initial.tags, hostPauseTag],
+    })
+    await ensureAutomaticMealCloseoutAutomation({
+      defaultRoute: {
+        channel: 'telegram',
+        deliverySource: null,
+        deliveryTarget: null,
+        identityId: null,
+        participantId: null,
+        threadId: 'tg-capture-thread-9',
+        threadIsDirect: true,
+      },
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    expect(managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)).toMatchObject({
+      route: {
+        channel: 'telegram',
+        deliveryTarget: null,
+        threadId: 'tg-capture-thread-9',
+        threadIsDirect: true,
+      },
+      status: 'active',
+    })
+
+    // Capture envelope verified email fallback also reactivates meal closeout.
+    const afterThread = managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)!
+    managedAutomationMocks.records.set(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, {
+      ...afterThread,
+      status: 'paused',
+      tags: [...afterThread.tags, hostPauseTag],
+    })
+    await ensureAutomaticMealCloseoutAutomation({
+      defaultRoute: {
+        channel: 'email',
+        deliverySource: null,
+        deliveryTarget: 'member@example.test',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    expect(managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)).toMatchObject({
+      route: {
+        channel: 'email',
+        deliveryTarget: 'member@example.test',
+        threadId: null,
+        threadIsDirect: true,
+      },
+      status: 'active',
+    })
+
+    // Concurrent revision change between showAutomation and patchAutomation must not overwrite.
+    const beforeConflict = managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)!
+    managedAutomationMocks.records.set(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, {
+      ...beforeConflict,
+      status: 'paused',
+      tags: [...beforeConflict.tags, hostPauseTag],
+      updatedAt: '2026-12-01T10:00:00.000Z',
+    })
+    const originalPatch = managedAutomationMocks.patchAutomation.getMockImplementation()!
+    managedAutomationMocks.patchAutomation.mockImplementationOnce(async (patchInput) => {
+      const current = managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)!
+      managedAutomationMocks.records.set(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, {
+        ...current,
+        status: 'archived',
+        updatedAt: '2026-12-01T10:05:00.000Z',
+      })
+      return await originalPatch(patchInput)
+    })
+    await applyMurphManagedAutomations({
+      defaultRoute: liveTelegramRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    expect(managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)?.status).toBe('archived')
   })
 })

@@ -7,7 +7,7 @@ import { expect, it } from 'vitest'
 import { buildMurphHostedPermissionProfileTomlLines } from '@murphai/hosted-execution/assistant-permissions'
 
 import { executeCodexAppServerTurn, resolveMurphDynamicTools, stopWarmCodexAppServer } from '../src/assistant-codex.js'
-import { buildAssistantSystemPromptWithCacheMetadata } from '../src/assistant/system-prompt.js'
+import { buildAssistantSystemPromptResult } from '../src/assistant/system-prompt.js'
 import { executeClinicalDocumentExtraction } from '../src/clinical-document-extraction.js'
 import { CacheReplayDiagnostics, type CacheReplayPolicy } from '../scripts/lib/prompt-cache-diagnostics.js'
 import { startCacheReplayProxy } from '../scripts/lib/prompt-cache-proxy.js'
@@ -41,7 +41,7 @@ it.skipIf(!live)('replays synthetic Murph workflows through native Codex with ca
   for (const key of ['PATH', 'TMPDIR', 'LANG', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
     if (process.env[key]) env[key] = process.env[key]
   }
-  const model = 'gpt-6.1-sol'
+  const model = 'gpt-6.2-sol'
   const modelProvider = 'cache-replay'
   await writeFile(path.join(codexHome, 'config.toml'), [
     `model = "${model}"`, `model_provider = "${modelProvider}"`,
@@ -52,7 +52,7 @@ it.skipIf(!live)('replays synthetic Murph workflows through native Codex with ca
     `base_url = ${JSON.stringify(proxy.baseUrl)}`, 'env_key = "MURPH_CACHE_REPLAY_TOKEN"',
     'wire_api = "responses"', 'requires_openai_auth = false',
     `supports_websockets = ${transport === 'websocket'}`, 'stream_idle_timeout_ms = 90000',
-    ...buildMurphHostedPermissionProfileTomlLines(),
+    ...buildMurphHostedPermissionProfileTomlLines(codexHome),
   ].join('\n'), { mode: 0o600 })
   const common = {
     codexCommand: fileURLToPath(new URL('../node_modules/.bin/codex', import.meta.url)),
@@ -76,7 +76,7 @@ it.skipIf(!live)('replays synthetic Murph workflows through native Codex with ca
         expect(result.status).toBe('complete')
         expect(result.records.length).toBeGreaterThan(0)
       } else {
-        const { layers } = buildAssistantSystemPromptWithCacheMetadata({
+        const { layers } = buildAssistantSystemPromptResult({
           assistantCliContract: null, channel: 'imessage',
           cliAccess: { rawCommand: 'vault-cli' },
           currentLocalDate: '2026-09-22', currentTimeZone: 'UTC',

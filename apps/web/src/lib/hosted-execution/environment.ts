@@ -1,3 +1,4 @@
+import { parseCallbackKeyJsonObject, parseCallbackVerificationKey, readCallbackVerificationKeyring, type CallbackVerificationKey } from "@murphai/hosted-execution/auth";
 import {
   normalizeHostedExecutionBaseUrl,
   normalizeHostedExecutionString,
@@ -53,4 +54,28 @@ function parsePositiveInteger(value: string | null, fallback: number, label: str
   }
 
   return parsed;
+}
+
+let lastCallbackKeyring: { keyId: string; jwk: string | null; ring: string | null; keys: ReadonlyMap<string, CallbackVerificationKey> } | undefined;
+
+export function readHostedCloudflareCallbackKeyring(source: EnvSource = process.env): ReadonlyMap<string, CallbackVerificationKey> {
+  const currentKeyId =
+    normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID)
+    ?? "v1";
+  const jwk = normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK);
+  const ring = normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON);
+  if (lastCallbackKeyring?.keyId === currentKeyId && lastCallbackKeyring.jwk === jwk && lastCallbackKeyring.ring === ring) {
+    return lastCallbackKeyring.keys;
+  }
+  const keys = readCallbackVerificationKeyring(currentKeyId, requirePublicJwk(jwk, "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK"), ring);
+  lastCallbackKeyring = { keyId: currentKeyId, jwk, ring, keys };
+  return keys;
+}
+
+function requirePublicJwk(value: string | null, label: string): CallbackVerificationKey {
+  if (!value) {
+    throw new TypeError(`${label} is required for hosted Cloudflare callback verification.`);
+  }
+
+  return parseCallbackVerificationKey(parseCallbackKeyJsonObject(value, label), label);
 }

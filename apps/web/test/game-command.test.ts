@@ -6,6 +6,27 @@ import { GameRuleError } from "@/src/lib/game/rules";
 const PHOTO_KEY = `game/hbm_leo/${"a".repeat(64)}.jpg`;
 const SUMMARY = { durationSec: 60, avgBpm: 120, lowBpm: 100, peakBpm: 140 };
 
+it("accepts explicit Everyone membership without changing omitted profile fields", () => {
+  for (const everyoneJoined of [true, false]) {
+    expect(parseGameCommand({ type: "setProfile", everyoneJoined })).toEqual({ type: "setProfile", everyoneJoined });
+  }
+  expect(parseGameCommand({ type: "setProfile", timeZone: "UTC" })).toEqual({ type: "setProfile", timeZone: "UTC" });
+  for (const everyoneJoined of [null, "true", 1, {}]) {
+    expect(() => parseGameCommand({ type: "setProfile", everyoneJoined })).toThrow(GameRuleError);
+  }
+});
+
+it("accepts the Everyone photo choice alone or with membership", () => {
+  for (const everyonePhoto of [true, false]) {
+    expect(parseGameCommand({ type: "setProfile", everyonePhoto })).toEqual({ type: "setProfile", everyonePhoto });
+    expect(parseGameCommand({ type: "setProfile", everyoneJoined: true, everyonePhoto }))
+      .toEqual({ type: "setProfile", everyoneJoined: true, everyonePhoto });
+  }
+  for (const everyonePhoto of [null, "false", 0, []]) {
+    expect(() => parseGameCommand({ type: "setProfile", everyonePhoto })).toThrow(GameRuleError);
+  }
+});
+
 it("parses Prove it client ids without accepting caller identity or deadline", () => {
   expect(parseGameCommand({ type: "challenge", gameId: "game_prove_it", entryId: "entry_prove_it", memberId: "other", deadlineAt: "later" }))
     .toEqual({ type: "challenge", gameId: "game_prove_it", entryId: "entry_prove_it" });
@@ -29,6 +50,16 @@ function codeOf(run: () => unknown): string {
   }
   return "OK";
 }
+
+it("counts a day on the speaker's word only as their own completion, never with a target", () => {
+  const day = { type: "setDayCompletion", gameId: "game_day_credit", date: "2030-04-01" };
+  expect(parseGameCommand({ ...day, incomplete: false, credit: true })).toEqual({ ...day, incomplete: false, credit: true });
+  expect(parseGameCommand({ ...day, incomplete: false, credit: true, text: "  Read a chapter " })).toEqual({ ...day, incomplete: false, credit: true, text: "Read a chapter" });
+  expect(parseGameCommand({ ...day, incomplete: false })).toEqual({ ...day, incomplete: false });
+  for (const extra of [{ incomplete: false, text: "Read a chapter" }, { incomplete: false, credit: true, text: "" }, { incomplete: false, credit: true, text: "two\nlines" }, { incomplete: false, credit: true, text: "x".repeat(141) }, { incomplete: true, credit: true }, { incomplete: false, credit: false }, { incomplete: false, credit: "yes" }, { incomplete: false, credit: true, memberId: "other" }, { incomplete: false, credit: true, entryId: "entry_other" }]) {
+    expect(() => parseGameCommand({ ...day, ...extra })).toThrow(GameRuleError);
+  }
+});
 
 describe("weekly game command validator", () => {
   it("requires a player id and an explicit private photo upload or null", () => {
@@ -91,6 +122,12 @@ describe("weekly game command validator", () => {
     expect(codeOf(() => parseGameCommand({ ...command, kind: "reps", data: { ...tape, reps: Array(300).fill(tape.reps[0]) } }))).toBe("OK");
   });
 
+  it.each([1e308, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER, 42_195, 1250.5])("bounds route amounts at admission: %s", distanceM => {
+    const command = { type: "post", gameId: "game_route", entryId: "entry_route", kind: "route", mediaKeys: [PHOTO_KEY],
+      data: { activity: "walk", distanceM, durationSec: 600 } };
+    expect(codeOf(() => parseGameCommand(command))).toBe(distanceM > Number.MAX_SAFE_INTEGER ? "INVALID_REQUEST" : "OK");
+  });
+
   it("validates legacy kind requests and defaults new games to free artifact choice", () => {
     const command = { type: "createGame", gameId: "game_checkin", inviteeFirstName: "Ava", terms: {
       tasks: [{ seat: 0, text: "Pushups" }, { seat: 1, text: "Pushups" }],
@@ -117,6 +154,16 @@ describe("weekly game command validator", () => {
       timeZone: "america/new_york",
       type: "setProfile",
     })).toEqual({ firstName: "Leo", timeZone: "America/New_York", type: "setProfile" });
+  });
+
+  it("parses Not for me alone, rejects unknown activities, and distinguishes omission from clearing", () => {
+    expect(parseGameCommand({ type: "setProfile", notForMe: ["dance", "swimming", "dance", "yoga"] }))
+      .toEqual({ type: "setProfile", notForMe: ["swimming", "yoga", "dance"] });
+    expect(parseGameCommand({ type: "setProfile", notForMe: [] })).toEqual({ type: "setProfile", notForMe: [] });
+    expect(parseGameCommand({ type: "setProfile", firstName: "Player" })).not.toHaveProperty("notForMe");
+    for (const notForMe of [["water"], ["unknown"], [1], "swimming", null]) {
+      expect(codeOf(() => parseGameCommand({ type: "setProfile", notForMe }))).toBe("INVALID_REQUEST");
+    }
   });
 
   it("distinguishes profile photo omission, replacement and removal without requiring unrelated fields", () => {
@@ -284,5 +331,17 @@ describe("post reply commands", () => {
     for (const extra of [{ replyId: undefined }, { entryId: "entry_reply" }, { about: "player" }, { gameId: undefined, token: "invite-token" }]) {
       expect(codeOf(() => parseGameCommand({ ...report, ...extra }))).toBe("INVALID_REQUEST");
     }
+  });
+});
+
+
+describe("game reminder command", () => {
+  const command = { type: "setReminders", minutes: 1140, push: true, text: false, offGameIds: ["game_one"] };
+  it("parses the whole state and deduplicates game ids", () => {
+    expect(parseGameCommand({ ...command, offGameIds: ["game_one", "game_one"], actor: "foreign" })).toEqual(command);
+  });
+  it.each([{ minutes: -1 }, { minutes: 1440 }, { minutes: 1.5 }, { minutes: "1140" }, { push: undefined },
+    { push: "true" }, { text: "true" }, { text: undefined }, { offGameIds: undefined }, { offGameIds: [null] }])("refuses invalid preferences %o", invalid => {
+    expect(codeOf(() => parseGameCommand({ ...command, ...invalid }))).toBe("INVALID_REQUEST");
   });
 });

@@ -131,6 +131,7 @@ const TELEGRAM_CHANNEL_ADAPTER = createAssistantChannelAdapter({
         media,
         message,
         replyToMessageId,
+        threadIsDirect,
       })
     }
     if (hasImageMedia(media)) {
@@ -272,6 +273,7 @@ async function sendTelegramVoiceMemoDelivery(input: {
   media: readonly AssistantResponseMedia[]
   message: string
   replyToMessageId?: string | null
+  threadIsDirect?: boolean | null
 }): Promise<{
   cleanupTargetAliases?: string[] | null
   providerMessageId?: string | null
@@ -320,16 +322,20 @@ async function sendTelegramVoiceMemoDelivery(input: {
       voiceMemoRuntimeDependencies,
     )
   } catch (error) {
-    const preparationFallbackText = fallbackText
-      ? composeVoiceMemoFallbackText(text, fallbackText)
-      : text
-    if (!preparationFallbackText) {
+    const fallback = resolveTelegramVoiceMemoPreparationFallback({
+      error,
+      fallbackText,
+      idempotencyKey: input.idempotencyKey ?? null,
+      text,
+      threadIsDirect: input.threadIsDirect ?? null,
+    })
+    if (!fallback) {
       throw error
     }
     const deliveredFallback = await sendTelegramTextDelivery({
       dependencies: input.dependencies,
-      idempotencyKey: fallbackText ? null : input.idempotencyKey ?? null,
-      message: preparationFallbackText,
+      idempotencyKey: fallback.idempotencyKey,
+      message: fallback.message,
       replyToMessageId: input.replyToMessageId ?? null,
       target: input.candidate.target,
     })
@@ -471,6 +477,48 @@ async function sendTelegramTextDelivery(input: {
       )
 }
 
+const TELEGRAM_GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE =
+  'Song generation in a group requires paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+
+function resolveTelegramVoiceMemoPreparationFallback(input: {
+  error: unknown
+  fallbackText: string | null
+  idempotencyKey: string | null
+  text: string | null
+  threadIsDirect?: boolean | null
+}): { idempotencyKey: string | null; message: string } | null {
+  if (input.error instanceof VaultCliError) {
+    if (input.error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED') {
+      return {
+        idempotencyKey: input.idempotencyKey,
+        message:
+          input.threadIsDirect === false
+            ? TELEGRAM_GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE
+            : input.error.message,
+      }
+    }
+    if (
+      input.error.context?.providerErrorCode === 'MURPH_MUSIC_ACCESS_UNAVAILABLE' ||
+      (
+        input.error.context?.operation === 'music' &&
+        input.error.context?.status === 402
+      )
+    ) {
+      return null
+    }
+  }
+  const message = input.fallbackText
+    ? composeVoiceMemoFallbackText(input.text, input.fallbackText)
+    : input.text
+  if (!message) {
+    return null
+  }
+  return {
+    idempotencyKey: input.fallbackText ? null : input.idempotencyKey,
+    message,
+  }
+}
+
 function summarizeTelegramVoiceMemoDelivery(input: {
   cleanupTargetAliases: ReadonlySet<string>
   delivered:
@@ -537,6 +585,11 @@ function createTelegramVoiceMemoPartialDeliveryFailure(input: {
     target: input.target,
     targetKind: input.targetKind,
   })
+}
+
+/** Only the hosted sender can prepare a recap attachment; a local send is the line alone. Absent otherwise. */
+function linqRecapVideoField(dependencies: AssistantChannelDependencies): { recapVideo?: NonNullable<AssistantChannelDependencies['linqRecapVideo']> } {
+  return dependencies.linqRecapVideo ? { recapVideo: dependencies.linqRecapVideo } : {}
 }
 
 const LINQ_CHANNEL_ADAPTER = createAssistantChannelAdapter({
@@ -649,12 +702,14 @@ const LINQ_CHANNEL_ADAPTER = createAssistantChannelAdapter({
             ...request,
             answeredMailboxItemIds: answeredMailboxItemIds ?? [],
             homeRouteFallbackAllowed: shouldAllowLinqHomeRouteFallback({
+              idempotencyKey,
               bindingDelivery,
               candidate,
               explicitTarget,
               threadIsDirect,
             }),
             ...(mediaInput ? { media: mediaInput } : {}),
+            ...linqRecapVideoField(dependencies),
           })
         : await sendLinqMessage(request, {
             ...(request.persistAppCardTextFallback
@@ -787,6 +842,7 @@ async function sendLinqVoiceMemoDelivery(input: {
     )
   }
   const homeRouteFallbackAllowed = shouldAllowLinqHomeRouteFallback({
+    idempotencyKey: input.idempotencyKey,
     bindingDelivery: input.bindingDelivery,
     candidate: input.candidate,
     explicitTarget: input.explicitTarget,
@@ -906,7 +962,7 @@ async function sendLinqVoiceMemoDelivery(input: {
           input.dependencies.signal ? { signal: input.dependencies.signal } : {},
         )
   } catch (error) {
-    if (fallbackText) {
+    if (canSendVoiceTranscript(fallbackText, input.idempotencyKey, error)) {
       try {
         const deliveredFallback = await sendLinqVoiceMemoFallbackText({
           answeredMailboxItemIds: input.answeredMailboxItemIds ?? [],
@@ -1033,6 +1089,7 @@ function buildLinqVoiceMemoFallbackIdempotencyKey(input: {
   deliveryIdempotencyKey: string | null
 }): string {
   const stableParent = input.deliveryIdempotencyKey?.trim() || input.attachmentId
+  if (stableParent.startsWith('clinical-change:')) return `${stableParent}:transcript`
   return `linq-voice-memo-transcript:${stableParent}`
 }
 
@@ -1107,6 +1164,12 @@ function createLinqVoiceMemoAmbiguousDeliveryFailure(input: {
     target: input.target,
     targetKind: input.targetKind,
   })
+}
+
+function canSendVoiceTranscript(text: string | null | undefined, key: string | null | undefined, error: unknown): text is string {
+  if (!text || !key?.startsWith('clinical-change:')) return Boolean(text)
+  return !isAmbiguousLinqVoiceMemoDeliveryError(error)
+    && !(error instanceof Error && 'deliveryMayHaveSucceeded' in error && error.deliveryMayHaveSucceeded === true)
 }
 
 function isAmbiguousLinqVoiceMemoDeliveryError(error: unknown): boolean {
@@ -1241,12 +1304,14 @@ function inferDeliveredLinqTargetKind(
 }
 
 function shouldAllowLinqHomeRouteFallback(input: {
+  idempotencyKey?: string | null
   bindingDelivery: AssistantBindingDelivery | null
   candidate: AssistantDeliveryCandidate
   explicitTarget: string | null
   threadIsDirect: boolean | null
 }): boolean {
   return (
+    !input.idempotencyKey?.startsWith('clinical-change:') &&
     input.threadIsDirect === true &&
     input.explicitTarget === null &&
     input.candidate.kind === 'thread' &&

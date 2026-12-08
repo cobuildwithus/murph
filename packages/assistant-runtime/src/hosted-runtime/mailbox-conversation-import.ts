@@ -1,5 +1,5 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
-import path from "node:path";
 
 import type { HostedAssistantBootstrapResult } from "@murphai/operator-config/hosted-assistant-config";
 
@@ -9,16 +9,20 @@ import type {
   HostedExecutionEmailConversationMessagePayload,
 } from "@murphai/hosted-execution";
 import {
+  companionFileName,
   emitHostedExecutionStructuredLog,
   isHostedEmailConversationMessageWake,
   isHostedLinqConversationMessageWake,
   isHostedTelegramConversationMessageWake,
+  readHostedConversationMessageReplyChannel,
   readHostedExecutionConversationMessageText,
+  readHostedExecutionDirectRouteTarget,
   readHostedLinqConversationMessageAccountLookupKey,
 } from "@murphai/hosted-execution";
 import {
   parseHostedEmailThreadTarget,
   redactHostedGroupEmailPromptText,
+  serializeHostedEmailThreadTarget,
 } from "@murphai/runtime-state";
 import type {
   HostedRuntimeLatencyTraceStagedMilestones,
@@ -36,6 +40,7 @@ import {
 } from "@murphai/hosted-execution/assistant-identifiers";
 import {
   createAssistantInputAttachmentEvidenceFromInboxCapture,
+  isAssistantHostedImageCompletionEvent,
   recordHostedMailboxAssistantInputItem,
   readAssistantInputEvent,
   updateAssistantInputAttachmentEvidence,
@@ -55,7 +60,7 @@ import {
 import type {
   AssistantModelTarget,
 } from "@murphai/operator-config/assistant-cli-contracts";
-import { isActiveCanonicalWriteLockError } from "@murphai/core";
+import { isActiveCanonicalWriteLockError, loadVault } from "@murphai/core";
 import { createIntegratedInboxServices } from "@murphai/inbox-services";
 
 import type {
@@ -513,7 +518,7 @@ async function stageHostedConversationMailboxItem(
       if (foregroundAssistantInputId) {
         notifyForegroundConversationInputStagedBestEffort(
           input.onConversationInputStaged ?? null,
-          decoded.wake.message.channel,
+          readHostedConversationMessageReplyChannel(decoded.wake.message),
         );
       }
     }
@@ -527,7 +532,10 @@ async function stageHostedConversationMailboxItem(
     });
   }
 
-  const linqDeliveryContext = buildHostedAssistantLinqDeliveryContextFromWake(decoded.wake);
+  const linqDeliveryContext = buildHostedAssistantLinqDeliveryContextFromWake(
+    decoded.wake,
+    { mailboxItemId: input.item.item.id },
+  );
   const emailDeliveryContext = buildHostedAssistantEmailDeliveryContextFromWake(decoded.wake);
   const importedOutcome = {
     ...(foregroundAssistantInputId ? { assistantInputId: foregroundAssistantInputId } : {}),
@@ -634,6 +642,7 @@ function startHostedConversationAttachmentTyping(input: {
     return null;
   }
   return startHostedLinqInputTyping({
+    effectsPort: input.runtime.platform.effectsPort,
     inputId: input.foregroundAssistantInputId,
     runtimeAttemptId: input.runtimeAttemptId,
     forwardedEnv: input.runtime.forwardedEnv,
@@ -1296,16 +1305,11 @@ async function loadHostedConversationAttachmentEvidenceCapture(input: {
   requestId: string | null;
   vaultRoot: string;
 }): Promise<HostedConversationMailboxAttachmentEvidenceCapture> {
-  const inboxServices = createIntegratedInboxServices();
-  const result = await inboxServices.show({
+  return createIntegratedInboxServices().listAttachments({
     captureId: input.captureId,
     requestId: input.requestId,
     vault: input.vaultRoot,
   });
-  return {
-    attachments: result.capture.attachments,
-    captureId: result.capture.captureId,
-  };
 }
 
 function createHostedConversationAttachmentEvidenceFromCapture(input: {
@@ -1422,6 +1426,7 @@ async function stageHostedConversationAssistantInputEvent(input: {
     });
     if (input.item.durablyConsumed !== true) {
       await enqueueHostedPendingAssistantInputId({
+        hasImageCompletionCandidate: isAssistantHostedImageCompletionEvent(event),
         inputId: event.inputId,
         vaultRoot: input.vaultRoot,
       });
@@ -1466,6 +1471,7 @@ async function stageHostedConversationAssistantInputEvent(input: {
         return;
       }
       await enqueueHostedPendingAssistantInputId({
+        hasImageCompletionCandidate: isAssistantHostedImageCompletionEvent(event),
         inputId: event.inputId,
         vaultRoot: input.vaultRoot,
       });
@@ -1526,7 +1532,7 @@ function isHostedConversationMailboxPendingReplyEligible(input: {
     return false;
   }
 
-  switch (input.wake.message.channel) {
+  switch (readHostedConversationMessageReplyChannel(input.wake.message)) {
     case "email":
       return input.assistantRuntimeState.emailAutoReplyEnabled;
     case "linq":
@@ -1729,8 +1735,11 @@ function createHostedConversationAssistantInputText(
     readHostedExecutionConversationMessageText(wake.message) ?? "",
   );
   if (wake.message.channel === "voice") {
-    if (!authoredText) throw new TypeError("Voice input requires normalized speech text.");
+    if (!authoredText) throw new ContractValidationError("Voice input requires normalized speech text.");
     return authoredText;
+  }
+  if (wake.message.channel === "companion") {
+    return authoredText ?? "Received a file from the app.";
   }
   if (isHostedLinqConversationMessageWake(wake)) {
     if (authoredText) {
@@ -1924,6 +1933,24 @@ function createHostedConversationAssistantInputConversation(
       threadIsDirect: true,
     };
   }
+  if (wake.message.channel === "companion") {
+    // Keyed like a texted message on the same route, so the upload joins that conversation.
+    const route = wake.message.directRoute;
+    return {
+      accountId: hashNullableHostedAssistantConversationIdentifier(
+        identifierBlind,
+        wake.message.contactLookupKey,
+      ),
+      actorId: null,
+      actorIsSelf: false,
+      source: route.channel,
+      threadId: hashHostedAssistantConversationIdentifier(
+        identifierBlind,
+        readHostedExecutionDirectRouteTarget(route),
+      ),
+      threadIsDirect: true,
+    };
+  }
   if (isHostedLinqConversationMessageWake(wake)) {
     const accountLookupKey = readHostedLinqConversationMessageAccountLookupKey(wake.message);
     return {
@@ -2003,6 +2030,14 @@ function createHostedConversationAssistantInputReplyTarget(
 ): UpsertAssistantInputEventInput["replyTarget"] {
   if (wake.message.channel === "voice") {
     return { channel: "voice", messageId: wake.message.inputId, threadId: wake.message.callId };
+  }
+  if (wake.message.channel === "companion") {
+    const route = wake.message.directRoute;
+    // Email delivery needs a serialized thread target; with no prior message, the reply starts a new email.
+    const threadId = route.channel === "email"
+      ? serializeHostedEmailThreadTarget({ to: [route.deliveryTarget] })
+      : route.threadId;
+    return { channel: route.channel, messageId: null, threadId };
   }
   if (isHostedLinqConversationMessageWake(wake)) {
     return {
@@ -2244,6 +2279,16 @@ function createHostedConversationAssistantInputAttachmentDescriptors(
   wake: HostedExecutionConversationMessageWake,
   identifierBlind: HostedAssistantConversationIdentifierBlind,
 ): AssistantInputAttachmentDescriptor[] {
+  if (wake.message.channel === "companion") {
+    const { file } = wake.message;
+    return [{
+      attachmentId: hashHostedAssistantConversationIdentifier(identifierBlind, wake.eventId),
+      contentType: file.contentType,
+      fileName: companionFileName(file.contentType),
+      kind: file.contentType === "application/pdf" ? "document" : "image",
+      sizeBytes: file.byteLength,
+    }];
+  }
   if (isHostedLinqConversationMessageWake(wake)) {
     return wake.message.linqMessage.parts.flatMap((part, index) => {
       if (part.type !== "media" && part.type !== "voice_memo") {
@@ -2497,21 +2542,10 @@ function requiresHostedConversationInboxProjection(input: {
 }
 
 async function prepareHostedConversationMailboxWakeContext(input: {
-  runtime: Pick<
-    NormalizedHostedAssistantRuntimeConfig,
-    "forwardedEnv" | "resolvedConfig" | "userEnv"
-  >;
   vaultRoot: string;
-  wake: HostedExecutionConversationMessageWake;
 }): Promise<void> {
-  void input.runtime;
-  const inboxServices = createIntegratedInboxServices();
-  await inboxServices.init({
-    rebuild: false,
-    rebuildParserJobs: false,
-    requestId: input.wake.eventId,
-    vault: path.resolve(input.vaultRoot),
-  });
+  // Validate before downloading media. The importer opens and initializes its own database.
+  await loadVault({ vaultRoot: input.vaultRoot });
 }
 
 function normalizeConversationMailboxReasonCode(

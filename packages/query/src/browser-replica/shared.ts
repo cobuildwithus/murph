@@ -1,8 +1,12 @@
+import type { MedicalSummary } from "../medical-summary.ts";
+import type { StrengthSession, DetailedWorkout, ProjectedActivitySession } from "./activity-session-types.ts";
 import type { CanonicalRecordClass } from "../canonical-entities.ts";
 import type {
+  BloodTestFastingStatus,
   ExperimentOutcome,
   MemoryDemographics,
   CompanionMealsProjection,
+  TestResultStatus,
 } from "@murphai/contracts";
 import {
   BROWSER_VAULT_REPLICA_CURRENT_GENERATION,
@@ -26,6 +30,12 @@ import type {
 } from "@murphai/health-metrics";
 import type { BrowserVaultMetricBucketId } from "./metric-buckets.ts";
 
+/** Each local day's run distance in the vault, for the last year. Absent on replicas built before it shipped: unknown, never zero. */
+export interface CompanionRunsProjection {
+  schemaVersion: 1;
+  days: { date: string; km: number }[];
+}
+
 export {
   BROWSER_VAULT_REPLICA_CURRENT_GENERATION,
   BROWSER_VAULT_REPLICA_SCHEMA,
@@ -34,9 +44,7 @@ export const BROWSER_VAULT_REPLICA_POLICY_ID = "health-vault-browser";
 
 export const BODY_PREVIEW_CHARS = 280;
 export const METRIC_LOOKBACK_DAYS = 365;
-export const RECENT_JOURNAL_LIMIT = 4;
 export const TIMELINE_LIMIT = 240;
-export const SIGNAL_LIMIT = 30;
 export const SOURCE_HEALTH_LIMIT = 24;
 export const WEEKLY_SAMPLE_LOOKBACK_DAYS = 365;
 
@@ -120,13 +128,20 @@ export interface BrowserVaultLabResultRow {
   biomarkerKey: string | null;
   comparator: MetricComparator | null;
   date: string;
+  /** Opaque identity shared by results from one canonical test. Legacy rows have no draw identity. */
+  drawId: string | null;
+  fastingStatus: BloodTestFastingStatus;
   flag: string | null;
   id: string;
   labName: string | null;
   metricKey: string;
   normalizedUnit: string | null;
   normalizedValue: number | null;
+  /** Available on newer publications when the canonical test supplies these timestamps. */
+  collectedAt?: string;
+  reportedAt?: string;
   observedAt: string;
+  parentResultStatus: TestResultStatus;
   referenceRange: BrowserVaultLabResultReferenceRange | null;
   rowSchema: "murph.browser-vault.lab-result-row.v1";
   sourceLabel: string | null;
@@ -254,11 +269,23 @@ export interface BrowserVaultReplica {
   generatedAt: string;
   /** Absent only on legacy replicas produced before generation-aware freshness. */
   generation?: number;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   labResultRows: BrowserVaultLabResultRow[];
+  medicalSummary?: MedicalSummary;
   /** Absent only on replicas produced before the derived Journal view shipped. */
   journal?: JournalView;
   /** Absent on older replicas or when canonical timezone is unavailable. */
   meals?: CompanionMealsProjection;
+  /** Absent on replicas built before run days shipped: unknown, never zero. */
+  runs?: CompanionRunsProjection;
+  /** Provider of the selected main sleep window, keyed by local wake date. */
+  sleepTimingProviders?: Record<string, string>;
+  sleepTiming?: { date: string; startAt: string; endAt: string; timeZone: string }[];
+  /** Recognized types for sessions represented as other in the legacy projection. */
+  detailedWorkouts?: DetailedWorkout[];
+  strengthSessions?: StrengthSession[];
+  activitySessions?: ProjectedActivitySession[];
   metricGoalProgressRows: BrowserVaultMetricGoalProgressRow[];
   metricRows: BrowserVaultMetricRow[];
   metricSelectionRows: BrowserVaultMetricSelectionRow[];
@@ -281,10 +308,17 @@ type BrowserVaultLegacyCompatibleCoreReplica = Pick<
   | "entities"
   | "generatedAt"
   | "generation"
+  | "memberActionsThrough"
   | "hasLabBiomarkers"
   | "journal"
   | "meals"
   | "policy"
+  | "sleepTimingProviders"
+  | "sleepTiming"
+  | "detailedWorkouts"
+  | "strengthSessions"
+  | "activitySessions"
+  | "runs"
   | "schema"
   | "searchRows"
   | "source"
@@ -322,15 +356,18 @@ export type BrowserVaultMetricsIndexReplica = BrowserVaultCoreReplica & Pick<
 
 export type BrowserVaultLabsReplica = BrowserVaultCoreReplica & Pick<
   BrowserVaultReplica,
-  "labResultRows"
+  "labResultRows" | "medicalSummary"
 >;
 
 export interface CreateBrowserVaultReplicaInput {
+  summaryIdentity?: Pick<MedicalSummary, "name" | "dob">;
   demographics?: MemoryDemographics;
   /** Resolved vault name; absent on older replicas or when unreadable. */
   displayName?: string;
   experimentOutcomes?: readonly ExperimentOutcome[];
   generatedAt?: string;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   metricPoints: readonly MetricPoint[];
   signal?: AbortSignal;
   sourceBundleHash: string;
@@ -440,7 +477,7 @@ export interface BrowserVaultInteractiveQueryClient extends BrowserVaultCoreQuer
   capability: "core+metrics-partial+labs";
   loadedMetricBuckets: readonly BrowserVaultMetricBucketId[];
   metricCoverage: BrowserVaultInteractiveMetricsQueryClient["metricCoverage"];
-  replica: BrowserVaultMetricsIndexReplica & Pick<BrowserVaultReplica, "labResultRows">;
+  replica: BrowserVaultMetricsIndexReplica & Pick<BrowserVaultReplica, "labResultRows" | "medicalSummary">;
 }
 
 export interface BrowserVaultLabsQueryClient extends BrowserVaultCoreQueryAccess, BrowserVaultLabsQueryAccess {

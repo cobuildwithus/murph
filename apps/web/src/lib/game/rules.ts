@@ -101,6 +101,8 @@ export interface RuleGame {
   admittedSeats?: readonly number[];
   /** The challenger's picked Day 1 (YYYY-MM-DD), if any. */
   startsOn: string | null;
+  /** When the result was frozen, on the database clock. */
+  settledAt?: Date | null;
 }
 
 export interface RuleState {
@@ -151,19 +153,10 @@ export const GAME_DEFAULT_LENGTH_DAYS = 7;
 export const GAME_MIN_LENGTH_DAYS = 3;
 export const GAME_MAX_LENGTH_DAYS = 365;
 export const GAME_MAX_START_DAYS_OUT = 60;
-export const GAME_TICKET_USE_DAYS = 14;
-
-/** A ticket's redeem-by time: derived, never stored. */
-export function ticketUseBy(createdAt: Date): Date {
-  return new Date(createdAt.getTime() + GAME_TICKET_USE_DAYS * 24 * 60 * 60 * 1000);
-}
-
-/** Open tickets expire just after their use-by time; redeemed ones never do. */
-export function isTicketExpired(ticket: { status: string; createdAt: Date }, now: Date): boolean {
-  return ticket.status === "open" && now.getTime() > ticketUseBy(ticket.createdAt).getTime();
-}
 export const GAME_POSTS_PER_DAY = 2;
 export const GAME_MAX_OPEN_PER_PAIR = 10;
+/** After a pair game ends its chat stays open, and its players can still correct their own days, for this long. Then the result is final. */
+export const GAME_SETTLED_OPEN_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const GAME_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -173,6 +166,8 @@ export const GAME_ERROR_STATUS: Record<GameErrorCode, number> = {
   CHANGE_PENDING: 409,
   CHANGE_EXPIRED: 409,
   CHAT_UNAVAILABLE: 503,
+  GAME_CHAT_REQUIRED: 409,
+  GAME_CHAT_CHANGED: 409,
   CHALLENGE_USED: 409,
   REPLY_USED: 409,
   CONTENT_NOT_ALLOWED: 422,
@@ -193,7 +188,7 @@ export const GAME_ERROR_STATUS: Record<GameErrorCode, number> = {
   SLOT_TAKEN: 409,
   TERMS_CHANGED: 409,
   TERMS_REQUIRED: 403,
-  TICKET_EXPIRED: 410,
+  HEALTH_DATA_REQUIRED: 403,
   TICKET_NOT_HELD: 403,
   UNAUTHENTICATED: 401,
 };
@@ -246,7 +241,7 @@ export function canChallengeGame(state: RuleState, challenges: readonly RuleChal
 export function decideChallenge(state: RuleState, challenges: readonly RuleChallenge[], input: {
   memberId: string; entryId: string; visibleEntryIds: ReadonlySet<string>; now: Date;
 }): { commandKey: string; payload: { v: 1; entryId: string } } {
-  requireLivePlayer(state, input.memberId);
+  requireLivePlayer(state, input.memberId, input.now);
   if (state.game.seats !== 10 && !isPairRoster(remainingPlayers(state))) reject("INVALID_REQUEST", "Prove it is available in two-player games.");
   if (isGameDue(state, input.now)) reject("GAME_NOT_LIVE", "This game has ended.");
   if (!state.game.chatContainerMemberId) reject("CHAT_UNAVAILABLE", "This game needs its shared chat first.");
@@ -324,17 +319,78 @@ export function completedEntry(entries: RuleEntries, memberId: string, dayIndex:
   return entry && !entry.incomplete ? entry : null;
 }
 
-export function decideDayCompletion(state: RuleState, input: { memberId: string; date: string; incomplete: boolean; now: Date }): { dayIndex: number; changed: boolean; outcome: GameDayOutcome } {
-  const player = requireLivePlayer(state, input.memberId);
-  if (isGameDue(state, input.now)) reject("GAME_NOT_LIVE", "This game has ended.");
-  const dayIndex = daysBetween(player.dayOne!, input.date);
-  const today = dayIndexAt(player, input.now)!;
+/**
+ * A player's correction of one of their own days. `clock` is the database clock
+ * and `now` the game's: they differ only under dev time travel.
+ */
+export function decideDayCompletion(state: RuleState, input: { memberId: string; date: string; incomplete: boolean; credit?: boolean; hasWords?: boolean; now: Date; clock?: Date }): { dayIndex: number; changed: boolean; outcome: GameDayOutcome } {
+  const { player, dayOne, today } = dayCorrectionCalendar(state, input);
+  const dayIndex = daysBetween(dayOne, input.date);
   if (dayIndex < eligibleFromDay(state, player) || dayIndex >= state.game.lengthDays || dayIndex > today) reject("INVALID_REQUEST", "Choose a game day that has already started.");
   const entry = liveEntry(state.entries, input.memberId, dayIndex);
+  if (!entry && input.credit && !input.incomplete) {
+    assertCreditableDay(state, player, dayIndex);
+    // The post is the player's own words: until they give them, the day is only known to be countable.
+    return { dayIndex, changed: input.hasWords === true, outcome: { date: input.date, status: input.hasWords ? "credited" : "words_needed" } };
+  }
   const status = !entry ? "no_artifact" : input.incomplete
     ? entry.incomplete ? "already_incomplete" : "marked_incomplete"
     : entry.incomplete ? "restored" : "already_complete";
   return { dayIndex, changed: status === "marked_incomplete" || status === "restored", outcome: { date: input.date, status } };
+}
+
+/**
+ * Who may correct a day, and which days exist to correct. A live game runs to
+ * the player's current day. A finished pair game runs to the day it ended on.
+ */
+function dayCorrectionCalendar(state: RuleState, input: { memberId: string; now: Date; clock?: Date }): { player: RulePlayer; dayOne: string; today: number } {
+  const settled = state.game.status === "settled";
+  const player = settled ? playerFor(state, input.memberId) : requireLivePlayer(state, input.memberId, input.now);
+  if (!player || player.leftAt) reject("NOT_A_PLAYER", "You're not in this game.");
+  const ended = settled ? settledCorrectionCutoff(state, input.clock ?? input.now, input.now) : null;
+  if (isGameDue(state, input.now) || !player.dayOne) reject("GAME_NOT_LIVE", "This game has ended.");
+  const today = dayIndexAt(player, ended ?? input.now)!;
+  return { player, dayOne: player.dayOne, today };
+}
+
+/** Why a finished game's days can no longer be corrected, or null while its two players still can. */
+function settledCorrectionRefusal(state: RuleState, clock: Date): string | null {
+  const { seats, settledAt } = state.game;
+  if (seats !== 2 || !settledAt || !isPairRoster(remainingPlayers(state))) return "This game has ended.";
+  return clock.getTime() - settledAt.getTime() < GAME_SETTLED_OPEN_MS ? null : "This game ended more than 7 days ago, so its result is final.";
+}
+
+/** A finished pair game still takes its players' own day corrections while its chat stays open. */
+export function isSettledGameCorrectable(state: RuleState, clock: Date): boolean {
+  return state.game.status === "settled" && settledCorrectionRefusal(state, clock) === null;
+}
+
+/**
+ * The game's own clock at the moment a settled game ended. A finished game's
+ * days are the ones that had started by then: a pair that finishes early ends
+ * before its last calendar day.
+ */
+export function settledGameEnd(state: RuleState, clock: Date, now: Date): Date {
+  return new Date(now.getTime() - Math.max(0, clock.getTime() - (state.game.settledAt ?? clock).getTime()));
+}
+
+function settledCorrectionCutoff(state: RuleState, clock: Date, now: Date): Date {
+  const refusal = settledCorrectionRefusal(state, clock);
+  if (refusal) reject("GAME_NOT_LIVE", refusal);
+  return settledGameEnd(state, clock, now);
+}
+
+/**
+ * A player's word stands in for a check-in only on a scheduled day that never
+ * had a post, today included, in a game that takes any kind of check-in: the
+ * same words post they could write in the app. A required photo or heart rate
+ * stays required.
+ */
+function assertCreditableDay(state: RuleState, player: RulePlayer, dayIndex: number): void {
+  if (!isScheduledDay(state, dayIndex)) reject("INVALID_REQUEST", "That was a day off, so there is nothing to count.");
+  if (attemptsUsed(state.entries, player.memberId, dayIndex) > 0) reject("INVALID_REQUEST", "A post for that day was taken down, so it can't be counted now.");
+  const required = termsForDay(state.game.terms, dayIndex).checkInKind ?? "photo";
+  if (required !== "any") reject("INVALID_REQUEST", `This challenge requires a ${required === "heart_rate" ? "heart-rate" : "photo"} check-in.`);
 }
 
 /** Posts made for a day, withdrawn ones included. Excuses don't count. */
@@ -348,14 +404,27 @@ export function hasUnlockedDay(entries: RuleEntries, memberId: string, dayIndex:
 }
 
 /**
- * Whether a game is past its end: an invite past its expiry, or a live game
- * once the last player's last day (plus grace) is over. Computed from state,
- * so any read can settle it.
+ * An expired invite, a decided pair, or a live game past its natural end.
  */
 export function isGameDue(state: RuleState, now: Date): boolean {
   const { game } = state;
   if (game.status === "invited" || game.status === "negotiating") return isGameInviteExpired(game, now);
-  return game.status === "live" && settleDueAt(state) <= now;
+  return game.status === "live" && (settleDueAt(state) <= now || isGameDecided(state, now));
+}
+
+/** Nobody can change the score: both remaining pair players have finished. */
+export function isGameDecided(state: RuleState, now: Date): boolean {
+  const players = remainingPlayers(state);
+  if (state.game.seats !== 2 || state.game.status !== "live" || !isPairRoster(players) || players.some(player => !player.dayOne)) return false;
+  const entries = indexGameEntries(state.entries);
+  const schedule = currentTerms(state.game.terms).schedule;
+  if ("count" in schedule) return players.every(player => scorePlayer(state, player, undefined, entries).score >= schedule.count);
+  const day = lastCheckInDay(state);
+  return players.every(player => {
+    if (!completedEntry(entries, player.memberId, day)) return false;
+    const start = dayStartInstant(addDays(player.dayOne!, day), player.timeZone).getTime();
+    return now.getTime() >= start + GAME_GRACE_MS || !graceOpen(state, player, day - 1, entries);
+  });
 }
 
 /** The acceptance deadline shared by invited and negotiating games. */
@@ -364,9 +433,9 @@ export function isGameInviteExpired(game: { status: string; inviteExpiresAt: Dat
     && game.inviteExpiresAt !== null && game.inviteExpiresAt <= now;
 }
 
-/** This player's last day is over: the game is done for them, whatever the other player's clock says. */
+/** This player's last check-in day is over: the game is done for them, whatever the other player's clock says. */
 export function hasFinishedGame(state: RuleState, player: RulePlayer, now: Date): boolean {
-  return (dayIndexAt(player, now) ?? -1) >= state.game.lengthDays;
+  return (dayIndexAt(player, now) ?? -1) > lastCheckInDay(state);
 }
 
 /** A live game is waiting on this player today: a scheduled day they haven't posted yet. */
@@ -378,18 +447,27 @@ export function needsPostToday(state: RuleState, memberId: string, now: Date): b
 }
 
 /**
- * The settle time: when the last player's last day ends. The grace hour is
- * added only for a player whose last day can still take a late post.
+ * The last scheduled day. Off days after it can't take a post, so the game is
+ * over once it closes: a Monday-to-Friday week ends on Friday, not Sunday.
+ */
+export function lastCheckInDay(state: RuleState): number {
+  for (let day = state.game.lengthDays - 1; day >= 0; day -= 1) if (isScheduledDay(state, day)) return day;
+  return state.game.lengthDays - 1;
+}
+
+/**
+ * The settle time: when the last player's last check-in day ends. The grace
+ * hour is added only for a player whose last check-in day can still take a late post.
  */
 export function settleDueAt(state: RuleState): Date {
-  const { lengthDays } = state.game;
+  const lastDay = lastCheckInDay(state);
   let due = 0;
   // One index keeps ten-player settlement checks linear in entries.
   const entries = indexGameEntries(state.entries);
   for (const player of remainingPlayers(state)) {
     if (!player.dayOne) continue;
-    const end = dayStartInstant(addDays(player.dayOne, lengthDays), player.timeZone).getTime();
-    due = Math.max(due, end + (graceOpen(state, player, lengthDays - 1, entries) ? GAME_GRACE_MS : 0));
+    const end = dayStartInstant(addDays(player.dayOne, lastDay + 1), player.timeZone).getTime();
+    due = Math.max(due, end + (graceOpen(state, player, lastDay, entries) ? GAME_GRACE_MS : 0));
   }
   return new Date(due);
 }
@@ -481,6 +559,58 @@ export function validNewStakes(stakes: readonly { kind: GameStakeKind }[]): void
   }
 }
 
+/** A modern pair can change either prize slot; legacy lists still replace as a whole. */
+export function validChangedStakes(state: RuleState, stakes: readonly { kind: GameStakeKind }[]): void {
+  const current = currentTerms(state.game.terms).stakes;
+  const legacy = current.some(stake => stake.kind === "winner_gets" || stake.kind === "per_miss");
+  const modern = current.some(stake => stake.kind === "prize" || stake.kind === "dare");
+  const both = stakes.filter(stake => stake.kind === "both_get").length;
+  const primary = stakes.filter(stake => stake.kind === "prize" || stake.kind === "dare").length;
+  if (both && (state.game.seats !== 2 || legacy || !modern)
+    || modern && !legacy && (!stakes.length || primary > 1 || both > 1 || primary + both !== stakes.length)) {
+    reject("INVALID_REQUEST", "A game can have one prize or dare and one prize you both get.");
+  }
+}
+
+/** Modern prizes occupy independent slots; legacy games retain whole-list replacement. */
+export function mergeStakeSlots<T extends { kind: GameStakeKind }>(current: readonly T[], delta: readonly T[]): T[] {
+  if (current.some(stake => stake.kind === "winner_gets" || stake.kind === "per_miss")
+    || !current.some(stake => stake.kind === "prize" || stake.kind === "dare")) return [...delta];
+  return [delta.find(stake => stake.kind !== "both_get") ?? current.find(stake => stake.kind !== "both_get"),
+    delta.find(stake => stake.kind === "both_get") ?? current.find(stake => stake.kind === "both_get")]
+    .filter((stake): stake is T => stake !== undefined);
+}
+
+/** A closed scheduled miss makes the shared prize impossible, on each player's clock. */
+export function isBothWinEarnable(state: RuleState, now: Date): boolean {
+  if ("count" in currentTerms(state.game.terms).schedule) return !isGameDue(state, now);
+  const entries = indexGameEntries(state.entries);
+  return state.players.every(player => {
+    if (player.leftAt) return false;
+    if (!player.dayOne) return true;
+    for (let day = 0; day < state.game.lengthDays; day += 1) {
+      if (!isScheduledDay(state, day) || completedEntry(entries, player.memberId, day)) continue;
+      const end = dayStartInstant(addDays(player.dayOne, day + 1), player.timeZone).getTime();
+      if (now.getTime() >= end + (graceOpen(state, player, day, entries) ? GAME_GRACE_MS : 0)) return false;
+    }
+    return true;
+  });
+}
+
+/** Two thirds completed without a closed miss, with an unfinished open or future day for each. */
+export function isBothWinOfferDue(state: RuleState, now: Date): boolean {
+  const terms = currentTerms(state.game.terms);
+  if (state.game.status !== "live" || state.game.seats !== 2 || !isPairRoster(state.players)
+    || "count" in terms.schedule || !terms.stakes.some(stake => stake.kind === "prize" || stake.kind === "dare")
+    || terms.stakes.some(stake => stake.kind === "both_get") || !isBothWinEarnable(state, now)) return false;
+  const days = Array.from({ length: state.game.lengthDays }, (_, day) => day).filter(day => isScheduledDay(state, day));
+  const entries = indexGameEntries(state.entries);
+  return state.players.every(player => {
+    const completed = days.filter(day => completedEntry(entries, player.memberId, day)).length;
+    return completed >= Math.ceil(2 * days.length / 3) && completed < days.length;
+  });
+}
+
 export function validSchedule(schedule: GameSchedule, lengthDays: number): GameSchedule {
   if ("count" in schedule) {
     if (schedule.count < 1 || schedule.count > lengthDays) reject("INVALID_REQUEST", `Count must be 1 to ${lengthDays}.`);
@@ -559,10 +689,23 @@ export function decideJoin(
   assertJoinOpen(state, input, claimed);
   const seat = admissionSeat(state, input, claimed);
   const joiner: RulePlayer = { memberId: input.memberId, seat, timeZone: input.timeZone, dayOne: gameDayOne(calendarPlayers(state)), joinedAt: input.now };
-  if (group && game.status === "live") return { kind: "join", seat, startedAt: input.now, activates: false, players: [{ ...joiner, dayOne: joiner.dayOne! }] };
+  if (group && game.status === "live") {
+    if (!hasPlayableGroupDay(state, input.timeZone, input.now)) reject("INVITE_EXPIRED", "Your last scheduled day has ended.");
+    return { kind: "join", seat, startedAt: input.now, activates: false, players: [{ ...joiner, dayOne: joiner.dayOne! }] };
+  }
   return { kind: "join", seat, startedAt: input.now, ...(group ? { activates: true } : {}),
     ...scheduleFor(state, [...remainingPlayers(state).filter(player => player.memberId !== input.memberId), joiner],
       player => acceptanceStartDate(input.now, player.timeZone), game.startsOn) };
+}
+
+export function hasPlayableGroupDay(state: RuleState, timeZone: string, now: Date): boolean {
+  const dayOne = gameDayOne(calendarPlayers(state));
+  if (!dayOne) return true;
+  const first = Math.max(0, daysBetween(dayOne, gameLocalDate(now, timeZone)));
+  for (let day = first; day < state.game.lengthDays; day++) {
+    if (isScheduledDay(state, day)) return true;
+  }
+  return false;
 }
 
 type JoinInput = Parameters<typeof decideJoin>[1];
@@ -612,7 +755,7 @@ export function decideLeave(state: RuleState, memberId: string): "left" | "void"
 
 /** An addressed rematch seats only its addressee. */
 function assertAddressee(game: RuleGame, memberId: string): void {
-  if (game.invitees?.some(invitee => invitee.memberId !== null) && !game.invitees.some(invitee => invitee.memberId === memberId)) reject("NOT_A_PLAYER", "This rematch is for someone else.");
+  if (game.invitees?.some(invitee => invitee.memberId !== null) && !game.invitees.some(invitee => invitee.memberId === memberId)) reject("NOT_A_PLAYER", "This invite is for someone else.");
 }
 
 /** Agreement starts a negotiation at approval time, never at the invitee's arrival. */
@@ -645,7 +788,7 @@ export function decidePost(
     now: Date;
   },
 ): PostDecision {
-  const player = requireLivePlayer(state, input.memberId);
+  const player = requireLivePlayer(state, input.memberId, input.now);
   if (input.kind === "excuse") return { attempt: 0, dayIndex: excuseDay(state, player, input.now), graceUsed: false, withdrawEntryId: null };
   if (input.kind !== "words" && input.mediaKeys.length === 0) reject("MEDIA_MISSING", "Add the check-in image first.");
   if (input.mediaKeys.some((key) => !key.startsWith(input.mediaKeyPrefix))) {
@@ -745,7 +888,7 @@ export function decideWithdraw(
   state: RuleState,
   input: { memberId: string; entryId: string; now: Date },
 ): { withdraw: { entryId: string; dayIndex: number } | null } {
-  const player = requireLivePlayer(state, input.memberId);
+  const player = requireLivePlayer(state, input.memberId, input.now);
   const entry = state.entries.find((candidate) => candidate.id === input.entryId);
   if (!entry || entry.memberId !== player.memberId || entry.attempt === 0) reject("GAME_NOT_FOUND", "That post isn't yours.");
   if (entry.withdrawnAt) return { withdraw: null };
@@ -788,10 +931,10 @@ export function decideDevAdvance(state: RuleState, days: number): { addMs: numbe
   return { addMs: days * 24 * 60 * 60 * 1000 };
 }
 
-function requireLivePlayer(state: RuleState, memberId: string): RulePlayer {
+function requireLivePlayer(state: RuleState, memberId: string, now: Date): RulePlayer {
   const player = playerFor(state, memberId);
   if (!player || player.leftAt) reject("NOT_A_PLAYER", "You're not in this game.");
-  if (state.game.status !== "live" || !player.dayOne) reject("GAME_NOT_LIVE", "This game isn't live.");
+  if (state.game.status !== "live" || !player.dayOne || isGameDecided(state, now)) reject("GAME_NOT_LIVE", "This game isn't live.");
   return player;
 }
 
@@ -829,10 +972,10 @@ export function scorePlayer(state: RuleState, player: RulePlayer, throughDay = s
 }
 
 /** Consecutive scheduled posts, ignoring an unposted current day and off days. */
-export function playerStreak(state: RuleState, player: RulePlayer, now: Date): number {
+export function playerStreak(state: RuleState, player: RulePlayer, now: Date, completedDays?: ReadonlySet<number>): number {
   const today = dayIndexAt(player, now);
   if (today === null) return 0;
-  const posted = new Set(state.entries.filter((entry) => entry.memberId === player.memberId && entry.attempt > 0 && entry.withdrawnAt === null && !entry.incomplete).map((entry) => entry.dayIndex));
+  const posted = completedDays ?? new Set(state.entries.filter((entry) => entry.memberId === player.memberId && entry.attempt > 0 && entry.withdrawnAt === null && !entry.incomplete).map((entry) => entry.dayIndex));
   let streak = 0;
   for (let day = Math.min(today, state.game.lengthDays - 1); day >= eligibleFromDay(state, player); day -= 1) {
     if (!isScheduledDay(state, day)) continue;
@@ -874,6 +1017,13 @@ function legacyPairStakeTickets(scores: readonly PlayerScore[], stakes: readonly
   // Same test as outcomeFor: when nobody missed a day, the outcome is perfect.
   const perfect = scores.every((score) => score.misses === 0);
   for (const stake of stakes) {
+    if (stake.kind === "both_get") {
+      if (perfect && scores.length === 2) {
+        tickets.push({ stakeKey: stake.key, owedBySeats: [scores[1].seat], owedToSeats: [scores[0].seat] },
+          { stakeKey: stake.key, owedBySeats: [scores[0].seat], owedToSeats: [scores[1].seat] });
+      }
+      continue;
+    }
     if (stake.kind !== "per_miss") {
       // A tie or a perfect game means nobody owes anything.
       if (perfect || winners.length !== 1) continue;

@@ -26,7 +26,7 @@ Everyone's got something they want from their health. My job is to help you actu
 Ready to get started?`;
 
 export const MURPH_ASSISTANT_ONBOARDING_IDENTITY_QUESTIONS = {
-  casual: "hey — what should i call you? also, how old are you, and are you a guy or a girl?",
+  casual: "hey, what should i call you? also, how old are you, and are you a guy or a girl?",
   formal: "What should I call you? How old are you and what's your gender?",
 } as const;
 
@@ -480,5 +480,16 @@ function isLeapYear(year: number): boolean {
 
 /** Legacy persisted selections are read through; execution and writes stay strict. */
 export function normalizeStoredAssistantModel(model: string | null): string | null {
-  return model === "gpt-5.6-sol" ? "gpt-6.1-sol" : model;
+  switch (model) {
+    case "gpt-5.6-sol":
+    case "gpt-6-sol":
+    case "gpt-6.1-sol":
+      return "gpt-6.2-sol";
+    case "gpt-6-astra":
+      return "gpt-6.2-astra";
+    case "gpt-5.6-luna":
+      return "gpt-6-luna";
+    default:
+      return model;
+  }
 }

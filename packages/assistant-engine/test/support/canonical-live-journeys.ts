@@ -62,7 +62,7 @@ const CLI_WRAPPER = [
   '',
 ].join('\n')
 
-export async function createCanonicalLiveFixture(config: CanonicalLiveConfig, channel: 'telegram' | 'linq' = 'telegram', options: { capabilities?: 'production-hosted' } = {}): Promise<CanonicalLiveFixture> {
+export async function createCanonicalLiveFixture(config: CanonicalLiveConfig, channel: 'telegram' | 'linq' = 'telegram', options: { capabilities?: 'production-hosted'; requirePublicReferences?: boolean } = {}): Promise<CanonicalLiveFixture> {
   try {
     await access(CLI_ENTRYPOINT)
   } catch (error) {
@@ -73,6 +73,15 @@ export async function createCanonicalLiveFixture(config: CanonicalLiveConfig, ch
   }
   if (options.capabilities === 'production-hosted' && !await readAssistantCliSurfaceBootstrapContext()) {
     throw new Error('Production hosted capabilities require the generated CLI contract. Run node scripts/assemble-assistant-cli-surface.mjs after pnpm build:test-runtime:prepared.')
+  }
+  if (options.requirePublicReferences) {
+    try {
+      for (const artifact of ['web/browse/goals.json', 'knowledge.sqlite']) {
+        await access(new URL(`../../../health-commons/generated/${artifact}`, import.meta.url))
+      }
+    } catch (error) {
+      throw new Error('This journey requires available public references. Run pnpm health-commons:generate before comparing discovery behavior.', { cause: error })
+    }
   }
   const root = await mkdtemp(path.join(tmpdir(), 'murph-canonical-live-'))
   const vault = path.join(root, 'vault')
@@ -95,7 +104,7 @@ export async function createCanonicalLiveFixture(config: CanonicalLiveConfig, ch
   await symlink(process.execPath, path.join(bin, 'node'))
   await writeFile(path.join(bin, 'vault-cli'), CLI_WRAPPER, { mode: 0o700 })
   const codexCommand = path.join(bin, 'codex-real')
-  await writeFile(codexCommand, canonicalCodexLauncher(env, undefined, config.providerConfig), { mode: 0o700 })
+  await writeFile(codexCommand, canonicalCodexLauncher({ ...env, CODEX_HOME: config.codexHome ?? config.env.CODEX_HOME ?? path.join(homedir(), '.codex') }, undefined, config.providerConfig), { mode: 0o700 })
   await writeFile(env.MURPH_CANONICAL_JOURNEY_COMMANDS!, '')
   // Bind the original authentication home explicitly while isolating operator
   // config and the first production CLI PATH entry. Auth is never copied.
@@ -288,7 +297,7 @@ export async function runCanonicalReminderJourney(config: CanonicalLiveConfig): 
     assert.ok(reminder)
     assert.equal(reminder.status, 'active')
     assert.match(reminder.instructions, /stretch/iu)
-    assert.ok(['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol'].includes(reminder.assistantTargetOverride?.model ?? ''), `The reminder must save an explicit supported reminder model; received ${reminder.assistantTargetOverride?.model ?? 'none'}.`)
+    assert.ok(['gpt-6-luna', 'gpt-6.2-sol'].includes(reminder.assistantTargetOverride?.model ?? ''), `The reminder must save an explicit supported reminder model; received ${reminder.assistantTargetOverride?.model ?? 'none'}.`)
     assert.equal(reminder.route.channel, 'linq')
     assert.equal(reminder.route.threadId ?? reminder.route.deliveryTarget, THREAD_ID)
     assert.equal(automationRequests.filter((request) => request.action === 'save').length, 1, 'The model must create exactly one reminder through the hosted tool.')

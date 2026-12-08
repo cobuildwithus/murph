@@ -17,6 +17,16 @@ const dependencySections = [
   "peerDependencies",
 ];
 const errors = [];
+const blockedManifestPackages = [
+  {
+    matches: (name) => name.startsWith("@radix-ui/"),
+    reason: "apps/web uses @base-ui/react primitives; do not install @radix-ui/*",
+  },
+  {
+    matches: (name) => name === "framer-motion",
+    reason: "apps/web uses the View Transitions API instead of framer-motion",
+  },
+];
 const blockedLockfileEntries = [
   {
     name: "axios",
@@ -91,7 +101,7 @@ const blockedLockfileVersionRanges = [
   {
     name: "ws",
     minimumInclusive: "8.0.0",
-    maximumExclusive: "8.20.1",
+    maximumExclusive: "8.23.0",
     reason: "Dependabot security patch floor",
   },
 ];
@@ -189,6 +199,11 @@ for (const manifestPath of manifestPaths) {
 
       if (dependencyName.startsWith("@murphai/") && !spec.startsWith("workspace:")) {
         errors.push(`${relPath} ${sectionName}.${dependencyName} must use the workspace: protocol.`);
+      }
+
+      const blockedPackage = blockedManifestPackages.find((rule) => rule.matches(dependencyName));
+      if (blockedPackage) {
+        errors.push(`${relPath} ${sectionName}.${dependencyName} is forbidden (${blockedPackage.reason}).`);
       }
 
       const forbiddenReason = classifyForbiddenSpec(spec);

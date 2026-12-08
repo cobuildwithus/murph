@@ -25,24 +25,6 @@ export function browserVaultReplicaRefsMatch(
       === canonicalJson(right.dataKeyEnvelope ?? null);
 }
 
-/**
- * Compatibility check for an older Web/Worker parser that echoed the exact
- * logical replica identity but omitted additive shard metadata.
- */
-export function browserVaultReplicaLegacyFieldsMatch(
-  left: HostedBrowserVaultReplicaRef | null,
-  right: HostedBrowserVaultReplicaRef | null,
-): boolean {
-  if (!left || !right) {
-    return false;
-  }
-
-  return browserVaultReplicaRefsMatch(
-    { ...left, metricBuckets: undefined, shards: undefined },
-    { ...right, metricBuckets: undefined, shards: undefined },
-  );
-}
-
 function canonicalJson(value: unknown): string {
   return JSON.stringify(sortJson(value));
 }

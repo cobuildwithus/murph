@@ -5,6 +5,7 @@ import { readHostedPrivateMediaCapabilitySecret, readHostedPrivateMediaDeliveryO
 import type { R2BucketLike } from "./bundle-store.ts";
 
 export async function publishPostgresRuntimePrivateMedia(input: HostedPrivateMediaPublishInput & {
+  signal?: AbortSignal;
   source: { BUNDLES: R2BucketLike } & Readonly<Record<string, unknown>>;
 }): Promise<HostedPrivateMediaPublishResult> {
   const authorization = await commandHostedRuntimeOwner({ source: input.source, userId: input.userId,
@@ -14,7 +15,11 @@ export async function publishPostgresRuntimePrivateMedia(input: HostedPrivateMed
   if (!capabilitySecret) return { ok: false, reason: "not-configured" };
   try {
     const result = await stageHostedPrivateMedia({ ...input, capabilitySecret, deliveryOrigin: readHostedPrivateMediaDeliveryOrigin(input.source),
-      bucket: createRuntimeMediaWriteBucket({ ...input, media: { privateMediaSha256: privateRuntimeMediaDigest(input.bytes) } }) });
+      bucket: createRuntimeMediaWriteBucket({
+        ...input,
+        media: { privateMediaSha256: privateRuntimeMediaDigest(input.bytes) },
+        signal: input.signal,
+      }) });
     return { ok: true, expiresAt: result.expiresAt, url: result.url };
   } catch { return { ok: false, reason: "stage-failed" }; }
 }

@@ -39,7 +39,7 @@ function normalizeImage(bytes: Buffer, fileName: string, mediaType: string) {
 
 // The native PNG method is spied on, so keep these cases sequential even when
 // suite-level concurrency is enabled. Both passes execute the real image pipeline.
-describe.sequential("attachment storage intermediate encoding", () => {
+describe("attachment storage intermediate encoding", { concurrent: false }, () => {
   for (const [frameCount, transparent] of [[8, false], [4, true]] as const) {
     test(`skips temporary PNG compression for ${frameCount} ${transparent ? "transparent" : "opaque"} GIF frames without changing evidence`, async () => {
       const bytes = await createSyntheticGif(frameCount, transparent);

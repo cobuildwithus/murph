@@ -58,9 +58,6 @@ const RUNNER_SECRET_PROCESS_ENV_OVERRIDE_KEYS = [
   "TMPDIR",
 ] as const;
 
-const RUNNER_SECRET_PROCESS_CONTROL_KEY_SET = new Set<string>(
-  RUNNER_SECRET_PROCESS_CONTROL_KEYS,
-);
 const HOSTED_RUNNER_OPENAI_ASSISTANT_PROVIDER = "openai";
 const HOSTED_RUNNER_OPENAI_API_KEY_ENV = "OPENAI_API_KEY";
 const HOSTED_RUNNER_MURPH_DATA_API_KEY_ENV = "MURPH_DATA_API_KEY";
@@ -98,9 +95,6 @@ const DISALLOWED_RUNNER_SECRET_KEYS = new Set([
   "HOSTED_AI_USAGE_REPORTING_SECRET",
   // This is a platform-owned HMAC key for non-identifying log correlation.
   "HOSTED_LOG_FINGERPRINT_SECRET",
-  // This Worker-owned HMAC key signs hosted provider egress credentials. It
-  // must never be forwarded to hosted runtime/user env.
-  "HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET",
   // Platform-owned data API auth is injected by the Worker on matching hosted
   // web egress. The hosted container and member runner secrets must not carry it.
   "MURPH_DATA_API_KEY",
@@ -131,6 +125,7 @@ const DISALLOWED_RUNNER_SECRET_KEYS = new Set([
   "HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION",
   "HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
+  "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON",
@@ -191,10 +186,6 @@ export function readHostedRunnerAllowedSecretKeys(
       .filter((key) => !DISALLOWED_RUNNER_SECRET_KEYS.has(key)
         && !DISALLOWED_RUNNER_SECRET_PREFIXES.some((prefix) => key.startsWith(prefix))),
   );
-}
-
-export function isHostedRunnerProcessControlEnvKey(key: string): boolean {
-  return RUNNER_SECRET_PROCESS_CONTROL_KEY_SET.has(key);
 }
 
 export function buildHostedRunnerContainerEnv(

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canScheduleMissedDayCheckIn, gameMissedCheckInHorizons, gameMissedCheckInRuns, firstDatesOfMissRuns, isMissedCheckInDueNow, missedCheckInDueAt, visitGameMissedCheckInPages, type MissedCheckInDay } from "@/src/lib/game/missed-check-in";
+import { gameMissedCheckInHorizons, gameMissedCheckInRuns, firstDatesOfMissRuns, isMissedCheckInDueNow, missedCheckInDueAt, visitGameMissedCheckInPages, type MissedCheckInDay } from "@/src/lib/game/missed-check-in";
 import type { RuleState } from "@/src/lib/game/rules";
 
 function groupState(): RuleState {
@@ -74,12 +74,6 @@ describe("game missed-day check-ins", () => {
   });
   it("schedules 9 AM in the frozen player time zone", () => {
     expect(missedCheckInDueAt("2030-03-04", "America/New_York")?.toISOString()).toBe("2030-03-05T14:00:00.000Z");
-  });
-  it("requires a live bound room and a scheduled-weekday game", () => {
-    expect(canScheduleMissedDayCheckIn({ boundRoomId: "room", gameStatus: "live", schedule: { days: [0, 1, 2] } })).toBe(true);
-    expect(canScheduleMissedDayCheckIn({ boundRoomId: null, gameStatus: "live", schedule: { days: [0, 1, 2] } })).toBe(false);
-    expect(canScheduleMissedDayCheckIn({ boundRoomId: "room", gameStatus: "settled", schedule: { days: [0, 1, 2] } })).toBe(false);
-    expect(canScheduleMissedDayCheckIn({ boundRoomId: "room", gameStatus: "live", schedule: { count: 3 } })).toBe(false);
   });
   it("admits only the two-hour delivery window and never backfills stale misses", () => {
     const dueAt = new Date("2030-03-05T14:00:00.000Z");

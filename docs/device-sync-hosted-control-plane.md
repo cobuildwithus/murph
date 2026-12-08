@@ -1,21 +1,22 @@
 # Device Sync Hosted Control Plane
 
-Last verified against repo layout: 2026-08-16
+Last verified against repo layout: 2026-11-10
 
 ## Current split
 
 Murph's hosted device-sync stack is now split this way:
 
-- `apps/web` is the canonical hosted control plane. It owns durable hosted device-sync facts in Postgres, including connection ownership, OAuth/session state, short-lived hosted connect intents, token-audit history, sparse sync signals, per-connection dirty state for webhook freshness, local-agent sessions, and the web-owned internal runtime snapshot/apply/connect-link/reconcile/dirty-state/pending/ack routes.
+- `apps/web` is the canonical hosted control plane. It owns durable hosted device-sync facts in Postgres, including connection ownership, OAuth/session state, short-lived hosted connect intents, token-audit history, sparse sync signals, per-connection dirty state for webhook freshness, hosted agent sessions, and the web-owned internal runtime snapshot/apply/connect-link/reconcile/dirty-state/pending/ack routes.
 - `apps/cloudflare` is the hosted execution plane only. During a hosted job it may call narrow signed web callbacks to fetch the current device-sync runtime snapshot, apply runtime updates, or start a provider connect link, but it is not a second durable device-sync control plane.
 - `apps/cloudflare` also owns encrypted, non-canonical Queue transport for provider webhook bursts. Queue and its encrypted DLQ are delivery buffers only; they own no connection, trace, dirty, consent, lifecycle, or health fact.
-- local `device-syncd` remains the data plane that talks to provider APIs, normalizes provider payloads through `@murphai/importers`, and writes canonical health records into the local vault.
+- hosted `device-syncd` remains the data plane that talks to provider APIs, normalizes provider payloads through `@murphai/importers`, and writes canonical health records into the local vault.
 
 This is the live repo shape, not a future rollout plan.
 
 ## Shared ingress seam
 
-`@murphai/device-syncd/public-ingress` remains the reusable callback and webhook core shared across local and hosted surfaces. It owns:
+`@murphai/device-syncd/public-ingress` is the callback and webhook core composed
+only by the hosted Web control plane. It owns:
 
 - provider connect URL creation
 - OAuth state validation
@@ -24,10 +25,9 @@ This is the live repo shape, not a future rollout plan.
 - duplicate webhook trace suppression
 - dispatch into store-specific side effects
 
-That seam is reused by:
-
-- local `device-syncd` when operators expose or tunnel callback and webhook routes
-- the hosted Next.js control plane in `apps/web`
+The hosted Next.js control plane in `apps/web` supplies its Prisma adapter.
+The worker does not expose connection callbacks, webhook ingress, or public
+disconnect methods and does not maintain SQLite OAuth states or webhook traces.
 
 It does not own canonical health-data import, token authority, or canonical hosted control facts.
 
@@ -42,7 +42,6 @@ It does not own canonical health-data import, token authority, or canonical host
 - public webhook routes
 - provider-account ownership mapping through blind indexes plus opaque connection ids
 - durable Postgres-owned connection summaries, webhook traces, token-audit history, sparse wake signals, per-connection dirty aggregates, and agent-session state
-- token export and refresh flows for the local agent
 - disconnect, pairing, and other hosted operational control flows
 - the signed internal runtime snapshot, runtime apply, dirty-state fetch/pending/ack, and connect-target link routes consumed by hosted execution
 - validation and durable mailbox handoff for hosted manual reconcile requests
@@ -71,13 +70,13 @@ It does not own canonical health-data import, token authority, or canonical host
 - maintain a second canonical runtime snapshot store for device sync
 - replace `apps/web` as the device-sync control plane
 
-### Local `device-syncd`
+### Hosted `device-syncd` worker
 
-Local `device-syncd` remains responsible for:
+The worker is responsible for:
 
 - local token cache and reconcile state
 - scheduled reconcile and backfill execution
-- direct provider API fetches for configured direct providers such as WHOOP, Oura, and Strava, plus Junction-backed targets such as Garmin when configured
+- Junction API fetches for configured source targets
 - normalization and import through `@murphai/importers`
 - all canonical vault writes for wearable data
 
@@ -119,7 +118,9 @@ The local boundary may hold:
 - local sync schedules
 - the vault path and canonical write capability
 
-Local agents authenticate to hosted APIs with a server-to-server credential tied to one Murph user account and never shared with the browser runtime.
+The hosted runner authenticates to Web runtime routes with signed server-to-server
+requests bound to the current member. Companion bearer sessions use the shared
+hosted agent-session owner.
 
 ## Durable state placement
 
@@ -132,7 +133,7 @@ Postgres remains required for hosted device sync because Vercel does not provide
 - public connection metadata and token-audit history
 - webhook dedupe and device-sync dirty coalescing
 - sparse wake signals
-- local-agent pairing and session records
+- hosted agent pairing and session records
 
 Recommended durable tables remain:
 
@@ -158,9 +159,12 @@ bounded raw-body size. Oversized bodies use the existing synchronous path. An
 eligible request verifies the provider signature and parses the exact body once,
 then freezes that authenticated meaning as the explicit versioned
 `murph.device-sync-prepared-webhook.v1` contract without reading Postgres. The
-raw signature headers and body are not queued. Web seals only that prepared
+V1 producer carries the resolved provider account and scoped trace. The decoder
+accepts and discards the optional identity diagnostic on older events, counting
+it toward the 64 KiB prepared-event limit. The raw signature headers and body
+are not queued. Web seals only that prepared
 event under a one-message ingress root wrapped to the existing Cloudflare
-automation P-256 recipient, then calls the OIDC-authenticated Cloudflare enqueue
+automation recipient (ML-KEM-768), then calls the OIDC-authenticated Cloudflare enqueue
 route. Provider success is returned only after `Queue.send` confirms durable
 acceptance. A failed or ambiguous enqueue never falls through to synchronous
 admission; provider redelivery converges through the existing provider-scoped
@@ -422,27 +426,70 @@ full accepted window and intentionally retaining new-format rows for one extra
 
 ### Hosted companion routes
 
+- `GET /api/device-sync/companion/connect-sources` — first-party member bearer
+  auth; read-only schema version 1 with resolver-ordered source IDs, names,
+  relative PNG logos, native/web paths, and shared Apple Health setup copy.
+  Active access and health consent gate optional connection states and last-data
+  timestamps; either refusal returns the same unconnected list. Unknown query
+  parameters are ignored. No health values are returned. A connected source
+  that signs in on its own website lists `actions`: `sync` while the connection
+  is active, and `remove` only where removing stops that one source (never
+  during a Fitbit migration or when the source needs a reset that would
+  disconnect the shared account).
+- `POST /api/device-sync/companion/connect-sources/:sourceId/start` — bearer
+  auth with active access. Body `{ "appReturn": "ios" | "ios-dev" }`, a name
+  from a closed set and never a URL. Same checks as the browser start (offered,
+  health grant, WHOOP cap), with the reconnect target taken from the server's
+  own row. Returns `{ authorizationUrl, provider, completionProof }`.
+- `GET /api/device-sync/companion/connect-return/:app` — the provider's return
+  for an app-started connection. No session, no state read, no writes: a 302 to
+  the app's URL scheme carrying the provider's query when it is at most 2,048
+  characters.
+- `POST /api/device-sync/companion/connect-sources/complete` — bearer auth with
+  active access. Body `{ provider, query, completionProof }`, at most 4 KB. The
+  proof is checked first and a failed proof changes nothing; then the shared
+  callback runs with the member as owner. Returns the list.
+- `POST /api/device-sync/companion/connect-sources/:sourceId/disconnect` —
+  bearer auth; needs no active access or health grant because it only reduces
+  authority. Takes only the source id. Stops that one source or answers
+  `COMPANION_CONNECT_REFRESH_REQUIRED` (409) and changes nothing; it never
+  widens to the whole connection. Returns the list.
+- `POST /api/device-sync/companion/connect-sources/:sourceId/sync` — bearer
+  auth with active access. Queues the manual reconcile wake for the source's
+  active connection, bucketed to the minute.
 - `POST /api/device-sync/companion/admission`
 - `POST /api/device-sync/companion/sign-in-token`
 - `POST /api/device-sync/companion/hrv-rmssd`
 
-All are Privy-bearer-authenticated and consent-gated. Admission validates its
+The POST routes are bearer-authenticated and consent-gated. Admission validates its
 complete bounded optional-time-zone body before canonical member mutation and
 uses the canonical signup-welcome route without suppressing trial activation;
 it does not enter device sync. Sign-in honors the
 resume, omitted-intent inference, and future explicit-connect authority split
-above. The derived route accepts only the closed overnight summary contract,
+above. After Junction mints the credential, Web checks the initiating native
+session and historical launch consent again before releasing it to the phone.
+The derived route accepts only the closed overnight summary contract,
 reuses one active member-owned Junction connection, and never establishes or
 reactivates a lane from data ingress.
 
-### Hosted local-agent routes
+Each `connect-sources` row may carry `sourceProviderSlug`, the slug
+`GET /api/device-sync/companion/status?sourceProviderSlug=` takes for that
+source's own receipt times; a wearable that comes in through Apple Health has
+none. A `needs_attention` connection carries `reason`: `reconnect` (sign in
+again), `fitbit_migration` (sign in to Google Health), `connection_reset` (the
+old connection must go first, which removes the shared account, so only the
+website does it) or `reset_unfinished` (an earlier reset left the old
+connection in the wearable's own account). Both are additive; older app builds
+ignore them.
 
-- `POST /api/device-sync/agent/connections/:connectionId/export-token-bundle`
-- `POST /api/device-sync/agent/connections/:connectionId/refresh-token-bundle`
+### Hosted agent sessions
+
+- `POST /api/device-sync/agents/pair`
 - `POST /api/device-sync/agent/session/revoke`
-- `POST /api/device-sync/agent/connections/:connectionId/local-heartbeat`
 
-These are authenticated by local-agent credentials, not browser cookies.
+Pairing and revocation use the shared hosted agent-session owner. Companion
+authentication remains supported. Token export, token refresh and local heartbeat
+routes retired with local wearable execution; provider credentials stay hosted.
 
 ### Hosted internal runtime/control routes
 
@@ -536,8 +583,7 @@ The current hosted runtime strategy is:
 3. The hosted runner fetches pending dirty device-sync rows from web-owned Postgres as a normal work source; webhook freshness does not depend on immutable per-webhook mailbox payloads.
 4. The hosted job sends narrow runtime updates back through the signed internal web apply route.
 5. Dirty revisions are acknowledged through the dirty-ack route only after the dirty state has been converted into local runtime work and that local work has crossed the checkpoint boundary. Exact payload rows stay hosted while their machine-local jobs are queued so a cold restore can reconstruct them, but the checkpoint result carries the local scheduler's future wake instead of immediately replaying retained work. A source-scoped resource job carries a bounded canonical-import receipt through that same checkpoint only when the committed importer result contains that exact normalized source and resource and the job then completes; generic job success or an import for another identity is not freshness evidence. Scheduled verification, reconciliation, and broad backfill children never inherit the original payload's freshness authority. Web records the receipt only when the named payload row still exists, in the same short transaction that deletes the row, so exact callback replay cannot create duplicate freshness evidence. Generic rows acknowledge on executed local success or terminal failure. Work marked complete only because of a machine-local disconnect remains hosted until the next authoritative control-plane snapshot either restores the active account and replays it or explicitly terminally dispositions it. A verified companion overnight PRV row acknowledges only after canonical import success; canonical-owner failures and expired worker leases retain that same job beyond the ordinary attempt fence and follow the local scheduler's bounded future retry instead of creating dead replacement rows. A structurally invalid companion payload is different: its exact terminal code promotes the hosted payload acknowledgement after one dead local job so it cannot replay into unbounded replacement rows.
-6. Local-agent token export and refresh flows stay on the hosted web boundary.
-7. Cloudflare does not keep a second durable token-escrow source of truth for device sync.
+6. Cloudflare does not keep a second durable token-escrow source of truth for device sync.
 
 This keeps control-plane truth in web while still allowing hosted execution to consume the runtime state it needs during a job.
 
@@ -569,21 +615,39 @@ recovery changes otherwise use the existing wake and checkpoint contracts;
 older runtimes can process the recovery wake, but can still lose ownership in
 the acknowledgement race. No schema change or new rollback floor is introduced.
 
-The local device-sync SQLite schema is version 11. Its bounded
+The local device-sync SQLite schema is version 12; it drops the retired local
+OAuth-state and webhook-trace tables. Their Web-owned counterparts remain.
+Its bounded
 `device_job.canonical_import_receipts_json` column is written atomically with
 job success from the exact normalized source/resource identities already
 derived from committed canonical events. No continuation relation or wake-hint
-ownership state exists. A Cloudflare/runtime rollback below schema v11 cannot
+ownership state exists. A Cloudflare/runtime rollback below schema v12 cannot
 open a workspace that has already advanced; recover with a forward deployment
 rather than a binary downgrade.
 
 Disconnect intent is also web-owned control-plane truth. Once the connection
 mutation lock commits `DISCONNECT_IN_PROGRESS`, the signed runtime apply route
 rejects every connection, local-state, credential, and source write for that
-connection until the provider revoke finalizes; authenticated local heartbeats
-receive the same retryable conflict without persisting sync timestamps. Dirty-payload acknowledgement
+connection until the provider revoke finalizes. Dirty-payload acknowledgement
 remains a separate path, so a companion import that already reached canonical
 success may still acknowledge its exact hosted payload.
+
+### Junction reconciliation and retained progress
+
+Every reconciliation uses bounded summary resource units and bounded provider
+inventory reads, whether or not the caller provides a yield callback. Yielding
+changes when the existing continuation is emitted; it does not select a second
+fetch/import algorithm. Coupled sleep summaries and sleep cycles remain one
+canonical import unit. Backfill retains its separate historical-window policy.
+
+New full-job timeseries continuations write a scalar resource cursor. The reader
+still accepts the previous canonical `{v,a,i}` cursor envelope, and the job
+manifest still accepts the obsolete `temporalAuthorityDayKey` hint. Neither
+format may be removed based on age: queued work and cold runner checkpoints can
+retain them. Retirement requires evidence that all supported stored checkpoints
+and retained hints have drained or been upgraded, plus a cold-restore scenario
+using the oldest supported checkpoint. No such production drain is established
+by this code cleanup. Keep the reader until that gate is met.
 
 ### Companion overnight deployment compatibility
 
@@ -609,7 +673,9 @@ Webhook ingress separates level-triggered dirty hints from event-triggered durab
 
 Provider webhook traces remain exact for side-effect-bearing accepted deliveries. Accepted level dirty hints write sparse audit signals and upsert `device_sync_dirty_connection` only when they create fresh dirty work; later level hints for an already-pending connection can be accepted before trace claim. Durable webhook work still passes through exact trace claim and durable acceptance so provider-owned event work is not lost. The steady-state architecture does not use per-webhook hosted mailbox items or Vercel Workflows for freshness.
 
-When a connection transitions from clean to dirty, webhook ingress commits the dirty state, appends one deterministic `device-sync.wake` mailbox handoff, and completes the trace in the same transaction. Additional level hints while already dirty are coalesced without another ingress wake. Routine Junction daily totals (activity summary, heart rate, steps, distance, calories, respiratory rate, stress, HRV, floors, blood oxygen and VO2 max) are the one exception: their clean-to-dirty transition records `wake_deferred_until` thirty minutes after Web receipt and appends no handoff, and an urgent Junction hint for that dirty connection atomically clears a pending deadline and appends the ordinary deterministic dirty-transition mailbox wake in the same admission transaction. Mailbox crypto is prepared before that transaction; only the successful batch claim appends and signals, so repeated urgent hints coalesce and a failed append rolls the claim back. The scheduled recovery command releases due deadlines before its due-reconcile scan: under the health-data admission lock it rechecks consent, the active connection identity and remaining dirt, appends that same deterministic dirty-transition wake and clears the deadline in one transaction, then signals Temporal after commit. Full acknowledgement and reconnect supersession clear the deadline. It is batching bookkeeping, not a work queue; any runtime pass still drains the dirty row early. Durable webhook work appends independent encrypted payload rows under exact trace claim and is acknowledged by explicit payload row id, so concurrent durable deliveries do not need a connection-scoped acceptance lock. A retained generic payload follows the local job's retry wake and is removed after executed success or terminal failure, preventing both tight replay loops and dead-job recreation while preserving cold-restore reconstruction. A machine-local disconnect cannot release it; the next authoritative hosted snapshot decides active replay versus terminal disposition. A companion overnight PRV row stays pending through canonical local import so a yielded or restored runtime can refetch the authoritative encrypted observation. Dirty rows and remaining payload rows drain through dirty-pending and dirty-ack callbacks; apart from releasing those bounded routine deadlines, there is no dirty-row recovery sweep. The existing scheduled mailbox-handoff sweep selects one unconsumed `device-sync.wake` pointer per user alongside its other durable mailbox candidates, so a failed first Temporal signal is retried from mailbox truth without a pending-handoff ledger or dirty-row scan. Webhook and app paths do not send runner nudges directly to Cloudflare.
+After three days without member activity, routine fallback polls for an established unpaid account use a one-hour window every six hours, anchored to the connection time. Incoming wearable webhooks keep their ordinary cadence during this stage. After 14 days without member activity, wearable webhook batches and routine scheduled reconciles share one daily window per connection. Recent signup, personal interaction, app foreground, group participation, and supported mailbox engagement keep the usual cadence, as does an active personal or Family paid plan. The recovery sweep checks held webhook batches for returning members every 15 minutes. Setup, history retry, and missed-window catch-up retain their existing schedule. Personal runtime dormancy has its own 60-day threshold.
+
+On the usual cadence, when a connection transitions from clean to dirty, webhook ingress commits the dirty state, appends one deterministic `device-sync.wake` mailbox handoff, and completes the trace in the same transaction. Additional level hints while already dirty are coalesced without another ingress wake. Routine Junction daily totals (activity summary, heart rate, steps, distance, calories, respiratory rate, stress, HRV, floors, blood oxygen and VO2 max) are the one exception: their clean-to-dirty transition records `wake_deferred_until` two hours after Web receipt and appends no handoff, and an urgent Junction hint for that dirty connection atomically clears a pending deadline and appends the ordinary deterministic dirty-transition mailbox wake in the same admission transaction. Mailbox crypto is prepared before that transaction; only the successful batch claim appends and signals, so repeated urgent hints coalesce and a failed append rolls the claim back. The scheduled recovery command releases due deadlines before its due-reconcile scan: under the health-data admission lock it rechecks consent, the active connection identity and remaining dirt, appends that same deterministic dirty-transition wake and clears the deadline in one transaction, then signals Temporal after commit. Full acknowledgement and reconnect supersession clear the deadline. It is batching bookkeeping, not a work queue; any runtime pass still drains the dirty row early. Durable webhook work appends independent encrypted payload rows under exact trace claim and is acknowledged by explicit payload row id, so concurrent durable deliveries do not need a connection-scoped acceptance lock. A retained generic payload follows the local job's retry wake and is removed after executed success or terminal failure, preventing both tight replay loops and dead-job recreation while preserving cold-restore reconstruction. A machine-local disconnect cannot release it; the next authoritative hosted snapshot decides active replay versus terminal disposition. A companion overnight PRV row stays pending through canonical local import so a yielded or restored runtime can refetch the authoritative encrypted observation. Dirty rows and remaining payload rows drain through dirty-pending and dirty-ack callbacks; apart from releasing those bounded routine deadlines, there is no dirty-row recovery sweep. The existing scheduled mailbox-handoff sweep selects one unconsumed `device-sync.wake` pointer per user alongside its other durable mailbox candidates, so a failed first Temporal signal is retried from mailbox truth without a pending-handoff ledger or dirty-row scan. Webhook and app paths do not send runner nudges directly to Cloudflare.
 
 Temporal is the only normal wake orchestrator. When mailbox signals or reconciliation facts show durable work, it calls Cloudflare's signed `ensure-processing` adapter; Cloudflare returns `runtime_processing_accepted` or `retry_later` and owns runner start, wake, active-fence alarm cleanup, and execution cleanup.
 
@@ -628,7 +694,7 @@ webhook endpoints. Generic routes reject providers absent from the registry.
 Hosted responsibilities:
 
 - Junction connect-target link generation with Garmin carried as the Junction source provider
-- hosted web token refresh and agent export flows through the Junction provider manifest
+- hosted provider-config credential ownership through the Junction provider manifest
 - execution-time runtime snapshot/apply access when a hosted job needs it
 
 Local responsibilities:
@@ -636,11 +702,13 @@ Local responsibilities:
 - Junction-backed reconcile of Garmin summaries, timeseries, sleep, activity, and other configured resources
 - local imports into the vault
 
-## Fitbit migration continuation
+## Fitbit to Google Health source cutover
 
-The browser owns presentation and explicit Google authorization only. Its persisted Google source `firstSeenAt` is also the authorization epoch used by both exact Google and Fitbit proof jobs. That existing epoch participates in their current job identity; stale queued, leased, retry, timeseries, or workout lineages cannot certify a later authorization. The wake-local hosted device-sync pass drains scheduled and webhook work, publishes source state, and then asks Web to attempt cutover. Web re-enters the existing connection mutation lock, rejects pending dirty state, evaluates importer-owned canonical evidence, and calls targeted provider revoke outside the transaction. A crash is recovered by probing that exact Fitbit provider source; only provider-confirmed inactivity is finalized locally. No migration table, queue, or second state owner exists.
+The browser presents one Fitbit / Pixel Watch connection card and requires explicit Google Health authorization. Web persists separate Fitbit and Google Health source rows. Google Health imports as an ordinary connected Junction source, including its original historical windows; no Fitbit coverage, resource parity, or fresh-data proof gates it. The Google Health source `firstSeenAt` is the authorization epoch for exact-source historical jobs. Jobs bound to an older epoch fail their next admission or lifecycle check.
 
-Deploy importer, Device Sync, and hosted-runtime consumers before the Web bundle so every cutover caller understands source-scoped evidence, per-resource fences, retry identity, and Google Health admission. Then deploy Web and smoke one explicit Google authorization. Temporary version skew leaves legacy Fitbit active rather than cutting over without complete evidence.
+After Google Health connects, the existing wake-local pass and bounded hosted maintenance ask Web to attempt the Fitbit cutover. The wake-local pass drains dirty work first, and Web refuses cutover while dirty work remains. Web claims the exact Fitbit source under the connection lock, calls targeted provider revoke outside the transaction, and finalizes only confirmed inactivity. An uncertain revoke keeps the claim fenced until an exact provider check resolves it. Jobs admitted after Fitbit is terminal start no source-scoped Fitbit pull; earlier admitted fetches may finish, and canonical import filters terminal-source data. Already prepared Fitbit facts may commit as ordinary overlapping source evidence.
+
+Before merge, establish and verify the Vercel Web build hold. Deploy the exact merged Cloudflare runner with immediate container rollout, verify its fingerprint and warm-image convergence, then restore Web builds and deploy the matching Web revision. The new runner is the rollback floor once Web admits previously held work. Web-first activation can admit Google Health jobs that the old runner silently filters. Release operations require their own authorization.
 
 ## Retired member-owned provider applications
 

@@ -9,7 +9,23 @@
   },
   "crons": [
     {
+      "path": "/api/internal/health/age-texts/cron",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/internal/health/commitment-texts/cron",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/internal/health/win-texts/cron",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/internal/hosted-onboarding/stripe/cron",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/game/v1/health/feed",
       "schedule": "* * * * *"
     },
     {
@@ -23,6 +39,10 @@
     {
       "path": "/api/internal/hosted-onboarding/linq/health/cron",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/internal/device-sync/apple-health-reopen-push/cron",
+      "schedule": "7-59/15 * * * *"
     },
     {
       "path": "/api/internal/hosted-runtime/latency-alert/cron",

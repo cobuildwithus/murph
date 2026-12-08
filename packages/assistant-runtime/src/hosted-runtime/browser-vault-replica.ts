@@ -2,10 +2,7 @@ import {
   createHash,
 } from "node:crypto";
 import {
-  mkdir,
   readFile,
-  rm,
-  writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 
@@ -19,8 +16,43 @@ import {
   type MemoryDemographics,
 } from "@murphai/contracts";
 
-import { readMemoryDemographics } from "@murphai/core";
+import { isVaultError, readMemoryDemographics } from "@murphai/core";
+import type {
+  CanonicalEntity,
+  CanonicalQuerySourceHash,
+  QuerySourceManifestEntry,
+} from "@murphai/query";
+import type { BrowserVaultReplica } from "@murphai/query/browser";
+import type { BrowserVaultReplicaSourceStep } from "@murphai/query/browser-replica-server";
+import {
+  assessBrowserVaultReplicaFreshness,
+  HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES,
+  type BrowserVaultReplicaFreshnessAssessment,
+} from "@murphai/hosted-execution";
+import type {
+  HostedBrowserVaultReplicaRef,
+} from "@murphai/hosted-execution/contracts";
+import type {
+  HostedWorkspaceState,
+} from "@murphai/hosted-execution/runtime-control";
+
+import {
+  clearHostedBrowserVaultReplicaOversize,
+  readHostedBrowserVaultReplicaOversize,
+  writeHostedBrowserVaultReplicaOversize,
+} from "./browser-vault-replica-oversize.ts";
+import { readHostedSystemMailboxMemberActionsThrough } from "./system-mailbox-state.ts";
 import { readProjectableProfileName } from "./vault-share-projection.ts";
+import type {
+  HostedRuntimePlatform,
+} from "./platform.ts";
+import type {
+  RuntimeWakeSignal,
+} from "./runtime-wake.ts";
+import {
+  restoreHostedWorkspaceRuntimeJobWorkspace,
+  type HostedWorkspaceRuntimeRestoreMode,
+} from "./workspace-restore.ts";
 
 async function readReplicaDisplayName(vaultRoot: string): Promise<string | undefined> {
   try {
@@ -42,48 +74,6 @@ async function readReplicaDemographics(vaultRoot: string): Promise<MemoryDemogra
   } catch {
     return null;
   }
-}
-
-import type {
-  CanonicalEntity,
-  CanonicalQuerySourceHash,
-} from "@murphai/query";
-import type { BrowserVaultReplica } from "@murphai/query/browser";
-import type { BrowserVaultReplicaSourceStep } from "@murphai/query/browser-replica-server";
-import {
-  assessBrowserVaultReplicaFreshness,
-  HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES,
-  type BrowserVaultReplicaFreshnessAssessment,
-} from "@murphai/hosted-execution";
-import type {
-  HostedBrowserVaultReplicaRef,
-} from "@murphai/hosted-execution/contracts";
-import type {
-  HostedWorkspaceState,
-} from "@murphai/hosted-execution/runtime-control";
-
-import type {
-  HostedRuntimePlatform,
-} from "./platform.ts";
-import type {
-  RuntimeWakeSignal,
-} from "./runtime-wake.ts";
-import {
-  restoreHostedWorkspaceRuntimeJobWorkspace,
-  type HostedWorkspaceRuntimeRestoreMode,
-} from "./workspace-restore.ts";
-
-const HOSTED_BROWSER_VAULT_WARM_SOURCE_STATE_SCHEMA =
-  "murph.hosted-browser-vault-warm-source-state.v1";
-const HOSTED_BROWSER_VAULT_WARM_SOURCE_STATE_PATH = path.join(
-  ".runtime",
-  "cache",
-  "hosted-browser-vault-source-state.json",
-);
-
-interface HostedBrowserVaultWarmSourceState {
-  schema: typeof HOSTED_BROWSER_VAULT_WARM_SOURCE_STATE_SCHEMA;
-  sourceStateHash: string;
 }
 
 export interface HostedBrowserVaultReplicaContentSummary {
@@ -165,7 +155,6 @@ export type HostedBrowserVaultReplicaRefreshResult =
     }
   | {
       byteLength: number;
-      content: HostedBrowserVaultReplicaContentSummary;
       maxBytes: number;
       source: HostedBrowserVaultReplicaSourceSummary;
       status: "refresh_failed_too_large";
@@ -190,11 +179,23 @@ export type HostedBrowserVaultReplicaRefreshResult =
       status: "deferred_source_changed";
     }
   | {
+      status: "refresh_failed";
+      ledgerFamily: string;
+      lineNumber: number;
+    }
+  | {
       status: "publish_conflict" | "skipped_no_port" | "workspace_missing" | "refresh_failed";
     };
 
+function ledgerParseDiagnostic(error: unknown) {
+  if (!isVaultError(error) || error.code !== "VAULT_INVALID_JSONL") return undefined;
+  const { relativePath, lineNumber } = error.details;
+  const ledgerFamily = typeof relativePath === "string" && /^ledger\/(events|samples)\//u.exec(relativePath)?.[1];
+  if (!ledgerFamily || typeof lineNumber !== "number" || !Number.isSafeInteger(lineNumber) || lineNumber < 1) return undefined;
+  return { ledgerFamily, lineNumber };
+}
+
 const DEFAULT_HOSTED_BROWSER_VAULT_REFRESH_TIMEOUT_MS = 60_000;
-const utf8Encoder = new TextEncoder();
 
 export async function createHostedBrowserVaultReplicaForSourceState(input: {
   generatedAt?: string;
@@ -206,9 +207,14 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
 }): Promise<BrowserVaultReplica> {
   const {
     createBrowserVaultReplica,
+    readMedicalSummaryIdentity,
     readBrowserVaultReplicaSource,
   } = await import("@murphai/query/browser-replica-server");
   input.onRefreshStep?.("replica_construction_source_read");
+  input.signal?.throwIfAborted();
+  // Read before loading vault files so the watermark never overclaims mutations
+  // that land after the source read begins.
+  const memberActionsThrough = await readHostedSystemMailboxMemberActionsThrough(input.vaultRoot);
   input.signal?.throwIfAborted();
   const { metricPoints, vault } =
     await readBrowserVaultReplicaSource(input.vaultRoot, {
@@ -225,11 +231,14 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
   input.signal?.throwIfAborted();
 
   input.onRefreshStep?.("replica_construction_projection");
+  const { identity, demographics } = await readMedicalSummaryIdentity(input.vaultRoot);
   return await createBrowserVaultReplica({
-    demographics: (await readReplicaDemographics(input.vaultRoot)) ?? undefined,
+    summaryIdentity: identity,
+    demographics,
     displayName: await readReplicaDisplayName(input.vaultRoot),
     experimentOutcomes: outcomeProjection.outcomes,
     generatedAt: input.generatedAt,
+    ...(memberActionsThrough === undefined ? {} : { memberActionsThrough }),
     metricPoints,
     signal: input.signal,
     sourceBundleHash: input.sourceStateHash,
@@ -315,7 +324,7 @@ export async function refreshHostedBrowserVaultReplicaFromRuntime(input: {
   try {
     const sourceBefore = await cancellation.runOwned(
       "initial_source_hash",
-      (signal) => hashHostedBrowserVaultReplicaSources(input.vaultRoot, signal),
+      (signal) => readHostedBrowserVaultReplicaSourceState(input.vaultRoot, signal),
     );
     const source = summarizeHostedBrowserVaultReplicaSource(sourceBefore);
     cancellation.recordSource(source);
@@ -333,6 +342,21 @@ export async function refreshHostedBrowserVaultReplicaFromRuntime(input: {
         status: "skipped_current",
       };
     }
+    const tooLarge = (byteLength: number) => ({
+      byteLength,
+      maxBytes: HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES,
+      source,
+      status: "refresh_failed_too_large" as const,
+    });
+    const knownOversize = input.force === true
+      ? null
+      : await readHostedBrowserVaultReplicaOversize({
+          sourceStateHash: sourceBefore.hash,
+          vaultRoot: input.vaultRoot,
+        });
+    if (knownOversize !== null) {
+      return tooLarge(knownOversize);
+    }
 
     const replica = await cancellation.runOwned(
       "replica_construction",
@@ -347,31 +371,33 @@ export async function refreshHostedBrowserVaultReplicaFromRuntime(input: {
     );
     cancellation.throwIfCancelled();
     const content = summarizeHostedBrowserVaultReplicaContent(replica);
-    const byteLength = await cancellation.runOwned(
+    const serialized = await cancellation.runOwned(
       "replica_serialization",
-      (signal) => measureHostedBrowserVaultReplicaBytes(replica, signal),
+      (signal) => serializeHostedBrowserVaultReplica(replica, signal),
     );
     cancellation.throwIfCancelled();
-    if (byteLength > HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES) {
-      return {
-        byteLength,
-        content,
-        maxBytes: HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES,
-        source,
-        status: "refresh_failed_too_large",
-      };
-    }
-
-    const sourceAfter = await cancellation.runOwned(
-      "second_source_hash",
-      (signal) => hashHostedBrowserVaultReplicaSources(input.vaultRoot, signal),
-    );
-    if (sourceAfter.hash !== sourceBefore.hash) {
+    // Stat-level check: a change since the initial hash means the replica may
+    // not match `sourceBefore.hash`, so neither publish nor remember its size.
+    const sourceChanged = async () =>
+      await cancellation.runOwned(
+        "second_source_hash",
+        (signal) => fingerprintHostedBrowserVaultReplicaSources(input.vaultRoot, signal),
+      ) !== sourceBefore.fingerprint;
+    if (await sourceChanged()) {
       return {
         source,
         status: "deferred_source_changed",
       };
     }
+    if (serialized.byteLength > HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES) {
+      await writeHostedBrowserVaultReplicaOversize({
+        byteLength: serialized.byteLength,
+        sourceStateHash: sourceBefore.hash,
+        vaultRoot: input.vaultRoot,
+      });
+      return tooLarge(serialized.byteLength);
+    }
+    await clearHostedBrowserVaultReplicaOversize(input.vaultRoot);
 
     cancellation.throwIfCancelled();
     const replacedReplicaRef = input.workspace.browserVaultReplicaRef ?? null;
@@ -380,20 +406,17 @@ export async function refreshHostedBrowserVaultReplicaFromRuntime(input: {
       () => port.write({
         replica,
         replacedReplicaRef,
+        serializedReplicaJson: serialized.json,
         signal: cancellation.signal,
       }),
     );
     assertHostedBrowserVaultReplicaWriteMatchesRefresh({
-      byteLength,
+      byteLength: serialized.byteLength,
       replicaRef,
       sourceHash: sourceBefore.hash,
     });
 
-    const sourceBeforePublish = await cancellation.runOwned(
-      "second_source_hash",
-      (signal) => hashHostedBrowserVaultReplicaSources(input.vaultRoot, signal),
-    );
-    if (sourceBeforePublish.hash !== sourceBefore.hash) {
+    if (await sourceChanged()) {
       return {
         source,
         status: "deferred_source_changed",
@@ -423,39 +446,44 @@ export async function refreshHostedBrowserVaultReplicaFromRuntime(input: {
       status: "published",
     };
   } catch (error) {
-    if (error instanceof HostedBrowserVaultRefreshDeferredError) {
-      if (error.status === "deferred_timeout") {
-        const source = error.source ?? {
-          fileCount: 0,
-          totalBytes: 0,
-        };
-        return {
-          attempt: error.attempt,
-          configuredTimeoutMs: error.configuredTimeoutMs,
-          currentStepElapsedMs: error.currentStepElapsedMs,
-          refreshElapsedMs: error.refreshElapsedMs,
-          refreshStage: error.refreshStage,
-          refreshStep: error.refreshStep,
-          source,
-          sourceReadAtDeadline: error.sourceReadAtDeadline,
-          status: error.status,
-        };
-      }
-      return {
-        source: {
-          fileCount: 0,
-          totalBytes: 0,
-        },
-        status: error.status,
-      };
-    }
-
-    return {
-      status: "refresh_failed",
-    };
+    return toHostedBrowserVaultReplicaRefreshFailure(error);
   } finally {
     cancellation.cleanup();
   }
+}
+
+function toHostedBrowserVaultReplicaRefreshFailure(
+  error: unknown,
+): HostedBrowserVaultReplicaRefreshResult {
+  if (!(error instanceof HostedBrowserVaultRefreshDeferredError)) {
+    return {
+      status: "refresh_failed",
+      ...ledgerParseDiagnostic(error),
+    };
+  }
+  if (error.status !== "deferred_timeout") {
+    return {
+      source: {
+        fileCount: 0,
+        totalBytes: 0,
+      },
+      status: error.status,
+    };
+  }
+  return {
+    attempt: error.attempt,
+    configuredTimeoutMs: error.configuredTimeoutMs,
+    currentStepElapsedMs: error.currentStepElapsedMs,
+    refreshElapsedMs: error.refreshElapsedMs,
+    refreshStage: error.refreshStage,
+    refreshStep: error.refreshStep,
+    source: error.source ?? {
+      fileCount: 0,
+      totalBytes: 0,
+    },
+    sourceReadAtDeadline: error.sourceReadAtDeadline,
+    status: error.status,
+  };
 }
 
 function shouldSkipBrowserVaultReplicaRefresh(
@@ -486,76 +514,6 @@ export function summarizeHostedBrowserVaultReplicaContent(
   };
 }
 
-export async function readHostedBrowserVaultWarmSourceStateHash(input: {
-  vaultRoot: string;
-}): Promise<string | null> {
-  try {
-    const contents = await readFile(
-      resolveHostedBrowserVaultWarmSourceStatePath(input.vaultRoot),
-      "utf8",
-    );
-    const parsed: unknown = JSON.parse(contents);
-    if (
-      !parsed
-      || typeof parsed !== "object"
-      || Array.isArray(parsed)
-      || (parsed as Partial<HostedBrowserVaultWarmSourceState>).schema
-        !== HOSTED_BROWSER_VAULT_WARM_SOURCE_STATE_SCHEMA
-    ) {
-      return null;
-    }
-    const sourceStateHash =
-      (parsed as Partial<HostedBrowserVaultWarmSourceState>).sourceStateHash;
-    return typeof sourceStateHash === "string" && sourceStateHash.length > 0
-      ? sourceStateHash
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function writeHostedBrowserVaultWarmSourceStateHashBestEffort(input: {
-  sourceStateHash: string | null;
-  vaultRoot: string;
-}): Promise<void> {
-  try {
-    if (!input.sourceStateHash) {
-      await clearHostedBrowserVaultWarmSourceStateHash(input);
-      return;
-    }
-
-    const markerPath = resolveHostedBrowserVaultWarmSourceStatePath(input.vaultRoot);
-    await mkdir(path.dirname(markerPath), {
-      mode: 0o700,
-      recursive: true,
-    });
-    await writeFile(
-      markerPath,
-      JSON.stringify({
-        schema: HOSTED_BROWSER_VAULT_WARM_SOURCE_STATE_SCHEMA,
-        sourceStateHash: input.sourceStateHash,
-      } satisfies HostedBrowserVaultWarmSourceState) + "\n",
-      {
-        encoding: "utf8",
-        mode: 0o600,
-      },
-    );
-  } catch {
-    // The marker only helps the detached live refresh name the current source.
-    // Failing to write it should not block workspace progress.
-  }
-}
-
-export async function clearHostedBrowserVaultWarmSourceStateHash(input: {
-  vaultRoot: string;
-}): Promise<void> {
-  await rm(resolveHostedBrowserVaultWarmSourceStatePath(input.vaultRoot), { force: true });
-}
-
-function resolveHostedBrowserVaultWarmSourceStatePath(vaultRoot: string): string {
-  return path.join(path.resolve(vaultRoot), HOSTED_BROWSER_VAULT_WARM_SOURCE_STATE_PATH);
-}
-
 function summarizeHostedBrowserVaultReplicaSource(
   source: CanonicalQuerySourceHash,
 ): HostedBrowserVaultReplicaSourceSummary {
@@ -576,22 +534,95 @@ interface HostedBrowserVaultOutcomeProjection {
   sources: HostedBrowserVaultOutcomeSource[];
 }
 
+interface HostedBrowserVaultReplicaSourceState extends CanonicalQuerySourceHash {
+  /**
+   * Stat-level identity of the same sources (canonical path, size and mtime
+   * plus the small non-canonical inputs), observed no later than `hash`. It
+   * detects a change during refresh without re-reading every canonical file.
+   */
+  fingerprint: string;
+}
+
+interface HostedBrowserVaultReplicaNonCanonicalSources {
+  demographics: MemoryDemographics | null;
+  displayName: string | undefined;
+  outcomeSources: readonly HostedBrowserVaultOutcomeSource[];
+}
+
 export async function hashHostedBrowserVaultReplicaSources(
   vaultRoot: string,
   signal?: AbortSignal,
 ): Promise<CanonicalQuerySourceHash> {
+  const { fileCount, hash, totalBytes } =
+    await readHostedBrowserVaultReplicaSourceState(vaultRoot, signal);
+  return { fileCount, hash, totalBytes };
+}
+
+async function readHostedBrowserVaultReplicaSourceState(
+  vaultRoot: string,
+  signal?: AbortSignal,
+): Promise<HostedBrowserVaultReplicaSourceState> {
   const {
     hashCanonicalQuerySources,
-    readBrowserVaultReplicaExperiments,
+    listCanonicalSourceManifest,
   } = await import("@murphai/query/browser-replica-server");
   signal?.throwIfAborted();
-  const [canonicalSourceResult, experimentsResult] =
+  // Stat before reading, so the fingerprint never postdates the content hash.
+  const manifest = await listCanonicalSourceManifest(vaultRoot, { signal });
+  const [canonical, sources] = await readHostedBrowserVaultReplicaSources(
+    vaultRoot,
+    () => hashCanonicalQuerySources(vaultRoot, { manifest, signal }),
+    signal,
+  );
+
+  return {
+    fileCount: canonical.fileCount + sources.outcomeSources.length,
+    fingerprint: digestHostedBrowserVaultReplicaSources(
+      digestCanonicalSourceManifest(manifest),
+      sources,
+    ),
+    hash: digestHostedBrowserVaultReplicaSources(canonical.hash, sources),
+    totalBytes: sources.outcomeSources.reduce(
+      (total, source) => total + source.byteLength,
+      canonical.totalBytes,
+    ),
+  };
+}
+
+async function fingerprintHostedBrowserVaultReplicaSources(
+  vaultRoot: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const { listCanonicalSourceManifest } = await import(
+    "@murphai/query/browser-replica-server"
+  );
+  signal?.throwIfAborted();
+  const [manifest, sources] = await readHostedBrowserVaultReplicaSources(
+    vaultRoot,
+    () => listCanonicalSourceManifest(vaultRoot, { signal }),
+    signal,
+  );
+  return digestHostedBrowserVaultReplicaSources(
+    digestCanonicalSourceManifest(manifest),
+    sources,
+  );
+}
+
+async function readHostedBrowserVaultReplicaSources<T>(
+  vaultRoot: string,
+  readCanonical: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<[T, HostedBrowserVaultReplicaNonCanonicalSources]> {
+  const { readBrowserVaultReplicaExperiments } = await import(
+    "@murphai/query/browser-replica-server"
+  );
+  const [canonicalResult, experimentsResult] =
     await Promise.allSettled([
-      hashCanonicalQuerySources(vaultRoot, { signal }),
+      readCanonical(),
       readBrowserVaultReplicaExperiments(vaultRoot, { signal }),
     ]);
-  if (canonicalSourceResult.status === "rejected") {
-    throw canonicalSourceResult.reason;
+  if (canonicalResult.status === "rejected") {
+    throw canonicalResult.reason;
   }
   if (experimentsResult.status === "rejected") {
     throw experimentsResult.reason;
@@ -603,16 +634,28 @@ export async function hashHostedBrowserVaultReplicaSources(
     signal,
   );
   signal?.throwIfAborted();
+
+  return [canonicalResult.value, {
+    demographics: await readReplicaDemographics(vaultRoot),
+    displayName: await readReplicaDisplayName(vaultRoot),
+    outcomeSources: outcomeProjection.sources,
+  }];
+}
+
+function digestHostedBrowserVaultReplicaSources(
+  canonicalIdentity: string,
+  sources: HostedBrowserVaultReplicaNonCanonicalSources,
+): string {
   const digest = createHash("sha256");
   digest.update("murph.hosted-browser-vault-source.v1\0");
-  digest.update(canonicalSourceResult.value.hash);
+  digest.update(canonicalIdentity);
   digest.update("\0displayName\0");
-  digest.update(JSON.stringify(await readReplicaDisplayName(vaultRoot) ?? null));
+  digest.update(JSON.stringify(sources.displayName ?? null));
   digest.update("\0demographics\0");
-  digest.update(JSON.stringify(await readReplicaDemographics(vaultRoot)));
+  digest.update(JSON.stringify(sources.demographics));
   digest.update("\0");
 
-  for (const source of outcomeProjection.sources) {
+  for (const source of sources.outcomeSources) {
     digest.update(source.relativePath);
     digest.update("\0");
     digest.update(String(source.byteLength));
@@ -621,15 +664,17 @@ export async function hashHostedBrowserVaultReplicaSources(
     digest.update("\0");
   }
 
-  return {
-    fileCount:
-      canonicalSourceResult.value.fileCount +
-      outcomeProjection.sources.length,
-    hash: digest.digest("hex"),
-    totalBytes:
-      canonicalSourceResult.value.totalBytes +
-      outcomeProjection.sources.reduce((total, source) => total + source.byteLength, 0),
-  };
+  return digest.digest("hex");
+}
+
+function digestCanonicalSourceManifest(
+  manifest: readonly QuerySourceManifestEntry[],
+): string {
+  const digest = createHash("sha256");
+  for (const entry of manifest) {
+    digest.update(`${entry.relativePath}\0${entry.sizeBytes}\0${entry.mtimeMs}\0`);
+  }
+  return digest.digest("hex");
 }
 
 async function readHostedBrowserVaultExperimentOutcomes(
@@ -753,17 +798,18 @@ function browserVaultOutcomeMatchesExperiment(
     outcome.experiment.slug === frontmatter.slug;
 }
 
-async function measureHostedBrowserVaultReplicaBytes(
+/** Serialized once: the same JSON is measured and then written. */
+async function serializeHostedBrowserVaultReplica(
   replica: unknown,
   signal?: AbortSignal,
-): Promise<number> {
+): Promise<{ byteLength: number; json: string }> {
   const { stringifyJsonCooperatively } = await import(
     "@murphai/query/browser-replica-server"
   );
   signal?.throwIfAborted();
-  const serialized = await stringifyJsonCooperatively(replica, { signal });
+  const json = await stringifyJsonCooperatively(replica, { signal });
   signal?.throwIfAborted();
-  return utf8Encoder.encode(serialized).byteLength;
+  return { byteLength: Buffer.byteLength(json, "utf8"), json };
 }
 
 function assertHostedBrowserVaultReplicaWriteMatchesRefresh(input: {

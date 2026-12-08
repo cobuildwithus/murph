@@ -33,13 +33,19 @@ type ProcessEmitWarningRestArgs = Parameters<typeof process.emitWarning> extends
 const PG_CONCURRENT_QUERY_DEPRECATION_MESSAGE =
   "Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.";
 
-// Node 24 emits both notices even for a capability probe via
-// crypto.subtle.constructor.supports("importKey", "ML-DSA-44"). They report
-// API stability, not a failed crypto operation. Match only these exact notices
-// so other experimental algorithms and actual crypto failures remain visible.
+// Node 24 emits these notices for Web Crypto API post-quantum capability probes
+// and hosted ML-KEM-768 / ML-DSA-65 crypto operations. They report API
+// stability, not a failed crypto operation, and print to stderr once per lambda
+// cold start (which Vercel surfaces as error-level logs on healthy requests).
+// Match only these exact notices so other experimental algorithms and actual
+// crypto failures remain visible.
 const WEB_CRYPTO_EXPERIMENTAL_MESSAGES = new Set([
   "The supports Web Crypto API method is an experimental feature and might change at any time",
+  "The encapsulateBits Web Crypto API method is an experimental feature and might change at any time",
+  "The decapsulateBits Web Crypto API method is an experimental feature and might change at any time",
   "The ML-DSA-44 Web Crypto API algorithm is an experimental feature and might change at any time",
+  "The ML-DSA-65 Web Crypto API algorithm is an experimental feature and might change at any time",
+  "The ML-KEM-768 Web Crypto API algorithm is an experimental feature and might change at any time",
 ]);
 
 const HOSTED_WARNING_FILTER_FLAG = Symbol.for(

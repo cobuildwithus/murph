@@ -1,6 +1,8 @@
+import { normalizeGameText as words } from "./text";
 import { isStrictIsoDate, normalizeIanaTimeZone } from "@murphai/contracts";
 
 import {
+  GAME_ACTIVITIES,
   GAME_ENTRY_KINDS,
   GAME_CHECK_IN_KINDS,
   GAME_REPORT_ABOUT,
@@ -9,6 +11,7 @@ import {
   GAME_WEEKDAYS,
   type GameCommand,
   type AcceptInviteBody,
+  type GameInviteRecipient,
   type GameInviteTargetInput,
   type GameChange,
   type GameInviteeLabel,
@@ -60,6 +63,8 @@ export function parseGameCommand(value: unknown): GameCommand {
       };
     case "setProfile":
       return profile(input);
+    case "setReminders":
+      return reminders(input);
     case "setPlayerPhoto":
       return { type: "setPlayerPhoto", memberId: opaque(input.memberId, "memberId"), photoKey: nullable(input.photoKey, mediaKey) };
     case "createGame":
@@ -87,6 +92,24 @@ export function parseGameCommand(value: unknown): GameCommand {
   }
 }
 
+function reminders(input: Record<string, unknown>): Extract<GameCommand, { type: "setReminders" }> {
+  if (typeof input.push !== "boolean" || typeof input.text !== "boolean") reject("INVALID_REQUEST", "Choose push and text reminders.");
+  return { type: "setReminders", minutes: integer(input.minutes, "minutes", 0, 1439), push: input.push, text: input.text,
+    offGameIds: [...new Set(list(input.offGameIds, "offGameIds", 1000).map(id => clientId(id, "gameId")))],
+    ...(input.everyDayGameIds === undefined ? {} : { everyDayGameIds: [...new Set(list(input.everyDayGameIds, "everyDayGameIds", 1000).map(id => clientId(id, "gameId")))] }),
+    ...(input.gameMinutes === undefined ? {} : { gameMinutes: gameMinutes(input.gameMinutes) }),
+    ...(input.timeForGameIds === undefined ? {} : { timeForGameIds: [...new Set(list(input.timeForGameIds, "timeForGameIds", 1000).map(id => clientId(id, "gameId")))] }),
+    ...(input.gameMinutes !== undefined && input.timeForGameIds !== undefined ? reject("INVALID_REQUEST", "Send gameMinutes or timeForGameIds, not both.") : {}),
+  };
+}
+
+/** Each game's own time. Left out, every game keeps the time it has. */
+function gameMinutes(value: unknown): Record<string, number> {
+  const entries = Object.entries(record(value, "gameMinutes"));
+  if (entries.length > 1000) reject("INVALID_REQUEST", "gameMinutes has more than 1000 games.");
+  return Object.fromEntries(entries.map(([id, minutes]) => [clientId(id, "gameId"), integer(minutes, "gameMinutes", 0, 1439)]));
+}
+
 /** Shared acceptance body for public token joins and addressed chat acceptance. */
 export function parseGameAcceptance(value: unknown): AcceptInviteBody {
   const input = record(value, "acceptance");
@@ -105,6 +128,7 @@ function idOnlyCommand(input: Record<string, unknown>): GameCommand | null {
       return { type: "deleteReply", gameId: clientId(input.gameId, "gameId"), replyId: clientId(input.replyId, "replyId") };
     case "withdraw":
       return { type: "withdraw", gameId: clientId(input.gameId, "gameId"), entryId: clientId(input.entryId, "entryId") };
+    case "dismissInvite": return { type: "dismissInvite", gameId: clientId(input.gameId, "gameId") };
     case "cancelInvite":
       return { type: "cancelInvite", gameId: clientId(input.gameId, "gameId") };
     default: return null;
@@ -123,8 +147,10 @@ function negotiate(input: Record<string, unknown>): Extract<GameCommand, { type:
 }
 
 function dayCompletion(input: Record<string, unknown>): Extract<GameCommand, { type: "setDayCompletion" }> {
-  if (typeof input.date !== "string" || !isStrictIsoDate(input.date) || typeof input.incomplete !== "boolean" || "memberId" in input || "entryId" in input) reject("INVALID_REQUEST", "Choose your own game day by date.");
-  return { type: "setDayCompletion", gameId: clientId(input.gameId, "gameId"), date: input.date, incomplete: input.incomplete };
+  if (typeof input.date !== "string" || !isStrictIsoDate(input.date) || typeof input.incomplete !== "boolean" || "memberId" in input || "entryId" in input
+    || (input.credit !== undefined && (input.credit !== true || input.incomplete)) || (input.text !== undefined && !input.credit)) reject("INVALID_REQUEST", "Choose your own game day by date.");
+  return { type: "setDayCompletion", gameId: clientId(input.gameId, "gameId"), date: input.date, incomplete: input.incomplete,
+    ...(input.credit ? { credit: true } : {}), ...(input.text === undefined ? {} : { text: oneLineWords(input.text) }) };
 }
 
 function create(input: Record<string, unknown>): Extract<GameCommand, { type: "createGame" }> {
@@ -137,11 +163,17 @@ function create(input: Record<string, unknown>): Extract<GameCommand, { type: "c
     ...optional(input.groupWord, value => ({ groupWord: words(value, "groupWord") })),
     ...optional(input.invitees, value => ({ invitees: inviteTargets(value) })),
     ...optional(input.inviteeLabel, (label) => ({ inviteeLabel: inviteeLabel(record(label, "inviteeLabel")) })),
+    ...optional(input.inviteeRecipient, value => ({ inviteeRecipient: recipient(value) })),
+    ...optional(input.inviteeMemberId, id => ({ inviteeMemberId: opaque(id, "inviteeMemberId") })),
     ...optional(input.previousGameId, (id) => ({ previousGameId: clientId(id, "previousGameId") })),
   };
 }
 
-const WORDS_MAX = 200;
+function recipient(value: unknown): GameInviteRecipient {
+  const input = record(value, "recipient");
+  return { kind: oneOf(input.kind, "recipient.kind", ["phone", "email"] as const), value: string(input.value, "recipient.value", 320) };
+}
+
 const POST_TEXT_MAX = 2000;
 const MEDIA_KEYS_MAX = 4;
 const CAPTURE_AGE_MAX_MS = 7 * 24 * 60 * 60 * 1000;
@@ -153,8 +185,7 @@ const TRANSCRIPT_MAX = 500;
 
 /**
  * A photo post carries 1-4 photo uploads (and optional words). An excuse is
- * only words: the transcript the phone made on-device, 1-500 characters; no
- * audio is ever uploaded.
+ * only words, 1-500 characters; no audio is uploaded.
  */
 function post(input: Record<string, unknown>): GameCommand {
   const kind = oneOf(input.kind, "kind", GAME_ENTRY_KINDS);
@@ -210,11 +241,25 @@ function oneLineWords(value: unknown): string {
 }
 
 function profile(input: Record<string, unknown>): Extract<GameCommand, { type: "setProfile" }> {
-  if (input.firstName === undefined && input.timeZone === undefined && input.photoKey === undefined) {
+  const covers = ["coverPhotoKey", "coverArt", "cover"].filter(key => input[key] !== undefined);
+  if (covers.length > 1 || (input.cover !== undefined && input.cover !== null)) {
+    reject("INVALID_REQUEST", "Choose one cover or clear it.");
+  }
+  if (!covers.length && input.firstName === undefined && input.timeZone === undefined && input.photoKey === undefined && input.notForMe === undefined && input.everyoneJoined === undefined && input.everyonePhoto === undefined) {
     reject("INVALID_REQUEST", "Choose a profile field to update.");
   }
   return {
     type: "setProfile",
+    ...optional(input.coverPhotoKey, value => ({ coverPhotoKey: mediaKey(value) })),
+    ...optional(input.coverArt, value => ({ coverArt: oneOf(value, "coverArt", ["leaf", "cream", "ink", "gold"] as const) })),
+    ...(input.cover === null && { cover: null }),
+    ...optional(input.everyoneJoined, value => ({ everyoneJoined: flag(value, "everyoneJoined") })),
+    ...optional(input.everyonePhoto, value => ({ everyonePhoto: flag(value, "everyonePhoto") })),
+    ...optional(input.notForMe, value => {
+      if (!Array.isArray(value)) reject("INVALID_REQUEST", "notForMe must be a list of activities.");
+      const activities = value.map(item => oneOf(item, "notForMe", GAME_ACTIVITIES));
+      return { notForMe: GAME_ACTIVITIES.filter(activity => activities.includes(activity)) };
+    }),
     ...optional(input.firstName, (value) => ({ firstName: words(value, "firstName") })),
     ...optional(input.timeZone, (value) => ({ timeZone: timeZone(value) })),
     ...optional(input.photoKey, (value) => ({ photoKey: nullable(value, mediaKey) })),
@@ -232,13 +277,13 @@ function terms(input: Record<string, unknown>): GameTerms {
   return {
     ...optional(input.defaultTask, value => ({ defaultTask: words(value, "terms.defaultTask") })),
     checkInKind: input.checkInKind === undefined ? "any" : oneOf(input.checkInKind, "terms.checkInKind", GAME_CHECK_IN_KINDS),
-    schedule: schedule(record(input.schedule, "terms.schedule")),
+    schedule: parseGameSchedule(input.schedule),
     stakes: newStakes(input.stakes),
     tasks: list(input.tasks, "terms.tasks", 10).map((value): GameTask => {
       const task = record(value, "terms.tasks[]");
       return { seat: integer(task.seat, "terms.tasks[].seat", 0), text: words(task.text, "terms.tasks[].text") };
     }),
-    ...optional(input.lengthDays, (value) => ({ lengthDays: integer(value, "terms.lengthDays", GAME_MIN_LENGTH_DAYS, GAME_MAX_LENGTH_DAYS) })),
+    ...optional(input.lengthDays, (value) => ({ lengthDays: parseGameTermsLengthDays(value) })),
     ...optional(input.startsOn, (value) => ({ startsOn: calendarDate(value, "terms.startsOn") })),
   };
 }
@@ -246,10 +291,9 @@ function terms(input: Record<string, unknown>): GameTerms {
 function inviteTargets(value: unknown): GameInviteTarget[] {
   const targets = list(value, "invitees", 9).map(value => {
     const target = record(value, "invitees[]");
-    const recipient = record(target.recipient, "recipient");
     return {
       seat: integer(target.seat, "invitees[].seat", 1, 9),
-      recipient: { kind: oneOf(recipient.kind, "recipient.kind", ["phone", "email"] as const), value: string(recipient.value, "recipient.value", 320) },
+      recipient: recipient(target.recipient),
       firstName: words(target.firstName, "firstName"),
       ...optional(target.label, value => ({ label: inviteeLabel(record(value, "label")) })),
     };
@@ -270,7 +314,12 @@ function calendarDate(value: unknown, field: string): string {
   return date;
 }
 
-function schedule(input: Record<string, unknown>): GameSchedule {
+export function parseGameTermsLengthDays(value: unknown): number {
+  return integer(value, "terms.lengthDays", GAME_MIN_LENGTH_DAYS, GAME_MAX_LENGTH_DAYS);
+}
+
+export function parseGameSchedule(value: unknown, field = "terms.schedule"): GameSchedule {
+  const input = record(value, field);
   if (input.days !== undefined && input.count === undefined) {
     return { days: list(input.days, "terms.schedule.days", GAME_WEEKDAYS.length).map((day) => oneOf(day, "terms.schedule.days[]", GAME_WEEKDAYS)) };
   }
@@ -303,20 +352,6 @@ function string(value: unknown, field: string, max: number): string {
   if (typeof value !== "string") reject("INVALID_REQUEST", `${field} must be a string.`);
   if (value.length > max) reject("INVALID_REQUEST", `${field} is too long.`);
   return value;
-}
-
-/** People's words: trimmed, 1 to 200 characters. */
-/**
- * People's words: invisible format and control characters dropped (a
- * zero-width space can't make a name), trimmed, 1 to 200 characters. The
- * zero-width joiner stays inside emoji sequences.
- */
-function words(value: unknown, field: string): string {
-  const cleaned = string(value, field, WORDS_MAX * 2).replace(INVISIBLE, (char) => (char === ZWJ ? char : "")).trim();
-  if (!cleaned.replaceAll(ZWJ, "").trim() || cleaned.length > WORDS_MAX) {
-    reject("INVALID_REQUEST", `${field} must be 1 to ${WORDS_MAX} characters.`);
-  }
-  return cleaned;
 }
 
 function transcript(value: unknown): string {
@@ -416,6 +451,7 @@ function oneOf<T extends string | number>(value: unknown, field: string, options
 export function parseGameChange(value: unknown, allowSealedWords = false): GameChange {
   const input = record(value, "change");
   if (input.kind === "start_now") return { kind: "start_now" };
+  if (input.kind === "call_off") return { kind: "call_off" };
   if (input.kind !== "edit") return reject("INVALID_REQUEST", "Choose a game change.");
   if (input.schedule === undefined && input.lengthDays === undefined && input.startsOn === undefined && input.tasks === undefined && input.stakes === undefined && !allowSealedWords) {
     return reject("INVALID_REQUEST", "Choose a task, stake, schedule, duration or start date to change.");
@@ -426,7 +462,7 @@ export function parseGameChange(value: unknown, allowSealedWords = false): GameC
     ...optional(input.tasks, parseChangedTasks),
     ...optional(input.stakes, parseChangedStakes),
     ...(input.stakesApplyToWholeGame === true ? { stakesApplyToWholeGame: true as const } : {}),
-    ...optional(input.schedule, (value) => ({ schedule: schedule(record(value, "schedule")) })),
+    ...optional(input.schedule, (value) => ({ schedule: parseGameSchedule(value, "schedule") })),
     ...optional(input.lengthDays, (value) => ({ lengthDays: integer(value, "lengthDays", 1, GAME_MAX_LENGTH_DAYS) })),
     ...optional(input.startsOn, (value) => ({ startsOn: nullable(value, (date) => calendarDate(date, "startsOn")) })),
   };
@@ -441,10 +477,10 @@ function parseChangedTasks(value: unknown): { tasks: GameTask[] } {
   return { tasks };
 }
 function parseChangedStakes(value: unknown): { stakes: GameStake[] } {
-  const stakes = list(value, "stakes", 3).map((item) => {
-    const stake = record(item, "stake");
-    return { kind: oneOf(stake.kind, "stake.kind", GAME_STAKE_KINDS), item: words(stake.item, "stake.item") };
+  if (Array.isArray(value) && (value.length === 0 || value.length > 2)) reject("INVALID_REQUEST", "A game can have one prize or dare and one prize you both get.");
+  const stakes = list(value, "prizes", 2).map((item) => {
+    const stake = record(item, "prize");
+    return { kind: oneOf(stake.kind, "prize.kind", GAME_STAKE_KINDS), item: words(stake.item, "prize.item") };
   });
-  if (!stakes.length) reject("INVALID_REQUEST", "Choose at least one stake.");
   return { stakes };
 }

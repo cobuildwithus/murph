@@ -1,3 +1,4 @@
+import { withJsonError } from "@/src/lib/hosted-onboarding/http";
 const usageGate = vi.hoisted(() => vi.fn(async () => ({ allowed: true })));
 vi.mock("@/src/lib/hosted-execution/usage-allowance", async original => ({
   ...await original<typeof import("@/src/lib/hosted-execution/usage-allowance")>(), readHostedAiUsageGate: usageGate,
@@ -18,6 +19,7 @@ import { computerUseError } from "../src/lib/computer-use/errors";
 import { ComputerUseService } from "../src/lib/computer-use/service";
 import type {
   ComputerHandoffRecord,
+  ComputerHandoffCreateInput,
   ComputerRunRecord,
   ComputerUseStore,
 } from "../src/lib/computer-use/store";
@@ -67,7 +69,6 @@ describe("ComputerUseService", () => {
       /^https:\/\/web\.example\.test\/computer\/handoff\/[A-Za-z0-9_-]+$/u,
     );
     expect(store.run).toMatchObject({
-      awaitingMessage: null,
       awaitingReason: "login_needed",
       pausedAt: now,
       pendingHandoffId: "hch_handoff123",
@@ -168,6 +169,70 @@ describe("ComputerUseService", () => {
     });
   });
 
+  it("preserves retryable Kernel evaluation errors during managed-login pause", async () => {
+    const now = new Date("2026-06-17T12:00:00.000Z");
+    const store = new FakeComputerUseStore({ run: createRunRecord({ updatedAt: now }) });
+    const upstream = computerUseError({
+      code: "HOSTED_COMPUTER_EVAL_FAILED", httpStatus: 502,
+      message: "Kernel evaluation failed.", retryable: true,
+    });
+    const kernel = createFakeKernel({
+      onExecutePlaywright: () => { throw upstream; },
+    });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
+    const response = await withJsonError(async () => {
+      await service.pauseForUser({ handoffPurpose: "managed_login", memberId: "member_123",
+        reason: "login_needed", runId: "hcr_run123", suggestedReply: null });
+      return Response.json({ ok: true });
+    })();
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ error: { code: "HOSTED_COMPUTER_EVAL_FAILED", retryable: true } });
+    expect(store.run?.kernelSessionId).toBe("kernel-session-1");
+    expect(store.handoff).toBeNull();
+  });
+
+  it.each([
+    null,
+    {},
+    { title: "Page" },
+    { url: null },
+    { url: 123 },
+    { url: "" },
+    { url: "not a url" },
+  ])("rejects malformed managed-login observations: %j", async (result) => {
+    const now = new Date("2026-06-17T12:00:00.000Z");
+    const store = new FakeComputerUseStore({ run: createRunRecord({ updatedAt: now }) });
+    const kernel = createFakeKernel();
+    vi.spyOn(kernel, "executePlaywright").mockResolvedValue({ result });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
+    const response = await withJsonError(async () => {
+      await service.pauseForUser({ handoffPurpose: "managed_login", memberId: "member_123",
+        reason: "login_needed", runId: "hcr_run123", suggestedReply: null });
+      return Response.json({ ok: true });
+    })();
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({
+      error: { code: "HOSTED_COMPUTER_ACTION_STATE_INVALID", retryable: true },
+    });
+    expect(store.run).toMatchObject({ kernelSessionId: "kernel-session-1", status: "running" });
+    expect(store.handoff).toBeNull();
+  });
+
+  it.each(["about:blank", "file:///tmp/login.html"])("preserves the managed-login refusal for unsupported URL %s", async (url) => {
+    const now = new Date("2026-06-17T12:00:00.000Z");
+    const store = new FakeComputerUseStore({ run: createRunRecord({ updatedAt: now }) });
+    const kernel = createFakeKernel({ executeResult: { title: null, url, visibleText: "" } });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
+    const response = await withJsonError(async () => {
+      await service.pauseForUser({ handoffPurpose: "managed_login", memberId: "member_123",
+        reason: "login_needed", runId: "hcr_run123", suggestedReply: null });
+      return Response.json({ ok: true });
+    })();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "HOSTED_COMPUTER_MANAGED_LOGIN_UNAVAILABLE" } });
+    expect(store.handoff).toBeNull();
+  });
+
   it("does not create a managed-login handoff when the fresh browser domain cannot be persisted", async () => {
     const now = new Date("2026-06-17T12:00:00.000Z");
     const run = createRunRecord({
@@ -194,16 +259,15 @@ describe("ComputerUseService", () => {
       store,
     });
 
-    await expect(service.pauseForUser({
+    const failure = await service.pauseForUser({
       handoffPurpose: "managed_login",
       memberId: "member_123",
       reason: "login_needed",
       runId: "hcr_run123",
       suggestedReply: "done",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_MANAGED_LOGIN_UNAVAILABLE",
-      retryable: true,
-    });
+    }).catch(error => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((await withJsonError(async () => { throw failure; })()).status).toBe(500);
     expect(store.handoff).toBeNull();
     expect(store.run).toMatchObject({
       lastUrl: "https://old.example/account",
@@ -279,7 +343,6 @@ describe("ComputerUseService", () => {
       /^https:\/\/web\.example\.test\/computer\/handoff\/[A-Za-z0-9_-]+$/u,
     );
     expect(store.run).toMatchObject({
-      awaitingMessage: null,
       awaitingReason: "final_confirmation",
       pausedAt: now,
       pendingHandoffId: "hch_handoff123",
@@ -303,7 +366,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff: oldHandoff,
       run: createRunRecord({
-        awaitingMessage: "Old login request.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: oldHandoff.id,
@@ -332,7 +394,6 @@ describe("ComputerUseService", () => {
       /^https:\/\/web\.example\.test\/computer\/handoff\/[A-Za-z0-9_-]+$/u,
     );
     expect(store.run).toMatchObject({
-      awaitingMessage: "Old login request.",
       awaitingReason: "login_needed",
       pausedAt: now,
       pendingHandoffId: "hch_handoff124",
@@ -363,7 +424,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff: oldHandoff,
       run: createRunRecord({
-        awaitingMessage: "Secure login is open.",
         awaitingReason: "login_needed",
         kernelLiveViewUrlEncrypted: null,
         kernelSessionId: null,
@@ -519,7 +579,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff: oldHandoff,
       run: createRunRecord({
-        awaitingMessage: "Old login request.",
         awaitingReason: "login_needed",
         expiresAt: new Date("2026-06-17T12:35:00.000Z"),
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
@@ -575,7 +634,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff: oldHandoff,
       run: createRunRecord({
-        awaitingMessage: "Should I book this appointment?",
         awaitingReason: "final_confirmation",
         checkpointContext: {
           conversationId: "conversation-a",
@@ -618,7 +676,6 @@ describe("ComputerUseService", () => {
       /^https:\/\/web\.example\.test\/computer\/handoff\/[A-Za-z0-9_-]+$/u,
     );
     expect(store.run).toMatchObject({
-      awaitingMessage: "Should I book this appointment?",
       awaitingReason: "final_confirmation",
       checkpointContext: {
         conversationId: "conversation-a",
@@ -648,7 +705,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff: oldHandoff,
       run: createRunRecord({
-        awaitingMessage: "Should I submit this booking?",
         awaitingReason: "final_confirmation",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: oldHandoff.id,
@@ -705,7 +761,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff: oldHandoff,
       run: createRunRecord({
-        awaitingMessage: "Old login request.",
         awaitingReason: "login_needed",
         checkpointContext: {
           conversationId: "conversation-a",
@@ -846,6 +901,7 @@ describe("ComputerUseService", () => {
       suggestedReply: "done",
     })).rejects.toMatchObject({
       code: "HOSTED_COMPUTER_RUN_NOT_RUNNING",
+      httpStatus: 409,
     });
     expect(store.handoff).toBeNull();
     expect(store.run).toMatchObject({
@@ -853,7 +909,7 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("expires a new handoff if pause loses the run transition race", async () => {
+  it("creates no handoff if pause loses the run transition race", async () => {
     const now = new Date("2026-06-17T12:00:00.000Z");
     const store = new FakeComputerUseStore({
       completeRunBeforeMarkAwaitingUser: true,
@@ -878,9 +934,7 @@ describe("ComputerUseService", () => {
     })).rejects.toMatchObject({
       code: "HOSTED_COMPUTER_RUN_STATE_CHANGED",
     });
-    expect(store.handoff).toMatchObject({
-      status: "expired",
-    });
+    expect(store.handoff).toBeNull();
     expect(store.run).toMatchObject({
       kernelSessionId: null,
       status: "completed",
@@ -1015,7 +1069,9 @@ describe("ComputerUseService", () => {
     const kernel = createFakeKernel({
       executeResults: [
         {
-          navigated: true,
+          title: "Dentist portal",
+          url: "https://dentist.example.test/book",
+          visibleText: "Choose an appointment",
         },
         {
           title: "Dentist portal",
@@ -1107,7 +1163,6 @@ describe("ComputerUseService", () => {
   it("does not auto-resume a final-confirmation pause from browser actions", async () => {
     const now = new Date("2026-06-17T12:05:00.000Z");
     const run = createRunRecord({
-      awaitingMessage: "Should I book this appointment?",
       awaitingReason: "final_confirmation",
       pausedAt: new Date("2026-06-17T12:00:00.000Z"),
       status: "awaiting_user",
@@ -1143,7 +1198,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff,
       run: createRunRecord({
-        awaitingMessage: "Secure login is open.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: handoff.id,
@@ -1199,7 +1253,6 @@ describe("ComputerUseService", () => {
         laneSeq: replyBoundarySeq,
       })],
       run: createRunRecord({
-        awaitingMessage: "Secure login is open.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: handoff.id,
@@ -1276,7 +1329,6 @@ describe("ComputerUseService", () => {
       handoff,
       resumeMailboxItems: [createResumeMailboxItem()],
       run: createRunRecord({
-        awaitingMessage: "Please sign in.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: handoff.id,
@@ -1363,7 +1415,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff,
       run: createRunRecord({
-        awaitingMessage: "Secure login is open.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: handoff.id,
@@ -1408,7 +1459,6 @@ describe("ComputerUseService", () => {
     const store = new FakeComputerUseStore({
       handoff,
       run: createRunRecord({
-        awaitingMessage: "Secure login is open.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: handoff.id,
@@ -1456,7 +1506,6 @@ describe("ComputerUseService", () => {
       handoff,
       resumeMailboxItems: [createResumeMailboxItem()],
       run: createRunRecord({
-        awaitingMessage: "Secure login is open.",
         awaitingReason: "login_needed",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         pendingHandoffId: handoff.id,
@@ -2228,184 +2277,58 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("requires server-owned resume proof to come from the paused delivery context", async () => {
+  it.each([
+    {
+      name: "a different conversation",
+      checkpointContext: { conversationId: "conversation-a", recipientKey: "recipient-a" },
+      resumeDeliveryContext: { conversationId: "conversation-b", recipientKey: "recipient-a", returnContactKind: null },
+      accepted: false,
+    },
+    {
+      name: "a legacy pause and same-channel scoped reply",
+      checkpointContext: { conversationId: "conversation-a", recipientKey: "recipient-a" },
+      resumeDeliveryContext: { conversationId: JSON.stringify(["telegram", "conversation-a"]), recipientKey: JSON.stringify(["telegram", "recipient-a"]), returnContactKind: "telegram" },
+      accepted: true,
+    },
+    {
+      name: "a scoped pause and same-channel legacy reply",
+      checkpointContext: { conversationId: JSON.stringify(["telegram", "conversation-a"]), recipientKey: JSON.stringify(["telegram", "recipient-a"]) },
+      resumeDeliveryContext: { conversationId: "conversation-a", recipientKey: "recipient-a", returnContactKind: "telegram" },
+      accepted: true,
+    },
+    {
+      name: "a legacy pause and different-channel scoped reply",
+      checkpointContext: { conversationId: "conversation-a", recipientKey: "recipient-a" },
+      resumeDeliveryContext: { conversationId: JSON.stringify(["email", "conversation-a"]), recipientKey: JSON.stringify(["email", "recipient-a"]), returnContactKind: "telegram" },
+      accepted: false,
+    },
+  ] as const)("checks mailbox reply authority for $name", async ({ checkpointContext, resumeDeliveryContext, accepted }) => {
     const now = new Date("2026-06-17T12:05:00.000Z");
-    const run = createRunRecord({
-      awaitingReason: "login_needed",
-      checkpointContext: {
-        conversationId: "conversation-a",
-        recipientKey: "recipient-a",
-      },
-      pausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      status: "awaiting_user",
-      suggestedReply: "done",
-      updatedAt: now,
-    });
     const store = new FakeComputerUseStore({
-      resumeMailboxItems: [
-        createResumeMailboxItem({
-          id: "hmi_user_reply",
-        }),
-      ],
-      run,
+      resumeMailboxItems: [createResumeMailboxItem({ id: "hmi_user_reply" })],
+      run: createRunRecord({
+        awaitingReason: "login_needed",
+        checkpointContext,
+        pausedAt: new Date("2026-06-17T12:00:00.000Z"),
+        status: "awaiting_user",
+        suggestedReply: "done",
+        updatedAt: now,
+      }),
     });
-    const service = new ComputerUseService({
-      kernel: createFakeKernel(),
-      now: () => now,
-      store,
-    });
-
-    await expect(service.startRun({
+    const service = new ComputerUseService({ kernel: createFakeKernel(), now: () => now, store });
+    const result = service.startRun({
       memberId: "member_123",
       resumeAfterMailboxItemId: "hmi_user_reply",
-      resumeDeliveryContext: {
-        conversationId: "conversation-b",
-        recipientKey: "recipient-a",
-        returnContactKind: null,
-      },
+      resumeDeliveryContext,
       startUrl: null,
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_RESUME_CONTEXT_MISMATCH",
     });
-    expect(store.run).toMatchObject({
-      status: "awaiting_user",
-    });
-  });
-
-  it("resumes a legacy unscoped checkpoint with a scoped same-channel delivery context", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const run = createRunRecord({
-      awaitingReason: "login_needed",
-      checkpointContext: {
-        conversationId: "conversation-a",
-        recipientKey: "recipient-a",
-      },
-      pausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      status: "awaiting_user",
-      suggestedReply: "done",
-      updatedAt: now,
-    });
-    const store = new FakeComputerUseStore({
-      resumeMailboxItems: [
-        createResumeMailboxItem({
-          id: "hmi_user_reply",
-        }),
-      ],
-      run,
-    });
-    const service = new ComputerUseService({
-      kernel: createFakeKernel(),
-      now: () => now,
-      store,
-    });
-
-    await expect(service.startRun({
-      memberId: "member_123",
-      resumeAfterMailboxItemId: "hmi_user_reply",
-      resumeDeliveryContext: {
-        conversationId: JSON.stringify(["telegram", "conversation-a"]),
-        recipientKey: JSON.stringify(["telegram", "recipient-a"]),
-        returnContactKind: "telegram",
-      },
-      startUrl: null,
-    })).resolves.toMatchObject({
-      runId: "hcr_run123",
-      status: "running",
-    });
-    expect(store.run).toMatchObject({
-      checkpointContext: null,
-      status: "running",
-    });
-  });
-
-  it("resumes a scoped checkpoint with a legacy unscoped same-channel delivery context", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const run = createRunRecord({
-      awaitingReason: "login_needed",
-      checkpointContext: {
-        conversationId: JSON.stringify(["telegram", "conversation-a"]),
-        recipientKey: JSON.stringify(["telegram", "recipient-a"]),
-      },
-      pausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      status: "awaiting_user",
-      suggestedReply: "done",
-      updatedAt: now,
-    });
-    const store = new FakeComputerUseStore({
-      resumeMailboxItems: [
-        createResumeMailboxItem({
-          id: "hmi_user_reply",
-        }),
-      ],
-      run,
-    });
-    const service = new ComputerUseService({
-      kernel: createFakeKernel(),
-      now: () => now,
-      store,
-    });
-
-    await expect(service.startRun({
-      memberId: "member_123",
-      resumeAfterMailboxItemId: "hmi_user_reply",
-      resumeDeliveryContext: {
-        conversationId: "conversation-a",
-        recipientKey: "recipient-a",
-        returnContactKind: "telegram",
-      },
-      startUrl: null,
-    })).resolves.toMatchObject({
-      runId: "hcr_run123",
-      status: "running",
-    });
-    expect(store.run).toMatchObject({
-      checkpointContext: null,
-      status: "running",
-    });
-  });
-
-  it("rejects a legacy unscoped checkpoint when the scoped delivery channel differs", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const run = createRunRecord({
-      awaitingReason: "login_needed",
-      checkpointContext: {
-        conversationId: "conversation-a",
-        recipientKey: "recipient-a",
-      },
-      pausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      status: "awaiting_user",
-      suggestedReply: "done",
-      updatedAt: now,
-    });
-    const store = new FakeComputerUseStore({
-      resumeMailboxItems: [
-        createResumeMailboxItem({
-          id: "hmi_user_reply",
-        }),
-      ],
-      run,
-    });
-    const service = new ComputerUseService({
-      kernel: createFakeKernel(),
-      now: () => now,
-      store,
-    });
-
-    await expect(service.startRun({
-      memberId: "member_123",
-      resumeAfterMailboxItemId: "hmi_user_reply",
-      resumeDeliveryContext: {
-        conversationId: JSON.stringify(["email", "conversation-a"]),
-        recipientKey: JSON.stringify(["email", "recipient-a"]),
-        returnContactKind: "telegram",
-      },
-      startUrl: null,
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_RESUME_CONTEXT_MISMATCH",
-    });
-    expect(store.run).toMatchObject({
-      status: "awaiting_user",
-    });
+    if (accepted) {
+      await expect(result).resolves.toMatchObject({ runId: "hcr_run123", status: "running" });
+      expect(store.run).toMatchObject({ checkpointContext: null, status: "running" });
+    } else {
+      await expect(result).rejects.toMatchObject({ code: "HOSTED_COMPUTER_RESUME_CONTEXT_MISMATCH" });
+      expect(store.run).toMatchObject({ checkpointContext, status: "awaiting_user" });
+    }
   });
 
   it("returns an awaiting run when hidden user reply proof is missing", async () => {
@@ -2527,111 +2450,44 @@ describe("ComputerUseService", () => {
     expect(store.lastResumeAwaitingReason).toBeNull();
   });
 
-  it("does not treat manual browser help as optional for login handoffs", async () => {
+  it.each([
+    { awaitingReason: "login_needed", suggestedReply: "done" },
+    { awaitingReason: "final_confirmation", suggestedReply: "yes" },
+  ] as const)("requires manual browser help for $awaitingReason even after a reply", async ({ awaitingReason, suggestedReply }) => {
     const now = new Date("2026-06-17T12:05:00.000Z");
     const handoff = createHandoffRecord({
       purpose: "manual_browser_help",
       status: "open",
-      updatedAt: now,
-    });
-    const run = createRunRecord({
-      awaitingReason: "login_needed",
-      pausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      pendingHandoffId: handoff.id,
-      status: "awaiting_user",
-      suggestedReply: "done",
+      suggestedReply,
       updatedAt: now,
     });
     const store = new FakeComputerUseStore({
       handoff,
-      resumeMailboxItems: [
-        createResumeMailboxItem({
-          id: "hmi_user_reply",
-          occurredAt: new Date("2026-06-17T12:04:00.000Z"),
-        }),
-      ],
-      run,
+      resumeMailboxItems: [createResumeMailboxItem({
+        id: "hmi_user_reply",
+        occurredAt: new Date("2026-06-17T12:04:00.000Z"),
+      })],
+      run: createRunRecord({
+        awaitingReason,
+        pausedAt: new Date("2026-06-17T12:00:00.000Z"),
+        pendingHandoffId: handoff.id,
+        status: "awaiting_user",
+        suggestedReply,
+        updatedAt: now,
+      }),
     });
-    const service = new ComputerUseService({
-      kernel: createFakeKernel(),
-      now: () => now,
-      store,
-    });
+    const kernel = createFakeKernel();
+    const service = new ComputerUseService({ kernel, now: () => now, store });
 
-    const result = await service.startRun({
+    await expect(service.startRun({
       memberId: "member_123",
       resumeAfterMailboxItemId: "hmi_user_reply",
       startUrl: null,
-    });
-
-    expect(result).toMatchObject({
-      awaitingReason: "login_needed",
-      reused: true,
-      runId: "hcr_run123",
-      status: "awaiting_user",
-    });
-    expect(store.handoff).toMatchObject({
-      status: "open",
-    });
-    expect(store.run).toMatchObject({
-      pendingHandoffId: handoff.id,
-      status: "awaiting_user",
-    });
+    })).resolves.toMatchObject({ awaitingReason, reused: true, runId: "hcr_run123", status: "awaiting_user" });
+    expect(store.handoff).toMatchObject({ status: "open" });
+    expect(store.run).toMatchObject({ pendingHandoffId: handoff.id, status: "awaiting_user" });
     expect(store.lastResumeAwaitingReason).toBeNull();
-  });
-
-  it("does not treat manual browser help as optional for final confirmation", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const handoff = createHandoffRecord({
-      purpose: "manual_browser_help",
-      status: "open",
-      suggestedReply: "yes",
-      updatedAt: now,
-    });
-    const run = createRunRecord({
-      awaitingReason: "final_confirmation",
-      pausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      pendingHandoffId: handoff.id,
-      status: "awaiting_user",
-      suggestedReply: "yes",
-      updatedAt: now,
-    });
-    const store = new FakeComputerUseStore({
-      handoff,
-      resumeMailboxItems: [
-        createResumeMailboxItem({
-          id: "hmi_user_reply",
-          occurredAt: new Date("2026-06-17T12:04:00.000Z"),
-        }),
-      ],
-      run,
-    });
-    const service = new ComputerUseService({
-      kernel: createFakeKernel(),
-      now: () => now,
-      store,
-    });
-
-    const result = await service.startRun({
-      memberId: "member_123",
-      resumeAfterMailboxItemId: "hmi_user_reply",
-      startUrl: null,
-    });
-
-    expect(result).toMatchObject({
-      awaitingReason: "final_confirmation",
-      reused: true,
-      runId: "hcr_run123",
-      status: "awaiting_user",
-    });
-    expect(store.handoff).toMatchObject({
-      status: "open",
-    });
-    expect(store.run).toMatchObject({
-      pendingHandoffId: handoff.id,
-      status: "awaiting_user",
-    });
-    expect(store.lastResumeAwaitingReason).toBeNull();
+    expect(kernel.executePlaywrightCalls).toBe(0);
   });
 
   it("expires an open handoff without deleting the awaiting browser run", async () => {
@@ -3483,88 +3339,37 @@ describe("ComputerUseService", () => {
     expect(kernel.executePlaywrightInputs[0]?.code ?? "").toContain("https://dentist.example.test");
   });
 
-  it("requires an explicit profile namespace before creating a persistent profile", async () => {
+  it.each([false, true])("requires a profile namespace before provisioning, with stored runs=%s", async hasStoredRun => {
     const now = new Date("2026-06-17T12:00:00.000Z");
-    const store = new FakeComputerUseStore({
-      memberRuns: [],
-      run: createRunRecord({
-        completedAt: new Date("2026-06-17T11:00:00.000Z"),
-        kernelLiveViewUrlEncrypted: null,
-        kernelSessionId: null,
-        status: "completed",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      env: {
-        HOSTED_COMPUTER_PROFILE_NAMESPACE: "",
-      },
-      kernel,
-      now: () => now,
-      store,
-    });
-
-    await expect(service.startRun({
-      memberId: "member_123",
-      startUrl: "https://dentist.example.test",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_PROFILE_NAMESPACE_MISSING",
-    });
-    expect(kernel.createdSessionIds).toEqual([]);
-    expect(kernel.deletedSessionIds).toEqual([]);
-    expect(store.run).toMatchObject({
+    const run = createRunRecord({
+      completedAt: new Date("2026-06-17T11:00:00.000Z"),
+      kernelLiveViewUrlEncrypted: null,
+      kernelSessionId: null,
       status: "completed",
-    });
-  });
-
-  it("requires a profile namespace before creating the member profile even with stored runs", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const storedProfileName = "kernel-profile-stored";
-    const store = new FakeComputerUseStore({
-      memberRuns: [
-        createRunRecord({
-          completedAt: new Date("2026-06-17T11:00:00.000Z"),
-          expiresAt: new Date("2026-06-17T11:30:00.000Z"),
-          id: "hcr_legacy",
-          kernelLiveViewUrlEncrypted: null,
-          kernelProfileName: storedProfileName,
-          kernelSessionId: null,
-          status: "completed",
-          updatedAt: new Date("2026-06-17T11:05:00.000Z"),
-        }),
-      ],
-      run: createRunRecord({
-        completedAt: new Date("2026-06-17T11:00:00.000Z"),
+      ...(hasStoredRun ? {
         expiresAt: new Date("2026-06-17T11:30:00.000Z"),
         id: "hcr_legacy",
-        kernelLiveViewUrlEncrypted: null,
-        kernelProfileName: storedProfileName,
-        kernelSessionId: null,
-        status: "completed",
+        kernelProfileName: "kernel-profile-stored",
         updatedAt: new Date("2026-06-17T11:05:00.000Z"),
-      }),
+      } : {}),
     });
+    const store = new FakeComputerUseStore({ memberRuns: hasStoredRun ? [run] : [], run });
     const kernel = createFakeKernel();
     const service = new ComputerUseService({
-      env: {
-        HOSTED_COMPUTER_PROFILE_NAMESPACE: "",
-      },
+      env: { HOSTED_COMPUTER_PROFILE_NAMESPACE: "" },
       kernel,
       now: () => now,
       store,
     });
 
-    await expect(service.startRun({
-      memberId: "member_123",
-      startUrl: "https://dentist.example.test",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_PROFILE_NAMESPACE_MISSING",
-    });
+    await expect(service.startRun({ memberId: "member_123", startUrl: "https://dentist.example.test" }))
+      .rejects.toMatchObject({ code: "HOSTED_COMPUTER_PROFILE_NAMESPACE_MISSING" });
     expect(kernel.createdSessionIds).toEqual([]);
-    expect(store.run).toMatchObject({
-      status: "completed",
-    });
+    expect(kernel.deletedSessionIds).toEqual([]);
+    expect(store.run).toMatchObject({ status: "completed" });
   });
+
+
 
   it("keeps profile namespaces distinct when raw values normalize the same", async () => {
     const now = new Date("2026-06-17T12:00:00.000Z");
@@ -3954,110 +3759,27 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("passes raw Playwright source through the wrapper", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const kernel = createFakeKernel({
-      executeResult: {
-        result: { waited: true },
-        title: "Checkout",
-        url: "https://shop.example.test/cart",
-      },
-    });
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store: new FakeComputerUseStore({
-        run: createRunRecord({ updatedAt: now }),
-      }),
-    });
 
-    await expect(service.act({
-      code: "await page.waitForTimeout(0); return { waited: true };",
-      memberId: "member_123",
-      runId: "hcr_run123",
-      timeoutMs: 15000,
-    })).resolves.toMatchObject({
-      title: "Checkout",
-      url: "https://shop.example.test/cart",
-    });
 
-    expect(kernel.executePlaywrightCalls).toBe(1);
-    expect(kernel.executePlaywrightInputs[0]?.timeoutMs).toBe(18000);
-    const code = kernel.executePlaywrightInputs[0]?.code ?? "";
-    expect(code).toContain("await page.waitForTimeout(0); return { waited: true };");
-    expect(code).not.toContain("route(\"**/*\"");
-    expect(code).not.toContain("isMurphPublicNavigationUrl");
-  });
-
-  it("rejects malformed browser action state results as unknown outcomes", async () => {
+  it.each([
+    { name: "missing state", executeResult: {} },
+    { name: "malformed URL", executeResult: { title: "Checkout", url: "not a url" } },
+  ])("rejects a browser action with $name as an unknown outcome", async ({ executeResult }) => {
     const now = new Date("2026-06-17T12:00:00.000Z");
     const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        lastTitle: "Old title",
-        lastUrl: "https://old.example.test",
-        updatedAt: now,
-      }),
+      run: createRunRecord({ lastTitle: "Old title", lastUrl: "https://old.example.test", updatedAt: now }),
     });
-    const kernel = createFakeKernel({
-      executeResult: {},
-    });
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
+    const kernel = createFakeKernel({ executeResult });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
 
     await expect(service.act({
       code: "await page.getByRole('button', { name: 'Place order' }).click();",
       memberId: "member_123",
       runId: "hcr_run123",
       timeoutMs: 15000,
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_ACTION_STATE_INVALID",
-    });
+    })).rejects.toMatchObject({ code: "HOSTED_COMPUTER_ACTION_STATE_INVALID" });
     expect(kernel.executePlaywrightCalls).toBe(1);
-    expect(store.run).toMatchObject({
-      lastTitle: "Old title",
-      lastUrl: "https://old.example.test",
-      status: "running",
-    });
-  });
-
-  it("rejects browser action state results with malformed URLs", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        lastTitle: "Old title",
-        lastUrl: "https://old.example.test",
-        updatedAt: now,
-      }),
-    });
-    const kernel = createFakeKernel({
-      executeResult: {
-        title: "Checkout",
-        url: "not a url",
-      },
-    });
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
-
-    await expect(service.act({
-      code: "await page.getByRole('button', { name: 'Place order' }).click();",
-      memberId: "member_123",
-      runId: "hcr_run123",
-      timeoutMs: 15000,
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_ACTION_STATE_INVALID",
-    });
-    expect(kernel.executePlaywrightCalls).toBe(1);
-    expect(store.run).toMatchObject({
-      lastTitle: "Old title",
-      lastUrl: "https://old.example.test",
-      status: "running",
-    });
+    expect(store.run).toMatchObject({ lastTitle: "Old title", lastUrl: "https://old.example.test", status: "running" });
   });
 
   it("accepts browser action state results with non-public final URLs", async () => {
@@ -4129,9 +3851,12 @@ describe("ComputerUseService", () => {
       url: "https://example.com/checkout?token=secret#step",
     });
 
+    expect(kernel.executePlaywrightCalls).toBe(1);
+    expect(kernel.executePlaywrightInputs[0]?.timeoutMs).toBe(18000);
     const code = kernel.executePlaywrightInputs[0]?.code ?? "";
     expect(code).toContain("await page.goto('https://example.com/checkout'");
     expect(code).not.toContain("node:dns/promises");
+    expect(code).not.toContain("isMurphPublicNavigationUrl");
     expect(code).not.toContain("unroute(\"**/*\"");
     expect(code).not.toContain("route(\"**/*\"");
     expect(code).not.toContain("route.abort(\"blockedbyclient\")");
@@ -4338,7 +4063,7 @@ describe("ComputerUseService", () => {
     });
     const service = new ComputerUseService({
       crypto: createFakeCrypto({
-        decryptedRunSecret: "https://proxy.test-browser.onkernel.com:8443/live/1",
+        decryptedRunSecret: "https://proxy.test-browser.onkernel.com/live/1",
       }),
       kernel: createFakeKernel(),
       now: () => now,
@@ -4353,7 +4078,7 @@ describe("ComputerUseService", () => {
       iframeAllow: "autoplay; clipboard-read; clipboard-write",
       interaction: "takeover",
       kind: "open",
-      liveViewUrl: "https://proxy.test-browser.onkernel.com:8443/live/1",
+      liveViewUrl: "https://proxy.test-browser.onkernel.com/live/1",
       purpose: "login",
       suggestedReply: "done",
     });
@@ -4453,13 +4178,13 @@ describe("ComputerUseService", () => {
       store,
     });
 
-    await expect(service.finishRun({
+    const failure = await service.finishRun({
       memberId: "member_123",
       outcome: "completed",
       runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_BROWSER_DELETE_FAILED",
-    });
+    }).catch(error => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((await withJsonError(async () => { throw failure; })()).status).toBe(500);
     expect(store.run).toMatchObject({
       kernelLiveViewUrlEncrypted: "encrypted-live-view",
       kernelSessionId: "kernel-session-1",
@@ -4580,6 +4305,7 @@ describe("ComputerUseService", () => {
       runId: "hcr_run123",
     })).rejects.toMatchObject({
       code: "HOSTED_COMPUTER_BROWSER_DELETE_FAILED",
+      httpStatus: 409,
     });
     expect(store.handoff).toMatchObject({ status: "open" });
     expect(store.run).toMatchObject({ status: "cleanup_pending" });
@@ -4673,101 +4399,66 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("rejects completed finish while final confirmation handoff is still open", async () => {
+  it.each([
+    {
+      name: "an open final-confirmation handoff",
+      awaitingReason: "final_confirmation", runStatus: "awaiting_user",
+      purpose: "manual_browser_help", handoffStatus: "open", outcome: "completed",
+      pauseRace: false, claimRace: false, error: "HOSTED_COMPUTER_HANDOFF_NOT_COMPLETED",
+    },
+    {
+      name: "a paused run without a handoff",
+      awaitingReason: "stuck", runStatus: "awaiting_user",
+      purpose: null, handoffStatus: null, outcome: "completed",
+      pauseRace: false, claimRace: false, error: "HOSTED_COMPUTER_HANDOFF_NOT_COMPLETED",
+    },
+    {
+      name: "a pause between validation and cleanup",
+      awaitingReason: null, runStatus: "running",
+      purpose: null, handoffStatus: null, outcome: "completed",
+      pauseRace: true, claimRace: false, error: "HOSTED_COMPUTER_HANDOFF_NOT_COMPLETED",
+    },
+    {
+      name: "a handoff claimed after finish reads it",
+      awaitingReason: "login_needed", runStatus: "awaiting_user",
+      purpose: "login", handoffStatus: "open", outcome: "failed",
+      pauseRace: false, claimRace: true, error: "HOSTED_COMPUTER_RUN_STATE_CHANGED",
+    },
+    {
+      name: "an existing fresh login checkpoint claim",
+      awaitingReason: "login_needed", runStatus: "awaiting_user",
+      purpose: "login", handoffStatus: "checkpointing", outcome: "failed",
+      pauseRace: false, claimRace: false, error: "HOSTED_COMPUTER_HANDOFF_CHECKPOINTING",
+    },
+  ] as const)("keeps the browser and rejects finish with $name", async scenario => {
     const now = new Date("2026-06-17T12:00:00.000Z");
-    const handoff = createHandoffRecord({ purpose: "manual_browser_help" });
+    const handoff = scenario.purpose && scenario.handoffStatus
+      ? createHandoffRecord({ purpose: scenario.purpose, status: scenario.handoffStatus, updatedAt: now })
+      : null;
     const store = new FakeComputerUseStore({
       handoff,
+      pauseRunBeforeSecondRequireOwnedRun: scenario.pauseRace,
+      checkpointHandoffBeforeMarkExpired: scenario.claimRace,
       run: createRunRecord({
-        awaitingReason: "final_confirmation",
-        pendingHandoffId: handoff.id,
-        status: "awaiting_user",
+        awaitingReason: scenario.awaitingReason,
+        pendingHandoffId: handoff?.id ?? null,
+        status: scenario.runStatus,
       }),
     });
     const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
 
-    await expect(service.finishRun({
-      memberId: "member_123",
-      outcome: "completed",
-      runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_HANDOFF_NOT_COMPLETED",
-    });
+    await expect(service.finishRun({ memberId: "member_123", outcome: scenario.outcome, runId: "hcr_run123" }))
+      .rejects.toMatchObject({ code: scenario.error });
     expect(kernel.deletedSessionIds).toEqual([]);
-    expect(store.handoff).toMatchObject({
-      status: "open",
-    });
-    expect(store.run).toMatchObject({
-      kernelSessionId: "kernel-session-1",
-      status: "awaiting_user",
-    });
+    expect(store.run).toMatchObject({ kernelSessionId: "kernel-session-1", status: "awaiting_user" });
+    if (handoff) expect(store.handoff).toMatchObject({ status: scenario.claimRace ? "checkpointing" : scenario.handoffStatus });
+    else expect(store.handoff).toBeNull();
   });
 
-  it("rejects completed finish for a paused run without a completed handoff", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        awaitingReason: "stuck",
-        pendingHandoffId: null,
-        status: "awaiting_user",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.finishRun({
-      memberId: "member_123",
-      outcome: "completed",
-      runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_HANDOFF_NOT_COMPLETED",
-    });
-    expect(kernel.deletedSessionIds).toEqual([]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: "kernel-session-1",
-      status: "awaiting_user",
-    });
-  });
 
-  it("rejects completed finish if a run pauses between finish validation and cleanup", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const store = new FakeComputerUseStore({
-      pauseRunBeforeSecondRequireOwnedRun: true,
-      run: createRunRecord({
-        awaitingReason: null,
-        pendingHandoffId: null,
-        status: "running",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.finishRun({
-      memberId: "member_123",
-      outcome: "completed",
-      runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_HANDOFF_NOT_COMPLETED",
-    });
-    expect(kernel.deletedSessionIds).toEqual([]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: "kernel-session-1",
-      status: "awaiting_user",
-    });
-  });
 
   it("allows completed finish after final confirmation handoff completes", async () => {
     const now = new Date("2026-06-17T12:00:00.000Z");
@@ -4805,80 +4496,9 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("does not expire a handoff freshly claimed after finish reads it", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const handoff = createHandoffRecord({ purpose: "login" });
-    const store = new FakeComputerUseStore({
-      checkpointHandoffBeforeMarkExpired: true,
-      handoff,
-      run: createRunRecord({
-        awaitingReason: "login_needed",
-        pendingHandoffId: handoff.id,
-        status: "awaiting_user",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.finishRun({
-      memberId: "member_123",
-      outcome: "failed",
-      runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_RUN_STATE_CHANGED",
-    });
-    expect(kernel.deletedSessionIds).toEqual([]);
-    expect(store.handoff).toMatchObject({
-      status: "checkpointing",
-    });
-    expect(store.run).toMatchObject({
-      kernelSessionId: "kernel-session-1",
-      status: "awaiting_user",
-    });
-  });
 
-  it("keeps finish retryable while a login handoff is checkpointing", async () => {
-    const now = new Date("2026-06-17T12:00:00.000Z");
-    const handoff = createHandoffRecord({
-      purpose: "login",
-      status: "checkpointing",
-      updatedAt: now,
-    });
-    const store = new FakeComputerUseStore({
-      handoff,
-      run: createRunRecord({
-        awaitingReason: "login_needed",
-        pendingHandoffId: handoff.id,
-        status: "awaiting_user",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.finishRun({
-      memberId: "member_123",
-      outcome: "failed",
-      runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_HANDOFF_CHECKPOINTING",
-    });
-    expect(kernel.deletedSessionIds).toEqual([]);
-    expect(store.handoff).toMatchObject({
-      status: "checkpointing",
-    });
-    expect(store.run).toMatchObject({
-      kernelSessionId: "kernel-session-1",
-      status: "awaiting_user",
-    });
-  });
 
   it("proves a warm-old resume is below the deferred-checkpoint rollback floor", async () => {
     const now = new Date("2026-06-17T12:00:00.000Z");
@@ -6003,7 +5623,10 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("deletes deterministic browser names before expiring browserless cleanup rows", async () => {
+  it.each([
+    { deletion: "ok", expiredRuns: 1, status: "expired" },
+    { deletion: "fail", expiredRuns: 0, status: "cleanup_pending" },
+  ] as const)("keeps deterministic browser cleanup truthful after provider $deletion", async ({ deletion, expiredRuns, status }) => {
     const now = new Date("2026-06-17T14:00:00.000Z");
     const store = new FakeComputerUseStore({
       run: createRunRecord({
@@ -6014,23 +5637,12 @@ describe("ComputerUseService", () => {
         status: "cleanup_pending",
       }),
     });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
+    const kernel = createFakeKernel({ deleteBrowserResults: [deletion] });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
 
-    await expect(service.cleanupExpiredRuns({ now })).resolves.toEqual({
-      expiredRuns: 1,
-    });
-    expect(kernel.deletedSessionIds).toEqual([
-      expect.stringMatching(/^murph-browser-hcr_orphan-/u),
-    ]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: null,
-      status: "expired",
-    });
+    await expect(service.cleanupExpiredRuns({ now })).resolves.toEqual({ expiredRuns });
+    expect(kernel.deletedSessionIds).toEqual([expect.stringMatching(/^murph-browser-hcr_orphan-/u)]);
+    expect(store.run).toMatchObject({ kernelSessionId: null, status });
   });
 
   it("deletes stored terminal browser cleanup handles during retention cleanup", async () => {
@@ -6101,37 +5713,7 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("keeps browserless cleanup rows retryable when deterministic browser deletion fails", async () => {
-    const now = new Date("2026-06-17T14:00:00.000Z");
-    const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        expiresAt: new Date("2026-06-17T13:00:00.000Z"),
-        id: "hcr_orphan",
-        kernelLiveViewUrlEncrypted: null,
-        kernelSessionId: null,
-        status: "cleanup_pending",
-      }),
-    });
-    const kernel = createFakeKernel({
-      deleteBrowserResults: ["fail"],
-    });
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.cleanupExpiredRuns({ now })).resolves.toEqual({
-      expiredRuns: 0,
-    });
-    expect(kernel.deletedSessionIds).toEqual([
-      expect.stringMatching(/^murph-browser-hcr_orphan-/u),
-    ]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: null,
-      status: "cleanup_pending",
-    });
-  });
 
   it("does not delete an expired run browser while its handoff is checkpointing", async () => {
     const now = new Date("2026-06-17T14:00:00.000Z");
@@ -6209,28 +5791,22 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("deletes member Kernel sessions and profiles during account deletion cleanup", async () => {
+  it.each(["test", ""])("deletes stored account resources with namespace '%s'", async namespace => {
     const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        kernelProfileName: "kernel-profile-member",
-        kernelSessionId: "kernel-session-1",
-      }),
+      run: createRunRecord({ kernelProfileName: "kernel-profile-member", kernelSessionId: "kernel-session-1" }),
     });
     const kernel = createFakeKernel();
     const service = new ComputerUseService({
+      env: { HOSTED_COMPUTER_PROFILE_NAMESPACE: namespace, KERNEL_API_KEY: "test-key" },
       kernel,
       store,
     });
 
-    await expect(service.deleteMemberExternalStateForAccountDeletion({
-      memberId: "member_123",
-    })).resolves.toEqual({
-      browserSessionsDeleted: 1,
-      profilesDeleted: 2,
-    });
+    await expect(service.deleteMemberExternalStateForAccountDeletion({ memberId: "member_123" }))
+      .resolves.toEqual({ browserSessionsDeleted: 1, profilesDeleted: namespace ? 2 : 1 });
     expect(kernel.deletedSessionIds).toEqual(["kernel-session-1"]);
     expect(kernel.deletedProfileNames).toEqual([
-      deterministicProfileNameMatcher(),
+      ...(namespace ? [deterministicProfileNameMatcher()] : []),
       "kernel-profile-member",
     ]);
   });
@@ -6317,41 +5893,54 @@ describe("ComputerUseService", () => {
     });
   });
 
-  it("deletes stale browserless provisioning during account deletion cleanup", async () => {
+  it.each([
+    {
+      name: "stale provisioning", status: "running", awaitingReason: null,
+      completedAt: null, expiresAt: "2026-06-17T13:00:00.000Z", checkpoint: false, browserSessionsDeleted: 1,
+    },
+    {
+      name: "recent terminal cleanup", status: "failed", awaitingReason: null,
+      completedAt: "2026-06-17T12:00:00.000Z", expiresAt: "2026-06-17T13:00:00.000Z", checkpoint: false, browserSessionsDeleted: 1,
+    },
+    {
+      name: "historical terminal cleanup", status: "failed", awaitingReason: null,
+      completedAt: "2026-06-16T10:00:00.000Z", expiresAt: "2026-06-16T11:00:00.000Z", checkpoint: false, browserSessionsDeleted: 0,
+    },
+    {
+      name: "interrupted awaiting browser", status: "awaiting_user", awaitingReason: "payment_needed",
+      completedAt: null, expiresAt: "2026-06-17T13:00:00.000Z", checkpoint: true, browserSessionsDeleted: 1,
+    },
+  ] as const)("cleans account resources for $name without inventing old browser handles", async scenario => {
     const now = new Date("2026-06-17T12:05:00.000Z");
+    const handoff = scenario.checkpoint ? createHandoffRecord({
+      purpose: "payment",
+      status: "checkpointing",
+      updatedAt: new Date("2026-06-17T12:00:00.000Z"),
+    }) : null;
     const store = new FakeComputerUseStore({
+      handoff,
       run: createRunRecord({
+        awaitingReason: scenario.awaitingReason,
+        completedAt: scenario.completedAt ? new Date(scenario.completedAt) : null,
+        expiresAt: new Date(scenario.expiresAt),
         kernelLiveViewUrlEncrypted: null,
         kernelProfileName: "kernel-profile-member",
         kernelSessionId: null,
-        status: "running",
+        pendingHandoffId: handoff?.id ?? null,
+        status: scenario.status,
         updatedAt: new Date("2026-06-17T12:00:00.000Z"),
       }),
     });
     const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
+    const service = new ComputerUseService({ kernel, now: () => now, store });
 
-    await expect(service.deleteMemberExternalStateForAccountDeletion({
-      memberId: "member_123",
-    })).resolves.toEqual({
-      browserSessionsDeleted: 1,
-      profilesDeleted: 2,
-    });
-    expect(kernel.deletedSessionIds).toEqual([
-      expect.stringMatching(/^murph-browser-hcr_run123-/u),
-    ]);
-    expect(kernel.deletedProfileNames).toEqual([
-      deterministicProfileNameMatcher(),
-      "kernel-profile-member",
-    ]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: null,
-      status: "running",
-    });
+    await expect(service.deleteMemberExternalStateForAccountDeletion({ memberId: "member_123" }))
+      .resolves.toEqual({ browserSessionsDeleted: scenario.browserSessionsDeleted, profilesDeleted: 2 });
+    expect(kernel.deletedSessionIds).toEqual(scenario.browserSessionsDeleted
+      ? [expect.stringMatching(/^murph-browser-hcr_run123-/u)]
+      : []);
+    expect(kernel.deletedProfileNames).toEqual([deterministicProfileNameMatcher(), "kernel-profile-member"]);
+    expect(store.run).toMatchObject({ kernelSessionId: null, status: scenario.status });
   });
 
   it("deletes a terminal browserless deterministic browser during account deletion cleanup", async () => {
@@ -6385,9 +5974,7 @@ describe("ComputerUseService", () => {
       memberId: "member_123",
       outcome: "failed",
       runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_BROWSER_DELETE_FAILED",
-    });
+    })).rejects.toThrow("deleteBrowser failed");
     expect(store.run).toMatchObject({
       kernelSessionId: expect.stringMatching(/^murph-browser-hcr_run123-/u),
       status: "failed",
@@ -6409,118 +5996,11 @@ describe("ComputerUseService", () => {
     ]);
   });
 
-  it("deletes pre-existing terminal browserless deterministic browsers during account deletion cleanup", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        completedAt: new Date("2026-06-17T12:00:00.000Z"),
-        kernelLiveViewUrlEncrypted: null,
-        kernelProfileName: "kernel-profile-member",
-        kernelSessionId: null,
-        status: "failed",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.deleteMemberExternalStateForAccountDeletion({
-      memberId: "member_123",
-    })).resolves.toEqual({
-      browserSessionsDeleted: 1,
-      profilesDeleted: 2,
-    });
-    expect(kernel.deletedSessionIds).toEqual([
-      expect.stringMatching(/^murph-browser-hcr_run123-/u),
-    ]);
-    expect(kernel.deletedProfileNames).toEqual([
-      deterministicProfileNameMatcher(),
-      "kernel-profile-member",
-    ]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: null,
-      status: "failed",
-    });
-  });
 
-  it("does not delete historical terminal browserless deterministic names during account deletion cleanup", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        completedAt: new Date("2026-06-16T10:00:00.000Z"),
-        expiresAt: new Date("2026-06-16T11:00:00.000Z"),
-        kernelLiveViewUrlEncrypted: null,
-        kernelProfileName: "kernel-profile-member",
-        kernelSessionId: null,
-        status: "failed",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.deleteMemberExternalStateForAccountDeletion({
-      memberId: "member_123",
-    })).resolves.toEqual({
-      browserSessionsDeleted: 0,
-      profilesDeleted: 2,
-    });
-    expect(kernel.deletedSessionIds).toEqual([]);
-    expect(kernel.deletedProfileNames).toEqual([
-      deterministicProfileNameMatcher(),
-      "kernel-profile-member",
-    ]);
-  });
 
-  it("deletes interrupted browserless awaiting browsers during account deletion cleanup", async () => {
-    const now = new Date("2026-06-17T12:05:00.000Z");
-    const handoff = createHandoffRecord({
-      purpose: "payment",
-      status: "checkpointing",
-      updatedAt: new Date("2026-06-17T12:00:00.000Z"),
-    });
-    const store = new FakeComputerUseStore({
-      handoff,
-      run: createRunRecord({
-        awaitingReason: "payment_needed",
-        kernelLiveViewUrlEncrypted: null,
-        kernelProfileName: "kernel-profile-member",
-        kernelSessionId: null,
-        pendingHandoffId: handoff.id,
-        status: "awaiting_user",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      kernel,
-      now: () => now,
-      store,
-    });
 
-    await expect(service.deleteMemberExternalStateForAccountDeletion({
-      memberId: "member_123",
-    })).resolves.toEqual({
-      browserSessionsDeleted: 1,
-      profilesDeleted: 2,
-    });
-    expect(kernel.deletedSessionIds).toEqual([
-      expect.stringMatching(/^murph-browser-hcr_run123-/u),
-    ]);
-    expect(kernel.deletedProfileNames).toEqual([
-      deterministicProfileNameMatcher(),
-      "kernel-profile-member",
-    ]);
-    expect(store.run).toMatchObject({
-      kernelSessionId: null,
-      status: "awaiting_user",
-    });
-  });
 
   it("fails account deletion cleanup while a handoff is checkpointing", async () => {
     const now = new Date("2026-06-17T12:05:00.000Z");
@@ -6552,32 +6032,7 @@ describe("ComputerUseService", () => {
     expect(kernel.deletedProfileNames).toEqual([]);
   });
 
-  it("deletes stored Kernel sessions and profiles even when namespace cleanup is not configured", async () => {
-    const store = new FakeComputerUseStore({
-      run: createRunRecord({
-        kernelProfileName: "kernel-profile-member",
-        kernelSessionId: "kernel-session-1",
-      }),
-    });
-    const kernel = createFakeKernel();
-    const service = new ComputerUseService({
-      env: {
-        HOSTED_COMPUTER_PROFILE_NAMESPACE: "",
-        KERNEL_API_KEY: "test-key",
-      },
-      kernel,
-      store,
-    });
 
-    await expect(service.deleteMemberExternalStateForAccountDeletion({
-      memberId: "member_123",
-    })).resolves.toEqual({
-      browserSessionsDeleted: 1,
-      profilesDeleted: 1,
-    });
-    expect(kernel.deletedSessionIds).toEqual(["kernel-session-1"]);
-    expect(kernel.deletedProfileNames).toEqual(["kernel-profile-member"]);
-  });
 
   it("deletes the deterministic Kernel profile even when no run rows remain", async () => {
     const store = new FakeComputerUseStore({
@@ -6723,11 +6178,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(async () => ({ count: 1 })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.reclaimHandoffForCompletion({
       expectedUpdatedAt: staleUpdatedAt,
@@ -6780,11 +6231,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(async () => ({ count: 1 })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.claimLoginHandoffForCheckpoint({
       expectedAwaitingReason: "login_needed",
@@ -6867,11 +6314,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(async () => ({ count: 1 })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.resumeRunAfterLoginCheckpoint({
       awaitingReason: "login_needed",
@@ -6887,7 +6330,6 @@ describe("PrismaComputerUseStore", () => {
 
     expect(tx.hostedComputerRun.updateMany).toHaveBeenCalledWith({
       data: {
-        awaitingMessage: null,
         awaitingReason: null,
         metadataJson: Prisma.JsonNull,
         pausedAt: null,
@@ -6946,11 +6388,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(async () => ({ count: 0 })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.claimLoginHandoffForCheckpoint({
       expectedAwaitingReason: "login_needed",
@@ -6967,65 +6405,21 @@ describe("PrismaComputerUseStore", () => {
     expect(tx.hostedComputerHandoff.findUnique).not.toHaveBeenCalled();
   });
 
-  it("aborts the resume transaction when the login checkpoint consume misses", async () => {
-    const claimedUpdatedAt = new Date("2026-06-17T12:05:00.000Z");
+  it.each([
+    { missed: "checkpoint consume", runCount: 1, handoffCount: 0 },
+    { missed: "fenced resume", runCount: 0, handoffCount: 1 },
+  ])("aborts resume when $missed misses", async ({ runCount, handoffCount }) => {
     const tx = {
-      $queryRaw: vi.fn<(
-        strings: TemplateStringsArray,
-        memberId: string,
-      ) => Promise<Array<{ id: string }>>>()
-        .mockResolvedValue([{ id: "member_123" }]),
+      $queryRaw: vi.fn(async () => [{ id: "member_123" }]),
       hostedComputerHandoff: {
-        updateMany: vi.fn(async () => ({ count: 0 })),
+        updateMany: vi.fn(async () => ({ count: handoffCount })),
       },
       hostedComputerRun: {
         findUnique: vi.fn(async () => createRunRecord()),
-        updateMany: vi.fn(async () => ({ count: 1 })),
+        updateMany: vi.fn(async () => ({ count: runCount })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
-
-    await expect(store.resumeRunAfterLoginCheckpoint({
-      awaitingReason: "login_needed",
-      expectedHandoffUpdatedAt: claimedUpdatedAt,
-      expectedKernelSessionId: "kernel-session-2",
-      expectedPausedAt: new Date("2026-06-17T12:00:00.000Z"),
-      expectedResumeAfterMailboxLaneSeq: null,
-      handoffId: "hch_handoff123",
-      memberId: "member_123",
-      now: new Date("2026-06-17T12:05:30.000Z"),
-      runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_RUN_STATE_CHANGED",
-      retryable: true,
-    });
-    expect(tx.hostedComputerRun.findUnique).not.toHaveBeenCalled();
-  });
-
-  it("does not consume the login checkpoint claim when the fenced resume misses", async () => {
-    const tx = {
-      $queryRaw: vi.fn<(
-        strings: TemplateStringsArray,
-        memberId: string,
-      ) => Promise<Array<{ id: string }>>>()
-        .mockResolvedValue([{ id: "member_123" }]),
-      hostedComputerHandoff: {
-        updateMany: vi.fn(async () => ({ count: 1 })),
-      },
-      hostedComputerRun: {
-        findUnique: vi.fn(async () => createRunRecord()),
-        updateMany: vi.fn(async () => ({ count: 0 })),
-      },
-    };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.resumeRunAfterLoginCheckpoint({
       awaitingReason: "login_needed",
@@ -7037,13 +6431,12 @@ describe("PrismaComputerUseStore", () => {
       memberId: "member_123",
       now: new Date("2026-06-17T12:05:30.000Z"),
       runId: "hcr_run123",
-    })).rejects.toMatchObject({
-      code: "HOSTED_COMPUTER_RUN_STATE_CHANGED",
-      retryable: true,
-    });
-    expect(tx.hostedComputerHandoff.updateMany).not.toHaveBeenCalled();
+    })).rejects.toMatchObject({ code: "HOSTED_COMPUTER_RUN_STATE_CHANGED", retryable: true });
+    expect(tx.hostedComputerHandoff.updateMany).toHaveBeenCalledTimes(runCount);
     expect(tx.hostedComputerRun.findUnique).not.toHaveBeenCalled();
   });
+
+
 
   it("rotates a managed-login capability without refreshing its claim lease", async () => {
     const claimUpdatedAt = new Date("2026-06-17T12:00:00.000Z");
@@ -7067,11 +6460,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(async () => ({ count: 1 })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.rotateManagedLoginHandoffCapability({
       expectedStatus: "checkpointing",
@@ -7133,11 +6522,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(async () => ({ count: 1 })),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.markRunCleanupPending({
       expectedHandoffStatus: "open",
@@ -7346,11 +6731,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.convertManagedLoginHandoffToLogin({
       browser: null,
@@ -7410,11 +6791,7 @@ describe("PrismaComputerUseStore", () => {
           .mockResolvedValueOnce({ count: 0 }),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.convertManagedLoginHandoffToLogin({
       browser: {
@@ -7469,11 +6846,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.convertManagedLoginHandoffToLogin({
       browser: {
@@ -7527,11 +6900,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.convertManagedLoginHandoffToLogin({
       browser: {
@@ -7579,11 +6948,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.completeManagedLoginHandoff({
       browser: {
@@ -7637,11 +7002,7 @@ describe("PrismaComputerUseStore", () => {
         updateMany: vi.fn(),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.completeManagedLoginHandoff({
       browser: null,
@@ -7766,23 +7127,26 @@ describe("PrismaComputerUseStore", () => {
     const now = new Date("2026-06-17T12:05:00.000Z");
     const updateMany = vi.fn(async () => ({ count: 1 }));
     const findUnique = vi.fn(async () => createRunRecord({
-      awaitingMessage: "Can you log in here?",
       awaitingReason: "login_needed",
       pendingHandoffId: "hch_handoff124",
       status: "awaiting_user",
       updatedAt: now,
     }));
-    const store = new PrismaComputerUseStore({
+    const tx = {
+      $queryRaw: vi.fn(async () => [{ id: "member_123" }]),
+      hostedComputerHandoff: { create: vi.fn(async () => createHandoffRecord()), updateMany: vi.fn(async () => ({ count: 1 })) },
       hostedComputerRun: {
         findUnique,
         updateMany,
       },
-    } as never);
+    };
+    const store = new PrismaComputerUseStore({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) } as never);
 
     await store.replaceAwaitingRunHandoff({
+      memberId: "member_123",
       expectedHandoffUpdatedAt: oldUpdatedAt,
       expectedPendingHandoffId: "hch_handoff123",
-      newPendingHandoffId: "hch_handoff124",
+      handoff: createHandoffRecord({ id: "hch_handoff124" }),
       now,
       runId: "hcr_run123",
     });
@@ -7802,6 +7166,7 @@ describe("PrismaComputerUseStore", () => {
           },
         },
         id: "hcr_run123",
+        memberId: "member_123",
         pendingHandoffId: "hch_handoff123",
         status: "awaiting_user",
       },
@@ -7819,17 +7184,21 @@ describe("PrismaComputerUseStore", () => {
       status: "awaiting_user",
       updatedAt: now,
     }));
-    const store = new PrismaComputerUseStore({
+    const tx = {
+      $queryRaw: vi.fn(async () => [{ id: "member_123" }]),
+      hostedComputerHandoff: { create: vi.fn(async () => createHandoffRecord()), updateMany: vi.fn(async () => ({ count: 1 })) },
       hostedComputerRun: {
         findUnique,
         updateMany,
       },
-    } as never);
+    };
+    const store = new PrismaComputerUseStore({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) } as never);
 
     await store.attachAwaitingRunHandoff({
+      memberId: "member_123",
       awaitingReason: "final_confirmation",
       expectedPausedAt: pausedAt,
-      newPendingHandoffId: "hch_handoff123",
+      handoff: createHandoffRecord(),
       now,
       runId: "hcr_run123",
     });
@@ -7844,6 +7213,7 @@ describe("PrismaComputerUseStore", () => {
         awaitingReason: "final_confirmation",
         expiresAt: { gt: now },
         id: "hcr_run123",
+        memberId: "member_123",
         kernelSessionId: { not: null },
         pausedAt,
         pendingHandoffId: null,
@@ -7882,7 +7252,6 @@ describe("PrismaComputerUseStore", () => {
 
     expect(updateMany).toHaveBeenCalledWith({
       data: {
-        awaitingMessage: null,
         awaitingReason: null,
         metadataJson: Prisma.JsonNull,
         pausedAt: null,
@@ -7937,7 +7306,6 @@ describe("PrismaComputerUseStore", () => {
 
     expect(updateMany).toHaveBeenCalledWith({
       data: {
-        awaitingMessage: null,
         awaitingReason: null,
         metadataJson: Prisma.JsonNull,
         pausedAt: null,
@@ -7996,7 +7364,6 @@ describe("PrismaComputerUseStore", () => {
 
     expect(updateMany).toHaveBeenCalledWith({
       data: {
-        awaitingMessage: null,
         awaitingReason: null,
         completedAt: now,
         lastTitle: null,
@@ -8046,7 +7413,6 @@ describe("PrismaComputerUseStore", () => {
 
     expect(updateMany).toHaveBeenCalledWith({
       data: {
-        awaitingMessage: null,
         awaitingReason: null,
         completedAt: now,
         lastTitle: null,
@@ -8103,7 +7469,6 @@ describe("PrismaComputerUseStore", () => {
 
     expect(updateMany).toHaveBeenCalledWith({
       data: {
-        awaitingMessage: null,
         awaitingReason: null,
         completedAt: now,
         lastTitle: null,
@@ -8193,11 +7558,7 @@ describe("PrismaComputerUseStore", () => {
         findFirst: vi.fn(async () => cleanupRun),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => await callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.createRun({
       expiresAt: new Date("2026-06-17T15:00:00.000Z"),
@@ -8308,11 +7669,7 @@ describe("PrismaComputerUseStore", () => {
         }),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.attachRunBrowser({
       kernelLiveViewUrlEncrypted: "encrypted-live-view",
@@ -8365,11 +7722,7 @@ describe("PrismaComputerUseStore", () => {
         }),
       },
     };
-    const store = new PrismaComputerUseStore({
-      $transaction: vi.fn(async <TResult>(
-        callback: (transaction: typeof tx) => Promise<TResult>,
-      ) => callback(tx)),
-    } as never);
+    const store = createTransactionStore(tx);
 
     await expect(store.replaceRunBrowser({
       expectedHandoffUpdatedAt: claimedUpdatedAt,
@@ -8406,6 +7759,12 @@ describe("PrismaComputerUseStore", () => {
     expect(trace).toEqual(["lock-member", "replace-browser", "find-replaced-run"]);
   });
 });
+
+function createTransactionStore<TTransaction extends object>(tx: TTransaction): PrismaComputerUseStore {
+  return new PrismaComputerUseStore({
+    $transaction: async <TResult>(callback: (transaction: TTransaction) => Promise<TResult>) => callback(tx),
+  } as never);
+}
 
 interface ResumeMailboxItem {
   createdAt: Date;
@@ -8536,7 +7895,6 @@ class FakeComputerUseStore implements ComputerUseStore {
     ) {
       this.run = {
         ...this.run,
-        awaitingMessage: "Waiting for user.",
         awaitingReason: "stuck",
         pausedAt: new Date("2026-06-17T12:00:00.000Z"),
         status: "awaiting_user",
@@ -8588,7 +7946,7 @@ class FakeComputerUseStore implements ComputerUseStore {
     );
   }
 
-  async createHandoff(input: Parameters<ComputerUseStore["createHandoff"]>[0]): Promise<ComputerHandoffRecord> {
+  private async createHandoff(input: ComputerHandoffCreateInput): Promise<ComputerHandoffRecord> {
     const id = this.handoffs.some((handoff) => handoff.id === "hch_handoff123")
       ? `hch_handoff${123 + this.handoffs.length}`
       : "hch_handoff123";
@@ -8597,10 +7955,10 @@ class FakeComputerUseStore implements ComputerUseStore {
       createdAt: new Date("2026-06-17T12:00:00.000Z"),
       expiresAt: input.expiresAt,
       id,
-      memberId: input.memberId,
+      memberId: this.run.memberId,
       purpose: input.purpose,
       returnContactKind: input.returnContactKind,
-      runId: input.runId,
+      runId: this.run.id,
       status: "open",
       suggestedReply: input.suggestedReply,
       tokenHash: input.tokenHash,
@@ -8703,7 +8061,6 @@ class FakeComputerUseStore implements ComputerUseStore {
         this.pauseRunAfterFailedAttachRunBrowser = false;
         this.run = {
           ...this.run,
-          awaitingMessage: "Waiting for user.",
           awaitingReason: "login_needed",
           pausedAt: input.now,
           status: "awaiting_user",
@@ -8940,13 +8297,13 @@ class FakeComputerUseStore implements ComputerUseStore {
     if (this.run.id !== input.runId || this.run.status !== "running") {
       throw staleRunStateError();
     }
+    const handoff = input.handoff ? await this.createHandoff(input.handoff) : null;
     this.run = {
       ...this.run,
-      awaitingMessage: input.awaitingMessage,
       awaitingReason: input.awaitingReason,
       checkpointContext: input.checkpointContext,
       pausedAt: input.now,
-      pendingHandoffId: input.pendingHandoffId,
+      pendingHandoffId: handoff?.id ?? null,
       resumeAfterMailboxLaneSeq: null,
       status: "awaiting_user",
       suggestedReply: input.suggestedReply,
@@ -8958,7 +8315,6 @@ class FakeComputerUseStore implements ComputerUseStore {
   async attachAwaitingRunHandoff(
     input: Parameters<ComputerUseStore["attachAwaitingRunHandoff"]>[0],
   ): Promise<ComputerRunRecord> {
-    const handoff = this.findStoredHandoff(input.newPendingHandoffId);
     if (
       this.run.id !== input.runId ||
       this.run.status !== "awaiting_user" ||
@@ -8967,16 +8323,15 @@ class FakeComputerUseStore implements ComputerUseStore {
       this.run.pendingHandoffId !== null ||
       !this.run.pausedAt ||
       this.run.pausedAt.getTime() !== input.expectedPausedAt.getTime() ||
-      this.run.expiresAt <= input.now ||
-      !handoff ||
-      handoff.status !== "open"
+      this.run.expiresAt <= input.now
     ) {
       throw staleRunStateError();
     }
+    const handoff = await this.createHandoff(input.handoff);
     this.run = {
       ...this.run,
       pausedAt: input.now,
-      pendingHandoffId: input.newPendingHandoffId,
+      pendingHandoffId: handoff.id,
       resumeAfterMailboxLaneSeq: null,
       updatedAt: input.now,
     };
@@ -8987,26 +8342,27 @@ class FakeComputerUseStore implements ComputerUseStore {
     input: Parameters<ComputerUseStore["replaceAwaitingRunHandoff"]>[0],
   ): Promise<ComputerRunRecord> {
     const existing = this.findStoredHandoff(input.expectedPendingHandoffId);
-    const replacement = this.findStoredHandoff(input.newPendingHandoffId);
     if (
       this.run.id !== input.runId ||
       this.run.pendingHandoffId !== input.expectedPendingHandoffId ||
       this.run.status !== "awaiting_user" ||
       !existing ||
       !["open", "expired", "completed"].includes(existing.status) ||
-      existing.updatedAt.getTime() !== input.expectedHandoffUpdatedAt.getTime() ||
-      !replacement ||
-      replacement.status !== "open"
+      existing.updatedAt.getTime() !== input.expectedHandoffUpdatedAt.getTime()
     ) {
       throw staleRunStateError();
     }
+    const handoff = await this.createHandoff(input.handoff);
     this.run = {
       ...this.run,
       pausedAt: input.now,
-      pendingHandoffId: input.newPendingHandoffId,
+      pendingHandoffId: handoff.id,
       resumeAfterMailboxLaneSeq: null,
       updatedAt: input.now,
     };
+    if (existing.status === "open") {
+      this.storeHandoff({ ...existing, status: "expired", updatedAt: input.now });
+    }
     return this.run;
   }
 
@@ -9056,7 +8412,6 @@ class FakeComputerUseStore implements ComputerUseStore {
     this.lastResumeAwaitingReason = input.awaitingReason;
     this.run = {
       ...this.run,
-      awaitingMessage: null,
       awaitingReason: null,
       checkpointContext: null,
       pausedAt: null,
@@ -9117,7 +8472,6 @@ class FakeComputerUseStore implements ComputerUseStore {
     this.lastResumeAwaitingReason = input.awaitingReason;
     this.run = {
       ...this.run,
-      awaitingMessage: null,
       awaitingReason: null,
       checkpointContext: null,
       pausedAt: null,
@@ -9220,7 +8574,6 @@ class FakeComputerUseStore implements ComputerUseStore {
       this.completeRunBeforeUpdateBrowserState = false;
       this.run = {
         ...this.run,
-        awaitingMessage: null,
         awaitingReason: null,
         completedAt: new Date("2026-06-17T12:05:00.000Z"),
         lastTitle: null,
@@ -9264,7 +8617,6 @@ class FakeComputerUseStore implements ComputerUseStore {
     if (this.completeRunBeforeMarkExpired) {
       run = this.storeRun({
         ...run,
-        awaitingMessage: null,
         awaitingReason: null,
         completedAt: input.now,
         lastTitle: null,
@@ -9294,7 +8646,6 @@ class FakeComputerUseStore implements ComputerUseStore {
     expired = true;
     run = this.storeRun({
       ...run,
-      awaitingMessage: null,
       awaitingReason: null,
       completedAt: input.now,
       lastTitle: null,
@@ -9376,7 +8727,6 @@ class FakeComputerUseStore implements ComputerUseStore {
     }
     this.run = {
       ...this.run,
-      awaitingMessage: null,
       awaitingReason: null,
       completedAt: input.now,
       ...(input.terminalBrowserCleanupId ? { kernelSessionId: input.terminalBrowserCleanupId } : {}),
@@ -9706,7 +9056,6 @@ function createResumeMailboxItem(overrides: Partial<ResumeMailboxItem> = {}): Re
 
 function createRunRecord(overrides: Partial<ComputerRunRecord> = {}): ComputerRunRecord {
   return {
-    awaitingMessage: null,
     awaitingReason: null,
     checkpointContext: null,
     completedAt: null,

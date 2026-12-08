@@ -35,6 +35,8 @@ import {
   validateVault,
 } from "../src/index.ts";
 import { parseRawImportManifest } from "../src/operations/raw-manifests.ts";
+import * as eventLedger from "../src/event-ledger-storage.ts";
+import * as vaultFiles from "../src/fs.ts";
 import * as rawArtifactIntegrity from "../src/raw-artifact-integrity.ts";
 import {
   acquireCanonicalWriteLock,
@@ -573,8 +575,9 @@ test("integration ingest migration amends archived ingest months and stays idemp
   assert.equal(result.appendedBundleCount, 1);
   assert.equal(result.deletedFileCount, 2);
   assert.equal(result.finalized, true);
-  assert.equal(await fileExists(logicalAbsolutePath), false);
-  assert.equal(await fileExists(`${logicalAbsolutePath}.gz`), true);
+  // The amendment restores the archived month to plain before appending.
+  assert.equal(await fileExists(logicalAbsolutePath), true);
+  assert.equal(await fileExists(`${logicalAbsolutePath}.gz`), false);
   assert.ok(await readIntegrationIngestById(vaultRoot, archivedImportId));
   const migrated = await readIntegrationIngestById(vaultRoot, bundle.importId);
   assert.ok(migrated);
@@ -586,8 +589,8 @@ test("integration ingest migration amends archived ingest months and stays idemp
   });
   assert.equal(rerun.mutated, false);
   assert.equal(rerun.appendedBundleCount, 0);
-  assert.equal(await fileExists(logicalAbsolutePath), false);
-  assert.equal(await fileExists(`${logicalAbsolutePath}.gz`), true);
+  assert.equal(await fileExists(logicalAbsolutePath), true);
+  assert.equal(await fileExists(`${logicalAbsolutePath}.gz`), false);
 });
 
 test("integration ingest migration preserves BOM-prefixed evidence bytes", async () => {
@@ -947,6 +950,30 @@ test("dense raw pruning never stages manifest changes for deadline-rejected cand
     await fs.readFile(path.join(vaultRoot, RAW_DIRECTORY, "04-provider-timeseries-steps.json"), "utf8"),
     /sampleValues/u,
   );
+});
+
+test("dense raw cleanup walks the ledgers only when a manifest group is old enough", async () => {
+  const vaultRoot = await createRawArtifactFixture({ importedAt: IMPORTED_AT });
+  const listEvents = vi.spyOn(eventLedger, "listEventLedgerShardPathsInterruptible");
+  const walk = vi.spyOn(vaultFiles, "walkVaultFilesInterruptible");
+  const sampleWalks = () => walk.mock.calls.map(([, directory]) => directory)
+    .filter((directory) => directory === "ledger/samples" || directory === "ledger/metric-samples");
+  try {
+    const recent = await pruneWearableDenseRawTimeseries({ vaultRoot, now: new Date(IMPORTED_AT) });
+    assert.equal(recent.hasMore, false);
+    assert.equal(recent.tombstonedDenseRawArtifactCount, 0);
+    assert.equal(listEvents.mock.calls.length, 0);
+    assert.deepEqual(sampleWalks(), []);
+
+    const eligible = await pruneWearableDenseRawTimeseries({ vaultRoot, now: REPAIR_NOW, validateAfter: false });
+    assert.equal(eligible.tombstonedDenseRawArtifactCount, 1);
+    assert.equal(listEvents.mock.calls.length, 1);
+    assert.deepEqual(sampleWalks(), ["ledger/samples", "ledger/metric-samples"]);
+  } finally {
+    listEvents.mockRestore();
+    walk.mockRestore();
+    await fs.rm(vaultRoot, { force: true, recursive: true });
+  }
 });
 
 test("dense raw pruning skips manifest scans when the deadline is already exhausted", async () => {

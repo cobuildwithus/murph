@@ -1,7 +1,9 @@
 import "server-only";
+import { after } from "next/server";
 import { Prisma } from "@prisma/client";
 import { formatTimeZoneDateTimeParts } from "@murphai/contracts";
 import { buildHostedVaultShareProjectionScopeKey } from "@murphai/hosted-execution/vault-share";
+import { hostedVaultShareRevocation } from "../hosted-vault-share/share-grant-store";
 import { getPrisma } from "../prisma";
 import { lastSettledStepDay } from "../settled-step-day";
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
@@ -12,7 +14,7 @@ import { lockHostedGroupRow, readHostedGroupBoardData, saveHostedGroupBoardShari
 import { finishHostedGroupJoin } from "../hosted-groups/join-post-commit";
 import { gameOnWhere } from "./access";
 import { areGamePlayersBlocked, lockGamePair } from "./blocks";
-import { gameChatContextCurrent, readGameChatAudience } from "./chat-membership";
+import { gameChatContextCurrent, readGameChatAudience, readGameChatAudienceRefusal } from "./chat-membership";
 import { verifiedGameContactKeys } from "./audience";
 import { gameNotFound } from "./http/errors";
 import { BOARD_METRICS, boardCrowns, boardNumber, type BoardMetric, type BoardPerson, type PairBoard } from "./board-numbers";
@@ -56,7 +58,7 @@ async function boardGameFacts(db: Db, viewerId: string, otherId: string, room: s
   if (!first?.dayOne) return null;
   const rows = await db.game.findMany({ where, orderBy: [{ createdAt: "desc" }, { id: "asc" }], take: BOARD_GAME_LIMIT + 1,
     select: { id: true, status: true, terms: true, lengthDays: true, createdBy: true, startsOn: true,
-      devClockOffsetMs: true, players: { take: 2, select: { memberId: true, seat: true, timeZone: true, dayOne: true, joinedAt: true, leftAt: true } } } });
+      settledAt: true, devClockOffsetMs: true, players: { take: 2, select: { memberId: true, seat: true, timeZone: true, dayOne: true, joinedAt: true, leftAt: true } } } });
   const streaks = new Map<string, number | null>([[viewerId, null], [otherId, null]]);
   if (rows.length <= BOARD_GAME_LIMIT) {
     const entries = await db.gameEntry.findMany({ where: { gameId: { in: rows.map(row => row.id) }, attempt: { gt: 0 }, withdrawnAt: null },
@@ -69,7 +71,7 @@ async function boardGameFacts(db: Db, viewerId: string, otherId: string, room: s
       players: row.players.flatMap(player => player.memberId && player.timeZone ? [{ ...player, memberId: player.memberId,
         timeZone: player.timeZone, dayOne: player.dayOne?.toISOString().slice(0, 10) ?? null }] : []),
       entries: entries.filter(entry => entry.gameId === row.id).map(entry => ({ ...entry, kind: "words", mediaKeys: [], blurHash: null })) };
-      return { state, now: new Date(clock.getTime() + Number(row.devClockOffsetMs ?? 0)) };
+      return { state, settledAt: row.settledAt ? new Date(row.settledAt.getTime() + Number(row.devClockOffsetMs ?? 0)) : null, now: new Date(clock.getTime() + Number(row.devClockOffsetMs ?? 0)) };
     });
     for (const id of [viewerId, otherId]) streaks.set(id, pairBoardStreak(states, id));
   }
@@ -77,6 +79,11 @@ async function boardGameFacts(db: Db, viewerId: string, otherId: string, room: s
 }
 
 export async function readPairBoard(viewerId: string, otherId: string): Promise<PairBoard | null> {
+  const prepared = await prepareProfilePairBoard(viewerId, otherId, false);
+  return (await prepared?.read())?.board ?? null;
+}
+
+export async function prepareProfilePairBoard(viewerId: string, otherId: string, includeSleepTimes: boolean) {
   if (!isGameBoardEnabled()) return null;
   const db = getPrisma();
   const binding = await resolvePairBoard(db, viewerId, otherId);
@@ -84,29 +91,68 @@ export async function readPairBoard(viewerId: string, otherId: string): Promise<
   const now = new Date();
   const facts = await boardGameFacts(db, viewerId, otherId, binding.runtimeMemberId, now);
   if (!facts) return null;
-  const shared = await readHostedGroupBoardData({ ...binding, viewerId, otherId, now, prisma: db });
+  const shared = await readHostedGroupBoardData({ ...binding, viewerId, otherId, now, prisma: db, ...(includeSleepTimes && { includeSleepTimes }) });
   if (!shared) return null;
-  const current = await resolvePairBoard(db, viewerId, otherId);
-  if (!current || current.groupId !== binding.groupId || current.runtimeMemberId !== binding.runtimeMemberId) return null;
   const through = formatTimeZoneDateTimeParts(now, binding.timeZone).dayKey;
   const window = { from: addDays(through, -89), through };
   const stepsWindow = { ...window, through: lastSettledStepDay(now, binding.timeZone) };
-  const people: BoardPerson[] = shared.people.map(person => {
-    const number = (index: number) => boardNumber(BOARD_METRICS[index], person.projections[index],
-      BOARD_METRICS[index] === "steps" ? stepsWindow : window, facts.firstGameOn);
-    return { memberId: person.memberId, me: person.memberId === viewerId, member: person.member,
-      inARow: facts.streaks.get(person.memberId) ?? null,
-      numbers: { restingHeartRate: number(0), sleep: number(1), steps: number(2), vo2Max: number(3) } };
+  const present = (data: NonNullable<Awaited<ReturnType<typeof shared.atDisclosure>>>) => {
+    const people: BoardPerson[] = data.people.map(person => {
+      const number = (index: number) => boardNumber(BOARD_METRICS[index], person.projections[index],
+        BOARD_METRICS[index] === "steps" ? stepsWindow : window, facts.firstGameOn);
+      return { memberId: person.memberId, me: person.memberId === viewerId, member: person.member,
+        ...(person.memberId !== viewerId && person.demographics ? { demographics: person.demographics } : {}),
+        inARow: facts.streaks.get(person.memberId) ?? null,
+        numbers: { restingHeartRate: number(0), sleep: number(1), steps: number(2), vo2Max: number(3) } };
+    });
+    const board: PairBoard = { groupId: binding.groupId, membershipId: data.membershipId, sharingRevision: data.sharingRevision, firstGameOn: facts.firstGameOn, window,
+      myShares: BOARD_METRICS.filter((_, index) => data.myScopes.includes(buildHostedVaultShareProjectionScopeKey(HOSTED_GROUP_BOARD_SCOPES[index]))),
+      people, crowns: boardCrowns(people) };
+    return { board, sleepTimes: data.people.find(p => p.memberId === otherId)?.sleepTimes };
+  };
+  return { read: async () => {
+    const current = await resolvePairBoard(db, viewerId, otherId);
+    if (!current || current.groupId !== binding.groupId || current.runtimeMemberId !== binding.runtimeMemberId) return null;
+    return present(shared);
+  }, atDisclosure: async (tx: Db) => {
+    const room = await resolvePairBoard(tx, viewerId, otherId).catch(error => {
+      if (isHostedOnboardingError(error) && error.code === "GAME_NOT_FOUND") return null;
+      throw error;
+    });
+    if (room?.groupId !== binding.groupId || room.runtimeMemberId !== binding.runtimeMemberId) return null;
+    const data = await shared.atDisclosure(tx);
+    return data && present(data);
+  } };
+}
+
+// Earlier versions of Friends granted Steps/Sleep in every eligible room for a person.
+async function revokeEarlierPairShares(tx: Db, viewerId: string, otherId: string, currentRoom: string,
+  selected: readonly BoardMetric[], now: Date) {
+  const withdrawn = BOARD_METRICS.flatMap((metric, index) =>
+    (metric === "steps" || metric === "sleep") && !selected.includes(metric) ? [HOSTED_GROUP_BOARD_SCOPES[index]] : []);
+  if (!withdrawn.length) return;
+  const pair = [viewerId, otherId];
+  await tx.hostedVaultShare.updateMany({
+    where: {
+      grantorMemberId: viewerId, status: "granted", destinationMemberId: { not: currentRoom },
+      projectionScopeKey: { in: withdrawn.map(buildHostedVaultShareProjectionScopeKey) },
+      destination: {
+        chatHostedGames: { some: pairWhere(viewerId, otherId) },
+        hostedGroupRuntime: { members: { every: { memberId: { in: pair } } } },
+        threadContainer: {
+          AND: pair.map(participantMemberId => ({ participants: { some: { participantMemberId, removedAt: null } } })),
+          participants: { none: { removedAt: null, participantMemberId: { notIn: pair } } },
+        },
+      },
+    },
+    data: hostedVaultShareRevocation(now),
   });
-  return { groupId: binding.groupId, membershipId: shared.membershipId, firstGameOn: facts.firstGameOn, window,
-    myShares: BOARD_METRICS.filter((_, index) => shared.myScopes.includes(buildHostedVaultShareProjectionScopeKey(HOSTED_GROUP_BOARD_SCOPES[index]))),
-    people, crowns: boardCrowns(people) };
 }
 
 export async function savePairBoardSharing(viewerId: string, otherId: string, input: {
-  expectedMembershipId: string | null; numbers: readonly BoardMetric[];
+  expectedMembershipId: string | null; expectedSharingRevision?: string; numbers: readonly BoardMetric[];
   beforeMutationTx: (tx: Prisma.TransactionClient) => Promise<void>;
-}, signal?: AbortSignal): Promise<PairBoard | null> {
+}): Promise<PairBoard | null> {
   if (!isGameBoardEnabled()) throw gameNotFound();
   const db = getPrisma();
   const binding = await resolvePairBoard(db, viewerId, otherId);
@@ -114,7 +160,11 @@ export async function savePairBoardSharing(viewerId: string, otherId: string, in
   // Only first enrollment needs provider audience evidence. Existing members
   // retain the same self-service sharing authority as the join page.
   const audience = input.expectedMembershipId === null
-    ? await readGameChatAudience(binding.runtimeMemberId).catch(() => { throw gameNotFound(); }) : null;
+    ? await readGameChatAudience(binding.runtimeMemberId).catch((error: unknown) => {
+      const refusal = readGameChatAudienceRefusal(error);
+      if (refusal && refusal !== "line_unavailable") throw gameNotFound();
+      throw error;
+    }) : null;
   let result;
   try {
     result = await db.$transaction(async tx => {
@@ -136,8 +186,12 @@ export async function savePairBoardSharing(viewerId: string, otherId: string, in
           if (!(await verifiedGameContactKeys(tx, memberId, audience.contacts)).length) throw gameNotFound();
         }
       }
-      return saveHostedGroupBoardSharingTx({ ...binding, memberId: viewerId, expectedMembershipId: input.expectedMembershipId,
-        selectedVaultShareProjectionScopes: HOSTED_GROUP_BOARD_SCOPES.filter((_, index) => input.numbers.includes(BOARD_METRICS[index])), now: new Date(), tx });
+      const now = new Date();
+      const result = await saveHostedGroupBoardSharingTx({ ...binding, memberId: viewerId, expectedMembershipId: input.expectedMembershipId,
+        expectedSharingRevision: input.expectedSharingRevision,
+        selectedVaultShareProjectionScopes: HOSTED_GROUP_BOARD_SCOPES.filter((_, index) => input.numbers.includes(BOARD_METRICS[index])), now, tx });
+      await revokeEarlierPairShares(tx, viewerId, otherId, binding.runtimeMemberId, input.numbers, now);
+      return result;
     }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
   } catch (error) {
     if (isHostedOnboardingError(error) && error.code === "HOSTED_GROUP_MEMBERSHIP_CHANGED") {
@@ -145,6 +199,6 @@ export async function savePairBoardSharing(viewerId: string, otherId: string, in
     }
     throw error;
   }
-  await finishHostedGroupJoin({ result, memberId: viewerId, prisma: db, signal });
+  after(async () => { await finishHostedGroupJoin({ result, memberId: viewerId, prisma: db }); });
   return readPairBoard(viewerId, otherId);
 }

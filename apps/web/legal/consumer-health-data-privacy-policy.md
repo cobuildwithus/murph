@@ -2,7 +2,7 @@
 
 **Effective Date:** April 29, 2026
 
-**Last Updated:** April 29, 2026
+**Last Updated:** December 4, 2026
 
 **Company:** Just Cobuild, Co. (“**Murph**,” “**we**,” “**us**,” or “**our**”)
 
@@ -93,7 +93,7 @@ Murph may share Consumer Health Data with the following categories of recipients
 
 - **Service providers and processors** that help Murph provide, host, store, secure, debug, monitor, analyze, support, or improve the service.
 - **Identity, authentication, and account providers** that help verify users, manage sessions, and operate sign-in flows.
-- **Cloud hosting, infrastructure, database, storage, and deployment providers** that help operate hosted Murph.
+- **Cloud hosting, infrastructure, database, storage, and deployment providers** that help operate hosted Murph. Cloudflare stores, resizes, and can read health post photos, run paintings, your medal photo, and the medal pictures made from it. Murph checks that each viewer has permission to see the image before issuing a link that works for up to five minutes.
 - **Messaging, email, phone, notification, and communication providers** that help deliver service, support, authentication, invite, or user-directed messages.
 - **Payment and billing processors** that help process subscriptions, invoices, receipts, refunds, disputes, fraud checks, taxes, and account entitlements.
 - **Model, search, parsing, extraction, transcription, automation, and assistant providers** that help power features you request.

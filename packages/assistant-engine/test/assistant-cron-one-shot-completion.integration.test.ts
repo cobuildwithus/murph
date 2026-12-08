@@ -1,7 +1,7 @@
-import { readFile, rm } from 'node:fs/promises'
+import { cp, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  initializeVault, patchAutomation, readAutomation, readScheduledLog,
+  clinicalChangeRunRef, hasClinicalRunChanges, initializeVault, patchAutomation, readAutomation, readScheduledLog,
   registerAutomationFollowUp, scaffoldScheduledLogPayload, upsertAutomation, upsertScheduledLog,
 } from '@murphai/core'
 import { createAssistantModelTarget } from '@murphai/operator-config/assistant-backend'
@@ -14,12 +14,14 @@ import {
   resolveCanonicalAssistantCronNextDeliverableOccurrenceProjection,
 } from '../src/assistant/cron/canonical-jobs.ts'
 import { readAssistantCronCanonicalRuntimeStore, writeAssistantCronCanonicalRuntimeStore } from '../src/assistant/cron/runtime-state.ts'
+import { queueClinicalChange } from '../src/assistant/cron/clinical-change.ts'
 import * as cronStore from '../src/assistant/cron/store.ts'
 import { reconcileAssistantCronDeliveryIntent } from '../src/assistant/cron/delivery-reconciliation.ts'
 import { getAssistantCronAutomationTimingProjection, processDueAssistantCronJobsLocal, runAssistantCronJobNow } from '../src/assistant/cron.ts'
 import { createAssistantOutboxIntent } from '../src/assistant/outbox.ts'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.ts'
 import { createTempVaultContext } from './test-helpers.ts'
+import { importLegacySmartReviewFixture } from './support/clinical-review-fixture.ts'
 
 const boundary = vi.hoisted(() => ({
   provider: vi.fn<typeof executeCodexTurnWithRecovery>(),
@@ -42,7 +44,7 @@ const today = '2026-09-01T12:20:00.000Z'
 const tomorrow = '2026-09-02T12:20:00.000Z'
 const originalInstructions = 'Send the original reminder.'
 const editedInstructions = 'Send the newly confirmed reminder.'
-const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6.1-sol', reasoningEffort: 'medium',
+const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6.2-sol', reasoningEffort: 'medium',
   modelProvider: 'openai', approvalPolicy: 'never', sandbox: 'read-only' })
 if (!target) throw new Error('Expected test target')
 const executionContext = { hosted: { memberId: 'member_synthetic', userEnvKeys: [], defaultTarget: target,
@@ -60,7 +62,7 @@ beforeEach(() => {
       codexContinuation: { kind: 'explicit-structured-history' }, codexThreadId: null,
       provider: input.route.provider, providerOptions: input.route.providerOptions,
       rawEvents: [], response, responseDeliveryContextOrdinal: 0, responseMedia: [], route: input.route,
-      session: input.resolvedSession, stderr: '', stdout: '', transcriptResponse: response,
+      session: input.resolvedSession, stderr: '',  transcriptResponse: response,
       usage: null, workingDirectory: input.plan.requestedWorkingDirectory,
     } }
   })
@@ -136,6 +138,73 @@ async function expectTomorrow(context: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe('one-shot completion against real registries', () => {
+  it.each(['complete', 'withdraw during generation', 'pause before save', 'model unavailable'] as const)('clinical detail reply and restored wake: %s', async scenario => {
+    const { parentRoot, vaultRoot: vault } = await createTempVaultContext('clinical-detail-')
+    roots.push(parentRoot)
+    await initializeVault({ vaultRoot: vault })
+    const threadId = 'synthetic-private-thread'
+    const input = { runId: 'synthetic-origin', occurredAt: today, decision: { mode: 'detail' as const, threadId }, vault }
+    const { receipt } = await importLegacySmartReviewFixture(vault, input.runId, input.occurredAt)
+    expect(Object.hasOwn(receipt, 'presentation')).toBe(false)
+    expect(receipt.changes.length).toBe(1)
+    expect(await hasClinicalRunChanges(vault, input.runId)).toBe(true)
+    await queueClinicalChange(input)
+    const [job] = (await cronStore.readAssistantCronStore(resolveAssistantStatePaths(vault))).jobs
+    expect(job?.clinicalChange?.receiptRef === clinicalChangeRunRef(input.runId)).toBe(true)
+    let authorized = true
+    const context = { hosted: { ...executionContext.hosted, resolveScheduledLinqRoute: async () => ({
+      clinicalReplyAuthorized: authorized, target: threadId, threadIsDirect: true,
+    }) } }
+    const generate = boundary.provider.getMockImplementation()!
+    boundary.provider.mockImplementationOnce(async args => {
+      if (scenario === 'model unavailable') throw new Error('Synthetic model unavailable')
+      const result = await generate(args)
+      if (scenario !== 'complete') authorized = false
+      return result
+    })
+    boundary.deliver.mockResolvedValue({ kind: 'sent', deliveryError: null, session: null,
+      intent: { intentId: 'synthetic-outbox' }, delivery: { channel: 'linq', target: threadId,
+        targetKind: 'thread', providerMessageId: 'synthetic-message', providerThreadId: threadId, sentAt: today } })
+    const result = await runAssistantCronJobNow({ vault, job: job!.jobId, trigger: 'scheduled', executionContext: context })
+    expect(boundary.provider).toHaveBeenCalledOnce()
+    const change = receipt.changes[0]!
+    expect(boundary.provider.mock.calls[0]![0].input.prompt.includes(`${change.action} ${change.eventId}`)).toBe(true)
+    if (scenario === 'model unavailable') {
+      expect(result.run.outcome).toBe('failed')
+      expect(boundary.deliver).not.toHaveBeenCalled()
+      const { jobs } = await cronStore.readAssistantCronStore(resolveAssistantStatePaths(vault))
+      expect(jobs).toHaveLength(1)
+      expect(jobs[0]?.state.nextRunAt).toBeTruthy()
+      return
+    }
+    if (scenario !== 'complete') {
+      expect(boundary.deliver).not.toHaveBeenCalled()
+      expect(result.run.outcome).toBe('skipped_gate')
+      if (scenario === 'pause before save') {
+        authorized = true
+        await queueClinicalChange(input)
+        const later = await runAssistantCronJobNow({ vault, job: job!.jobId, trigger: 'scheduled', executionContext: context })
+        expect(later.run.outcome).toBe('delivered')
+        expect(boundary.provider).toHaveBeenCalledTimes(2)
+        expect(boundary.deliver).toHaveBeenCalledTimes(1)
+      }
+      return
+    }
+    expect(result.run.outcome).toBe('delivered')
+    expect(boundary.deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      channel: 'linq', bindingDelivery: { kind: 'thread', target: threadId },
+      deliveryIdempotencyKey: expect.stringMatching(/^clinical-change:v1:synthetic-origin:detail:turn_[a-f0-9]{32}$/u),
+    }))
+    const restored = path.join(parentRoot, 'restored')
+    await cp(vault, restored, { recursive: true })
+    await queueClinicalChange({ ...input, vault: restored, decision: { mode: 'off' } })
+    const store = await cronStore.readAssistantCronStore(resolveAssistantStatePaths(restored))
+    expect(store.jobs).toEqual([])
+    expect(await processDueAssistantCronJobsLocal({ vault: restored, executionContext: context, limit: 1 }))
+      .toEqual({ processed: 0, failed: 0, succeeded: 0 })
+    expect(boundary.provider).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps a reschedule made inside inline delivery, then delivers the edited occurrence tomorrow', async () => {
     const context = await fixture()
     const deliver = boundary.deliver.getMockImplementation()!

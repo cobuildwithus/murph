@@ -7,17 +7,10 @@ import {
   compactAssistantProviderConfigInput,
   type AssistantProviderConfigInput,
 } from '@murphai/operator-config/assistant/provider-config'
-import {
-  buildResolveAssistantSessionInput,
-} from './session-resolution.js'
 import type {
   AssistantMessageInput,
   ResolvedAssistantSession,
 } from './service-contracts.js'
-import {
-  isAssistantSessionNotFoundError,
-  resolveAssistantSession,
-} from './store.js'
 import { resolveAssistantExecutionPlan } from './execution-plan.js'
 import {
   resolveAutomationAssistantTargetOverrideForTarget,
@@ -38,40 +31,6 @@ export function resolveAssistantTurnRoute(
   }).codexRoute
 }
 
-export async function resolveAssistantTurnRouteForMessage(
-  input: AssistantMessageInput,
-  defaults: AssistantOperatorDefaults | null,
-  boundaryDefaultTarget: AssistantModelTarget | null = null,
-): Promise<CodexThreadIdentity> {
-  const sessionInput = buildResolveAssistantSessionInput(
-    input,
-    defaults,
-    boundaryDefaultTarget,
-  )
-
-  try {
-    const resolved = await resolveAssistantSession({
-      ...sessionInput,
-      createIfMissing: false,
-    })
-    return resolveAssistantTurnRoute(input, defaults, resolved)
-  } catch (error) {
-    if (!isAssistantSessionNotFoundError(error)) {
-      throw error
-    }
-
-    return resolveAssistantExecutionPlan({
-      defaults: null,
-      override: resolveAutomationAssistantTargetOverrideForTarget(
-        input.assistantTargetOverride,
-        sessionInput.target,
-        input.turnTrigger === 'automation-cron' || input.turnTrigger === 'automation-auto-reply',
-      ),
-      sessionTarget: sessionInput.target,
-    }).codexRoute
-  }
-}
-
 function resolveAssistantTurnRouteOverride(
   input: AssistantMessageInput,
   baseTarget: AssistantModelTarget | null,
@@ -85,7 +44,6 @@ function resolveAssistantTurnRouteOverride(
     resolveAutomationAssistantTargetOverrideForTarget(
       input.assistantTargetOverride,
       automationBaseTarget,
-      input.turnTrigger === 'automation-cron' || input.turnTrigger === 'automation-auto-reply',
     )
 
   return compactAssistantProviderConfigInput({

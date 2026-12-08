@@ -68,6 +68,7 @@ vi.mock("@/src/lib/hosted-vault-share/share-grant-store", () => ({
 }));
 
 import {
+  addHostedGroupPairBoardSharingTx,
   acceptHostedGroupJoinCodeTx,
   acceptHostedGroupJoinOfferTx,
   createHostedGroupJoinLinkForOwnedThreadContainerTx,
@@ -102,6 +103,14 @@ const DEEP_SLEEP_SOURCES_SCOPE = hostedVaultShareProjectionKindToScope(
 const ACTIVITY_SCOPE = hostedVaultShareProjectionKindToScope("activity-days.v0");
 const OFFER_GENERATION_A = "hgrpjog_aaaaaaaaaaaaaaaa";
 const OFFER_GENERATION_B = "hgrpjog_bbbbbbbbbbbbbbbb";
+
+const LINQ_JOIN_OFFER_ACCEPTANCE = {
+  affirmationEventId: "gesture_event_1",
+  channel: "linq" as const,
+  memberId: "member_grantor",
+  messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
+  threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
+};
 
 const JOIN_POLICY = {
   offerGeneration: OFFER_GENERATION_A,
@@ -305,6 +314,7 @@ function buildTx(input?: {
       }),
     },
     hostedVaultShare: {
+      findMany: vi.fn(async () => []),
       count: vi.fn(async (args: {
         where: { destinationMemberId?: string; projectionScopeKey?: string };
       }) => {
@@ -350,6 +360,32 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     mocks.hasHostedRuntimeActiveAccess.mockResolvedValue(true);
     mocks.readActiveHostedVaultShareProjectionScopes.mockResolvedValue([]);
     mocks.revokeHostedVaultSharesTx.mockResolvedValue(0);
+  });
+
+  it.each(["pair", "three participants", "third member"])("Progress adds sharing only to the exact pair: %s", async variant => {
+    const tx = buildTx({ existingMembershipId: "membership_existing" });
+    const group = await tx.hostedGroup.findUnique({ where: { id: "group_1" } });
+    vi.mocked(tx.hostedGroup.findUnique).mockResolvedValue({ ...group,
+      members: ["member_grantor", "member_friend", ...(variant === "third member" ? ["member_other"] : [])]
+        .map(memberId => ({ memberId })),
+    });
+    Object.defineProperty(tx, "hostedThreadContainer", { value: { findUnique: vi.fn(async () => ({
+      participants: ["member_grantor", "member_friend", ...(variant === "three participants" ? ["member_other"] : [])]
+        .map(participantMemberId => ({ participantMemberId })),
+    })) } });
+    const promise = addHostedGroupPairBoardSharingTx({ groupId: "group_1", runtimeMemberId: "member_group_runtime",
+      memberId: "member_grantor", otherMemberId: "member_friend", expectedMembershipId: "membership_existing",
+      metrics: ["steps", "sleep"], now: new Date("2026-11-16T12:00:00Z"), tx });
+    if (variant !== "pair") {
+      await expect(promise).rejects.toMatchObject({ code: "PROGRESS_SHARING_AUDIENCE_CHANGED" });
+      expect(mocks.grantHostedVaultShareTx).not.toHaveBeenCalled();
+      return;
+    }
+    await expect(promise).resolves.toMatchObject({ alreadyMember: true });
+    const grants = mocks.grantHostedVaultShareTx.mock.calls.map(([input]) => input.projectionScope.projectionKind);
+    expect(grants).toEqual(["profile-name.v0", "sleep-duration-days.v0", "steps-days.v0"]);
+    // HR/VO2 and every other active grant survive: this operation never revokes them.
+    expect(mocks.revokeHostedVaultSharesTx).not.toHaveBeenCalled();
   });
 
   it("retains the selected active plain metric without grant supersession", async () => {
@@ -975,19 +1011,21 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     expect(tx.hostedGroup.update).not.toHaveBeenCalled();
   });
 
-  it("rejects a source-aware selection when only aggregate Deep sleep was requested", async () => {
+  it.each([
+    { name: "an existing member", membershipId: "membership_existing" },
+    { name: "a new member", membershipId: null },
+  ])("rejects source-aware selection for $name under an aggregate policy", async ({ membershipId }) => {
     const tx = buildTx({
       activeGroupGrantCount: 0,
-      existingMembershipId: "membership_existing",
+      existingMembershipId: membershipId,
       requestedProjectionKinds: ["deep-sleep-days.v0"],
     });
-    const now = new Date("2026-07-01T00:00:00.000Z");
 
     await expect(acceptHostedGroupJoinCodeTx({
-      expectedMembershipId: "membership_existing",
+      expectedMembershipId: membershipId,
       joinCode: "join_1",
       memberId: "member_grantor",
-      now,
+      now: new Date("2026-07-01T00:00:00.000Z"),
       selectedVaultShareProjectionScopes: [DEEP_SLEEP_SOURCES_SCOPE],
       tx,
     })).rejects.toMatchObject({
@@ -997,29 +1035,6 @@ describe("acceptHostedGroupJoinCodeTx", () => {
 
     expect(mocks.grantHostedVaultShareTx).not.toHaveBeenCalled();
     expect(mocks.revokeHostedVaultSharesTx).not.toHaveBeenCalled();
-    expect(tx.hostedGroup.update).not.toHaveBeenCalled();
-  });
-
-  it("rejects a source-aware selection for a new member under an aggregate policy", async () => {
-    const tx = buildTx({
-      activeGroupGrantCount: 0,
-      requestedProjectionKinds: ["deep-sleep-days.v0"],
-    });
-    const now = new Date("2026-07-01T00:00:00.000Z");
-
-    await expect(acceptHostedGroupJoinCodeTx({
-      expectedMembershipId: null,
-      joinCode: "join_1",
-      memberId: "member_grantor",
-      now,
-      selectedVaultShareProjectionScopes: [DEEP_SLEEP_SOURCES_SCOPE],
-      tx,
-    })).rejects.toMatchObject({
-      code: "HOSTED_GROUP_PERMISSION_NOT_REQUESTED",
-      httpStatus: 400,
-    });
-
-    expect(mocks.grantHostedVaultShareTx).not.toHaveBeenCalled();
     expect(tx.hostedGroup.update).not.toHaveBeenCalled();
   });
 
@@ -1502,12 +1517,8 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     const now = new Date("2026-07-01T00:00:00.000Z");
 
     await expect(acceptHostedGroupJoinOfferTx({
-      affirmationEventId: "gesture_event_1",
-      channel: "linq",
-      memberId: "member_grantor",
-      messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
+      ...LINQ_JOIN_OFFER_ACCEPTANCE,
       now,
-      threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
       tx,
     })).resolves.toMatchObject({
       alreadyMember: true,
@@ -1551,12 +1562,8 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     mocks.revokeHostedVaultSharesTx.mockResolvedValueOnce(1);
 
     await expect(acceptHostedGroupJoinOfferTx({
-      affirmationEventId: "gesture_event_1",
-      channel: "linq",
-      memberId: "member_grantor",
-      messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
+      ...LINQ_JOIN_OFFER_ACCEPTANCE,
       now,
-      threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
       tx,
     })).resolves.toMatchObject({
       grantedVaultShareProjectionScopes: [PROFILE_SCOPE, DEEP_SLEEP_SOURCES_SCOPE],
@@ -1597,12 +1604,8 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     }));
 
     await expect(acceptHostedGroupJoinOfferTx({
-      affirmationEventId: "gesture_event_1",
-      channel: "linq",
-      memberId: "member_grantor",
-      messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
+      ...LINQ_JOIN_OFFER_ACCEPTANCE,
       now: new Date("2026-07-01T00:00:00.000Z"),
-      threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
       tx,
     })).rejects.toMatchObject({
       code: "HOSTED_CONSENT_REQUIRED",
@@ -1624,13 +1627,9 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     });
 
     await expect(acceptHostedGroupJoinOfferTx({
-      affirmationEventId: "gesture_event_1",
-      channel: "linq",
+      ...LINQ_JOIN_OFFER_ACCEPTANCE,
       confirmationPublicBaseUrl: "https://murph.example",
-      memberId: "member_grantor",
-      messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
       now,
-      threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
       tx,
     })).resolves.toMatchObject({
       alreadyMember: false,
@@ -1669,12 +1668,8 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     const now = new Date("2026-07-01T00:00:00.000Z");
 
     await expect(acceptHostedGroupJoinOfferTx({
-      affirmationEventId: "gesture_event_1",
-      channel: "linq",
-      memberId: "member_grantor",
-      messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
+      ...LINQ_JOIN_OFFER_ACCEPTANCE,
       now,
-      threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
       tx,
     })).resolves.toMatchObject({
       alreadyMember: true,
@@ -1778,12 +1773,8 @@ describe("acceptHostedGroupJoinCodeTx", () => {
     });
 
     await expect(acceptHostedGroupJoinOfferTx({
-      affirmationEventId: "gesture_event_1",
-      channel: "linq",
-      memberId: "member_grantor",
-      messageLookupKeyReadCandidates: ["hbidx:linq-message:v1:offer"],
+      ...LINQ_JOIN_OFFER_ACCEPTANCE,
       now: new Date("2026-07-01T00:06:00.000Z"),
-      threadIdentityLookupKeyReadCandidates: ["hbidx:external-thread-identity:v1:thread"],
       tx,
     })).rejects.toMatchObject({
       code: "HOSTED_GROUP_JOIN_OFFER_REVOKED",

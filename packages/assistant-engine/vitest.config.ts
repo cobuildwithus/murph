@@ -7,7 +7,7 @@ export default createMurphPackageVitestConfig({
   test: {
     // Parameterized live titles must stay intact for exact list/run selection.
     ...(process.env.MURPH_RUN_REAL_CODEX_E2E === "1"
-      ? { chaiConfig: { truncateThreshold: 0 } }
+      ? { taskTitleValueFormatTruncate: 0 }
       : {}),
     tags: [{
       name: "real-codex-live",

@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 
 import type {
@@ -14,6 +13,7 @@ import { emitHostedExecutionStructuredLog, readHostedRuntimeSafeErrorText } from
 import { parseHostedWorkspaceCheckpointResponse, parseHostedWorkspaceSnapshotV2Ref } from "@murphai/hosted-execution/parsers";
 import type { HostedWorkspaceCheckpointResponse } from "@murphai/hosted-execution/runtime-control";
 import {
+  buildHostedWorkspaceSnapshotV2FingerprintSha256,
   decodeHostedWorkspaceSnapshotV2DataKey,
   HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
   HOSTED_WORKSPACE_SNAPSHOT_MAX_TOTAL_PLAIN_BYTES,
@@ -33,6 +33,7 @@ import {
 } from "../workspace-snapshot-store.ts";
 import {
   isHostedWorkspaceSnapshotAbortFailure,
+  restoreEncryptedWorkspaceSnapshot,
   restoreEncryptedWorkspaceSnapshotFromEncryptedStream,
 } from "../workspace-snapshot-local.ts";
 import {
@@ -106,6 +107,15 @@ type HostedWorkspaceSnapshotFailurePhase =
   | "session_start_request"
   | "session_start_response_decode"
   | "session_start_write_fence_headers";
+type HostedWorkspaceSnapshotPort = NonNullable<HostedRuntimePlatform["workspaceSnapshotPort"]>;
+type HostedWorkspaceSnapshotRestoreRequest =
+  Parameters<HostedWorkspaceSnapshotPort["restoreWorkspaceSnapshot"]>[0];
+interface RetainedCommittedSnapshotArchive {
+  dataKey: string;
+  encryptedFilePath: string;
+  refFingerprint: string;
+  temporaryDirectoryPath: string;
+}
 
 export function createCloudflareWorkspaceSnapshotPort(input: {
   boundUserId: string;
@@ -138,7 +148,60 @@ export function createCloudflareWorkspaceSnapshotPort(input: {
     const headers = await readSessionWriteFenceHeaders(snapshotId, "Managed snapshot completion");
     sessionRuntimeState.set(snapshotId, { headers, managedPart: { uploadId, etag } });
   };
-  const port: NonNullable<HostedRuntimePlatform["workspaceSnapshotPort"]> = {
+  // The archive this invocation built and Web committed. A reader of that exact
+  // ref restores it with the same fail-closed checks instead of unwrapping,
+  // presigning, and downloading the same bytes again.
+  let retainedArchive: RetainedCommittedSnapshotArchive | null = null;
+  const releaseRetainedArchive = async (): Promise<void> => {
+    const released = retainedArchive;
+    retainedArchive = null;
+    if (released) {
+      await rm(released.temporaryDirectoryPath, { force: true, recursive: true });
+    }
+  };
+  const restoreFromRetainedArchive = async (
+    request: HostedWorkspaceSnapshotRestoreRequest,
+    timing: HostedRuntimeWorkspaceSnapshotRestoreTimingDetails,
+  ): Promise<boolean> => {
+    const retained = retainedArchive;
+    if (
+      request.usePreparedRestore !== false
+      || retained?.refFingerprint !== buildHostedWorkspaceSnapshotV2FingerprintSha256(request.ref)
+    ) {
+      return false;
+    }
+    const startedAt = Date.now();
+    try {
+      Object.assign(timing, await restoreEncryptedWorkspaceSnapshot({
+        dataKey: retained.dataKey,
+        durableRoot: request.durableRoot,
+        encryptedFilePath: retained.encryptedFilePath,
+        extractPaths: request.extractPaths,
+        ref: request.ref,
+        signal: request.signal ?? null,
+      }), {
+        localCheckpointArchive: true,
+        objectFetchMs: readHostedRuntimeStepElapsedMs(startedAt),
+      });
+      return true;
+    } catch (error) {
+      assertHostedWorkspaceSnapshotOperationLive(request.signal);
+      // Any miss or verification failure falls back to the canonical R2 read.
+      if (retainedArchive === retained) {
+        await releaseRetainedArchive().catch(() => undefined);
+      }
+      emitHostedExecutionStructuredLog({
+        component: "hosted.runtime.workspace-snapshot",
+        error,
+        level: "warn",
+        message: "Hosted workspace snapshot local checkpoint archive restore failed; reading R2.",
+        phase: "runtime.starting",
+        userId: null,
+      });
+      return false;
+    }
+  };
+  const port: HostedWorkspaceSnapshotPort = {
     async abortSnapshotSession(request) {
       const headers = await readSessionWriteFenceHeaders(
         request.snapshotId,
@@ -295,12 +358,10 @@ export function createCloudflareWorkspaceSnapshotPort(input: {
         const presignStartedAt = Date.now();
         // Declared at admission so the Worker can verify publication through R2's
         // ETag instead of reading the stored object back.
-        const encryptedMd5 = await readFileMd5Hex(request.sourceFilePath);
-        assertHostedWorkspaceSnapshotOperationLive(request.signal);
         phase = "upload_presign";
         const presignedPut = await presignWorkspaceSnapshotPut({
           encryptedByteSize: request.encryptedByteSize,
-          encryptedMd5,
+          encryptedMd5: request.encryptedMd5,
           encryptedObjectSha256: request.encryptedObjectSha256,
           fetchImpl: input.fetchImpl,
           headers: await readSessionWriteFenceHeaders(
@@ -511,6 +572,9 @@ export function createCloudflareWorkspaceSnapshotPort(input: {
         step: "size_guard",
       });
       timing.sizeGuardMs = readHostedRuntimeStepElapsedMs(sizeGuardStartedAt);
+      if (await restoreFromRetainedArchive(request, timing)) {
+        return timing;
+      }
 
       let dataKey: string;
       let presignedGet: { expiresAtMs: number; getUrl: string };
@@ -609,6 +673,7 @@ export function createCloudflareWorkspaceSnapshotPort(input: {
               dataKey,
               durableRoot: request.durableRoot,
               encryptedStream,
+              extractPaths: request.extractPaths,
               ref: request.ref,
               signal: request.signal ?? null,
             });
@@ -628,6 +693,25 @@ export function createCloudflareWorkspaceSnapshotPort(input: {
       timing.cleanupMs = archiveTimings.cleanupMs;
       timing.extractMs = archiveTimings.extractMs;
       return timing;
+    },
+
+    async releaseCommittedSnapshotArchive() {
+      await releaseRetainedArchive();
+    },
+
+    async retainCommittedSnapshotArchive(archive) {
+      const replaced = retainedArchive;
+      // The ref fingerprint binds member, snapshot, AAD, digests, and sizes.
+      retainedArchive = {
+        dataKey: archive.dataKey,
+        encryptedFilePath: archive.encryptedFilePath,
+        refFingerprint: buildHostedWorkspaceSnapshotV2FingerprintSha256(archive.ref),
+        temporaryDirectoryPath: archive.temporaryDirectoryPath,
+      };
+      if (replaced) {
+        await rm(replaced.temporaryDirectoryPath, { force: true, recursive: true })
+          .catch(() => undefined);
+      }
     },
 
     async startSnapshotSession({ signal, ...request }) {
@@ -1168,13 +1252,6 @@ function parseHostedWorkspaceSnapshotPresignedPutPayload(
   };
 }
 
-async function readFileMd5Hex(filePath: string): Promise<string> {
-  const hash = createHash("md5");
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk as Uint8Array);
-  }
-  return hash.digest("hex");
-}
 
 async function presignWorkspaceSnapshotPut(input: {
   encryptedByteSize: number;

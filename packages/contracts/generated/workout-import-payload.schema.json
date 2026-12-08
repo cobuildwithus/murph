@@ -376,6 +376,14 @@
               "minLength": 1,
               "maxLength": 200
             },
+            "deviceWorkoutRevoked": {
+              "type": "boolean",
+              "const": true
+            },
+            "workoutAccountKey": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{16}$"
+            },
             "sport": {
               "type": "string",
               "minLength": 1,
@@ -764,6 +772,14 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 200
+        },
+        "deviceWorkoutRevoked": {
+          "type": "boolean",
+          "const": true
+        },
+        "workoutAccountKey": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{16}$"
         },
         "sport": {
           "type": "string",

@@ -1,8 +1,6 @@
 import type { MurphDynamicToolExecutionResult } from '../dynamic-tools.js'
 import { toolTextResult as memberMemoryTextResult } from '../tool-failure-diagnostics.js'
-import {
-  memorySectionSchema,
-} from '@murphai/contracts'
+import { memoryRecordMetadataSchema, memorySectionSchema, type MemoryDocumentSnapshot } from '@murphai/contracts'
 import * as z from '@murphai/contracts/zod-runtime'
 import {
   forgetMemory,
@@ -18,7 +16,7 @@ import type {
 import { parseDynamicToolArguments } from './dynamic-tool-wrapper.js'
 
 const memberMemoryArgumentsSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('show') }).strict(),
+  z.object({ action: z.literal('show'), cursor: memoryRecordMetadataSchema.shape.id.optional() }).strict(),
   z.object({
     action: z.literal('upsert'),
     section: memorySectionSchema,
@@ -42,9 +40,12 @@ export const MURPH_MEMBER_MEMORY_TOOL = {
   namespace: 'murph',
   name: 'member_memory',
   description: [
-    'Read, add, update, or forget canonical saved memory during engine-authorized silent member-memory consolidation.',
-    'Call show exactly once per maintenance turn and use that one result for deduplication, faithful wording-only compaction, and mutation targeting. Upsert one concise supported fact at a time. Update or forget only by an id returned by show, and pass that record\'s exact updatedAt as expectedUpdatedAt.',
-    'A successful mutation result is authoritative. If a record changed after show, leave the newer value unchanged and end the write attempt; never call show again in the same turn merely to retry or verify.',
+    'Read, add, update, or forget saved member memory during silent memory consolidation.',
+    'show returns a page of records with id, section, text, and updatedAt. Pass nextCursor as cursor to read the next page. Leave any oversizedRecordId unchanged.',
+    'upsert adds one fact.',
+    "update and forget take a memoryId from show and that record's updatedAt as expectedUpdatedAt.",
+    'A successful write result is final and needs no second show.',
+    'A conflict means the record changed after show. Leave the newer value and stop.',
   ].join(' '),
   inputSchema: z.toJSONSchema(memberMemoryArgumentsSchema, { io: 'input' }),
 } as const
@@ -73,6 +74,7 @@ export function readMemberMemoryDynamicToolRequest(input: {
     schema: memberMemoryArgumentsSchema,
     schemaRootKeys: [
       'action',
+      'cursor',
       'expectedUpdatedAt',
       'memoryId',
       'section',
@@ -117,18 +119,7 @@ export async function executeMemberMemoryDynamicTool(input: {
       const document = await readMemoryDocument(input.vaultRoot)
       return memberMemoryTextResult(
         true,
-        JSON.stringify({
-          document: {
-            exists: document.exists,
-            records: document.records.map(({ id, section, text, updatedAt }) => ({
-              id,
-              section,
-              text,
-              updatedAt,
-            })),
-          },
-          memory: null,
-        }),
+        JSON.stringify(memoryPage(document, input.request.args.cursor)),
       )
     }
 
@@ -142,12 +133,7 @@ export async function executeMemberMemoryDynamicTool(input: {
         true,
         JSON.stringify({
           created: result.created,
-          memory: {
-            id: result.record.id,
-            section: result.record.section,
-            text: result.record.text,
-            updatedAt: result.record.updatedAt,
-          },
+          memory: projectWrittenMemory(result.record, input.request.args),
         }),
       )
     }
@@ -163,13 +149,7 @@ export async function executeMemberMemoryDynamicTool(input: {
       return memberMemoryTextResult(
         true,
         JSON.stringify({
-          created: false,
-          memory: {
-            id: result.record.id,
-            section: result.record.section,
-            text: result.record.text,
-            updatedAt: result.record.updatedAt,
-          },
+          memory: projectWrittenMemory(result.record, input.request.args),
         }),
       )
     }
@@ -183,7 +163,6 @@ export async function executeMemberMemoryDynamicTool(input: {
       true,
       JSON.stringify({
         forgotten: result.existed,
-        memory: null,
       }),
     )
   } catch (error) {
@@ -199,5 +178,43 @@ export async function executeMemberMemoryDynamicTool(input: {
       'member-memory maintenance could not be completed',
       'handler_exception', error,
     )
+  }
+}
+
+// Leave room for the envelope and cursor below the app-server's 48 KB text limit.
+const MEMORY_PAGE_RECORD_BYTES = 47_000
+
+function memoryPage(document: MemoryDocumentSnapshot, cursor?: string) {
+  const records = []
+  let bytes = 0
+  const sorted = document.records.sort((a, b) => a.id.localeCompare(b.id))
+  for (const { id, section, text, updatedAt } of sorted) {
+    if (cursor && id.localeCompare(cursor) <= 0) continue
+    const record = { id, section, text, updatedAt }
+    const size = Buffer.byteLength(JSON.stringify(record)) + 1
+    if (size + bytes > MEMORY_PAGE_RECORD_BYTES) {
+      if (records.length) return { document: { exists: document.exists, records }, nextCursor: records[records.length - 1]!.id }
+      // One oversized fact must not hide later records or be returned as editable partial text.
+      return { document: { exists: document.exists, records }, oversizedRecordId: id,
+        ...(id !== sorted.at(-1)?.id && { nextCursor: id }) }
+    }
+    records.push(record)
+    bytes += size
+  }
+  return { document: { exists: document.exists, records } }
+}
+
+// A write reports the stored id and version. Section and text are echoed only
+// when the stored record differs from what was sent, such as normalized text,
+// a canonical demographic fact, or an existing record the upsert matched.
+function projectWrittenMemory(
+  record: { id: string; section: string; text: string; updatedAt: string },
+  request: { section?: string; text: string },
+) {
+  return {
+    id: record.id,
+    ...(request.section !== undefined && record.section !== request.section ? { section: record.section } : {}),
+    ...(record.text === request.text ? {} : { text: record.text }),
+    updatedAt: record.updatedAt,
   }
 }

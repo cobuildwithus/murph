@@ -1,4 +1,3 @@
-import { compareAssistantTimestampsAscending } from '../shared.js'
 
 
 export const DEFAULT_ASSISTANT_AUTOMATION_SCAN_LIMIT = 50
@@ -96,6 +95,7 @@ export interface AssistantAutomationPassResult {
   cronProcessed: number
   currentTurnDeliveryIntentIds: string[]
   nextWakeAt: string | null
+  autonomousNextWakeAt?: string | null
   outboxOnlyNextWakeAt?: string
   outboxAttempted: number
   passTiming?: AssistantAutomationPassTiming
@@ -109,24 +109,6 @@ export interface AssistantAutomationPassTiming {
   cronStatusElapsedMs: number | null
   postScanTailElapsedMs: number
   scanElapsedMs: number
-}
-
-export function compareAssistantCaptureOrder(
-  left: { captureId: string; createdAt?: string | null; occurredAt: string },
-  right: { captureId: string; createdAt?: string | null; occurredAt: string },
-): number {
-  const leftTimestamp =
-    left.createdAt && right.createdAt ? left.createdAt : left.occurredAt
-  const rightTimestamp =
-    left.createdAt && right.createdAt ? right.createdAt : right.occurredAt
-
-  return leftTimestamp === rightTimestamp
-    ? left.captureId.localeCompare(right.captureId)
-    : compareAssistantTimestampsAscending(leftTimestamp, rightTimestamp)
-}
-
-export function normalizeEnabledChannels(channels: readonly string[]): string[] {
-  return [...new Set(channels.map((channel) => channel.trim()).filter(Boolean))]
 }
 
 export function computeAssistantAutomationRetryAt(

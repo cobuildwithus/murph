@@ -1,4 +1,6 @@
+import { invalidateIntegrationIngestInventory } from "./integration-ingest-inventory.ts";
 import { mealNameViolation, MEAL_NAME_GUIDANCE } from "@murphai/contracts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { normalizeOptionalText } from "./domains/shared.ts";
 import { createReadStream } from "node:fs";
@@ -75,6 +77,10 @@ import {
   type InboxDocumentDefaultPromotionCorrelation,
 } from "./domains/documents/source-evidence.ts";
 import { VaultError } from "./errors.ts";
+import { ReconciliationMap } from "./reconciliation-map.ts";
+import { clinicalRefKey } from "./clinical-proof-types.ts";
+import { clinicalUnitPublication, type ClinicalUnitEvidence } from "./clinical-presentation.ts";
+import { inspectClinicalChangeReceipt, stageClinicalChangeReceipt, type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, type ClinicalRecordChange } from "./clinical-change-receipts.ts";
 import {
   listEventLedgerShardPaths,
   listEventLedgerShardPathsInterruptible,
@@ -105,6 +111,9 @@ import {
 import {
   buildEventImportDecisionRecord,
   buildPublicEventImportRecord,
+  workoutAttestation,
+  withoutWorkoutAttestation,
+  revokeWorkout,
   loadEventLedgerShardsById,
   selectLatestMatchedEvent,
   toEventLedgerFile,
@@ -130,13 +139,12 @@ import {
 } from "./raw.ts";
 import {
   buildIntegrationEvidencePart,
-  buildIntegrationIngestAppendPlan,
   buildIntegrationIngestAppendPlanFromInspection,
   buildIntegrationIngestRecord,
   stageIntegrationIngestAppendPlan,
   compactIntegrationIngestReceipt,
-  inspectIntegrationIngestIdsForImportedAt,
-  selectNovelIntegrationIngestEvidence,
+  inspectIntegrationIngestHistory,
+  type IntegrationIngestInspection,
   type IntegrationIngestAppendPlan,
 } from "./integration-ingests.ts";
 import type { IntegrationEvidencePart, IntegrationIngestEventOutput } from "@murphai/contracts";
@@ -377,6 +385,8 @@ export interface DeviceBatchImportTiming {
   canonicalWriteElapsedMs: number;
   eventIdentityIndexCacheHit: boolean;
   eventIdentityIndexElapsedMs: number;
+  ingestInspectionElapsedMs: number;
+  ingestInventoryCacheHit: boolean;
   totalElapsedMs: number;
 }
 
@@ -837,11 +847,6 @@ function trimStringList(value: unknown): string[] | undefined {
   return entries.length > 0 ? entries : undefined;
 }
 
-function uniqueTrimmedStringList(value: unknown): string[] | undefined {
-  const entries = trimStringList(value);
-  return entries ? [...new Set(entries)] : undefined;
-}
-
 const NUMERIC_UNIT_ALIASES = {
   glucose: {
     "mg/dl": "mg_dL",
@@ -1099,16 +1104,6 @@ async function resolveExplicitEventLifecycle(input: {
   return buildEventSpineLifecycle(eventSpineRevision(latestMatchedEvent.record) + 1);
 }
 
-function prepareEventLedgerEntry<K extends EventKind>({
-  recordId,
-  ...input
-}: BuildEventRecordInput<K>): PreparedJsonlEntry<EventRecordByKind<K>> {
-  return prepareStoredEventLedgerEntry(
-    buildNormalizedEventSeed(input),
-    recordId ?? generateRecordId(ID_PREFIXES.event),
-  );
-}
-
 async function stageJsonlRecord(
   batch: WriteBatch,
   relativePath: string,
@@ -1350,10 +1345,11 @@ async function readExistingRecordIds(
   return ids;
 }
 
-async function buildJsonlAppendPlan<RecordType extends { id: string }>(
+async function buildJsonlAppendPlan<Entry extends PreparedJsonlEntry<{ id: string }>>(
   vaultRoot: string,
-  entries: readonly PreparedJsonlEntry<RecordType>[],
+  entries: readonly Entry[],
   options: {
+    onAppend?: (entry: Entry) => void;
     dedupeWithinPlan?: boolean;
     forceAppendIds?: ReadonlySet<string>;
     signal?: AbortSignal | null;
@@ -1382,6 +1378,7 @@ async function buildJsonlAppendPlan<RecordType extends { id: string }>(
       existingIds.add(entry.record.id);
     }
 
+    options.onAppend?.(entry);
     appendedRecordIds.push(entry.record.id);
     const existingPayload = payloads.get(entry.relativePath) ?? "";
     payloads.set(entry.relativePath, `${existingPayload}${JSON.stringify(entry.record)}\n`);
@@ -1915,9 +1912,6 @@ interface EventExternalRefReconciliation {
   records: EventRecord[];
   forceAppendIds: ReadonlySet<string>;
   retainedPreparedIds: ReadonlySet<string>;
-  skippedDuplicateCount: number;
-  supersededCount: number;
-  retractedCount: number;
 }
 
 // externalRef.version is intentionally NOT part of the reconcile identity:
@@ -2112,6 +2106,7 @@ function deviceEventContentKey(record: EventRecord): string {
       ? {
           // This is the fixed data-origin schema discriminator, not the
           // provider resource version used for ordering.
+          ...(workoutAttestation(record) && { workoutAttestation: dataOrigin.normalizerVersion }),
           version: dataOrigin.version,
           aggregatorProvider: dataOrigin.aggregatorProvider ?? null,
           sourceProviderSlug: dataOrigin.sourceProviderSlug ?? null,
@@ -2131,14 +2126,15 @@ function deviceEventContentFingerprint(record: EventRecord): string {
 // keeps rawRefs. For unversioned rows, a rawRefs-only correction supersedes the
 // stored event. Comparable versioned rows are ordered by source revision:
 // older revisions are skipped, equal revisions must replay-match or the batch
-// is rejected as a conflict, and newer revisions supersede.
+// is rejected as a conflict, and newer revisions supersede. A newer
+// `retrievalRevision` that leaves the clinical content unchanged is skipped.
 function eventImportContentKey(record: EventRecord): string {
   const {
     id: _id,
     lifecycle: _lifecycle,
     recordedAt: _recordedAt,
     ...content
-  } = record;
+  } = withoutWorkoutAttestation(record);
   return stableStringify(content);
 }
 
@@ -2152,7 +2148,7 @@ function eventImportVersionedReplayContentKey(record: EventRecord): string {
     recordedAt: _recordedAt,
     externalRef,
     ...content
-  } = record;
+  } = withoutWorkoutAttestation(record);
   const semanticExternalRef = externalRef
     ? {
         system: externalRef.system,
@@ -2178,7 +2174,7 @@ function eventImportSourceSemanticContentKey(record: EventRecord): string {
     evidence: _evidence,
     externalRef,
     ...content
-  } = record;
+  } = withoutWorkoutAttestation(record);
   const semanticExternalRef = externalRef
     ? {
         system: externalRef.system,
@@ -2198,6 +2194,7 @@ type PreparedEventImportDecision =
       expectedLatest?: EventImportUpsertDecision["expectedLatest"];
       sourceParent?: EventImportUpsertDecision["sourceParent"];
       invalidateFacetPrefixes?: EventImportUpsertDecision["invalidateFacetPrefixes"];
+      retrievalRevision?: true;
     }
   | {
       action: "retract";
@@ -2205,13 +2202,22 @@ type PreparedEventImportDecision =
       evidence?: EventRecord["evidence"];
       reason: EventImportRetractionDecision["reason"];
       retractFacetPrefixes?: EventImportRetractionDecision["retractFacetPrefixes"];
+      retrievalRevision?: true;
       markerEntry: PreparedJsonlEntry<EventRecord>;
     };
 
 const EVENT_IMPORT_RETRACTION_MARKER_NOTE_TYPE = "event_import_retraction_marker";
 
+// Decision entries carry their predecessor, including a tombstone on re-creation.
+// A new source identity has a null predecessor.
+// Auxiliary tombstones still append through the same plan.
+interface EventImportAppendEntry extends PreparedJsonlEntry<EventRecord> {
+  previous?: EventRecord | null;
+  invalidatesFacet?: true;
+}
+
 interface EventImportReconciliation {
-  appendEntries: PreparedJsonlEntry<EventRecord>[];
+  appendEntries: EventImportAppendEntry[];
   forceAppendIds: ReadonlySet<string>;
   createdCount: number;
   skippedExistingCount: number;
@@ -2270,6 +2276,8 @@ function orderEventImportDecisionsBySourceVersion(
 }
 
 interface EventExternalRefIndex {
+  revokedWorkoutIds: Set<string>;
+  junctionWorkoutRefs: Map<string, ExternalRef>;
   entriesById: Map<string, EventExternalRefIndexState>;
   matchesByRefKey: Map<string, IndexedEventExternalRefMatch[]>;
   shardRowCounts: Map<string, number>;
@@ -2321,6 +2329,8 @@ interface EventExternalRefIndexState {
 
 function createEventExternalRefIndex(): EventExternalRefIndex {
   return {
+    revokedWorkoutIds: new Set(),
+    junctionWorkoutRefs: new Map(),
     entriesById: new Map(),
     matchesByRefKey: new Map(),
     shardRowCounts: new Map(),
@@ -2401,6 +2411,7 @@ function reduceEventExternalRefRow(
     return;
   }
   const entry = { relativePath, record: parsed.data };
+  indexWorkoutRevision(index,entry.record);
   maxRevisionById.set(
     entry.record.id,
     Math.max(maxRevisionById.get(entry.record.id) ?? 0, eventSpineRevision(entry.record)),
@@ -2903,6 +2914,46 @@ function isJunctionSleepStageCycleFallbackObservation(record: EventRecord): bool
     record.dataOrigin?.normalizerVersion === JUNCTION_SLEEP_STAGE_CYCLE_FALLBACK_NORMALIZER_VERSION;
 }
 
+/**
+ * A sleep session's total and stage minutes were keyed on its coverage window
+ * (`sleep-stage-`) before they were keyed on the provider's session id
+ * (`sleep-session-`). The window ref moves a stored record across once, to
+ * one session. Every session a source sends for the same start and end names
+ * that record, and before session refs each of them wrote it, so it holds the
+ * values of the last one. The session whose values it holds takes it over (the
+ * first in the import when none or several do), through that session's first
+ * event in the import, so a member edit stays over the values it was made on;
+ * the others resolve by their own session refs, as they would in an empty vault. After that the session ref owns the record, and a
+ * window ref can only name a stale copy left by an earlier rewrite of the
+ * session's start or end, which must not turn the import into an ambiguous
+ * merge of two live records.
+ */
+function isSupersededJunctionSleepWindowRef(
+  legacyExternalRef: ExternalRef,
+  incomingExternalRef: ExternalRef,
+): boolean {
+  return incomingExternalRef.system === "junction" &&
+    legacyExternalRef.system === "junction" &&
+    legacyExternalRef.resourceType === incomingExternalRef.resourceType &&
+    /^junction-[a-z0-9-]+-sleep$/u.test(incomingExternalRef.resourceType) &&
+    legacyExternalRef.facet === incomingExternalRef.facet &&
+    incomingExternalRef.resourceId.startsWith("sleep-session-") &&
+    legacyExternalRef.resourceId.startsWith("sleep-stage-");
+}
+
+/** Whether an incoming event may adopt the record stored under one of its legacy refs. */
+function claimsLegacyExternalRef(
+  legacyExternalRef: ExternalRef,
+  incomingExternalRef: ExternalRef,
+  incomingRefHasOwner: boolean,
+): boolean {
+  if (eventExternalRefKey(legacyExternalRef) === eventExternalRefKey(incomingExternalRef)) {
+    return false;
+  }
+  return !incomingRefHasOwner
+    || !isSupersededJunctionSleepWindowRef(legacyExternalRef, incomingExternalRef);
+}
+
 function isJunctionSleepStageSummaryLegacyRef(
   legacyExternalRef: ExternalRef,
   incoming: EventRecord,
@@ -3228,30 +3279,53 @@ interface LegacyExternalRefReservation {
   indexedMatch: IndexedEventExternalRefMatch;
 }
 
-interface DeviceEventIdentityContext {
-  index: EventExternalRefIndex;
+interface DeviceEventIdentityContext<Index = EventExternalRefIndex> {
+  index: Index;
   legacyReservations: ReadonlyMap<string, LegacyExternalRefReservation>;
 }
 
 // One resident vault is normal. Bound retained history, including revisions and
 // rejected rows; oversized ledgers still use the complete builder per import.
-const deviceEventIdentityCache = new Map<string, {
+type DeviceEventIdentityCacheEntry = {
   index: EventExternalRefIndex;
   eventLedgerFingerprint: string;
   pendingPayloads: [string, string][];
-}>();
+};
+const deviceEventIdentityCache = new Map<string, DeviceEventIdentityCacheEntry>();
+const deviceEventIdentityPassCache = new AsyncLocalStorage<Map<string, DeviceEventIdentityCacheEntry>>();
 const MAX_WARM_IDENTITY_ROWS = 100_000;
+const MAX_PASS_IDENTITY_ROWS = 150_000;
+
+// Each hosted drain owns its index until the last import in that pass finishes.
+export function withDeviceBatchImportPass<T>(work: () => Promise<T>): Promise<T> {
+  const cache = new Map<string, DeviceEventIdentityCacheEntry>();
+  return deviceEventIdentityPassCache.run(cache, async () => {
+    try {
+      return await work();
+    } finally {
+      cache.clear();
+    }
+  });
+}
+
+function currentDeviceEventIdentityRowLimit(cache: Map<string, DeviceEventIdentityCacheEntry>): number {
+  return cache === deviceEventIdentityCache ? MAX_WARM_IDENTITY_ROWS : MAX_PASS_IDENTITY_ROWS;
+}
 
 function retainDeviceEventIdentityIndex(
+  cache: Map<string, DeviceEventIdentityCacheEntry>,
   vaultRoot: string,
   index: EventExternalRefIndex,
   fingerprint?: string,
   pendingPayloads: [string, string][] = [],
 ): void {
-  deviceEventIdentityCache.clear();
-  if (fingerprint && [...index.shardRowCounts.values()].reduce((sum, count) => sum + count, 0) <= MAX_WARM_IDENTITY_ROWS) {
+  const rows = [...index.shardRowCounts.values()].reduce((sum, count) => sum + count, 0);
+  // A drain also evicts the previous process-resident vault.
+  if (cache !== deviceEventIdentityCache) deviceEventIdentityCache.clear();
+  cache.clear();
+  if (fingerprint && rows <= currentDeviceEventIdentityRowLimit(cache)) {
     // Alias histories belong to one repair request, not the reusable ledger index.
-    deviceEventIdentityCache.set(vaultRoot, {
+    cache.set(vaultRoot, {
       index: { ...index, aliasRepairHistoryById: new Map() },
       eventLedgerFingerprint: fingerprint,
       pendingPayloads,
@@ -3331,17 +3405,81 @@ function hasHistoricalExternalRefUserAuthoredChanges(match: IndexedEventExternal
     userAuthoredEventStateKey(match.record) !== userAuthoredEventStateKey(match.indexedRecord);
 }
 
+/** Whether a claimant carries the provider values its legacy record holds, identity aside. */
+function holdsLegacyProviderContent({ entry, indexedMatch }: LegacyExternalRefReservation): boolean {
+  return eventContentKey(entry.record, { includeProviderAttribution: false })
+    === eventContentKey(indexedMatch.indexedRecord, { includeProviderAttribution: false });
+}
+
+/**
+ * Which event holds each shared sleep window record (see
+ * isSupersededJunctionSleepWindowRef). The session of the first claim whose
+ * values the record holds owns it, else the session of the first claim, and
+ * that session's first claim in the import holds it. The window a session
+ * claims first moves through the session's first event instead, even when that
+ * event names another window: it writes the session's record, so no later copy
+ * leaves the stored record beside it. Any other window the session owns stays
+ * with its claim, which keeps other sessions off it and leaves it a stale copy
+ * once the session has its record.
+ */
+function selectSleepWindowOwners(
+  claimsByRefKey: ReadonlyMap<string, readonly LegacyExternalRefReservation[]>,
+  entries: readonly PreparedDeviceEventEntry[],
+): Map<string, LegacyExternalRefReservation> {
+  const owners = new Map<string, LegacyExternalRefReservation>();
+  if (claimsByRefKey.size === 0) {
+    return owners;
+  }
+  const sessionOf = (entry: PreparedDeviceEventEntry | undefined) =>
+    entry?.record.externalRef && eventExternalRefKey(entry.record.externalRef);
+  const windowByHolder = new Map<PreparedDeviceEventEntry, { refKey: string } & LegacyExternalRefReservation>();
+  for (const [refKey, claims] of claimsByRefKey) {
+    const session = sessionOf((claims.find(holdsLegacyProviderContent) ?? claims[0])?.entry);
+    const holder = claims.find((claim) => sessionOf(claim.entry) === session);
+    if (holder) {
+      owners.set(refKey, holder);
+      windowByHolder.set(holder.entry, { ...holder, refKey });
+    }
+  }
+  const firstEntryBySession = new Map<string, PreparedDeviceEventEntry>();
+  const movedSessions = new Set<string>();
+  for (const entry of entries) {
+    const session = sessionOf(entry);
+    if (!session) {
+      continue;
+    }
+    const first = firstEntryBySession.get(session) ?? entry;
+    firstEntryBySession.set(session, first);
+    const window = windowByHolder.get(entry);
+    if (window && !movedSessions.has(session)) {
+      movedSessions.add(session);
+      owners.set(window.refKey, { entry: first, indexedMatch: window.indexedMatch });
+    }
+  }
+  return owners;
+}
+
 function buildLegacyExternalRefReservations(
   entries: readonly PreparedDeviceEventEntry[],
   index: EventExternalRefIndex,
 ): Map<string, LegacyExternalRefReservation> {
   const reservations = new Map<string, LegacyExternalRefReservation>();
+  // Every claim on a shared sleep window record is in before one holds it.
+  const sleepWindowClaims = new Map<string, LegacyExternalRefReservation[]>();
 
   const reserve = (
     entry: PreparedDeviceEventEntry,
     refKey: string,
     indexedMatch: IndexedEventExternalRefMatch,
+    sharedSleepWindow = false,
   ): void => {
+    if (sharedSleepWindow) {
+      sleepWindowClaims.set(refKey, [
+        ...(sleepWindowClaims.get(refKey) ?? []),
+        { entry, indexedMatch },
+      ]);
+      return;
+    }
     const existing = reservations.get(refKey);
     if (existing && existing.entry !== entry) {
       const externalRef = indexedMatch.indexedExternalRef;
@@ -3369,7 +3507,13 @@ function buildLegacyExternalRefReservations(
     );
     for (const legacyExternalRef of entry.legacyExternalRefs) {
       const legacyRefKey = eventExternalRefKey(legacyExternalRef);
-      if (legacyRefKey === primaryRefKey) {
+      if (
+        !claimsLegacyExternalRef(
+          legacyExternalRef,
+          externalRef,
+          index.latestByRefKey.has(primaryRefKey),
+        )
+      ) {
         continue;
       }
 
@@ -3391,7 +3535,12 @@ function buildLegacyExternalRefReservations(
         continue;
       }
 
-      reserve(entry, legacyRefKey, indexedMatch);
+      reserve(
+        entry,
+        legacyRefKey,
+        indexedMatch,
+        isSupersededJunctionSleepWindowRef(legacyExternalRef, externalRef),
+      );
     }
 
     if (!isIncomingJunctionNoIdProfile(entry.record)) {
@@ -3458,26 +3607,30 @@ function buildLegacyExternalRefReservations(
     }
   }
 
+  selectSleepWindowOwners(sleepWindowClaims, entries).forEach((owner, refKey) => {
+    reserve(owner.entry, refKey, owner.indexedMatch);
+  });
   return reservations;
 }
 
 async function buildDeviceEventIdentityContext(
   vaultRoot: string,
-  entries: readonly PreparedDeviceEventEntry[],
+  incoming: readonly PreparedDeviceEventEntry[],
   authoritativeEventSets: readonly NormalizedDeviceAuthoritativeEventSet[] = [],
   signal?: AbortSignal | null,
   cachedIndex?: EventExternalRefIndex,
-): Promise<DeviceEventIdentityContext> {
+): Promise<DeviceEventIdentityContext & { entries: PreparedDeviceEventEntry[] }> {
   signal?.throwIfAborted();
-  if (entries.length === 0 && authoritativeEventSets.length === 0) {
+  if (incoming.length === 0 && authoritativeEventSets.length === 0) {
     return {
-      index: createEventExternalRefIndex(),
+      entries: [], index: createEventExternalRefIndex(),
       legacyReservations: new Map(),
     };
   }
   const shardPaths = cachedIndex ? []
     : (await listEventLedgerShardPathsInterruptible({ vaultRoot, signal })).relativePaths;
   const index = cachedIndex ?? await indexLatestEventsByExternalRef(vaultRoot, shardPaths, signal);
+  const entries = applyWorkoutRevocations(incoming,index);
   const context: DeviceEventIdentityContext = { index, legacyReservations: new Map() };
   // A legitimate primary spine may advance before the duplicate is repaired.
   // Load only structural candidates first so reservations can use the bounded
@@ -3509,40 +3662,21 @@ async function buildDeviceEventIdentityContext(
     };
   }
   context.legacyReservations = buildLegacyExternalRefReservations(entries, context.index);
-  return context;
+  return { ...context, entries };
 }
 
-function cloneDeviceEventIdentityContext(
-  context: DeviceEventIdentityContext,
-): DeviceEventIdentityContext {
+// Alias proofs and reservations are read from the ledger before any repair is
+// staged. Only these four lookups can change during reconciliation.
+function createDeviceEventReconciliationIndex(base: EventExternalRefIndex) {
   return {
-    index: {
-      ...context.index,
-      aliasRepairContaminatedEventIds: new Set(
-        context.index.aliasRepairContaminatedEventIds,
-      ),
-      aliasRepairContaminatedRefKeys: new Set(
-        context.index.aliasRepairContaminatedRefKeys,
-      ),
-      aliasRepairHistoryById: new Map(
-        [...context.index.aliasRepairHistoryById].map(([id, history]) => [id, [...history]]),
-      ),
-      deviceOwnerRevisionsByRefKeyAndFingerprint:
-        context.index.deviceOwnerRevisionsByRefKeyAndFingerprint,
-      junctionNoIdProfilePredecessorsByScope:
-        context.index.junctionNoIdProfilePredecessorsByScope,
-      junctionSparseDayHistoryById: context.index.junctionSparseDayHistoryById,
-      latestByRefKey: new Map(context.index.latestByRefKey),
-      latestById: new Map(context.index.latestById),
-      liveOwnerIdsByRefKey: new Map(context.index.liveOwnerIdsByRefKey),
-      maxRevisionById: new Map(context.index.maxRevisionById),
-      revisionsById: new Map(
-        [...context.index.revisionsById].map(([id, revisions]) => [id, new Set(revisions)]),
-      ),
-    },
-    legacyReservations: new Map(context.legacyReservations),
+    latestByRefKey: new ReconciliationMap(base.latestByRefKey),
+    latestById: new ReconciliationMap(base.latestById),
+    maxRevisionById: new ReconciliationMap(base.maxRevisionById),
+    revisionsById: new ReconciliationMap<ReadonlySet<number>>(base.revisionsById),
   };
 }
+
+type DeviceEventReconciliationIndex = ReturnType<typeof createDeviceEventReconciliationIndex>;
 
 function buildEmptyDeviceEventIdentityContext(
   entries: readonly PreparedDeviceEventEntry[],
@@ -3555,7 +3689,7 @@ function buildEmptyDeviceEventIdentityContext(
 }
 
 function eventSpineRevisionsAreComplete(
-  index: EventExternalRefIndex,
+  index: DeviceEventReconciliationIndex,
   eventId: string,
 ): boolean {
   const maxRevision = index.maxRevisionById.get(eventId) ?? 0;
@@ -4252,7 +4386,7 @@ function buildJunctionDailyAggregateAliasRepairPlan(input: {
 
 function applyJunctionDailyAggregateAliasRepairToIndex(
   plan: JunctionDailyAggregateAliasRepairPlan,
-  index: EventExternalRefIndex,
+  index: DeviceEventReconciliationIndex,
 ): void {
   const survivor = plan.overlaySurvivor ?? plan.providerSurvivor;
   index.latestByRefKey.set(plan.primaryRefKey, {
@@ -4264,8 +4398,6 @@ function applyJunctionDailyAggregateAliasRepairToIndex(
   index.latestByRefKey.delete(plan.legacyRefKey);
   index.latestById.set(survivor.id, survivor);
   index.latestById.set(plan.loserTombstone.id, plan.loserTombstone);
-  index.liveOwnerIdsByRefKey.set(plan.primaryRefKey, new Set([survivor.id]));
-  index.liveOwnerIdsByRefKey.delete(plan.legacyRefKey);
 
   for (const record of [
     plan.providerSurvivor,
@@ -4274,17 +4406,8 @@ function applyJunctionDailyAggregateAliasRepairToIndex(
   ]) {
     const revision = eventSpineRevision(record);
     index.maxRevisionById.set(record.id, revision);
-    const revisions = index.revisionsById.get(record.id) ?? new Set<number>();
-    revisions.add(revision);
-    index.revisionsById.set(record.id, revisions);
-    const history = index.aliasRepairHistoryById.get(record.id) ?? [];
-    history.push({
-      relativePath: record.id === plan.loserTombstone.id
-        ? plan.loserPath
-        : plan.survivorPath,
-      record,
-    });
-    index.aliasRepairHistoryById.set(record.id, history);
+    const revisions = new Set(index.revisionsById.get(record.id));
+    index.revisionsById.set(record.id, revisions.add(revision));
   }
 }
 
@@ -4332,7 +4455,7 @@ function whoopSleepTypeProviderBaselineRevision(
 
 function resolveDeviceEventIdentity(
   entry: PreparedDeviceEventEntry,
-  context: DeviceEventIdentityContext,
+  context: DeviceEventIdentityContext<EventExternalRefIndex | DeviceEventReconciliationIndex>,
   options: { strict?: boolean } = {},
 ): ResolvedDeviceEventIdentity | null {
   const externalRef = entry.record.externalRef;
@@ -4354,7 +4477,9 @@ function resolveDeviceEventIdentity(
       legacyExternalRef,
       refKey: eventExternalRefKey(legacyExternalRef),
     }))
-    .filter((match) => match.refKey !== refKey)
+    .filter((match) =>
+      claimsLegacyExternalRef(match.legacyExternalRef, externalRef, primaryMatch !== undefined)
+    )
     .map(({ legacyExternalRef, refKey: legacyRefKey }) => {
       const reservation = legacyReservations.get(legacyRefKey);
       return {
@@ -4387,11 +4512,18 @@ function resolveDeviceEventIdentity(
       refKey: reservedRefKey,
       indexedMatch: reservation.indexedMatch,
     }));
-  const matchedEntries = [
+  // A window record handed to a session's first event (selectSleepWindowOwners)
+  // only stands in for a new record; it never joins a record the event reaches.
+  const isWindowHandoff = (match: { indexedMatch: IndexedEventExternalRefMatch }) =>
+    isSupersededJunctionSleepWindowRef(match.indexedMatch.indexedExternalRef, externalRef);
+  const directMatches = [
     ...(primaryMatch ? [{ refKey, indexedMatch: primaryMatch }] : []),
     ...legacyMatchedEntries,
-    ...implicitReservedEntries,
+    ...implicitReservedEntries.filter((match) => !isWindowHandoff(match)),
   ];
+  const matchedEntries = directMatches.length > 0
+    ? directMatches
+    : implicitReservedEntries.filter(isWindowHandoff);
   const selectedPrimaryMatch = matchedEntries.find((match) => match.refKey === refKey);
   const latest = selectedPrimaryMatch?.indexedMatch.record ?? matchedEntries[0]?.indexedMatch.record;
   let associationSafe = true;
@@ -4604,7 +4736,7 @@ function buildDeviceProviderRevisionEntries(input: {
     relativePath: migratesMemberOccurrence
       ? entry.relativePath
       : memberMatch.relativePath || toEventLedgerFile(latest.occurredAt),
-    record: {
+    record: revokeWorkout({
       ...latest,
       ...(migratesMemberOccurrence
         ? { occurredAt: entry.record.occurredAt, dayKey: entry.record.dayKey }
@@ -4613,9 +4745,59 @@ function buildDeviceProviderRevisionEntries(input: {
         ? { externalRef, dataOrigin: entry.record.dataOrigin }
         : {}),
       lifecycle: buildEventSpineLifecycle(revision + 1),
-    },
+    }),
   };
   return { providerEntry, memberEntry };
+}
+
+// Match provider revisions within the account. The first mainline external reference
+// remains the canonical resource, even if later source metadata changes its spelling.
+function junctionWorkoutGroup(record: EventRecord) {
+  if (record.kind !== "activity_session" || record.externalRef?.system !== "junction" || !record.workout?.sourceWorkoutId) return;
+  if (!record.workout.workoutAccountKey && !workoutAttestation(record) && !record.workout.deviceWorkoutRevoked) return;
+  return JSON.stringify([record.workout.workoutAccountKey ?? record.dataOrigin?.sourceProviderSlug,record.workout.sourceWorkoutId]);
+}
+
+function indexWorkoutRevision(index: EventExternalRefIndex, record: EventRecord) {
+  const group = junctionWorkoutGroup(record), ref = record.externalRef;
+  if (group && ref && !index.junctionWorkoutRefs.has(group)) index.junctionWorkoutRefs.set(group,ref);
+  if (record.kind === "activity_session" && (record.workout?.deviceWorkoutRevoked || isDeletedEventSpineRecord(record))) index.revokedWorkoutIds.add(record.id);
+}
+
+function canonicalWorkoutRevision(entry: PreparedDeviceEventEntry, index: EventExternalRefIndex, firstRefs: Map<string, ExternalRef>) {
+  const record = entry.record, ref = record.externalRef, group = junctionWorkoutGroup(record);
+  if (!group || !ref || record.kind !== "activity_session") return entry;
+
+  // Adopt main's exact unscoped reference once. A different authenticated account keeps its own reference.
+  const legacy = entry.legacyExternalRefs.find(alias => alias.system === ref.system && alias.resourceType === ref.resourceType &&
+    alias.facet === ref.facet && /^workouts-[a-f0-9]{16}$/u.test(alias.resourceId));
+  const owner = legacy && index.latestByRefKey.get(eventExternalRefKey(legacy))?.record;
+  const original = owner?.kind === "activity_session" && owner.workout?.sourceWorkoutId === record.workout?.sourceWorkoutId &&
+    !owner.workout?.workoutAccountKey ? legacy : undefined;
+  const first = index.junctionWorkoutRefs.get(group) ?? firstRefs.get(group) ?? original ?? ref;
+  firstRefs.set(group, first);
+  if (first.resourceId === ref.resourceId && !legacy) return entry;
+  return { ...entry, record: { ...record, externalRef: { ...ref, resourceId: first.resourceId } },
+    legacyExternalRefs: entry.legacyExternalRefs.filter(alias => alias !== legacy) };
+}
+
+function applyWorkoutRevocations(entries: readonly PreparedDeviceEventEntry[], index: EventExternalRefIndex) {
+  const firstRefs = new Map<string, ExternalRef>();
+  const canonical = entries.map(entry => canonicalWorkoutRevision(entry,index,firstRefs));
+  const revoked = new Set(canonical.flatMap(({record}) => record.kind === "activity_session" && record.workout?.deviceWorkoutRevoked &&
+    record.externalRef ? [eventExternalRefKey(record.externalRef)] : []));
+  return canonical.map(entry => {
+    const { record } = entry, ref = record.externalRef;
+    if (record.kind !== "activity_session" || !ref) return entry;
+    const key = eventExternalRefKey(ref);
+    const current = index.latestByRefKey.get(key);
+    if (!revoked.has(key) && !(workoutAttestation(record) && current && index.revokedWorkoutIds.has(current.record.id))) return entry;
+    if (current?.record.kind === "activity_session" && current.record.workout && current.record.externalRef &&
+      (compareIncomingExternalRefVersion(current.record.externalRef,ref) ?? 1) <= 0) {
+      return { ...entry, relativePath: current.relativePath, record: { ...revokeWorkout(current.record), id: record.id } };
+    }
+    return { ...entry, record: revokeWorkout(record) };
+  });
 }
 
 function shouldRetainJunctionSparseRevision(
@@ -4652,6 +4834,13 @@ function shouldRetainJunctionSparseRevision(
   return comparison !== null && comparison < 0;
 }
 
+// Legacy WHOOP workouts may have no origin. Compare their provider-owned fields before upgrading evidence.
+function upgradesWhoopWorkoutEvidence(attested: EventRecord, unstamped: EventRecord) {
+  if (!workoutAttestation(attested) || workoutAttestation(unstamped)) return false;
+  const comparable = unstamped.dataOrigin ? withoutWorkoutAttestation(attested) : { ...attested, dataOrigin: undefined };
+  return deviceEventContentKey(comparable) === deviceEventContentKey(unstamped);
+}
+
 function shouldRetainWhoopProviderRevision(input: {
   index: EventExternalRefIndex;
   refKey: string;
@@ -4659,6 +4848,7 @@ function shouldRetainWhoopProviderRevision(input: {
   incoming: EventRecord;
   externalRef: ExternalRef;
   indexedExternalRef: ExternalRef;
+  indexedRecord: EventRecord;
   matchedEntries: ResolvedDeviceEventIdentity["matchedEntries"];
 }): boolean {
   const { index, refKey, latest, incoming, externalRef, indexedExternalRef, matchedEntries } = input;
@@ -4672,13 +4862,22 @@ function shouldRetainWhoopProviderRevision(input: {
   if (comparison !== 0) {
     return false;
   }
+  if (externalRef.resourceType === "workout" && incoming.kind === "activity_session") {
+    const stored = input.indexedRecord;
+    if (incoming.workout?.deviceWorkoutRevoked && deviceEventContentKey(revokeWorkout(stored)) === deviceEventContentKey(incoming)) return false;
+    if (upgradesWhoopWorkoutEvidence(incoming, stored)) return false;
+    if (upgradesWhoopWorkoutEvidence(stored, incoming)) return true;
+  }
+  // Recovery placement used to follow the cycle end. On an equal recovery revision
+  // retain the stored placement if every provider-owned measurement field agrees.
+  if (externalRef.resourceType === "recovery" && incoming.kind === "observation"
+    && deviceEventContentKey({ ...input.indexedRecord, occurredAt: incoming.occurredAt, dayKey: incoming.dayKey })
+      === deviceEventContentKey(incoming)) return true;
   const baselineRevision = whoopSleepTypeProviderBaselineRevision(index, refKey, latest.id, incoming);
   if (baselineRevision === null) {
     throw new VaultError(
       "EVENT_SOURCE_REVISION_CONFLICT",
-      `Event externalRef "${externalRef.system}/${externalRef.resourceType}/${externalRef.resourceId}` +
-        `${externalRef.facet ? `#${externalRef.facet}` : ""}" has conflicting content for source revision ` +
-        `"${externalRef.version}"; nothing was imported.`,
+      "WHOOP supplied conflicting content for source revision; nothing was imported.",
     );
   }
   // sleepType normalization cannot resurrect deletions or replace a newer
@@ -4817,30 +5016,26 @@ function canReassertDeviceRetraction(
 }
 
 function retractMissingAuthoritativeDeviceFacets(
-  index: EventExternalRefIndex,
+  index: DeviceEventReconciliationIndex,
   authoritativeEventSets: readonly NormalizedDeviceAuthoritativeEventSet[],
   stageProviderRevision: (input: DeviceProviderRevisionStage) => void,
-): number {
-  let retractedCount = 0;
+): void {
   for (const set of authoritativeEventSets) {
     const ownsFacet = (facet: string): boolean => set.facetPrefixes.some((prefix) =>
       facet === prefix || facet.startsWith(`${prefix}-`)
     );
-    const candidates = [...index.latestByRefKey.entries()].filter(([, match]) => {
-      const externalRef = match.record.externalRef;
-      return externalRef?.system === set.system
-        && externalRef.resourceType === set.resourceType
-        && externalRef.resourceId === set.resourceId
-        && typeof externalRef.facet === "string"
-        && ownsFacet(externalRef.facet)
-        && !set.currentFacets.has(externalRef.facet)
-        && !isDeletedEventSpineRecord(match.record);
-    });
-
-    for (const [refKey, latestMatch] of candidates) {
+    for (const [refKey, latestMatch] of index.latestByRefKey.entries()) {
       const latest = latestMatch.record;
       const latestRef = latest.externalRef;
-      if (!latestRef?.facet) {
+      if (
+        !latestRef?.facet
+        || latestRef.system !== set.system
+        || latestRef.resourceType !== set.resourceType
+        || latestRef.resourceId !== set.resourceId
+        || !ownsFacet(latestRef.facet)
+        || set.currentFacets.has(latestRef.facet)
+        || isDeletedEventSpineRecord(latest)
+      ) {
         continue;
       }
       const incomingRef: ExternalRef = { ...latestRef, version: set.version };
@@ -4895,10 +5090,8 @@ function retractMissingAuthoritativeDeviceFacets(
           : undefined,
         indexedRelativePath: latestPath,
       });
-      retractedCount += 1;
     }
   }
-  return retractedCount;
 }
 
 // Device-sync ingestion invariant 4: merge is idempotent on the record's own
@@ -4908,25 +5101,21 @@ function retractMissingAuthoritativeDeviceFacets(
 // skipped; changed content normally appends an event-spine revision onto the
 // existing event id instead of a new event. Callers may mark a capture's
 // externalRef immutable when changed content must be rejected instead.
-async function reconcileDeviceEventEntriesByExternalRef(
+function reconcileDeviceEventEntriesByExternalRef(
   vaultRoot: string,
   entries: readonly PreparedDeviceEventEntry[],
-  existingContext?: DeviceEventIdentityContext,
-  preferredCanonicalIdByPreparedId: ReadonlyMap<string, string> = new Map(),
+  baseline: DeviceEventIdentityContext,
   authoritativeEventSets: readonly NormalizedDeviceAuthoritativeEventSet[] = [],
   aliasRepairContext?: DeviceEventAliasRepairContext,
-): Promise<EventExternalRefReconciliation> {
+): EventExternalRefReconciliation {
   assertCanonicalWriteLockScope(vaultRoot);
-  const context = existingContext ?? await buildDeviceEventIdentityContext(vaultRoot, entries);
-  const { index } = context;
+  const index = createDeviceEventReconciliationIndex(baseline.index);
+  const context = { index, legacyReservations: baseline.legacyReservations };
   const appendEntries: PreparedJsonlEntry<EventRecord>[] = [];
   const appendRecordIdByPreparedRecordId = new Map<string, string>();
   const recordsByEntryIndex = new Map<number, EventRecord>();
   const forceAppendIds = new Set<string>();
   const retainedPreparedIds = new Set<string>();
-  let skippedDuplicateCount = 0;
-  let supersededCount = 0;
-  let retractedCount = 0;
 
   const retainRecord = (entryIndex: number, record: EventRecord, retainPreparedId = true) => {
     if (retainPreparedId) {
@@ -4970,13 +5159,12 @@ async function reconcileDeviceEventEntriesByExternalRef(
         providerEntry.record.id,
       );
       recordsByEntryIndex.set(input.entryIndex, current);
-      supersededCount += 1;
     }
   };
 
   const { aliasRepairByEntryIndex, aliasRepairOwnerIds } = planDeviceEventAliasRepairs(
     entries,
-    context,
+    baseline,
     aliasRepairContext,
   );
   for (const [entryIndex, aliasRepair] of aliasRepairByEntryIndex) {
@@ -5002,8 +5190,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
       aliasRepair.overlaySurvivor ?? aliasRepair.providerSurvivor,
     );
     applyJunctionDailyAggregateAliasRepairToIndex(aliasRepair, index);
-    supersededCount += 1;
-    retractedCount += 1;
   }
 
   for (const [entryIndex, entry] of entries.entries()) {
@@ -5019,7 +5205,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
         && !isDeletedEventSpineRecord(current)
         && deviceEventContentKey(current) === deviceEventContentKey(entry.record)
       ) {
-        skippedDuplicateCount += 1;
         retainRecord(entryIndex, current);
         continue;
       }
@@ -5048,15 +5233,10 @@ async function reconcileDeviceEventEntriesByExternalRef(
       && matchedEntries.some((match) => match.refKey !== refKey);
 
     if (!latest) {
-      const canonicalRecordId = preferredCanonicalIdByPreparedId.get(entry.record.id)
-        ?? entry.record.id;
-      const canonicalRecord = canonicalRecordId === entry.record.id
-        ? entry.record
-        : { ...entry.record, id: canonicalRecordId };
-      index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(canonicalRecord, externalRef));
-      appendEntries.push({ relativePath: entry.relativePath, record: canonicalRecord });
-      appendRecordIdByPreparedRecordId.set(entry.record.id, canonicalRecord.id);
-      recordsByEntryIndex.set(entryIndex, canonicalRecord);
+      index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(entry.record, externalRef));
+      appendEntries.push({ relativePath: entry.relativePath, record: entry.record });
+      appendRecordIdByPreparedRecordId.set(entry.record.id, entry.record.id);
+      recordsByEntryIndex.set(entryIndex, entry.record);
       continue;
     }
 
@@ -5069,7 +5249,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
         entry.record,
       );
     if (replaysJunctionNoIdProfileTimestamp) {
-      skippedDuplicateCount += 1;
       retainRecord(entryIndex, latest);
       continue;
     }
@@ -5095,7 +5274,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
       isDeletedEventSpineRecord(latest)
       && (migratesJunctionStableProfileTimestamp || retainsDeletedJunctionStableProfile)
     ) {
-      skippedDuplicateCount += 1;
       retainRecord(entryIndex, latest);
       continue;
     }
@@ -5114,7 +5292,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
       matchesIndexedProviderContent,
       migratesJunctionStableProfileTimestamp,
     })) {
-      skippedDuplicateCount += 1;
       recordsByEntryIndex.set(entryIndex, latest);
       continue;
     }
@@ -5143,7 +5320,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
       && (indexedSourceVersionComparison === null || indexedSourceVersionComparison === 0)
       && !reassertsRetractedSetMember
     ) {
-      skippedDuplicateCount += 1;
       retainRecord(entryIndex, latest);
       continue;
     }
@@ -5175,7 +5351,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
         continue;
       }
       if (indexedSourceVersionComparison === null || indexedSourceVersionComparison === 0) {
-        skippedDuplicateCount += 1;
         retainRecord(entryIndex, latest);
         continue;
       }
@@ -5193,17 +5368,17 @@ async function reconcileDeviceEventEntriesByExternalRef(
       && (
         shouldRetainJunctionSparseRevision(indexedProviderMatch.indexedExternalRef, externalRef)
         || shouldRetainWhoopProviderRevision({
-          index,
+          index: baseline.index,
           refKey,
           latest,
           incoming: entry.record,
           externalRef,
           indexedExternalRef: indexedProviderMatch.indexedExternalRef,
+          indexedRecord: indexedProviderMatch.indexedRecord,
           matchedEntries,
         })
       )
     ) {
-      skippedDuplicateCount += 1;
       retainRecord(entryIndex, latest, eventSpineRevisionsAreComplete(index, latest.id));
       continue;
     }
@@ -5222,7 +5397,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
       && !authoritativeSet,
     );
     if (replaysProviderOwnedRetractionWithoutSetAuthority) {
-      skippedDuplicateCount += 1;
       retainRecord(entryIndex, latest);
       continue;
     }
@@ -5232,7 +5406,6 @@ async function reconcileDeviceEventEntriesByExternalRef(
       // dead under authoritative replay: no append, no index change, so a
       // later empty-then-populated cadence cannot launder the deletion away.
       if (authoritativeSet && indexedSourceVersionComparison === null) {
-        skippedDuplicateCount += 1;
         retainRecord(entryIndex, latest);
         continue;
       }
@@ -5269,7 +5442,7 @@ async function reconcileDeviceEventEntriesByExternalRef(
     });
   }
 
-  retractedCount += retractMissingAuthoritativeDeviceFacets(
+  retractMissingAuthoritativeDeviceFacets(
     index,
     authoritativeEventSets,
     stageProviderRevision,
@@ -5292,10 +5465,11 @@ async function reconcileDeviceEventEntriesByExternalRef(
     records,
     forceAppendIds,
     retainedPreparedIds,
-    skippedDuplicateCount,
-    supersededCount,
-    retractedCount,
   };
+}
+
+function isClinicalBookkeepingNote(record: EventRecord): boolean {
+  return record.kind === "note" && (record.noteType === "clinical-document-receipt" || record.noteType === EVENT_IMPORT_RETRACTION_MARKER_NOTE_TYPE);
 }
 
 function isClinicalDocumentReceiptTransition(receipt: EventRecord, materialized: EventRecord): boolean {
@@ -5311,10 +5485,20 @@ function replaysEqualEventImportDecision(latest: EventRecord, incoming: EventRec
   const existingKey = allowsKindReplacement ? eventImportSourceSemanticContentKey(latest) : eventImportVersionedReplayContentKey(latest);
   const incomingKey = allowsKindReplacement ? eventImportSourceSemanticContentKey(incoming) : eventImportVersionedReplayContentKey(incoming);
   if (existingKey === incomingKey) return true;
-  const ref = incoming.externalRef!;
   throw new VaultError("EVENT_SOURCE_REVISION_CONFLICT",
-    `Event externalRef "${ref.system}/${ref.resourceType}/${ref.resourceId}` +
-    `${ref.facet ? `#${ref.facet}` : ""}" has conflicting content for source revision "${ref.version}"; nothing was imported.`);
+    "Event content conflicts at the same source revision; nothing was imported.");
+}
+
+// A retrieval revision records when the source was read. A later read with the
+// active record's clinical content leaves that record as its revision.
+function rereadsActiveEventImportContent(latest: EventRecord, incoming: EventRecord): boolean {
+  return !isDeletedEventSpineRecord(latest) && clinicalReceiptContentKey(latest) === clinicalReceiptContentKey(incoming);
+}
+
+// An older revision is stale. The same revision, or a later retrieval read,
+// that still withdraws an already withdrawn source changes nothing.
+function retractionChangesNothing(comparison: number, latest: EventRecord, retrievalRevision: true | undefined): boolean {
+  return comparison < 0 || (isDeletedEventSpineRecord(latest) && (comparison === 0 || retrievalRevision === true));
 }
 
 function validateEventImportSourceOptions(decision: EventImportDecision): void {
@@ -5461,7 +5645,7 @@ async function reconcileEventImportDecisionsByExternalRef(
     }
   }
 
-  const appendEntries: PreparedJsonlEntry<EventRecord>[] = [];
+  const appendEntries: EventImportAppendEntry[] = [];
   const forceAppendIds = new Set<string>();
   const eventIds: string[] = [];
   const retractedEventIds: string[] = [];
@@ -5510,7 +5694,7 @@ async function reconcileEventImportDecisionsByExternalRef(
             "cannot be retracted without comparable source revisions; nothing was imported.",
         );
       }
-      if (sourceVersionComparison < 0 || (sourceVersionComparison === 0 && isDeletedEventSpineRecord(latest))) {
+      if (retractionChangesNothing(sourceVersionComparison, latest, decision.retrievalRevision)) {
         skippedExistingCount += 1;
         continue;
       }
@@ -5541,7 +5725,7 @@ async function reconcileEventImportDecisionsByExternalRef(
       forceAppendIds.add(latest.id);
       index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(tombstone, decision.externalRef, latestPath));
       index.maxRevisionById.set(latest.id, revision);
-      appendEntries.push({ relativePath: latestPath, record: tombstone });
+      appendEntries.push({ relativePath: latestPath, record: tombstone, previous: latest });
       retractedEventIds.push(latest.id);
       retractedCount += 1;
       continue;
@@ -5552,7 +5736,7 @@ async function reconcileEventImportDecisionsByExternalRef(
     const externalRef = entry.record.externalRef;
 
     if (!externalRef) {
-      appendEntries.push(entry);
+      appendEntries.push({ ...entry, previous: null });
       eventIds.push(entry.record.id);
       createdCount += 1;
       continue;
@@ -5564,7 +5748,7 @@ async function reconcileEventImportDecisionsByExternalRef(
 
     if (!latest) {
       index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(entry.record, externalRef, entry.relativePath));
-      appendEntries.push(entry);
+      appendEntries.push({ ...entry, previous: null });
       eventIds.push(entry.record.id);
       createdCount += 1;
       continue;
@@ -5580,6 +5764,11 @@ async function reconcileEventImportDecisionsByExternalRef(
         continue;
       }
       if (sourceVersionComparison === 0 && replaysEqualEventImportDecision(latest, entry.record, decision.allowsKindReplacement)) {
+        skippedExistingCount += 1;
+        continue;
+      }
+      // The incoming revision is newer here.
+      if (decision.retrievalRevision && rereadsActiveEventImportContent(latest, entry.record)) {
         skippedExistingCount += 1;
         continue;
       }
@@ -5612,7 +5801,7 @@ async function reconcileEventImportDecisionsByExternalRef(
 
     if (isDeletedEventSpineRecord(latest)) {
       index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(entry.record, externalRef, entry.relativePath));
-      appendEntries.push(entry);
+      appendEntries.push({ ...entry, previous: latest });
       eventIds.push(entry.record.id);
       createdCount += 1;
       continue;
@@ -5635,7 +5824,7 @@ async function reconcileEventImportDecisionsByExternalRef(
       forceAppendIds.add(latest.id);
       index.maxRevisionById.set(latest.id, revision);
       index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(entry.record, externalRef, entry.relativePath));
-      appendEntries.push({ relativePath: latestPath, record: tombstone }, entry);
+      appendEntries.push({ relativePath: latestPath, record: tombstone }, { ...entry, previous: latest });
       eventShardPaths.add(latestPath);
       eventIds.push(entry.record.id);
       createdCount += 1;
@@ -5656,13 +5845,13 @@ async function reconcileEventImportDecisionsByExternalRef(
     forceAppendIds.add(latest.id);
     index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(superseding, externalRef, entry.relativePath));
     index.maxRevisionById.set(latest.id, revision);
-    appendEntries.push({ relativePath: entry.relativePath, record: superseding });
+    appendEntries.push({ relativePath: entry.relativePath, record: superseding, previous: latest });
     eventIds.push(superseding.id);
     supersededCount += 1;
   }
 
   for (const entry of invalidateOlderEventImportFacets(decisions, index)) {
-    appendEntries.push(entry);
+    appendEntries.push({ ...entry, invalidatesFacet: true });
     forceAppendIds.add(entry.record.id);
     retractedEventIds.push(entry.record.id);
     eventShardPaths.add(entry.relativePath);
@@ -7139,6 +7328,8 @@ export async function importDeviceBatch(
     canonicalWriteElapsedMs: 0,
     eventIdentityIndexCacheHit: false,
     eventIdentityIndexElapsedMs: 0,
+    ingestInspectionElapsedMs: 0,
+    ingestInventoryCacheHit: false,
     totalElapsedMs: 0,
   };
   try {
@@ -7148,6 +7339,8 @@ export async function importDeviceBatch(
     return { ...result, events: structuredClone(result.events) };
   } catch (error) {
     deviceEventIdentityCache.delete(input.vaultRoot);
+    deviceEventIdentityPassCache.getStore()?.delete(input.vaultRoot);
+    invalidateIntegrationIngestInventory(input.vaultRoot);
     throw error;
   } finally {
     timing.totalElapsedMs = Math.max(0, performance.now() - startedAt);
@@ -7195,7 +7388,8 @@ timing: DeviceBatchImportTiming,
   const requiresEventIdentityContext = deviceBatchPlan.preparedEvents.length > 0
     || deviceBatchPlan.authoritativeEventSets.length > 0;
   const indexStartedAt = performance.now();
-  const cached = requiresEventIdentityContext ? deviceEventIdentityCache.get(vaultRoot) : undefined;
+  const cache = deviceEventIdentityPassCache.getStore() ?? deviceEventIdentityCache;
+  const cached = requiresEventIdentityContext ? cache.get(vaultRoot) : undefined;
   const fingerprint = requiresEventIdentityContext
     ? await tryBuildDeviceEventLedgerFingerprint(vaultRoot) : undefined;
   let cachedIndex: EventExternalRefIndex | undefined;
@@ -7212,14 +7406,15 @@ timing: DeviceBatchImportTiming,
       await refreshEventExternalRefMatches(index, changedIds, options.signal);
       index.aliasRepairHistoryById = new Map();
       cached.pendingPayloads = [];
-      if ([...index.shardRowCounts.values()].reduce((sum, count) => sum + count, 0) <= MAX_WARM_IDENTITY_ROWS) {
+      const limit = currentDeviceEventIdentityRowLimit(cache);
+      if ([...index.shardRowCounts.values()].reduce((sum, count) => sum + count, 0) <= limit) {
         cachedIndex = index;
       }
     } catch {
       cachedIndex = undefined;
     }
   }
-  if (cached && !cachedIndex) deviceEventIdentityCache.delete(vaultRoot);
+  if (cached && !cachedIndex) cache.delete(vaultRoot);
   const initialEventIdentityContext = await buildDeviceEventIdentityContext(
     vaultRoot,
     deviceBatchPlan.preparedEvents,
@@ -7231,11 +7426,10 @@ timing: DeviceBatchImportTiming,
   options.signal?.throwIfAborted();
   timing.eventIdentityIndexElapsedMs = Math.max(0, performance.now() - indexStartedAt);
   if (requiresEventIdentityContext) {
-    retainDeviceEventIdentityIndex(vaultRoot, initialEventIdentityContext.index, fingerprint);
+    retainDeviceEventIdentityIndex(cache, vaultRoot, initialEventIdentityContext.index, fingerprint);
   }
   deviceBatchPlan.preparedEvents = resolveJunctionFloatingFallbackEntries(
-    deviceBatchPlan.preparedEvents,
-    initialEventIdentityContext,
+    initialEventIdentityContext.entries, initialEventIdentityContext,
   );
   const eventIdentityContext: DeviceEventIdentityContext = {
     index: initialEventIdentityContext.index,
@@ -7252,7 +7446,7 @@ timing: DeviceBatchImportTiming,
     deviceBatchPlan.preparedEvents,
     eventIdentityContext,
   );
-  const baselineEventReconciliation = await reconcileDeviceEventEntriesByExternalRef(
+  const baselineEventReconciliation = reconcileDeviceEventEntriesByExternalRef(
     vaultRoot,
     deviceBatchPlan.preparedEvents,
     buildEmptyDeviceEventIdentityContext(deviceBatchPlan.preparedEvents),
@@ -7296,6 +7490,8 @@ timing: DeviceBatchImportTiming,
         if (!replayRetainedPreparedIds.has(entry.record.id)) {
           return false;
         }
+        const current = currentEventOwners.currentRecordByPreparedId.get(entry.record.id);
+        if (current && workoutAttestation(current) && entry.record.kind === "activity_session" && entry.record.workout?.deviceWorkoutRevoked) return false;
         if (!findCurrentAuthoritativeDeviceEventSet(
           entry.record.externalRef,
           deviceBatchPlan.authoritativeEventSets,
@@ -7315,11 +7511,10 @@ timing: DeviceBatchImportTiming,
     baselineRetainedPreparedIds.has(entry.record.id)
     && !protectedPreparedEventIds.has(entry.record.id)
   );
-  const currentEventReconciliation = await reconcileDeviceEventEntriesByExternalRef(
+  const currentEventReconciliation = reconcileDeviceEventEntriesByExternalRef(
     vaultRoot,
     ordinaryReconciliationEntries,
-    cloneDeviceEventIdentityContext(eventIdentityContext),
-    new Map(),
+    eventIdentityContext,
     deviceBatchPlan.authoritativeEventSets,
     aliasRepairContext,
   );
@@ -7376,11 +7571,7 @@ timing: DeviceBatchImportTiming,
     associationImportId,
     incrementalEvidenceImportId,
   ]);
-  let ingestIdInspection = await inspectIntegrationIngestIdsForImportedAt(
-    vaultRoot,
-    deviceBatchPlan.importedAt,
-    candidateImportIds,
-  );
+  let ingestInspection: IntegrationIngestInspection;
   const orderedCandidateImportIds = [
     deviceBatchPlan.importId,
     associationImportId,
@@ -7388,9 +7579,9 @@ timing: DeviceBatchImportTiming,
     incrementalEvidenceImportId,
   ];
   const candidateStoredDeliveries = () => orderedCandidateImportIds
-    .map((id) => ingestIdInspection.invalidIds.has(id)
+    .map((id) => ingestInspection.invalidIds.has(id)
       ? undefined
-      : ingestIdInspection.entriesById.get(id))
+      : ingestInspection.entriesById.get(id))
     .filter((record): record is IntegrationIngestRecord =>
       record !== undefined
       && record.id !== incrementalEvidenceImportId
@@ -7400,7 +7591,7 @@ timing: DeviceBatchImportTiming,
     storedIntegrationIngestMatchesDeviceDelivery(record, deviceBatchPlan)
   );
   const partialStoredDelivery = () => {
-    const record = ingestIdInspection.entriesById.get(incrementalEvidenceImportId);
+    const record = ingestInspection.entriesById.get(incrementalEvidenceImportId);
     return record && storedIntegrationIngestIsDeviceDeliveryCandidate(record, deviceBatchPlan)
       ? record
       : undefined;
@@ -7436,16 +7627,16 @@ timing: DeviceBatchImportTiming,
       storedDelivery,
     });
   const authorizedStoredDelivery = () => {
-    if (ingestIdInspection.unsafe) {
+    if (ingestInspection.unsafe) {
       return undefined;
     }
     return matchingStoredDeliveries().find(storedDeliveryRetainsCurrentOutputs);
   };
   const hasInvalidCandidateId = () => orderedCandidateImportIds.some((id) =>
-    ingestIdInspection.invalidIds.has(id)
+    ingestInspection.invalidIds.has(id)
   );
   const assertNoCurrentImportIdConflict = (): void => {
-    const current = ingestIdInspection.entriesById.get(deviceBatchPlan.importId);
+    const current = ingestInspection.entriesById.get(deviceBatchPlan.importId);
     if (current && !storedIntegrationIngestIsDeviceDeliveryCandidate(current, deviceBatchPlan)) {
       throw new VaultError(
         "INTEGRATION_INGEST_ID_CONFLICT",
@@ -7453,7 +7644,7 @@ timing: DeviceBatchImportTiming,
         { ingestId: deviceBatchPlan.importId },
       );
     }
-    const partial = ingestIdInspection.entriesById.get(incrementalEvidenceImportId);
+    const partial = ingestInspection.entriesById.get(incrementalEvidenceImportId);
     if (partial && !storedIntegrationIngestIsDeviceDeliveryCandidate(partial, deviceBatchPlan)) {
       throw new VaultError(
         "INTEGRATION_INGEST_ID_CONFLICT",
@@ -7482,20 +7673,6 @@ timing: DeviceBatchImportTiming,
     return affectedSparseCalendarTargets.length > 0
       ? { ...result, affectedEventDayKeys, affectedSparseCalendarTargets }
       : result;
-  };
-  let fullInspectionAttempted = false;
-  const ensureFullInspection = async (required = true): Promise<boolean> => {
-    if (!required || fullInspectionAttempted || (ingestIdInspection.historyComplete && !ingestIdInspection.unsafe)) {
-      return false;
-    }
-    fullInspectionAttempted = true;
-    ingestIdInspection = await inspectIntegrationIngestIdsForImportedAt(
-      vaultRoot,
-      deviceBatchPlan.importedAt,
-      candidateImportIds,
-      { fullScan: true },
-    );
-    return true;
   };
   type ExactDeliveryState = {
     authorizedStoredDelivery?: IntegrationIngestRecord;
@@ -7541,6 +7718,45 @@ timing: DeviceBatchImportTiming,
         || candidateDeliveries.length > 0,
     };
   };
+  const currentEventIdsByRole = new Map<string, Set<string>>();
+  for (const output of currentEventOutputs) {
+    for (const role of output.roles) {
+      const ids = currentEventIdsByRole.get(role) ?? new Set<string>();
+      ids.add(output.id);
+      currentEventIdsByRole.set(role, ids);
+    }
+  }
+  const ingestInspectionStartedAt = performance.now();
+  ingestInspection = await inspectIntegrationIngestHistory(
+    vaultRoot,
+    deviceBatchPlan.importedAt,
+    candidateImportIds,
+    {
+      useInventory: true,
+      deferEvidence: true,
+      evidence: {
+        provider: deviceBatchPlan.provider,
+        accountId: deviceBatchPlan.accountId,
+        parts: deviceBatchPlan.preparedEvidenceParts,
+        receipt: deviceBatchPlan.ingestReceipt,
+      },
+      canUseTail: (inspection) => {
+        ingestInspection = inspection;
+        const exact = inspectExactDeliveryState();
+        if (exact.authorizedStoredDelivery) return true;
+        if (exact.evidenceRepairRequired || unresolvedBaselinePreparedIds.size > 0
+          || currentEventReconciliation.appendEntries.length > 0
+          || sampleAppendPlan.appendedRecordIds.length > 0) return false;
+        const novelty = inspection.selectNovelEvidence({
+          eventIdsByRole: currentEventIdsByRole,
+          sampleIds: new Set(sampleRecords.map((record) => record.id)),
+        });
+        return novelty.parts.length === 0 && !novelty.receiptIsNovel;
+      },
+    },
+  );
+  timing.ingestInspectionElapsedMs = Math.max(0, performance.now() - ingestInspectionStartedAt);
+  timing.ingestInventoryCacheHit = ingestInspection.inventoryCacheHit;
   const preparePersistence = async (exactState: ExactDeliveryState) => {
     const { evidenceRepairRequired } = exactState;
     if (exactState.untrustedExactIdentityObserved) {
@@ -7771,16 +7987,11 @@ timing: DeviceBatchImportTiming,
     const persistenceReconciliationEntries = reconciliationEntries.filter((entry) =>
       !storedEventRepairIds.has(entry.record.id)
     );
-    const repairedProtectedPreparedEventCount =
-      [...historicalRepairEntryByPreparedId.keys()].filter((preparedId) =>
-        persistenceProtectedPreparedEventIds.has(preparedId)
-      ).length;
     const reconciled = evidenceRepairRequired
-      ? await reconcileDeviceEventEntriesByExternalRef(
+      ? reconcileDeviceEventEntriesByExternalRef(
           vaultRoot,
           persistenceReconciliationEntries,
-          cloneDeviceEventIdentityContext(eventIdentityContext),
-          new Map(),
+          eventIdentityContext,
           deviceBatchPlan.authoritativeEventSets,
           aliasRepairContext,
         )
@@ -7825,9 +8036,6 @@ timing: DeviceBatchImportTiming,
         ...reconciled.retainedPreparedIds,
         ...persistenceProtectedPreparedEventIds,
       ]),
-      skippedDuplicateCount: reconciled.skippedDuplicateCount
-        + persistenceProtectedPreparedEventIds.size
-        - repairedProtectedPreparedEventCount,
     };
     const eventAppendPlan = await buildJsonlAppendPlan(vaultRoot, eventReconciliation.appendEntries, {
       dedupeWithinPlan: true,
@@ -7897,21 +8105,20 @@ timing: DeviceBatchImportTiming,
         eventIdsByEvidenceRole.set(role, eventIds);
       }
     }
-    const shouldCheckReceiptNovelty = !hasAppendedOutputs;
-    const novelty = deviceBatchPlan.preparedEvidenceParts.length > 0 || (
-        shouldCheckReceiptNovelty && deviceBatchPlan.ingestReceipt
-      )
-      ? await selectNovelIntegrationIngestEvidence({
-          vaultRoot,
-          provider: deviceBatchPlan.provider,
-          accountId: deviceBatchPlan.accountId,
-          importedAt: deviceBatchPlan.importedAt,
-          parts: deviceBatchPlan.preparedEvidenceParts,
-          receipt: shouldCheckReceiptNovelty ? deviceBatchPlan.ingestReceipt : undefined,
-          eventIdsByRole: eventIdsByEvidenceRole,
-          sampleIds: new Set(sampleRecords.map((record) => record.id)),
-        })
-      : { parts: [], receiptIsNovel: false };
+    const appendedEventEvidenceRoles = new Set(
+      [...appendedPreparedEventIds].flatMap((preparedId) =>
+        persistenceEvidenceRolesByPreparedRecordId.get(preparedId) ?? []
+      ),
+    );
+    // Appended-event support is retained regardless of novelty. A partial marker
+    // still needs the real novelty result to decide whether to repair all parts.
+    const evidenceInspectionStartedAt = performance.now();
+    const novelty = await ingestInspection.inspectEvidence({
+      includeReceipt: !hasAppendedOutputs,
+      eventIdsByRole: eventIdsByEvidenceRole,
+      sampleIds: new Set(sampleRecords.map((record) => record.id)),
+    }, appendedEventEvidenceRoles, partialStoredDelivery() !== undefined);
+    timing.ingestInspectionElapsedMs += Math.max(0, performance.now() - evidenceInspectionStartedAt);
     const hasNovelEvidence = novelty.parts.length > 0 || novelty.receiptIsNovel;
     const partialMarkerNeedsEvidenceRepair = partialStoredDelivery() !== undefined
       && hasNovelEvidence;
@@ -7928,11 +8135,6 @@ timing: DeviceBatchImportTiming,
     );
     const hasSharedCanonicalEventOwner = new Set(preparedCanonicalEventIds).size
       !== preparedCanonicalEventIds.length;
-    const appendedEventEvidenceRoles = new Set(
-      [...appendedPreparedEventIds].flatMap((preparedId) =>
-        persistenceEvidenceRolesByPreparedRecordId.get(preparedId) ?? []
-      ),
-    );
     const novelEvidenceParts = new Set(novelty.parts);
     const retainedEvidenceParts = evidenceRepairRequired
       || partialMarkerNeedsEvidenceRepair
@@ -7988,32 +8190,16 @@ timing: DeviceBatchImportTiming,
     };
   };
 
-  let exactState = inspectExactDeliveryState();
+  const exactState = inspectExactDeliveryState();
   if (exactState.authorizedStoredDelivery) {
     return buildExactNoopResult(exactState.authorizedStoredDelivery);
   }
-  let persistence;
-  try {
-    persistence = await preparePersistence(exactState);
-  } catch (error) {
-    if (options.signal?.aborted) {
-      throw error;
-    }
-    await ensureFullInspection();
-    exactState = inspectExactDeliveryState();
-    if (exactState.authorizedStoredDelivery) {
-      return buildExactNoopResult(exactState.authorizedStoredDelivery);
-    }
-    if (!exactState.evidenceRepairRequired) {
-      throw error;
-    }
-    persistence = await preparePersistence(exactState);
-  }
+  const persistence = await preparePersistence(exactState);
   const unresolvedBaselineMember = unresolvedBaselinePreparedIds.size > 0;
   const assertInspectionCanAuthorizeNoop = (): void => {
     if (
       unresolvedBaselineMember
-      && (!ingestIdInspection.historyComplete || ingestIdInspection.unsafe)
+      && (!ingestInspection.historyComplete || ingestInspection.unsafe)
     ) {
       throw new VaultError(
         "INTEGRATION_INGEST_EVENT_MAPPING_AMBIGUOUS",
@@ -8021,17 +8207,6 @@ timing: DeviceBatchImportTiming,
       );
     }
   };
-  const incompleteInspectionCannotAuthorizeNoop = unresolvedBaselineMember
-    && (!ingestIdInspection.historyComplete || ingestIdInspection.unsafe);
-  // The canonical lock still owns this snapshot. Rebuild only when a fuller
-  // delivery inspection supplies new evidence, not after an unchanged read.
-  if (await ensureFullInspection(persistence.shouldPersistDelivery || incompleteInspectionCannotAuthorizeNoop)) {
-    const authoritativeExactState = inspectExactDeliveryState();
-    if (authoritativeExactState.authorizedStoredDelivery) {
-      return buildExactNoopResult(authoritativeExactState.authorizedStoredDelivery);
-    }
-    persistence = await preparePersistence(authoritativeExactState);
-  }
   if (!persistence.shouldPersistDelivery) {
     assertInspectionCanAuthorizeNoop();
     return persistence.buildNoopResult();
@@ -8048,8 +8223,8 @@ timing: DeviceBatchImportTiming,
     retainedEvidenceParts,
   } = persistence;
 
-  const currentImportIdOccupied = ingestIdInspection.entriesById.has(deviceBatchPlan.importId)
-    || ingestIdInspection.invalidIds.has(deviceBatchPlan.importId);
+  const currentImportIdOccupied = ingestInspection.entriesById.has(deviceBatchPlan.importId)
+    || ingestInspection.invalidIds.has(deviceBatchPlan.importId);
   const finalAssociationImportId = buildAssociationImportId(eventOutputs);
   const evidenceWasFiltered = retainedEvidenceParts.length
     !== deviceBatchPlan.preparedEvidenceParts.length;
@@ -8073,21 +8248,14 @@ timing: DeviceBatchImportTiming,
     eventCount: eventOutputs.length,
     sampleCount: sampleRecords.length,
     provenance: deviceBatchPlan.provenance,
-    publication: {
-      skippedDuplicateCount: eventReconciliation.skippedDuplicateCount,
-      supersededCount: eventReconciliation.supersededCount,
-      retractedCount: eventReconciliation.retractedCount,
-    },
   });
-  const persistedImportIdWasInspected = ingestIdInspection.requestedIds.has(persistedImportId);
-  const ingestAppendPlan = !persistedImportIdWasInspected
-      || (ingestIdInspection.unsafe && !ingestIdInspection.failOpenAppendAllowed)
-    ? await buildIntegrationIngestAppendPlan(vaultRoot, [ingestRecord], {
-        allowArchivedShardAmendments: true,
-      })
-    : buildIntegrationIngestAppendPlanFromInspection([ingestRecord], ingestIdInspection, {
-        allowArchivedShardAmendments: true,
-      });
+  const finalIngestInspectionStartedAt = performance.now();
+  ingestInspection = await ingestInspection.inspectIds([persistedImportId]);
+  timing.ingestInspectionElapsedMs += Math.max(0, performance.now() - finalIngestInspectionStartedAt);
+  timing.ingestInventoryCacheHit = ingestInspection.inventoryCacheHit;
+  const ingestAppendPlan = buildIntegrationIngestAppendPlanFromInspection(
+    [ingestRecord], ingestInspection, { allowArchivedShardAmendments: true },
+  );
   const [ingestShardPath] = ingestAppendPlan.targetShardPaths;
   if (!ingestShardPath) {
     throw new VaultError(
@@ -8149,15 +8317,18 @@ timing: DeviceBatchImportTiming,
     0,
     performance.now() - canonicalWriteStartedAt,
   );
-  const publishedCache = deviceEventIdentityCache.get(vaultRoot);
+  await ingestInspection.recordCommittedAppend(ingestAppendPlan.payloads);
+  const publishedCache = cache.get(vaultRoot);
   if (publishedCache && eventAppendPlan.appendedRecordIds.length > 0) {
     // Only the append payloads represent rows actually published. Reconciliation
     // also returns unchanged owners and must never be used to advance this cache.
-    deviceEventIdentityCache.delete(vaultRoot);
+    cache.delete(vaultRoot);
     try {
-      retainDeviceEventIdentityIndex(vaultRoot, publishedCache.index,
+      retainDeviceEventIdentityIndex(
+        cache, vaultRoot, publishedCache.index,
         await tryBuildDeviceEventLedgerFingerprint(vaultRoot),
-        [...publishedCache.pendingPayloads, ...eventAppendPlan.payloads]);
+        [...publishedCache.pendingPayloads, ...eventAppendPlan.payloads],
+      );
     } catch {
       // Cache failure cannot turn successful publication into an apparent failure.
     }
@@ -8175,6 +8346,8 @@ export interface ImportEventPayloadBatchInput {
 }
 
 export interface ImportEventDecisionBatchInput {
+  clinicalEvidence?: ClinicalUnitEvidence;
+  receiptIdentity?: ClinicalChangeReceiptIdentity;
   vaultRoot: string;
   decisions: readonly LooseRecord[];
   payloads?: never;
@@ -8191,6 +8364,7 @@ type ImportEventBatchFailure = {
 };
 
 export interface ImportEventBatchResult {
+  receipt?: ClinicalChangeReceipt;
   applied: boolean;
   receivedCount: number;
   createdCount: number;
@@ -8281,6 +8455,16 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
       "Event batch source raw reference must not be empty.",
     );
   }
+  const receiptIdentity = usesDecisions ? input.receiptIdentity : undefined;
+  let clinicalEvidence: ClinicalUnitEvidence | undefined;
+  let invalidated: ReadonlyMap<string, number> | undefined;
+  if (usesDecisions && receiptIdentity) {
+    const history = await inspectClinicalChangeReceipt(vaultRoot, receiptIdentity);
+    const completed = await replayOrCompleteEmptyClinicalImport(input, receiptIdentity, history.receipt);
+    invalidated = history.invalidated;
+    clinicalEvidence = input.clinicalEvidence;
+    if (completed) return completed;
+  }
   const normalizedRows = usesDecisions
     ? normalizeImportEventBatchDecisions(input.decisions, signal)
     : normalizeImportEventBatchPayloads(input.payloads, signal);
@@ -8327,6 +8511,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
           evidence: decision.evidence,
           reason: decision.reason,
           retractFacetPrefixes: decision.retractFacetPrefixes,
+          retrievalRevision: decision.retrievalRevision,
           markerEntry: {
             relativePath: toEventLedgerFile(markerRecord.occurredAt),
             record: markerRecord,
@@ -8335,9 +8520,6 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
         return;
       }
 
-      // Decisions are the trusted importer-owner path. Their contract permits
-      // verified workout CSV evidence to retain an unknown duration, while the
-      // generic public payload path above remains stricter.
       const record = buildEventImportDecisionRecord(
         { ...decision.payload },
         vault.metadata.timezone,
@@ -8349,6 +8531,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
         ...(decision.expectedLatest ? { expectedLatest: decision.expectedLatest } : {}),
         sourceParent: decision.sourceParent,
         invalidateFacetPrefixes: decision.invalidateFacetPrefixes,
+        retrievalRevision: decision.retrievalRevision,
       });
     } catch (error) {
       failures.push({
@@ -8406,13 +8589,91 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
     sourceCompletionTargetId = sourceState.completionTargetId;
   }
 
+  return publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, clinicalEvidence, invalidated, sourceCompletionTargetId, apply });
+}
+
+async function replayOrCompleteEmptyClinicalImport(input: ImportEventDecisionBatchInput, identity: ClinicalChangeReceiptIdentity, saved: ClinicalChangeReceipt | null) {
+  if (!input.apply || !Array.isArray(input.decisions)) {
+    throw new VaultError("EVENT_BATCH_INVALID", "A change receipt requires an applied decision batch.");
+  }
+  const receivedCount = input.decisions.length;
+  if (!saved && receivedCount > 0) return null;
+  if (!saved) await loadVault({ vaultRoot: input.vaultRoot });
+  const receipt = saved ?? await runCanonicalWrite({
+    vaultRoot: input.vaultRoot, operationType: "event_batch_import", summary: "Complete empty clinical import",
+    mutate: async ({ batch }) => stageClinicalChangeReceipt(batch, identity, [], [], input.clinicalEvidence
+      ? await clinicalUnitPublication(input.vaultRoot, input.clinicalEvidence, { createdCount: 0, supersededCount: 0, retractedCount: 0 }, []) : undefined),
+  });
+  return { receipt, applied: false, receivedCount, createdCount: 0, supersededCount: 0, retractedCount: 0,
+    skippedExistingCount: receivedCount, eventIds: [], retractedEventIds: [], eventShardPaths: [], auditPath: null };
+}
+
+// An undated typed fact's occurredAt is documentation time. FHIR source notes
+// also print their fallback time in a generated paragraph before the provider
+// JSON (in the first section for long notes), and an undated document receipt
+// names it in one line. Preserve the provider text.
+function clinicalReceiptContentKey(record: EventRecord): string {
+  if (record.kind !== "note") return eventImportSourceSemanticContentKey(record);
+  if (record.noteType === "clinical_fact" && record.clinicalFact?.clinicalDate === null) {
+    return eventImportSourceSemanticContentKey({ ...record, occurredAt: "" });
+  }
+  if (!record.externalRef?.version || Date.parse(record.occurredAt) !== Date.parse(record.externalRef.version)) {
+    return eventImportSourceSemanticContentKey(record);
+  }
+  const receipt = withoutRetrievalReceiptLine(record);
+  if (receipt) return eventImportSourceSemanticContentKey(receipt);
+  const text = record.sections?.[0]?.text ?? record.note;
+  const observation = record.noteType === "fhir_observation_source";
+  const history = record.noteType === `fhir_${record.externalRef.resourceType.replaceAll("-", "")}`
+    && text?.startsWith("Provider ");
+  if (!text || !(history || observation)) return eventImportSourceSemanticContentKey(record);
+  const caption = observation ? "Source record timestamp" : "Record retrieved";
+  const paragraph = `\n\n${caption}: ${record.occurredAt}. Clinical event date is not available.\n\n`;
+  if (!text.includes(paragraph)) return eventImportSourceSemanticContentKey(record);
+  const normalized = text.replace(paragraph, "\n\n");
+  const body = record.sections ? { sections: [{ ...record.sections[0]!, text: normalized }, ...record.sections.slice(1)] } : { note: normalized };
+  return eventImportSourceSemanticContentKey({ ...record, ...body, occurredAt: "" });
+}
+
+// An undated document receipt names the retrieval it was read in.
+function withoutRetrievalReceiptLine(record: EventRecord): EventRecord | null {
+  const line = `\nRecord timestamp describes the retrieval revision: ${record.occurredAt}.`;
+  return record.kind === "note" && record.noteType === "clinical-document-receipt" && record.note?.includes(line)
+    ? { ...record, note: record.note.replace(line, ""), occurredAt: "" } : null;
+}
+
+function clinicalChangeForAppend({ record, previous }: EventImportAppendEntry, invalidated?: ReadonlyMap<string, number>): ClinicalRecordChange | null {
+  if (previous === undefined) return null;
+  const savedBefore = previous && !isDeletedEventSpineRecord(previous) && !isClinicalBookkeepingNote(previous);
+  const savedAfter = !isDeletedEventSpineRecord(record) && !isClinicalBookkeepingNote(record);
+  if (!savedAfter && !savedBefore) return null;
+  const reasserted = previous && invalidated?.get(previous.id) === eventSpineRevision(previous);
+  if (savedAfter && previous && (savedBefore || reasserted) && clinicalReceiptContentKey(previous) === clinicalReceiptContentKey(record)) return null;
+  if (!record.externalRef) throw new VaultError("EVENT_BATCH_INVALID", "Clinical changes require source provenance.");
+  const action = savedAfter ? (savedBefore ? "superseded" : "created") : "retracted";
+  return { action, eventId: record.id, revision: eventSpineRevision(record), externalRef: record.externalRef };
+}
+
+async function publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, clinicalEvidence, invalidated, sourceCompletionTargetId, apply }: {
+  vaultRoot: string;
+  decisions: PreparedEventImportDecision[];
+  signal?: AbortSignal | null;
+  clinicalEvidence?: ClinicalUnitEvidence;
+  receiptIdentity?: ClinicalChangeReceiptIdentity;
+  sourceCompletionTargetId: string | null;
+  invalidated?: ReadonlyMap<string, number>;
+  apply: boolean;
+}): Promise<ImportEventBatchResult> {
   signal?.throwIfAborted();
-  const reconciliation = await reconcileEventImportDecisionsByExternalRef(
-    vaultRoot,
-    decisions,
-    signal,
-  );
+  const changes: ClinicalRecordChange[] = [];
+  const invalidatedFacets: { eventId: string; revision: number }[] = [];
+  const reconciliation = await reconcileEventImportDecisionsByExternalRef(vaultRoot, decisions, signal);
   const appendPlan = await buildJsonlAppendPlan(vaultRoot, reconciliation.appendEntries, {
+    onAppend: receiptIdentity && ((entry) => {
+      if (entry.invalidatesFacet) invalidatedFacets.push({ eventId: entry.record.id, revision: eventSpineRevision(entry.record) });
+      const change = clinicalChangeForAppend(entry, invalidated);
+      if (change) changes.push(change);
+    }),
     dedupeWithinPlan: true,
     forceAppendIds: reconciliation.forceAppendIds,
     signal,
@@ -8423,7 +8684,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
   // evaluated.
   const appendedCount = appendPlan.appendedRecordIds.length;
   const counts = {
-    receivedCount: normalizedRows.length,
+    receivedCount: decisions.length,
     createdCount: reconciliation.createdCount,
     skippedExistingCount: reconciliation.skippedExistingCount,
     supersededCount: reconciliation.supersededCount,
@@ -8432,7 +8693,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
     retractedEventIds: reconciliation.retractedEventIds,
   };
 
-  if (!apply || appendedCount === 0) {
+  if (!apply || (appendedCount === 0 && !receiptIdentity)) {
     return {
       applied: false,
       ...counts,
@@ -8449,10 +8710,16 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
   return runCanonicalWrite({
     vaultRoot,
     operationType: "event_batch_import",
-    summary: `Import event batch with ${normalizedRows.length} decision(s)`,
+    summary: `Import event batch with ${decisions.length} decision(s)`,
     occurredAt,
     mutate: async ({ batch }) => {
       await stageJsonlAppendPlan(batch, appendPlan);
+      const publication = clinicalEvidence ? await clinicalUnitPublication(vaultRoot, clinicalEvidence, {
+        createdCount: counts.createdCount, supersededCount: counts.supersededCount, retractedCount: counts.retractedCount,
+      }, changes, new Set(reconciliation.appendEntries.flatMap(({ record }) =>
+        record.externalRef && !isDeletedEventSpineRecord(record) ? [clinicalRefKey(record.externalRef)] : []))) : undefined;
+      const receipt = receiptIdentity ? await stageClinicalChangeReceipt(batch, receiptIdentity, changes, invalidatedFacets, publication) : undefined;
+      if (appendedCount === 0) return { receipt, ...counts, applied: false, eventShardPaths: reconciliation.eventShardPaths, auditPath: null };
       const audit = await emitAuditRecord({
         vaultRoot,
         batch,
@@ -8473,6 +8740,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
       });
 
       return {
+        ...(receipt ? { receipt } : {}),
         applied: true,
         ...counts,
         eventShardPaths: reconciliation.eventShardPaths,

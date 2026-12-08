@@ -1,7 +1,9 @@
+import { jsonError } from "@/src/lib/hosted-onboarding/http";
+import { withGameRuleErrors } from "@/src/lib/game/http/errors";
 import { describe, expect, it } from "vitest";
 import { gameChangeMajority, normalizeGroupGameChange, gameChangeCancellationNeedsNotice, decideApprovedGameChange, decideGameChange, firstUnstartedGameDay, gameChangeControls, isGameChangeExpired, parsePendingGameChange, pendingGameChangeView } from "@/src/lib/game/changes";
-import { parseGameCommand } from "@/src/lib/game/command";
-import { decideNewTerms, scorePlayer, type RuleState, type TermWords } from "@/src/lib/game/rules";
+import { parseGameChange, parseGameCommand } from "@/src/lib/game/command";
+import { decideNewTerms, scorePlayer, settleDueAt, type RuleState, type TermWords } from "@/src/lib/game/rules";
 import { dayStartInstant } from "@/src/lib/game/time";
 import type { GamePendingChange, GameTermsInput } from "@/src/lib/game/contract";
 
@@ -17,6 +19,14 @@ function pending(s = state(), now = BEFORE): Omit<GamePendingChange, "votes"> {
     ...decideGameChange(s, "player_a", { kind: "edit", schedule: { days: [5,6] } }, now) };
 }
 describe("weekly game mutually agreed changes", () => {
+  it("closes controls and expires an outstanding change as soon as a pair is decided", () => {
+    const s = state(), proposal = pending(s);
+    s.game.terms.versions[0].schedule = { count: 1 };
+    s.entries = s.players.map(player => ({ id: `finished-${player.seat}`, memberId: player.memberId,
+      dayIndex: 0, attempt: 1, kind: "words", mediaKeys: [], blurHash: null, receivedAt: DURING, withdrawnAt: null }));
+    expect(gameChangeControls(s, DURING, null)).toMatchObject({ canEdit: false, canStartNow: false, canEditStakes: false });
+    expect(isGameChangeExpired(s, proposal, DURING)).toBe(true);
+  });
   it("keeps decline silent and cancellation notices limited to announced app requests", () => {
     const proposal = {...pending(),origin:"app" as const,deliveryStatus:"sent" as const};
     expect(gameChangeCancellationNeedsNotice(proposal,"cancel")).toBe(true);
@@ -140,6 +150,10 @@ describe("weekly game mutually agreed changes", () => {
     expect(() => decideGameChange(s, "player_a", tasks, DURING)).toThrow("Tasks lock");
     expect(() => decideGameChange(s, "player_a", {kind:"edit"}, DURING, {tasksChanged:true})).toThrow("Tasks lock");
     expect(decideGameChange(s, "player_a", prize, DURING).effectiveFromDay).toBe(2);
+    const combined = { ...tasks, schedule: { days: [0 as const, 1 as const, 2 as const, 3 as const, 4 as const] } };
+    expect(() => decideGameChange(s, "player_a", combined, DURING)).toThrow("Tasks lock once Day 1 begins.");
+    expect(decideGameChange(s, "player_a", { kind: "edit", schedule: combined.schedule }, DURING).effectiveFromDay).toBe(2);
+
     const sealed = { ...pending(s, DURING), change: { kind: "edit" as const }, stakes: [{ kind: "dare" as const, key: "stake_2" }] };
     expect(decideApprovedGameChange(s, "player_b", sealed, DURING).effectiveFromDay).toBe(2);
     expect(isGameChangeExpired(s, sealed, DURING)).toBe(false);
@@ -201,8 +215,12 @@ describe("weekly game mutually agreed changes", () => {
         // Extending into a Friday is fine; shortening onto only off days is not.
         expect(decideGameChange(s, actor, { kind: "edit", schedule: { days: [4] }, lengthDays: 7 }, sunday).effectiveFromDay).toBe(2);
       }
-      const offTail = twoZones(7, "2026-11-07", ["America/New_York", "America/New_York"], { days: [5] });
+      // Saturdays and Thursdays: cutting to four days leaves Mon and Tue, both off.
+      const offTail = twoZones(7, "2026-11-07", ["America/New_York", "America/New_York"], { days: [3, 5] });
       expect(() => decideGameChange(offTail, "player_a", { kind: "edit", lengthDays: 4 }, sunday)).toThrow("at least one scheduled day");
+      // With no check-in day left after Saturday, the game ended when Saturday closed.
+      const saturdayOnly = twoZones(7, "2026-11-07", ["America/New_York", "America/New_York"], { days: [5] });
+      expect(() => decideGameChange(saturdayOnly, "player_a", { kind: "edit", lengthDays: 4 }, sunday)).toThrow("no longer open for changes");
       // Before play, the same edit is allowed: Day 1 moves onto the schedule when it lands.
       expect(decideGameChange(s, "player_a", { kind: "edit", schedule: { days: [4] } }, noon("2026-11-06", "America/New_York")).effectiveFromDay).toBe(0);
     });
@@ -238,6 +256,35 @@ describe("weekly game mutually agreed changes", () => {
       expect(isGameChangeExpired(s, extension, firstDone)).toBe(true);
     });
 
+    it("lets a live game be called off until it is due, even after one player's last day is over", () => {
+      const s = twoZones(3, "2026-11-07", ["Pacific/Auckland", "Pacific/Honolulu"]);
+      const ends = s.players.map((player) => dayStartInstant("2026-11-10", player.timeZone).getTime());
+      const lastDay = new Date(Math.min(...ends) - 60_000), firstDone = new Date(Math.min(...ends) + 60_000);
+      const callOff = { kind: "call_off" as const };
+      const asked = { ...BASE, ...decideGameChange(s, "player_a", callOff, lastDay) };
+      expect(asked).toMatchObject({ change: callOff, startsOn: null });
+      // Edits close with the first finished player; calling off waits for the game to be due.
+      expect(gameChangeControls(s, firstDone, null).canEdit).toBe(false);
+      expect(decideGameChange(s, "player_b", callOff, firstDone).change).toEqual(callOff);
+      expect(isGameChangeExpired(s, asked, firstDone)).toBe(false);
+      expect(decideApprovedGameChange(s, "player_b", asked, firstDone).change).toEqual(callOff);
+      const due = settleDueAt(s);
+      expect(() => decideGameChange(s, "player_a", callOff, due)).toThrow("can be called off");
+      expect(isGameChangeExpired(s, asked, due)).toBe(true);
+      expect(parseGameCommand({ type: "proposeChange", gameId: "game_changes", proposalId: "proposal_r1", expectedTermsVersion: 1, change: callOff })).toMatchObject({ change: callOff });
+    });
+
+    it("refuses to call off a game that isn't live or a pair already decided", () => {
+      const callOff = { kind: "call_off" as const };
+      const negotiating = state(); negotiating.game.status = "negotiating"; negotiating.players.forEach((player) => { player.dayOne = null; });
+      expect(() => decideGameChange(negotiating, "player_a", callOff, BEFORE)).toThrow("can be called off");
+      const decided = state(); decided.game.terms.versions[0].schedule = { count: 1 };
+      decided.entries = decided.players.map(player => ({ id: `done-${player.seat}`, memberId: player.memberId,
+        dayIndex: 0, attempt: 1, kind: "words", mediaKeys: [], blurHash: null, receivedAt: DURING, withdrawnAt: null }));
+      expect(() => decideGameChange(decided, "player_a", callOff, DURING)).toThrow("can be called off");
+      expect(() => decideGameChange(state(), "stranger", callOff, DURING)).toThrow("belongs to its players");
+    });
+
     it.each(["player_a", "player_b"])("expires a waiting change the moment it can't apply, so it never blocks editing (proposed by %s)", (proposer) => {
       // Live 10-day game on New York's day 3 (Auckland's day 4); a 6-day length waits until day 6.
       const s = twoZones(10, "2026-11-07", ["America/New_York", "Pacific/Auckland"]);
@@ -262,6 +309,7 @@ describe("weekly game mutually agreed changes", () => {
 describe("group change rules", () => {
   function group(count = 4): RuleState {
     const s = state(); s.game.seats = 10;
+    s.game.chatContainerMemberId = "group-room";
     s.players = Array.from({ length: count }, (_, seat) => ({ ...s.players[0], memberId: `member_${seat}`, seat }));
     return s;
   }
@@ -277,6 +325,20 @@ describe("group change rules", () => {
     }
   });
 
+  it.each([2, 3, 10])("calls off only when all %i remaining players say yes; one no closes it", count => {
+    const s = group(count); const callOff = { kind: "call_off" as const };
+    for (let yes = 1; yes <= count; yes++) {
+      const votes: Record<string, "yes" | "no"> = Object.fromEntries(s.players.slice(0, yes).map(p => [p.memberId, "yes"]));
+      expect(gameChangeMajority(s, votes, callOff)).toEqual({ approved: yes === count, declined: false, yesNeeded: count - yes });
+    }
+    expect(gameChangeMajority(s, { member_0: "yes", [`member_${count - 1}`]: "no" }, callOff)).toMatchObject({ approved: false, declined: true });
+    // A departed player no longer has to agree.
+    s.players[count - 1].leftAt = BEFORE;
+    expect(gameChangeMajority(s, Object.fromEntries(s.players.slice(0, count - 1).map(p => [p.memberId, "yes" as const])), callOff)).toMatchObject({ approved: true });
+    const view = pendingGameChangeView(group(count), { ...pending(), change: callOff, votes: [{ memberId: "member_0", vote: "yes" }] }, DURING);
+    expect(view?.yesNeeded).toBe(count - 1);
+  });
+
   it("ignores unjoined and departed votes, and parses final votes from pending JSON", () => {
     const s = group(4); s.players[3].leftAt = BEFORE;
     const votes = { member_0: "yes" as const, member_1: "yes" as const, member_3: "no" as const, unjoined: "no" as const };
@@ -287,10 +349,12 @@ describe("group change rules", () => {
 
   it("uses calendar locks and due cutoffs for groups, including Start now", () => {
     const s = group();
-    for (const now of [BEFORE, DURING, new Date("2026-11-09T08:00:00Z"), new Date("2026-11-10T08:00:00Z")]) {
+    for (const now of [BEFORE, DURING, new Date("2026-11-09T08:00:00Z"), new Date("2026-11-10T12:00:00Z")]) {
       const pair = { ...s, game: { ...s.game, seats: 2 }, players: s.players.slice(0, 2) };
       expect(gameChangeControls(s, now, null)).toEqual(gameChangeControls(pair, now, null));
     }
+    expect(gameChangeControls(s, new Date("2026-11-10T08:00:00Z"), null))
+      .toMatchObject({ canEdit: true, canEditStakes: true, canEditSchedule: false });
     expect(decideGameChange(s, "member_0", { kind: "start_now" }, BEFORE)).toMatchObject({ startsOn: "2026-11-02" });
     expect(gameChangeControls(s, BEFORE, pending()).canEdit).toBe(false);
     expect(decideGameChange(s, "member_1", { kind: "edit", startsOn: "2026-11-06" }, DURING)).toMatchObject({ effectiveFromDay: 0 });
@@ -373,4 +437,13 @@ describe("group change rules", () => {
     expect(parseGameCommand({ ...command, proposalId: "proposal_group" })).toMatchObject({ proposalId: "proposal_group" });
     expect(() => parseGameCommand({ ...command, proposalId: "short" })).toThrow();
   });
+});
+
+it("treats a corrupt stored change as a server failure while rejecting the same caller input", async () => {
+  const stored = await withGameRuleErrors(async () => parsePendingGameChange({ v: 1, ...pending(), change: {} })).catch(jsonError);
+  expect(stored).toBeInstanceOf(Response);
+  expect((stored as Response).status).toBe(500);
+  const request = await withGameRuleErrors(async () => parseGameChange({})).catch(jsonError);
+  expect((request as Response).status).toBe(400);
+  expect(await (request as Response).json()).toMatchObject({ error: { code: "INVALID_REQUEST", message: "Choose a game change." } });
 });

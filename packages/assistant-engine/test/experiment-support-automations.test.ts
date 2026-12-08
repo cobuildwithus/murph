@@ -79,9 +79,6 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 
 import { ASSISTANT_REQUIRE_SEND_AUTOMATION_TAG } from '../src/assistant/automation-tags.ts'
 import {
-  buildExperimentFinalResultsSeeds,
-  buildExperimentLifecycleSeeds,
-  persistDueExperimentOutcomes,
   prepareExperimentLifecycleAutomations,
   runExperimentLifecycleDeliveryAuthorityPrecondition,
   runExperimentLifecycleOutcomePrecondition,
@@ -146,8 +143,8 @@ it('seeds stable day-four progress and final-results moments for an eligible act
   })
 
   const now = new Date('2026-04-10T00:00:00.000Z')
-  const seeds = await buildExperimentLifecycleSeeds({ now, vaultRoot })
-  const repeatedSeeds = await buildExperimentLifecycleSeeds({ now, vaultRoot })
+  const { seeds } = await prepareExperimentLifecycleAutomations({ now, vaultRoot })
+  const { seeds: repeatedSeeds } = await prepareExperimentLifecycleAutomations({ now, vaultRoot })
 
   expect(seeds).toHaveLength(2)
   expect(repeatedSeeds.map(({ automationId, slug }) => ({ automationId, slug }))).toEqual(
@@ -266,8 +263,6 @@ it('seeds stable day-four progress and final-results moments for an eligible act
   expect(finalResults?.instructions).toContain('An inconclusive or sparse result is still a result')
   expect(finalResults?.instructions).toContain('voice memo may replace it')
 
-  // Existing managed-automations callers keep receiving the complete lifecycle set.
-  expect(await buildExperimentFinalResultsSeeds({ now, vaultRoot })).toEqual(seeds)
 })
 
 it('shares one list scan across managed outcome maintenance and seed composition', async () => {
@@ -405,7 +400,7 @@ it('omits the day-four milestone for experiments shorter than four intervention 
     vaultRoot,
   })
 
-  const seeds = await buildExperimentLifecycleSeeds({
+  const { seeds } = await prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-10T00:00:00.000Z'),
     vaultRoot,
   })
@@ -438,23 +433,22 @@ it('requires explicit persisted consent for every user-facing lifecycle seed', a
   const now = new Date('2026-04-10T00:00:00.000Z')
 
   // Starting an experiment alone is not consent to proactive messaging.
-  await expect(buildExperimentLifecycleSeeds({ now, vaultRoot })).resolves.toEqual([])
-  await expect(buildExperimentFinalResultsSeeds({ now, vaultRoot })).resolves.toEqual([])
+  await expect(prepareExperimentLifecycleAutomations({ now, vaultRoot })).resolves.toMatchObject({ seeds: [] })
 
   await updateExperiment({ ...baseUpdate, assistantSupport: {} })
-  await expect(buildExperimentLifecycleSeeds({ now, vaultRoot })).resolves.toEqual([])
+  await expect(prepareExperimentLifecycleAutomations({ now, vaultRoot })).resolves.toMatchObject({ seeds: [] })
 
   await updateExperiment({
     ...baseUpdate,
     assistantSupport: { notificationStyle: 'skip_by_default' },
   })
-  await expect(buildExperimentLifecycleSeeds({ now, vaultRoot })).resolves.toEqual([])
+  await expect(prepareExperimentLifecycleAutomations({ now, vaultRoot })).resolves.toMatchObject({ seeds: [] })
 
   await updateExperiment({
     ...baseUpdate,
     assistantSupport: { notificationStyle: 'send_scheduled_summary' },
   })
-  const optedInSeeds = await buildExperimentLifecycleSeeds({ now, vaultRoot })
+  const { seeds: optedInSeeds } = await prepareExperimentLifecycleAutomations({ now, vaultRoot })
   expect(optedInSeeds.map((seed) => seed.slug)).toEqual([
     'experiment-progress-consent-gated-run-day-4',
     'experiment-final-results-consent-gated-run',
@@ -484,10 +478,10 @@ it('persists a missing due outcome without a route after prolonged dormancy', as
 
   // This is more than seven days after the final-review notification window;
   // internal persistence has no route or outbound expiry dependency.
-  await expect(persistDueExperimentOutcomes({
+  await expect(prepareExperimentLifecycleAutomations({
     now: new Date('2026-05-20T12:00:00.000Z'),
     vaultRoot,
-  })).resolves.toEqual({ processedCount: 1 })
+  })).resolves.toMatchObject({ processedCount: 1 })
   expect(vaultServicesMocks.writeExperimentOutcome).toHaveBeenCalledWith({
     asOf: '2026-04-28',
     lookup: run.experiment.id,
@@ -509,10 +503,10 @@ it('persists a missing due outcome without a route after prolonged dormancy', as
     relativePath: run.experiment.relativePath,
     vaultRoot,
   })
-  await expect(persistDueExperimentOutcomes({
+  await expect(prepareExperimentLifecycleAutomations({
     now: new Date('2026-05-21T12:00:00.000Z'),
     vaultRoot,
-  })).resolves.toEqual({ processedCount: 0 })
+  })).resolves.toMatchObject({ processedCount: 0 })
   expect(vaultServicesMocks.writeExperimentOutcome).toHaveBeenCalledTimes(1)
 })
 
@@ -587,15 +581,15 @@ it('treats a linked stable outcome as complete for maintenance', async () => {
     vaultRoot,
   })
 
-  await expect(persistDueExperimentOutcomes({
+  await expect(prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-30T10:00:00.000Z'),
     vaultRoot,
-  })).resolves.toEqual({ processedCount: 0 })
+  })).resolves.toMatchObject({ processedCount: 0 })
 
-  await expect(persistDueExperimentOutcomes({
+  await expect(prepareExperimentLifecycleAutomations({
     now: new Date('2026-05-06T09:00:00.000Z'),
     vaultRoot,
-  })).resolves.toEqual({ processedCount: 0 })
+  })).resolves.toMatchObject({ processedCount: 0 })
   expect(vaultServicesMocks.writeExperimentOutcome).not.toHaveBeenCalled()
 })
 
@@ -625,7 +619,7 @@ it('keeps only final results desired after a run completes on schedule', async (
     vaultRoot,
   })
 
-  const seeds = await buildExperimentLifecycleSeeds({
+  const { seeds } = await prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-29T10:00:00.000Z'),
     vaultRoot,
   })
@@ -641,12 +635,12 @@ it('keeps only final results desired after a run completes on schedule', async (
     ]),
   })
 
-  expect(await buildExperimentLifecycleSeeds({
+  expect(await prepareExperimentLifecycleAutomations({
     // At the exact boundary the final review is no longer desired, allowing
     // exact-namespace reconciliation to archive an undelivered stale seed.
     now: new Date('2026-05-06T09:00:00.000Z'),
     vaultRoot,
-  })).toEqual([])
+  })).toMatchObject({ seeds: [] })
 })
 
 it('returns no seeds for a vault with no experiments', async () => {
@@ -656,10 +650,10 @@ it('returns no seeds for a vault with no experiments', async () => {
   cleanupRoots.push(parentRoot)
   await initializeVault({ vaultRoot })
 
-  expect(await buildExperimentLifecycleSeeds({
+  expect(await prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-10T00:00:00.000Z'),
     vaultRoot,
-  })).toEqual([])
+  })).toMatchObject({ seeds: [] })
 })
 
 it('propagates experiment registry read failures so hosted setup can retry', async () => {
@@ -676,7 +670,7 @@ it('propagates experiment registry read failures so hosted setup can retry', asy
   await rm(experimentsPath, { force: true, recursive: true })
   await writeFile(experimentsPath, 'not a directory\n', 'utf8')
 
-  await expect(buildExperimentLifecycleSeeds({
+  await expect(prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-10T00:00:00.000Z'),
     vaultRoot,
   })).rejects.toMatchObject({
@@ -705,7 +699,7 @@ it('fires lifecycle seeds at local morning in the vault timezone when no per-run
     vaultRoot,
   })
 
-  const seeds = await buildExperimentLifecycleSeeds({
+  const { seeds } = await prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-10T00:00:00.000Z'),
     vaultRoot,
   })
@@ -744,7 +738,7 @@ it('prefers the per-run schedule timezone over the vault timezone', async () => 
     vaultRoot,
   })
 
-  const seeds = await buildExperimentLifecycleSeeds({
+  const { seeds } = await prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-10T00:00:00.000Z'),
     vaultRoot,
   })
@@ -1063,7 +1057,7 @@ it('resolves an untagged legacy progress milestone through its deterministic aut
     },
     vaultRoot,
   })
-  const seeds = await buildExperimentLifecycleSeeds({
+  const { seeds } = await prepareExperimentLifecycleAutomations({
     now: new Date('2026-04-10T00:00:00.000Z'),
     vaultRoot,
   })
@@ -1174,10 +1168,11 @@ it('skips final-results delivery when the canonical writer preserves an active i
     title: 'Active Interim Final Results',
     vaultRoot,
   })
-  const finalResultsSeed = (await buildExperimentLifecycleSeeds({
+  const { seeds } = await prepareExperimentLifecycleAutomations({
     now: new Date('2026-06-02T12:00:00.000Z'),
     vaultRoot,
-  })).find((seed) => seed.tags?.includes('final-results'))
+  })
+  const finalResultsSeed = seeds.find((seed) => seed.tags?.includes('final-results'))
   if (!finalResultsSeed) {
     throw new Error('Expected a final-results automation seed.')
   }

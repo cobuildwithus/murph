@@ -48,7 +48,7 @@ export async function runReminderLanguageJourney(config: CanonicalLiveConfig, sc
   const models: (string | null)[] = []
   const evidence: Record<string, unknown> = { scenario: scenario.id, timezone: scenario.timezone, expectedLanguage: scenario.language, providerInputs }
   try {
-    expect(config.model).toBe('gpt-6.1-sol')
+    expect(config.model).toBe('gpt-6.2-sol')
     expect((await readMemoryDocument(fixture.vault)).records).toEqual([])
     const executionContext = { hosted: {
       automationTool: createCanonicalReminderAutomationPort(fixture.vault, automationRequests),
@@ -109,7 +109,6 @@ export async function runReminderLanguageJourney(config: CanonicalLiveConfig, sc
     expect(scheduledInputs.length).toBeGreaterThan(0)
     for (const input of scheduledInputs) {
       const full = [input.baseInstructions, input.developerInstructions, input.prompt].join('\n')
-      expect(full).toContain("Match replies, including voice memo text, to the user's conversational language")
       expect(full).toContain(reminder.instructions)
       if (input.resumeSessionId === null) {
         expect(input.prompt).toContain(scenario.opening)

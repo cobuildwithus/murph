@@ -7,19 +7,19 @@
       "effectiveDate": "2026-04-09",
       "id": "privacy-policy",
       "latest": {
-        "bytes": 95649,
+        "bytes": 99736,
         "path": "/legal/privacy.pdf",
-        "sha256": "f11317edb219030b8e4e7556df30fd651e5510b7e75b43ce74ade2f68ddc9c89"
+        "sha256": "bba4e8e25b465ea40b1ace86b9cc491598efe5f8dcd9612ba8be18894fac8a7a"
       },
-      "lastUpdated": "2026-10-26",
+      "lastUpdated": "2026-12-04",
       "source": "apps/web/legal/privacy-policy.md",
       "title": "Murph Privacy Policy",
-      "version": "2026-10-26",
+      "version": "2026-12-04",
       "versions": [
         {
-          "bytes": 95649,
-          "path": "/legal/privacy-2026-10-26.pdf",
-          "sha256": "f11317edb219030b8e4e7556df30fd651e5510b7e75b43ce74ade2f68ddc9c89"
+          "bytes": 99736,
+          "path": "/legal/privacy-2026-12-04.pdf",
+          "sha256": "bba4e8e25b465ea40b1ace86b9cc491598efe5f8dcd9612ba8be18894fac8a7a"
         }
       ]
     },
@@ -28,46 +28,46 @@
       "effectiveDate": "2026-10-26",
       "id": "terms-of-service",
       "latest": {
-        "bytes": 106145,
+        "bytes": 106562,
         "path": "/legal/terms.pdf",
-        "sha256": "f3d7be192d682192a7b7cc1a704d82b5104cee234f4b80bbaa247d65ed4b8726"
+        "sha256": "7fb47b4b574492329772681e827d47a0af1dab28f4af51289b310190c82f94f0"
       },
-      "lastUpdated": "2026-10-26",
+      "lastUpdated": "2026-11-12",
       "source": "apps/web/legal/terms-of-service.md",
       "title": "Murph Terms of Service",
-      "version": "2026-10-26",
+      "version": "2026-11-12",
       "versions": [
         {
-          "bytes": 106145,
-          "path": "/legal/terms-2026-10-26.pdf",
-          "sha256": "f3d7be192d682192a7b7cc1a704d82b5104cee234f4b80bbaa247d65ed4b8726"
+          "bytes": 106562,
+          "path": "/legal/terms-2026-11-12.pdf",
+          "sha256": "7fb47b4b574492329772681e827d47a0af1dab28f4af51289b310190c82f94f0"
         }
       ]
     },
     {
       "aliases": [
         {
-          "bytes": 40073,
+          "bytes": 42094,
           "path": "/legal/consumer-health-data-privacy.pdf",
-          "sha256": "77d9416217169e80db7d57d4ba345a06205d5e1e54f64618cf37fa7db6386d94"
+          "sha256": "6269b12f35ebd010c7ac8fb88168d6256bc2a52001e17a50ca71e995d58ffd0d"
         }
       ],
       "effectiveDate": "2026-04-29",
       "id": "consumer-health-data-notice",
       "latest": {
-        "bytes": 40073,
+        "bytes": 42094,
         "path": "/legal/consumer-health-data-notice.pdf",
-        "sha256": "77d9416217169e80db7d57d4ba345a06205d5e1e54f64618cf37fa7db6386d94"
+        "sha256": "6269b12f35ebd010c7ac8fb88168d6256bc2a52001e17a50ca71e995d58ffd0d"
       },
-      "lastUpdated": "2026-07-23",
+      "lastUpdated": "2026-12-04",
       "source": "apps/web/legal/consumer-health-data-notice.md",
       "title": "Murph Consumer Health Data Notice",
-      "version": "2026-07-23",
+      "version": "2026-12-04",
       "versions": [
         {
-          "bytes": 40073,
-          "path": "/legal/consumer-health-data-notice-2026-07-23.pdf",
-          "sha256": "77d9416217169e80db7d57d4ba345a06205d5e1e54f64618cf37fa7db6386d94"
+          "bytes": 42094,
+          "path": "/legal/consumer-health-data-notice-2026-12-04.pdf",
+          "sha256": "6269b12f35ebd010c7ac8fb88168d6256bc2a52001e17a50ca71e995d58ffd0d"
         }
       ]
     },
@@ -76,19 +76,19 @@
       "effectiveDate": "2026-04-29",
       "id": "health-ai-safety-disclosure",
       "latest": {
-        "bytes": 12517,
+        "bytes": 12953,
         "path": "/legal/health-ai-safety-disclosure.pdf",
-        "sha256": "d915d36a3926292fe200c69d3212b17f2220285886b51edbb5f0a8ce6ca61a0f"
+        "sha256": "d030addfc79aee5e7052d900952e1ecfa8dc0d8968826b71895b77123cef4808"
       },
-      "lastUpdated": "2026-07-23",
+      "lastUpdated": "2026-11-12",
       "source": "apps/web/legal/health-ai-safety-disclosure.md",
       "title": "Murph Health AI Safety Disclosure",
-      "version": "2026-07-23",
+      "version": "2026-11-12",
       "versions": [
         {
-          "bytes": 12517,
-          "path": "/legal/health-ai-safety-disclosure-2026-07-23.pdf",
-          "sha256": "d915d36a3926292fe200c69d3212b17f2220285886b51edbb5f0a8ce6ca61a0f"
+          "bytes": 12953,
+          "path": "/legal/health-ai-safety-disclosure-2026-11-12.pdf",
+          "sha256": "d030addfc79aee5e7052d900952e1ecfa8dc0d8968826b71895b77123cef4808"
         }
       ]
     },
@@ -97,19 +97,19 @@
       "effectiveDate": "2026-04-29",
       "id": "subprocessors",
       "latest": {
-        "bytes": 28963,
+        "bytes": 29833,
         "path": "/legal/subprocessors.pdf",
-        "sha256": "6be078cc8e3f9bc663752817ceeb7f118cddd4d832f4ab6025711e1f7f87de66"
+        "sha256": "df467e1aac5df80ffb6db974ab0b37116f3e69469d4e0889c3024e17ce8df9bb"
       },
-      "lastUpdated": "2026-09-02",
+      "lastUpdated": "2026-11-26",
       "source": "apps/web/legal/subprocessors.md",
       "title": "Murph Subprocessors, Model Providers, and Connected Services",
-      "version": "2026-09-02",
+      "version": "2026-11-26",
       "versions": [
         {
-          "bytes": 28963,
-          "path": "/legal/subprocessors-2026-09-02.pdf",
-          "sha256": "6be078cc8e3f9bc663752817ceeb7f118cddd4d832f4ab6025711e1f7f87de66"
+          "bytes": 29833,
+          "path": "/legal/subprocessors-2026-11-26.pdf",
+          "sha256": "df467e1aac5df80ffb6db974ab0b37116f3e69469d4e0889c3024e17ce8df9bb"
         }
       ]
     },
@@ -120,17 +120,17 @@
       "latest": {
         "bytes": 4614,
         "path": "/legal/legal-documents.pdf",
-        "sha256": "b45b9ac2c886c84f0e606d66962e09db007e4a3e6e1890c6890a714ed165900b"
+        "sha256": "bc1297d24c1cfc97d45aa2b7d09cc5c1b4480638e3a8f47d5313ec2de5ae140b"
       },
-      "lastUpdated": "2026-10-26",
+      "lastUpdated": "2026-12-04",
       "source": "apps/web/legal/legal-documents.md",
       "title": "Murph Legal Documents",
-      "version": "2026-10-26",
+      "version": "2026-12-04",
       "versions": [
         {
           "bytes": 4614,
-          "path": "/legal/legal-documents-2026-10-26.pdf",
-          "sha256": "b45b9ac2c886c84f0e606d66962e09db007e4a3e6e1890c6890a714ed165900b"
+          "path": "/legal/legal-documents-2026-12-04.pdf",
+          "sha256": "bc1297d24c1cfc97d45aa2b7d09cc5c1b4480638e3a8f47d5313ec2de5ae140b"
         }
       ]
     }

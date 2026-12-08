@@ -1,6 +1,7 @@
 import { readMaterializeVaultMediaToolRequest, materializeVaultMedia } from './dynamic-tools/materialize-vault-media.js'
-import { sleepSummaryCardRequestSchema } from '@murphai/contracts'
+import { sleepSummaryCardRequestSchema, sleepSummaryCardValueRows } from '@murphai/contracts'
 import { resolveTrustedSleepSummaryCard } from './dynamic-tools/sleep-summary-card.js'
+import { readLeaveGroupDynamicToolRequest, executeLeaveGroupTool } from './dynamic-tools/leave-group.js'
 import { readGameDynamicToolRequest, executeGameTool, type GameDynamicRequest } from './dynamic-tools/games.js'
 import { types } from 'node:util'
 import { executeGetSenderContactDynamicTool, readSenderContactDynamicToolRequest, type SenderContactDynamicToolRequest } from './dynamic-tools/sender-contact.js'
@@ -8,6 +9,7 @@ import { type ConversationPollAction } from '@murphai/hosted-execution/conversat
 import { readConversationPollDynamicToolRequest, executeConversationPollTool } from './dynamic-tools/conversation-polls.js'
 import { nutritionCardAttachmentGuidance } from '../assistant/nutrition-card-introduction.js'
 import { parseDynamicToolArguments } from './dynamic-tools/dynamic-tool-wrapper.js'
+import { readJournalSourceToolRequest } from './dynamic-tools/journal-source-read.js'
 import {
   completeDynamicToolFailureDiagnostics,
   isAlreadyActiveVaultFileSendError,
@@ -61,6 +63,7 @@ import {
   getHostedGroupWearableReportingGaps,
   HOSTED_FAMILY_PLAN_CODES,
   HOSTED_PRODUCT_FEEDBACK_KINDS,
+  HOSTED_ROLEPLAY_REVIEW_SUMMARY,
   HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH,
   HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX,
   isHostedProductSupportEscalationFeedback,
@@ -100,6 +103,7 @@ import {
   parseHostedUsageDiagnosticsResponse,
   type HostedUsageDiagnosticsRequest,
 } from '@murphai/hosted-execution/usage-diagnostics'
+import { withUsageDiagnosticsDefaults } from './dynamic-tools/usage-diagnostics.js'
 import {
   HOSTED_GROUP_MEMBER_PLAN_DISPLAY_NAME,
   HOSTED_PLAN_USAGE_DIRECT_BILLING_PLAN_CODES,
@@ -180,6 +184,7 @@ import {
   scoreGroupChallengeJson,
 } from '../assistant/group-challenge-scorecard-schema.js'
 import type { AssistantRuntimeIssueInput } from '../assistant/issue-reporting.js'
+import { RecapReferenceRefusal } from '../assistant/recap-workspace.js'
 import {
   createAssistantHostedDeviceActivityRequestKey,
   createAssistantHostedScheduledRequestKey,
@@ -194,7 +199,6 @@ import {
   ASSISTANT_AUTHORED_RESPONSE_MEDIA_MAX_ITEMS,
   dedupeAssistantResponseMediaList,
   matchesExactAssistantVaultImageResponseMedia,
-  normalizeAssistantResponseMediaList,
 } from '../assistant/response-media.js'
 import {
   buildToolCallValidationFeedback,
@@ -288,7 +292,9 @@ import {
 } from './dynamic-tools/member-memory.js'
 import {
   readClinicalRecordsConnectLinkDynamicToolRequest,
+  readClinicalRecordsDirectorySearchDynamicToolRequest,
   type ClinicalRecordsConnectLinkDynamicToolRequest,
+  type ClinicalRecordsDirectorySearchDynamicToolRequest,
 } from './dynamic-tools/clinical-records.js'
 import {
   executeConnectedAppsDynamicTool,
@@ -319,6 +325,7 @@ import {
   MURPH_GENERATE_SONG_TOOL,
   parseGenerateSongArguments,
 } from './dynamic-tools/generate-song.js'
+import { executeGenerateRecapSongFile } from './recap-song.js'
 import {
   executeAskGrokDynamicTool,
   MURPH_ASK_GROK_TOOL,
@@ -476,13 +483,13 @@ const generateImageArgumentsSchema = z
     alt: z.string().trim().min(1).max(500).nullable().default(null),
     outputFormat: z.enum(['webp', 'png', 'jpeg']).default('webp'),
     prompt: z.string().trim().min(1).max(4000),
-    quality: z.enum(['low', 'medium', 'high']).default('medium'),
+    quality: z.enum(['low', 'medium', 'high']).optional(),
     referenceImageRefs: z
       .array(z.string().trim().min(1).max(1024))
       .max(16)
       .describe(GENERATE_IMAGE_REFERENCE_IMAGE_REFS_DESCRIPTION)
       .default([]),
-    size: z.enum(['1024x1024', '1024x1536', '1536x1024']).default('1024x1024'),
+    size: z.enum(['1024x1024', '1024x1536', '1536x1024']).optional(),
     message_ref: z.string().regex(
       new RegExp(ASSISTANT_ACCEPTED_MESSAGE_REF_PATTERN, 'u'),
     ).optional(),
@@ -748,6 +755,12 @@ const groupArgumentsSchema = z.discriminatedUnion('action', [
       grantId: groupDisclosureGrantIdSchema,
     })
     .strict(),
+  z.object({
+    action: z.literal('revoke_health_sharing'),
+    membershipId: groupMembershipIdSchema,
+    projectionScopes: z.array(groupVaultShareProjectionScopeSchema)
+      .min(1).max(HOSTED_VAULT_SHARE_SELECTABLE_PROJECTION_SCOPES.length),
+  }).strict(),
   z
     .object({
       action: z.literal('read_current'),
@@ -947,10 +960,36 @@ const groupArgumentsSchema = z.discriminatedUnion('action', [
     .strict(),
 ])
 
+const GROUP_PARSER_TOOL_NAMES = new Set<string>([
+  MURPH_GROUP_TOOL_NAME,
+  'group_consult',
+  'group_data',
+  'group_read_shared',
+  'group_membership',
+  'group_usage',
+  'group_chat',
+  'group_email',
+])
+
+function isGroupParserToolName(tool: string | null): tool is GroupParserToolName {
+  return tool !== null && GROUP_PARSER_TOOL_NAMES.has(tool)
+}
+
 type GroupArguments = z.infer<typeof groupArgumentsSchema>
 
 type GroupToolFamilyName = keyof typeof MURPH_GROUP_TOOL_FAMILY_ACTIONS
-type GroupParserToolName = typeof MURPH_GROUP_TOOL_NAME | GroupToolFamilyName
+type GroupParserToolName =
+  | typeof MURPH_GROUP_TOOL_NAME
+  | GroupToolFamilyName
+  | 'group_read_shared'
+
+function readAcceptedGroupToolActions(
+  toolName: Exclude<GroupParserToolName, typeof MURPH_GROUP_TOOL_NAME>,
+): readonly GroupArguments['action'][] {
+  return toolName === 'group_read_shared'
+    ? ['read_shared']
+    : MURPH_GROUP_TOOL_FAMILY_ACTIONS[toolName]
+}
 
 const sendVaultFileArgumentsSchema = z
   .object({
@@ -989,13 +1028,13 @@ const submitProductFeedbackArgumentsSchema = z
       .min(1)
       .transform(sanitizeHostedProductFeedbackSummary)
       .pipe(z.string().min(1).max(HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH)),
-    relatedChangelogItemIds: z
-      .array(z.string().trim().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u))
-      .max(7)
-      .default([]),
   })
   .strict()
   .superRefine((value, context) => {
+    if (value.kind === 'moderation_review' && value.summary !== HOSTED_ROLEPLAY_REVIEW_SUMMARY) {
+      context.addIssue({ code: 'custom', message: 'moderation review requires the fixed summary' })
+      return
+    }
     if (value.summary === 'Support escalation' || value.summary === HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX) {
       context.addIssue({
         code: 'custom',
@@ -1004,14 +1043,8 @@ const submitProductFeedbackArgumentsSchema = z
       return
     }
     if (value.summary.startsWith(HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX)) {
-      if (
-        value.kind !== 'frustration'
-        || value.relatedChangelogItemIds.length > 0
-      ) {
-        context.addIssue({
-          code: 'custom',
-          message: 'support escalation requires kind frustration and no changelog ids',
-        })
+      if (value.kind !== 'frustration') {
+        context.addIssue({ code: 'custom', message: 'support escalation requires kind frustration' })
       }
     }
   })
@@ -1020,6 +1053,10 @@ const familyPlanArgumentsSchema = z
   .discriminatedUnion('action', [
     z.object({
       action: z.literal('read_status'),
+    }).strict(),
+    z.object({
+      action: z.literal('revoke_invite'),
+      inviteId: z.string().trim().min(1).max(191),
     }).strict(),
     z.object({
       action: z.literal('start_checkout'),
@@ -1228,7 +1265,7 @@ export type MurphDynamicToolResponseMediaPatch = {
 export type MurphDynamicToolFinalActionPatch =
   | {
       kind: 'none'
-      owner?: 'current-sender-ask' | 'group-email' | 'vault-file'
+      owner?: 'leave-group' | 'current-sender-ask' | 'group-email' | 'vault-file'
     }
   | {
       kind: 'reply-required'
@@ -1286,6 +1323,7 @@ export interface MurphDynamicToolExecutionResult {
   responseCardTextFallbackPatch?: {
     card: CompactTableWorkoutResponseCardV1
   }
+  groupRoomModelDigestPatch?: { digest: string | null }
   rpcResult: MurphDynamicToolRpcResult
   // Specific runtime issues a tool wants recorded off-path via the assistant
   // runtime's existing issue owner (e.g. a generated-media delivery failure).
@@ -1310,6 +1348,8 @@ export interface MurphGroupSharedReadTurnState {
     string,
     CurrentSenderTurnDecisionClaim
   >
+  /** Game rule blocks read_game already returned in this provider turn. */
+  gameRulesSent?: Set<string>
   invalid: boolean
   readProjectionScopeKeyBatches: string[][]
   roster: Array<{
@@ -1453,6 +1493,12 @@ type MurphGroupToolRequest =
     }
 
 export type MurphDynamicToolRequest =
+  | { kind: 'journal-source-read'; locator: string }
+  | {
+      kind: 'invalid-tool-arguments'
+      errorCode: string
+      validationDigest: SafeToolCallValidationDigest
+    }
   | ConnectedAppsDynamicToolRequest
   | AutomationDynamicToolRequest
   | DeviceDynamicToolRequest
@@ -1486,7 +1532,7 @@ export type MurphDynamicToolRequest =
     }
   | {
       kind: 'generate-song'
-      args: GenerateSongToolArgs
+      args: GenerateSongToolArgs | import('./dynamic-tools/generate-song.js').GenerateRecapSongToolArgs
     }
   | {
       kind: 'conversation-attachments'
@@ -1528,6 +1574,7 @@ export type MurphDynamicToolRequest =
   | PhoneCallDynamicToolRequest
   | PhysicalNoteDynamicToolRequest
   | ClinicalRecordsConnectLinkDynamicToolRequest
+  | ClinicalRecordsDirectorySearchDynamicToolRequest
   | NonNullable<ReturnType<typeof readMaterializeVaultMediaToolRequest>>
   | {
       kind: 'send-vault-file'
@@ -1536,39 +1583,7 @@ export type MurphDynamicToolRequest =
       toolCallId?: string
     }
   | {
-      kind: 'invalid-send-vault-file-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
       kind: 'invalid-computer-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-generate-image-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-generate-voice-memo-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-generate-song-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-conversation-attachments-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-analyze-video-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-calendar-link-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-ask-grok-arguments'
       validationDigest: SafeToolCallValidationDigest
     }
   | {
@@ -1576,20 +1591,8 @@ export type MurphDynamicToolRequest =
       validationDigest: SafeToolCallValidationDigest
     }
   | {
-      kind: 'invalid-response-card-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
       card: CompactTableWorkoutResponseCardV1
       kind: 'response-card-envelope-too-large'
-    }
-  | {
-      kind: 'invalid-response-media-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-progress-arguments'
-      validationDigest: SafeToolCallValidationDigest
     }
   | {
       kind: 'invalid-reaction-arguments'
@@ -1600,48 +1603,12 @@ export type MurphDynamicToolRequest =
       validationDigest: SafeToolCallValidationDigest
     }
   | {
-      kind: 'invalid-product-feedback-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-family-plan-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-personalization-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-usage-diagnostics-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-plan-usage-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
       kind: 'invalid-poll-arguments'
       validationDigest: SafeToolCallValidationDigest
     }
   | { kind: 'poll'; request: ConversationPollAction }
+  | { kind: 'leave-group'; request: Parameters<typeof executeLeaveGroupTool>[0]['request'] }
   | { kind: 'game'; request: GameDynamicRequest }
-  | { kind: 'invalid-game-arguments'; validationDigest: SafeToolCallValidationDigest }
-  | {
-      kind: 'invalid-imessage-contact-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-subscription-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-assistant-configuration-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
-  | {
-      kind: 'invalid-group-arguments'
-      validationDigest: SafeToolCallValidationDigest
-    }
   | {
       kind: 'family-plan'
       request: HostedRuntimeFamilyPlanToolRequest
@@ -1761,7 +1728,8 @@ function readSleepCardDynamicToolRequest(request: { tool: string | null; argumen
   const parsed = sleepSummaryCardRequestSchema.safeParse(request.arguments)
   if (!parsed.success) {
     return {
-      kind: 'invalid-response-card-arguments',
+      kind: 'invalid-tool-arguments',
+      errorCode: 'invalid_response_card_arguments',
       validationDigest: buildDynamicToolValidationDigest({
         error: parsed.error,
         rawInput: request.arguments,
@@ -1773,6 +1741,25 @@ function readSleepCardDynamicToolRequest(request: { tool: string | null; argumen
     }
   }
   return { kind: 'attach-sleep-card', date: parsed.data.date }
+}
+
+function parseGroupDynamicToolRequest(
+  request: ParsedDynamicToolCallRequest,
+  toolName: GroupParserToolName,
+): MurphDynamicToolRequest {
+  const parsed = parseGroupArguments(request.arguments, toolName)
+  if (!parsed.ok) {
+    return {
+      kind: 'invalid-tool-arguments',
+      errorCode: 'invalid_group_arguments',
+      validationDigest: parsed.validationDigest,
+    }
+  }
+  return {
+    kind: 'group',
+    request: parsed.request,
+    ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}),
+  }
 }
 
 export function readMurphDynamicToolRequest(
@@ -1795,6 +1782,10 @@ export function readMurphDynamicToolRequest(
     }
   }
 
+  if (isGroupParserToolName(request.tool)) {
+    return parseGroupDynamicToolRequest(request, request.tool)
+  }
+
   const automationRequest = readAutomationDynamicToolRequest({
     arguments: request.arguments,
     relativeDateReferenceWindow:
@@ -1806,8 +1797,10 @@ export function readMurphDynamicToolRequest(
   }
 
   for (const readRequest of [
+    readJournalSourceToolRequest,
     readMaterializeVaultMediaToolRequest,
     readConversationPollDynamicToolRequest,
+    readLeaveGroupDynamicToolRequest,
     readGameDynamicToolRequest,
     readDeviceDynamicToolRequest,
     readLabsDynamicToolRequest,
@@ -1821,6 +1814,7 @@ export function readMurphDynamicToolRequest(
     readPhoneCallDynamicToolRequest,
     readPhysicalNoteDynamicToolRequest,
     readClinicalRecordsConnectLinkDynamicToolRequest,
+    readClinicalRecordsDirectorySearchDynamicToolRequest,
   ]) {
     const parsed = readRequest(request)
     if (parsed) {
@@ -1833,7 +1827,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseSendProgressUpdateArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-progress-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_progress_update_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1856,13 +1851,13 @@ export function readMurphDynamicToolRequest(
           }
         }
         return {
-          kind: 'invalid-response-card-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_response_card_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
 
-      return {
-        ...(parsed.groupChallenge
+      return (parsed.groupChallenge
           ? {
               input: parsed.input,
               kind: 'attach-group-challenge-response-card' as const,
@@ -1870,14 +1865,14 @@ export function readMurphDynamicToolRequest(
           : {
               card: parsed.card,
               kind: 'attach-response-card' as const,
-            }),
-      }
+            })
     }
     case MURPH_ATTACH_EXERCISE_ROUTINE_CARD_TOOL.name: {
       const parsed = parseAttachExerciseRoutineCardArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-response-card-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_response_card_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1891,7 +1886,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseAttachTelegramRichContentArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-response-card-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_response_card_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1905,7 +1901,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseAttachResponseMediaArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-response-media-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_response_media_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1919,7 +1916,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseGenerateImageArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-generate-image-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_generate_image_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1935,7 +1933,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseGenerateVoiceMemoArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-generate-voice-memo-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_generate_voice_memo_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1949,7 +1948,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseGenerateSongArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-generate-song-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_generate_song_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1967,7 +1967,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseCreateCalendarLinkArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-calendar-link-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_calendar_link_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1980,7 +1981,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseAskGrokArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-ask-grok-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_ask_grok_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -1994,7 +1996,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseSendVaultFileArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-send-vault-file-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_send_vault_file_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -2011,7 +2014,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseSubmitProductFeedbackArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-product-feedback-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_product_feedback_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -2024,7 +2028,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseFamilyPlanArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-family-plan-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_family_plan_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -2040,7 +2045,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseIMessageContactArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-imessage-contact-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_imessage_contact_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -2052,7 +2058,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parseSubscriptionArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-subscription-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_subscription_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -2065,7 +2072,8 @@ export function readMurphDynamicToolRequest(
       const parsed = parsePersonalizationArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-personalization-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_personalization_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
@@ -2080,33 +2088,14 @@ export function readMurphDynamicToolRequest(
       const parsed = parseAssistantConfigurationArguments(request.arguments)
       if (!parsed.ok) {
         return {
-          kind: 'invalid-assistant-configuration-arguments',
+          kind: 'invalid-tool-arguments',
+          errorCode: 'invalid_assistant_configuration_arguments',
           validationDigest: parsed.validationDigest,
         }
       }
       return {
         kind: 'assistant-configuration',
         request: parsed.request,
-      }
-    }
-    case MURPH_GROUP_TOOL_NAME:
-    case 'group_consult':
-    case 'group_data':
-    case 'group_membership':
-    case 'group_usage':
-    case 'group_chat':
-    case 'group_email': {
-      const parsed = parseGroupArguments(request.arguments, request.tool)
-      if (!parsed.ok) {
-        return {
-          kind: 'invalid-group-arguments',
-          validationDigest: parsed.validationDigest,
-        }
-      }
-      return {
-        kind: 'group',
-        request: parsed.request,
-        ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}),
       }
     }
     case MURPH_FINISH_WITHOUT_REPLY_TOOL.name: {
@@ -2299,6 +2288,7 @@ type ExecuteMurphDynamicToolRequestInput = {
   authorizeAcceptedMessageTarget?: AssistantAcceptedMessageTargetAuthorizer | null
   assistantStyleSettingsOverlay?: AssistantStyleTurnSettingsOverlay | null
   groupRoomModelMaintenanceAuthorized?: boolean | null
+  groupRoomModelInjectedDigest?: string | null
   memberMemoryMaintenanceAuthorized?: boolean | null
   abortSignal?: AbortSignal | null
   codexHome?: string | null
@@ -2338,12 +2328,13 @@ function executeInvalidAutomationArgumentsDynamicTool(
     { kind: 'invalid-automation-arguments' }
   >,
 ): MurphDynamicToolExecutionResult {
+  const localAtField = request.localAtField ?? 'schedule.localAt'
   switch (request.safeFailureCode) {
     case 'local_at_gap':
       return toolTextResult(
         false,
         request.resolvedLocalDate && request.localAtTargetKey
-          ? `that local reminder time does not exist because of a daylight-saving change; the trusted host resolved the requested calendar date as ${request.resolvedLocalDate}; tell the user that exact date and ask for another local time; retry with schedule.localAt.date=${request.resolvedLocalDate} instead of relativeDay and localAtRecoveryKey=${request.localAtTargetKey}, or if the participant withdraws or replaces this request call action=dismiss_local_at_recovery with localAtRecoveryKey=${request.localAtTargetKey} and resolvedLocalDate=${request.resolvedLocalDate}`
+          ? `that local reminder time does not exist because of a daylight-saving change; the trusted host resolved the requested calendar date as ${request.resolvedLocalDate}; tell the user that exact date and ask for another local time; retry with ${localAtField}.date=${request.resolvedLocalDate} instead of relativeDay and localAtRecoveryKey=${request.localAtTargetKey}, or if the participant withdraws or replaces this request call action=dismiss_local_at_recovery with localAtRecoveryKey=${request.localAtTargetKey} and resolvedLocalDate=${request.resolvedLocalDate}`
           : 'that local reminder time does not exist because of a daylight-saving change; ask for another local time',
         'invalid_input',
       )
@@ -2351,8 +2342,8 @@ function executeInvalidAutomationArgumentsDynamicTool(
       return toolTextResult(
         false,
         request.resolvedLocalDate && request.localAtTargetKey
-          ? `that local reminder time occurs twice because of a daylight-saving change; the trusted host resolved the requested calendar date as ${request.resolvedLocalDate}; tell the user that exact date and ask whether the earlier or later occurrence is intended; retry with schedule.localAt.date=${request.resolvedLocalDate}, schedule.localAt.fold, and localAtRecoveryKey=${request.localAtTargetKey} instead of relativeDay, or if the participant withdraws or replaces this request call action=dismiss_local_at_recovery with localAtRecoveryKey=${request.localAtTargetKey} and resolvedLocalDate=${request.resolvedLocalDate}`
-          : 'that local reminder time occurs twice because of a daylight-saving change; ask whether the earlier or later occurrence is intended, then retry with schedule.localAt.fold',
+          ? `that local reminder time occurs twice because of a daylight-saving change; the trusted host resolved the requested calendar date as ${request.resolvedLocalDate}; tell the user that exact date and ask whether the earlier or later occurrence is intended; retry with ${localAtField}.date=${request.resolvedLocalDate}, ${localAtField}.fold, and localAtRecoveryKey=${request.localAtTargetKey} instead of relativeDay, or if the participant withdraws or replaces this request call action=dismiss_local_at_recovery with localAtRecoveryKey=${request.localAtTargetKey} and resolvedLocalDate=${request.resolvedLocalDate}`
+          : `that local reminder time occurs twice because of a daylight-saving change; ask whether the earlier or later occurrence is intended, then retry with ${localAtField}.fold`,
         'invalid_input',
       )
     case 'local_at_invalid_timezone':
@@ -2838,7 +2829,7 @@ async function executeSendPhysicalNoteDynamicTool(
             complimentary: result.complimentary,
             costUsdMicros: result.costUsdMicros,
             note:
-              'Lob accepted the exact generated artwork for printing. Do not attach the image unless it adds conversational value. Say it is headed to print, not delivered.',
+              'The printer accepted the exact generated artwork. The note is headed to print, and delivery is not confirmed. Attach the image only when it adds to the conversation.',
             physicalNoteId: result.physicalNoteId,
             status: result.status,
           }),
@@ -2859,7 +2850,7 @@ async function executeSendPhysicalNoteDynamicTool(
           JSON.stringify({
             costUsdMicros: result.costUsdMicros,
             note:
-              'The complimentary note was already used and this conversation does not currently have enough Murph time for the configured print-and-mail cost.',
+              'This conversation does not currently have enough Murph time available for the configured print-and-mail cost.',
             status: result.status,
           }),
           'limit_reached',
@@ -2898,14 +2889,9 @@ async function executeSendPhysicalNoteDynamicTool(
         )
     }
   } catch (error) {
-    return toolTextResult(
-      false,
-      JSON.stringify({
-        note:
-          'Murph could not confirm whether this physical note was accepted. Do not regenerate or retry it automatically, and do not claim that it was mailed.',
-        status: 'pending',
-      }),
-      'handler_exception', error,
+    return buildPhysicalNoteSendExceptionResult(
+      error,
+      readHostedToolConversationScope(hostedToolContext),
     )
   }
 }
@@ -2954,7 +2940,7 @@ async function executeCreatePhoneCallDynamicTool(
   if (!phoneCallAuthority) {
     return toolTextResult(
       false,
-      'phone calling requires user-sourced input or direct scheduled automation authority for this turn',
+      'no phone call was placed. A call needs a request in the current message or a scheduled occurrence whose saved instructions ask for it.',
       'authority_rejected',
     )
   }
@@ -3036,35 +3022,11 @@ async function executeCreatePhoneCallDynamicTool(
       phoneCallStartFailureReason(result.status),
     )
   } catch (error) {
-    if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
-      return toolTextResult(
-        false,
-        'the group phone call could not be started for the selected participant',
-        'authority_rejected',
-      )
-    }
-    if (scheduledScope) {
-      if (isHostedAssistantNotificationRouteRequiredError(error)) {
-        return toolTextResult(
-          false,
-          'no phone call was started for this scheduled occurrence because its direct result route was unavailable. Restore that messaging route and ask the requester to reschedule the call; do not retry automatically.',
-          'unavailable',
-        )
-      }
-      if (isHostedPhoneCallReconciliationWorkflowStartRetryRequiredError(error)) {
-        return toolTextResult(
-          false,
-          'no phone call was started for this scheduled occurrence because start reconciliation was temporarily unavailable. Do not retry automatically; ask the requester to reschedule the call.',
-          'unavailable',
-        )
-      }
-      return toolTextResult(
-        false,
-        'phone call start could not be confirmed for this scheduled occurrence. Do not retry automatically or claim that a call did or did not occur; a later result may arrive, but it is not guaranteed.',
-        'handler_exception', error,
-      )
-    }
-    return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
+    return buildCreatePhoneCallExceptionResult(
+      error,
+      scheduledScope,
+      readHostedToolConversationScope(hostedToolContext),
+    )
   }
 }
 
@@ -3082,11 +3044,9 @@ async function executeGetPhoneCallStatusDynamicTool(
   }
 
   try {
-    const result = await status({
-      ...(request.phoneCallId
+    const result = await status((request.phoneCallId
         ? { phoneCallId: request.phoneCallId }
-        : {}),
-    }, {
+        : {}), {
       signal: input.abortSignal ?? null,
     })
     return toolTextResult(
@@ -3185,18 +3145,9 @@ function resolveClinicalRecordsConnectLinkAuthority(
 
 async function executeClinicalRecordsConnectLinkDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
-  request: Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' }>,
+  hostedToolContext: AssistantHostedToolContext,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
 ): Promise<MurphDynamicToolExecutionResult> {
-  const hostedToolContext = input.hostedToolContext ?? null
-  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
-  if (!hostedToolContext || !connectLinkTool) {
-    return toolTextResult(
-      false,
-      'Clinical Records connection links are unavailable without hosted transport',
-      'unavailable',
-    )
-  }
-
   const authority = resolveClinicalRecordsConnectLinkAuthority(hostedToolContext)
   if (authority === null) {
     return toolTextResult(
@@ -3220,10 +3171,25 @@ async function executeClinicalRecordsConnectLinkDynamicTool(
   }
 }
 
+async function executeClinicalRecordsDirectorySearchDynamicTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: Extract<MurphDynamicToolRequest, { kind: 'search-clinical-records-directory' }>,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
+): Promise<MurphDynamicToolExecutionResult> {
+  try {
+    const { matches } = await connectLinkTool.searchDirectory({ query: request.query }, { signal: input.abortSignal ?? null })
+    return toolTextResult(true, safeToolPayloadText({ matches }))
+  } catch (error) {
+    return toolTextResult(false, 'the medical records directory search failed', 'handler_exception', error)
+  }
+}
+
 async function executeGenerateImageDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
   request: Extract<MurphDynamicToolRequest, { kind: 'generate-image' }>,
 ): Promise<MurphDynamicToolExecutionResult> {
+  const fileResult = await maybeExecuteRecapImage(input, request)
+  if (fileResult) return fileResult
   if (input.currentResponseCard !== null && input.currentResponseCard !== undefined) {
     return toolTextResult(false, 'image generation cannot be combined with a response card', 'conflict')
   }
@@ -3427,7 +3393,17 @@ async function executeSleepCardDynamicTool(
   if (card === null) {
     return toolTextResult(false, 'no_sleep_for_date: No eligible completed sleep night is available for that date. Answer truthfully in text.', 'not_found')
   }
-  return await executeResponseCardAttachmentDynamicTool(input, { kind: 'attach-response-card', card })
+  const attachment = await executeResponseCardAttachmentDynamicTool(input, { kind: 'attach-response-card', card })
+  if (!attachment.rpcResult.success) return attachment
+  const values = sleepSummaryCardValueRows(card).map(([label, value]) => `${label}: ${value}`).join('\n')
+  return {
+    ...attachment,
+    ...toolTextResult(true, [
+      'Sleep card attached. Verified values for this night:',
+      values,
+      'Only add a note if requested. The stage bar shows deep, REM and light individually. When requested, include the combined deep + REM duration in the note. Look up a requested missing metric for this same night before leaving it out.',
+    ].join('\n')),
+  }
 }
 
 async function executeGroupChallengeCardDynamicTool(
@@ -3712,32 +3688,42 @@ function isUnavailableComputerTool(request: MurphDynamicToolRequest, context: As
   return isExecutableComputerDynamicToolRequest(request) && !canExecuteComputerDynamicTools(context)
 }
 
-function isInvalidOrdinaryToolRequest(request: MurphDynamicToolRequest): request is Exclude<
-  Extract<MurphDynamicToolRequest, { validationDigest: SafeToolCallValidationDigest }>,
-  { kind: 'invalid-automation-arguments' }
-> {
-  return 'validationDigest' in request && request.kind !== 'invalid-automation-arguments'
-}
-
 function currentAcceptedInputIds(
   context: AssistantHostedToolContext | null | undefined,
 ): readonly string[] | undefined {
   return context?.currentUserActionScope?.()?.acceptedInputIds
 }
 
+type CurrentConversationToolRequest = Extract<MurphDynamicToolRequest, { kind: 'leave-group' | 'game' | 'poll' | 'plan-usage' | 'usage-diagnostics' | 'imessage-contact' }>
+function isCurrentConversationToolRequest(request: MurphDynamicToolRequest): request is CurrentConversationToolRequest {
+  return ['leave-group', 'game', 'poll', 'plan-usage', 'usage-diagnostics', 'imessage-contact'].includes(request.kind)
+}
+
+type ClinicalRecordsToolRequest = Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' | 'search-clinical-records-directory' }>
+function isClinicalRecordsToolRequest(request: MurphDynamicToolRequest): request is ClinicalRecordsToolRequest {
+  return ['create-clinical-records-connect-link', 'search-clinical-records-directory'].includes(request.kind)
+}
+
+async function executeClinicalRecordsTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: ClinicalRecordsToolRequest,
+): Promise<MurphDynamicToolExecutionResult> {
+  const hostedToolContext = input.hostedToolContext ?? null
+  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
+  if (!hostedToolContext || !connectLinkTool) {
+    return toolTextResult(false, 'Clinical Records connection links are unavailable without hosted transport', 'unavailable')
+  }
+  return request.kind === 'search-clinical-records-directory'
+    ? executeClinicalRecordsDirectorySearchDynamicTool(input, request, connectLinkTool)
+    : executeClinicalRecordsConnectLinkDynamicTool(input, hostedToolContext, connectLinkTool)
+}
+
 async function dispatchMurphDynamicToolRequest(
   input: ExecuteMurphDynamicToolRequestInput,
 ): Promise<MurphDynamicToolExecutionResult> {
   const hostedContext = input.hostedToolContext ?? null
-  const hostedImageCompletionEffectScope =
-    input.hostedToolContext?.currentHostedImageCompletionEffectScope?.() ?? null
-  if (
-    hostedImageCompletionEffectScope !== null &&
-    !isHostedImageCompletionToolRequestAllowed({
-      request: input.request,
-      scope: hostedImageCompletionEffectScope,
-    })
-  ) {
+  const { hostedImageCompletionEffectScope, rejected } = hostedImageCompletionToolAuthority(input)
+  if (rejected) {
     return toolTextResult(
       false,
       'this hosted image completion carries no authority for that tool action',
@@ -3751,15 +3737,18 @@ async function dispatchMurphDynamicToolRequest(
       'unavailable',
     )
   }
-  if (isInvalidOrdinaryToolRequest(input.request)) {
+  if ('validationDigest' in input.request
+    && input.request.kind !== 'invalid-automation-arguments') {
     return invalidDynamicToolArgumentsResult(
-      input.request.kind === 'invalid-progress-arguments'
-        ? 'invalid_progress_update_arguments'
+      input.request.kind === 'invalid-tool-arguments'
+        ? input.request.errorCode
         : input.request.kind.replaceAll('-', '_'),
       input.request.validationDigest,
     )
   }
 
+  if (isCurrentConversationToolRequest(input.request)) return executeCurrentConversationTool(input, input.request)
+  if (isClinicalRecordsToolRequest(input.request)) return executeClinicalRecordsTool(input, input.request)
   switch (input.request.kind) {
     case 'invalid-automation-arguments':
       return executeInvalidAutomationArgumentsDynamicTool(input.request)
@@ -3808,6 +3797,7 @@ async function dispatchMurphDynamicToolRequest(
     }
     case 'group-room-model':
       return await executeGroupRoomModelDynamicTool({
+        injectedDigest: input.groupRoomModelInjectedDigest,
         managedMaintenanceAuthorized:
           input.groupRoomModelMaintenanceAuthorized === true,
         request: input.request,
@@ -3882,8 +3872,6 @@ async function dispatchMurphDynamicToolRequest(
       return await executeGetPhoneCallStatusDynamicTool(input, input.request)
     case 'stop-phone-call':
       return await executeStopPhoneCallDynamicTool(input, input.request)
-    case 'create-clinical-records-connect-link':
-      return await executeClinicalRecordsConnectLinkDynamicTool(input, input.request)
     case 'submit-product-feedback':
       return await executeSubmitProductFeedbackTool({
         feedback: input.request.feedback,
@@ -3895,12 +3883,6 @@ async function dispatchMurphDynamicToolRequest(
         hostedToolContext: hostedContext,
         request: input.request.request,
       })
-    case 'usage-diagnostics':
-    case 'plan-usage':
-    case 'poll':
-    case 'game':
-    case 'imessage-contact':
-      return await executeCurrentConversationTool(input, input.request)
     case 'subscription':
       return await executeSubscriptionTool({
         hostedToolContext: hostedContext,
@@ -3992,18 +3974,8 @@ async function dispatchMurphDynamicToolRequest(
         voiceMemoRuntime: input.voiceMemoRuntime ?? null,
       })
     }
-    case 'generate-song': {
-      if (input.currentResponseCard !== null && input.currentResponseCard !== undefined) {
-        return toolTextResult(false, 'song generation cannot be combined with a response card', 'conflict')
-      }
-      return await executeGenerateSongDynamicTool({
-        abortSignal: input.abortSignal ?? null,
-        args: input.request.args,
-        currentResponseMedia: input.currentResponseMedia ?? [],
-        recordPhaseTiming: input.voiceMemoPhaseTimingRecorder ?? null,
-        voiceMemoRuntime: input.voiceMemoRuntime ?? null,
-      })
-    }
+    case 'generate-song': return executeSongToolRequest({ ...input, request: input.request })
+
     case 'conversation-attachments': {
       return executeConversationAttachmentsTool({
         args: input.request.args,
@@ -4022,9 +3994,11 @@ async function dispatchMurphDynamicToolRequest(
         abortSignal: input.abortSignal ?? null,
         args: input.request.args,
         askGrokRuntime: input.askGrokRuntime ?? null,
-        askGrokTurnState: input.askGrokTurnState ?? null,
+        askGrokTurnState: input.askGrokTurnState,
       })
     }
+    case 'journal-source-read':
+      return await executeJournalSourceRead(input, input.request)
     case 'connected-apps-manage':
     case 'connected-apps-search':
     case 'connected-apps-execute': {
@@ -4258,11 +4232,15 @@ async function executeSubmitProductFeedbackTool(input: {
   if (!input.productFeedbackRecorder?.recordProductFeedback) {
     return toolTextResult(false, 'product feedback recording is not available for this turn', 'unavailable')
   }
+  if (input.feedback.kind === 'moderation_review'
+    && input.hostedToolContext?.currentUserActionScope?.()?.conversationScope !== 'direct') {
+    return toolTextResult(false, 'moderation review requires a verified private direct conversation', 'authority_rejected')
+  }
   if (input.feedback.summary.startsWith(HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX)) {
     if (!isHostedProductSupportEscalationFeedback(input.feedback)) {
       return toolTextResult(
         false,
-        `support escalation rejected: a summary beginning "${HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX}" is reserved and requires kind "frustration", empty relatedChangelogItemIds, and a non-empty de-identified explanation after the prefix`,
+        `support escalation rejected: a summary beginning "${HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX}" is reserved and requires kind "frustration" and a non-empty de-identified explanation after the prefix`,
         'invalid_input',
       )
     }
@@ -4300,11 +4278,20 @@ async function executeFamilyPlanTool(input: {
   if (!familyPlanTool) {
     return toolTextResult(false, 'family plan tools are unavailable for this turn', 'unavailable')
   }
+  if (input.request.action === 'revoke_invite') {
+    const scope = input.hostedToolContext?.currentUserActionScope?.()
+    if (scope?.conversationScope !== 'direct' || !scope.acceptedInputIds.length) {
+      return toolTextResult(false, 'Family invites can only be canceled on request in a private conversation.', 'authority_rejected')
+    }
+  }
 
   try {
     const result = await familyPlanTool.request(input.request)
     return toolTextResult(true, safeToolPayloadText(result))
   } catch (error) {
+    if (input.request.action === 'revoke_invite') {
+      return toolTextResult(false, 'The invite cancellation could not be confirmed. Read Family status before reporting a change.', 'handler_exception', error)
+    }
     if (input.request.action === 'read_status') {
       return toolTextResult(
         false,
@@ -4336,7 +4323,9 @@ async function executeUsageDiagnosticsTool(
     return toolTextResult(false, 'usage diagnostics require a private conversation', 'authority_rejected')
   }
   try {
-    const result = parseHostedUsageDiagnosticsResponse(await context.usageDiagnostics.read(request))
+    const result = parseHostedUsageDiagnosticsResponse(
+      await context.usageDiagnostics.read(withUsageDiagnosticsDefaults(request)),
+    )
     return toolTextResult(true, safeToolPayloadText(result))
   } catch (error) {
     return toolTextResult(false, 'usage diagnostics could not be read', 'handler_exception', error)
@@ -4411,6 +4400,10 @@ function projectHostedPlanUsageForAssistant(input: HostedPlanUsageStatus) {
     recommendedAction,
     scheduledPlan,
     subscriptionActionQuote,
+    // The quote and recommended action carry the target plan, and the usage
+    // skill reads remainingPercent; usedPercent is always 100 minus it.
+    recommendedPlanCode: undefined,
+    usedPercent: undefined,
   }
 }
 
@@ -4420,12 +4413,13 @@ function projectHostedGroupPlanLabel(label: string): string {
 
 async function executeCurrentConversationTool(
   input: ExecuteMurphDynamicToolRequestInput,
-  request: Extract<MurphDynamicToolRequest, { kind: 'game' | 'poll' | 'plan-usage' | 'usage-diagnostics' | 'imessage-contact' }>,
+  request: CurrentConversationToolRequest,
 ): Promise<MurphDynamicToolExecutionResult> {
   const hostedToolContext = input.hostedToolContext ?? null
   switch (request.kind) {
     case 'usage-diagnostics': return executeUsageDiagnosticsTool(hostedToolContext, request.request)
-    case 'game': return executeGameTool({ request: request.request, context: hostedToolContext })
+    case 'leave-group': return executeLeaveGroupTool({ request: request.request, context: hostedToolContext })
+    case 'game': return executeGameTool({ request: request.request, context: hostedToolContext, turnState: input.groupSharedReadTurnState ?? null, signal: input.abortSignal ?? undefined })
     case 'poll': return executeConversationPollTool({ request: request.request, context: hostedToolContext })
     case 'plan-usage': return executePlanUsageTool({ request: request.request, hostedToolContext })
     case 'imessage-contact': return executeIMessageContactTool({ hostedToolContext })
@@ -4452,7 +4446,7 @@ async function executeIMessageContactTool(input: {
     if (result.status === 'identity_required') {
       return toolTextResult(
         true,
-        'No Murph iMessage number was assigned because this account does not have a verified phone number that can identify the same member in iMessage. Tell the member to connect and verify their iMessage phone number at https://withmurph.ai/settings, then ask again here. They can continue using Telegram. Never guess or invent a number.',
+        'No Murph iMessage number was assigned because this account does not have a verified phone number that can identify the same member in iMessage. Tell the member to connect and verify their iMessage phone number at https://www.withmurph.ai/settings, then ask again here. They can continue using Telegram. Never guess or invent a number.',
       )
     }
     if (result.status === 'unavailable') {
@@ -4710,14 +4704,17 @@ function groupSharedUnavailableToolResult(
 }
 
 /**
- * One read returns every member crossed with every requested scope. At the model
+ * One read returns every member crossed with every requested scope, and the
+ * result stays in the turn's context for every later model call. At the model
  * boundary, every projection is keyed by its exact scope and its grant/data pair
- * is collapsed to one four-state status. Non-workout record arrays remain
- * byte-identical. `workouts.v0` additionally compacts repeated day identity,
- * time semantics, completion watermark, and activity kinds because its
- * per-workout lists are the one record payload dense enough to need that extra
- * reduction. Encrypted stored records and the complete Web response retain
- * their validated shapes.
+ * is collapsed to one four-state status. Each record is its data fields plus its
+ * source label: the envelope's recordKey and occurredAt only restate the date
+ * and source, metricKey is fixed by the scope, and a unit shared by every record
+ * is stated once on the projection. `workouts.v0` additionally compacts
+ * repeated day identity, time semantics, completion watermark, and activity
+ * kinds because its per-workout lists are the densest record payload.
+ * Encrypted stored records and the complete Web response retain their
+ * validated shapes.
  * The model reads the four collapsed states from one field instead of decoding
  * the grant/data pair.
  */
@@ -4728,6 +4725,91 @@ function groupSharedProjectionStatus(
     return 'not_granted'
   }
   return projection.dataStatus
+}
+
+interface GroupSharedModelSource {
+  label: string
+  source: string
+}
+
+function isGroupSharedModelSource(
+  value: unknown,
+): value is GroupSharedModelSource {
+  return typeof value === 'object'
+    && value !== null
+    && 'label' in value
+    && typeof value.label === 'string'
+    && 'source' in value
+    && typeof value.source === 'string'
+}
+
+/**
+ * A source is named by its public label. The provider key is added only when
+ * two keys in the same projection share a label (Apple Health has two), so
+ * their values can still be told apart. No record data field is named
+ * `source` or `sourceKey`, so these never shadow one.
+ */
+function groupSharedModelSourceNamer(
+  sources: readonly (GroupSharedModelSource | undefined)[],
+): (source: GroupSharedModelSource | undefined) => {
+  source?: string
+  sourceKey?: string
+} {
+  const keysByLabel = new Map<string, Set<string>>()
+  for (const source of sources) {
+    if (source) {
+      keysByLabel.set(
+        source.label,
+        (keysByLabel.get(source.label) ?? new Set()).add(source.source),
+      )
+    }
+  }
+  return (source) => source === undefined
+    ? {}
+    : {
+        source: source.label,
+        ...((keysByLabel.get(source.label)?.size ?? 0) > 1
+          ? { sourceKey: source.source }
+          : {}),
+      }
+}
+
+interface GroupSharedModelWorkout {
+  fields: Record<string, unknown>
+  source?: GroupSharedModelSource
+}
+
+/**
+ * Activity kinds repeat on every workout and can be up to 80 characters, which
+ * made them the largest remaining budget dimension. A member's week uses only a
+ * handful of distinct kinds, so they are listed once and referenced by index.
+ */
+function parseGroupSharedModelWorkout(
+  workout: unknown,
+  kinds: string[],
+): GroupSharedModelWorkout | null {
+  const workoutEntries = Object.entries(workout as Record<string, unknown>)
+  const kind = workoutEntries.find(([key]) => key === 'kind')?.[1]
+  const source = workoutEntries.find(([key]) => key === 'source')?.[1]
+  if (
+    typeof kind !== 'string'
+    || (source !== undefined && !isGroupSharedModelSource(source))
+  ) {
+    return null
+  }
+  let kindIndex = kinds.indexOf(kind)
+  if (kindIndex === -1) {
+    kindIndex = kinds.push(kind) - 1
+  }
+  return {
+    fields: {
+      kindIndex,
+      ...Object.fromEntries(
+        workoutEntries.filter(([key]) => key !== 'kind' && key !== 'source'),
+      ),
+    },
+    ...(source === undefined ? {} : { source }),
+  }
 }
 
 function groupSharedWorkoutsModelProjection(
@@ -4742,10 +4824,7 @@ function groupSharedWorkoutsModelProjection(
   // always the day's workout array: a value that is sometimes an array and
   // sometimes a wrapper object would break the `days[date].some(...)` the
   // referee is instructed to run on an open local date.
-  const days: Record<string, unknown> = {}
-  // Activity kinds repeat on every workout and can be up to 80 characters, which
-  // made them the largest remaining budget dimension. A member's week uses only a
-  // handful of distinct kinds, so they are listed once and referenced by index.
+  const parsedDays: [string, GroupSharedModelWorkout[]][] = []
   const kinds: string[] = []
   let calendarClosedThroughDate: string | undefined
   let timeSemantics: string | undefined
@@ -4774,28 +4853,26 @@ function groupSharedWorkoutsModelProjection(
       return null
     }
     calendarClosedThroughDate = closedThrough
-    const dayWorkouts: unknown[] = []
+    const dayWorkouts: GroupSharedModelWorkout[] = []
     for (const workout of workouts) {
-      const workoutEntries = Object.entries(
-        workout as Record<string, unknown>,
-      )
-      const kind = workoutEntries.find(([key]) => key === 'kind')?.[1]
-      if (typeof kind !== 'string') {
+      const parsed = parseGroupSharedModelWorkout(workout, kinds)
+      if (!parsed) {
         return null
       }
-      let kindIndex = kinds.indexOf(kind)
-      if (kindIndex === -1) {
-        kindIndex = kinds.push(kind) - 1
-      }
-      dayWorkouts.push({
-        kindIndex,
-        ...Object.fromEntries(
-          workoutEntries.filter(([key]) => key !== 'kind'),
-        ),
-      })
+      dayWorkouts.push(parsed)
     }
-    days[date] = dayWorkouts
+    parsedDays.push([date, dayWorkouts])
   }
+  const nameSource = groupSharedModelSourceNamer(parsedDays.flatMap(
+    ([, dayWorkouts]) => dayWorkouts.map((workout) => workout.source),
+  ))
+  const days = Object.fromEntries(parsedDays.map(([date, dayWorkouts]) => [
+    date,
+    dayWorkouts.map((workout) => ({
+      ...workout.fields,
+      ...nameSource(workout.source),
+    })),
+  ]))
   return {
     ...(calendarClosedThroughDate === undefined
       ? {}
@@ -4809,6 +4886,55 @@ function groupSharedWorkoutsModelProjection(
     status: groupSharedProjectionStatus(projection),
     ...(timeSemantics === undefined ? {} : { timeSemantics }),
   }
+}
+
+function groupSharedRecordsModelProjection(
+  projection: AssistantHostedGroupSharedProjection,
+  reportingGaps: ReturnType<typeof getHostedGroupWearableReportingGaps>,
+): Record<string, unknown> {
+  const nameSource = groupSharedModelSourceNamer([
+    ...projection.records.map((record) => record.source),
+    ...reportingGaps.map((gap) => gap.source),
+  ])
+  const units = new Set(projection.records.map((record) =>
+    'unit' in record.data ? record.data.unit : undefined
+  ))
+  const [firstUnit] = units
+  // Every daily metric record restates its scope's unit; mixed units stay on
+  // each record.
+  const sharedUnit = units.size === 1 ? firstUnit : undefined
+  return {
+    ...(typeof projection.grantedAt === 'string'
+      ? { grantedAt: projection.grantedAt }
+      : {}),
+    records: projection.records.map((record) => ({
+      ...Object.fromEntries(Object.entries(record.data).filter(([key, value]) =>
+        key !== 'metricKey'
+        && (key !== 'unit' || (sharedUnit === undefined && value !== null))
+      )),
+      ...nameSource(record.source),
+    })),
+    ...(reportingGaps.length === 0
+      ? {}
+      : {
+          reportingGaps: reportingGaps.map(({ source, ...gap }) => ({
+            ...gap,
+            ...nameSource(source),
+          })),
+        }),
+    status: groupSharedProjectionStatus(projection),
+    ...(sharedUnit == null ? {} : { unit: sharedUnit }),
+  }
+}
+
+/** The returned records already show which dates have data. */
+function groupSharedDateCoverageModelResult(
+  coverage: NonNullable<
+    Extract<AssistantHostedGroupSharedReadResponse, { status: 'ok' }>['dateCoverage']
+  >,
+) {
+  const { availableDates, ...rest } = coverage
+  return { ...rest, availableDateCount: availableDates.length }
 }
 
 function groupSharedModelResult(
@@ -4831,9 +4957,11 @@ function groupSharedModelResult(
   const checkedAtMs = result.freshness ? Date.parse(result.freshness.checkedAt) : Date.now()
   return {
     ...(result.freshness ? { freshness: result.freshness } : {}),
-    ...(result.dateCoverage ? { dateCoverage: result.dateCoverage } : {}),
+    ...(result.dateCoverage
+      ? { dateCoverage: groupSharedDateCoverageModelResult(result.dateCoverage) }
+      : {}),
     members: result.members.map((member) => ({
-      // Empty handles and a null name carried no information but were
+      // Empty handles and null fields carried no information but were
       // serialized for every member on every read.
       ...(member.currentTurnHandles.length === 0
         ? {}
@@ -4842,21 +4970,20 @@ function groupSharedModelResult(
         ? {}
         : { displayName: member.displayName }),
       participantId: member.participantId,
-      ...(member.companionLastContactAt === undefined ? {} : { companionLastContactAt: member.companionLastContactAt }),
+      ...(member.companionLastContactAt == null
+        ? {}
+        : { companionLastContactAt: member.companionLastContactAt }),
       // Keyed by scope so each projection no longer restates its own key, and
       // the scope reads as a heading rather than a field to hunt for.
       projections: Object.fromEntries(member.projections.map((projection) => [
         projection.projectionScopeKey,
-        groupSharedWorkoutsModelProjection(projection) ?? {
-          ...(typeof projection.grantedAt === 'string'
-            ? { grantedAt: projection.grantedAt }
-            : {}),
-          records: projection.records,
-          ...(requirements ? {
-            reportingGaps: getHostedGroupWearableReportingGaps(projection, requirements, checkedAtMs),
-          } : {}),
-          status: groupSharedProjectionStatus(projection),
-        },
+        groupSharedWorkoutsModelProjection(projection)
+          ?? groupSharedRecordsModelProjection(
+            projection,
+            requirements
+              ? getHostedGroupWearableReportingGaps(projection, requirements, checkedAtMs)
+              : [],
+          ),
       ])),
     })),
     requestedProjectionScopeKeys: result.requestedProjectionScopeKeys,
@@ -5130,21 +5257,65 @@ async function executeGroupChallengeResponseCardAttachment(input: {
   }
 }
 
+/**
+ * Members are anonymous at the model boundary, so identical rows say nothing
+ * apart and are listed once with a `count`. A member with a disclosure grant
+ * keeps its own row: a group runtime cannot list memberships, so this is the
+ * only place ask_member can take its exact grantId from, and each grant stays
+ * on its one member beside the permission it covers. profile-name.v0 comes
+ * with membership itself, so it is not listed as a granted scope.
+ */
+function groupSummaryModelMembers(
+  members: HostedRuntimeGroupSummary['members'],
+) {
+  const rows: {
+    count?: number
+    disclosureGrants?: { grantId: string; permissionText: string }[]
+    grantedVaultShareProjectionScopes:
+      HostedRuntimeGroupSummary['members'][number]['grantedVaultShareProjectionScopes']
+    role: string
+  }[] = []
+  const anonymousRows = new Map<string, (typeof rows)[number]>()
+  for (const member of members) {
+    const row = {
+      grantedVaultShareProjectionScopes:
+        member.grantedVaultShareProjectionScopes.filter(
+          (scope) => scope.projectionKind !== 'profile-name.v0',
+        ),
+      role: member.role,
+    }
+    if (member.disclosureGrants?.length) {
+      rows.push({
+        disclosureGrants: member.disclosureGrants.map((grant) => ({
+          grantId: grant.grantId,
+          permissionText: grant.permissionText,
+        })),
+        ...row,
+      })
+      continue
+    }
+    const shape = JSON.stringify(row)
+    const existing = anonymousRows.get(shape)
+    if (existing) {
+      existing.count = (existing.count ?? 1) + 1
+      continue
+    }
+    anonymousRows.set(shape, row)
+    rows.push(row)
+  }
+  return rows
+}
+
+/**
+ * The internal group id and the kind lists that duplicate the scope lists are
+ * left out. The scope objects stay: offer_access takes them as they are.
+ */
 function groupSummaryModelResult(group: HostedRuntimeGroupSummary) {
   return {
     displayName: group.displayName,
-    id: group.id,
     kind: group.kind,
     memberCount: group.memberCount,
-    members: group.members.map((member) => ({
-      grantedVaultShareProjectionKinds:
-        member.grantedVaultShareProjectionKinds,
-      grantedVaultShareProjectionScopes:
-        member.grantedVaultShareProjectionScopes,
-      role: member.role,
-    })),
-    requestedVaultShareProjectionKinds:
-      group.requestedVaultShareProjectionKinds,
+    members: groupSummaryModelMembers(group.members),
     requestedVaultShareProjectionScopes:
       group.requestedVaultShareProjectionScopes,
     status: group.status,
@@ -5181,6 +5352,32 @@ function groupToolModelResult(response: HostedRuntimeGroupToolResponse) {
                 displayName: participant.ownerAdvisoryName,
               }),
         })),
+      },
+    }
+  }
+  // A rename is only a provider request; the group summary it echoed back
+  // told the model nothing about the new title.
+  if (response.action === 'update_display_name') {
+    return {
+      action: response.action,
+      result: response.result.status === 'ok'
+        ? { status: response.result.status }
+        : {
+            status: response.result.status,
+            unavailableReason: response.result.unavailableReason,
+          },
+    }
+  }
+  // The model just sent this setup; only the outcome and its expiry are new.
+  if (
+    response.action === 'prepare_next_group'
+    && response.result.status === 'prepared'
+  ) {
+    return {
+      action: response.action,
+      result: {
+        expiresAt: response.result.expiresAt,
+        status: response.result.status,
       },
     }
   }
@@ -5789,6 +5986,13 @@ async function prepareGroupReferralRequest(
   return { action: input.request.action, participant };
 }
 
+function isGroupSharingAction<Request extends GroupArguments | MurphGroupToolRequest>(
+  request: Request,
+): request is Extract<Request, { action: "post_disclosure_request" | "revoke_disclosure_grant" | "revoke_health_sharing" }> {
+  const { action } = request;
+  return action === "post_disclosure_request" || action === "revoke_disclosure_grant" || action === "revoke_health_sharing";
+}
+
 async function executeGroupTool(
   input: ExecuteGroupToolInput,
 ): Promise<MurphDynamicToolExecutionResult> {
@@ -5953,10 +6157,7 @@ async function executeGroupTool(
       origin: invocationScope.origin,
       question: input.request.question,
     };
-  } else if (
-    input.request.action === "post_disclosure_request" ||
-    input.request.action === "revoke_disclosure_grant"
-  ) {
+  } else if (isGroupSharingAction(input.request)) {
     const userActionScope =
       input.hostedToolContext?.currentUserActionScope?.() ?? null;
     const requiredConversationScope =
@@ -5966,7 +6167,7 @@ async function executeGroupTool(
         false,
         input.request.action === "post_disclosure_request"
           ? "disclosure requests require fresh user input in the current group conversation"
-          : "personal membership and disclosure-grant actions require fresh user input in a personal direct conversation",
+          : "changing personal sharing requires fresh user input in a private conversation",
         'authority_rejected',
       );
     }
@@ -5979,7 +6180,7 @@ async function executeGroupTool(
         false,
         input.request.action === "post_disclosure_request"
           ? "disclosure requests require fresh user-sourced input for this turn"
-          : "personal membership and disclosure-grant actions require fresh user-sourced input for this turn",
+          : "changing personal sharing requires fresh user-sourced input for this turn",
         'authority_rejected',
       );
     }
@@ -6695,17 +6896,19 @@ async function executeGroupEmailEffect(input: {
         return toolTextResult(false, 'group email send could not be accepted', 'action_result_mismatch')
       }
       input.hostedToolContext?.recordGroupEmailSendResult?.(result)
-      const skippedNoEmailMemberIds =
-        'skippedNoEmailMemberIds' in result.result
-          ? result.result.skippedNoEmailMemberIds
-          : []
+      // Skipped member ids are internal identifiers: the recorder above keeps
+      // them for private diagnostics, and the model gets only their count.
+      const { skippedNoEmailMemberIds, ...sendResult } = {
+        skippedNoEmailMemberIds: [] as readonly string[],
+        ...result.result,
+      }
       return {
         ...toolTextResult(
           !isGroupEmailAllRecipientSendFailure(result),
           safeToolPayloadText({
             action: 'send_email',
             result: {
-              ...result.result,
+              ...sendResult,
               missingVerifiedEmailCount: skippedNoEmailMemberIds.length,
             },
           }),
@@ -7338,17 +7541,6 @@ function readStringField(
   return typeof value === 'string' ? { [field]: value } : {}
 }
 
-function readStringOrNullField(
-  record: Record<string, unknown>,
-  field: string,
-): Record<string, string | null> {
-  const value = record[field]
-  if (value === null) {
-    return { [field]: null }
-  }
-  return typeof value === 'string' ? { [field]: value } : {}
-}
-
 function readSanitizedComputerUrlField(
   record: Record<string, unknown>,
   field: string,
@@ -7404,6 +7596,12 @@ const HOSTED_ASSISTANT_NOTIFICATION_ROUTE_REQUIRED_CODE =
   'HOSTED_ASSISTANT_NOTIFICATION_ROUTE_REQUIRED'
 const HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED_CODE =
   'HOSTED_PHONE_CALL_RECONCILIATION_WORKFLOW_START_RETRY_REQUIRED'
+const HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE =
+  'HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED'
+const HOSTED_PHONE_CALL_USAGE_REQUIRED_CODE =
+  'HOSTED_PHONE_CALL_USAGE_REQUIRED'
+const HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE =
+  'HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED'
 
 function isHostedGroupPhoneCallRequesterActivationRequiredError(
   error: unknown,
@@ -7413,6 +7611,125 @@ function isHostedGroupPhoneCallRequesterActivationRequiredError(
   }
   const code = (error as { code?: unknown }).code
   return code === HOSTED_GROUP_PHONE_CALL_REQUESTER_ACTIVATION_REQUIRED_CODE
+}
+
+function readHostedToolConversationScope(
+  hostedToolContext: AssistantHostedToolContext | null | undefined,
+): AssistantConversationScope {
+  return hostedToolContext?.currentUserActionScope?.()?.conversationScope ?? 'direct'
+}
+
+function readHostedErrorCode(error: unknown): unknown {
+  if (!error || typeof error !== 'object') {
+    return undefined
+  }
+  return (error as { code?: unknown }).code
+}
+
+function isHostedPhoneCallSubscriptionRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function isHostedPhoneCallUsageRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHONE_CALL_USAGE_REQUIRED_CODE
+}
+
+function isHostedPhysicalNoteSubscriptionRequiredError(error: unknown): boolean {
+  return readHostedErrorCode(error) === HOSTED_PHYSICAL_NOTE_SUBSCRIPTION_REQUIRED_CODE
+}
+
+function buildPhysicalNoteSendExceptionResult(
+  error: unknown,
+  conversationScope: AssistantConversationScope = 'direct',
+): MurphDynamicToolExecutionResult {
+  if (isHostedPhysicalNoteSubscriptionRequiredError(error)) {
+    return toolTextResult(
+      false,
+      JSON.stringify({
+        note:
+          conversationScope === 'group'
+            ? 'Physical notes in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+            : 'Physical notes require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask to send the note again. Starter text chat still works within its remaining allowance.',
+        status: 'permission_denied',
+      }),
+      'authority_rejected',
+    )
+  }
+  return toolTextResult(
+    false,
+    JSON.stringify({
+      note:
+        'Murph could not confirm whether this physical note was accepted. Do not regenerate or retry it automatically, and do not claim that it was mailed.',
+      status: 'pending',
+    }),
+    'handler_exception', error,
+  )
+}
+
+function buildCreatePhoneCallExceptionResult(
+  error: unknown,
+  scheduledScope: unknown,
+  conversationScope: AssistantConversationScope = 'direct',
+): MurphDynamicToolExecutionResult {
+  if (isHostedGroupPhoneCallRequesterActivationRequiredError(error)) {
+    return toolTextResult(
+      false,
+      'the group phone call could not be started for the selected participant',
+      'authority_rejected',
+    )
+  }
+  if (isHostedPhoneCallSubscriptionRequiredError(error)) {
+    return toolTextResult(
+      false,
+      formatPhoneCallSubscriptionRequiredMessage(scheduledScope, conversationScope),
+      'authority_rejected',
+    )
+  }
+  if (isHostedPhoneCallUsageRequiredError(error)) {
+    return toolTextResult(
+      false,
+      scheduledScope
+        ? 'No phone call was started for this scheduled occurrence because this conversation does not currently have available Murph time. Nothing retries on its own. Tell the requester the call did not happen and ask them to try again once more Murph time is available.'
+        : 'No phone call was started because this conversation does not currently have available Murph time.',
+      'limit_reached',
+    )
+  }
+  if (scheduledScope) {
+    if (isHostedAssistantNotificationRouteRequiredError(error)) {
+      return toolTextResult(
+        false,
+        'no phone call was started for this scheduled occurrence because the conversation route for reporting its result was unavailable. Nothing retries on its own. Tell the requester the call did not happen and ask them to reschedule it.',
+        'unavailable',
+      )
+    }
+    if (isHostedPhoneCallReconciliationWorkflowStartRetryRequiredError(error)) {
+      return toolTextResult(
+        false,
+        'no phone call was started for this scheduled occurrence because start reconciliation was temporarily unavailable. Do not retry automatically; ask the requester to reschedule the call.',
+        'unavailable',
+      )
+    }
+    return toolTextResult(
+      false,
+      'phone call start could not be confirmed for this scheduled occurrence. Do not retry automatically or claim that a call did or did not occur; a later result may arrive, but it is not guaranteed.',
+      'handler_exception', error,
+    )
+  }
+  return toolTextResult(false, 'phone call could not be started', 'handler_exception', error)
+}
+
+function formatPhoneCallSubscriptionRequiredMessage(
+  scheduledScope: unknown,
+  conversationScope: AssistantConversationScope,
+): string {
+  if (conversationScope === 'group') {
+    return scheduledScope
+      ? 'No phone call was started for this scheduled occurrence because phone calls in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Nothing retries on its own.'
+      : 'Phone calls in a group require paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+  }
+  return scheduledScope
+    ? 'No phone call was started for this scheduled occurrence because phone calls require a subscription. Nothing retries on its own. Tell the requester to start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription and reschedule the call.'
+    : 'Phone calls require a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the call again. Starter text chat still works within its remaining allowance.'
 }
 
 function isHostedAssistantNotificationRouteRequiredError(
@@ -7580,7 +7897,7 @@ function parseGenerateImageArguments(
   }
   const { message_ref: messageRef, ...args } = parsed.args
   return {
-    args,
+    args: { ...args, quality: args.quality ?? 'medium', size: args.size ?? '1024x1024' },
     ...(messageRef ? { messageRef } : {}),
     ok: true,
   }
@@ -7619,7 +7936,7 @@ function parseFamilyPlanArguments(
   const parsed = parseDynamicToolArguments({
     schema: familyPlanArgumentsSchema,
     value,
-    schemaRootKeys: ['action', 'invite'],
+    schemaRootKeys: ['action', 'invite', 'inviteId'],
     toolName: 'murph.family_plan',
   })
   if (!parsed.ok) {
@@ -7644,6 +7961,9 @@ function parseFamilyPlanArguments(
           : {}),
       },
     }
+  }
+  if (parsed.args.action === 'revoke_invite') {
+    return { ok: true, request: parsed.args }
   }
 
   return {
@@ -7678,12 +7998,12 @@ function parsePrivateUsageToolRequest(
     })
     return parsed.ok
       ? { kind: 'usage-diagnostics', request: parsed.args }
-      : { kind: 'invalid-usage-diagnostics-arguments', validationDigest: parsed.validationDigest }
+      : { kind: 'invalid-tool-arguments', errorCode: 'invalid_usage_diagnostics_arguments', validationDigest: parsed.validationDigest }
   }
   const parsed = parsePlanUsageArguments(value)
   return parsed.ok
     ? { kind: 'plan-usage', request: parsed.request }
-    : { kind: 'invalid-plan-usage-arguments', validationDigest: parsed.validationDigest }
+    : { kind: 'invalid-tool-arguments', errorCode: 'invalid_plan_usage_arguments', validationDigest: parsed.validationDigest }
 }
 
 function parsePlanUsageArguments(
@@ -7836,11 +8156,7 @@ function parseGroupArguments(
     toolName === MURPH_GROUP_TOOL_NAME
       ? groupArgumentsSchema
       : groupArgumentsSchema.refine(
-          (request) => {
-            const acceptedActions: readonly GroupArguments["action"][] =
-              MURPH_GROUP_TOOL_FAMILY_ACTIONS[toolName];
-            return acceptedActions.includes(request.action);
-          },
+          (request) => readAcceptedGroupToolActions(toolName).includes(request.action),
           {
             message: "Action is not accepted by this group tool family.",
             path: ["action"],
@@ -7860,8 +8176,7 @@ function parseGroupArguments(
     parsed.args.action === "ask" ||
     parsed.args.action === "handoff" ||
     parsed.args.action === "ask_member" ||
-    parsed.args.action === "post_disclosure_request" ||
-    parsed.args.action === "revoke_disclosure_grant" ||
+    isGroupSharingAction(parsed.args) ||
     parsed.args.action === "arm_usage_referral" ||
     parsed.args.action === "cancel_usage_referral"
   ) {
@@ -8679,10 +8994,6 @@ function readZodObjectRootKeys(schema: { shape?: Record<string, unknown> }): str
   return Object.keys(schema.shape ?? {})
 }
 
-function normalizeNullableStringValue(value: unknown): string | null {
-  return typeof value === 'string' ? normalizeNullableString(value) : null
-}
-
 function phoneCallStopFailureReason(state: string): ToolFailureReason {
   return state === 'start_pending' ? 'conflict' : 'not_found'
 }
@@ -8694,5 +9005,72 @@ function phoneCallStartFailureReason(status: string): ToolFailureReason {
 function readAnalyzeVideoDynamicToolRequest(value: unknown): MurphDynamicToolRequest {
   const parsed = parseAnalyzeVideoArguments(value)
   return parsed.ok ? { kind: 'analyze-video', args: parsed.args }
-    : { kind: 'invalid-analyze-video-arguments', validationDigest: parsed.validationDigest }
+    : { kind: 'invalid-tool-arguments', errorCode: 'invalid_analyze_video_arguments', validationDigest: parsed.validationDigest }
+}
+
+/** In a recap show the turn, not the model, decides that media is a file and what kind. */
+async function maybeExecuteRecapImage(input: ExecuteMurphDynamicToolRequestInput,
+  request: Extract<MurphDynamicToolRequest, { kind: 'generate-image' }>): Promise<MurphDynamicToolExecutionResult | null> {
+  const prepare = recapMediaPreparer(input)
+  if (!prepare) return null
+  try {
+    const args = { ...request.args, outputFormat: 'jpeg' as const, quality: 'high' as const, size: '1024x1536' as const }
+    const result = await executeGenerateImageTool({ args, fileRuntime: await prepare({ kind: 'image', args }, input.fetchImpl),
+      abortSignal: input.abortSignal, env: input.env, fetchImpl: input.fetchImpl,
+      providerRequestOrdinal: input.nextUsageOrdinal() })
+    return { ...toolTextResult(result.rpcSuccess, result.rpcText), ...toolFailureMetadata(result), usageDraft: result.usageDraft ?? null }
+  } catch (error) { return recapMediaToolFailure(error) }
+}
+
+async function executeSongToolRequest(input: ExecuteMurphDynamicToolRequestInput & { request: Extract<MurphDynamicToolRequest, { kind: 'generate-song' }> }): Promise<MurphDynamicToolExecutionResult> {
+  const prepare = recapMediaPreparer(input)
+  if (prepare) {
+    try {
+      const args = input.request.args
+      if (!('draftPath' in args) || !input.hostedToolContext?.readGameRecapDraft) return toolTextResult(false, 'Use the draft path and voice to generate recap music.', 'invalid_input')
+      const result = await executeGenerateRecapSongFile({ hasTime: !!input.hostedToolContext.currentRecapTime?.(), draft: await input.hostedToolContext.readGameRecapDraft(args.draftPath), voice: args.voice,
+        env: input.env, abortSignal: input.abortSignal, fileRuntime: await prepare({ kind: 'song', args }, input.fetchImpl) })
+      return { ...toolTextResult(result.rpcSuccess, result.rpcText), ...toolFailureMetadata(result) }
+    } catch (error) {
+      if (input.abortSignal?.aborted) throw input.abortSignal.reason ?? error
+      return recapMediaToolFailure(error)
+    }
+  }
+  if ('draftPath' in input.request.args) return toolTextResult(false, 'Draft music is available only in a recap show.', 'authority_rejected')
+  if (input.currentResponseCard !== null && input.currentResponseCard !== undefined) {
+    return toolTextResult(false, 'song generation cannot be combined with a response card', 'conflict')
+  }
+  return await executeGenerateSongDynamicTool({
+    abortSignal: input.abortSignal ?? null,
+    args: input.request.args,
+    conversationScope: readHostedToolConversationScope(input.hostedToolContext),
+    currentResponseMedia: input.currentResponseMedia ?? [],
+    recordPhaseTiming: input.voiceMemoPhaseTimingRecorder ?? null,
+    voiceMemoRuntime: input.voiceMemoRuntime ?? null,
+  })
+}
+
+function recapMediaPreparer(input: ExecuteMurphDynamicToolRequestInput) {
+  const context = input.hostedToolContext
+  return context?.currentGameRecapScope?.()?.show ? context.prepareRecapMedia : undefined
+}
+
+function recapMediaToolFailure(error: unknown): MurphDynamicToolExecutionResult {
+  // A reference the recap does not have is the model's input, not a backend failure.
+  if (error instanceof RecapReferenceRefusal) {
+    return { ...toolTextResult(false, error.message), failureDiagnostic: { ...toolFailureDiagnostic('invalid_input'), recapRefusedReferences: error.shapes } }
+  }
+  return toolTextResult(false, error instanceof Error ? error.message : 'Media generation failed.', 'handler_exception', error)
+}
+
+async function executeJournalSourceRead(input: ExecuteMurphDynamicToolRequestInput, request: Extract<MurphDynamicToolRequest, { kind: 'journal-source-read' }>) {
+  const readSource = input.hostedToolContext?.preparedJournal?.readSource
+  if (!readSource) return toolTextResult(false, 'prepared Journal source reads are unavailable', 'unavailable')
+  return toolTextResult(true, JSON.stringify(await readSource(request.locator, input.abortSignal)))
+}
+
+function hostedImageCompletionToolAuthority(input: ExecuteMurphDynamicToolRequestInput) {
+  const scope = input.hostedToolContext?.currentHostedImageCompletionEffectScope?.() ?? null
+  return { hostedImageCompletionEffectScope: scope,
+    rejected: scope !== null && !isHostedImageCompletionToolRequestAllowed({ request: input.request, scope }) }
 }

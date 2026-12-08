@@ -11,6 +11,7 @@ import "./share-preview-fonts.css";
 
 // The study links to the Murph app the way production does.
 const DESIGN_APP_URL = gameInviteAppUrl("design_invite_token", {});
+const DESIGN_INVITE_URL = "https://www.withmurph.ai/g/design_invite_token";
 
 type OpenPreview = Extract<GameInvitePreview, { status: "open" }>;
 
@@ -46,6 +47,20 @@ const DARE_PREVIEW: OpenPreview = {
   terms: { ...OPEN_PREVIEW.terms, schedule: { count: 50 }, stakes: [{ kind: "dare", item: "sing at karaoke", key: "stake_dare" }] },
 };
 
+// Terms as long as members write them: the link preview keeps two lines of
+// each, so the ticket's top and bottom stay in the frame.
+const LONG_TERMS_PREVIEW: OpenPreview = {
+  ...OPEN_PREVIEW,
+  terms: {
+    ...OPEN_PREVIEW.terms,
+    stakes: [{ item: "Pick a Saturday hike for both of us and pack the snacks for the whole day out", key: "stake_design", kind: "prize" }],
+    tasks: [
+      { seat: 0, text: "Stretch for twenty minutes every morning, then a slow lap around the block before coffee" },
+      { seat: 1, text: "Hold a plank for two minutes after dinner and write down how it felt in a notebook" },
+    ],
+  },
+};
+
 const GROUP_PREVIEW: OpenPreview = {
   ...OPEN_PREVIEW,
   maxPlayers: 10,
@@ -60,6 +75,18 @@ const GROUP_PREVIEW: OpenPreview = {
   },
 };
 
+const LONG_GROUP_PREVIEW: OpenPreview = {
+  ...GROUP_PREVIEW,
+  group: { id: "design-group-long", word: "early morning neighborhood walking and stretching club" },
+  lengthDays: 28,
+  startsOn: "2026-11-23",
+  terms: {
+    ...GROUP_PREVIEW.terms,
+    defaultTask: "Walk two miles before work, then stretch for ten minutes on the porch",
+    stakes: [{ item: "The others cook a big pancake breakfast for the winner on Sunday", key: "stake_design_group", kind: "prize" }],
+  },
+};
+
 const STATES: ReadonlyArray<{ id: string; label: string; preview: GameInvitePreview | null }> = [
   { id: "group", label: "Open group, shared task", preview: GROUP_PREVIEW },
   { id: "any-artifact", label: "Open, free artifact choice", preview: { ...OPEN_PREVIEW, terms: { ...OPEN_PREVIEW.terms, checkInKind: "any", schedule: { days: [0, 1, 2, 3, 4] } } } },
@@ -67,9 +94,9 @@ const STATES: ReadonlyArray<{ id: string; label: string; preview: GameInvitePrev
   { id: "open", label: "Open, set weekdays", preview: OPEN_PREVIEW },
   { id: "open-any-days", label: "Open, any days, per miss", preview: ANY_DAYS_PREVIEW },
   { id: "heart-rate", label: "Open, heart-rate check-in", preview: { ...OPEN_PREVIEW, terms: { ...OPEN_PREVIEW.terms, checkInKind: "heart_rate" } } },
-  { id: "used", label: "Already accepted", preview: { status: "used" } },
-  { id: "cancelled", label: "Cancelled", preview: { status: "expired", reason: "cancelled", inviterFirstName: "Player" } },
-  { id: "expired", label: "Expired", preview: { status: "expired" } },
+  { id: "used", label: "Already accepted", preview: null },
+  { id: "cancelled", label: "Cancelled", preview: null },
+  { id: "expired", label: "Expired", preview: null },
   { id: "missing", label: "Missing or turned off", preview: null },
 ];
 
@@ -78,6 +105,8 @@ const LINK_PREVIEWS: ReadonlyArray<{ id: string; label: string; preview: GameInv
   { id: "link-group", label: "Group link preview", preview: GROUP_PREVIEW },
   { id: "link-dare", label: "Link preview, 75 days, dare", preview: DARE_PREVIEW },
   { id: "link-open", label: "Link preview, open", preview: OPEN_PREVIEW },
+  { id: "link-long-terms", label: "Link preview, long tasks and prize", preview: LONG_TERMS_PREVIEW },
+  { id: "link-group-long-name", label: "Group link preview, long name, task and prize", preview: LONG_GROUP_PREVIEW },
   { id: "link-open-any-days", label: "Link preview, any days, picked start", preview: { ...ANY_DAYS_PREVIEW, startsOn: "2026-10-19" } },
   { id: "link-closed", label: "Link preview, used, expired, or missing", preview: { status: "used" } },
 ];
@@ -96,8 +125,25 @@ export function GameInviteStudy() {
       <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
         The production <code>/g/[token]</code> page a texted weekly-game challenge opens: the app&rsquo;s own
         invite card on its night ground, with both tasks, the days, and the stake, then Get the app. Preview only;
-        the buttons are inert here.
+        the buttons are inert here. On a computer, an open invite trades the buttons for a code that carries the
+        same link to the phone; a closed one stays as it is. The device decides, never the width.
       </p>
+      <figure className="flex flex-col gap-3">
+        <figcaption className="font-mono text-xs uppercase tracking-[0.12em] text-muted-foreground">
+          Open, on a computer
+        </figcaption>
+        <div className="flex min-h-[760px] flex-col overflow-hidden rounded-3xl" data-design-state="open-wide" id="game-invite-open-wide" inert>
+          <GameInviteView appUrl={DESIGN_APP_URL} inviteUrl={DESIGN_INVITE_URL} onComputer preview={OPEN_PREVIEW} />
+        </div>
+      </figure>
+      <figure className="flex max-w-[402px] flex-col gap-3">
+        <figcaption className="font-mono text-xs uppercase tracking-[0.12em] text-muted-foreground">
+          Open, on an Android phone
+        </figcaption>
+        <div className="flex min-h-[760px] flex-col overflow-hidden rounded-3xl" data-design-state="open-other-phone" id="game-invite-open-other-phone" inert>
+          <GameInviteView appUrl={DESIGN_APP_URL} inviteUrl={DESIGN_INVITE_URL} onComputer={false} onOtherPhone preview={OPEN_PREVIEW} />
+        </div>
+      </figure>
       <div className="grid items-start gap-6 md:grid-cols-2">
         {STATES.map((state) => (
           <figure className="flex flex-col gap-3" key={state.id}>
@@ -110,7 +156,7 @@ export function GameInviteStudy() {
               id={`game-invite-${state.id}`}
               inert
             >
-              <GameInviteView appUrl={DESIGN_APP_URL} preview={state.preview} />
+              <GameInviteView appUrl={DESIGN_APP_URL} inviteUrl={DESIGN_INVITE_URL} onComputer={false} preview={state.preview} />
             </div>
           </figure>
         ))}

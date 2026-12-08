@@ -1,57 +1,86 @@
+import { RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import "server-only";
 
 import { randomUUID } from "node:crypto";
 import { companionMealIdSchema, type CompanionMeal, type CompanionMealsProjection } from "@murphai/contracts";
 import { assessBrowserVaultReplicaFreshness, createHostedMediaReferenceId } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
-import { assertHostedNativeMemberAuthCurrentTx } from "../better-auth/native-auth";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
+import { assertHostedNativeMemberAuthCurrentForRead } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "../browser-vault/loader";
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
 import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboarding/errors";
-import { requireActiveHostedMemberAuthFromBearerToken } from "../hosted-onboarding/request-auth";
-import { readHostedWorkspace } from "../hosted-workspace/store";
+import { requireHostedMemberAuthFromBearerToken } from "../hosted-onboarding/request-auth";
+import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { submitCompanionMemberAction } from "./companion-member-actions";
 import { getPrisma } from "../prisma";
 import { readRawBodyBuffer } from "../http";
 import { recoverCompanionMealUploadIds } from "./companion-meal-upload-links";
+import { describeCompanionProjectionFailure } from "./companion-projection-failure";
+import {
+  EMPTY_PENDING_MEMBER_ACTIONS,
+  overlayPendingMealDeletions,
+  readPendingMemberActionsBestEffort,
+} from "../member-actions/pending";
 
 export function mealApiError(code: string, httpStatus: number, message: string) {
   return hostedOnboardingError({ code, httpStatus, message, retryable: httpStatus === 503 });
 }
 
-function projectionUnavailable() {
-  return mealApiError("MEALS_PROJECTION_UNAVAILABLE", 503, "Saved meals are temporarily unavailable.");
+// The stage reaches route logs as the error cause, never the response body.
+function projectionUnavailable(stage: string) {
+  return hostedOnboardingError({
+    cause: stage, code: "MEALS_PROJECTION_UNAVAILABLE", httpStatus: 503, retryable: true,
+    message: "Saved meals are temporarily unavailable.",
+  });
 }
 
-export async function readCompanionMeals(request: Request, recoverUploadIds = true) {
+/** Saved meals with queued removals applied; `overlayPending: false` returns them as saved. */
+export async function readCompanionMeals(request: Request, { overlayPending = true } = {}) {
   const prisma = getPrisma();
-  const auth = await requireActiveHostedMemberAuthFromBearerToken(request, prisma);
+  const auth = await requireHostedMemberAuthFromBearerToken(request, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
   const snapshot = await loadSavedMeals(auth.member.id, request.signal);
-  if (recoverUploadIds) await recoverCompanionMealUploadIds({
-    memberId: auth.member.id, prisma, projection: snapshot.projection, entities: snapshot.entities,
-  });
+  const pending = overlayPending
+    ? await readPendingMemberActionsBestEffort(
+      auth.member.id,
+      {
+        memberActionsThrough: snapshot.memberActionsThrough,
+        replicaGeneratedAt: snapshot.savedAt,
+      },
+      new Date(),
+      request.signal,
+    )
+    : EMPTY_PENDING_MEMBER_ACTIONS;
   // External ciphertext loading cannot preserve access after consent/session loss.
-  await assertHostedNativeMemberAuthCurrentTx(auth, prisma);
+  await assertHostedNativeMemberAuthCurrentForRead(auth, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
-  return { auth, prisma, savedAt: snapshot.savedAt, projection: snapshot.projection };
+  return {
+    auth,
+    prisma,
+    savedAt: snapshot.savedAt,
+    entities: snapshot.entities,
+    projection: overlayPendingMealDeletions(snapshot.projection, pending.deletedMealIds),
+  };
 }
 
 async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
   savedAt: string;
+  memberActionsThrough?: string;
   projection: CompanionMealsProjection;
   entities: Array<{ family: string; kind: string; attributes: Record<string, unknown> }>;
 }> {
   try {
-    const workspace = await readHostedWorkspace({ userId: memberId });
+    const workspace = await readHostedBrowserVaultReplicaState({ userId: memberId });
     const replicaRef = parseHostedBrowserVaultReplicaRef(workspace?.browserVaultReplicaRef ?? null, "Companion meals replica");
     const control = readHostedExecutionControlClientIfConfigured();
     // A generation-17 Meals projection is also evidence that this member's
     // runtime has the meal.delete consumer. Never enqueue against legacy data.
-    if (!replicaRef || (replicaRef.generation ?? 0) < 17 || !control) throw projectionUnavailable();
-    const keys = await generateHostedUserRecipientKeyPair();
+    if (!replicaRef) throw projectionUnavailable("replica_ref_missing");
+    if ((replicaRef.generation ?? 0) < 17) throw projectionUnavailable("replica_legacy");
+    if (!control) throw projectionUnavailable("control_unconfigured");
+    const keys = await generateHostedUserRecipientMlKem768KeyPair();
     const session = parseBrowserVaultSessionResponse({
       ...await control.createBrowserVaultSession({
         browserPublicKeyJwk: keys.publicKeyJwk, replicaRef, requestedShards: ["core"], userId: memberId,
@@ -61,14 +90,22 @@ async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
       deviceSyncImportPending: false,
       workspaceVersion: workspace?.version ?? null,
     });
-    if (session.state !== "ready") throw projectionUnavailable();
+    if (session.state !== "ready") throw projectionUnavailable("session_not_ready");
     const loaded = await decodeReadyBrowserVaultSession({ session, privateKeyJwk: keys.privateKeyJwk, expectedMemberId: memberId, signal });
     const replica = loaded.client.replica;
-    if (!replica.meals || (replica.generation ?? 0) < 17) throw projectionUnavailable();
-    return { savedAt: replica.generatedAt, projection: structuredClone(replica.meals), entities: replica.entities };
-  } catch {
+    if (!replica.meals || (replica.generation ?? 0) < 17) throw projectionUnavailable("replica_meals_missing");
+    const memberActionsThrough = replica.memberActionsThrough ?? replicaRef.memberActionsThrough;
+    return {
+      savedAt: replica.generatedAt,
+      ...(memberActionsThrough === undefined ? {} : { memberActionsThrough }),
+      projection: replica.meals,
+      entities: replica.entities,
+    };
+  } catch (error) {
+    // Keep this read's own stage; every other failure stays a retryable 503.
+    if (isHostedOnboardingError(error) && error.code === "MEALS_PROJECTION_UNAVAILABLE") throw error;
     // Do not log decrypt errors, meal contents, signed URLs, or private paths.
-    throw projectionUnavailable();
+    throw projectionUnavailable(describeCompanionProjectionFailure(error));
   }
 }
 
@@ -100,12 +137,13 @@ export function requireProjectedMeal(projection: CompanionMealsProjection, id: s
 }
 
 export async function queueCompanionMealRemoval(request: Request, id: string) {
-  const { auth, prisma, projection } = await readCompanionMeals(request, false);
+  // Check the saved meals, so a retried removal finds a meal whose first removal is still queued.
+  const { auth, prisma, projection } = await readCompanionMeals(request, { overlayPending: false });
   requireProjectedMeal(projection, id);
   try {
     await readRawBodyBuffer(request, { limitBytes: 0 });
   } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
+    if (!(error instanceof RequestBodyTooLargeError)) throw error;
     throw mealApiError("MEALS_INVALID_REQUEST", 400, "Meal removal does not accept a body.");
   }
   try {
@@ -124,6 +162,10 @@ export async function queueCompanionMealRemoval(request: Request, id: string) {
 
 /** Sign only meals selected for this response, then recheck live owner authority. */
 export async function presentCompanionMeals(state: Awaited<ReturnType<typeof readCompanionMeals>>, meals: CompanionMeal[]) {
+  const selected = meals.map(meal => ({ ...meal }));
+  const lookedUpReceipts = await recoverCompanionMealUploadIds({
+    memberId: state.auth.member.id, prisma: state.prisma, meals: selected, entities: state.entities,
+  });
   const descriptors = new Map<string, { mediaId: string; sha256: string; byteSize: number }>();
   for (const meal of meals) {
     if (!meal.thumbnail) continue;
@@ -134,11 +176,11 @@ export async function presentCompanionMeals(state: Awaited<ReturnType<typeof rea
   const deliveries = descriptors.size && control
     ? await control.mealThumbnailDeliveries({ userId: state.auth.member.id, photos: [...descriptors.values()] }) : null;
   const urls = new Map(deliveries?.map(delivery => [delivery.mediaId, delivery.url]) ?? []);
-  if (descriptors.size && control) {
-    await assertHostedNativeMemberAuthCurrentTx(state.auth, state.prisma);
+  if (lookedUpReceipts || (descriptors.size && control)) {
+    await assertHostedNativeMemberAuthCurrentForRead(state.auth, state.prisma);
     await assertBrowserVaultMemberAuthority({ memberId: state.auth.member.id, prisma: state.prisma });
   }
-  return meals.map(({ thumbnail, ...meal }) => {
+  return selected.map(({ thumbnail, ...meal }) => {
     const url = thumbnail ? urls.get(createHostedMediaReferenceId({ ...thumbnail, mediaKind: "image" })) : undefined;
     return { ...meal, photo: url && thumbnail ? { url, width: thumbnail.width, height: thumbnail.height } : null };
   });

@@ -1,0 +1,514 @@
+import { createHash, randomUUID } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import {
+  hashClinicalFhirBaseUrl,
+  hashClinicalFhirPatientId,
+  type ClinicalDocumentAttachment,
+  type ClinicalFhirRetrievalSlice,
+} from "@murphai/clinical-records";
+import { CLINICAL_RECEIPT_PROTOCOL } from "@murphai/clinical-records/retrieval-limits";
+import { clinicalChangeRunRef, initializeVault, readClinicalPresentationAliases, validateVault } from "@murphai/core";
+import { buildExportPack, listCanonicalEntities, listMetricPoints, readVaultTolerant } from "@murphai/query";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  ClinicalDuplicateCleanupYieldedError,
+  chunkClinicalRawRetirement,
+  classifyClinicalRawRetirement,
+  clinicalPageResourceDigests,
+  recheckClinicalRawRetirementUnderLocks,
+  retireClinicalRawBatches,
+  type ClinicalRawRetirementClassification,
+  type RetirableClinicalBatch,
+} from "../src/clinical-duplicate-cleanup.ts";
+import {
+  checkRepeatedClinicalPage,
+  importClinicalFhirSnapshot,
+  type ClinicalFhirSnapshotAttachment,
+  type ClinicalFhirSnapshotImportInput,
+} from "../src/clinical-records.ts";
+import { enqueueClinicalEnrichment } from "../src/clinical-enrichment.ts";
+
+const tempRoots: string[] = [];
+
+async function createVault(createdAt = "2020-01-01T00:00:00.000Z"): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "murph-clinical-cleanup-"));
+  tempRoots.push(root);
+  await initializeVault({ vaultRoot: root, timezone: "UTC", createdAt });
+  return root;
+}
+
+afterEach(async () => {
+  while (tempRoots.length > 0) {
+    await rm(tempRoots.pop()!, { recursive: true, force: true });
+  }
+});
+
+const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+const BASE_URL_1 = "https://synthetic-ehr-a.example.test/r4";
+const BASE_URL_HASH_1 = hashClinicalFhirBaseUrl(BASE_URL_1);
+const PATIENT_HASH_1 = hashClinicalFhirPatientId("synthetic-patient-1");
+const CONNECTION_1 = "conn_synthetic_a";
+
+const OBS_SLICE_WHOLE: ClinicalFhirRetrievalSlice = {
+  queryScopeId: "observation-labs",
+
+  sliceId: "whole",
+  resourceType: "Observation",
+  coverage: "whole-family",
+  queryFingerprint: sha256("epic-fhir-r4:Observation:search:patient:category=laboratory:_count=100:v1"),
+};
+
+const VITALS_SLICE_WHOLE: ClinicalFhirRetrievalSlice = {
+  queryScopeId: "vital-sign-observations",
+  sliceId: "whole",
+  resourceType: "Observation",
+  coverage: "whole-family",
+  queryFingerprint: sha256("epic-fhir-r4:Observation:search:patient:category=vital-signs:_count=100:v1"),
+};
+
+const DOC_CLINICAL_NOTE_SLICE_WHOLE: ClinicalFhirRetrievalSlice = {
+  queryScopeId: "document-references-notes",
+  sliceId: "whole",
+  resourceType: "DocumentReference",
+  coverage: "whole-family",
+  queryFingerprint: sha256("epic-fhir-r4:DocumentReference:search:patient:category=clinical-note:_count=100:v1"),
+};
+
+function searchBundle(resources: unknown[], opts: { id?: string; lastUpdated?: string; fullUrlPrefix?: string; extra?: Record<string, unknown> } = {}): string {
+  return JSON.stringify({
+    resourceType: "Bundle",
+    type: "searchset",
+    id: opts.id ?? randomUUID(),
+    meta: { lastUpdated: opts.lastUpdated ?? "2026-12-01T00:00:00.000Z" },
+    link: [{ relation: "self", url: `${BASE_URL_1}/search?id=${opts.id ?? "1"}` }],
+    total: resources.length,
+    entry: resources.map((resource, index) => ({
+      fullUrl: opts.fullUrlPrefix
+        ? `${opts.fullUrlPrefix}/${index}`
+        : `urn:uuid:00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+      resource,
+    })),
+    ...(opts.extra ?? {}),
+  });
+}
+
+function labObservation(id = "obs-lab-1", value = 101, lastUpdated = "2026-06-01T10:00:00.000Z") {
+  return {
+    resourceType: "Observation",
+    id,
+    status: "final",
+    meta: { lastUpdated },
+    subject: { reference: "Patient/synthetic-patient-1" },
+    effectiveDateTime: "2026-06-01T09:00:00.000Z",
+    category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "laboratory" }] }],
+    code: { coding: [{ system: "http://loinc.org", code: "2345-7", display: "Glucose" }], text: "Glucose" },
+    valueQuantity: { value, unit: "mg/dL", system: "http://unitsofmeasure.org", code: "mg/dL" },
+  };
+}
+
+function vitalObservation(id = "obs-vital-1", value = 172, lastUpdated = "2026-06-01T10:00:00.000Z") {
+  return {
+    resourceType: "Observation",
+    id,
+    status: "final",
+    meta: { lastUpdated },
+    subject: { reference: "Patient/synthetic-patient-1" },
+    effectiveDateTime: "2026-06-01T09:00:00.000Z",
+    category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "vital-signs" }] }],
+    code: { coding: [{ system: "http://loinc.org", code: "8302-2" }] },
+    valueQuantity: { value, unit: "cm", system: "http://unitsofmeasure.org", code: "cm" },
+  };
+}
+
+function documentReference(id: string, mediaType: string, opts: { lastUpdated?: string; date?: string } = {}) {
+  return {
+    resourceType: "DocumentReference",
+    id,
+    status: "current",
+    ...(opts.lastUpdated ? { meta: { lastUpdated: opts.lastUpdated } } : {}),
+    date: opts.date ?? "2026-05-15T12:00:00.000Z",
+    subject: { reference: "Patient/synthetic-patient-1" },
+    content: [{ attachment: { contentType: mediaType, url: `Binary/${id}` } }],
+  };
+}
+
+interface BatchPageSpec {
+  slice: ClinicalFhirRetrievalSlice;
+  content: string;
+  attachments?: Array<{ resourceId: string; mediaType: string; bytes: Buffer }>;
+  rememberLocator?: boolean;
+}
+
+/**
+ * One SMART run, one page per batch. `bound: false` models runs from before Dec 2,
+ * whose receipts carry no raw binding.
+ */
+async function importRun(input: {
+  vaultRoot: string;
+  runId: string;
+  generation: number;
+  fetchedAt: string;
+  pages: BatchPageSpec[];
+  bound?: boolean;
+}) {
+  const scopes = ["patient/Observation.read", "patient/DocumentReference.read", "offline_access"];
+  let previous: { manifestPath: string; sha256: string } | undefined;
+  const results = [];
+  for (const [index, page] of input.pages.entries()) {
+    const documentAttachments: ClinicalDocumentAttachment[] = [];
+    const attachments = new Map<string, ClinicalFhirSnapshotAttachment>();
+    for (const attachment of page.attachments ?? []) {
+      const digest = sha256(attachment.bytes);
+      const relativePath = `attachments/${digest}.bin`;
+      documentAttachments.push({
+        parentPageSha256: sha256(page.content), resourceType: "DocumentReference", resourceId: attachment.resourceId,
+        attachmentIndex: 0, status: "downloaded", relativePath, mediaType: attachment.mediaType,
+        sha256: digest, byteLength: attachment.bytes.length,
+      });
+      attachments.set(relativePath, { relativePath, contentBase64: attachment.bytes.toString("base64") });
+    }
+    const snapshotInput: ClinicalFhirSnapshotImportInput = {
+      vaultRoot: input.vaultRoot,
+      connectionId: CONNECTION_1,
+      retrievalJobId: `${input.runId}-batch-${index}`,
+      retrievalProtocol: CLINICAL_RECEIPT_PROTOCOL,
+      ...(input.bound === false ? {} : { evidenceRepresentation: "original-json-v1" as const }),
+      sourceSystem: "epic-fhir",
+      fhirBaseUrlHash: BASE_URL_HASH_1,
+      patientIdHash: PATIENT_HASH_1,
+      fetchedAt: input.fetchedAt,
+      generation: input.generation,
+      requestedScopes: scopes,
+      grantedScopes: scopes,
+      retrievalSlices: [page.slice],
+      completedRetrievalSlices: [],
+      batch: { runId: input.runId, index, ...(previous ? { previous } : {}) },
+      pages: [{ queryScopeId: page.slice.queryScopeId, sliceId: page.slice.sliceId, resourceType: page.slice.resourceType, content: page.content }],
+      ...(documentAttachments.length > 0 ? { documentAttachments, attachments: [...attachments.values()] } : {}),
+      assertCurrent: async () => {},
+    };
+    const result = await importClinicalFhirSnapshot(snapshotInput, page.rememberLocator ? 0 : undefined);
+    previous = { manifestPath: result.manifestPath, sha256: result.manifestSha256 };
+    results.push(result);
+  }
+  return results;
+}
+
+const lab = labObservation();
+const vital = vitalObservation();
+const note = documentReference("doc-note-1", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+const noteHtml = Buffer.from("<html><body><p>Synthetic visit note</p></body></html>");
+
+function dailyPages(overrides: { labContent?: string; noteHtml?: Buffer } = {}): BatchPageSpec[] {
+  return [
+    { slice: OBS_SLICE_WHOLE, content: overrides.labContent ?? searchBundle([lab]) },
+    { slice: VITALS_SLICE_WHOLE, content: searchBundle([vital]) },
+    {
+      slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+      content: searchBundle([note]),
+      attachments: [{ resourceId: "doc-note-1", mediaType: "text/html", bytes: overrides.noteHtml ?? noteHtml }],
+    },
+  ];
+}
+
+/**
+ * Gen 1 creates the records; gens 2 (before receipt binding) and 3 (bound) are
+ * pre-cutoff repeats; gen 7 runs after the cutoff and seeds the repeat locator.
+ */
+async function seedDailyRuns(vaultRoot: string, gen2Pages = dailyPages(), gen3Pages = dailyPages(), gen3Bound = true) {
+  const gen1 = await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-11-20T01:00:00.000Z", pages: dailyPages(), bound: false });
+  const gen2 = await importRun({ vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-11-21T01:00:00.000Z", pages: gen2Pages, bound: false });
+  const gen3 = await importRun({ vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-03T01:00:00.000Z", pages: gen3Pages, bound: gen3Bound });
+  const gen7 = await importRun({
+    vaultRoot, runId: "run_gen_7", generation: 7, fetchedAt: "2026-12-07T01:00:00.000Z",
+    pages: dailyPages().map((page) => ({ ...page, rememberLocator: true })),
+  });
+  return { gen1, gen2, gen3, gen7 };
+}
+
+function retirablePaths(classification: Pick<ClinicalRawRetirementClassification, "retirableBatches">): string[] {
+  return classification.retirableBatches.flatMap((batch) => batch.files.map((file) => file.relativePath)).sort();
+}
+
+async function manifestFiles(manifestPath: string, vaultRoot: string): Promise<string[]> {
+  const manifest = JSON.parse(await readFile(path.join(vaultRoot, manifestPath), "utf8"));
+  const directory = path.posix.dirname(manifestPath);
+  return [
+    ...manifest.resourceFiles.map((file: { relativePath: string }) => `${directory}/${file.relativePath}`),
+    ...(manifest.documentAttachments ?? []).map((file: { relativePath: string }) => `${directory}/${file.relativePath}`),
+  ];
+}
+
+async function retireAll(vaultRoot: string, classification: ClinicalRawRetirementClassification) {
+  const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });
+  for (const batches of chunkClinicalRawRetirement(rechecked)) {
+    await retireClinicalRawBatches({ vaultRoot, batches, retiredAt: "2026-12-08T00:00:00.000Z" });
+  }
+  return rechecked;
+}
+
+async function copyVault(vaultRoot: string): Promise<string> {
+  const copy = await mkdtemp(path.join(tmpdir(), "murph-clinical-control-"));
+  tempRoots.push(copy);
+  await cp(vaultRoot, copy, { recursive: true });
+  return copy;
+}
+
+async function expectSameVaultReads(cleanedVault: string, controlVault: string) {
+  const validation = await validateVault({ vaultRoot: cleanedVault });
+  expect(validation.issues).toEqual([]);
+  const entities = async (root: string) => (await listCanonicalEntities(root, { limit: 500 }))
+    .filter((entity) => entity.family !== "audit")
+    .sort((a, b) => a.entityId.localeCompare(b.entityId));
+  expect(await entities(cleanedVault)).toEqual(await entities(controlVault));
+  expect(await listMetricPoints(cleanedVault, { limit: 500 })).toEqual(await listMetricPoints(controlVault, { limit: 500 }));
+  expect(await readClinicalPresentationAliases(cleanedVault)).toEqual(await readClinicalPresentationAliases(controlVault));
+  const exportPack = async (root: string) => {
+    const pack = buildExportPack(await readVaultTolerant(root), { packId: "parity", generatedAt: "2026-12-08T00:00:00.000Z" });
+    return { health: pack.health, journalEntries: pack.journalEntries, entities: pack.entities.filter((entity) => entity.family !== "audit") };
+  };
+  expect(await exportPack(cleanedVault)).toEqual(await exportPack(controlVault));
+}
+
+async function exists(vaultRoot: string, relativePath: string): Promise<boolean> {
+  return stat(path.join(vaultRoot, relativePath)).then(() => true, () => false);
+}
+
+describe("clinical raw retirement", () => {
+  it("retires unnamed pre-cutoff copies a kept copy holds, and the vault validates and reads the same", async () => {
+    const vaultRoot = await createVault();
+    const { gen1, gen2, gen3, gen7 } = await seedDailyRuns(vaultRoot);
+    const controlVault = await copyVault(vaultRoot);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const gen2Files = (await Promise.all(gen2.map((batch) => manifestFiles(batch.manifestPath, vaultRoot)))).flat();
+    const gen3Attachment = (await manifestFiles(gen3[2]!.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    const retirable = retirablePaths(classification);
+
+    expect(classification.unreadablePins).toBe(false);
+    expect(classification.targetBatchCount).toBe(gen1.length + gen2.length + gen3.length);
+    // Gen 2 predates receipt binding, so all of it goes; gen 3's receipt names its pages, so only its attachment goes.
+    expect(retirable).toEqual(expect.arrayContaining([...gen2Files, gen3Attachment]));
+    expect(retirable.some((file) => file.includes("run_gen_7"))).toBe(false);
+    expect(retirable.filter((file) => file.includes("run_gen_3"))).toEqual([gen3Attachment]);
+    expect(classification.keptFileCounts.event_ref).toBeGreaterThanOrEqual(gen1.length);
+    expect(classification.keptFileCounts.receipt_ref).toBe(gen3.length);
+    expect(classification.retirableFileCount).toBe(retirable.length);
+
+    await retireAll(vaultRoot, classification);
+    for (const file of retirable) expect(await exists(vaultRoot, file), file).toBe(false);
+    const record = JSON.parse(await readFile(path.join(vaultRoot, path.posix.dirname(gen2[0]!.manifestPath), "retired.json"), "utf8"));
+    expect(record).toMatchObject({ schemaVersion: "murph.clinical-raw-retirement.v1", manifestSha256: gen2[0]!.manifestSha256 });
+    await expectSameVaultReads(vaultRoot, controlVault);
+
+    // A second pass finds nothing, and retired batches are no longer targets.
+    const again = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(again.retirableFileCount).toBe(0);
+    expect(again.targetBatchCount).toBe(classification.targetBatchCount - classification.retirableBatches.length);
+
+    // The repeat locator still reads the kept gen 7 baseline.
+    const repeated = await checkRepeatedClinicalPage({
+      vaultRoot,
+      connectionId: CONNECTION_1,
+      retrievalJobId: "run_gen_8-batch-0",
+      retrievalProtocol: CLINICAL_RECEIPT_PROTOCOL,
+      evidenceRepresentation: "original-json-v1",
+      sourceSystem: "epic-fhir",
+      fhirBaseUrlHash: BASE_URL_HASH_1,
+      patientIdHash: PATIENT_HASH_1,
+      fetchedAt: "2026-12-08T01:00:00.000Z",
+      generation: 8,
+      requestedScopes: ["patient/Observation.read", "patient/DocumentReference.read", "offline_access"],
+      grantedScopes: ["patient/Observation.read", "patient/DocumentReference.read", "offline_access"],
+      retrievalSlices: [OBS_SLICE_WHOLE],
+      completedRetrievalSlices: [],
+      batch: { runId: "run_gen_8", index: 0 },
+      pages: [{ queryScopeId: OBS_SLICE_WHOLE.queryScopeId, sliceId: OBS_SLICE_WHOLE.sliceId, resourceType: "Observation", content: searchBundle([lab]) }],
+      assertCurrent: async () => {},
+    }, 0);
+    expect(repeated?.counts.rawFileCount).toBe(0);
+    expect(gen7).toHaveLength(3);
+  });
+
+  it("keeps whole batches a repeat locator or an active enrichment job reads", async () => {
+    const vaultRoot = await createVault();
+    const { gen2 } = await seedDailyRuns(vaultRoot);
+    const repeatDirectory = path.join(vaultRoot, ".runtime/operations/clinical-records/repeat-evidence");
+    await mkdir(repeatDirectory, { recursive: true });
+    await writeFile(path.join(repeatDirectory, `${sha256("synthetic-locator")}.json`), JSON.stringify({
+      schema: "murph.clinical-repeat-evidence.v1",
+      pages: [{ manifestPath: gen2[0]!.manifestPath, sha256: gen2[0]!.manifestSha256, generation: 2 }],
+    }));
+    await enqueueClinicalEnrichment({
+      vaultRoot,
+      manifestPath: gen2[2]!.manifestPath,
+      manifestSha256: gen2[2]!.manifestSha256,
+      keptAttachments: gen2[2]!.keptDocumentAttachments,
+    });
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    const pinnedDirectories = [gen2[0]!, gen2[2]!].map((batch) => `${path.posix.dirname(batch.manifestPath)}/`);
+    expect(retirable.some((file) => pinnedDirectories.some((directory) => file.startsWith(directory)))).toBe(false);
+    expect(retirable.some((file) => file.startsWith(`${path.posix.dirname(gen2[1]!.manifestPath)}/`))).toBe(true);
+    expect(classification.keptFileCounts.pinned_dir).toBe(3);
+  });
+
+  it("keeps a file whose content no kept copy holds, and never lets two candidates vouch for each other", async () => {
+    const vaultRoot = await createVault();
+    // Same value, different number lexeme: no ledger change, but not the same original JSON.
+    const relexed = searchBundle([lab]).replace('"value":101', '"value":101.0');
+    const changedHtml = Buffer.from("<html><body><p>Synthetic visit note</p><!-- regenerated --></body></html>");
+    const variant = dailyPages({ labContent: relexed, noteHtml: changedHtml });
+    // Gen 3 unbound too, so its copy is a candidate rather than a kept holder.
+    const { gen2 } = await seedDailyRuns(vaultRoot, variant, variant, false);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    const [labPage] = await manifestFiles(gen2[0]!.manifestPath, vaultRoot);
+    const noteAttachment = (await manifestFiles(gen2[2]!.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    expect(retirable).not.toContain(labPage);
+    expect(retirable).not.toContain(noteAttachment);
+    expect(classification.keptFileCounts.unproven_page).toBe(2);
+    expect(classification.keptFileCounts.unproven_attachment).toBe(2);
+  });
+
+  it("finds nothing retirable when pin state cannot be read", async () => {
+    const vaultRoot = await createVault();
+    await seedDailyRuns(vaultRoot);
+    const shard = path.join(vaultRoot, "ledger/clinical-change-receipts", `${clinicalChangeRunRef("run_corrupt")}.jsonl`);
+    await writeFile(shard, `${JSON.stringify({ schema: "murph.clinical-change-receipt.v99" })}\n`);
+    const unreadable = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(unreadable.unreadablePins).toBe(true);
+    expect(unreadable.retirableBatches).toEqual([]);
+    await rm(shard);
+
+    const enrichment = path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment");
+    await mkdir(enrichment, { recursive: true });
+    await writeFile(path.join(enrichment, "pending.json"), JSON.stringify({ pending: [sha256("missing-job")] }));
+    expect((await classifyClinicalRawRetirement({ vaultRoot })).unreadablePins).toBe(true);
+  });
+
+  it("refuses to go on when pin state turns unreadable before the locked recheck", async () => {
+    const vaultRoot = await createVault();
+    await seedDailyRuns(vaultRoot);
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(classification.retirableFileCount).toBeGreaterThan(0);
+    const enrichment = path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment");
+    await mkdir(enrichment, { recursive: true });
+    await writeFile(path.join(enrichment, "pending.json"), JSON.stringify({ pending: [sha256("missing-job")] }));
+    await expect(recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification }))
+      .rejects.toThrow("pin state could not be read");
+  });
+
+  it("lists an attachment two documents share once, and retires it once", async () => {
+    const vaultRoot = await createVault();
+    const docA = documentReference("doc-shared-a", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+    const docB = documentReference("doc-shared-b", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+    const boilerplate = Buffer.from("<html><body><p>Synthetic shared summary</p></body></html>");
+    const pages = (): BatchPageSpec[] => [{
+      slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+      content: searchBundle([docA, docB]),
+      attachments: [
+        { resourceId: "doc-shared-a", mediaType: "text/html", bytes: boilerplate },
+        { resourceId: "doc-shared-b", mediaType: "text/html", bytes: boilerplate },
+      ],
+    }];
+    await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-11-20T01:00:00.000Z", pages: pages(), bound: false });
+    const [gen2] = await importRun({ vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-11-21T01:00:00.000Z", pages: pages(), bound: false });
+    await importRun({ vaultRoot, runId: "run_gen_7", generation: 7, fetchedAt: "2026-12-07T01:00:00.000Z", pages: pages() });
+    const controlVault = await copyVault(vaultRoot);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const sharedPath = `${path.posix.dirname(gen2!.manifestPath)}/attachments/${sha256(boilerplate)}.bin`;
+    expect(retirablePaths(classification).filter((file) => file === sharedPath)).toHaveLength(1);
+
+    await retireAll(vaultRoot, classification);
+    expect(await exists(vaultRoot, sharedPath)).toBe(false);
+    await expectSameVaultReads(vaultRoot, controlVault);
+  });
+
+  it("keeps an attachment with a storage sidecar, and never counts one as a holder", async () => {
+    const vaultRoot = await createVault();
+    const { gen1, gen2, gen3, gen7 } = await seedDailyRuns(vaultRoot, dailyPages(), dailyPages(), false);
+    const attachmentOf = async (batch: { manifestPath: string }) =>
+      (await manifestFiles(batch.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    const [gen1Attachment, gen2Attachment, gen3Attachment, gen7Attachment] = await Promise.all(
+      [gen1[2]!, gen2[2]!, gen3[2]!, gen7[2]!].map(attachmentOf),
+    );
+    expect(retirablePaths(await classifyClinicalRawRetirement({ vaultRoot }))).toContain(gen3Attachment);
+    // Sidecars on every other copy: gen 2 stays for its own sidecar, and gen 3 is left with no holder.
+    for (const file of [gen1Attachment, gen2Attachment, gen7Attachment]) {
+      await writeFile(path.join(vaultRoot, `${file}.storage.json`), "{}");
+    }
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    for (const file of [gen1Attachment, gen2Attachment, gen3Attachment]) expect(retirable).not.toContain(file);
+    expect(classification.keptFileCounts.sidecar).toBeGreaterThanOrEqual(1);
+    expect(classification.keptFileCounts.unproven_attachment).toBe(1);
+  });
+
+  it("drops files the locked recheck finds named, and refuses a batch whose manifest changed", async () => {
+    const vaultRoot = await createVault();
+    const { gen2 } = await seedDailyRuns(vaultRoot);
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const gen2Directory = path.posix.dirname(gen2[1]!.manifestPath);
+    expect(classification.retirableBatches.some((batch) => batch.directory === gen2Directory)).toBe(true);
+
+    const repeatDirectory = path.join(vaultRoot, ".runtime/operations/clinical-records/repeat-evidence");
+    await mkdir(repeatDirectory, { recursive: true });
+    await writeFile(path.join(repeatDirectory, `${sha256("late-locator")}.json`), JSON.stringify({
+      schema: "murph.clinical-repeat-evidence.v1",
+      pages: [{ manifestPath: gen2[1]!.manifestPath, sha256: gen2[1]!.manifestSha256, generation: 2 }],
+    }));
+    const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });
+    expect(rechecked.some((batch) => batch.directory === gen2Directory)).toBe(false);
+    expect(rechecked.length).toBe(classification.retirableBatches.length - 1);
+
+    const [first] = rechecked;
+    const stale = { ...first!, manifestSha256: sha256("another manifest") };
+    await expect(retireClinicalRawBatches({ vaultRoot, batches: [stale], retiredAt: "2026-12-08T00:00:00.000Z" }))
+      .rejects.toThrow("changed before retirement commit");
+    for (const file of first!.files) expect(await exists(vaultRoot, file.relativePath)).toBe(true);
+  });
+
+  it("stops at once when asked to yield or abort", async () => {
+    const vaultRoot = await createVault();
+    await seedDailyRuns(vaultRoot);
+    await expect(classifyClinicalRawRetirement({ vaultRoot, shouldYield: () => true }))
+      .rejects.toBeInstanceOf(ClinicalDuplicateCleanupYieldedError);
+    await expect(classifyClinicalRawRetirement({ vaultRoot, signal: AbortSignal.abort() })).rejects.toThrow();
+  });
+});
+
+describe("chunkClinicalRawRetirement", () => {
+  it("packs whole batches into commits of about 400 files", () => {
+    const batch = (name: string, count: number): RetirableClinicalBatch => ({
+      directory: `raw/clinical/fhir/conn/${name}`,
+      manifestSha256: sha256(name),
+      files: Array.from({ length: count }, (_, index) => ({ relativePath: `raw/clinical/fhir/conn/${name}/p-${index}.json`, sha256: sha256(`${name}${index}`), byteLength: 1 })),
+    });
+    const chunks = chunkClinicalRawRetirement([batch("a", 300), batch("b", 100), batch("c", 50), batch("d", 400)]);
+    expect(chunks.map((chunk) => chunk.map((entry) => entry.directory.split("/").pop()))).toEqual([["a", "b"], ["c"], ["d"]]);
+  });
+});
+
+describe("clinicalPageResourceDigests", () => {
+  it("digests each resource's original JSON, skips search diagnostics, and refuses unidentifiable pages", () => {
+    const plain = clinicalPageResourceDigests(searchBundle([lab]));
+    const withOutcome = clinicalPageResourceDigests(searchBundle([lab, { resourceType: "OperationOutcome", id: "oo-1", issue: [] }]));
+    const relexed = clinicalPageResourceDigests(searchBundle([lab]).replace('"value":101', '"value":101.0'));
+    expect(plain).toHaveLength(1);
+    expect(withOutcome).toEqual(plain);
+    expect(relexed).not.toEqual(plain);
+    expect(clinicalPageResourceDigests(searchBundle([{ ...lab, id: undefined }]))).toBeNull();
+    expect(clinicalPageResourceDigests("{")).toBeNull();
+    expect(clinicalPageResourceDigests(searchBundle([]))).toEqual([]);
+  });
+});

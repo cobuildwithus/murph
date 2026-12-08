@@ -34,7 +34,7 @@ vi.mock('../src/assistant/codex-turn-runner.js', async (importOriginal) => {
 const cleanupPaths: string[] = []
 const target = createAssistantModelTarget({
   approvalPolicy: 'never',
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   modelProvider: 'hosted-openai',
   provider: 'codex-cli',
   reasoningEffort: 'medium',
@@ -104,7 +104,8 @@ describe('synthetic group/private handoff flow', () => {
       .mockImplementationOnce(async (input) => {
         expect(input.resolvedSession.sessionId).toBe(initial.session.sessionId)
         expect(input.resolvedSession.target).toEqual(target)
-        expect(input.resolvedSession.codexResume).toBeNull()
+        // The group thread is kept; its bookmark puts the handoff in history.
+        expect(input.resolvedSession.codexResume).toEqual(nativeResume)
         await expect(listAssistantTranscriptEntries(
           vaultRoot,
           initial.session.sessionId,
@@ -147,8 +148,8 @@ describe('synthetic group/private handoff flow', () => {
     })
 
     expect(handoff.session).toMatchObject({
-      codexResume: null,
-      resumeState: null,
+      codexResume: nativeResume,
+      resumeState: nativeResume,
       sessionId: initial.session.sessionId,
       target,
     })
@@ -196,7 +197,6 @@ function createProviderTurn(input: {
     route: input.input.route,
     session: input.input.resolvedSession,
     stderr: '',
-    stdout: '',
     transcriptResponse: input.response,
     usage: null,
     workingDirectory: input.input.plan.requestedWorkingDirectory,

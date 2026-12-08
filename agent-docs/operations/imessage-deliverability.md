@@ -98,6 +98,30 @@ Read and apply this guide when touching any of these surfaces:
    - Do not send to purchased, scraped, or otherwise untrusted contact lists.
    - Only message people with a clear user/product relationship and an expected reason to hear from Murph.
 
+## Investigating delayed inbound iMessages
+
+Run the read-only timeline for the hour ending now. To investigate a past incident,
+pass `-v end_utc=<ISO-8601 timestamp with UTC offset>` before `-f`.
+
+```sh
+murph-prod-psql-ro -f apps/web/scripts/linq-webhook-timeline.sql
+```
+
+A long `message_to_event` places the delay before Linq created the webhook.
+A long `event_to_webhook` places it between event creation and Web intake.
+The mailbox uses Linq's `received_at`, then `sent_at`, then event creation time
+when both message timestamps are missing. In that last case the first interval
+is zero and the upstream delay is unknown. The Vercel route log
+`hosted-onboarding.route.linq-webhook.ingress` records which clock was available.
+
+Each timeline row is an accepted mailbox message with an exact provider-event
+match. A blank model or delivery timestamp means that trace lacks the stamp.
+Group replies can have a sent status without a delivery receipt. If the event
+count is zero, check production Vercel request logs for
+`/api/hosted-onboarding/linq/webhook` over the same window. Failed requests can
+leave no event row. If there are no requests either, check Linq's webhook
+delivery history and recheck after traffic resumes to catch late arrivals.
+
 ## Production conversation canary
 
 The hourly Linq canary uses one explicitly configured Photon identity that
@@ -109,7 +133,7 @@ staggered hourly schedule; manual dispatch remains available for recovery. Every
 run first resolves the actual Vercel production deployment, verifies exact
 deployment identity and protected-main ancestry, then resets only that identity through the
 fixed-target production route. The recreated canary member uses its existing
-assistant-model preference to keep all runtime turns on GPT-5.6 Luna.
+assistant-model preference to keep all runtime turns on GPT-6 Luna.
 
 The canary must not log phone numbers, message text, chat or message ids, SDK
 errors, or provider bodies. It reports only bounded reset counts and per-turn
@@ -279,7 +303,7 @@ If the answer is unknown, do not assume the path is safe. Add the missing guard,
 
 ## Murph Hosted Automation Engagement
 
-The 28-day inactivity pause belongs to proactive iMessage delivery, not to
+The 90-day inactivity pause belongs to proactive iMessage delivery, not to
 member-wide runtime admission. Email, Telegram and other channels remain
 runnable under their ordinary access, consent and AI-usage rules. Known SMS and
 RCS service projections bypass this pause too; an unknown Linq service retains
@@ -292,7 +316,7 @@ does not automatically replay the failed intent; later eligible scheduled
 occurrences use their ordinary delivery path. It does not hold the system mailbox
 or another channel's scheduled work behind a member-wide blocked wake.
 
-The policy keeps `hosted_linq_daily_state` and the existing 28-day window.
+The policy keeps `hosted_linq_daily_state` and the existing 90-day window.
 Accepted meal captures and Telegram/email conversations retain their existing
 qualification as explicit member engagement, including consumed or
 content-retired metadata within structural retention. Exact accepted Linq
@@ -309,6 +333,39 @@ and its bound room are revalidated against the fresh exact two-player provider
 audience. This allows the requested proposal in a newly created chat with no
 inbound history. Cancelled, replaced or expired proposals cannot qualify;
 provider health, route, runtime access and dispatch deduplication still apply.
+The `game-both-win:` lifecycle family is guarded under the game lock before
+provider dispatch, including retries. It requires a retained, unskipped receipt,
+a live bound pair game with a still-earnable offer and no waiting change.
+The compatible reader ships before any offer reservation or both-win writer.
+The writer uses the existing player proposal and other-player approval; a bare
+yes to an offer cannot name a prize. The `both_win` lifecycle reserves one
+`game-both-win:<gameId>` offer after a qualifying post, credit or restore, with
+`sourceRef` equal to the game id so a block skips it. It uses `require_send` in
+the existing bound chat. The existing receipt drain honors `retryAfterAt`, set
+to the latest of the two players' unchanged `morningAfter` results (null falls
+back to now). No new timer or sweep is added, and delivery never repeats the
+morning window check. Generation, queued wake recovery and final dispatch
+skip an offer that is no longer due, has a waiting change or has lost its chat;
+a skipped receipt is never offered again.
+The offer notice carries the pair's first names and tasks, the current prize
+or dare, the prize or dare of earlier settled games between the same two
+players that were bound to this same chat (never one from another chat or
+no chat, because a pair's chat can hold other people), and the latest 40 messages the two players sent in that same room since
+the game started, read with the bounded reader the missed-day notice uses. It
+carries no private label and nothing from another room.
+Game evening room check-ins validate their frozen game and chat witness but do
+not inherit the game-proposal inactivity exemption. They stay subject to the
+90-day pause, the three-accepted-evening unanswered pause and the half-hour
+send deadline.
+Private game evening check-ins also require saved text consent, current private
+AI access and usage, an existing deliverable direct thread, an open game not
+covered by a room check-in, and an unchanged frozen member/date/game witness.
+Their half-hour deadline, three-accepted-evening unanswered pause and 90-day
+pause apply at publication and dispatch. New-person and changed-rhythm game
+offers use the same existing direct thread, wait until 09:00 local after an
+overnight start, and expire 24 hours after game start. They are bounded
+output-only notifications; a reply resumes ordinary direct coaching and may
+write only the replying member's reminder setting.
 Engagement never substitutes for route, consent, or AI-usage authorization.
 
 Deploy the runtime reader for `automation_engagement_paused` delivery blocks
@@ -363,6 +420,35 @@ fetch to attachment typing. Preparation and the foreground turn must retain
 that same function identity so the existing typing claim can transfer without
 another provider start. An explicitly absent invocation provider overrides the
 bridge's original provider; standalone imports retain their supplied provider.
+
+## Daily hospital record texts
+
+Daily admission freezes the verified participant, assigned line and private chat
+only after Web verifies serving revision 4 for the runner and port. At provider
+entry Web authorizes only that run and exact private thread. Every bubble of a
+detail reply must belong to the turn bound by the encrypted checkpoint. Linq
+may select iMessage, RCS or SMS. With texts on by default, one scheduled turn
+reviews the daily run’s records. An exhausted allowance or unavailable model
+holds the review silently. Each attempt, including
+a retry or another bubble, must recheck the run, preference, named approvals,
+private recipient, proactive pause, line health and recipient-region window.
+A group, replacement thread or different channel cannot receive the text.
+Losing the first text bubble’s dispatch response before Web records a provider attempt can leave it unsent and ends the rest of that reply.
+Detail uses the ordinary native voice memo. If Web granted its dispatch and
+the runner lost the result, the outbox abandons the ambiguous memo and the
+run counts as attempted. Other saved bubbles still require their own keys and
+fresh authorization. A transcript fallback is safe after a definite rejection.
+
+Linq can echo the sent text in a signed outbound receipt. Web verifies the body
+in memory and discards echoed text before persistence, logging, tracing or
+orchestration. Ordinary deliveries retain sanitized provider failure reasons
+for operations. Clinical deliveries discard both failure and provider reasons.
+Web accepts receipts with an unknown owner. It clears both reasons if a clinical
+dispatch is pending in the receipt’s chat, or in any chat when the receipt
+omits the chat ID. Otherwise it retains the sanitized reasons. Web's terminal
+retry excludes clinical deliveries by their opaque delivery template before
+fetching any message parts. A definite terminal failure consumes an attempted
+clinical occurrence. Admission remains closed through the reader rollout.
 
 ## Prompt and copy guidance
 
@@ -453,6 +539,12 @@ Design messaging flows to earn genuine replies early, then keep letting current 
   Current Web code does not advance the legacy generic provider
   status/timestamp/event triplet; it remains a coherent prior-build
   compatibility snapshot until the post-drain contract migration consumes it.
+- A definite `message.failed` receipt marks the line's delivery health
+  `warning` until a newer delivered receipt. Linq code 4006 ("Delivery
+  uncertain. Message may still go out.") is the exception: it is recorded on the
+  delivery and the line's failure counters but leaves line health unchanged.
+  It says nothing about the line, and a warning removes the line from new-member
+  assignment, so with one line a new member would get no line at all.
 - Keep Linq chat health as a content-free latest-state projection keyed by the
   blinded chat identifier. Webhooks are the fast path; bounded inventory
   reconciliation repairs missed or silence-driven changes without calling Linq

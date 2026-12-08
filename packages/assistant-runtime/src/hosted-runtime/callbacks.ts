@@ -1,3 +1,5 @@
+import { readProjectableVaultTimeZone } from "./vault-share-projection.ts";
+import { clinicalBlockDisposition, CLINICAL_TEXT_TRANSPORT_BLOCK, CLINICAL_REPLY_DEFERRED } from "@murphai/hosted-execution/clinical-records-boundary";
 import type { HostedWorkspaceArtifactMaterializer } from "./models.ts";
 import type { HostedWorkspaceState } from "@murphai/hosted-execution/runtime-control";
 import { parseHostedExecutionResolvedLinqDeliveryRoute } from "@murphai/hosted-execution/routes";
@@ -16,6 +18,8 @@ import {
 } from "@murphai/contracts";
 import {
   buildHostedExecutionSafeErrorDiagnostics,
+  HOSTED_AGE_READY_KEY_PREFIX,
+  nextAgeTextAttempt,
   createHostedExecutionPrivateAssistantAskCompletionDeliveryKey,
   createHostedExecutionReviewedAssistantAskCompletionDeliveryKey,
   emitHostedExecutionStructuredLog,
@@ -63,6 +67,7 @@ import {
   isAssistantOutboxReplyBubbleSuccessor,
   listAssistantCronPendingDeliveryIntentIds,
   listAssistantOutboxIntents,
+  listAssistantOutboxIntentsForTurns,
   markAssistantOutboxIntentMirrorTerminalById,
   markAssistantOutboxMessageVolumeReceiptRecorded,
   normalizeAssistantDeliveryError,
@@ -137,6 +142,8 @@ import {
   buildHostedTelegramChannelEnv,
   buildHostedTelegramVoiceMemoChannelEnv,
 } from "./channel-activity.ts";
+import { uploadLinqAttachment } from "@murphai/operator-config/linq-runtime";
+import { guardHostedRecapVideoFetch, RECAP_VIDEO_LINQ_ATTACHMENT, resolveHostedRecapVideoAttachment } from "./recap-video-attachment.ts";
 import {
   looksLikeHostedProviderRedactedLinqTarget,
   sendHostedProviderLinqMessage,
@@ -218,6 +225,17 @@ export interface CollectHostedAssistantDeliverySideEffectsInput {
   workspace?: Pick<HostedWorkspaceState, "checkpointedAt"> | null;
 }
 
+function readStoredOutboxIntentsForCollection(request: {
+  includeBackgroundDueIntents: boolean;
+  preferredEffectIds: readonly string[];
+  preferredIntentIds: readonly string[];
+  vaultRoot: string;
+}) {
+  return request.includeBackgroundDueIntents || request.preferredEffectIds.length > 0
+    ? listAssistantOutboxIntents(request.vaultRoot)
+    : listAssistantOutboxIntentsForTurns(request.vaultRoot, request.preferredIntentIds);
+}
+
 export async function collectHostedAssistantDeliverySideEffects(
   input: CollectHostedAssistantDeliverySideEffectsInput,
 ): Promise<HostedAssistantDeliveryEffect[]> {
@@ -229,7 +247,7 @@ export async function collectHostedAssistantDeliverySideEffects(
     vaultRoot: input.vaultRoot,
   };
   const now = new Date();
-  const storedIntents = await listAssistantOutboxIntents(request.vaultRoot);
+  const storedIntents = await readStoredOutboxIntentsForCollection(request);
   if (request.includeBackgroundDueIntents) {
     queueHostedAssistantPendingMessageVolumeReceipts({
       effectsPort: input.messageVolumeReceiptPort ?? null,
@@ -313,22 +331,9 @@ export async function collectHostedAssistantDeliverySideEffects(
       }
     }
 
-    if (
-      intent.status === "retryable"
-      && !intent.deliveryTransportIdempotent
-      && intent.lastError?.code === "ASSISTANT_DELIVERY_CONFIRMATION_PENDING"
-      && !hasHostedAssistantOutboxConfirmationRetryPath(intent)
-    ) {
-      continue;
-    }
-
-    if (
-      !sendingWakeAt
-      && !shouldDispatchAssistantOutboxIntent(intent, now)
-    ) {
-      continue;
-    }
-
+    if (awaitingProviderConfirmation(intent)) continue;
+    if (!sendingWakeAt && !shouldDispatchAssistantOutboxIntent(intent, now)) continue;
+    if (await deferQuietAgeText(intent, request.vaultRoot, now)) continue;
     candidates.push(intent);
   }
 
@@ -436,24 +441,16 @@ function buildHostedAssistantDeliveryEffects({
   intents: readonly AssistantOutboxIntent[];
   workspace: Pick<HostedWorkspaceState, "checkpointedAt"> | null | undefined;
 }): HostedAssistantDeliveryEffect[] {
-  const obligationBoundaryKeys = new Set(
-    intents.filter(hostedLinqIntentCarriesDurableObligation)
+  // Replies never wait on publication. A Linq boundary carrying a parked
+  // approval cycle or a settlement obligation sends inline, then requests an
+  // immediate snapshot that makes the obligation durable.
+  const publishAfterBoundaryKeys = new Set(
+    intents.filter((intent) => hostedLinqIntentCarriesDurableObligation(intent)
+      || (intent.channel === "linq"
+        && hostedAssistantIntentOwesProviderSend(intent)
+        && assistantOutboxIntentIntrinsicallyRequiresTerminalConfirmation(intent)))
       .map(readHostedAssistantDeliveryBoundaryKey),
   );
-  const settlementBoundaryKeys = new Set(
-    intents.filter((intent) => intent.channel === "linq"
-      && hostedAssistantIntentOwesProviderSend(intent)
-      && assistantOutboxIntentIntrinsicallyRequiresTerminalConfirmation(intent))
-      .map(readHostedAssistantDeliveryBoundaryKey),
-  );
-  for (const intent of intents) {
-    const boundaryKey = readHostedAssistantDeliveryBoundaryKey(intent);
-    if (settlementBoundaryKeys.has(boundaryKey)
-      && hostedAssistantIntentOwesProviderSend(intent)
-      && !intent.deliveryTransportIdempotent) {
-      obligationBoundaryKeys.add(boundaryKey);
-    }
-  }
   const claimedBoundaryKeys = new Set<string>();
   const effects: HostedAssistantDeliveryEffect[] = [];
   for (const [candidates, phase] of [
@@ -466,15 +463,14 @@ function buildHostedAssistantDeliveryEffects({
       const effect = buildHostedAssistantDeliveryEffectFromIntent(intent, phase);
       if (
         hostedAssistantIntentRetryNeedsPublishedClaim(intent, workspace?.checkpointedAt)
-        || (hostedAssistantIntentOwesProviderSend(intent) && (
-          (intent.channel === "telegram" && intent.media.some((media) => media.kind === "vault_file"))
-          || obligationBoundaryKeys.has(boundaryKey)
-        ))
+        || (hostedAssistantIntentOwesProviderSend(intent)
+          && intent.channel === "telegram"
+          && intent.media.some((media) => media.kind === "vault_file"))
       ) {
         effect.publishBeforeDispatch = true;
         // A blocked successor must get its own published claim in a later pass.
         if (!intent.deliveryTransportIdempotent) claimedBoundaryKeys.add(boundaryKey);
-      } else if (settlementBoundaryKeys.has(boundaryKey)) {
+      } else if (publishAfterBoundaryKeys.has(boundaryKey)) {
         effect.publishAfterDispatch = true;
       }
       effects.push(effect);
@@ -482,6 +478,28 @@ function buildHostedAssistantDeliveryEffects({
   }
 
   return effects;
+}
+
+function awaitingProviderConfirmation(intent: AssistantOutboxIntent): boolean {
+  return intent.status === "retryable"
+    && !intent.deliveryTransportIdempotent
+    && intent.lastError?.code === "ASSISTANT_DELIVERY_CONFIRMATION_PENDING"
+    && !hasHostedAssistantOutboxConfirmationRetryPath(intent);
+}
+
+async function deferQuietAgeText(intent: AssistantOutboxIntent, vault: string, now: Date) {
+  if (!intent.deliveryIdempotencyKey?.startsWith(HOSTED_AGE_READY_KEY_PREFIX)
+    || !hostedAssistantIntentOwesProviderSend(intent)) return false;
+  const later = nextAgeTextAttempt(now, await readProjectableVaultTimeZone(vault));
+  if (!later) return false;
+  await saveAssistantOutboxIntentIfUnchanged({
+    vault,
+    expectedDedupeKey: intent.dedupeKey,
+    expectedStatus: intent.status,
+    expectedUpdatedAt: intent.updatedAt,
+    intent: { ...intent, status: "retryable", nextAttemptAt: later.toISOString(), updatedAt: now.toISOString() },
+  });
+  return true;
 }
 
 function hostedAssistantIntentOwesProviderSend(intent: AssistantOutboxIntent): boolean {
@@ -494,6 +512,7 @@ function hostedAssistantIntentRetryNeedsPublishedClaim(
   intent: AssistantOutboxIntent,
   workspaceCheckpointedAt: string | null | undefined,
 ): boolean {
+  if (intent.deliveryIdempotencyKey?.startsWith("clinical-change:")) return true;
   return !intent.deliveryTransportIdempotent
     && intent.operation?.kind !== "message-reaction"
     && hostedAssistantIntentOwesProviderSend(intent)
@@ -825,7 +844,7 @@ async function preflightHostedAssistantVaultFileDispatch(input: {
   };
 }
 
-async function preflightHostedAssistantDispatch(input: {
+type HostedAssistantDispatchPreflightInput = {
   onEvent?: (event: AssistantRunEvent) => void;
   actionApprovalPort: HostedRuntimeActionApprovalPort | null;
   effectsPort: Pick<HostedRuntimeEffectsPort, "assertLinqRecentInboundEngagement">;
@@ -835,7 +854,15 @@ async function preflightHostedAssistantDispatch(input: {
   payload: HostedAssistantDeliveryPayload;
   signal: AbortSignal | null;
   vaultRoot: string;
-}): Promise<AssistantOutboxDispatchPreflightResult> {
+};
+
+function preflightHostedAssistantDispatch(input: HostedAssistantDispatchPreflightInput): Promise<AssistantOutboxDispatchPreflightResult> {
+  return input.intent.deliveryIdempotencyKey?.startsWith("clinical-change:")
+    ? preflightClinicalDispatch(input)
+    : preflightHostedAssistantApprovals(input);
+}
+
+async function preflightHostedAssistantApprovals(input: HostedAssistantDispatchPreflightInput): Promise<AssistantOutboxDispatchPreflightResult> {
   const vaultFile = await preflightHostedAssistantVaultFileDispatch({
     onEvent: input.onEvent,
     actionApprovalPort: input.actionApprovalPort,
@@ -953,6 +980,46 @@ async function preflightHostedAssistantDispatch(input: {
     });
   }
   return { action: "continue" };
+}
+
+async function preflightClinicalDispatch(input: HostedAssistantDispatchPreflightInput): Promise<AssistantOutboxDispatchPreflightResult> {
+  const { intent } = input;
+  const target = intent.threadId;
+  const authority = target && intent.channel === "linq" && intent.threadIsDirect
+    ? await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
+        answeredMailboxItemIds: intent.answeredMailboxItemIds, authorityCheckOnly: true, effectsPort: input.effectsPort,
+        directRecipientPhoneNumber: null, fromPhoneNumber: null, homeRouteFallbackAllowed: false,
+        idempotencyKey: intent.deliveryIdempotencyKey, intentId: intent.intentId, replyToMessageId: intent.replyToMessageId,
+        signal: input.signal, target, targetKind: "thread",
+      }).catch((error: unknown) => {
+        if (error instanceof VaultCliError && error.code === "ASSISTANT_CLINICAL_REPLY_AUTHORITY_UNAVAILABLE") {
+          return { deliveryBlockCode: CLINICAL_TEXT_TRANSPORT_BLOCK } as HostedRuntimeLinqRecentInboundEngagementResult;
+        }
+        throw error;
+      }) : null;
+  // An older host can return a valid ordinary route without any clinical policy.
+  if (authority?.clinicalReplyAuthorized && !authority.deliveryBlockCode
+    && input.payload.idempotencyKey === intent.deliveryIdempotencyKey && !input.payload.explicitTarget
+    && input.payload.channel === "linq" && input.payload.threadIsDirect && input.payload.threadId === target
+    && input.payload.bindingDeliveryKind === "thread" && input.payload.bindingDeliveryTarget === target) {
+    return preflightHostedAssistantApprovals(input);
+  }
+  const block = authority?.deliveryBlockCode ?? CLINICAL_TEXT_TRANSPORT_BLOCK;
+  const deferred = target && authority && !authority.clinicalReplyAuthorized
+    && clinicalBlockDisposition(block) === "hold";
+  if (deferred) {
+    const { intent: parked } = await saveAssistantOutboxIntentIfUnchanged({ vault: input.vaultRoot,
+      expectedDedupeKey: intent.dedupeKey, expectedStatus: intent.status, expectedUpdatedAt: intent.updatedAt,
+      intent: { ...intent, status: "retryable", updatedAt: input.now.toISOString(), nextAttemptAt: null,
+        lastError: { code: CLINICAL_REPLY_DEFERRED, message: "Waiting for the next authorized private delivery." } } });
+    return { action: "stop", intent: parked };
+  }
+  const failed = await markAssistantOutboxIntentMirrorTerminalById({
+    error: createAssistantDeliveryTerminalError( `ASSISTANT_LINQ_EGRESS_${block.toUpperCase()}`, "Clinical notification delivery is blocked."),
+    intentId: intent.intentId, onEvent: input.onEvent, onlyCurrentStatuses: ["pending", "retryable"],
+    status: "failed", vault: input.vaultRoot,
+  });
+  return { action: "stop", intent: failed ?? intent };
 }
 
 function isHostedPrivateAssistantAskCompletionIntent(
@@ -1416,27 +1483,6 @@ function isHostedSignupWelcomeDeliveryIdempotencyKey(
   return isHostedMemberSignupWelcomeDeliveryIdentity(idempotencyKey);
 }
 
-function hostedAssistantDeliveryRecipientKeysOverlap(
-  payload: HostedAssistantDeliveryPayload,
-  keys: ReadonlySet<string>,
-): boolean {
-  return buildHostedAssistantDeliveryRecipientKeys(payload).some((key) => keys.has(key));
-}
-
-function buildHostedAssistantDeliveryRecipientKeys(
-  payload: HostedAssistantDeliveryPayload,
-): string[] {
-  const channel = payload.channel?.trim() || null;
-  if (!channel) {
-    return [];
-  }
-
-  return [
-    ...buildHostedAssistantDeliveryRouteKeys(payload),
-    payload.actorId ? `${channel}:actor:${payload.actorId}` : null,
-  ].filter((key): key is string => key !== null);
-}
-
 function buildHostedAssistantDeliveryRouteKeys(
   payload: HostedAssistantDeliveryPayload,
 ): string[] {
@@ -1872,11 +1918,16 @@ function readHostedAssistantDeliveryCandidateCreatedAt(
 
 export async function resolveHostedAssistantOutboxNextWakeAt(input: {
   now?: Date;
+  preferredIntentIds?: readonly string[];
+  persistedWakeAt?: string | null;
   vaultRoot: string;
 }): Promise<string | null> {
+  let wakeAt = input.persistedWakeAt ?? null;
+  if (input.preferredIntentIds?.length === 0) return wakeAt;
   const now = input.now ?? new Date();
-  const intents = await listAssistantOutboxIntents(input.vaultRoot);
-  let wakeAt: string | null = null;
+  const intents = input.preferredIntentIds
+    ? await listAssistantOutboxIntentsForTurns(input.vaultRoot, input.preferredIntentIds)
+    : await listAssistantOutboxIntents(input.vaultRoot);
 
   for (const boundaryIntents of groupHostedAssistantDeliveryBoundaryIntents(
     intents,
@@ -1969,6 +2020,7 @@ function resolveHostedAssistantOutboxIntentWakeAt(
   intent: AssistantOutboxIntent,
   now: Date,
 ): string | null {
+  if (intent.lastError?.code === CLINICAL_REPLY_DEFERRED) return null;
   switch (intent.status) {
     case "awaiting_approval":
     case "pending":
@@ -2369,7 +2421,7 @@ export async function drainHostedPreparedAssistantDeliveries(input: {
     yieldedEffectCount: number;
   }) => void;
   materializeWorkspaceArtifacts?: HostedWorkspaceArtifactMaterializer | null;
-  platform?: Pick<HostedRuntimePlatform, "logPort" | "voicePort"> | null;
+  platform?: Pick<HostedRuntimePlatform, "logPort"> | null;
   platformEnv?: Readonly<Record<string, string>>;
   preparedDispatches?: readonly HostedAssistantDeliveryPreparedDispatch[] | null;
   providerFetch?: typeof fetch | null;
@@ -2946,6 +2998,14 @@ function assertHostedBackgroundDeliveryNotYielded(input: {
       new HostedBackgroundDeliveryYieldedError(),
     );
   }
+}
+
+async function assertAgeTextWindow(key: string | null | undefined, vaultRoot: string | null | undefined) {
+  if (!key?.startsWith(HOSTED_AGE_READY_KEY_PREFIX)) return;
+  const zone = vaultRoot ? await readProjectableVaultTimeZone(vaultRoot) : null;
+  if (nextAgeTextAttempt(new Date(), zone)) throw markHostedDeliveryPreProviderRetryable(
+    new VaultCliError("AGE_TEXT_QUIET_HOURS", "Waiting for daytime delivery.", { retryable: true }),
+  );
 }
 
 async function assertHostedDeliveryCanEnterProvider(input: {
@@ -3547,7 +3607,7 @@ async function deliverHostedPreparedAssistantDelivery(input: {
   linqEnv: NodeJS.ProcessEnv;
   linqDeliveryContexts: readonly HostedAssistantLinqDeliveryContext[];
   materializeWorkspaceArtifacts?: HostedWorkspaceArtifactMaterializer | null;
-  platform: Pick<HostedRuntimePlatform, "logPort" | "voicePort"> | null;
+  platform: Pick<HostedRuntimePlatform, "logPort"> | null;
   preparedDispatch: HostedAssistantDeliveryPreparedDispatch | null;
   telegramEnv: NodeJS.ProcessEnv;
   telegramVoiceMemoEnv: NodeJS.ProcessEnv;
@@ -3670,18 +3730,11 @@ async function deliverHostedPreparedAssistantDelivery(input: {
       trackMessageVolumeReceipt:
         input.effectsPort.recordOutboundMessageVolumeReceipt !== undefined,
       dependencies: {
-        sendVoice: async (request) => {
-          const voicePort = input.platform?.voicePort;
-          if (!voicePort) {
-            throw Object.assign(new VaultCliError(
-              "ASSISTANT_VOICE_DELIVERY_UNAVAILABLE",
-              "The accepted voice call is no longer available.",
-            ), { deliveryMayHaveSucceeded: false, retryable: false });
-          }
-          await assertHostedDeliveryCanEnterProvider(input);
-          providerDispatchEntered = true;
-          await voicePort.speak(request);
-          await assertHostedDeliveryLiveNow(input);
+        sendVoice: async () => {
+          throw Object.assign(new VaultCliError(
+            "ASSISTANT_VOICE_DELIVERY_UNAVAILABLE",
+            "Browser live voice is no longer available.",
+          ), { deliveryMayHaveSucceeded: false, retryable: false });
         },
         sendEmail: async (request) => {
           if (request.targetKind === "participant") {
@@ -3819,11 +3872,14 @@ async function deliverHostedPreparedAssistantDelivery(input: {
                 "Hosted phone-call result Telegram delivery",
               )
             : input.providerFetch;
-          const providerFetch = privateCompletion || trackedPhoneCallResult
+          const ageText = mirrorState.intent?.deliveryIdempotencyKey?.startsWith(HOSTED_AGE_READY_KEY_PREFIX);
+          const checkProviderEntry = privateCompletion || trackedPhoneCallResult || ageText;
+          const providerFetch = checkProviderEntry
               ? createHostedProviderFetchBoundary({
                 assertProviderEntryLive: async () => {
                   try {
                     await assertHostedDeliveryCanEnterProvider(input);
+                    if (ageText) await assertAgeTextWindow(mirrorState.intent?.deliveryIdempotencyKey, input.vaultRoot);
                     if (privateCompletion) {
                       await assertHostedPrivateAssistantAskCompletionAtProviderEntry({
                         actualRoute: {
@@ -3876,7 +3932,7 @@ async function deliverHostedPreparedAssistantDelivery(input: {
             fetchImplementation: providerFetch,
             ...(input.signal ? { signal: input.signal } : {}),
           }, "Hosted assistant Telegram delivery");
-          if (!privateCompletion && !trackedPhoneCallResult) {
+          if (!checkProviderEntry) {
             providerDispatchEntered = true;
           }
           return sendTelegramMessage(request, {
@@ -4179,6 +4235,7 @@ async function deliverHostedPreparedAssistantDelivery(input: {
           vaultRoot: input.vaultRoot,
         }),
         sendLinqVoiceMemo: createHostedAssistantLinqVoiceMemoSendDependency({
+          deliveryIdempotencyKey: mirrorState.intent?.deliveryIdempotencyKey,
           assertLiveness: input.assertLiveness,
           effectsPort: input.effectsPort,
           linqEnv: input.linqEnv,
@@ -4874,6 +4931,16 @@ function createHostedLinqAppCardFallbackErrorObserver(input: {
   };
 }
 
+function canClaimAnchoredTextBeforeBuild(
+  request: Parameters<NonNullable<AssistantHostedProgressDeliveryDependencies["sendLinq"]>>[0],
+  context: HostedAssistantLinqDeliveryContext | null | undefined,
+  key: string | null,
+  needsFreshFence: boolean,
+) {
+  return !needsFreshFence && !key?.startsWith("clinical-change:") && Boolean(context?.target)
+    && Boolean(request.replyToMessageId?.trim()) && request.card == null && !request.media?.length;
+}
+
 function createHostedAssistantLinqSendDependency(input: {
   actionApprovalPort?: HostedRuntimeActionApprovalPort | null;
   assertLiveness?: () => Promise<void>;
@@ -4910,8 +4977,9 @@ function createHostedAssistantLinqSendDependency(input: {
   threadIsDirect?: boolean | null;
   vaultRoot?: string | null;
 }): NonNullable<AssistantHostedProgressDeliveryDependencies["sendLinq"]> {
+  const { effectsPort = null, intentId = null, vaultRoot = null } = input;
   const onAppCardFallbackError = createHostedLinqAppCardFallbackErrorObserver({
-    intentId: input.intentId ?? null,
+    intentId,
     platform: input.platform ?? null,
   });
   return async (request) => {
@@ -4934,13 +5002,18 @@ function createHostedAssistantLinqSendDependency(input: {
     const candidateFromPhoneNumber =
       normalizeHostedLinqDirectRecipient(request.fromPhoneNumber)
       ?? normalizeHostedLinqDirectRecipient(deliveryContext?.fromPhoneNumber);
-    const signal = mergeHostedAssistantLinqSignals(input.signal, request.signal);
+    const signal = mergeHostedAssistantLinqSignals(input.signal, request.signal) ?? null;
     const persistAppCardTextFallback = request.persistAppCardTextFallback;
     const reviewedAssistantAskCompletion = idempotencyKey?.startsWith(
       HOSTED_EXECUTION_REVIEWED_ASSISTANT_ASK_COMPLETION_DELIVERY_KEY_PREFIX,
     ) === true;
-    const includesVaultFile =
-      request.media?.some((media) => media.kind === "vault_file") === true;
+    const media = request.media ?? [];
+    const answeredMailboxItemIds = request.answeredMailboxItemIds ?? [];
+    const includesVaultFile = media.some((item) => item.kind === "vault_file");
+    // A reply anchored to an inbound goes to that inbound's chat. Web never
+    // re-homes a claiming call, so a home-route fallback flag changes nothing here.
+    const claimBeforeBuild = canClaimAnchoredTextBeforeBuild(request, deliveryContext, idempotencyKey,
+      reviewedAssistantAskCompletion || privateAssistantAskCompletion || Boolean(input.deliveryPurpose));
     const assertPrivateAssistantAskCompletionRoute = async (route: {
       fromPhoneNumber: string | null;
       kind: HostedExecutionAssistantNotificationRoute["delivery"]["kind"];
@@ -4977,13 +5050,13 @@ function createHostedAssistantLinqSendDependency(input: {
           threadId: routeContext.threadId,
           threadIsDirect: routeContext.threadIsDirect,
         },
-        effectsPort: input.effectsPort ?? null,
-        intentId: input.intentId ?? null,
-        media: request.media ?? [],
+        effectsPort,
+        intentId,
+        media,
         message: request.message,
         now: new Date(),
-        signal: signal ?? null,
-        vaultRoot: input.vaultRoot ?? null,
+        signal,
+        vaultRoot,
       });
     };
     if (privateAssistantAskCompletion) {
@@ -4996,28 +5069,29 @@ function createHostedAssistantLinqSendDependency(input: {
     const routeAuthorityStartedAtMonotonicMs = performance.now();
     const engagement =
       await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
-        answeredMailboxItemIds: request.answeredMailboxItemIds,
+        answeredMailboxItemIds,
         assistantAskFallback:
           reviewedAssistantAskCompletion
             ? isHostedReviewedAssistantAskFallbackPayload({
-                media: request.media,
+                media,
                 message: request.message,
               })
             : undefined,
-        authorityCheckOnly: true,
+        authorityCheckOnly: !claimBeforeBuild,
         directRecipientPhoneNumber: candidateDirectRecipientPhoneNumber,
-        effectsPort: input.effectsPort ?? null,
+        effectsPort,
         fromPhoneNumber: candidateFromPhoneNumber,
         homeRouteFallbackAllowed: request.homeRouteFallbackAllowed === true,
         idempotencyKey,
-        intentId: input.intentId ?? null,
+        intentId,
+        providerDispatchRetrySafe: true,
         replyToMessageId: request.replyToMessageId ?? null,
-        signal: signal ?? null,
+        signal,
         target: deliveryContext?.target ?? request.target,
         targetKind: request.targetKind ?? null,
       });
-    const routeAuthorityCheckMs =
-      performance.now() - routeAuthorityStartedAtMonotonicMs;
+    const routeAuthorityCheckMs = claimBeforeBuild
+      ? 0 : performance.now() - routeAuthorityStartedAtMonotonicMs;
     const resolvedRoute = requireHostedAssistantLinqResolvedRoute(engagement);
     const directRecipientPhoneNumber = resolvedRoute.directRecipientPhoneNumber;
     const fromPhoneNumber = resolvedRoute.fromPhoneNumber;
@@ -5049,17 +5123,17 @@ function createHostedAssistantLinqSendDependency(input: {
     const verifiedVaultFiles = await preloadApprovedHostedAssistantVaultFiles({
       actionApprovalPort: input.actionApprovalPort ?? null,
       expectedDedupeKey: input.expectedDedupeKey ?? null,
-      intentId: input.intentId ?? null,
-      media: request.media ?? [],
+      intentId,
+      media,
       signal: input.signal,
       materializeWorkspaceArtifacts: input.materializeWorkspaceArtifacts,
-      vaultRoot: input.vaultRoot ?? null,
+      vaultRoot,
     });
     const verifiedVaultImages = await preloadHostedAssistantVaultImages({
       materializeWorkspaceArtifacts: input.materializeWorkspaceArtifacts,
       signal: input.signal,
-      media: request.media ?? [],
-      vaultRoot: input.vaultRoot ?? null,
+      media,
+      vaultRoot,
     });
     let providerAttempt: {
       attemptedAt: Date;
@@ -5069,22 +5143,22 @@ function createHostedAssistantLinqSendDependency(input: {
       verifiedVaultFiles.size > 0 || verifiedVaultImages.size > 0;
     const readProviderAttempt = () => providerAttempt;
     const readResolvedEngagementInput = () => ({
-      answeredMailboxItemIds: request.answeredMailboxItemIds,
+      answeredMailboxItemIds,
       deliveryPurpose: input.deliveryPurpose ?? null,
       assistantAskFallback: reviewedAssistantAskCompletion
         ? isHostedReviewedAssistantAskFallbackPayload({
-            media: request.media,
+            media,
             message: request.message,
           })
         : undefined,
       directRecipientPhoneNumber,
-      effectsPort: input.effectsPort ?? null,
+      effectsPort,
       expectedResolvedRoute: resolvedRoute,
       fromPhoneNumber,
       homeRouteFallbackAllowed: false,
-      intentId: input.intentId ?? null,
+      intentId,
       replyToMessageId: request.replyToMessageId ?? null,
-      signal: signal ?? null,
+      signal,
       target: providerTarget,
       targetKind: providerTargetKind,
     });
@@ -5094,6 +5168,9 @@ function createHostedAssistantLinqSendDependency(input: {
       assertProviderEntryLive: async () => {
         try {
           await assertHostedDeliveryCanEnterProvider(input);
+          if (deliveryIdempotencyKey?.startsWith(HOSTED_AGE_READY_KEY_PREFIX)) {
+            await assertAgeTextWindow(deliveryIdempotencyKey, input.vaultRoot);
+          }
           await assertPrivateAssistantAskCompletionRoute({
             fromPhoneNumber,
             kind: providerTargetKind ?? "explicit",
@@ -5107,19 +5184,20 @@ function createHostedAssistantLinqSendDependency(input: {
         }
       },
       onProviderDispatchEntered: async () => {
-        const providerEntryFenceStartedAtMonotonicMs = performance.now();
+        const providerEntryFenceStartedAtMonotonicMs = claimBeforeBuild
+          ? routeAuthorityStartedAtMonotonicMs : performance.now();
         try {
           const reviewedCompletionExpiresAt = reviewedAssistantAskCompletion
             ? await prepareHostedReviewedAssistantAskProviderEntry({
-                intentId: input.intentId ?? null,
-                media: request.media ?? [],
+                intentId,
+                media,
                 message: request.message,
                 now: new Date(),
-                vaultRoot: input.vaultRoot ?? null,
+                vaultRoot,
               })
             : undefined;
-          const providerEntry =
-            await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
+          const providerEntry = claimBeforeBuild ? engagement
+            : await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
               ...readResolvedEngagementInput(),
               assistantAskCompletionExpiresAt: reviewedCompletionExpiresAt,
               authorityCheckOnly: false,
@@ -5190,6 +5268,15 @@ function createHostedAssistantLinqSendDependency(input: {
       operation: "Hosted assistant Linq capability lookup",
       providerFetch: input.providerFetch,
     });
+    // A recap's accepted video: decided and saved before this message's first request.
+    const recapAttachmentIds = await prepareHostedLinqRecapVideoAttachment({
+      request, mediaCount: media.length, signal,
+      check: (recapVideo) => assertHostedAssistantLinqRecentInboundEngagementForDelivery({
+        ...readResolvedEngagementInput(), authorityCheckOnly: true, idempotencyKey, recapVideo,
+      }),
+      assertCanEnter: () => assertHostedDeliveryCanEnterProvider(input),
+      linqEnv: input.linqEnv, providerFetch: input.providerFetch, publicInternetFetch: input.publicInternetFetch,
+    });
     const fallbackIdempotencyKey = idempotencyKey
       ? `${idempotencyKey}:fallback`
       : null;
@@ -5202,7 +5289,16 @@ function createHostedAssistantLinqSendDependency(input: {
               createMessageFetchBoundary(fallbackIdempotencyKey),
           }),
       env: input.linqEnv,
-      fetchImplementation: createMessageFetchBoundary(idempotencyKey),
+      fetchImplementation: guardHostedRecapVideoFetch({
+        fetchImplementation: createMessageFetchBoundary(idempotencyKey),
+        attachmentIds: recapAttachmentIds,
+        isCurrent: async () => hostedRecapVideoMayGo(await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
+          ...readResolvedEngagementInput(), authorityCheckOnly: true, idempotencyKey,
+          recapVideo: request.recapVideo ? { generationId: request.recapVideo.video.generationId, hash: request.recapVideo.video.hash } : undefined,
+        })),
+        chooseLine: async () => { if (request.recapVideo) await request.recapVideo.persist({ ...hostedRecapVideoIdentity(request.recapVideo.video), form: "line" }); },
+        markPreProvider: markHostedDeliveryPreProvider,
+      }),
       ...(signal ? { signal } : {}),
     }, "Hosted assistant Linq delivery");
     const buildDeliveryOutcome = (outcome: Omit<
@@ -5218,12 +5314,59 @@ function createHostedAssistantLinqSendDependency(input: {
       ...outcome,
       directRecipientPhoneNumber: originalParticipantRecipientPhoneNumber,
       fromPhoneNumber,
-      intentId: input.intentId ?? null,
+      intentId,
       providerTarget,
       target: providerTarget,
       targetKind: providerTargetKind,
       threadIsDirect: resolvedRoute.threadIsDirect,
     });
+    async function recordSendFailure(error: unknown): Promise<never> {
+      const failedProviderAttempt = readProviderAttempt();
+      if (!failedProviderAttempt) {
+        throw error;
+      }
+      const partialRichLinkResult =
+        readHostedAssistantLinqRichLinkPartialDeliveryResult(error);
+      if (partialRichLinkResult) {
+        await recordHostedAssistantLinqDeliveryOutcomeOrQueueBestEffort({
+          effectsPort,
+          outcome: buildDeliveryOutcome({
+            attemptedAt: failedProviderAttempt.attemptedAt,
+            answeredMailboxItemIds: [],
+            failedAt: new Date(),
+            failureCode: readHostedAssistantLinqDeliveryFailureCode(error),
+            failureReason: null,
+            idempotencyKey: failedProviderAttempt.idempotencyKey,
+            providerThreadId: partialRichLinkResult.providerThreadId ?? null,
+            result: partialRichLinkResult,
+          }),
+        });
+        throw markHostedDeliveryMayHaveSucceeded(error);
+      }
+      const skipped = hostedDeliveryErrorProvesProviderWasSkipped(error);
+      const ambiguous = isHostedLinqProviderOutcomeAmbiguous(error);
+      if (skipped || ambiguous && !failedProviderAttempt.idempotencyKey?.startsWith("clinical-change:")) {
+        throw markHostedLinqDeliveryMayHaveSucceeded({
+          error,
+          hasVerifiedVaultAttachment,
+        });
+      }
+      await recordHostedAssistantLinqDeliveryOutcomeOrQueueBestEffort({
+        effectsPort,
+        outcome: buildDeliveryOutcome({
+          attemptedAt: failedProviderAttempt.attemptedAt,
+          answeredMailboxItemIds,
+          failedAt: new Date(),
+          failureCode: ambiguous ? "clinical_handoff_unconfirmed" : readHostedAssistantLinqDeliveryFailureCode(error),
+          failureReason: readTrustedHostedAssistantLinqDeliveryFailureReason(error, failedProviderAttempt.idempotencyKey),
+          idempotencyKey: failedProviderAttempt.idempotencyKey,
+          providerThreadId: null,
+          result: null,
+        }),
+      });
+      if (ambiguous) throw markHostedLinqDeliveryMayHaveSucceeded({ error, hasVerifiedVaultAttachment });
+      throw error;
+    }
     let result: HostedRuntimeLinqSendResponse;
     try {
       result = await sendHostedProviderLinqMessage({
@@ -5236,6 +5379,8 @@ function createHostedAssistantLinqSendDependency(input: {
         media: request.media ?? null,
         message: request.message,
         ...(request.nativeReplyRequested === true ? { nativeReplyRequested: true } : {}),
+        // Exactly today's request unless a recap video goes with it.
+        ...preparedLinqAttachmentField(recapAttachmentIds),
         replyToMessageId: request.replyToMessageId ?? null,
         target: providerTarget,
         targetKind: providerTargetKind,
@@ -5248,6 +5393,7 @@ function createHostedAssistantLinqSendDependency(input: {
             }),
       }, {
         ...dependencies,
+        clinicalReplyTarget: clinicalReplyTarget(engagement),
         onAppCardFallbackError,
         ...(input.publicInternetFetch
           ? { publicFetchImplementation: input.publicInternetFetch }
@@ -5292,7 +5438,7 @@ function createHostedAssistantLinqSendDependency(input: {
                   && providerAttempt.idempotencyKey !== fallback.idempotencyKey
                 ) {
                   await recordHostedAssistantLinqDeliveryOutcomeRequired({
-                    effectsPort: input.effectsPort ?? null,
+                    effectsPort,
                     outcome: buildDeliveryOutcome({
                       attemptedAt: providerAttempt.attemptedAt,
                       answeredMailboxItemIds: [],
@@ -5313,51 +5459,7 @@ function createHostedAssistantLinqSendDependency(input: {
           : {}),
       });
     } catch (error) {
-      const failedProviderAttempt = readProviderAttempt();
-      if (!failedProviderAttempt) {
-        throw error;
-      }
-      const partialRichLinkResult =
-        readHostedAssistantLinqRichLinkPartialDeliveryResult(error);
-      if (partialRichLinkResult) {
-        await recordHostedAssistantLinqDeliveryOutcomeOrQueueBestEffort({
-          effectsPort: input.effectsPort ?? null,
-          outcome: buildDeliveryOutcome({
-            attemptedAt: failedProviderAttempt.attemptedAt,
-            answeredMailboxItemIds: [],
-            failedAt: new Date(),
-            failureCode: readHostedAssistantLinqDeliveryFailureCode(error),
-            failureReason: null,
-            idempotencyKey: failedProviderAttempt.idempotencyKey,
-            providerThreadId: partialRichLinkResult.providerThreadId ?? null,
-            result: partialRichLinkResult,
-          }),
-        });
-        throw markHostedDeliveryMayHaveSucceeded(error);
-      }
-      if (
-        hostedDeliveryErrorProvesProviderWasSkipped(error)
-        || isHostedLinqProviderOutcomeAmbiguous(error)
-      ) {
-        throw markHostedLinqDeliveryMayHaveSucceeded({
-          error,
-          hasVerifiedVaultAttachment,
-        });
-      }
-      queueHostedAssistantLinqDeliveryOutcomeWrite({
-        effectsPort: input.effectsPort ?? null,
-        outcome: buildDeliveryOutcome({
-          attemptedAt: failedProviderAttempt.attemptedAt,
-          answeredMailboxItemIds: request.answeredMailboxItemIds ?? [],
-          failedAt: new Date(),
-          failureCode: readHostedAssistantLinqDeliveryFailureCode(error),
-          failureReason: readTrustedHostedAssistantLinqDeliveryFailureReason(error),
-          idempotencyKey: failedProviderAttempt.idempotencyKey,
-          providerThreadId: null,
-          result: null,
-        }),
-      });
-      throw error;
+      return recordSendFailure(error);
     }
     const acceptedAt = new Date();
     const acceptedProviderAttempt = readProviderAttempt();
@@ -5370,13 +5472,13 @@ function createHostedAssistantLinqSendDependency(input: {
       acceptedAt,
     });
     await recordHostedAssistantLinqDeliveryOutcomeOrQueueBestEffort({
-      effectsPort: input.effectsPort ?? null,
+      effectsPort,
       outcome: buildDeliveryOutcome({
         acceptedAt,
         attemptedAt: requireHostedLinqProviderAttemptedAt(
           acceptedProviderAttempt?.attemptedAt ?? null,
         ),
-        answeredMailboxItemIds: request.answeredMailboxItemIds ?? [],
+        answeredMailboxItemIds,
         idempotencyKey: acceptedIdempotencyKey,
         providerThreadId: result.providerThreadId ?? null,
         result,
@@ -5708,7 +5810,13 @@ function buildHostedVaultFileMediaIdentity(input: {
   ]);
 }
 
+function hostedVoiceMemoKey(parent?: string | null, intentId?: string | null): string | null {
+  if (parent?.startsWith("clinical-change:")) return `${parent}:voice`;
+  return intentId ? `linq-voice-memo:${intentId}` : null;
+}
+
 function createHostedAssistantLinqVoiceMemoSendDependency(input: {
+  deliveryIdempotencyKey?: string | null;
   assertLiveness?: () => Promise<void>;
   effectsPort?: Pick<
     HostedRuntimeEffectsPort,
@@ -5733,9 +5841,7 @@ function createHostedAssistantLinqVoiceMemoSendDependency(input: {
         targetKind: request.targetKind ?? null,
       });
     const signal = mergeHostedAssistantLinqSignals(input.signal, request.signal);
-    const idempotencyKey = input.intentId
-      ? `linq-voice-memo:${input.intentId}`
-      : null;
+    const idempotencyKey = hostedVoiceMemoKey(input.deliveryIdempotencyKey, input.intentId);
     const replyToMessageId = request.replyToMessageId ?? null;
     const engagement =
       await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
@@ -5916,6 +6022,7 @@ async function recordHostedAssistantLinqDeliveryOutcomeOrQueueBestEffort(input: 
 function shouldRequireHostedAssistantLinqDeliveryOutcomeWrite(
   outcome: HostedRuntimeLinqDeliveryOutcomeRequest,
 ): boolean {
+  if (outcome.idempotencyKey?.startsWith("clinical-change:")) return true;
   const richLinkPartial = Boolean(outcome.failedAt)
     && outcome.failureCode
       === HOSTED_LINQ_RICH_LINK_PARTIAL_DELIVERY_FAILURE_CODE;
@@ -6358,13 +6465,87 @@ function requireHostedLinqProviderAttemptedAt(value: Date | null): Date {
 }
 
 function readTrustedHostedAssistantLinqDeliveryFailureReason(
-  error: unknown,
+  error: unknown, key?: string | null,
 ): string | null {
+  if (key?.startsWith("clinical-change:")) return null;
   if (!(error instanceof VaultCliError)) {
     return null;
   }
   const message = error.message.replace(/\s+/gu, " ").trim();
   return message ? message.slice(0, 500) : null;
+}
+
+function hostedRecapVideoIdentity(video: { generationId: string; hash: string; byteLength: number }) {
+  return { generationId: video.generationId, hash: video.hash, byteLength: video.byteLength };
+}
+
+/** Web allows this video with the message: its exact yes, and no delivery block on the chat. */
+function hostedRecapVideoMayGo(answer: HostedRuntimeLinqRecentInboundEngagementResult): boolean {
+  return answer.recapVideoCurrent === true && !answer.deliveryBlockCode;
+}
+
+function preparedLinqAttachmentField(ids: string[]): { preparedAttachmentIds?: string[] } {
+  return ids.length > 0 ? { preparedAttachmentIds: ids } : {};
+}
+
+/**
+ * The prepared attachment ids a recap message's first send carries: none, or its accepted video's.
+ * Web is asked before the upload and before every send; the upload goes through an authority-only
+ * provider boundary, so it claims no dispatch fence of its own.
+ */
+async function prepareHostedLinqRecapVideoAttachment(input: {
+  request: { recapVideo?: Parameters<typeof resolveHostedRecapVideoAttachment>[0]["recapVideo"]; card?: unknown };
+  mediaCount: number;
+  check(recapVideo?: { generationId: string; hash: string }): Promise<HostedRuntimeLinqRecentInboundEngagementResult>;
+  assertCanEnter(): Promise<void>;
+  linqEnv: NodeJS.ProcessEnv;
+  providerFetch: Parameters<typeof createHostedProviderFetchBoundary>[0]["providerFetch"];
+  publicInternetFetch?: typeof fetch | null;
+  signal: AbortSignal | null;
+}): Promise<string[]> {
+  // A recap is a text-only message; anything else is sent exactly as before.
+  if (!input.request.recapVideo || input.request.card != null || input.mediaCount > 0) return [];
+  const attachmentId = await resolveHostedRecapVideoAttachment({
+    recapVideo: input.request.recapVideo,
+    // Loaded only for a recap that carries a video.
+    fileFor: async (identity) => (await import("@murphai/assistant-engine/recap-video-render")).recapVideoHandoffPath(identity),
+    isCurrent: async ({ generationId, hash }) => hostedRecapVideoMayGo(await input.check({ generationId, hash })),
+    upload: async (bytes) => (await uploadLinqAttachment({ bytes, ...RECAP_VIDEO_LINQ_ATTACHMENT }, {
+      env: input.linqEnv,
+      fetchImplementation: createHostedProviderFetchBoundary({
+        assertProviderEntryLive: async () => {
+          try {
+            await input.assertCanEnter();
+            // An authority-only answer reports a delivery block instead of throwing it: honor it before any bytes leave.
+            const answer = await input.check();
+            if (answer.deliveryBlockCode) {
+              throw new VaultCliError("ASSISTANT_RECAP_VIDEO_DELIVERY_BLOCKED", "Delivery to this chat is blocked.", { retryable: true });
+            }
+          } catch (error) {
+            throw markHostedDeliveryPreProvider(error);
+          }
+        },
+        operation: "Hosted recap video attachment",
+        providerFetch: input.providerFetch,
+      }),
+      ...(input.publicInternetFetch ? { publicFetchImplementation: input.publicInternetFetch } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+    })).attachmentId,
+    signal: input.signal,
+  });
+  return attachmentId ? [attachmentId] : [];
+}
+
+function assertClinicalReplyAuthority(key: string | null, target: string, result: HostedRuntimeLinqRecentInboundEngagementResult) {
+  if (!key?.startsWith("clinical-change:") || result.deliveryBlockCode) return;
+  if (result.clinicalReplyAuthorized && result.resolvedRoute?.target === target
+    && result.resolvedRoute.targetKind === "thread" && result.resolvedRoute.threadIsDirect) return;
+  throw markHostedDeliveryPreProvider(new VaultCliError("ASSISTANT_CLINICAL_REPLY_AUTHORITY_UNAVAILABLE",
+    "Web must confirm current clinical reply authority.", { retryable: true }));
+}
+
+function clinicalReplyTarget(result: HostedRuntimeLinqRecentInboundEngagementResult): string | undefined {
+  return result.clinicalReplyAuthorized ? result.resolvedRoute?.target : undefined;
 }
 
 async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input: {
@@ -6381,10 +6562,12 @@ async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input
   idempotencyKey: string | null;
   intentId: string | null;
   providerDispatchRetrySafe?: boolean;
+  recapVideo?: { generationId: string; hash: string };
   replyToMessageId: string | null;
   signal: AbortSignal | null;
   target: string;
   targetKind: string | null;
+  turnCommitProbe?: boolean | null;
 }): Promise<HostedRuntimeLinqRecentInboundEngagementResult> {
   const assertRecentInbound = input.effectsPort?.assertLinqRecentInboundEngagement;
   if (!assertRecentInbound) {
@@ -6420,9 +6603,11 @@ async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input
       homeRouteFallbackAllowed: input.homeRouteFallbackAllowed,
       idempotencyKey: input.idempotencyKey,
       intentId: input.intentId,
+      recapVideo: input.recapVideo,
       replyToMessageId: input.replyToMessageId,
       target: input.target,
       targetKind,
+      ...(input.turnCommitProbe === true ? { turnCommitProbe: true } : {}),
     }, {
       signal: input.signal,
     });
@@ -6433,6 +6618,7 @@ async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input
     ) {
       const alreadyStarted = { providerDispatchClaimed: false };
       assertHostedAssistantLinqProviderDispatchClaim({
+        idempotencyKey: input.idempotencyKey,
         providerDispatchRetrySafe: input.providerDispatchRetrySafe === true,
         result: alreadyStarted,
       });
@@ -6446,35 +6632,14 @@ async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input
   const normalized: HostedRuntimeLinqRecentInboundEngagementResult = result ?? {};
   assertHostedAssistantProgressUpdateNotAcknowledged({ ...input, result: normalized });
   assertGameRematchEgressSupported(input.idempotencyKey, normalized);
-  if (input.authorityCheckOnly !== true && normalized.deliveryBlockCode) {
-    const code = `ASSISTANT_LINQ_EGRESS_${
-      normalized.deliveryBlockCode.toUpperCase()
-    }`;
-    if (normalized.deliveryBlockCode === "chat_opted_out") {
-      throw createAssistantDeliveryTerminalError(
-        code,
-        "Hosted Linq delivery is blocked because this chat opted out.",
-      );
-    }
-    throw createAssistantDeliveryBlockedError(
-      code,
-      "Hosted Linq delivery is blocked by current outreach or delivery policy.",
-      {
-        blockKind: normalized.deliveryBlockCode,
-        resume: normalized.deliveryBlockCode === "operator_disabled"
-          ? "manual_ops"
-          : normalized.deliveryBlockCode === "chat_critical"
-            || normalized.deliveryBlockCode === "automation_engagement_paused"
-            ? "recipient_inbound"
-            : "line_health_change",
-      },
-    );
-  }
+  assertClinicalReplyAuthority(input.idempotencyKey, input.target, normalized);
+  if (!input.authorityCheckOnly) assertSendPolicy(input.idempotencyKey, normalized.deliveryBlockCode);
   if (
     input.authorityCheckOnly !== true
     && normalized.assistantAskFallbackRequired !== true
   ) {
     assertHostedAssistantLinqProviderDispatchClaim({
+      idempotencyKey: input.idempotencyKey,
       providerDispatchRetrySafe: input.providerDispatchRetrySafe === true,
       result: normalized,
     });
@@ -6487,7 +6652,12 @@ export async function assertHostedAssistantLinqTurnCommitAuthority(input: {
   linqDeliveryContexts: readonly HostedAssistantLinqDeliveryContext[];
   signal: AbortSignal | null;
 }): Promise<void> {
-  const checked = new Set<string>();
+  const probes = new Map<string, {
+    answeredMailboxItemIds: string[];
+    context: HostedAssistantLinqDeliveryContext;
+    replyToMessageId: string;
+    target: string;
+  }>();
   for (const context of input.linqDeliveryContexts) {
     const target = context.target?.trim() ?? "";
     const replyToMessageId = context.replyToMessageId?.trim() ?? "";
@@ -6500,26 +6670,44 @@ export async function assertHostedAssistantLinqTurnCommitAuthority(input: {
       continue;
     }
     const key = JSON.stringify([target, replyToMessageId]);
-    if (checked.has(key)) {
+    const mailboxItemId = context.mailboxItemId?.trim() ?? "";
+    const existing = probes.get(key);
+    if (existing) {
+      if (mailboxItemId && !existing.answeredMailboxItemIds.includes(mailboxItemId)) {
+        existing.answeredMailboxItemIds.push(mailboxItemId);
+      }
       continue;
     }
-    checked.add(key);
-    await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
-      authorityCheckOnly: true,
-      directRecipientPhoneNumber:
-        normalizeHostedLinqDirectRecipient(context.directRecipientPhoneNumber),
-      effectsPort: input.effectsPort,
-      fromPhoneNumber:
-        normalizeHostedLinqDirectRecipient(context.fromPhoneNumber),
-      homeRouteFallbackAllowed: false,
-      idempotencyKey: null,
-      intentId: null,
+    probes.set(key, {
+      answeredMailboxItemIds: mailboxItemId ? [mailboxItemId] : [],
+      context,
       replyToMessageId,
-      signal: input.signal,
       target,
-      targetKind: "thread",
     });
   }
+  if (probes.size === 0) {
+    return;
+  }
+  await Promise.all(
+    Array.from(probes.values(), ({ answeredMailboxItemIds, context, replyToMessageId, target }) =>
+      assertHostedAssistantLinqRecentInboundEngagementForDelivery({
+        ...(answeredMailboxItemIds.length > 0 ? { answeredMailboxItemIds } : {}),
+        authorityCheckOnly: true,
+        directRecipientPhoneNumber:
+          normalizeHostedLinqDirectRecipient(context.directRecipientPhoneNumber),
+        effectsPort: input.effectsPort,
+        fromPhoneNumber:
+          normalizeHostedLinqDirectRecipient(context.fromPhoneNumber),
+        homeRouteFallbackAllowed: false,
+        idempotencyKey: null,
+        intentId: null,
+        replyToMessageId,
+        signal: input.signal,
+        target,
+        targetKind: "thread",
+        turnCommitProbe: true,
+      })),
+  );
 }
 
 function isHostedLinqProviderDispatchAlreadyStartedError(error: unknown): boolean {
@@ -6530,6 +6718,7 @@ function isHostedLinqProviderDispatchAlreadyStartedError(error: unknown): boolea
 }
 
 function assertHostedAssistantLinqProviderDispatchClaim(input: {
+  idempotencyKey: string | null;
   providerDispatchRetrySafe: boolean;
   result: HostedRuntimeLinqRecentInboundEngagementResult;
 }): void {
@@ -6542,7 +6731,7 @@ function assertHostedAssistantLinqProviderDispatchClaim(input: {
   }
   if (
     input.result.providerDispatchClaimed === false
-    && !input.providerDispatchRetrySafe
+    && (!input.providerDispatchRetrySafe || input.idempotencyKey?.startsWith("clinical-change:"))
   ) {
     throw markHostedDeliveryMayHaveSucceeded(new VaultCliError(
       "ASSISTANT_DELIVERY_CONFIRMATION_PENDING",
@@ -7712,4 +7901,35 @@ function buildHostedAssistantDeliveryDetails(input: {
     userId: input.userId,
     ...(input.extra ?? {}),
   };
+}
+
+function assertSendPolicy(key: string | null, block: HostedRuntimeLinqRecentInboundEngagementResult["deliveryBlockCode"]) {
+  if (!block) return;
+  const code = `ASSISTANT_LINQ_EGRESS_${
+    block.toUpperCase()
+  }`;
+  if (key?.startsWith("clinical-change:")) {
+    const permanent = clinicalBlockDisposition(block) === "close";
+    throw markHostedDeliveryPreProvider(createAssistantDeliveryTerminalError(permanent ? code : CLINICAL_REPLY_DEFERRED,
+      "Clinical reply authority changed before provider entry."));
+  }
+  if (block === "chat_opted_out") {
+    throw createAssistantDeliveryTerminalError(
+      code,
+      "Hosted Linq delivery is blocked because this chat opted out.",
+    );
+  }
+  throw createAssistantDeliveryBlockedError(
+    code,
+    "Hosted Linq delivery is blocked by current outreach or delivery policy.",
+    {
+      blockKind: block,
+      resume: block === "operator_disabled"
+        ? "manual_ops"
+        : block === "chat_critical"
+          || block === "automation_engagement_paused"
+          ? "recipient_inbound"
+          : "line_health_change",
+    },
+  );
 }

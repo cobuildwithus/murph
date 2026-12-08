@@ -98,7 +98,6 @@ describe('GitHub Actions cache trust-boundary guards', () => {
         if (pattern.test(workflow)) {
           if (
             isAllowedHostSupportTypeScriptCache(file, workflow, description)
-            || isAllowedPrHeadDraftResetHandoff(file, workflow, description)
             || isAllowedTemporalCompatibilityHandoff(file, workflow, description)
             || isAllowedWebAdmissionCancellation(file, workflow, description)
           ) {
@@ -130,104 +129,6 @@ describe('GitHub Actions cache trust-boundary guards', () => {
       ['GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: ${{ secrets.OTHER_TOKEN }}'],
     ]) {
       expect(isAllowedWebAdmissionCancellation(file, workflow.replace(before, after), description)).toBe(false)
-    }
-  })
-
-  it('allows only the exact-head trusted pull-request draft-reset handoff', () => {
-    const workflow = readFileSync(
-      path.join(workflowsDir, 'pr-head-draft-reset.yml'),
-      'utf8',
-    )
-
-    expect(
-      isAllowedPrHeadDraftResetHandoff(
-        'pr-head-draft-reset.yml',
-        workflow,
-        'workflow_run handoff trigger',
-      ),
-    ).toBe(true)
-
-    for (const [file, mutation] of [
-      ['renamed-draft-reset.yml', workflow],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace('workflows: ["Pull Request Head Change"]', 'workflows: ["Repo Hygiene"]'),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace('permissions: {}', 'permissions:\n  pull-requests: write'),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          '      name: frog-reconciliation',
-          '      name: unprotected',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          '          permission-contents: write\n',
-          '',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          '          permission-pull-requests: write',
-          '          permission-issues: write\n          permission-pull-requests: write',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          'actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1',
-          'actions/create-github-app-token@v3',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          'GH_TOKEN: ${{ steps.frog-app-token.outputs.token }}',
-          'GH_TOKEN: ${{ github.token }}',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          '          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}',
-          '          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}\n          UNRELATED_SECRET: ${{ secrets.OTHER_SECRET }}',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          '    name: Return synchronized pull request to draft',
-          '    name: Return synchronized pull request to draft\n    permissions:\n      contents: write',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          'if [[ "${current_head_sha}" != "${EXPECTED_HEAD_SHA}" ]]; then',
-          'if [[ -z "${current_head_sha}" ]]; then',
-        ),
-      ],
-      [
-        'pr-head-draft-reset.yml',
-        workflow.replace(
-          '      - name: Convert the exact synchronized head to draft',
-          '      - uses: actions/checkout@untrusted\n      - name: Convert the exact synchronized head to draft',
-        ),
-      ],
-    ] as const) {
-      expect(
-        isAllowedPrHeadDraftResetHandoff(
-          file,
-          mutation,
-          'workflow_run handoff trigger',
-        ),
-      ).toBe(false)
     }
   })
 
@@ -265,6 +166,40 @@ describe('GitHub Actions cache trust-boundary guards', () => {
         'workflow_run handoff trigger',
       ),
     ).toBe(false)
+    // The private matrix is skipped only on an explicit "unchanged" result
+    // from the trusted comparison, which itself can never fail the job.
+    const unchangedSkipMutations: Array<[string, string]> = [
+      [
+        "        if: ${{ steps.base-fixtures.outputs.unchanged != 'true' }}\n        env:",
+        "        if: ${{ steps.base-fixtures.outputs.unchanged == 'false' }}\n        env:",
+      ],
+      [
+        "        id: private-app-token\n        if: ${{ steps.base-fixtures.outputs.unchanged != 'true' }}\n",
+        "        id: private-app-token\n        if: ${{ steps.base-fixtures.outcome != 'success' }}\n",
+      ],
+      [
+        '        id: base-fixtures\n        continue-on-error: true\n',
+        '        id: base-fixtures\n',
+      ],
+      [
+        'node scripts/hosted-orchestration-compatibility.mjs compare-base',
+        'node scripts/compare-fixtures.mjs',
+      ],
+      [
+        '      unchanged: ${{ steps.base-fixtures.outputs.unchanged }}',
+        "      unchanged: 'true'",
+      ],
+    ]
+    for (const [original, replacement] of unchangedSkipMutations) {
+      expect(workflow).toContain(original)
+      expect(
+        isAllowedTemporalCompatibilityHandoff(
+          'temporal-compatibility.yml',
+          workflow.replace(original, replacement),
+          'workflow_run handoff trigger',
+        ),
+      ).toBe(false)
+    }
     expect(
       isAllowedTemporalCompatibilityHandoff(
         'temporal-compatibility.yml',
@@ -306,8 +241,8 @@ describe('GitHub Actions cache trust-boundary guards', () => {
       isAllowedTemporalCompatibilityHandoff(
         'temporal-compatibility.yml',
         workflow.replace(
-          '      - name: Dispatch exact private reader matrix\n        env:\n          EXPECTED_BASE_REF: ${{ github.event.repository.default_branch }}\n',
-          '      - name: Dispatch exact private reader matrix\n        env:\n',
+          "      - name: Dispatch exact private reader matrix\n        if: ${{ steps.base-fixtures.outputs.unchanged != 'true' }}\n        env:\n          EXPECTED_BASE_REF: ${{ github.event.repository.default_branch }}\n",
+          "      - name: Dispatch exact private reader matrix\n        if: ${{ steps.base-fixtures.outputs.unchanged != 'true' }}\n        env:\n",
         ),
         'workflow_run handoff trigger',
       ),
@@ -347,8 +282,8 @@ describe('GitHub Actions cache trust-boundary guards', () => {
       isAllowedTemporalCompatibilityHandoff(
         'temporal-compatibility.yml',
         workflow.replace(
-          '      pull-requests: read\n    steps:',
-          '      pull-requests: read\n      statuses: write\n    steps:',
+          '      pull-requests: read\n    outputs:',
+          '      pull-requests: read\n      statuses: write\n    outputs:',
         ),
         'workflow_run handoff trigger',
       ),
@@ -464,106 +399,6 @@ function isAllowedWebAdmissionCancellation(file: string, workflow: string, descr
     && step.run.includes('-f state=failure')
 }
 
-function isAllowedPrHeadDraftResetHandoff(
-  file: string,
-  workflow: string,
-  description: string,
-): boolean {
-  if (
-    file !== 'pr-head-draft-reset.yml'
-    || description !== 'workflow_run handoff trigger'
-    || workflow.includes('pull_request_target')
-  ) {
-    return false
-  }
-
-  const parsedWorkflow: unknown = parse(workflow)
-  if (!isRecord(parsedWorkflow)) {
-    return false
-  }
-
-  const triggers = parsedWorkflow.on
-  const permissions = parsedWorkflow.permissions
-  const jobs = parsedWorkflow.jobs
-  if (!isRecord(triggers) || !isRecord(permissions) || !isRecord(jobs)) {
-    return false
-  }
-
-  const workflowRun = triggers.workflow_run
-  const resetJob = jobs['return-to-draft']
-  if (
-    !isRecord(workflowRun)
-    || !isRecord(resetJob)
-    || !isRecord(resetJob.environment)
-    || !Array.isArray(resetJob.steps)
-    || resetJob.steps.length !== 2
-  ) {
-    return false
-  }
-
-  const tokenStep = resetJob.steps[0]
-  const resetStep = resetJob.steps[1]
-  const secretExpressions = workflow.match(/\$\{\{[^}]*\bsecrets\.[^}]*\}\}/gu)
-  if (
-    !isRecord(tokenStep)
-    || !isRecord(tokenStep.with)
-    || !isRecord(resetStep)
-    || !isRecord(resetStep.env)
-    || typeof resetStep.run !== 'string'
-  ) {
-    return false
-  }
-
-  return (
-    isStringArray(workflowRun.workflows, ['Pull Request Head Change'])
-    && isStringArray(workflowRun.types, ['completed'])
-    && Object.keys(triggers).join(',') === 'workflow_run'
-    && Object.keys(permissions).length === 0
-    && resetJob.permissions === undefined
-    && resetJob.environment.name === 'frog-reconciliation'
-    && resetJob.environment.deployment === false
-    && resetJob.if === "${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' }}"
-    && tokenStep.name === 'Mint draft-reset pull request token'
-    && tokenStep.id === 'frog-app-token'
-    && tokenStep.uses === 'actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1'
-    && Object.keys(tokenStep.with).sort().join(',') === 'client-id,permission-contents,permission-pull-requests,private-key'
-    && tokenStep.with['client-id'] === '${{ vars.FROG_APP_CLIENT_ID }}'
-    && tokenStep.with['private-key'] === '${{ secrets.FROG_APP_PRIVATE_KEY }}'
-    && tokenStep.with['permission-contents'] === 'write'
-    && tokenStep.with['permission-pull-requests'] === 'write'
-    && secretExpressions !== null
-    && secretExpressions.length === 1
-    && secretExpressions[0] === '${{ secrets.FROG_APP_PRIVATE_KEY }}'
-    && resetStep.name === 'Convert the exact synchronized head to draft'
-    && resetStep.shell === 'bash'
-    && resetStep.env.EXPECTED_HEAD_SHA === '${{ github.event.workflow_run.head_sha }}'
-    && resetStep.env.GH_TOKEN === '${{ steps.frog-app-token.outputs.token }}'
-    && resetStep.env.HEAD_BRANCH === '${{ github.event.workflow_run.head_branch }}'
-    && resetStep.env.HEAD_REPOSITORY === '${{ github.event.workflow_run.head_repository.full_name }}'
-    && !workflow.includes('github.token')
-    && !workflow.includes('secrets.GITHUB_TOKEN')
-    && !workflow.includes('github.event.workflow_run.pull_requests[0]')
-    && !resetStep.run.includes('commits/${EXPECTED_HEAD_SHA}/pulls')
-    && resetStep.run.includes('HEAD_OWNER="${HEAD_REPOSITORY%%/*}"')
-    && resetStep.run.includes('gh api --method GET --paginate --slurp')
-    && resetStep.run.includes('repos/${GITHUB_REPOSITORY}/pulls')
-    && resetStep.run.includes('-f state=open')
-    && resetStep.run.includes('-f head="${HEAD_OWNER}:${HEAD_BRANCH}"')
-    && resetStep.run.includes('if [[ "${candidate_count}" != 1 ]]; then')
-    && resetStep.run.includes('.base.repo.full_name == $base_repository')
-    && resetStep.run.includes('.head.repo.full_name == $head_repository')
-    && resetStep.run.includes('.head.ref == $head_branch')
-    && resetStep.run.includes('.head.sha == $head_sha')
-    && resetStep.run.includes('.state == "open"')
-    && resetStep.run.includes('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"')
-    && resetStep.run.includes('if [[ "${current_head_sha}" != "${EXPECTED_HEAD_SHA}" ]]; then')
-    && resetStep.run.includes('if [[ "${state}" != open ]]; then')
-    && resetStep.run.includes('if [[ "${draft}" == true ]]; then')
-    && resetStep.run.includes('convertPullRequestToDraft')
-    && resetStep.run.includes('"${converted_draft}" == true')
-  )
-}
-
 function isAllowedTemporalCompatibilityHandoff(
   file: string,
   workflow: string,
@@ -655,8 +490,50 @@ function isAllowedTemporalCompatibilityHandoff(
       'Checkout trusted controller',
     )
     && hasTemporalCompatibilityAppToken(compatibility.steps)
+    && hasUnchangedProducerFixtureSkip(compatibility)
     && workflow.includes('node scripts/hosted-orchestration-compatibility.mjs run')
   )
+}
+
+// The private matrix may be skipped only when the trusted default-branch
+// comparison explicitly reports the PR's producer fixtures as unchanged.
+function hasUnchangedProducerFixtureSkip(compatibility: Record<string, unknown>): boolean {
+  const steps = compatibility.steps
+  const outputs = compatibility.outputs
+  if (!Array.isArray(steps) || !isRecord(outputs)) {
+    return false
+  }
+
+  const indexOfStep = (name: string) =>
+    steps.findIndex((step) => isRecord(step) && step.name === name)
+  const checkoutIndex = indexOfStep('Checkout trusted controller')
+  const compareIndex = indexOfStep('Compare producer fixtures with trusted main')
+  const tokenIndex = indexOfStep('Mint private compatibility token')
+  const dispatchIndex = indexOfStep('Dispatch exact private reader matrix')
+  const compare = steps[compareIndex]
+  const token = steps[tokenIndex]
+  const dispatch = steps[dispatchIndex]
+  if (!isRecord(compare) || !isRecord(token) || !isRecord(dispatch)) {
+    return false
+  }
+
+  const onlyWhenChanged = "${{ steps.base-fixtures.outputs.unchanged != 'true' }}"
+  const skipConditions = steps.filter((step) =>
+    isRecord(step) && typeof step.if === 'string' && step.if.includes('base-fixtures')
+  )
+  return checkoutIndex >= 0
+    && checkoutIndex < compareIndex
+    && compareIndex < tokenIndex
+    && tokenIndex < dispatchIndex
+    && compare.id === 'base-fixtures'
+    && compare['continue-on-error'] === true
+    && compare.if === undefined
+    && typeof compare.run === 'string'
+    && compare.run.startsWith('node scripts/hosted-orchestration-compatibility.mjs compare-base ')
+    && token.if === onlyWhenChanged
+    && dispatch.if === onlyWhenChanged
+    && skipConditions.length === 2
+    && outputs.unchanged === '${{ steps.base-fixtures.outputs.unchanged }}'
 }
 
 function hasTemporalCompatibilityAppToken(value: unknown): boolean {
@@ -671,13 +548,15 @@ function hasTemporalCompatibilityAppToken(value: unknown): boolean {
     return false
   }
 
-  return token.uses === 'actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1'
+  // The local action resolves from the trusted controller checkout and signs
+  // through KMS; no App private key reaches this workflow.
+  return token.uses === './.github/actions/github-app-token'
     && token.with['app-id'] === '${{ vars.TEMPORAL_COMPATIBILITY_GITHUB_APP_ID }}'
-    && token.with['private-key'] === '${{ secrets.TEMPORAL_COMPATIBILITY_GITHUB_APP_PRIVATE_KEY }}'
+    && token.with['key-version'] === 'projects/murph-495013/locations/global/keyRings/github-apps/cryptoKeys/temporal-compatibility-app/cryptoKeyVersions/1'
+    && token.with['private-key'] === undefined
     && token.with.owner === 'cobuildwithus'
     && token.with.repositories === 'murph-cloud'
-    && token.with['permission-actions'] === 'write'
-    && token.with['permission-contents'] === 'read'
+    && token.with.permissions === '{"actions":"write","contents":"read"}'
 }
 
 function hasTemporalCompatibilityPermissions(value: unknown): boolean {
@@ -685,9 +564,10 @@ function hasTemporalCompatibilityPermissions(value: unknown): boolean {
     return false
   }
 
-  return Object.keys(value).sort().join(',') === 'actions,contents,pull-requests'
+  return Object.keys(value).sort().join(',') === 'actions,contents,id-token,pull-requests'
     && value.actions === 'read'
     && value.contents === 'read'
+    && value['id-token'] === 'write'
     && value['pull-requests'] === 'read'
 }
 

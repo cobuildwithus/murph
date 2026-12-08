@@ -12,24 +12,6 @@ import type {
 
 describe("assistant plan usage tool", () => {
   it("advertises the private read and immediate authorization boundary", () => {
-    expect(MURPH_PLAN_USAGE_TOOL.description).toContain(
-      "current private hosted plan",
-    );
-    expect(MURPH_PLAN_USAGE_TOOL.description).toContain(
-      "explicit plan, usage, billing",
-    );
-    expect(MURPH_PLAN_USAGE_TOOL.description).toContain(
-      "trusted low-usage context",
-    );
-    expect(MURPH_PLAN_USAGE_TOOL.description).toContain(
-      "Read-only",
-    );
-    expect(MURPH_PLAN_USAGE_TOOL.description).toContain(
-      "AI-usage",
-    );
-    expect(MURPH_PLAN_USAGE_TOOL.description).toContain(
-      "without credit-source splits",
-    );
     expect(MURPH_PLAN_USAGE_TOOL.description).not.toContain(
       "included/purchased",
     );
@@ -105,8 +87,10 @@ describe("assistant plan usage tool", () => {
     });
     expect(result.rpcResult.success).toBe(true);
     const resultText = result.rpcResult.contentItems[0]?.text;
-    expect(resultText).toContain('"usedPercent":76');
+    // usedPercent is always 100 - remainingPercent; the skill reads remainingPercent.
+    expect(resultText).not.toContain('usedPercent');
     expect(resultText).toContain('"remainingPercent":24');
+    expect(resultText).toContain('"quoteId":"quote_test_edge"');
     expect(resultText).not.toContain('"included');
     expect(resultText).not.toContain('"usageCredit');
     expect(resultText).not.toContain('"purchase');
@@ -194,7 +178,9 @@ describe("assistant plan usage tool", () => {
     expect(result.rpcResult.success).toBe(true);
     expect(resultText).toContain('"planName":"Starter"');
     expect(resultText).toContain('"displayName":"Core"');
-    expect(resultText).toContain('"recommendedPlanCode":"launch_group_monthly"');
+    // The recommended action and quote carry the target plan.
+    expect(resultText).not.toContain('recommendedPlanCode');
+    expect(resultText).toContain('"targetPlanCode":"launch_group_monthly"');
     expect(resultText).toContain(
       '"label":"Start Core now ($3.50/month)"',
     );
@@ -209,7 +195,7 @@ describe("assistant plan usage tool", () => {
         namespace: "murph",
         tool: "plan_usage",
       },
-    })?.kind).toBe("invalid-plan-usage-arguments");
+    })?.kind).toBe("invalid-tool-arguments");
   });
 
   it("requests a quote only for an explicit direct plan target", () => {

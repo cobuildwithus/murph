@@ -1,4 +1,5 @@
 import "server-only";
+import { retireGameRecapAssetsTx } from "./recap-retirement";
 
 import type { Game, Prisma } from "@prisma/client";
 import { createHostedLinqDeliveryIdempotencyLookupKey } from "../hosted-onboarding/linq-observability-identifiers";
@@ -61,7 +62,7 @@ export async function readGameRecapEntryIdsTx(tx: Prisma.TransactionClient, game
 export const GAME_RECAP_RETIRED = "game_recap_retired";
 
 /** Only published, unclaimed work. Claimed provider work keeps its uncertainty; unpublished work exposed nothing and gets a clean witness. */
-async function retireGameRecapGenerationTx(tx: Prisma.TransactionClient, eventId: string): Promise<void> {
+export async function retireGameRecapGenerationTx(tx: Prisma.TransactionClient, eventId: string): Promise<void> {
   const idempotencyKey = createHostedLinqDeliveryIdempotencyLookupKey(eventId);
   if (!idempotencyKey) return;
   await tx.hostedLinqDelivery.updateMany({ where: { idempotencyKey, source: "game_lifecycle", template: "game_recap", status: "generation_queued" },
@@ -112,5 +113,9 @@ export function gameRecapStoryMayQuoteEntry(witness: readonly string[] | null, e
 /** Takedown, in its own game-locked transaction. */
 export async function clearGameRecapQuotingEntryTx(tx: Prisma.TransactionClient, gameId: string, entryId: string): Promise<void> {
   const witnesses = await readGameRecapStoryWitnesses(tx, [gameId]);
-  if (gameRecapStoryMayQuoteEntry(witnesses.get(gameId) ?? null, entryId)) await tx.game.update({ where: { id: gameId }, data: { recapEncrypted: null } });
+  if (gameRecapStoryMayQuoteEntry(witnesses.get(gameId) ?? null, entryId)) {
+    const game = await tx.game.findUniqueOrThrow({ where: { id: gameId }, select: { wordsOwnerMemberId: true } });
+    await retireGameRecapAssetsTx(tx, gameId, game.wordsOwnerMemberId);
+    await tx.game.update({ where: { id: gameId }, data: { recapEncrypted: null } });
+  }
 }

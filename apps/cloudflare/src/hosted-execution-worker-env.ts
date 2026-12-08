@@ -1,6 +1,8 @@
+import type { HostedWebCallbackSigningEnvironment } from "@murphai/hosted-execution/auth";
 import {
   assertHostedRuntimeProcessingTimeoutMs,
   HOSTED_EXECUTION_DEFAULT_RUNNER_IDLE_TTL_MS,
+  HOSTED_EXECUTION_RUNNER_COMMIT_RESPONSE_MARGIN_MS,
 } from "@murphai/hosted-execution/contracts";
 import {
   type HostedExecutionBaseUrlNormalizationOptions,
@@ -13,6 +15,7 @@ export interface HostedExecutionWorkerEnvironment {
   hostedCryptoAuthoritySignKeyVersion: string;
   hostedCryptoAuthoritySignPublicKeyPem: string;
   hostedCryptoAuthorityVerifyKeyringJson: string | null;
+  hostedCryptoAuthorityVerifyKeyringJson2: string | null;
   hostedCryptoCloudflareAutomationKeyId: string;
   hostedCryptoCloudflareAutomationPrivateJwk: string;
   hostedCryptoCloudflareAutomationPrivateKeyringJson: string | null;
@@ -34,7 +37,6 @@ const HOSTED_EXECUTION_LOOPBACK_HOSTS = new Set([
   "::1",
   "[::1]",
 ]);
-const HOSTED_EXECUTION_RUNNER_COMMIT_RESPONSE_MARGIN_MS = 5_000;
 
 export interface HostedExecutionWorkerEnvironmentOptions {
   allowHostedWebHttpHosts?: readonly string[];
@@ -42,6 +44,19 @@ export interface HostedExecutionWorkerEnvironmentOptions {
 
 interface HostedExecutionWorkerBaseUrlOptions extends HostedExecutionBaseUrlNormalizationOptions {
   rejectHttpLoopbackInProduction?: boolean;
+}
+
+export function readHostedWebCallbackSigningEnvironment(
+  source: EnvSource = process.env,
+): HostedWebCallbackSigningEnvironment {
+  return {
+    keyId: normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID) ?? "v1",
+    privateKeyJwkJson: requireHostedExecutionString(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK,
+      "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
+    ),
+    publicKeyringJson: normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON),
+  };
 }
 
 export function readHostedExecutionWorkerEnvironment(
@@ -95,6 +110,9 @@ export function readHostedExecutionWorkerEnvironment(
     ),
     hostedCryptoAuthorityVerifyKeyringJson: normalizeHostedExecutionString(
       source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+    ),
+    hostedCryptoAuthorityVerifyKeyringJson2: normalizeHostedExecutionString(
+      source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
     ),
     hostedCryptoCloudflareAutomationKeyId: requireHostedExecutionString(
       source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,

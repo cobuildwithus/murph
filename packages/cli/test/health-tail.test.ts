@@ -2,9 +2,141 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { importAssessmentResponse, initializeVault } from "@murphai/core";
+import type { AssessmentResponseProposal } from "@murphai/core";
 import { createVaultCli } from "../src/vault-cli.js";
 import { localParallelCliTest as test } from "./local-parallel-test.js";
 import { requireData, runCli, runInProcessJsonCli } from "./cli-test-helpers.js";
+
+const registryReadCases = [
+  {
+    noun: "goal",
+    idField: "goalId",
+    payload: { title: "Sleep longer", status: "active", horizon: "long_term", domains: ["sleep"] },
+    expected: { status: "active", domains: ["sleep"] },
+    links: [],
+  },
+  {
+    noun: "condition",
+    idField: "conditionId",
+    payload: { title: "Seasonal allergies", clinicalStatus: "active", verificationStatus: "confirmed", assertedOn: "2026-03-12" },
+    expected: { clinicalStatus: "active" },
+    links: [],
+  },
+  {
+    noun: "allergy",
+    idField: "allergyId",
+    payload: { title: "Peanut allergy", substance: "Peanut", status: "active", reaction: "Hives" },
+    expected: { substance: "Peanut" },
+    links: [],
+  },
+  {
+    noun: "family",
+    idField: "familyMemberId",
+    payload: { title: "Mother", relationship: "mother", conditions: ["hypertension"] },
+    expected: { conditions: ["hypertension"] },
+    links: [],
+  },
+  {
+    noun: "genetics",
+    idField: "variantId",
+    payload: {
+      title: "MTHFR C677T",
+      gene: "MTHFR",
+      significance: "risk_factor",
+      sourceFamilyMemberIds: ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"],
+    },
+    expected: { gene: "MTHFR", significance: "risk_factor" },
+    links: ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"],
+  },
+];
+
+test("registry imports project canonical fields through noun and generic reads", async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-registry-"));
+  const payloadPath = path.join(vaultRoot, "payload.json");
+  type Entity = {
+    id: string;
+    kind: string;
+    data: Record<string, unknown>;
+    links?: Array<{ id: string }>;
+  };
+  try {
+    assert.equal((await runCli(["init", "--vault", vaultRoot])).ok, true);
+    const records: Array<{ id: string; scenario: typeof registryReadCases[number] }> = [];
+    for (const scenario of registryReadCases) {
+      await writeFile(payloadPath, JSON.stringify(scenario.payload), "utf8");
+      const imported = await runCli<Record<string, string>>([
+        scenario.noun, "import-json", "--input", `@${payloadPath}`, "--vault", vaultRoot,
+      ]);
+      assert.equal(imported.ok, true);
+      const id = requireData(imported)[scenario.idField];
+      assert.ok(id);
+      records.push({ id, scenario });
+    }
+
+    for (const { id, scenario } of records) {
+      for (const args of [[scenario.noun, "show", id], ["show", id]]) {
+        const result = await runCli<{ entity: Entity }>([...args, "--vault", vaultRoot]);
+        assert.equal(result.ok, true);
+        const entity = requireData(result).entity;
+        assert.equal(entity.id, id);
+        assert.equal(entity.kind, scenario.noun);
+        for (const [field, expected] of Object.entries(scenario.expected)) {
+          assert.deepEqual(entity.data[field], expected);
+        }
+        assert.deepEqual((entity.links ?? []).map(link => link.id), scenario.links);
+      }
+      for (const args of [[scenario.noun, "list"], ["list", "--kind", scenario.noun]]) {
+        const result = await runCli<{ count: number; items: Entity[] }>([
+          ...args, "--vault", vaultRoot,
+        ]);
+        assert.equal(result.ok, true);
+        const list = requireData(result);
+        assert.equal(list.count, 1);
+        assert.deepEqual(list.items.map(item => item.id), [id]);
+        assert.equal(list.items[0].kind, scenario.noun);
+        for (const [field, expected] of Object.entries(scenario.expected)) {
+          assert.deepEqual(list.items[0].data[field], expected);
+        }
+      }
+    }
+    const unfiltered = await runCli<{ items: Entity[] }>(["list", "--vault", vaultRoot]);
+    assert.equal(unfiltered.ok, true);
+    assert.deepEqual(
+      requireData(unfiltered).items.map(item => [item.id, item.kind]).sort(),
+      records.map(({ id, scenario }) => [id, scenario.noun]).sort(),
+    );
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test("intake project preserves the canonical proposal through the CLI output contract", async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-intake-project-"));
+  try {
+    await initializeVault({ vaultRoot });
+    const sourcePath = path.join(vaultRoot, "intake-source.json");
+    const goal = { title: "Walk each day", tags: ["movement"], note: "Start with ten minutes." };
+    await writeFile(sourcePath, JSON.stringify({ goals: [goal] }), "utf8");
+    const imported = await importAssessmentResponse({ vaultRoot, sourcePath, assessmentType: "synthetic" });
+    const { envelope, exitCode } = await runInProcessJsonCli<{
+      vault: string;
+      assessmentId: string;
+      proposal: AssessmentResponseProposal;
+    }>(createVaultCli(), ["intake", "project", imported.assessment.id, "--vault", vaultRoot]);
+    assert.equal(exitCode, null);
+    assert.equal(envelope.ok, true);
+    const result = requireData(envelope);
+    assert.equal(result.assessmentId, imported.assessment.id);
+    assert.equal(result.proposal.assessmentId, imported.assessment.id);
+    assert.equal(result.proposal.sourcePath, imported.assessment.rawPath);
+    assert.equal(result.proposal.goals[0]?.title, goal.title);
+    assert.deepEqual(result.proposal.goals[0]?.raw, goal);
+    assert.deepEqual(result.proposal.geneticVariants, []);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
 
 test("intake show and intake list route assessment reads through the noun-specific commands", async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
@@ -176,136 +308,6 @@ test("intake list rejects the removed assessment status filter", async () => {
     assert.equal(result.error.code, "VALIDATION_ERROR");
     assert.equal(result.error.message, "The command arguments are invalid.");
     assert.equal(result.error.fieldErrors?.[0]?.path, "arguments");
-  } finally {
-    await rm(vaultRoot, { recursive: true, force: true });
-  }
-});
-
-test("goal descriptor wiring keeps noun-specific and generic reads aligned", async () => {
-  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
-  const payloadPath = path.join(vaultRoot, "goal.json");
-
-  try {
-    await runCli(["init", "--vault", vaultRoot]);
-    await writeFile(
-      payloadPath,
-      JSON.stringify({
-        title: "Sleep longer",
-        status: "active",
-        horizon: "long_term",
-        domains: ["sleep"],
-      }),
-      "utf8",
-    );
-
-    const upsertResult = await runCli<{
-      goalId: string;
-    }>([
-      "goal",
-      "import-json",
-      "--input",
-      `@${payloadPath}`,
-      "--vault",
-      vaultRoot,
-    ]);
-    const goalId = requireData(upsertResult).goalId;
-
-    const nounShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-        links: Array<{ id: string }>;
-      };
-    }>([
-      "goal",
-      "show",
-      goalId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const nounList = await runCli<{
-      count: number;
-      items: Array<{
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-      }>;
-    }>([
-      "goal",
-      "list",
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-      };
-    }>([
-      "show",
-      goalId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericList = await runCli<{
-      items: Array<{
-        id: string;
-        kind: string;
-      }>;
-    }>([
-      "list",
-      "--kind",
-      "goal",
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericUnfilteredList = await runCli<{
-      items: Array<{
-        id: string;
-        kind: string;
-      }>;
-    }>([
-      "list",
-      "--vault",
-      vaultRoot,
-    ]);
-
-    assert.equal(upsertResult.ok, true);
-    assert.equal(nounShow.ok, true);
-    assert.equal(nounList.ok, true);
-    assert.equal(genericShow.ok, true);
-    assert.equal(genericList.ok, true);
-    assert.equal(genericUnfilteredList.ok, true);
-    assert.equal(requireData(genericShow).entity.id, goalId);
-    assert.equal(requireData(genericShow).entity.kind, "goal");
-    assert.equal(requireData(nounShow).entity.id, goalId);
-    assert.equal(requireData(nounShow).entity.kind, "goal");
-    assert.equal(requireData(nounShow).entity.data.status, "active");
-    assert.deepEqual(requireData(nounShow).entity.data.domains, ["sleep"]);
-    assert.equal(requireData(nounShow).entity.links.length, 0);
-    assert.equal(requireData(nounList).count, 1);
-    assert.deepEqual(
-      requireData(nounList).items.map((item) => item.id),
-      [goalId],
-    );
-    assert.equal(requireData(nounList).items[0]?.data.status, "active");
-    assert.deepEqual(
-      requireData(genericList).items.map((item) => item.id),
-      [goalId],
-    );
-    assert.deepEqual(
-      requireData(genericList).items.map((item) => item.kind),
-      ["goal"],
-    );
-    assert.deepEqual(
-      requireData(genericUnfilteredList).items.map((item) => item.id),
-      [goalId],
-    );
-    assert.deepEqual(
-      requireData(genericUnfilteredList).items.map((item) => item.kind),
-      ["goal"],
-    );
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }
@@ -547,6 +549,7 @@ test("goal import-json preserves omitted fields on patch updates", async () => {
     ]);
     const { envelope: shown } = await runInProcessJsonCli<{
       entity: {
+        title?: string;
         id: string;
         data: Record<string, unknown>;
       };
@@ -563,7 +566,7 @@ test("goal import-json preserves omitted fields on patch updates", async () => {
     assert.equal(patchTitle.ok, true);
     assert.equal(shown.ok, true);
     assert.equal(requireData(shown).entity.id, goalId);
-    assert.equal(requireData(shown).entity.data.title, "Sleep deeper");
+    assert.equal(requireData(shown).entity.title, "Sleep deeper");
     assert.equal(requireData(shown).entity.data.status, "completed");
     assert.equal(requireData(shown).entity.data.horizon, "short_term");
     assert.equal(requireData(shown).entity.data.priority, 2);
@@ -855,140 +858,6 @@ test("goal import-json validates payloads through the shared goal schema", async
   }
 });
 
-test("condition and allergy commands keep noun-specific and generic reads aligned", async () => {
-  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
-  const conditionPayloadPath = path.join(vaultRoot, "condition.json");
-  const allergyPayloadPath = path.join(vaultRoot, "allergy.json");
-
-  try {
-    await runCli(["init", "--vault", vaultRoot]);
-    await writeFile(
-      conditionPayloadPath,
-      JSON.stringify({
-        title: "Seasonal allergies",
-        clinicalStatus: "active",
-        verificationStatus: "confirmed",
-        assertedOn: "2026-03-12",
-      }),
-      "utf8",
-    );
-    await writeFile(
-      allergyPayloadPath,
-      JSON.stringify({
-        title: "Peanut allergy",
-        substance: "Peanut",
-        status: "active",
-        reaction: "Hives",
-      }),
-      "utf8",
-    );
-
-    const conditionUpsert = await runCli<{
-      conditionId: string;
-    }>([
-      "condition",
-      "import-json",
-      "--input",
-      `@${conditionPayloadPath}`,
-      "--vault",
-      vaultRoot,
-    ]);
-    const allergyUpsert = await runCli<{
-      allergyId: string;
-    }>([
-      "allergy",
-      "import-json",
-      "--input",
-      `@${allergyPayloadPath}`,
-      "--vault",
-      vaultRoot,
-    ]);
-
-    const conditionId = requireData(conditionUpsert).conditionId;
-    const allergyId = requireData(allergyUpsert).allergyId;
-
-    const conditionShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-      };
-    }>([
-      "condition",
-      "show",
-      conditionId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const allergyShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-      };
-    }>([
-      "allergy",
-      "show",
-      allergyId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericConditionList = await runCli<{
-      items: Array<{
-        id: string;
-        kind: string;
-      }>;
-    }>([
-      "list",
-      "--kind",
-      "condition",
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericAllergyList = await runCli<{
-      items: Array<{
-        id: string;
-        kind: string;
-      }>;
-    }>([
-      "list",
-      "--kind",
-      "allergy",
-      "--vault",
-      vaultRoot,
-    ]);
-
-    assert.equal(conditionUpsert.ok, true);
-    assert.equal(allergyUpsert.ok, true);
-    assert.equal(conditionShow.ok, true);
-    assert.equal(allergyShow.ok, true);
-    assert.equal(requireData(conditionShow).entity.id, conditionId);
-    assert.equal(requireData(conditionShow).entity.kind, "condition");
-    assert.equal(requireData(conditionShow).entity.data.clinicalStatus, "active");
-    assert.equal(requireData(allergyShow).entity.id, allergyId);
-    assert.equal(requireData(allergyShow).entity.kind, "allergy");
-    assert.equal(requireData(allergyShow).entity.data.substance, "Peanut");
-    assert.deepEqual(
-      requireData(genericConditionList).items.map((item) => item.id),
-      [conditionId],
-    );
-    assert.deepEqual(
-      requireData(genericConditionList).items.map((item) => item.kind),
-      ["condition"],
-    );
-    assert.deepEqual(
-      requireData(genericAllergyList).items.map((item) => item.id),
-      [allergyId],
-    );
-    assert.deepEqual(
-      requireData(genericAllergyList).items.map((item) => item.kind),
-      ["allergy"],
-    );
-  } finally {
-    await rm(vaultRoot, { recursive: true, force: true });
-  }
-});
-
 test("condition and allergy import-json validate payloads through the shared schemas", async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
   const conditionPayloadPath = path.join(vaultRoot, "condition-invalid.json");
@@ -1119,6 +988,7 @@ test("condition, allergy, and family patch upserts preserve omitted create-only 
     ]);
     const conditionShown = await runCli<{
       entity: {
+        title?: string;
         data: Record<string, unknown>;
       };
     }>([
@@ -1167,6 +1037,7 @@ test("condition, allergy, and family patch upserts preserve omitted create-only 
     ]);
     const allergyShown = await runCli<{
       entity: {
+        title?: string;
         data: Record<string, unknown>;
       };
     }>([
@@ -1215,6 +1086,7 @@ test("condition, allergy, and family patch upserts preserve omitted create-only 
     ]);
     const familyShown = await runCli<{
       entity: {
+        title?: string;
         data: Record<string, unknown>;
       };
     }>([
@@ -1228,129 +1100,22 @@ test("condition, allergy, and family patch upserts preserve omitted create-only 
     assert.equal(conditionCreated.ok, true);
     assert.equal(conditionPatched.ok, true);
     assert.equal(conditionShown.ok, true);
-    assert.equal(requireData(conditionShown).entity.data.title, "Migraine");
+    assert.equal(requireData(conditionShown).entity.title, "Migraine");
     assert.equal(requireData(conditionShown).entity.data.note, "Patch update preserved the title.");
 
     assert.equal(allergyCreated.ok, true);
     assert.equal(allergyPatched.ok, true);
     assert.equal(allergyShown.ok, true);
-    assert.equal(requireData(allergyShown).entity.data.title, "Peanut allergy");
+    assert.equal(requireData(allergyShown).entity.title, "Peanut allergy");
     assert.equal(requireData(allergyShown).entity.data.substance, "Peanut");
     assert.equal(requireData(allergyShown).entity.data.note, "Patch update preserved the substance.");
 
     assert.equal(familyCreated.ok, true);
     assert.equal(familyPatched.ok, true);
     assert.equal(familyShown.ok, true);
-    assert.equal(requireData(familyShown).entity.data.title, "Mother");
+    assert.equal(requireData(familyShown).entity.title, "Mother");
     assert.equal(requireData(familyShown).entity.data.relationship, "mother");
     assert.equal(requireData(familyShown).entity.data.note, "Patch update preserved the relationship.");
-  } finally {
-    await rm(vaultRoot, { recursive: true, force: true });
-  }
-});
-
-test("family descriptor wiring keeps member-specific commands aligned with generic health reads", async () => {
-  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
-  const payloadPath = path.join(vaultRoot, "family.json");
-
-  try {
-    await runCli(["init", "--vault", vaultRoot]);
-    await writeFile(
-      payloadPath,
-      JSON.stringify({
-        title: "Mother",
-        relationship: "mother",
-        conditions: ["hypertension"],
-      }),
-      "utf8",
-    );
-
-    const upsertResult = await runCli<{
-      familyMemberId: string;
-    }>([
-      "family",
-      "import-json",
-      "--input",
-      `@${payloadPath}`,
-      "--vault",
-      vaultRoot,
-    ]);
-    const familyMemberId = requireData(upsertResult).familyMemberId;
-
-    const nounShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-      };
-    }>([
-      "family",
-      "show",
-      familyMemberId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const nounList = await runCli<{
-      count: number;
-      items: Array<{
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-      }>;
-    }>([
-      "family",
-      "list",
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-      };
-    }>([
-      "show",
-      familyMemberId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericList = await runCli<{
-      items: Array<{
-        id: string;
-        kind: string;
-      }>;
-    }>([
-      "list",
-      "--kind",
-      "family",
-      "--vault",
-      vaultRoot,
-    ]);
-
-    assert.equal(upsertResult.ok, true);
-    assert.equal(nounShow.ok, true);
-    assert.equal(nounList.ok, true);
-    assert.equal(genericShow.ok, true);
-    assert.equal(genericList.ok, true);
-    assert.equal(requireData(genericShow).entity.id, familyMemberId);
-    assert.equal(requireData(genericShow).entity.kind, "family");
-    assert.equal(requireData(nounShow).entity.id, familyMemberId);
-    assert.equal(requireData(nounShow).entity.kind, "family");
-    assert.deepEqual(requireData(nounShow).entity.data.conditions, ["hypertension"]);
-    assert.equal(requireData(nounList).count, 1);
-    assert.deepEqual(
-      requireData(nounList).items.map((item) => item.id),
-      [familyMemberId],
-    );
-    assert.deepEqual(requireData(nounList).items[0]?.data.conditions, ["hypertension"]);
-    assert.deepEqual(
-      requireData(genericList).items.map((item) => item.id),
-      [familyMemberId],
-    );
-    assert.deepEqual(
-      requireData(genericList).items.map((item) => item.kind),
-      ["family"],
-    );
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }
@@ -1454,120 +1219,6 @@ test("family import-json validates payloads through the shared schema and does n
   }
 });
 
-test("genetics descriptor wiring keeps variant-specific commands aligned with generic health reads", async () => {
-  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
-  const payloadPath = path.join(vaultRoot, "genetics.json");
-
-  try {
-    await runCli(["init", "--vault", vaultRoot]);
-    await writeFile(
-      payloadPath,
-      JSON.stringify({
-        title: "MTHFR C677T",
-        gene: "MTHFR",
-        significance: "risk_factor",
-        sourceFamilyMemberIds: ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"],
-      }),
-      "utf8",
-    );
-
-    const upsertResult = await runCli<{
-      variantId: string;
-    }>([
-      "genetics",
-      "import-json",
-      "--input",
-      `@${payloadPath}`,
-      "--vault",
-      vaultRoot,
-    ]);
-    const variantId = requireData(upsertResult).variantId;
-
-    const nounShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-        links: Array<{ id: string }>;
-      };
-    }>([
-      "genetics",
-      "show",
-      variantId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const nounList = await runCli<{
-      count: number;
-      items: Array<{
-        id: string;
-        kind: string;
-        data: Record<string, unknown>;
-      }>;
-    }>([
-      "genetics",
-      "list",
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericShow = await runCli<{
-      entity: {
-        id: string;
-        kind: string;
-      };
-    }>([
-      "show",
-      variantId,
-      "--vault",
-      vaultRoot,
-    ]);
-    const genericList = await runCli<{
-      items: Array<{
-        id: string;
-        kind: string;
-      }>;
-    }>([
-      "list",
-      "--kind",
-      "genetics",
-      "--vault",
-      vaultRoot,
-    ]);
-
-    assert.equal(upsertResult.ok, true);
-    assert.equal(nounShow.ok, true);
-    assert.equal(nounList.ok, true);
-    assert.equal(genericShow.ok, true);
-    assert.equal(genericList.ok, true);
-    assert.equal(requireData(genericShow).entity.id, variantId);
-    assert.equal(requireData(genericShow).entity.kind, "genetics");
-    assert.equal(requireData(nounShow).entity.id, variantId);
-    assert.equal(requireData(nounShow).entity.kind, "genetics");
-    assert.equal(requireData(nounShow).entity.data.gene, "MTHFR");
-    assert.equal(requireData(nounShow).entity.data.significance, "risk_factor");
-    assert.deepEqual(
-      requireData(nounShow).entity.links.map((link) => link.id),
-      ["fam_01JNY0B2W4VG5C2A0G9S8M7R6P"],
-    );
-    assert.equal(requireData(nounList).count, 1);
-    assert.deepEqual(
-      requireData(nounList).items.map((item) => item.id),
-      [variantId],
-    );
-    assert.equal(requireData(nounList).items[0]?.data.gene, "MTHFR");
-    assert.deepEqual(
-      requireData(genericList).items.map((item) => item.id),
-      [variantId],
-    );
-    assert.deepEqual(
-      requireData(genericList).items.map((item) => item.kind),
-      ["genetics"],
-    );
-  } finally {
-    await rm(vaultRoot, { recursive: true, force: true });
-  }
-});
-
 test("genetics import-json validates payloads through the shared schema and preserves omitted gene values on patch updates", async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-health-"));
   const createPayloadPath = path.join(vaultRoot, "genetics-create.json");
@@ -1627,6 +1278,7 @@ test("genetics import-json validates payloads through the shared schema and pres
     ]);
     const shown = await runCli<{
       entity: {
+        title?: string;
         data: Record<string, unknown>;
       };
     }>([
@@ -1649,7 +1301,7 @@ test("genetics import-json validates payloads through the shared schema and pres
     assert.equal(patched.ok, true);
     assert.equal(shown.ok, true);
     assert.equal(requireData(shown).entity.data.gene, "APOE");
-    assert.equal(requireData(shown).entity.data.title, "APOE e4 allele updated");
+    assert.equal(requireData(shown).entity.title, "APOE e4 allele updated");
     assert.equal(invalid.ok, false);
     assert.equal(invalid.error?.code, "invalid_payload");
     assert.match(invalid.error?.message ?? "", /genetics payload failed validation/i);
@@ -1747,6 +1399,54 @@ test("regimen commands keep noun-specific and generic reads aligned", async () =
     assert.equal(requireData(nounList).items[0]?.data.kind, "medication");
     assert.equal(requireData(genericShow).entity.id, regimenId);
     assert.equal(requireData(genericShow).entity.kind, "regimen");
+    for (const [title, kind, status] of [
+      ["A synthetic supplement", "supplement", "active"],
+      ["A paused medication", "medication", "paused"],
+    ]) {
+      await writeFile(payloadPath, JSON.stringify({ title, kind, status, startedOn: "2026-03-12" }), "utf8");
+      assert.equal((await runCli(["regimen", "import-json", "--input", `@${payloadPath}`, "--vault", vaultRoot])).ok, true);
+    }
+    const filtered = await runCli<{ filters: Record<string, unknown>; count: number; items: Array<{ id: string; data: Record<string, unknown> }> }>([
+      "regimen", "list", "--kind", "medication", "--status", "active", "--limit", "1", "--vault", vaultRoot,
+    ]);
+    assert.equal(filtered.ok, true);
+    assert.equal(requireData(filtered).filters.kind, "medication");
+    assert.equal(requireData(filtered).count, 1);
+    assert.equal(requireData(filtered).items[0]?.id, regimenId);
+    assert.equal(requireData(filtered).items[0]?.data.dose, 500);
+    const unfiltered = await runCli<{ count: number }>(["regimen", "list", "--vault", vaultRoot]);
+    assert.equal(requireData(unfiltered).count, 3);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test("regimen delete removes the saved record by id and reports a missing record on retry", async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cli-regimen-delete-"));
+  const vault = ["--vault", vaultRoot];
+  try {
+    requireData(await runCli(["init", ...vault]));
+    const kept = requireData(await runCli<{ regimenId: string }>([
+      "regimen", "save", "Fixture habit", "--kind", "habit", ...vault,
+    ]));
+    const saved = requireData(await runCli<{ regimenId: string; entity: { path: string } }>([
+      "regimen", "save", "Fixture habit copy", "--kind", "habit", ...vault,
+    ]));
+    const deleteArgs = ["regimen", "delete", saved.regimenId, ...vault];
+    const deleted = requireData(await runCli(deleteArgs));
+    assert.deepEqual(deleted, {
+      entityId: saved.regimenId,
+      kind: "regimen",
+      deleted: true,
+      retainedPaths: [],
+    });
+    await assert.rejects(readFile(path.join(vaultRoot, saved.entity.path)), { code: "ENOENT" });
+    const list = requireData(await runCli<{ items: Array<{ id: string }> }>(["regimen", "list", ...vault]));
+    assert.deepEqual(list.items.map((item) => item.id), [kept.regimenId]);
+
+    const retry = await runCli(deleteArgs);
+    assert.equal(retry.ok, false);
+    assert.equal(retry.error.code, "not_found");
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }
@@ -1786,8 +1486,6 @@ test("blood-test descriptor wiring exposes a dedicated noun while preserving the
 
     const importJsonResult = await runCli<{
       eventId: string;
-      lookupId: string;
-      ledgerFile: string;
       created: boolean;
     }>([
       "blood-test",
@@ -1826,12 +1524,9 @@ test("blood-test descriptor wiring exposes a dedicated noun while preserving the
 
     assert.equal(importJsonResult.ok, true);
     assert.match(eventId, /^evt_/u);
-    assert.equal(requireData(importJsonResult).lookupId, eventId);
+    assert.equal("lookupId" in requireData(importJsonResult), false);
     assert.equal(requireData(importJsonResult).created, true);
-    assert.equal(
-      requireData(importJsonResult).ledgerFile,
-      "ledger/events/2026/2026-03.jsonl",
-    );
+    assert.equal("ledgerFile" in requireData(importJsonResult), false);
     assert.equal(nounShow.ok, true);
     assert.equal(genericShow.ok, true);
     assert.equal(requireData(nounShow).entity.id, eventId);
@@ -1914,8 +1609,6 @@ test("immunization descriptor wiring exposes a dedicated event-backed noun", asy
 
     const importJsonResult = await runCli<{
       eventId: string;
-      lookupId: string;
-      ledgerFile: string;
       created: boolean;
     }>([
       "immunization",
@@ -1928,8 +1621,6 @@ test("immunization descriptor wiring exposes a dedicated event-backed noun", asy
     const eventId = requireData(importJsonResult).eventId;
     const saveResult = await runCli<{
       eventId: string;
-      lookupId: string;
-      ledgerFile: string;
       created: boolean;
     }>([
       "immunization",
@@ -2012,12 +1703,9 @@ test("immunization descriptor wiring exposes a dedicated event-backed noun", asy
     assert.equal(requireData(listAfterInvalid).count, 0);
     assert.equal(importJsonResult.ok, true);
     assert.match(eventId, /^evt_/u);
-    assert.equal(requireData(importJsonResult).lookupId, eventId);
+    assert.equal("lookupId" in requireData(importJsonResult), false);
     assert.equal(requireData(importJsonResult).created, true);
-    assert.equal(
-      requireData(importJsonResult).ledgerFile,
-      "ledger/events/2026/2026-03.jsonl",
-    );
+    assert.equal("ledgerFile" in requireData(importJsonResult), false);
     assert.equal(saveResult.ok, true);
     assert.match(requireData(saveResult).eventId, /^evt_/u);
     assert.equal(nounShow.ok, true);
@@ -2111,7 +1799,7 @@ test("blood-test list echoes shared filters and generic list kind routing", asyn
     const nounList = await runCli<{
       count: number;
       filters: Record<string, unknown>;
-      nextCursor: string | null;
+      nextCursor?: string | null;
       items: Array<{
         id: string;
         kind: string;
@@ -2191,7 +1879,7 @@ test("blood-test list echoes shared filters and generic list kind routing", asyn
     assert.equal("kind" in requireData(nounList).filters, false);
     assert.equal(requireData(nounList).filters.limit, 5);
     assert.equal(requireData(nounList).count, 1);
-    assert.equal(requireData(nounList).nextCursor, null);
+    assert.equal(requireData(nounList).nextCursor, undefined);
     assert.equal(requireData(nounList).items[0]?.kind, "blood_test");
     assert.equal(requireData(nounList).items[0]?.data.resultStatus, "mixed");
     assert.equal(requireData(nounList).items[0]?.data.labName, "Function Health");
@@ -2265,13 +1953,13 @@ test("goal list and show preserve canonical links and strip reserved fields", as
 
     const goalList = await runCli<{
       count: number;
-      nextCursor: string | null;
+      nextCursor?: string | null;
       items: Array<{
         kind: string;
         title: string | null;
-        path: string | null;
+        path?: string;
         data: Record<string, unknown>;
-        links: Array<{ id: string }>;
+        links?: Array<{ id: string }>;
       }>;
     }>([
       "goal",
@@ -2283,10 +1971,10 @@ test("goal list and show preserve canonical links and strip reserved fields", as
       entity: {
         kind: string;
         title: string | null;
-        markdown: string | null;
-        path: string | null;
+        markdown?: string;
+        path?: string;
         data: Record<string, unknown>;
-        links: Array<{ id: string }>;
+        links?: Array<{ id: string }>;
       };
     }>([
       "show",
@@ -2297,10 +1985,10 @@ test("goal list and show preserve canonical links and strip reserved fields", as
 
     assert.equal(goalList.ok, true);
     assert.equal(requireData(goalList).count, 1);
-    assert.equal(requireData(goalList).nextCursor, null);
+    assert.equal(requireData(goalList).nextCursor, undefined);
     assert.equal(requireData(goalList).items[0]?.kind, "goal");
     assert.equal(requireData(goalList).items[0]?.title, "Recover better");
-    assert.equal(Boolean(requireData(goalList).items[0]?.path), true);
+    assert.equal(requireData(goalList).items[0]?.path, undefined);
     assert.equal("relativePath" in requireData(goalList).items[0]!.data, false);
     assert.equal("body" in requireData(goalList).items[0]!.data, false);
 
@@ -2308,10 +1996,7 @@ test("goal list and show preserve canonical links and strip reserved fields", as
     assert.equal(requireData(goalShow).entity.kind, "goal");
     assert.equal(requireData(goalShow).entity.title, "Recover better");
     assert.equal(Boolean(requireData(goalShow).entity.path), true);
-    assert.equal(
-      requireData(goalShow).entity.links.some((link) => link.id === goalId),
-      false,
-    );
+    assert.equal(requireData(goalShow).entity.links, undefined);
     assert.equal("relativePath" in requireData(goalShow).entity.data, false);
     assert.equal("body" in requireData(goalShow).entity.data, false);
   } finally {

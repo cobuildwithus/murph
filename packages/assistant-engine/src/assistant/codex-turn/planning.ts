@@ -1,8 +1,12 @@
-import { GAME_PHOTO_CHAT_GUIDANCE, MURPH_GAME_LORE_TOOL, MURPH_READ_GAME_RECAP_TOOL, MURPH_WRITE_RECAP_TOOL } from "../../assistant-codex/dynamic-tools/games.js"
+import type { HostedCustomConnectionManifestEntry } from "@murphai/hosted-execution"
+import { resolveCodexAttemptCapabilities } from "../codex-attempt-capabilities.js"
+import { MURPH_GENERATE_IMAGE_RECAP_TOOL, MURPH_GENERATE_SONG_RECAP_TOOL, MURPH_WRITE_RECAP_FILE_TOOL } from '../../assistant-codex/dynamic-tools/games.js'
+import { GAME_PHOTO_CHAT_GUIDANCE, GAME_RESIDENT_GROUP_POINTER, GAME_PRIVATE_REMINDER_DIRECT_GUIDANCE, MURPH_GAME_LORE_TOOL, MURPH_READ_GAME_RECAP_TOOL, MURPH_WRITE_RECAP_TOOL } from "../../assistant-codex/dynamic-tools/games.js"
 import { resolveUsageOptimizerFeedbackScope } from '../weekly-usage-optimizer.js'
 import { supportsCodexTurnDeveloperInstructions } from '../../assistant-codex/config.js'
 import { resolveAssistantFollowUpTurnContext } from '../follow-ups.js'
-import type { AssistantSession } from '@murphai/operator-config/assistant-cli-contracts'
+import type { AssistantSession, AssistantTranscriptEntry } from '@murphai/operator-config/assistant-cli-contracts'
+import type { TranscriptSeenThrough } from '@murphai/operator-config/assistant/codex-resume-state'
 import { resolveXaiApiKey } from '@murphai/operator-config/xai-runtime'
 import { resolveElevenLabsModelId } from '@murphai/operator-config/elevenlabs-runtime'
 import { isMurphAndroidAppEnabled } from '@murphai/hosted-execution/env'
@@ -18,19 +22,14 @@ import {
 } from '@murphai/contracts'
 import { readPreferencesDocument } from '@murphai/core'
 import {
-  resolveCodexAssistantTargetCapabilities,
-} from '../codex-runtime.js'
-import {
   readAssistantCliSurfaceBootstrapContext,
   scopeAssistantCliSurfaceContractForAssistant,
 } from '../cli-surface-bootstrap.js'
-import {
-  refreshAssistantContextSnapshotBestEffort,
-} from '../context-snapshot.js'
 import { readAssistantCurrentStatePrompt } from '../current-state.js'
 import {
   assistantRouteSupportsGroupRoomModel,
   readAssistantGroupRoomModelPrompt,
+  type AssistantGroupRoomModelPrompt,
 } from '../group-room-model.js'
 import {
   MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
@@ -57,7 +56,6 @@ import {
   type AssistantDiagnosticsPolicy,
 } from '../issue-reporting.js'
 import {
-  resolveAssistantCodexResumeThreadId,
   resolveAssistantRouteResumeBinding,
 } from '../codex-resume-binding.js'
 import {
@@ -65,7 +63,9 @@ import {
 } from '../conversation-persistence.js'
 import {
   listAssistantTranscriptEntries,
+  listAssistantTranscriptTailEntries,
 } from '../store.js'
+import { findEntriesAfterBookmark, readTranscriptBoundary, readTranscriptTailAtBookmark } from '../transcript-bookmark.js'
 import {
   ASSISTANT_TRANSCRIPT_AUDIT_RETENTION_LIMIT,
 } from '../store/persistence.js'
@@ -95,13 +95,12 @@ import {
   type AssistantHostedToolContext,
 } from '../hosted-tool-context.js'
 import {
-  buildAssistantAskContinuationSystemPromptWithCacheMetadata,
-  buildAssistantMaintenanceSystemPromptWithCacheMetadata,
-  buildAssistantOperatorMessagePromptWithCacheMetadata,
-  buildAssistantSystemNotificationPromptWithCacheMetadata,
-  buildAssistantSystemPromptWithCacheMetadata,
+  buildAssistantAskContinuationSystemPromptResult,
+  buildAssistantMaintenanceSystemPromptResult,
+  buildAssistantOperatorMessagePromptResult,
+  buildAssistantSystemNotificationPromptResult,
+  buildAssistantSystemPromptResult,
   resolveAssistantMurphProductBaseUrl,
-  type AssistantPromptCacheMetadata,
 } from '../system-prompt.js'
 import type {
   AssistantAcceptedTurnInputItemInput,
@@ -145,12 +144,14 @@ import {
   type AssistantPromptTimeContext,
 } from '../prompt-time.js'
 
-const ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS = 64
 
 export interface AssistantRouteTurnPlan {
+  customConnections?: readonly HostedCustomConnectionManifestEntry[]
   followUpAttachmentAllowed?: boolean
   followUpInvocation?: boolean
   assistantContractFingerprint: string
+  // Undefined when the transcript could not be read: no bookmark is saved.
+  transcriptBoundary: TranscriptSeenThrough | undefined
   assistantCliContract: string | null
   cliEnv: NodeJS.ProcessEnv
   developerInstructions: string | null
@@ -159,22 +160,26 @@ export interface AssistantRouteTurnPlan {
   conversationHistoryMessages?: readonly AssistantProviderConversationMessage[]
   diagnosticsPolicy: AssistantDiagnosticsPolicy
   onboardingGuidanceInjected: boolean
+  /** Digest of the room-model page whose body this turn's context carries. */
+  groupRoomModelInjectedDigest?: string | null
+  /** SHA-256 digests of read_game rule blocks already present in the resumed Codex thread. */
+  resumedGameRuleDigests?: readonly string[]
   codexContinuation: AssistantCodexContinuation
   planningDiagnostics: AssistantRoutePlanningDiagnostics
   resume: AssistantRouteCodexResumePlan | null
   sessionContext?: {
     binding: AssistantSession['binding']
   }
-  promptCacheMetadata: AssistantPromptCacheMetadata | null
   assistantPreferredElevenLabsVoiceId?: string | null
   systemPrompt: string | null
+  currentStatePrompt?: string | null
   turnContextPrompt: string | null
   voiceMemoDeliveryChannel?: AssistantVoiceMemoDeliveryChannel | null
   workingDirectory: string
 }
 
 export interface AssistantRoutePlanningDiagnostics {
-  threadRotationReason: 'binding_absent' | 'route_mismatch' | 'contract_mismatch' | 'profile_isolated' | 'native_resume_disabled' | null
+  threadRotationReason: 'binding_absent' | 'route_mismatch' | 'contract_mismatch' | 'profile_isolated' | 'transcript_bookmark_missing' | null
   assistantContextSnapshotElapsedMs: number | null
   assistantContextSnapshotRefreshElapsedMs: number | null
   followUpContextElapsedMs: number | null
@@ -189,7 +194,6 @@ export interface AssistantRoutePlanningDiagnostics {
   routePlanningSlowestStageElapsedMs: number | null
   routePlanningUnaccountedElapsedMs: number
   routeResumeBindingElapsedMs: number | null
-  routeTargetCapabilitiesElapsedMs: number | null
   shouldPrepareBootstrapContext: boolean
 }
 
@@ -200,10 +204,15 @@ type AssistantRoutePlanningSpanKey =
   | 'cliBootstrapElapsedMs'
   | 'primarySystemPromptElapsedMs'
   | 'routeResumeBindingElapsedMs'
-  | 'routeTargetCapabilitiesElapsedMs'
+
+type AssistantRoutePlanningSpanRecord = {
+  elapsedMs: number
+  endedAt: number
+  startedAt: number
+}
 
 type AssistantRoutePlanningSpanMetrics = Partial<
-  Record<AssistantRoutePlanningSpanKey, number>
+  Record<AssistantRoutePlanningSpanKey, AssistantRoutePlanningSpanRecord>
 >
 
 export type AssistantRoutePlanningStage =
@@ -213,7 +222,6 @@ export type AssistantRoutePlanningStage =
   | 'cli_bootstrap'
   | 'primary_instructions'
   | 'resume_binding'
-  | 'target_capabilities'
 
 const ASSISTANT_ROUTE_PLANNING_SPAN_STAGES: readonly {
   key: AssistantRoutePlanningSpanKey
@@ -243,10 +251,6 @@ const ASSISTANT_ROUTE_PLANNING_SPAN_STAGES: readonly {
     key: 'routeResumeBindingElapsedMs',
     stage: 'resume_binding',
   },
-  {
-    key: 'routeTargetCapabilitiesElapsedMs',
-    stage: 'target_capabilities',
-  },
 ]
 const ASSISTANT_ROUTE_COMMITTED_TRANSCRIPT_HISTORY_LIMIT = 72
 const ASSISTANT_ROUTE_COMMITTED_TRANSCRIPT_HISTORY_MESSAGE_BYTES = 4_000
@@ -266,9 +270,7 @@ export interface AssistantRouteCodexResumePlan {
 }
 
 export interface AssistantPromptCapabilityAvailability {
-  assistantHostedDeviceConnectAvailable: boolean
   assistantHostedDeviceConnectProviders: readonly AssistantHostedDeviceConnectProvider[]
-  assistantKnowledgeToolsAvailable: boolean
 }
 
 export type AssistantCodexTurnPromptProfile =
@@ -288,22 +290,16 @@ export type AssistantCodexThreadScope =
   | 'session-thread'
   | 'isolated-thread'
 
-export type AssistantCodexTurnNativeResumePolicy =
-  | 'default'
-  | 'disabled'
-
 export interface AssistantCodexTurnExecutionProfile {
-  nativeResumePolicy?: AssistantCodexTurnNativeResumePolicy
   promptProfile?: AssistantCodexTurnPromptProfile
   threadScope?: AssistantCodexThreadScope
   toolProfile?: AssistantCodexTurnToolProfile
 }
 
-export interface AssistantCodexTurnThreadScopeProfile
-  extends AssistantCodexTurnExecutionProfile {}
+export type AssistantCodexTurnThreadScopeProfile = AssistantCodexTurnExecutionProfile
 
 export type AssistantCodexTurnResolvedExecutionProfile =
-  Required<Omit<AssistantCodexTurnExecutionProfile, 'nativeResumePolicy'>>
+  Required<AssistantCodexTurnExecutionProfile>
 
 export interface AssistantCodexTurnExecutionPlan {
   acceptedInputItems?: readonly AssistantAcceptedTurnInputItemInput[] | null
@@ -329,7 +325,6 @@ export interface AssistantCodexTurnExecutionPlan {
 }
 
 export interface AssistantCodexAttemptPlan {
-  attemptCount: number
   route: CodexThreadIdentity
   routePlan: AssistantRouteTurnPlan
   session: AssistantSession
@@ -367,14 +362,7 @@ function resolveAssistantCodexTurnExecutionProfile(
 export function resolveAssistantCodexThreadScope(input: {
   profile?: AssistantCodexTurnThreadScopeProfile | null
 }): AssistantCodexThreadScope {
-  if (
-    input.profile?.threadScope === 'isolated-thread' ||
-    input.profile?.nativeResumePolicy === 'disabled'
-  ) {
-    return 'isolated-thread'
-  }
-
-  return 'session-thread'
+  return input.profile?.threadScope ?? 'session-thread'
 }
 
 export async function buildCodexTurnExecutionPlan(input: {
@@ -402,9 +390,12 @@ export async function buildCodexTurnExecutionPlan(input: {
   const profile = resolveAssistantCodexTurnExecutionProfile({
     profile: input.profile,
   })
-  const promptTimeContext = input.input.promptTimeContext
-    ?? await resolveAssistantPromptTimeContext(input.input.vault)
-  const preferenceContext = await resolveAssistantTurnPreferenceContext(input.input.vault)
+  const [promptTimeContext, preferenceContext] = await Promise.all([
+    input.input.promptTimeContext
+      ? Promise.resolve(input.input.promptTimeContext)
+      : resolveAssistantPromptTimeContext(input.input.vault),
+    resolveAssistantTurnPreferenceContext(input.input.vault),
+  ])
 
   return {
     acceptedInputItems: input.acceptedInputItems ?? [],
@@ -429,13 +420,11 @@ export async function buildCodexTurnExecutionPlan(input: {
 }
 
 export async function buildCodexTurnAttemptPlan(input: {
-  attemptCount: number
   executionPlan: AssistantCodexTurnExecutionPlan
   session: AssistantSession
 }): Promise<AssistantCodexAttemptPlan> {
   const route = input.executionPlan.route
   return {
-    attemptCount: input.attemptCount,
     route,
     routePlan: await resolveAssistantRouteTurnPlan({
       acceptedInputItems: input.executionPlan.acceptedInputItems,
@@ -485,6 +474,10 @@ function isConversationGameReadAvailable(
   return input.hostedToolContext?.groupTool != null && scope === 'group' && (acceptedInputIds.length > 0 || scheduledInvocationScope !== null)
 }
 
+function isLeaveGroupAvailable(input: AssistantRouteTurnPlanInput, acceptedInputIds: readonly string[], authenticatedGroupTurn: boolean, ordinaryInboundTurn: boolean, channel: string | null): boolean {
+  return authenticatedGroupTurn && ordinaryInboundTurn && channel === 'linq' && input.hostedToolContext?.groupTool != null && acceptedInputIds.length > 0
+}
+
 function areConversationGamesAvailable(input: AssistantRouteTurnPlanInput, acceptedInputIds: readonly string[], scope: string): boolean {
   return input.hostedToolContext?.groupTool != null && scope === 'group' && acceptedInputIds.length > 0
 }
@@ -510,20 +503,24 @@ async function prepareAssistantGameLoreGuidance(input: {
   return await input.hostedToolContext?.prepareGameLore?.() ?? null
 }
 
-function optionalPrompt(prompt: string | null): string[] {
-  return prompt ? [prompt] : []
+// Tools are fixed when a thread starts, so the lore tool is declared for every
+// reply in a room that can host a game, not only while a game is live. The
+// handler still refuses when the room has no lore, and only a live game adds
+// the guidance that asks for it.
+function isGameLoreToolDeclared(
+  input: AssistantRouteTurnPlanInput,
+  acceptedInputIds: readonly string[],
+  scope: string,
+  authenticatedGroupProviderTurn: boolean,
+  gameLoreGuidance: string | null,
+): boolean {
+  if (gameLoreGuidance !== null) return true
+  return authenticatedGroupProviderTurn && input.input.channel === 'linq'
+    && areConversationGamesAvailable(input, acceptedInputIds, scope)
 }
 
-function resolveAssistantAllowFinishWithoutReply(input: {
-  configured: boolean | null | undefined
-  hostedToolContext: AssistantHostedToolContext | null
-  toolProfile: AssistantCodexTurnToolProfile
-}): boolean {
-  if (input.configured != null) return input.configured
-  return [
-    input.toolProfile === 'provider-turn',
-    input.hostedToolContext?.currentGameMissedCheckInScope?.() != null,
-  ].includes(true)
+function optionalPrompt(prompt: string | null): string[] {
+  return prompt ? [prompt] : []
 }
 
 function resolveAssistantSpecializedDynamicTools(input: {
@@ -550,6 +547,20 @@ function resolveAssistantSpecializedDynamicTools(input: {
 
 function gamePhotoContextPrompts(input: AssistantRouteTurnPlanInput, acceptedInputIds: readonly string[], scope: string): string[] {
   return input.input.channel === 'linq' && areConversationGamesAvailable(input, acceptedInputIds, scope) ? [GAME_PHOTO_CHAT_GUIDANCE] : []
+}
+
+// A group chat with the game tools gets one resident sentence saying where a
+// challenge or game request starts. The rules arrive with each read_game result.
+function gameGroupPointerPrompts(input: AssistantRouteTurnPlanInput, acceptedInputIds: readonly string[], scope: string): string[] {
+  return scope === 'group' && areConversationGamesAvailable(input, acceptedInputIds, scope) ? [GAME_RESIDENT_GROUP_POINTER] : []
+}
+
+function privateGameReminderAvailable(input: AssistantRouteTurnPlanInput, scope: string, acceptedInputIds: readonly string[]): boolean {
+  return scope === 'direct' && acceptedInputIds.length > 0 && input.hostedToolContext?.myGameRemindersTool != null
+}
+
+function privateGameReminderPrompts(input: AssistantRouteTurnPlanInput, scope: string, acceptedInputIds: readonly string[]): string[] {
+  return privateGameReminderAvailable(input, scope, acceptedInputIds) ? [GAME_PRIVATE_REMINDER_DIRECT_GUIDANCE] : []
 }
 
 function areConversationPollsAvailable(input: AssistantRouteTurnPlanInput, acceptedInputIds: readonly string[], channel: string | null, scheduledInvocationScope: ReturnType<typeof resolveAssistantHostedScheduledInvocationScope>): boolean {
@@ -783,18 +794,13 @@ function resolveResponseCardAvailability({
   const telegramPresentationResponseCardsAvailable =
     channel === 'telegram' &&
     (responseCardsAvailable || groupResponseCardsAvailable)
-  const exerciseRoutineResponseCardsAvailable =
-    telegramPresentationResponseCardsAvailable
-  const telegramRichContentResponseCardsAvailable =
-    telegramPresentationResponseCardsAvailable
   const groupChallengeResponseCardsAvailable =
     groupResponseCardsAvailable &&
     channel === 'linq' &&
     input.hostedToolContext?.groupSharedReader != null
   return {
     responseCardsAvailable,
-    exerciseRoutineResponseCardsAvailable,
-    telegramRichContentResponseCardsAvailable,
+    telegramPresentationResponseCardsAvailable,
     groupChallengeResponseCardsAvailable,
   }
 }
@@ -842,17 +848,19 @@ function resolveRouteStylePreferences(
 function resolveRouteNativeResumeThreadId({
   input,
   resumeBinding,
-  supportsNativeResume,
   assistantContractFingerprint,
   threadStartDeveloperInstructions,
   dynamicTools,
+  customConnections,
+  transcriptEntries,
 }: {
   input: AssistantRouteTurnPlanInput
   resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>
-  supportsNativeResume: boolean
   assistantContractFingerprint: string
   threadStartDeveloperInstructions: string | null
   dynamicTools: readonly MurphDynamicTool[]
+  customConnections: readonly HostedCustomConnectionManifestEntry[]
+  transcriptEntries: readonly AssistantTranscriptEntry[] | null
 }): { resumeCodexThreadId: string | null; threadRotationReason: AssistantRoutePlanningDiagnostics['threadRotationReason'] } {
   const storedAssistantContractFingerprint = normalizeNullableString(
     resumeBinding?.assistantContractFingerprint,
@@ -860,6 +868,7 @@ function resolveRouteNativeResumeThreadId({
   const assistantContractMatches =
     storedAssistantContractFingerprint === assistantContractFingerprint ||
     (
+      customConnections.length === 0 &&
       resumeBinding !== null &&
       [readCodexThreadCompatibilityFingerprint(input.route), resumeBinding.routeFingerprint]
         .some((routeFingerprint) =>
@@ -871,27 +880,67 @@ function resolveRouteNativeResumeThreadId({
         )
     )
   const nativeResumeEnabled =
-    input.profile.threadScope === 'session-thread'
+    input.profile.threadScope === 'session-thread' || input.executionContext?.hosted?.gameRecapScope?.show === true
   const resumeCodexThreadId =
     nativeResumeEnabled &&
-    supportsNativeResume &&
     resumeBinding !== null &&
+    resumeBinding.transcriptSeenThrough !== undefined &&
+    transcriptEntries !== null &&
+    findEntriesAfterBookmark(transcriptEntries, resumeBinding.transcriptSeenThrough) !== null &&
     assistantContractMatches
-      ? resolveAssistantEffectiveCodexResumeThreadId({
-          resumeCodexThreadId: resolveAssistantCodexResumeThreadId({
-            resumeState: resumeBinding,
-          }),
-        })
+      ? resumeBinding.threadId
       : null
   return {
     resumeCodexThreadId,
     threadRotationReason: resumeCodexThreadId !== null ? null
       : !nativeResumeEnabled ? 'profile_isolated'
-      : !supportsNativeResume ? 'native_resume_disabled'
       : resumeBinding === null
         ? readAssistantCodexResume(input.session) === null ? 'binding_absent' : 'route_mismatch'
+        : assistantContractMatches ? 'transcript_bookmark_missing'
         : 'contract_mismatch',
   }
+}
+
+/** Only a page body that really reached this thread's context lets show omit it. */
+function canReuseGroupRoomModelOnResume(
+  groupRoomModel: AssistantGroupRoomModelPrompt | null,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): boolean {
+  return Boolean(
+    groupRoomModel?.bodyDigest &&
+    resumeBinding?.groupRoomModelDigest === groupRoomModel.bodyDigest,
+  )
+}
+
+function resolveResumedGameRuleDigestsField(
+  resumeCodexThreadId: string | null,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): { resumedGameRuleDigests?: readonly string[] } {
+  return resumeCodexThreadId !== null && (resumeBinding?.gameRuleDigests?.length ?? 0) > 0
+    ? { resumedGameRuleDigests: resumeBinding!.gameRuleDigests }
+    : {}
+}
+
+function resolveGroupRoomModelInjectedDigest(
+  groupRoomModel: AssistantGroupRoomModelPrompt | null,
+  turnContextPrompt: string | null,
+  reusedFromResumedThread = false,
+): string | null {
+  if (!groupRoomModel?.bodyDigest) {
+    return null
+  }
+  return reusedFromResumedThread || turnContextPrompt?.includes(groupRoomModel.prompt)
+    ? groupRoomModel.bodyDigest
+    : null
+}
+
+async function readEligibleCustomConnections(
+  input: AssistantRouteTurnPlanInput,
+  followUpInvocation: boolean,
+): Promise<readonly HostedCustomConnectionManifestEntry[]> {
+  const capabilities = resolveCodexAttemptCapabilities({ route: input.route, routePlan: { followUpInvocation } }, input)
+  if (!capabilities.customConnectionsEligible) return []
+  return await input.executionContext?.hosted?.customConnections?.readManifest() ?? []
 }
 
 export async function resolveAssistantRouteTurnPlan(
@@ -908,13 +957,6 @@ export async function resolveAssistantRouteTurnPlan(
     () => resolveAssistantRouteResumeBinding({
       route: input.route,
       sessionResumeState: readAssistantCodexResume(input.session),
-    }),
-  )
-  const routeProviderCapabilities = measureRoutePlanningSync(
-    routePlanningSpans,
-    'routeTargetCapabilitiesElapsedMs',
-    () => resolveCodexAssistantTargetCapabilities({
-      ...input.route.providerOptions,
     }),
   )
   const routeFingerprint = readCodexThreadRouteFingerprint(input.route)
@@ -984,21 +1026,70 @@ export async function resolveAssistantRouteTurnPlan(
     input.profile.toolProfile === 'provider-turn'
   const privateInteractiveProviderTurn =
     privateInteractiveAudience && conversationProviderTurn
-  const followUp = await measureRoutePlanningAsync(
-    routePlanningSpans,
-    'followUpContextElapsedMs',
-    () => resolveAssistantFollowUpTurnContext({
-      message: input.input, session: input.session, privateConversation: privateInteractiveAudience,
-      interactiveConversation: conversationProviderTurn, systemNotification: systemNotificationTurn,
-      outputOnly: outputOnlyTurn, providerTools: input.profile.toolProfile === 'provider-turn',
-      onboardingGoalCheckin: onboardingGoalCheckinTurn,
-      supportsNativeResume: routeProviderCapabilities.supportsNativeResume,
-    }),
-  )
-  const followUpInvocation = followUp.invocation
-  const followUpAttachmentAllowed = followUp.attachmentAllowed
   const authenticatedGroupProviderTurn =
     authenticatedGroupChatRuntime && conversationProviderTurn
+  const maintenanceTurn = input.profile.toolProfile === 'maintenance-turn'
+  const shouldPrepareConversationThreadInstructions =
+    input.profile.promptProfile === 'conversation' && privateInteractiveAudience
+
+  const routePlanSettled = await Promise.allSettled([
+    readRouteTranscript(
+      input.input.vault,
+      input.session.sessionId,
+      resolveRouteTranscriptBookmark(input, resumeBinding),
+    ),
+    measureRoutePlanningAsync(
+      routePlanningSpans,
+      'followUpContextElapsedMs',
+      () => resolveAssistantFollowUpTurnContext({
+        message: input.input, session: input.session, privateConversation: privateInteractiveAudience,
+        interactiveConversation: conversationProviderTurn,
+        providerTools: input.profile.toolProfile === 'provider-turn',
+        onboardingGoalCheckin: onboardingGoalCheckinTurn,
+      }),
+    ).then(async (resolvedFollowUp) => ({
+      followUp: resolvedFollowUp,
+      customConnections: await readEligibleCustomConnections(input, resolvedFollowUp.invocation),
+    })),
+    prepareAssistantGameLoreGuidance({
+      authenticatedGroupProviderTurn,
+      gameHostTurn,
+      hostedToolContext: input.hostedToolContext ?? null,
+    }),
+    authenticatedGroupProviderTurn
+      ? readAssistantGroupRoomModelPrompt({
+          vaultRoot: input.input.vault,
+        })
+      : Promise.resolve(null),
+    shouldPrepareConversationThreadInstructions
+      ? measureRoutePlanningAsync(
+          routePlanningSpans,
+          'cliBootstrapElapsedMs',
+          () => readAssistantCliSurfaceBootstrapContext(),
+        )
+      : Promise.resolve(null),
+    readOptionalAssistantContextSnapshot({
+      maintenanceTurn,
+      privateInteractiveAudience,
+      routePlanningSpans,
+      systemNotificationTurn,
+      vaultRoot: input.input.vault,
+    }),
+  ])
+  const unwrapSettled = <T,>(result: PromiseSettledResult<T>): T => {
+    if (result.status === 'rejected') {
+      throw result.reason
+    }
+    return result.value
+  }
+  let routeTranscript = unwrapSettled(routePlanSettled[0])
+  const { followUp, customConnections } = unwrapSettled(routePlanSettled[1])
+  const gameLoreGuidance = unwrapSettled(routePlanSettled[2])
+  const groupRoomModel = unwrapSettled(routePlanSettled[3])
+  const unscopedAssistantCliContract = unwrapSettled(routePlanSettled[4])
+  const assistantContextSnapshotPrompt = unwrapSettled(routePlanSettled[5])
+  const followUpInvocation = followUp.invocation
+  const followUpAttachmentAllowed = followUp.attachmentAllowed
   const ordinaryInboundTurn =
     conversationProviderTurn &&
     input.input.scheduledOccurrenceAt == null &&
@@ -1009,8 +1100,7 @@ export async function resolveAssistantRouteTurnPlan(
     )
   const {
     responseCardsAvailable,
-    exerciseRoutineResponseCardsAvailable,
-    telegramRichContentResponseCardsAvailable,
+    telegramPresentationResponseCardsAvailable,
     groupChallengeResponseCardsAvailable,
   } = resolveResponseCardAvailability({
     input,
@@ -1019,12 +1109,12 @@ export async function resolveAssistantRouteTurnPlan(
     authenticatedGroupProviderTurn,
   })
   const shouldUseCommittedTranscriptHistory =
-    input.profile.threadScope === 'session-thread' ||
+    isConversationThreadOrScheduledTurn(input, conversationProviderTurn, conversationScope) ||
     input.profile.promptProfile === 'assistant-ask-continuation' ||
     contextHandoffNotificationTurn ||
     operatorMessageNotificationTurn ||
     followUp.requiresExplicitHistory
-  const resolveCommittedTranscriptHistoryMessages = async () =>
+  const resolveCommittedTranscriptHistoryMessages = async (resumeCodexThreadId: string | null) =>
     shouldUseCommittedTranscriptHistory
       ? await resolveAssistantCommittedTranscriptHistoryMessages({
           markUnavailableHistory: followUpInvocation,
@@ -1032,8 +1122,11 @@ export async function resolveAssistantRouteTurnPlan(
           includeTimestamps:
             privateInteractiveAudience
             && input.input.scheduledOccurrenceAt != null,
-          sessionId: input.session.sessionId,
-          vault: input.input.vault,
+          entries: routeTranscript.entries,
+          // A resumed thread needs only what it has not seen yet.
+          bookmark: resumeCodexThreadId === null
+            ? undefined
+            : resumeBinding?.transcriptSeenThrough,
         })
       : []
   const assistantStyleSettingsAvailable =
@@ -1066,12 +1159,10 @@ export async function resolveAssistantRouteTurnPlan(
     input.profile.promptProfile === 'conversation' &&
     input.sharedPlan.onboardingGuidanceOpen &&
     privateInteractiveAudience
-  const assistantToolNameAliases = null
   // Maintenance turns consume only their engine-supplied evidence and exact
   // policy-owned destination. The health context snapshot and hosted dynamic
   // prompts must not reach them, or prompt construction itself would hand the
   // model forbidden sources.
-  const maintenanceTurn = input.profile.toolProfile === 'maintenance-turn'
   const pendingHostedImageContextPrompt = (() => {
     if (maintenanceTurn || outputOnlyTurn) {
       return null
@@ -1103,11 +1194,6 @@ export async function resolveAssistantRouteTurnPlan(
       '- do not call `murph.generate_image` while this status is present, even for a different image. if asked for another image, say that request was not started and ask the user to wait for this result first.',
     ].join('\n')
   })()
-  const gameLoreGuidance = await prepareAssistantGameLoreGuidance({
-    authenticatedGroupProviderTurn,
-    gameHostTurn,
-    hostedToolContext: input.hostedToolContext ?? null,
-  })
   const hostedDynamicContextPrompts =
     maintenanceTurn || systemNotificationTurn
       ? []
@@ -1118,11 +1204,6 @@ export async function resolveAssistantRouteTurnPlan(
             : []),
           ...optionalPrompt(gameLoreGuidance),
         ]
-  const groupRoomModelPrompt = authenticatedGroupProviderTurn
-    ? await readAssistantGroupRoomModelPrompt({
-        vaultRoot: input.input.vault,
-      })
-    : null
   const promptCapabilityAvailability = resolveAssistantPromptCapabilityAvailability({
     executionContext: input.executionContext,
   })
@@ -1131,10 +1212,16 @@ export async function resolveAssistantRouteTurnPlan(
     acceptedInputItems: input.acceptedInputItems ?? [],
     turnTrigger: input.input.turnTrigger ?? null,
   })
-  const assistantDynamicContextPrompts = [
+  const canReuseGroupRoomModelFromResume = canReuseGroupRoomModelOnResume(
+    groupRoomModel,
+    resumeBinding,
+  )
+  const buildAssistantDynamicContextPrompts = (includeGroupRoomModelPrompt: boolean) => [
     ...hostedDynamicContextPrompts,
-    ...(groupRoomModelPrompt ? [groupRoomModelPrompt] : []),
+    ...optionalPrompt(includeGroupRoomModelPrompt ? groupRoomModel?.prompt ?? null : null),
+    ...gameGroupPointerPrompts(input, userActionAcceptedInputIds, conversationScope),
     ...gamePhotoContextPrompts(input, userActionAcceptedInputIds, conversationScope),
+    ...privateGameReminderPrompts(input, conversationScope, userActionAcceptedInputIds),
   ]
   const voiceMemoDeliveryChannel = outputOnlyTurn
     ? null
@@ -1143,49 +1230,10 @@ export async function resolveAssistantRouteTurnPlan(
         session: input.session,
         sharedPlan: input.sharedPlan,
       })
-  const shouldPrepareConversationThreadInstructions =
-    input.profile.promptProfile === 'conversation' && privateInteractiveAudience
-  const unscopedAssistantCliContract = shouldPrepareConversationThreadInstructions
-    ? await measureRoutePlanningAsync(
-        routePlanningSpans,
-        'cliBootstrapElapsedMs',
-        () => readAssistantCliSurfaceBootstrapContext(),
-      )
-    : null
   const bootstrapAssistantCliContract = scopeAssistantCliSurfaceContractForAssistant({
     contract: unscopedAssistantCliContract,
     hostedRuntime: input.executionContext?.hosted != null,
   })
-  if (privateInteractiveProviderTurn) {
-    // A small vault can repair its navigation snapshot before provider start.
-    // Larger vaults yield to the degraded prompt instead of delaying the turn.
-    let remainingRefreshSteps =
-      ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS
-    await measureRoutePlanningAsync(
-      routePlanningSpans,
-      'assistantContextSnapshotRefreshElapsedMs',
-      () => refreshAssistantContextSnapshotBestEffort({
-        shouldYield: () => {
-          if (remainingRefreshSteps <= 0) {
-            return true
-          }
-          remainingRefreshSteps -= 1
-          return false
-        },
-        vaultRoot: input.input.vault,
-      }),
-    )
-  }
-  const assistantContextSnapshotPrompt =
-    maintenanceTurn || systemNotificationTurn || !privateInteractiveAudience
-      ? null
-      : await measureRoutePlanningAsync(
-        routePlanningSpans,
-        'assistantContextSnapshotElapsedMs',
-        () => readAssistantCurrentStatePrompt({
-          vaultRoot: input.input.vault,
-        }),
-      )
   const currentAudienceDeliveryFields =
     resolveAssistantCurrentAudienceDeliveryFields({
       input: input.input,
@@ -1193,9 +1241,9 @@ export async function resolveAssistantRouteTurnPlan(
       sharedPlan: input.sharedPlan,
     })
   const pollsAvailable = areConversationPollsAvailable(input, userActionAcceptedInputIds, currentAudienceDeliveryFields.channel, scheduledInvocationScope)
-  const toolSchemaHash = null
   const buildRouteSystemPromptResult = (options: {
     assistantCliContract: string | null
+    includeGroupRoomModelPrompt: boolean
     injectOnboardingGuidance: boolean
   }) => {
     if (input.profile.promptProfile === 'maintenance') {
@@ -1205,53 +1253,41 @@ export async function resolveAssistantRouteTurnPlan(
           'Maintenance turns require an engine-resolved maintenance profile.',
         )
       }
-      return buildAssistantMaintenanceSystemPromptWithCacheMetadata({
+      return buildAssistantMaintenanceSystemPromptResult({
         canonicalTimeZoneAvailable:
           input.promptTimeContext.canonicalTimeZoneAvailable !== false,
         currentLocalDate: input.promptTimeContext.currentLocalDate,
         currentTimeZone: input.promptTimeContext.currentTimeZone,
         profile: maintenanceProfile,
-      }, {
-        toolSchemaHash,
       })
     }
 
     if (input.profile.promptProfile === 'assistant-ask-continuation') {
-      return buildAssistantAskContinuationSystemPromptWithCacheMetadata({
-        assistantContextSnapshotPrompt,
-      }, {
-        toolSchemaHash,
-      })
+      return buildAssistantAskContinuationSystemPromptResult()
     }
 
     if (input.profile.promptProfile === 'system-notification') {
-      return buildAssistantSystemNotificationPromptWithCacheMetadata({
+      return buildAssistantSystemNotificationPromptResult({
         channel: resolvedChannel,
-      }, {
-        toolSchemaHash,
       })
     }
 
     if (input.profile.promptProfile === 'operator-message') {
-      return buildAssistantOperatorMessagePromptWithCacheMetadata({
+      return buildAssistantOperatorMessagePromptResult({
         channel: resolvedChannel,
-      }, {
-        toolSchemaHash,
       })
     }
 
-    return buildAssistantSystemPromptWithCacheMetadata({
+    return buildAssistantSystemPromptResult({
       assistantAndroidAppAvailable: isMurphAndroidAppEnabled(
         input.sharedPlan.cliAccess.env,
       ),
       assistantCliContract: options.assistantCliContract,
-      assistantContextSnapshotPrompt,
-      assistantDynamicContextPrompts: assistantDynamicContextPrompts,
+      assistantDynamicContextPrompts: buildAssistantDynamicContextPrompts(
+        options.includeGroupRoomModelPrompt,
+      ),
       assistantHostedAutomationAvailable:
         input.hostedToolContext?.automationTool != null,
-      assistantHostedDeviceConnectAvailable:
-        privateInteractiveAudience &&
-        promptCapabilityAvailability.assistantHostedDeviceConnectAvailable,
       assistantHostedDeviceConnectProviders:
         promptCapabilityAvailability.assistantHostedDeviceConnectProviders,
       assistantHostedLabsAvailable:
@@ -1263,11 +1299,8 @@ export async function resolveAssistantRouteTurnPlan(
           : input.hostedToolContext?.groupSharedReader != null
             ? 'shared_read'
             : 'none',
-      assistantKnowledgeToolsAvailable:
-        promptCapabilityAvailability.assistantKnowledgeToolsAvailable,
       assistantPollsAvailable: pollsAvailable,
       assistantProgressUpdatesAvailable: input.progressDelivery != null,
-      assistantToolNameAliases,
       assistantPersona: explicitAssistantPersona,
       assistantPersonality:
         privateInteractiveProviderTurn || groupAssistantStylePreferencesApply
@@ -1291,12 +1324,10 @@ export async function resolveAssistantRouteTurnPlan(
       ordinaryInboundTurn,
       scheduledOccurrenceAt: input.input.scheduledOccurrenceAt ?? null,
       turnTrigger: input.input.turnTrigger ?? null,
-    }, {
-      toolSchemaHash,
     })
   }
   const buildDeveloperInstructions = (
-    promptResult: ReturnType<typeof buildAssistantSystemPromptWithCacheMetadata>,
+    promptResult: ReturnType<typeof buildAssistantSystemPromptResult>,
   ) =>
     [
       promptResult.layers.staticCacheableCorePrompt,
@@ -1313,11 +1344,12 @@ export async function resolveAssistantRouteTurnPlan(
         Boolean(normalizeNullableString(section)),
       )
       .join('\n\n')
-  const threadStartPromptResult = measureRoutePlanningSync(
+  let threadStartPromptResult = measureRoutePlanningSync(
     routePlanningSpans,
     'primarySystemPromptElapsedMs',
     () => buildRouteSystemPromptResult({
       assistantCliContract: bootstrapAssistantCliContract,
+      includeGroupRoomModelPrompt: !canReuseGroupRoomModelFromResume,
       injectOnboardingGuidance: shouldInjectOnboardingGuidance,
     }),
   )
@@ -1341,11 +1373,7 @@ export async function resolveAssistantRouteTurnPlan(
     privateInteractiveAudience ||
     (hostedGroupRuntime && messageTargetingAvailable)
   const productFeedbackAuthorized = hasProductFeedbackAuthority(input, conversationScope)
-  const allowFinishWithoutReply = resolveAssistantAllowFinishWithoutReply({
-    configured: input.allowFinishWithoutReply,
-    hostedToolContext: input.hostedToolContext ?? null,
-    toolProfile: input.profile.toolProfile,
-  })
+  const allowFinishWithoutReply = input.allowFinishWithoutReply === true
   // Maintenance turns run without a delivery target. Each mutable profile
   // receives only its host-owned tool for the exact managed automation.
   const specializedDynamicTools = resolveAssistantSpecializedDynamicTools({
@@ -1356,10 +1384,12 @@ export async function resolveAssistantRouteTurnPlan(
     outputOnlyTurn,
     scheduledAutomationId: input.input.scheduledInvocationAuthority?.automationId,
   })
-  const dynamicTools = specializedDynamicTools ?? resolveMurphDynamicTools({
+  let dynamicTools = specializedDynamicTools ?? resolveMurphDynamicTools({
         gameReadAvailable: isConversationGameReadAvailable(input, userActionAcceptedInputIds, conversationScope, scheduledInvocationScope),
+        myGameRemindersAvailable: privateGameReminderAvailable(input, conversationScope, userActionAcceptedInputIds),
+        leaveGroupAvailable: isLeaveGroupAvailable(input, userActionAcceptedInputIds, authenticatedGroupProviderTurn, ordinaryInboundTurn, resolvedChannel),
         gamesAvailable: areConversationGamesAvailable(input, userActionAcceptedInputIds, conversationScope),
-        gameLoreAvailable: gameLoreGuidance !== null,
+        gameLoreAvailable: isGameLoreToolDeclared(input, userActionAcceptedInputIds, conversationScope, authenticatedGroupProviderTurn, gameLoreGuidance),
         gamePhotosAvailable: gamePhotoContextPrompts(input, userActionAcceptedInputIds, conversationScope).length > 0,
         pollsAvailable,
         assistantStyleSettingsAvailable,
@@ -1387,15 +1417,14 @@ export async function resolveAssistantRouteTurnPlan(
         progressUpdatesAvailable: input.progressDelivery != null,
         progressUpdateMode:
           conversationScope === 'group' ? 'group' : 'direct',
-        connectedAppsAvailable: input.hostedToolContext?.connectedApps != null,
+        ...connectedToolAvailability(input.hostedToolContext),
         connectedAppsManageAvailable: privateInteractiveAudience,
         productFeedbackAvailable:
           productFeedbackAuthorized &&
           typeof input.executionContext?.hosted?.productFeedbackCandidateSink
             ?.acceptProductFeedbackCandidate === 'function',
         responseCardsAvailable,
-        exerciseRoutineResponseCardsAvailable,
-        telegramRichContentResponseCardsAvailable,
+        telegramPresentationResponseCardsAvailable,
         groupChallengeResponseCardsAvailable,
         ...resolveCommunicationToolAvailability({
           input,
@@ -1413,6 +1442,9 @@ export async function resolveAssistantRouteTurnPlan(
         askGrokAvailable:
           resolveXaiApiKey(input.sharedPlan.cliAccess.env) !== null,
       })
+  dynamicTools = recapShowTools(dynamicTools, input.hostedToolContext);
+
+
   const messageTargetDynamicToolsAvailable =
     dynamicTools.some(
       (tool) => tool.namespace === 'murph' && tool.name === 'select_reply_target',
@@ -1421,6 +1453,7 @@ export async function resolveAssistantRouteTurnPlan(
       (tool) => tool.namespace === 'murph' && tool.name === 'react_to_message',
     )
   const assistantContractFingerprint = buildAssistantCodexContractFingerprint({
+    customConnections,
     developerInstructions: supportsCodexTurnDeveloperInstructions({ env: input.sharedPlan.cliAccess.env })
       ? undefined
       : threadStartDeveloperInstructions,
@@ -1430,14 +1463,30 @@ export async function resolveAssistantRouteTurnPlan(
   const { resumeCodexThreadId, threadRotationReason } = resolveRouteNativeResumeThreadId({
     input,
     resumeBinding,
-    supportsNativeResume: followUp.supportsNativeResume,
+    transcriptEntries: routeTranscript.entries,
     assistantContractFingerprint,
+    customConnections,
     threadStartDeveloperInstructions,
     dynamicTools,
   })
-  const conversationHistoryMessages = resumeCodexThreadId === null
-    ? await resolveCommittedTranscriptHistoryMessages()
-    : []
+  routeTranscript = await ensureFullRouteTranscriptIfFreshThread(
+    input,
+    resumeCodexThreadId,
+    routeTranscript,
+  )
+  assertRecapContinuationCompatible(input, resumeCodexThreadId)
+  const groupRoomModelReusedFromResumedThread =
+    resumeCodexThreadId !== null && canReuseGroupRoomModelFromResume
+  threadStartPromptResult = maybeRebuildPromptForGroupRoomModelFallback({
+    bootstrapAssistantCliContract,
+    buildRouteSystemPromptResult,
+    canReuseGroupRoomModelFromResume,
+    groupRoomModelReusedFromResumedThread,
+    shouldInjectOnboardingGuidance,
+    threadStartPromptResult,
+  })
+  const conversationHistoryMessages =
+    await resolveCommittedTranscriptHistoryMessages(resumeCodexThreadId)
   const shouldPrepareBootstrapContext = resumeCodexThreadId === null
   const turnContextPrompt = normalizeNullableString(
     [
@@ -1465,8 +1514,9 @@ export async function resolveAssistantRouteTurnPlan(
         ].join('\n\n')
       : threadStartPromptResult.prompt
   const routePlanningElapsedMs = elapsedSince(routePlanningStartedAt)
-  const routePlanningMeasuredElapsedMs = sumRoutePlanningSpanMetrics(
-    routePlanningSpans,
+  const routePlanningMeasuredElapsedMs = Math.min(
+    routePlanningElapsedMs,
+    measureRoutePlanningCoveredElapsedMs(routePlanningSpans),
   )
   const routePlanningUnaccountedElapsedMs = Math.max(
     0,
@@ -1476,9 +1526,11 @@ export async function resolveAssistantRouteTurnPlan(
     resolveRoutePlanningSlowestSpan(routePlanningSpans)
 
   return {
+    customConnections,
     followUpInvocation,
     followUpAttachmentAllowed,
     assistantContractFingerprint,
+    transcriptBoundary: routeTranscript.boundary,
     assistantCliContract: shouldPrepareBootstrapContext
       ? bootstrapAssistantCliContract
       : null,
@@ -1494,6 +1546,12 @@ export async function resolveAssistantRouteTurnPlan(
         : undefined,
     diagnosticsPolicy,
     onboardingGuidanceInjected: shouldInjectOnboardingGuidance,
+    groupRoomModelInjectedDigest: resolveGroupRoomModelInjectedDigest(
+      groupRoomModel,
+      turnContextPrompt,
+      groupRoomModelReusedFromResumedThread,
+    ),
+    ...resolveResumedGameRuleDigestsField(resumeCodexThreadId, resumeBinding),
     codexContinuation: resolveAssistantCodexContinuation({
       resumeCodexThreadId,
     }),
@@ -1514,7 +1572,6 @@ export async function resolveAssistantRouteTurnPlan(
         routePlanningSlowestSpan?.elapsedMs ?? null,
       routePlanningUnaccountedElapsedMs,
       routeResumeBindingElapsedMs: readRoutePlanningSpan(routePlanningSpans, 'routeResumeBindingElapsedMs'),
-      routeTargetCapabilitiesElapsedMs: readRoutePlanningSpan(routePlanningSpans, 'routeTargetCapabilitiesElapsedMs'),
       shouldPrepareBootstrapContext,
     },
     resume,
@@ -1527,9 +1584,6 @@ export async function resolveAssistantRouteTurnPlan(
           binding: input.session.binding,
         }
       : undefined,
-    promptCacheMetadata: contextHandoffNotificationTurn
-      ? null
-      : threadStartPromptResult.cacheMetadata,
     assistantPreferredElevenLabsVoiceId:
       assistantVoicePreferenceApplies
         ? resolveAssistantVoiceOptionElevenLabsVoiceId(assistantVoice)
@@ -1537,6 +1591,7 @@ export async function resolveAssistantRouteTurnPlan(
     voiceMemoDeliveryChannel,
     workingDirectory,
     systemPrompt,
+    currentStatePrompt: assistantContextSnapshotPrompt,
     turnContextPrompt,
   }
 }
@@ -1548,27 +1603,79 @@ type TranscriptHistoryCandidate = {
   userPromptKey: string | null
 }
 
+function resolveRouteTranscriptBookmark(
+  input: AssistantRouteTurnPlanInput,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): TranscriptSeenThrough | undefined {
+  if (input.profile.threadScope === 'session-thread' || input.executionContext?.hosted?.gameRecapScope?.show) {
+    return resumeBinding?.transcriptSeenThrough
+  }
+  return undefined
+}
+
+function readOptionalAssistantContextSnapshot(input: {
+  maintenanceTurn: boolean
+  privateInteractiveAudience: boolean
+  routePlanningSpans: AssistantRoutePlanningSpanMetrics
+  systemNotificationTurn: boolean
+  vaultRoot: string
+}) {
+  if (input.maintenanceTurn || input.systemNotificationTurn || !input.privateInteractiveAudience) return undefined
+  return measureRoutePlanningAsync(
+    input.routePlanningSpans,
+    'assistantContextSnapshotElapsedMs',
+    () => readAssistantCurrentStatePrompt({ vaultRoot: input.vaultRoot }),
+  )
+}
+
+async function ensureFullRouteTranscriptIfFreshThread(
+  input: AssistantRouteTurnPlanInput,
+  resumeCodexThreadId: string | null,
+  routeTranscript: Awaited<ReturnType<typeof readRouteTranscript>>,
+) {
+  if (!resumeCodexThreadId && routeTranscript.tailOnly) {
+    return readRouteTranscript(input.input.vault, input.session.sessionId)
+  }
+  return routeTranscript
+}
+
+async function readRouteTranscript(vault: string, sessionId: string, bookmark?: TranscriptSeenThrough): Promise<{
+  boundary: TranscriptSeenThrough | undefined
+  entries: readonly AssistantTranscriptEntry[] | null
+  tailOnly: boolean
+}> {
+  const tail = await readTranscriptTailAtBookmark(bookmark, (maxBytes) =>
+    listAssistantTranscriptTailEntries(vault, sessionId, { maxBytes }),
+  )
+  const entries = tail ?? await listAssistantTranscriptEntries(vault, sessionId).catch(() => null)
+  return {
+    tailOnly: tail !== null,
+    boundary: entries === null ? undefined : readTranscriptBoundary(entries),
+    entries,
+  }
+}
+
 async function resolveAssistantCommittedTranscriptHistoryMessages(input: {
   markUnavailableHistory?: boolean
   currentUserPrompt: string
   includeTimestamps: boolean
-  sessionId: string
-  vault: string
+  entries: readonly AssistantTranscriptEntry[] | null
+  bookmark?: TranscriptSeenThrough
 }): Promise<readonly AssistantProviderConversationMessage[]> {
-  let entries: Awaited<ReturnType<typeof listAssistantTranscriptEntries>>
-  try {
-    entries = await listAssistantTranscriptEntries(input.vault, input.sessionId)
-  } catch {
+  if (input.entries === null) {
     return input.markUnavailableHistory
       ? [{ role: 'assistant', content: ASSISTANT_BOUNDED_CONVERSATION_HISTORY_INCOMPLETE_TEXT }]
       : []
   }
-  if (input.markUnavailableHistory && entries.length === 0) {
+  const entries = input.bookmark === undefined
+    ? input.entries
+    : findEntriesAfterBookmark(input.entries, input.bookmark) ?? []
+  if (input.markUnavailableHistory && entries.length === 0 && input.bookmark === undefined) {
     return [{ role: 'assistant', content: ASSISTANT_BOUNDED_CONVERSATION_HISTORY_INCOMPLETE_TEXT }]
   }
 
   let historyIncomplete =
-    entries.length >= ASSISTANT_TRANSCRIPT_AUDIT_RETENTION_LIMIT
+    input.bookmark === undefined && entries.length >= ASSISTANT_TRANSCRIPT_AUDIT_RETENTION_LIMIT
   const messages = entries.flatMap((entry): TranscriptHistoryCandidate[] => {
     if (
       entry.kind === 'status' &&
@@ -1678,6 +1785,7 @@ async function resolveAssistantCommittedTranscriptHistoryMessages(input: {
   return limitAssistantConversationHistoryMessages(
     messages,
     historyIncomplete,
+    input.bookmark !== undefined,
   )
 }
 
@@ -1705,6 +1813,7 @@ function shouldDropTrailingCurrentUserPrompt(input: {
 function limitAssistantConversationHistoryMessages(
   messages: readonly TranscriptHistoryCandidate[],
   historyIncomplete: boolean,
+  sliceMode = false,
 ): AssistantProviderConversationMessage[] {
   let incomplete =
     historyIncomplete ||
@@ -1739,7 +1848,7 @@ function limitAssistantConversationHistoryMessages(
     return retained.map(({ message }) => message)
   }
 
-  retainedBytes -= dropLeadingAssistantMessagesBeforeFirstRetainedUser(retained)
+  if (!sliceMode) retainedBytes -= dropLeadingAssistantMessagesBeforeFirstRetainedUser(retained)
 
   const marker: AssistantProviderConversationMessage = {
     content: ASSISTANT_BOUNDED_CONVERSATION_HISTORY_INCOMPLETE_TEXT,
@@ -1759,7 +1868,7 @@ function limitAssistantConversationHistoryMessages(
     }
     retainedBytes -= assistantConversationHistoryMessageBytes(removed.message)
   }
-  dropLeadingAssistantMessagesBeforeFirstRetainedUser(retained)
+  if (!sliceMode) dropLeadingAssistantMessagesBeforeFirstRetainedUser(retained)
 
   return [marker, ...retained.map(({ message }) => message)]
 }
@@ -1812,7 +1921,12 @@ async function measureRoutePlanningAsync<TResult>(
   try {
     return await work()
   } finally {
-    spans[key] = elapsedSince(startedAt)
+    const endedAt = Math.max(startedAt, Date.now())
+    spans[key] = {
+      elapsedMs: endedAt - startedAt,
+      endedAt,
+      startedAt,
+    }
   }
 }
 
@@ -1825,7 +1939,12 @@ function measureRoutePlanningSync<TResult>(
   try {
     return work()
   } finally {
-    spans[key] = elapsedSince(startedAt)
+    const endedAt = Math.max(startedAt, Date.now())
+    spans[key] = {
+      elapsedMs: endedAt - startedAt,
+      endedAt,
+      startedAt,
+    }
   }
 }
 
@@ -1833,16 +1952,41 @@ function readRoutePlanningSpan(
   spans: AssistantRoutePlanningSpanMetrics,
   key: AssistantRoutePlanningSpanKey,
 ): number | null {
-  return spans[key] ?? null
+  return spans[key]?.elapsedMs ?? null
 }
 
-function sumRoutePlanningSpanMetrics(
+function measureRoutePlanningCoveredElapsedMs(
   spans: AssistantRoutePlanningSpanMetrics,
 ): number {
-  return Object.values(spans).reduce(
-    (total, value) => total + (Number.isFinite(value) ? value : 0),
-    0,
-  )
+  const intervals = Object.values(spans)
+    .filter((span): span is AssistantRoutePlanningSpanRecord => (
+      span !== undefined
+      && Number.isFinite(span.startedAt)
+      && Number.isFinite(span.endedAt)
+      && span.endedAt > span.startedAt
+    ))
+    .sort((left, right) => left.startedAt - right.startedAt || left.endedAt - right.endedAt)
+  let total = 0
+  let currentStart: number | null = null
+  let currentEnd: number | null = null
+  for (const interval of intervals) {
+    if (currentStart === null || currentEnd === null) {
+      currentStart = interval.startedAt
+      currentEnd = interval.endedAt
+      continue
+    }
+    if (interval.startedAt <= currentEnd) {
+      currentEnd = Math.max(currentEnd, interval.endedAt)
+      continue
+    }
+    total += currentEnd - currentStart
+    currentStart = interval.startedAt
+    currentEnd = interval.endedAt
+  }
+  if (currentStart !== null && currentEnd !== null) {
+    total += currentEnd - currentStart
+  }
+  return total
 }
 
 function resolveRoutePlanningSlowestSpan(
@@ -1857,7 +2001,7 @@ function resolveRoutePlanningSlowestSpan(
   } | null = null
 
   for (const candidate of ASSISTANT_ROUTE_PLANNING_SPAN_STAGES) {
-    const elapsedMs = spans[candidate.key]
+    const elapsedMs = spans[candidate.key]?.elapsedMs
     if (
       typeof elapsedMs !== 'number'
       || !Number.isFinite(elapsedMs)
@@ -1927,16 +2071,10 @@ export function resolveAssistantPromptCapabilityAvailability(input: {
 }): AssistantPromptCapabilityAvailability {
   const assistantHostedDeviceConnectProviders =
     input.executionContext?.hosted?.deviceConnectProviders ?? []
-  const assistantHostedDeviceConnectAvailable =
-    assistantHostedDeviceConnectProviders.length > 0 &&
-    input.executionContext?.hosted?.deviceTool != null
-
   return {
-    assistantHostedDeviceConnectAvailable,
-    assistantHostedDeviceConnectProviders: assistantHostedDeviceConnectAvailable
+    assistantHostedDeviceConnectProviders: input.executionContext?.hosted?.deviceTool != null
       ? assistantHostedDeviceConnectProviders
       : [],
-    assistantKnowledgeToolsAvailable: false,
   }
 }
 
@@ -1954,18 +2092,29 @@ function resolveAssistantCodexContinuation(input: {
   }
 }
 
-function resolveAssistantEffectiveCodexResumeThreadId(input: {
-  resumeCodexThreadId: string | null
-}): string | null {
-  return normalizeNullableString(input.resumeCodexThreadId)
-}
-
 function isConversationMediaTurn(
   privateTurn: boolean,
   groupTurn: boolean,
   acceptedInputIds: readonly string[],
 ): boolean {
   return (privateTurn || groupTurn) && acceptedInputIds.length > 0
+}
+
+// A reply turn reads the conversation on its own Codex thread. A scheduled
+// occurrence runs on a separate thread, so it reads the conversation as
+// transcript history. The usage optimizer reviews usage, not the conversation.
+function isConversationThreadOrScheduledTurn(
+  input: Parameters<typeof resolveAssistantRouteTurnPlan>[0],
+  conversationProviderTurn: boolean,
+  conversationScope: string,
+): boolean {
+  if (input.profile.threadScope === 'session-thread') {
+    return true
+  }
+  return conversationProviderTurn
+    && input.input.scheduledOccurrenceAt != null
+    && resolveUsageOptimizerFeedbackScope({ conversationScope, executionContext: input.executionContext,
+      messageInput: input.input }) === null
 }
 
 function hasProductFeedbackAuthority(
@@ -1975,4 +2124,51 @@ function hasProductFeedbackAuthority(
   return resolveAssistantProductFeedbackAcceptedInputIds(input.acceptedInputItems ?? []).length > 0
     || resolveUsageOptimizerFeedbackScope({ conversationScope, executionContext: input.executionContext,
       messageInput: input.input }) !== null
+}
+
+function assertRecapContinuationCompatible(input: AssistantRouteTurnPlanInput, threadId: string | null): void {
+  if (input.executionContext?.hosted?.gameRecapScope?.show
+    && readAssistantCodexResume(input.session) !== null && threadId === null) {
+    throw new Error('Recap continuation is incompatible with the current provider thread.')
+  }
+}
+
+function recapShowTools(dynamicTools: ReturnType<typeof resolveMurphDynamicTools>, context: AssistantHostedToolContext | null | undefined): ReturnType<typeof resolveMurphDynamicTools> {
+  if (!context?.currentGameRecapScope?.()?.show) return dynamicTools;
+  return [
+    ...dynamicTools.filter(tool => !['read_game', 'write_recap', 'game_lore', 'generate_image', 'generate_song'].includes(tool.name)),
+    MURPH_READ_GAME_RECAP_TOOL, MURPH_WRITE_RECAP_FILE_TOOL, MURPH_GAME_LORE_TOOL, MURPH_GENERATE_IMAGE_RECAP_TOOL, MURPH_GENERATE_SONG_RECAP_TOOL,
+  ];
+}
+
+function maybeRebuildPromptForGroupRoomModelFallback(input: {
+  bootstrapAssistantCliContract: string | null
+  buildRouteSystemPromptResult: (options: {
+    assistantCliContract: string | null
+    includeGroupRoomModelPrompt: boolean
+    injectOnboardingGuidance: boolean
+  }) => ReturnType<typeof buildAssistantSystemPromptResult>
+  canReuseGroupRoomModelFromResume: boolean
+  groupRoomModelReusedFromResumedThread: boolean
+  shouldInjectOnboardingGuidance: boolean
+  threadStartPromptResult: ReturnType<typeof buildAssistantSystemPromptResult>
+}): ReturnType<typeof buildAssistantSystemPromptResult> {
+  if (
+    !input.canReuseGroupRoomModelFromResume ||
+    input.groupRoomModelReusedFromResumedThread
+  ) {
+    return input.threadStartPromptResult
+  }
+  return input.buildRouteSystemPromptResult({
+    assistantCliContract: input.bootstrapAssistantCliContract,
+    includeGroupRoomModelPrompt: true,
+    injectOnboardingGuidance: input.shouldInjectOnboardingGuidance,
+  })
+}
+
+function connectedToolAvailability(context: AssistantHostedToolContext | null | undefined) {
+  return {
+    connectedAppsAvailable: context?.connectedApps != null && !context.preparedJournal,
+    journalSourceReadAvailable: context?.preparedJournal != null,
+  }
 }

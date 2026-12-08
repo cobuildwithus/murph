@@ -1,12 +1,10 @@
 import type { DeviceDataOrigin } from "@murphai/contracts";
 import { normalizeWearableQueryProviderSlug } from "@murphai/health-metrics";
 
-import { normalizeLowercaseString } from "./shared.ts";
+import { MERGED_WEARABLE_SOURCE_TYPE, normalizeLowercaseString, normalizeWearableOriginSourceSlug } from "./shared.ts";
 import type { WearableExternalRef } from "./types.ts";
 
-export function normalizeWearableOriginSourceSlug(value: string | null | undefined): string | null {
-  return normalizeLowercaseString(value)?.replace(/_/gu, "-") ?? null;
-}
+export { MERGED_WEARABLE_SOURCE_TYPE, normalizeWearableOriginSourceSlug };
 
 export function resolveWearablePublicSourceProvider(input: {
   dataOrigin?: DeviceDataOrigin | null;
@@ -19,6 +17,17 @@ export function resolveWearablePublicSourceProvider(input: {
   return normalizeWearableQueryProviderSlug(
     resolveRawWearableSourceProvider(input, options),
   ) ?? "unknown";
+}
+
+/** Junction tags first-party Apple Watch samples as watch; third-party apps
+ * and combined summaries remain unknown or multiple_sources. */
+export function isAppleWatchWearableSource(input: {
+  dataOrigin?: DeviceDataOrigin | null;
+  externalRef?: WearableExternalRef | null;
+  provider?: string | null;
+}): boolean {
+  return resolveWearablePublicSourceProvider(input) === "apple-health-kit"
+    && normalizeWearableOriginSourceSlug(input.dataOrigin?.sourceType) === "watch";
 }
 
 function resolveRawWearableSourceProvider(input: {

@@ -1,6 +1,6 @@
 {
   "id": "memory-show",
-  "command": "vault-cli memory show [memoryId] --vault <path> [--compact] [--record-only]",
+  "command": "vault-cli memory show [memoryId] --vault <path> [--compact] [--record-only] [--full]",
   "vaultFixture": "fixtures/minimal-vault",
   "inputs": [
     "fixtures/minimal-vault/CORE.md"

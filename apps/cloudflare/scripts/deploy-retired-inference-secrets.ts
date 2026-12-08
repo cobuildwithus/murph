@@ -2,7 +2,38 @@ import { readFile } from "node:fs/promises";
 
 import { isObjectRecord } from "./deploy-automation/shared.ts";
 
-const retiredSecrets = new Set(["VENICE_API_KEY", "VERCEL_AI_API_KEY"]);
+/**
+ * Worker secrets each deploy removes from the uploaded version. Named for the
+ * retired inference keys it first covered; any secret listed here is deleted
+ * even though omitted optional secrets otherwise stay live.
+ * HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID: operator pages run with the
+ * primary chat only. To restore a second operator, drop it from this list, put
+ * it back in HOSTED_WORKER_OPTIONAL_SECRET_NAMES, and set the secret.
+ */
+export const RETIRED_WORKER_SECRET_NAMES = [
+  "BRAVE_API_KEY",
+  "CLOUDFLARE_IMAGES_API_KEY",
+  "EXA_API_KEY",
+  "GARMIN_CLIENT_ID",
+  "GARMIN_CLIENT_SECRET",
+  "HOSTED_AI_USAGE_GATE_ALLOW_SIGNING_KEY_ID",
+  "HOSTED_AI_USAGE_GATE_ALLOW_SIGNING_SECRET",
+  "HOSTED_EXECUTION_AUTOMATION_RECIPIENT_PUBLIC_JWK",
+  "HOSTED_EXECUTION_RECOVERY_RECIPIENT_PUBLIC_JWK",
+  "HOSTED_EXECUTION_SMALL_RUNNER_MEMBER_SHA256",
+  "HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET",
+  "OURA_CLIENT_ID",
+  "OURA_CLIENT_SECRET",
+  "STRAVA_CLIENT_ID",
+  "STRAVA_CLIENT_SECRET",
+  "STRAVA_WEBHOOK_SIGNING_SECRET",
+  "WHOOP_CLIENT_ID",
+  "WHOOP_CLIENT_SECRET",
+  "HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID",
+  "VENICE_API_KEY",
+  "VERCEL_AI_API_KEY",
+] as const;
+const retiredSecrets: ReadonlySet<string> = new Set(RETIRED_WORKER_SECRET_NAMES);
 
 /** Omitted optional secrets remain live configuration; deletion is a native version patch. */
 export async function readExpectedWorkerSecrets(input: {
@@ -31,6 +62,16 @@ export async function readExpectedWorkerSecrets(input: {
   return expectedSecrets;
 }
 
+/** A rollback must inherit opaque retained values from the version serving traffic.
+ * Explicit synchronized values are already on the freshly uploaded version. */
+export async function readRollbackSecretSources(currentVersion: unknown, currentVersionId: string, secretsFilePath: string) {
+  const synced = await readJson(secretsFilePath);
+  if (!isObjectRecord(synced)) throw invalid();
+  return Object.fromEntries([...readSecretInventory(currentVersion, currentVersionId).keys()]
+    .filter(name => !retiredSecrets.has(name) && !Object.hasOwn(synced, name))
+    .map(name => [name, { type: "inherit" as const, version_id: currentVersionId }]));
+}
+
 export function hasRetiredInferenceSecrets(version: unknown, versionId: string): boolean {
   const inventory = readSecretInventory(version, versionId);
   return [...retiredSecrets].some(name => inventory.has(name));
@@ -44,6 +85,12 @@ export function assertRecoveryWorkerVersion(input: {
   recoveryVersionId: string;
   recoveryVersionTag: string;
 }): void {
+  assertRecoveryWorkerInventory(input);
+  assertNeverDeployedRecovery(input);
+}
+
+export function assertRecoveryWorkerInventory(input: { currentVersion: unknown; currentVersionId: string;
+  recoveryVersion: unknown; recoveryVersionId: string; recoveryVersionTag: string }) {
   const current = readSecretInventory(input.currentVersion, input.currentVersionId);
   const recovery = readSecretInventory(input.recoveryVersion, input.recoveryVersionId);
   if (input.currentVersionId === input.recoveryVersionId || !input.recoveryVersionTag.trim()
@@ -54,9 +101,12 @@ export function assertRecoveryWorkerVersion(input: {
   if (current.size !== recovery.size || [...current].some(([name, type]) => recovery.get(name) !== type)) {
     throw new Error("Recovery Worker secret inventory differs from the current Worker secrets.");
   }
+}
+
+function assertNeverDeployedRecovery(input: { recoveryVersion: unknown; currentDeploymentCreatedOn: string }) {
   // A version newer than the latest deployment cannot have served traffic.
   // Merely being inactive also describes a previously activated rollback target.
-  const createdOn = isObjectRecord(input.recoveryVersion.metadata) ? input.recoveryVersion.metadata.created_on : undefined;
+  const createdOn = isObjectRecord(input.recoveryVersion) && isObjectRecord(input.recoveryVersion.metadata) ? input.recoveryVersion.metadata.created_on : undefined;
   const uploadedAt = typeof createdOn === "string" ? Date.parse(createdOn) : NaN;
   const deployedAt = Date.parse(input.currentDeploymentCreatedOn);
   if (!Number.isFinite(uploadedAt) || !Number.isFinite(deployedAt) || uploadedAt <= deployedAt) {

@@ -7,7 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, test, vi } from "vitest";
 import * as core from "@murphai/core";
-import { withImmediateTransaction } from "@murphai/runtime-state/node";
+import * as runtimeState from "@murphai/runtime-state/node";
 import * as freshness from "../src/projection/freshness.ts";
 import * as shapeStore from "../src/projection/wearable-summary-shapes.ts";
 import * as ordinaryRuntime from "../src/query-projection.ts";
@@ -16,7 +16,6 @@ import { CURRENT_VAULT_FORMAT_VERSION } from "@murphai/contracts";
 import { CANONICAL_WRITE_LOCK_DIRECTORY, withCanonicalWriteLock } from "@murphai/core";
 import {
   getQueryProjectionStatus,
-  listCanonicalEntitiesRuntime,
   rebuildQueryProjection,
   searchVaultRuntime,
   summarizeWearableSourceHealthRuntime,
@@ -26,11 +25,13 @@ import { readVaultSourceStrict } from "../src/vault-source.ts";
 import { composePublicWearableSummaryBundleFromStoredRows } from "../src/projection/wearable-summary-compose.ts";
 import {
   currentQueryProjectionLocation,
-  hasCurrentQueryProjectionSchema,
-  hasQueryProjectionTables,
+  isCurrentQueryProjectionSection,
+  queryProjectionSectionPath,
+  type QueryProjectionSection,
+  QUERY_PROJECTION_SECTION_NAMES,
   QUERY_PROJECTION_SQLITE_VERSION,
 } from "../src/projection/schema.ts";
-import { isWearableProjectionFresh } from "../src/projection/freshness.ts";
+import { readFreshQueryProjectionSections } from "../src/projection/freshness.ts";
 import * as rebuild from "../src/projection/rebuild.ts";
 import * as metrics from "../src/metrics/projection.ts";
 import * as metricPoints from "../src/metrics/index.ts";
@@ -112,46 +113,61 @@ const filterCases: WearableSummaryFilters[] = [
 
 const globalTables = [
   "query_entities", "query_metric_points", "query_metric_payloads", "query_metric_targets",
-  "query_source_manifest", "query_search_document", "query_search_fts",
+  "query_search_document", "query_search_fts",
 ] as const;
 
 function inspectProjection(root: string) {
-  const database = new DatabaseSync(currentQueryProjectionLocation(root).absolutePath, { readOnly: true });
+  const location = currentQueryProjectionLocation(root);
+  const global = new Map<string, unknown[]>();
+  const globalMeta: unknown[] = [];
+  for (const section of ["entities", "metrics"] as const) {
+    const file = queryProjectionSectionPath(location, section);
+    if (!existsSync(file)) continue;
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      for (const table of globalTables) {
+        if (database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) {
+          global.set(table, database.prepare(table === "query_metric_points"
+            ? "SELECT * FROM query_metric_points ORDER BY metric_key, effective_date DESC, observed_at DESC, id"
+            : `SELECT rowid, * FROM ${table} ORDER BY rowid`).all());
+        }
+      }
+      globalMeta.push({ section, meta: database.prepare("SELECT * FROM query_meta ORDER BY key").all() });
+    } finally { database.close(); }
+  }
+  const database = schema.openQueryProjectionSection(location, "wearables");
   try {
-    const existingGlobalTables = globalTables.filter(table =>
-      database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
     return {
-      globalTables: existingGlobalTables,
-      currentSchema: hasCurrentQueryProjectionSchema(database),
-      global: globalTables.map(table => existingGlobalTables.includes(table)
-        ? database.prepare(table === "query_metric_points"
-          ? "SELECT * FROM query_metric_points ORDER BY metric_key, effective_date DESC, observed_at DESC, id"
-          : `SELECT rowid, * FROM ${table} ORDER BY rowid`).all() : []),
-      globalMeta: database.prepare("SELECT * FROM query_meta WHERE key != 'wearable_source_manifest' ORDER BY key").all(),
-      wearableMeta: database.prepare("SELECT value FROM query_meta WHERE key = 'wearable_source_manifest'").get()?.value,
+      globalTables: globalTables.filter(table => global.has(table)),
+      currentSchema: isCurrentQueryProjectionSection(database),
+      global: globalTables.map(table => global.get(table) ?? []),
+      globalMeta,
+      wearableMeta: database.prepare("SELECT value FROM query_meta WHERE key = 'source_manifest'").get()?.value,
       wearable: database.prepare("SELECT * FROM query_wearable_summaries ORDER BY id").all(),
       shapes: database.prepare("SELECT * FROM query_wearable_summary_shapes ORDER BY shape_id").all(),
     };
-  } finally {
-    database.close();
-  }
+  } finally { database.close(); }
 }
 
-function executeSql(root: string, sql: string) {
-  const database = new DatabaseSync(currentQueryProjectionLocation(root).absolutePath);
+function executeSql(root: string, sql: string, section: QueryProjectionSection = "wearables") {
+  const database = new DatabaseSync(queryProjectionSectionPath(currentQueryProjectionLocation(root), section));
   try { database.exec(sql); } finally { database.close(); }
 }
 
 async function assertWearablesFresh(root: string) {
-  assert.equal(await isWearableProjectionFresh(
+  assert.equal((await readFreshQueryProjectionSections(
     currentQueryProjectionLocation(root), await source.listCanonicalSourceManifest(root),
-  ), true);
+  )).has("wearables"), true);
+}
+
+async function publishAllStaleSections(root: string) {
+  await rebuild.publishQueryProjectionSections(root, QUERY_PROJECTION_SECTION_NAMES, () => undefined);
 }
 
 async function forceFullReference(root: string) {
   // Force independent full materialization rather than reusing the candidate's
   // partial publication. The oracle still uses ordinary stored composition.
-  executeSql(root, "DELETE FROM query_meta WHERE key = 'wearable_source_manifest'");
+  executeSql(root, "DELETE FROM query_meta WHERE key = 'source_manifest'");
   await rebuildQueryProjection(root);
 }
 
@@ -198,7 +214,6 @@ for (const empty of [false, true]) {
 test("source-only reads publish wearables once per manifest and never invoke global work", async () => {
   const { root, shard } = await fixture();
   const forbidden = [
-    vi.spyOn(rebuild, "rebuildQueryProjectionFromCanonicalSource"),
     vi.spyOn(metrics, "buildMetricProjection"),
     vi.spyOn(search, "materializeSearchDocuments"),
     vi.spyOn(search, "materializeSampleSummarySearchDocuments"),
@@ -211,7 +226,7 @@ test("source-only reads publish wearables once per manifest and never invoke glo
   const inserted = vi.spyOn(wearableStore, "insertWearableSummaryRows");
   const encoded = vi.spyOn(codec, "stringifyStoredWearableProjectionSummary");
   const strict = vi.spyOn(source, "readVaultSourceStrict");
-  const manifest = vi.spyOn(source, "listCanonicalSourceManifest");
+  const manifest = vi.spyOn(source, "listLockedProjectionSources");
   const publicProjection = vi.spyOn(publicJson, "projectPublicWearableSummaryBundle");
   // Even a first request for an absent provider must publish the complete
   // wearable portion, not a filtered subset falsely certified for everyone.
@@ -267,12 +282,12 @@ for (const order of ["source-global", "global-source"] as const) {
         const before = inspectProjection(root);
         const encodingCalls = encoded.mock.calls.length;
         assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-        await listCanonicalEntitiesRuntime(root);
+        await publishAllStaleSections(root);
         assert.deepEqual(inspectProjection(root).wearable, before.wearable);
         assert.equal(inspectProjection(root).wearableMeta, before.wearableMeta);
         assert.equal(encoded.mock.calls.length, encodingCalls);
       } else {
-        await listCanonicalEntitiesRuntime(root);
+        await publishAllStaleSections(root);
         const before = inspectProjection(root);
         await summarizeWearableSourceHealthRuntime(root);
         assert.deepEqual(inspectProjection(root), before);
@@ -289,7 +304,7 @@ for (const order of ["source-global", "global-source"] as const) {
 test("malformed canonical input preserves the strict error and never serves stale rows", async () => {
   const { root, shard } = await fixture();
   await rebuildQueryProjection(root);
-  const databasePath = currentQueryProjectionLocation(root).absolutePath;
+  const databasePath = queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables");
   const before = await readFile(databasePath);
   await withCanonicalWriteLock(root, () => appendFile(shard, "{malformed canonical record\n"));
   const expected = await readVaultSourceStrict(root).then(() => null, (error: unknown) => error);
@@ -333,76 +348,43 @@ for (const state of ["legacy", "future", "unreadable", "missing-metadata", "corr
     const { root, shard } = await fixture();
     await rebuildQueryProjection(root);
     const expected = storedOracle(root, {});
+    const before = inspectProjection(root);
     const canonicalBefore = await readFile(shard);
-    const databasePath = currentQueryProjectionLocation(root).absolutePath;
+    const databasePath = queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables");
     if (state === "legacy" || state === "future") {
       executeSql(root, `PRAGMA user_version = ${QUERY_PROJECTION_SQLITE_VERSION + (state === "legacy" ? -1 : 1)}`);
     } else if (state === "unreadable") {
       await writeFile(databasePath, "synthetic unreadable index");
     } else if (state === "missing-metadata") {
-      executeSql(root, "DELETE FROM query_meta WHERE key = 'wearable_source_manifest'");
+      executeSql(root, "DELETE FROM query_meta WHERE key = 'source_manifest'");
     } else {
-      executeSql(root, "UPDATE query_meta SET value = '{bad manifest' WHERE key = 'wearable_source_manifest'");
+      executeSql(root, "UPDATE query_meta SET value = '{bad manifest' WHERE key = 'source_manifest'");
     }
     assert.equal((await getQueryProjectionStatus(root)).fresh, false);
     const projected = vi.spyOn(projector, "buildWearableSummaryProjectionFromDataset");
     assert.deepEqual(await summarizeWearableSourceHealthRuntime(root), expected);
     assert.equal(projected.mock.calls.length, 1);
     await assertWearablesFresh(root);
-    if (["legacy", "future", "unreadable"].includes(state)) {
-      assert.deepEqual(inspectProjection(root).global, globalTables.map(() => []));
-      assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-    } else {
-      // Only the wearable certificate was corrupt; the unchanged global
-      // manifest still truthfully certifies its previously completed rows.
-      assert.equal((await getQueryProjectionStatus(root)).fresh, true);
-    }
-    await listCanonicalEntitiesRuntime(root);
+    assert.deepEqual(inspectProjection(root).global, before.global);
+    assert.deepEqual(inspectProjection(root).globalMeta, before.globalMeta);
+    assert.equal((await getQueryProjectionStatus(root)).fresh, true);
+    await publishAllStaleSections(root);
     assert.equal((await getQueryProjectionStatus(root)).fresh, true);
     assert.equal(projected.mock.calls.length, 1, "global repair reuses the new wearable generation");
     assert.deepEqual(await readFile(shard), canonicalBefore);
   });
 }
 
-test("an in-flight older global reader fails closed on a partial store after a version reset", async () => {
-  const { root, shard } = await fixture();
-  await withCanonicalWriteLock(root, () => appendFile(shard, JSON.stringify({
-    schemaVersion: "murph.event.v1", id: "evt_version_reset_note", kind: "note", source: "manual",
-    title: "Synthetic version reset note", occurredAt: "2026-05-05T12:00:00Z", recordedAt: "2026-05-05T12:00:00Z",
-  }) + "\n"));
-  await rebuildQueryProjection(root);
-  assert.equal((await getQueryProjectionStatus(root)).fresh, true);
-  const initialEntities = entityStore.readStoredVaultSource(currentQueryProjectionLocation(root)).entities;
-  assert.match(JSON.stringify(initialEntities), /"id":"evt_version_reset_note"/u);
-  // Model a version-27 reader which checked freshness before the new owner
-  // reset its store. Its unchanged required-global-tables guard must reject the
-  // partial replacement even though that reader will not recheck user_version.
-  executeSql(root, "PRAGMA user_version = 27");
-  await summarizeWearableSourceHealthRuntime(root);
-  const location = currentQueryProjectionLocation(root);
-  const database = new DatabaseSync(location.absolutePath, { readOnly: true });
-  try {
-    assert.equal(hasCurrentQueryProjectionSchema(database), true);
-    assert.equal(hasQueryProjectionTables(database), false);
-  } finally { database.close(); }
-  assert.throws(() => entityStore.readStoredVaultSource(location), /missing required tables/u);
-  assert.deepEqual(inspectProjection(root).globalTables, []);
-  assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-  await listCanonicalEntitiesRuntime(root);
-  assert.equal((await getQueryProjectionStatus(root)).fresh, true);
-  assert.deepEqual(entityStore.readStoredVaultSource(location).entities, initialEntities);
-});
-
-test("a matching empty manifest and a reused builtAt cannot certify unfinished global tables", async () => {
+test("a matching empty manifest and a reused builtAt cannot certify unpublished or stale global sections", async () => {
   const { root, shard } = await fixture(true);
   await rm(path.join(root, "vault.json"));
   await rm(shard);
   assert.deepEqual(await source.listCanonicalSourceManifest(root), []);
   assert.deepEqual(await summarizeWearableSourceHealthRuntime(root), []);
   assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-  await listCanonicalEntitiesRuntime(root);
+  await publishAllStaleSections(root);
   assert.equal((await getQueryProjectionStatus(root)).fresh, true);
-  executeSql(root, "UPDATE query_meta SET value = '2026-01-01T00:00:00.000Z' WHERE key = 'built_at'");
+  executeSql(root, "UPDATE query_meta SET value = '2026-01-01T00:00:00.000Z' WHERE key = 'built_at'", "entities");
   await withCanonicalWriteLock(root, () => writeFile(shard, JSON.stringify(
     observation("evt_first", "garmin", "2026-05-01", "steps", 8000, "count"),
   ) + "\n"));
@@ -414,24 +396,31 @@ test("a matching empty manifest and a reused builtAt cannot certify unfinished g
   assert.equal((await getQueryProjectionStatus(root)).fresh, false);
 });
 
-test("failed wearable metadata publication rolls back rows and metadata and remains retryable", async () => {
+test("failed wearable metadata publication keeps the previous file byte-identical and remains retryable", async () => {
   const { root, shard } = await fixture();
   await rebuildQueryProjection(root);
   await withCanonicalWriteLock(root, () => appendFile(shard, JSON.stringify(
     observation("evt_new_sleep", "oura", "2026-05-09", "totalSleepMinutes", 490, "minutes"),
   ) + "\n"));
   const before = inspectProjection(root);
-  executeSql(root, `CREATE TRIGGER fail_wearable_metadata BEFORE UPDATE ON query_meta
-    WHEN NEW.key = 'wearable_source_manifest' BEGIN
-      SELECT RAISE(ABORT, 'injected wearable publication failure');
-    END;`);
+  const file = queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables");
+  const beforeBytes = await readFile(file);
+  const insert = wearableStore.insertWearableSummaryRows;
+  const fail = vi.spyOn(wearableStore, "insertWearableSummaryRows").mockImplementation((...args) => {
+    insert(...args);
+    args[0].exec(`CREATE TRIGGER fail_wearable_metadata BEFORE INSERT ON query_meta
+      WHEN NEW.key = 'source_manifest' BEGIN
+        SELECT RAISE(ABORT, 'injected wearable publication failure');
+      END;`);
+  });
   let report!: CliTiming;
   await assert.rejects(measuredQuery("wearables sources list", () => summarizeWearableSourceHealthRuntime(root), value => { report = value; }), /injected wearable publication failure/u);
   assertRebuildTiming(report, sourceRebuildPhases, root);
   assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), false);
   assert.deepEqual(inspectProjection(root), before);
   assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-  executeSql(root, "DROP TRIGGER fail_wearable_metadata");
+  assert.deepEqual(await readFile(file), beforeBytes);
+  fail.mockRestore();
   const actual = await summarizeWearableSourceHealthRuntime(root);
   await assertWearablesFresh(root);
   assert.equal((await getQueryProjectionStatus(root)).fresh, false);
@@ -466,14 +455,14 @@ test("failed global publication preserves the independently current wearable por
   const failure = new Error("injected global publication failure");
   const insert = vi.spyOn(searchStore, "insertSearchDocuments").mockImplementation(() => { throw failure; });
   let report!: CliTiming;
-  await assert.rejects(measuredQuery("event list", () => listCanonicalEntitiesRuntime(root), value => { report = value; }), error => error === failure);
+  await assert.rejects(measuredQuery("event list", () => publishAllStaleSections(root), value => { report = value; }), error => error === failure);
   assertRebuildTiming(report, rebuildPhases.filter(phase => phase !== "query-wearable-summary"), root);
   assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), false);
   assert.deepEqual(inspectProjection(root), before);
   assert.equal((await getQueryProjectionStatus(root)).fresh, false);
   assert.deepEqual(await summarizeWearableSourceHealthRuntime(root), expected);
   insert.mockRestore();
-  await listCanonicalEntitiesRuntime(root);
+  await publishAllStaleSections(root);
   assert.equal((await getQueryProjectionStatus(root)).fresh, true);
   assert.equal(projected.mock.calls.length, 0);
 });
@@ -481,7 +470,7 @@ test("failed global publication preserves the independently current wearable por
 test("corrupt stored activity evidence fails closed rather than falling back to raw health", async () => {
   const { root } = await fixture();
   await summarizeWearableSourceHealthRuntime(root);
-  const database = new DatabaseSync(currentQueryProjectionLocation(root).absolutePath);
+  const database = new DatabaseSync(queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables"));
   try {
     database.prepare("UPDATE query_wearable_summaries SET summary_json = ? WHERE summary_kind = 'activity'")
       .run(createWearableSummaryEncoder(database)("{}"));
@@ -495,10 +484,11 @@ test("corrupt stored activity evidence fails closed rather than falling back to 
 // above, not a test-only reconstruction of the rebuild pipeline.
 const rebuildPhases = [
   "query-source-read", "query-wearable-dataset", "query-metric-projection",
-  "query-wearable-summary", "query-search-documents", "query-publication",
+  "query-publication", "query-wearable-summary", "query-search-documents",
 ] as const;
-const sourceRebuildPhases = rebuildPhases.filter(phase =>
-  phase !== "query-metric-projection" && phase !== "query-search-documents");
+const sourceRebuildPhases = [
+  "query-source-read", "query-wearable-dataset", "query-wearable-summary", "query-publication",
+] as const;
 // Nested inside query-metric-projection, in completion order.
 const metricSubphases = [
   "query-metric-samples", "query-metric-evidence", "query-metric-extract",
@@ -542,7 +532,11 @@ function assertRebuildTiming(report: CliTiming, expected: readonly CliTimingPhas
     }
     assert.equal(phase.buckets.length, 8);
     assert.equal(phase.buckets.reduce((sum, value) => sum + value, 0), phase.count);
-    if (expected.includes(phase.phase) || expectedMetric.includes(phase.phase)) assert.equal(phase.count, 1);
+    if (phase.phase === "query-publication") {
+      // Each derived section has its own SQLite write span.
+      const writes = expected.filter(name => ["query-metric-projection", "query-wearable-summary", "query-search-documents"].includes(name));
+      assert.equal(phase.count, writes.length);
+    } else if (expected.includes(phase.phase) || expectedMetric.includes(phase.phase)) assert.equal(phase.count, 1);
   }
   const serialized = JSON.stringify(report);
   for (const forbidden of [root, "evt_garmin_steps", "vault_01JNV40W8VFYQ2H7CMJY5A9R4K",
@@ -553,8 +547,8 @@ function assertRebuildTiming(report: CliTiming, expected: readonly CliTimingPhas
 }
 
 async function removeProjection(root: string) {
-  const databasePath = currentQueryProjectionLocation(root).absolutePath;
-  await Promise.all(["", "-wal", "-shm"].map(suffix => rm(databasePath + suffix, { force: true })));
+  await Promise.all(QUERY_PROJECTION_SECTION_NAMES.map(section =>
+    rm(queryProjectionSectionPath(currentQueryProjectionLocation(root), section), { force: true })));
 }
 
 test("full rebuild timing preserves canonical data, search output and freshness", async () => {
@@ -585,7 +579,7 @@ test("full rebuild timing preserves canonical data, search output and freshness"
   assert.deepEqual(await readFile(shard), canonical);
 });
 
-test("wearable-only timing omits global work and a later full rebuild omits reused summaries", async () => {
+test("wearable-only timing omits unrelated work and a later non-forced publication reuses summaries", async () => {
   const { root, shard } = await fixture();
   const canonical = await readFile(shard);
   const expected = await summarizeWearableSourceHealthRuntime(root);
@@ -601,7 +595,7 @@ test("wearable-only timing omits global work and a later full rebuild omits reus
   await assertWearablesFresh(root);
   assert.deepEqual(await measuredQuery("wearables sources list", () => summarizeWearableSourceHealthRuntime(root), value => { report = value; }), expected);
   assertRebuildTiming(report, [], root);
-  await measuredQuery("query projection rebuild", () => rebuildQueryProjection(root), value => { report = value; });
+  await measuredQuery("query projection rebuild", () => publishAllStaleSections(root), value => { report = value; });
   assertRebuildTiming(report, rebuildPhases.filter(phase => phase !== "query-wearable-summary"), root);
   assert.equal((await getQueryProjectionStatus(root)).fresh, true);
   assert.deepEqual(inspectProjection(root).wearable, expectedProjection.wearable);
@@ -631,11 +625,11 @@ test("rebuild phase boundaries measure actual owners including publication open,
   vi.spyOn(search, "materializeSearchDocuments").mockImplementation((...args) => { advance(29); return documents(...args); });
   const summaries = search.materializeSampleSummarySearchDocuments;
   vi.spyOn(search, "materializeSampleSummarySearchDocuments").mockImplementation((...args) => { advance(31); return summaries(...args); });
-  const open = schema.openQueryProjectionDatabase;
-  vi.spyOn(schema, "openQueryProjectionDatabase").mockImplementation((location, options) => {
-    if (options?.create) advance(37);
-    const database = open(location, options);
-    if (options?.create) {
+  const open = runtimeState.openSqliteRuntimeDatabase;
+  vi.spyOn(runtimeState, "openSqliteRuntimeDatabase").mockImplementation((file, options) => {
+    if (file.endsWith(".tmp")) advance(37);
+    const database = open(file, options);
+    if (file.endsWith(".tmp")) {
       const close = database.close.bind(database);
       vi.spyOn(database, "close").mockImplementation(() => { advance(43); close(); });
     }
@@ -649,7 +643,7 @@ test("rebuild phase boundaries measure actual owners including publication open,
   assert.deepEqual(Object.fromEntries(report.commands[0]!.phases.filter(phase =>
     rebuildPhases.some(name => name === phase.phase)).map(phase => [phase.phase, phase.sumUs])), {
     "query-source-read": 11, "query-wearable-dataset": 13, "query-metric-projection": 46,
-    "query-wearable-summary": 23, "query-search-documents": 60, "query-publication": 121,
+    "query-wearable-summary": 23, "query-search-documents": 60, "query-publication": 281,
   });
   // Nested, not additive: the parent also includes its own unspanned work (17).
   assert.deepEqual(Object.fromEntries(report.commands[0]!.phases.filter(phase =>
@@ -683,11 +677,11 @@ for (const mode of ["full", "wearable-only"] as const) {
       const failure = new Error("PRIVATE_TIMING_FAILURE");
       if (boundary === "source") vi.spyOn(source, "readVaultSourceStrict").mockRejectedValue(failure);
       else {
-        const open = schema.openQueryProjectionDatabase;
-        vi.spyOn(schema, "openQueryProjectionDatabase").mockImplementation((location, options) => {
-          if (options?.create && boundary === "open") throw failure;
-          const database = open(location, options);
-          if (options?.create && boundary === "close") {
+        const open = runtimeState.openSqliteRuntimeDatabase;
+        vi.spyOn(runtimeState, "openSqliteRuntimeDatabase").mockImplementation((file, options) => {
+          if (file.endsWith(".tmp") && boundary === "open") throw failure;
+          const database = open(file, options);
+          if (file.endsWith(".tmp") && boundary === "close") {
             const close = database.close.bind(database);
             vi.spyOn(database, "close").mockImplementation(() => { close(); throw failure; });
           }
@@ -700,15 +694,14 @@ for (const mode of ["full", "wearable-only"] as const) {
       await assert.rejects(measuredQuery(mode === "full" ? "query projection rebuild" : "wearables sources list",
         run, value => { report = value; }), error => error === failure);
       assertRebuildTiming(report, boundary === "source" ? ["query-source-read"] :
-        mode === "full" ? rebuildPhases : sourceRebuildPhases, root);
+        mode === "full" ? ["query-source-read", "query-wearable-dataset", "query-metric-projection", "query-publication"] : sourceRebuildPhases, root);
       assert.equal(report.commands[0]!.outcome, "error");
       assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), false);
       vi.restoreAllMocks();
-      // Closing failed after the actual close: the already-committed publication
-      // remains committed, just as before instrumentation. Other failures retry.
-      assert.equal(await isWearableProjectionFresh(currentQueryProjectionLocation(root),
-        await source.listCanonicalSourceManifest(root)), boundary === "close");
-      assert.equal((await getQueryProjectionStatus(root)).fresh, mode === "full" && boundary === "close");
+      // A close failure prevents rename even after a successful build commit.
+      assert.equal((await readFreshQueryProjectionSections(currentQueryProjectionLocation(root),
+        await source.listCanonicalSourceManifest(root))).has("wearables"), false);
+      assert.equal((await getQueryProjectionStatus(root)).fresh, false);
       await run();
       await assertWearablesFresh(root);
     });
@@ -812,7 +805,7 @@ for (const reader of ordinaryWearableReaders) {
       await assertWearablesFresh(root);
       // A real global operation must still do its work, without re-encoding
       // the focused generation. Then force an independent full-row oracle.
-      await measuredQuery("query list", () => listCanonicalEntitiesRuntime(root), value => { report = value; });
+      await measuredQuery("query list", () => publishAllStaleSections(root), value => { report = value; });
       assertRebuildTiming(report, rebuildPhases.filter(phase => phase !== "query-wearable-summary"), root);
       assert.equal((await getQueryProjectionStatus(root)).fresh, true);
       await forceFullReference(root);
@@ -838,7 +831,7 @@ for (const reader of ordinaryWearableReaders) {
         assert.deepEqual(inspectProjection(root).global, before.global);
         assert.deepEqual(inspectProjection(root).globalMeta, before.globalMeta);
         assert.equal((await getQueryProjectionStatus(root)).fresh, false);
-        await measuredQuery("query list", () => listCanonicalEntitiesRuntime(root), value => { report = value; });
+        await measuredQuery("query list", () => publishAllStaleSections(root), value => { report = value; });
         assertRebuildTiming(report, rebuildPhases.filter(phase => phase !== "query-wearable-summary"), root);
         await forceFullReference(root);
         for (const [index, filters] of cases.entries()) {
@@ -880,7 +873,7 @@ for (const reader of ordinaryWearableReaders) {
 test("all eight ordinary readers reject malformed canonical input even for empty provider scopes", async () => {
   const { root, shard } = await fixture();
   await rebuildQueryProjection(root);
-  const dbPath = currentQueryProjectionLocation(root).absolutePath;
+  const dbPath = queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables");
   const before = await readFile(dbPath);
   await withCanonicalWriteLock(root, () => appendFile(shard, "{malformed synthetic source\n"));
   const expected = await readVaultSourceStrict(root).then(() => null, (error: unknown) => error);
@@ -910,9 +903,9 @@ function phaseCount(report: CliTiming, phase: CliTimingPhase) {
     .reduce((sum, row) => sum + row.count, 0);
 }
 
-test("all eight fresh-global readers finish before an unrelated parked writer, without acquiring its lock", async () => {
+test("wearable-only readers finish before an unrelated parked writer, without acquiring its lock", async () => {
   const { root } = await fixture();
-  await rebuildQueryProjection(root);
+  await summarizeWearableSourceHealthRuntime(root);
   const cases = ordinaryWearableReaders.flatMap(reader => [{}, { providers: [] }].map(filters => ({
     reader, filters, expected: JSON.stringify(ordinaryStoredOracle(reader, root, filters)),
   })));
@@ -923,7 +916,6 @@ test("all eight fresh-global readers finish before an unrelated parked writer, w
   const acquired = vi.spyOn(core, "withCanonicalWriteLock").mockImplementation((...args: Parameters<typeof lock>) => {
     attempted.release(); return lock(...args);
   });
-  const focused = vi.spyOn(rebuild, "readFreshWearableSummaryRows");
   const pending: Promise<unknown>[] = [];
   try {
     for (const { reader, filters, expected } of cases) {
@@ -937,14 +929,17 @@ test("all eight fresh-global readers finish before an unrelated parked writer, w
       assert.equal(phaseCount(report, "query-wait"), 0);
     }
     assert.equal(acquired.mock.calls.length, 0);
-    assert.equal(focused.mock.calls.length, 0);
     assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), true);
   } finally { release.release(); await owner; await Promise.allSettled(pending); }
 });
 
-for (const read of [ordinaryRuntime.summarizeWearableSleepRuntime, summarizeWearableSourceHealthRuntime]) {
-  test(`${read.name} keeps its original focused ownership even with a fresh global cache`, async () => {
-    const { root } = await fixture(); await rebuildQueryProjection(root);
+for (const read of [
+  ordinaryRuntime.summarizeWearableSleepRuntime,
+  summarizeWearableSourceHealthRuntime,
+  (root: string) => ordinaryRuntime.listMetricPointsByPublicSourceRuntime(root, { providers: ["garmin"], metricKeys: ["steps"] }),
+]) {
+  test(`${read.name} captures certified wearable rows before a parked writer releases its lock`, async () => {
+    const { root } = await fixture();
     const expected = await read(root);
     const held = gate(); const release = gate(); const attempted = gate();
     const owner = withCanonicalWriteLock(root, async () => { held.release(); await release.promise; });
@@ -957,16 +952,16 @@ for (const read of [ordinaryRuntime.summarizeWearableSleepRuntime, summarizeWear
     const capture = vi.spyOn(wearableStore, "readWearableSummaryRows");
     const pending = read(root);
     try {
-      assert.equal(await Promise.race([pending.then(() => "read"), attempted.promise.then(() => "locked")]), "locked");
-      assert.equal(capture.mock.calls.length, 0);
+      assert.equal(await Promise.race([pending.then(() => "read"), attempted.promise.then(() => "locked")]), "read");
+      assert.equal(capture.mock.calls.length, 1);
       assert.equal(globalStatus.mock.calls.length, 0);
     } finally { release.release(); await owner; await pending.catch(() => undefined); }
     assert.deepEqual(await pending, expected);
   });
 }
 
-for (const state of ["missing", "wearable-only", "legacy", "future", "unreadable", "schema-id", "built-at", "global-manifest", "wearable-manifest"] as const) {
-  test(`ordinary global preflight cannot treat ${state} as fresh`, async () => {
+for (const state of ["missing", "wearable-only", "legacy", "future", "unreadable", "schema-id", "entity-certificate", "metric-certificate", "wearable-manifest"] as const) {
+  test(`wearable preflight checks its own certificate with ${state} state`, async () => {
     const { root } = await fixture(); await rebuildQueryProjection(root);
     const reader = ordinaryWearableReaders[1]!;
     const expected = JSON.stringify(ordinaryStoredOracle(reader, root, {}));
@@ -975,42 +970,43 @@ for (const state of ["missing", "wearable-only", "legacy", "future", "unreadable
       if (state === "wearable-only") await summarizeWearableSourceHealthRuntime(root);
     } else if (state === "legacy" || state === "future") {
       executeSql(root, `PRAGMA user_version = ${QUERY_PROJECTION_SQLITE_VERSION + (state === "legacy" ? -1 : 1)}`);
-    } else if (state === "unreadable") await writeFile(currentQueryProjectionLocation(root).absolutePath, "synthetic invalid database");
+    } else if (state === "unreadable") await writeFile(queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables"), "synthetic invalid database");
     else if (state === "schema-id") executeSql(root, "UPDATE query_meta SET value = 'unsupported' WHERE key = 'schema_version'");
-    else if (state === "built-at") executeSql(root, "DELETE FROM query_meta WHERE key = 'built_at'");
-    else if (state === "global-manifest") executeSql(root, "UPDATE query_source_manifest SET size_bytes = size_bytes + 1");
-    else executeSql(root, "DELETE FROM query_meta WHERE key = 'wearable_source_manifest'");
+    else if (state === "entity-certificate") executeSql(root, "DELETE FROM query_meta WHERE key = 'source_manifest'", "entities");
+    else if (state === "metric-certificate") executeSql(root, "UPDATE query_meta SET value = 'stale' WHERE key = 'source_manifest'", "metrics");
+    else executeSql(root, "DELETE FROM query_meta WHERE key = 'source_manifest'");
     assert.equal((await getQueryProjectionStatus(root)).fresh, false);
+    const wearableFresh = ["wearable-only", "entity-certificate", "metric-certificate"].includes(state);
     const captured = wearableStore.readWearableSummaryRows;
     vi.spyOn(wearableStore, "readWearableSummaryRows").mockImplementation((...args) => {
-      assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), true); return captured(...args);
+      assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), !wearableFresh); return captured(...args);
     });
     let report!: CliTiming;
     assert.equal(JSON.stringify(await measuredQuery("wearables latest", () => reader.read(root, {}), value => { report = value; })), expected);
-    for (const phase of ["query-freshness", "query-manifest", "query-status"] as const) assert.equal(phaseCount(report, phase), 2);
-    assert.equal(phaseCount(report, "query-wait"), 1);
+    assert.equal(phaseCount(report, "query-freshness"), 1);
+    assert.equal(phaseCount(report, "query-wait"), wearableFresh ? 0 : 1);
+    assert.equal(phaseCount(report, "query-rebuild"), wearableFresh ? 0 : 1);
     assert.equal(phaseCount(report, "query-metric-projection") + phaseCount(report, "query-search-documents"), 0);
     await assertWearablesFresh(root);
-    // Repairing only a corrupt wearable certificate can recertify unchanged
-    // completed global work; no other partial/reset case can do so.
-    assert.equal((await getQueryProjectionStatus(root)).fresh, state === "wearable-manifest");
-    await listCanonicalEntitiesRuntime(root);
+    // Replacing wearables preserves the independently certified entity and metric files.
+    assert.equal((await getQueryProjectionStatus(root)).fresh, !["missing", "wearable-only", "entity-certificate", "metric-certificate"].includes(state));
+    await publishAllStaleSections(root);
     assert.equal((await getQueryProjectionStatus(root)).fresh, true);
   });
 }
 
 for (const outcome of ["commit", "rollback"] as const) {
-  test(`all eight readers wait for ${outcome}, even after reentrant wearable publication inside the outer writer`, async () => {
+  test(`wearable readers see only ${outcome} after a reentrant full rebuild inside the writer`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "wearable-global-write-")); roots.push(root);
     await core.initializeVault({ vaultRoot: root, timezone: "UTC", createdAt: "2026-05-01T00:00:00Z" });
     await rebuildQueryProjection(root);
-    const before = inspectProjection(root);
     const held = gate(); const release = gate(); const attempted = gate();
     const failure = new Error("synthetic persistence rollback");
     const writer = core.withHostedCanonicalWritePort({ async persistCanonicalWrite() {
       // This is a real canonical mutation before durable persistence completes.
       // A wearable certificate here is not proof that the outer owner committed.
-      await summarizeWearableSourceHealthRuntime(root);
+      assert.ok((await summarizeWearableSourceHealthRuntime(root)).length > 0);
+      assert.equal((await rebuildQueryProjection(root)).fresh, true);
       held.release(); await release.promise;
       // Outside ordinary readers are now queued behind this owner. Its own
       // ordinary read must remain reentrant, not join any pending reader.
@@ -1023,29 +1019,40 @@ for (const outcome of ["commit", "rollback"] as const) {
       fields: { metric: "steps", value: 9900, unit: "count" },
     }] })).then(() => null, (error: unknown) => error);
     await Promise.race([held.promise, writer.then(() => { throw new Error("Writer did not reach the persistence boundary"); })]);
+    const tentative = inspectProjection(root);
+    const readers = [
+      ...ordinaryWearableReaders.map(reader => () => reader.read(root, {})),
+      () => ordinaryRuntime.summarizeWearableSleepRuntime(root),
+      () => ordinaryRuntime.summarizeWearableSleepPatternRuntime(root, { now: "2026-05-07T00:00:00Z" }),
+      () => summarizeWearableSourceHealthRuntime(root),
+      () => ordinaryRuntime.listMetricPointsByPublicSourceRuntime(root, { providers: ["garmin"], metricKeys: ["steps"] }),
+    ];
     const lock = core.withCanonicalWriteLock; let attempts = 0;
     vi.spyOn(core, "withCanonicalWriteLock").mockImplementation((...args: Parameters<typeof lock>) => {
-      if (++attempts === ordinaryWearableReaders.length) attempted.release(); return lock(...args);
+      if (++attempts === readers.length) attempted.release(); return lock(...args);
     });
     const captured = vi.spyOn(wearableStore, "readWearableSummaryRows");
-    const globalRebuild = vi.spyOn(rebuild, "rebuildQueryProjectionFromCanonicalSource");
-    const pending = ordinaryWearableReaders.map(reader => reader.read(root, {}));
+    const unrelatedBuilders = [vi.spyOn(metrics, "buildMetricProjection"), vi.spyOn(search, "materializeSearchDocuments")];
+    const wearableBuilder = vi.spyOn(projector, "buildWearableSummaryProjectionFromDataset");
+    const pending = readers.map(read => read());
     const reads = Promise.all(pending);
     try {
-      await assertWearablesFresh(root);
+      assert.match(String(tentative.wearableMeta), /^tentative:/u);
+      assert.deepEqual([...readFreshQueryProjectionSections(currentQueryProjectionLocation(root),
+        await source.listCanonicalSourceManifest(root))], []);
       assert.equal((await getQueryProjectionStatus(root)).fresh, false);
       assert.equal(await Promise.race([...pending.map(read => read.then(() => "read")), attempted.promise.then(() => "locked")]), "locked");
       assert.equal(captured.mock.calls.length, 0);
     } finally { release.release(); await writer; await reads.catch(() => undefined); }
     assert.equal(await writer, outcome === "rollback" ? failure : null);
     const actual = await reads;
-    assert.equal(globalRebuild.mock.calls.length, 0);
-    assert.deepEqual(inspectProjection(root).global, before.global);
-    assert.deepEqual(inspectProjection(root).globalMeta, before.globalMeta);
+    assert.equal(wearableBuilder.mock.calls.length, outcome === "commit" ? 0 : 1);
+    for (const builder of unrelatedBuilders) assert.equal(builder.mock.calls.length, 0);
+    assert.deepEqual(inspectProjection(root).global, tentative.global);
+    assert.deepEqual(inspectProjection(root).globalMeta, tentative.globalMeta);
+    await assertWearablesFresh(root);
     await forceFullReference(root);
-    for (const [index, reader] of ordinaryWearableReaders.entries()) {
-      assert.equal(JSON.stringify(actual[index]), JSON.stringify(ordinaryStoredOracle(reader, root, {})));
-    }
+    assert.deepEqual(actual, await Promise.all(readers.map(read => read())));
   });
 }
 
@@ -1053,46 +1060,48 @@ test("a canonical write after the fresh status observation retains the old check
   const { root, shard, events } = await fixture(); await rebuildQueryProjection(root);
   const filters = { providers: ["garmin"] };
   const expected = JSON.stringify(ordinaryStoredOracle(ordinaryWearableReaders[0]!, root, filters));
-  const status = freshness.readProjectionStatus;
-  const check = vi.spyOn(freshness, "readProjectionStatus").mockImplementationOnce(async (...args) => {
-    const observed = await status(...args); assert.equal(observed?.fresh, true);
+  const manifest = source.listCanonicalSourceManifest;
+  const check = vi.spyOn(source, "listCanonicalSourceManifest").mockImplementationOnce(async (...args) => {
+    const observed = await manifest(...args);
     await withCanonicalWriteLock(root, () => appendFile(shard, JSON.stringify({ ...events[0], value: 9100,
       lifecycle: { revision: 2 }, recordedAt: "2026-05-06T09:00:00Z" }) + "\n"));
     return observed;
   });
   // The committed write occurs after the real fresh observation, before the
   // stored-row capture. The baseline did not retry this check/read window.
-  const focused = vi.spyOn(rebuild, "readFreshWearableSummaryRows");
   const captured = vi.spyOn(wearableStore, "readWearableSummaryRows");
   const result = await ordinaryWearableReaders[0]!.read(root, filters);
   assert.equal(JSON.stringify(result), expected);
-  assert.equal(focused.mock.calls.length, 0);
   assert.equal(check.mock.calls.length, 1); assert.equal(captured.mock.calls.length, 1);
   check.mockRestore();
   const current = await ordinaryRuntime.summarizeWearableDayRuntime(root, "2026-05-01", filters);
   assert.notEqual(JSON.stringify(current), expected);
-  assert.equal(focused.mock.calls.length, 1);
   assert.equal((await getQueryProjectionStatus(root)).fresh, false);
 });
 
-for (const race of ["version-only", "reset", "missing-table", "corrupt-dictionary"] as const) {
-  test(`fresh-global ${race} after status retains direct stored-read success/error semantics`, async () => {
+for (const race of ["version-only", "missing-file", "missing-table", "corrupt-dictionary"] as const) {
+  test(`wearable read pins its file through ${race} after manifest observation`, async () => {
     const { root } = await fixture();
     for (const filters of [{}, { providers: [] }]) {
       await removeProjection(root); await rebuildQueryProjection(root);
-      const status = freshness.readProjectionStatus;
-      vi.spyOn(freshness, "readProjectionStatus").mockImplementationOnce(async (...args) => {
-        const observed = await status(...args); assert.equal(observed?.fresh, true);
-        if (race === "version-only" || race === "reset") executeSql(root, `PRAGMA user_version = ${QUERY_PROJECTION_SQLITE_VERSION - 1}`);
-        if (race === "reset") await freshness.resetUnsupportedQueryProjection(currentQueryProjectionLocation(root));
+      const before = ordinaryStoredOracle(ordinaryWearableReaders[1]!, root, filters);
+      const manifest = source.listCanonicalSourceManifest;
+      vi.spyOn(source, "listCanonicalSourceManifest").mockImplementationOnce(async (...args) => {
+        const observed = await manifest(...args);
+        if (race === "version-only") executeSql(root, `PRAGMA user_version = ${QUERY_PROJECTION_SQLITE_VERSION - 1}`);
+        if (race === "missing-file") await rm(queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables"));
         if (race === "missing-table") executeSql(root, "DROP TABLE query_wearable_summary_shapes");
         if (race === "corrupt-dictionary") executeSql(root, "UPDATE query_wearable_summary_shapes SET keys_json = '[1]'");
         return observed;
       });
-      const focused = vi.spyOn(rebuild, "readFreshWearableSummaryRows");
       const reader = ordinaryWearableReaders[1]!;
       const actual = await reader.read(root, filters).then(value => ({ value }), (error: unknown) => ({ error }));
-      // This is precisely the old ordinary reader's post-status operation.
+      if (race === "missing-file") {
+        // Unlinking a published generation cannot invalidate its open reader.
+        assert.deepEqual(actual, { value: before });
+        vi.restoreAllMocks();
+        continue;
+      }
       const expected = await Promise.resolve().then(() => ordinaryStoredOracle(reader, root, filters))
         .then(value => ({ value }), (error: unknown) => ({ error }));
       assert.equal("error" in actual, filters.providers === undefined && race !== "version-only");
@@ -1102,7 +1111,6 @@ for (const race of ["version-only", "reset", "missing-table", "corrupt-dictionar
       } else {
         assert.ok("value" in actual); assert.deepEqual(actual.value, expected.value);
       }
-      assert.equal(focused.mock.calls.length, 0, "No catch/retry, schema reset or fallback after a successful status check");
       vi.restoreAllMocks();
     }
   });
@@ -1116,15 +1124,11 @@ test("fresh-global ordinary read captures dictionary and rows in one SQLite gene
   const next = { ...rows, rows: rows.rows.map(row => ({ ...row, summaryJson: JSON.stringify(Object.fromEntries(
     Object.entries(JSON.parse(row.summaryJson.replace(/8000/gu, "9100"))).reverse(),
   )) })) };
-  const writer = schema.openQueryProjectionDatabase(location);
+  const manifest = freshness.sectionCertificate(await source.listCanonicalSourceManifest(root), "wearables");
   const readShapes = shapeStore.readWearableSummaryShapes;
-  const focused = vi.spyOn(rebuild, "readFreshWearableSummaryRows");
   vi.spyOn(shapeStore, "readWearableSummaryShapes").mockImplementationOnce(database => {
     const shapes = readShapes(database);
-    withImmediateTransaction(writer, () => {
-      writer.exec("DELETE FROM query_wearable_summaries; DELETE FROM query_wearable_summary_shapes;");
-      wearableStore.insertWearableSummaryRows(writer, next.rows);
-    });
+    schema.publishQueryProjectionSection(location, "wearables", manifest, writer => wearableStore.insertWearableSummaryRows(writer, next.rows));
     return shapes;
   });
   try {
@@ -1132,35 +1136,33 @@ test("fresh-global ordinary read captures dictionary and rows in one SQLite gene
     const after = wearables.summarizeWearableDayFromBundle(composePublicWearableSummaryBundleFromStoredRows(next, { ...filters, date: "2026-05-01" }), "2026-05-01");
     assert.notDeepEqual(after, before);
     assert.deepEqual(await ordinaryRuntime.summarizeWearableDayRuntime(root, "2026-05-01", filters), after);
-    assert.equal(focused.mock.calls.length, 0);
-  } finally { writer.close(); }
+  } finally { vi.restoreAllMocks(); }
 });
 
-test("ordinary timing charges extra global preflight separately from the locked focused recheck", async () => {
+test("wearable-only and full generations both charge one unlocked check", async () => {
   const { root } = await fixture(); await summarizeWearableSourceHealthRuntime(root);
   let tick = 0n; vi.spyOn(process.hrtime, "bigint").mockImplementation(() => tick);
   const manifest = source.listCanonicalSourceManifest;
   vi.spyOn(source, "listCanonicalSourceManifest").mockImplementation(async (...args) => { tick += 11_000n; return manifest(...args); });
-  const status = freshness.readProjectionStatus;
-  vi.spyOn(freshness, "readProjectionStatus").mockImplementation(async (...args) => { tick += 13_000n; return status(...args); });
-  const wearableStatus = freshness.isWearableProjectionFresh;
-  vi.spyOn(freshness, "isWearableProjectionFresh").mockImplementation(async (...args) => { tick += 17_000n; return wearableStatus(...args); });
+  const publicStatus = vi.spyOn(freshness, "readProjectionStatus");
+  const wearableStatus = freshness.openCertifiedSection;
+  vi.spyOn(freshness, "openCertifiedSection").mockImplementation((...args) => { tick += 17_000n; return wearableStatus(...args); });
   let report!: CliTiming;
   const read = () => measuredQuery("wearables latest", () => ordinaryRuntime.summarizeWearableLatestRuntime(root), value => { report = value; });
   await read(); assertRebuildTiming(report, [], root);
+  assert.equal(publicStatus.mock.calls.length, 0);
   const phase = (name: CliTimingPhase) => report.commands[0]!.phases.find(row => row.phase === name)!;
-  assert.equal(phase("query-freshness").count, 2); assert.equal(phase("query-freshness").sumUs, 52);
-  assert.equal(phase("query-manifest").sumUs, 22); assert.equal(phase("query-status").sumUs, 30);
+  assert.equal(phase("query-freshness").count, 1); assert.equal(phase("query-freshness").sumUs, 28);
+  assert.equal(phase("query-manifest").sumUs, 11); assert.equal(phase("query-status").sumUs, 17);
   await rebuildQueryProjection(root);
   await read(); assertRebuildTiming(report, [], root);
-  assert.equal(phase("query-freshness").count, 1); assert.equal(phase("query-freshness").sumUs, 24);
+  assert.equal(phase("query-freshness").count, 1); assert.equal(phase("query-freshness").sumUs, 28);
   assert.equal(phaseCount(report, "query-wait"), 0);
   const failure = new Error("synthetic preflight failure");
   vi.spyOn(source, "listCanonicalSourceManifest").mockRejectedValueOnce(failure);
-  const focused = vi.spyOn(rebuild, "readFreshWearableSummaryRows");
   await assert.rejects(read(), error => error === failure);
   assert.equal(report.commands[0]!.outcome, "error");
-  assert.equal(phaseCount(report, "query-freshness"), 1); assert.equal(focused.mock.calls.length, 0);
+  assert.equal(phaseCount(report, "query-freshness"), 1);
 });
 
 test("legacy confidence prose is ignored without rebuilding and disappears on wearable publication", async () => {
@@ -1171,7 +1173,7 @@ test("legacy confidence prose is ignored without rebuilding and disappears on we
   const expected = composePublicWearableSummaryBundleFromStoredRows({
     rows, providers: [], providerFilterWasProvided: false,
   }, {});
-  const database = new DatabaseSync(location.absolutePath);
+  const database = new DatabaseSync(queryProjectionSectionPath(location, "wearables"));
   try {
     const encode = createWearableSummaryEncoder(database);
     const update = database.prepare("UPDATE query_wearable_summaries SET summary_json = ? WHERE id = ?");
@@ -1193,7 +1195,7 @@ test("legacy confidence prose is ignored without rebuilding and disappears on we
     }
   } finally { database.close(); }
   const before = inspectProjection(root);
-  const rebuildSpy = vi.spyOn(rebuild, "rebuildQueryProjectionFromCanonicalSource");
+  const unrelatedBuilders = [vi.spyOn(metrics, "buildMetricProjection"), vi.spyOn(search, "materializeSearchDocuments")];
   const publishSpy = vi.spyOn(projector, "buildWearableSummaryProjectionFromDataset");
   const actual = await rebuild.readFreshWearableSummaryRows(root, {});
   assert.deepEqual(composePublicWearableSummaryBundleFromStoredRows(actual, {}), expected);
@@ -1201,12 +1203,12 @@ test("legacy confidence prose is ignored without rebuilding and disappears on we
   assert.equal((await getQueryProjectionStatus(root)).fresh, true);
   assert.deepEqual(inspectProjection(root), before);
   assert.equal(publishSpy.mock.calls.length, 0);
-  assert.equal(rebuildSpy.mock.calls.length, 0);
+  for (const builder of unrelatedBuilders) assert.equal(builder.mock.calls.length, 0);
   // The next canonical wearable change uses the existing wearable-only owner.
   await appendFile(shard, `${JSON.stringify(observation("evt_upgrade_new", "garmin", "2026-05-05", "steps", 9000, "count"))}\n`);
   const published = await rebuild.readFreshWearableSummaryRows(root, {});
   assert.equal(publishSpy.mock.calls.length, 1);
-  assert.equal(rebuildSpy.mock.calls.length, 0);
+  for (const builder of unrelatedBuilders) assert.equal(builder.mock.calls.length, 0);
   assert.ok(published.rows.every(row => !row.summaryJson.includes('"reasons"')));
   const after = inspectProjection(root);
   assert.deepEqual(after.global, before.global);

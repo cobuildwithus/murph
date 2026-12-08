@@ -90,7 +90,7 @@ function durableState() {
 function runnerHarness(input: {
   legacy?: boolean; slotName?: string; running?: boolean; status?: string;
   health?: Record<string, unknown>; environment?: Record<string, unknown>;
-  destroy?: () => Promise<void>; fetchHealth?: () => Promise<void>;
+  destroy?: () => Promise<void>; fetchHealth?: (signal?: AbortSignal) => Promise<void>;
   invoke?: () => Promise<Response>; abort?: () => void;
   durable?: ReturnType<typeof durableState>;
 } = {}) {
@@ -104,7 +104,7 @@ function runnerHarness(input: {
     ...state, id: { name: slotName }, container: {
       get running() { return running; },
       monitor() { return new Promise<void>(() => {}); },
-      getTcpPort() { return { fetch: (url: string) => container.containerFetch(url) }; },
+      getTcpPort() { return { fetch: (url: string, init?: RequestInit) => container.containerFetch(url, init) }; },
     },
   }, {
     CF_VERSION_METADATA: { id: RELEASE },
@@ -118,7 +118,7 @@ function runnerHarness(input: {
     async startAndWaitForPorts() { calls.start++; running = true; status = "running"; },
     async destroy() { calls.destroy++; await input.destroy?.(); running = false; status = "stopped"; },
     renewActivityTimeout() { calls.renew++; Container.prototype.renewActivityTimeout.call(container); },
-    async containerFetch(url: string) {
+    async containerFetch(url: string, init?: RequestInit) {
       calls.fetch++;
       if (url.endsWith("/internal/workspace-invocation") && input.invoke) return input.invoke();
       if (url.endsWith("/internal/workspace-invocation/abort")) {
@@ -126,7 +126,7 @@ function runnerHarness(input: {
         return new Response(null, { status: 204, headers: { "x-workspace-invocation-abort-status": "accepted" } });
       }
       assert.ok(url.endsWith("/health"), `Unexpected container fetch: ${url}`);
-      await input.fetchHealth?.();
+      await input.fetchHealth?.(init?.signal ?? undefined);
       return Response.json({
         ok: true, activeJobCount: 0,
         cloudflareRegion: input.legacy ? "ENAM" : "WNAM",
@@ -241,6 +241,214 @@ describe("unified runner identity and binding", () => {
     assert.equal(calls.start, 1);
   });
 
+  it("combines cold bind and readiness in one bindAndEnsureReadyForProcessing RPC", async () => {
+    const { container, calls, sql } = runnerHarness();
+    const input = claimInput();
+    const result = await container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-1",
+      processingMode: "default",
+      timeoutMs: 1_000,
+    });
+    assert.deepEqual(result, {
+      binding: { bound: true, ...input },
+      readiness: { action: "started", kind: "ready", preparesSupervisedLaunch: true },
+      stage: "ready",
+    });
+    assert.equal(calls.start, 1);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
+  it("preserves the durable binding and reports readiness_failed when readiness throws after bind", async () => {
+    const { container, sql } = runnerHarness({
+      fetchHealth: async () => {
+        throw new Error("synthetic startup readiness failure");
+      },
+    });
+    const input = claimInput();
+    const result = await container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-fail",
+      processingMode: "default",
+      timeoutMs: 50,
+    });
+    assert.equal(result.stage, "readiness_failed");
+    assert.deepEqual(result.binding, { bound: true, ...input });
+    assert.match(result.errorMessage, /readiness|timed out|failed|unavailable/iu);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
+  it("stops bindReadyAndStartSupervisedInvocation at readiness_failed without calling prepare_launch", async () => {
+    const { container, sql } = runnerHarness({
+      fetchHealth: async () => {
+        throw new Error("synthetic startup readiness failure");
+      },
+    });
+    const input = claimInput();
+    const result = await container.bindReadyAndStartSupervisedInvocation({
+      ...input,
+      job: {
+        kind: "workspace-invocation",
+        request: { attemptId: "attempt-1", leaseGeneration: "1", userId: MEMBER, workspaceVersion: "0" },
+      } as never,
+      launch: { platformAiUsageAllowed: true, providerEgressTokenHash: null },
+      orchestrationAttemptId: "orchestration-bind-ready-start-fail",
+      processingMode: "default",
+      timeoutMs: 50,
+    });
+    assert.equal(result.stage, "readiness_failed");
+    assert.deepEqual(result.binding, { bound: true, ...input });
+    assert.equal(vi.mocked(commandHostedRuntimeOwner).mock.calls.length, 0);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
+  it("reuses a prepared warm standby slot in one bindAndEnsureReadyForProcessing RPC", async () => {
+    const { container, calls, sql } = runnerHarness();
+    const input = claimInput();
+    await container.prepareStandbySlot({
+      releaseId: RELEASE,
+      region: HOSTED_RUNNER_REGION,
+      slotName: GLOBAL_SLOT,
+      timeoutMs: 1_000,
+    });
+    assert.equal(calls.start, 1);
+
+    const result = await container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-warm",
+      processingMode: "default",
+      timeoutMs: 1_000,
+    });
+    assert.deepEqual(result, {
+      binding: { bound: true, ...input },
+      readiness: { action: "already_warm", kind: "ready", preparesSupervisedLaunch: true },
+      stage: "ready",
+    });
+    assert.equal(calls.start, 1);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
+  it("rejects bindAndEnsureReadyForProcessing without binding when its deadline expires while queued", async () => {
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const { container, calls, sql } = runnerHarness({
+      fetchHealth: async () => {
+        entered.resolve();
+        await gate.promise;
+      },
+    });
+    const prepare = container.prepareStandbySlot({
+      releaseId: RELEASE,
+      region: HOSTED_RUNNER_REGION,
+      slotName: GLOBAL_SLOT,
+      timeoutMs: 5_000,
+    });
+    await entered.promise;
+
+    const input = claimInput();
+    const composite = container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-queued-timeout",
+      processingMode: "default",
+      timeoutMs: 25,
+    });
+    await assert.rejects(composite);
+    assert.equal(new RunnerSlotBindingStore(sql).read().state, "unbound");
+
+    gate.resolve();
+    await prepare;
+    assert.equal(new RunnerSlotBindingStore(sql).read().state, "unbound");
+    assert.equal(calls.start, 1);
+  });
+
+  it("cancels an active bindAndEnsureReadyForProcessing operation when retirement interrupts readiness", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-04T00:00:00.000Z"));
+    const healthEntered = deferred<void>();
+    const { container, sql } = runnerHarness({
+      fetchHealth: async (signal) => {
+        healthEntered.resolve();
+        await new Promise<never>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    });
+    const input = claimInput();
+    const composite = container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-retired",
+      processingMode: "default",
+      timeoutMs: 5_000,
+    });
+    await healthEntered.promise;
+    const retire = container.retireStandbySlot({ claimId: input.claimId });
+    await assert.rejects(composite, /retired/u);
+    await retire;
+    assert.equal(new RunnerSlotBindingStore(sql).read().state, "retired");
+    assert.equal(vi.mocked(commandHostedRuntimeOwner).mock.calls.length, 0);
+  });
+
+  it("returns distinct cleanup_unsettled outcomes across composite and legacy readiness when cleanup exceeds settlement", async () => {
+    vi.useFakeTimers();
+    try {
+      const destroyEntered = deferred<void>();
+      const destroyGate = deferred<void>();
+      const { container, sql } = runnerHarness({
+        destroy: async () => {
+          destroyEntered.resolve();
+          await destroyGate.promise;
+        },
+        health: { poisoned: true },
+        running: true,
+      });
+      const input = claimInput();
+      const composite = container.bindAndEnsureReadyForProcessing({
+        ...input,
+        orchestrationAttemptId: "orchestration-composite-unsettled",
+        processingMode: "default",
+        timeoutMs: 50,
+      });
+      await destroyEntered.promise;
+      await vi.advanceTimersByTimeAsync(5_100);
+      assert.deepEqual(await composite, {
+        binding: { bound: true, ...input },
+        stage: "readiness_cleanup_unsettled",
+      });
+      assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+      destroyGate.resolve();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const legacyDestroyEntered = deferred<void>();
+      const legacyDestroyGate = deferred<void>();
+      const legacy = runnerHarness({
+        destroy: async () => {
+          legacyDestroyEntered.resolve();
+          await legacyDestroyGate.promise;
+        },
+        health: { poisoned: true },
+        running: true,
+      });
+      await legacy.container.bindStandbySlot(claimInput());
+      const legacyReadiness = legacy.container.ensureReadyForProcessing({
+        orchestrationAttemptId: "orchestration-legacy-unsettled",
+        processingMode: "default",
+        timeoutMs: 50,
+        userId: MEMBER,
+      });
+      await legacyDestroyEntered.promise;
+      await vi.advanceTimersByTimeAsync(5_100);
+      assert.deepEqual(await legacyReadiness, { kind: "cleanup_unsettled" });
+      legacyDestroyGate.resolve();
+      await vi.advanceTimersByTimeAsync(100);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("prepares global pristine inventory through ordinary health without waiting for hydration", async () => {
     const { container, calls } = runnerHarness({ health: { heavyRuntimeHydrationStatus: "pending" } });
     await container.prepareStandbySlot({ releaseId: RELEASE, region: HOSTED_RUNNER_REGION, slotName: GLOBAL_SLOT, timeoutMs: 1_000 });
@@ -320,7 +528,7 @@ function webOwner(current: HostedRuntimeOwnerSnapshot) {
     }
     if (!("attemptId" in command) || command.attemptId !== current.attemptId
       || command.generation !== current.generation) return reply("stale");
-    if (command.operation === "authorize_effect") return reply("authorized");
+    if (command.operation === "prepare_launch") return reply("updated");
     if (command.operation === "record_failure") return reply("updated");
     if (command.operation === "complete") {
       if (control.lostCompletions-- > 0) throw new Error("synthetic lost completion");
@@ -610,7 +818,8 @@ async function failedInvocation(input: Parameters<typeof runnerHarness>[0] = {})
   const h = runnerHarness({ running: true, invoke: async () => Response.json({ error: "synthetic job failure" }, { status: 500 }), ...input });
   await h.container.bindStandbySlot(claimInput());
   const web = webOwner({ ...owner("active"), workspaceVersion: "0" });
-  await h.container.startSupervisedInvocation(invocation());
+  await h.container.startSupervisedInvocation({ ...invocation(),
+    launch: { providerEgressTokenHash: null, platformAiUsageAllowed: false } });
   await Promise.all(h.pending);
   assert.equal(new RunnerInvocationReceiptStore(h.sql).read()?.state, "registered");
   return { h, web };
@@ -950,8 +1159,8 @@ describe("native warm retention and terminal retirement", () => {
     const legacy = runnerHarness({ legacy: true, running: true });
     const names: unknown[][] = [];
     const router = createHostedRunnerContainerNamespaceRouter({
-      exactUser: { getByName(name) { names.push(["main", name]); return main.container; } },
-      standby: { getByName(name, options) { names.push(["legacy", name, options]); return legacy.container; } },
+      RUNNER_CONTAINER: { getByName(name) { names.push(["main", name]); return main.container; } },
+      STANDBY_RUNNER_CONTAINER: { getByName(name, options) { names.push(["legacy", name, options]); return legacy.container; } },
     });
     assert.ok(router);
     router.getByName(GLOBAL_SLOT);
@@ -966,7 +1175,7 @@ describe("native warm retention and terminal retirement", () => {
     assert.equal((await destroyHostedExecutionContainer({ runnerContainerNamespace: router, runnerContainerName: LEGACY_SLOT, userId: MEMBER })).ok, true);
     await assert.rejects(main.container.bindStandbySlot(claimInput(LEGACY_SLOT)), /namespace/u);
     await assert.rejects(legacy.container.bindStandbySlot(claimInput(GLOBAL_SLOT)), /namespace/u);
-    const noLegacy = createHostedRunnerContainerNamespaceRouter({ exactUser: { getByName: () => main.container }, standby: null });
+    const noLegacy = createHostedRunnerContainerNamespaceRouter({ RUNNER_CONTAINER: { getByName: () => main.container }, STANDBY_RUNNER_CONTAINER: null });
     assert.throws(() => noLegacy?.getByName(LEGACY_SLOT), /unavailable/u);
   });
 });

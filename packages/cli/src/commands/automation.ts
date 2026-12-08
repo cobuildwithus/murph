@@ -41,9 +41,9 @@ import {
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
 import {
   loadJsonInputObject,
-  normalizeRepeatableFlagOption,
   textInputOptionSchema,
-} from "@murphai/vault-usecases";
+} from "@murphai/vault-usecases/json-input";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
 import {
   pathSchema,
   timeZoneSchema,
@@ -53,11 +53,11 @@ import {
   reconcileAutomationSupportSeries,
   scaffoldAutomationPayload,
   upsertAutomation,
-} from "@murphai/core";
-import {
+} from "@murphai/core/automation";
+import type {
   listAutomationPage,
   showAutomation,
-} from "@murphai/query";
+} from "@murphai/query/automation";
 import { publicValidationIssue } from "./public-validation-issue.js";
 const automationSlugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const dailyLocalTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/u;
@@ -143,13 +143,21 @@ export const automationCompactListItemSchema = automationRecordSchema
     slug: true,
     title: true,
     status: true,
-    summary: true,
-    activeUntil: true,
     schedule: true,
-    supportKind: true,
     updatedAt: true,
   })
+  .extend({
+    summary: z.string().min(1).optional(),
+    activeUntil: automationActiveUntilSchema.optional(),
+    supportKind: z.enum(automationSupportKindValues).optional(),
+  })
   .strict();
+
+const automationListPageFields = {
+  count: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).nullable(),
+};
 
 const automationListResultFields = {
   vault: pathSchema,
@@ -161,14 +169,12 @@ const automationListResultFields = {
     cursor: z.string().nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  count: z.number().int().nonnegative(),
-  totalCount: z.number().int().nonnegative(),
-  nextCursor: z.string().min(1).nullable(),
+  ...automationListPageFields,
 };
 
+// Compact inventory reads keep only paging and the fields needed to pick a record.
 export const automationCompactListResultSchema = z.object({
-  ...automationListResultFields,
-  compact: z.literal(true),
+  ...automationListPageFields,
   items: z.array(automationCompactListItemSchema),
 });
 
@@ -195,9 +201,15 @@ export const automationListResultSchema = z.union([
   automationFullListResultSchema,
 ]);
 
+export const automationShowRecordSchema = automationRecordSchema
+  .extend({
+    markdown: z.string().min(1).optional(),
+  })
+  .strict();
+
 export const automationShowResultSchema = z.object({
   vault: pathSchema,
-  automation: automationRecordSchema.nullable(),
+  automation: automationShowRecordSchema.nullable(),
 });
 
 export const automationSaveResultSchema = z.object({
@@ -249,10 +261,10 @@ function automationCompactListItem(
     slug: record.slug,
     title: record.title,
     status: record.status,
-    summary: record.summary,
-    activeUntil: record.activeUntil,
+    ...(record.summary === null ? {} : { summary: record.summary }),
+    ...(record.activeUntil === null ? {} : { activeUntil: record.activeUntil }),
     schedule: record.schedule,
-    supportKind: record.supportKind,
+    ...(record.supportKind === null ? {} : { supportKind: record.supportKind }),
     updatedAt: record.updatedAt,
   };
 }
@@ -1104,10 +1116,10 @@ export function registerAutomationCommands(
   cli: Cli.Cli,
   dependencies: AutomationCommandDependencies = {},
 ) {
-  const listAutomationPageForCommand =
-    dependencies.listAutomationPage ?? listAutomationPage;
-  const showAutomationForCommand =
-    dependencies.showAutomation ?? showAutomation;
+  const listAutomationPageForCommand: typeof listAutomationPage =
+    dependencies.listAutomationPage ?? (async (...args) => (await import("@murphai/query/automation")).listAutomationPage(...args));
+  const showAutomationForCommand: typeof showAutomation =
+    dependencies.showAutomation ?? (async (...args) => (await import("@murphai/query/automation")).showAutomation(...args));
   const automation = Cli.create("automation", {
     description: "Canonical automation registry commands.",
   });
@@ -1350,13 +1362,26 @@ export function registerAutomationCommands(
     args: z.object({
       lookup: z.string().min(1).describe("Automation id or slug to show."),
     }),
-    description: "Show one automation record by id or slug.",
-    options: withBaseOptions(),
+    description: "Show one automation record by id or slug. Use --raw to also include the exact stored Markdown.",
+    options: withBaseOptions({
+      raw: z
+        .boolean()
+        .optional()
+        .describe("Also include the exact stored Markdown, including YAML frontmatter, in automation.markdown."),
+    }),
     output: automationShowResultSchema,
     async run(context) {
+      const record = await showAutomationForCommand(context.options.vault, context.args.lookup);
+      if (record === null || context.options.raw === true) {
+        return {
+          vault: context.options.vault,
+          automation: record,
+        };
+      }
+      const { markdown: _markdown, ...projected } = record;
       return {
         vault: context.options.vault,
-        automation: await showAutomationForCommand(context.options.vault, context.args.lookup),
+        automation: projected,
       };
     },
   });
@@ -1480,8 +1505,9 @@ export function registerAutomationCommands(
 
       if (context.options.compact) {
         return {
-          ...result,
-          compact: true,
+          count: result.count,
+          totalCount: result.totalCount,
+          nextCursor: result.nextCursor,
           items: page.items.map((item) => automationCompactListItem(item)),
         };
       }

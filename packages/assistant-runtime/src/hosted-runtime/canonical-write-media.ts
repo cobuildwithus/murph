@@ -1,7 +1,7 @@
 import path from "node:path";
 import { hostedMediaPendingUpload } from "@murphai/runtime-state/node";
 
-import { collectEventRawReferencePaths } from "@murphai/contracts";
+import { assertContract, collectEventRawReferencePaths, inboxCaptureRecordSchema, type InboxCaptureRecord } from "@murphai/contracts";
 import {
   applyHostedCanonicalWriteReceipt,
   canonicalRawArtifactMatches,
@@ -33,12 +33,20 @@ export async function externalizeHostedCanonicalWriteMediaPayloads(input: {
 }): Promise<HostedCanonicalWritePersistenceInput> {
   if (!input.mediaStore) return input.persistence;
   const referencedPaths = readCanonicalEventMediaReferencePaths(input.persistence);
-  if (!receiptHasRawPayload(input.persistence) && referencedPaths.size === 0) {
+  const receiptPaths = new Set(referencedPaths);
+  for (const action of input.persistence.receipt.actions) {
+    if (action.kind === "raw_upsert" && action.contentRef && (isPublishableRawMediaPath(action.targetRelativePath) || isRetainedPhotoPath(action.targetRelativePath))) {
+      receiptPaths.add(action.targetRelativePath);
+    }
+  }
+  if (receiptPaths.size === 0) {
     return input.persistence;
   }
 
   const entries = await publishHostedWorkspaceMediaReferences({
     mediaStore: input.mediaStore,
+    inboxCapture: readInboxCaptureReceipt(input.persistence),
+    receiptPaths,
     vaultRoot: input.vaultRoot,
   });
   const mediaRefsByPath = new Map(
@@ -112,6 +120,24 @@ function isRetainedPhotoPath(relativePath: string): boolean {
   return relativePath.startsWith("raw/meals/") || relativePath.startsWith("raw/measurements/");
 }
 
+// Inbox persistence appends one capture record alongside its raw writes.
+function readInboxCaptureReceipt(persistence: HostedCanonicalWritePersistenceInput): InboxCaptureRecord | undefined {
+  if (persistence.receipt.operationType !== "inbox_capture_persist") return undefined;
+  const capture = persistence.receipt.actions.find(action => action.kind === "jsonl_append"
+    && action.targetRelativePath.startsWith(`${VAULT_LAYOUT.inboxCaptureLedgerDirectory}/`));
+  if (capture?.kind !== "jsonl_append" || !capture.contentRef) return undefined;
+  return assertContract<InboxCaptureRecord>(inboxCaptureRecordSchema,
+    JSON.parse(readReceiptPayload(persistence, capture.contentRef)), "inbox capture receipt");
+}
+
+function readReceiptPayload(
+  persistence: HostedCanonicalWritePersistenceInput, ref: HostedCanonicalWriteReceiptContentRef,
+): string {
+  const payload = persistence.payloads.find(item => item.sha256 === ref.sha256 && item.byteLength === ref.byteSize);
+  if (!payload) throw new Error("Canonical write receipt payload is missing.");
+  return Buffer.from(payload.bytes).toString("utf8");
+}
+
 function readCanonicalEventMediaReferencePaths(
   persistence: HostedCanonicalWritePersistenceInput,
 ): Set<string> {
@@ -124,12 +150,7 @@ function readCanonicalEventMediaReferencePaths(
     ) {
       continue;
     }
-    const ref = action.contentRef;
-    const payload = persistence.payloads.find((item) =>
-      item.sha256 === ref.sha256 && item.byteLength === ref.byteSize
-    );
-    if (!payload) throw new Error("Canonical event receipt payload is missing.");
-    const lines = Buffer.from(payload.bytes).toString("utf8").split("\n");
+    const lines = readReceiptPayload(persistence, action.contentRef).split("\n");
     for (const line of lines) {
       if (!line.trim()) continue;
       const record: unknown = JSON.parse(line);
@@ -142,8 +163,7 @@ function readCanonicalEventMediaReferencePaths(
           continue;
         }
         if (
-          normalized.startsWith(`${VAULT_LAYOUT.rawInboxDirectory}/`)
-          || normalized.startsWith(`${VAULT_LAYOUT.rawCapturesDirectory}/`)
+          isPublishableRawMediaPath(normalized)
           || normalized.startsWith(`${VAULT_LAYOUT.rawMealsDirectory}/`)
           || normalized.startsWith(`${VAULT_LAYOUT.rawMeasurementsDirectory}/`)
         ) {
@@ -177,13 +197,9 @@ function toHostedMediaReceiptAction(
   };
 }
 
-function receiptHasRawPayload(
-  persistence: HostedCanonicalWritePersistenceInput,
-): boolean {
-  return persistence.receipt.actions.some((action) =>
-    action.kind === "raw_upsert"
-    && Boolean(action.contentRef)
-  );
+function isPublishableRawMediaPath(relativePath: string): boolean {
+  return relativePath.startsWith(`${VAULT_LAYOUT.rawInboxDirectory}/`)
+    || relativePath.startsWith(`${VAULT_LAYOUT.rawCapturesDirectory}/`);
 }
 
 function readHostedCanonicalWriteActionContentRef(

@@ -1,3 +1,6 @@
+import { parseInput } from "@murphai/hosted-execution/request-input";
+import { hostedOnboardingError } from "../hosted-onboarding/errors";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   HostedBillingStatus,
   Prisma,
@@ -154,10 +157,14 @@ export type HostedAiUsageGateDecision =
 
 export type HostedAiUsageGateDecisionWithSource =
   | (Extract<HostedAiUsageGateDecision, { allowed: true }> & {
+    allowanceBeneficiaryMemberId?: string;
     allowanceSource: HostedAiUsageAllowanceSourceKind;
+    creditOnly?: boolean;
   })
   | (Extract<HostedAiUsageGateDecision, { allowed: false }> & {
+    allowanceBeneficiaryMemberId?: string;
     allowanceSource: HostedAiUsageAllowanceSourceKind;
+    creditOnly?: boolean;
   });
 
 export interface HostedAiUsageGateSnapshot {
@@ -330,6 +337,7 @@ type HostedAiUsageAllowancePricingDecision =
   };
 
 async function resolveHostedAiUsageAllowanceBillingRefForMember(input: {
+  accountGroupMemberships?: HostedAiUsageFamilyMembershipState[];
   billingRef: HostedAiUsageAllowanceBillingRef | null;
   billingStatus: HostedBillingStatus;
   memberId: string;
@@ -354,10 +362,15 @@ async function resolveHostedAiUsageAllowanceBillingRefForMember(input: {
     return { billingRef: input.billingRef, personalAccessActive: true, creditOnly: false };
   }
 
-  const familyBillingRef = await readHostedFamilySponsoredBillingRefForMember({
-    memberId: input.memberId,
-    tx: input.tx,
-  });
+  const preloadedFamilyBillingRef = resolvePreloadedHostedFamilySponsoredBillingRef(
+    input.accountGroupMemberships,
+  );
+  const familyBillingRef = preloadedFamilyBillingRef.resolved
+    ? preloadedFamilyBillingRef.billingRef
+    : await readHostedFamilySponsoredBillingRefForMember({
+        memberId: input.memberId,
+        tx: input.tx,
+      });
   if (familyBillingRef) {
     return { billingRef: familyBillingRef, personalAccessActive: true, creditOnly: false };
   }
@@ -370,41 +383,57 @@ async function resolveHostedAiUsageAllowanceBillingRefForMember(input: {
   };
 }
 
-async function readHostedFamilySponsoredBillingRefForMember(input: {
+/** True when an active Family group sponsors this member's plan. Callers own
+ * the member's own suspension check, as the allowance resolver does. */
+export async function hasHostedFamilySponsoredPlan(input: {
   memberId: string;
-  tx: Prisma.TransactionClient;
-}): Promise<HostedAiUsageAllowanceBillingRef | null> {
-  const familyAccess = await input.tx.hostedAccountGroupMembership.findFirst({
-    relationLoadStrategy: "join",
-    orderBy: { createdAt: "asc" },
-    where: {
-      memberId: input.memberId,
-      status: "active",
-      group: { billingStatus: HostedBillingStatus.active, suspendedAt: null },
-    },
-    select: {
-      planCode: true,
-      usagePlanTransitionAt: true,
-      usagePlanTransitionFromCode: true,
-      usagePlanTransitionKind: true,
-      usagePlanTransitionToCode: true,
-      group: {
-        select: {
-          billingRef: {
-            select: {
-              currentBillingPlanCode: true,
-              currentBillingPhase: true,
-              currentPeriodEnd: true,
-              currentPeriodStart: true,
-            },
+  prisma: Prisma.TransactionClient;
+}): Promise<boolean> {
+  return (await readHostedFamilySponsoredBillingRefForMember({
+    memberId: input.memberId,
+    tx: input.prisma,
+  })) !== null;
+}
+
+const hostedAiUsageFamilyMembershipSelect =
+  Prisma.validator<Prisma.HostedAccountGroupMembershipSelect>()({
+    planCode: true,
+    status: true,
+    usagePlanTransitionAt: true,
+    usagePlanTransitionFromCode: true,
+    usagePlanTransitionKind: true,
+    usagePlanTransitionToCode: true,
+    group: {
+      select: {
+        billingRef: {
+          select: {
+            currentBillingPlanCode: true,
+            currentBillingPhase: true,
+            currentPeriodEnd: true,
+            currentPeriodStart: true,
           },
         },
+        billingStatus: true,
+        suspendedAt: true,
       },
     },
   });
-  if (!familyAccess) {
-    return null;
-  }
+
+type HostedAiUsageFamilyMembershipState = Prisma.HostedAccountGroupMembershipGetPayload<{
+  select: typeof hostedAiUsageFamilyMembershipSelect;
+}>;
+
+function projectHostedFamilySponsoredBillingRef(
+  familyAccess: Pick<
+    HostedAiUsageFamilyMembershipState,
+    | "group"
+    | "planCode"
+    | "usagePlanTransitionAt"
+    | "usagePlanTransitionFromCode"
+    | "usagePlanTransitionKind"
+    | "usagePlanTransitionToCode"
+  >,
+): HostedAiUsageAllowanceBillingRef | null {
   const planCode = parseHostedFamilyPlanCode(familyAccess.planCode);
   if (!planCode) {
     return null;
@@ -437,6 +466,47 @@ async function readHostedFamilySponsoredBillingRefForMember(input: {
     usageLimitUsdMicrosOverride:
       getHostedFamilyAiUsageMonthlyAllowanceForPlan(planCode),
   };
+}
+
+function resolvePreloadedHostedFamilySponsoredBillingRef(
+  memberships: readonly HostedAiUsageFamilyMembershipState[] | undefined,
+): { billingRef: HostedAiUsageAllowanceBillingRef | null; resolved: boolean } {
+  if (!Array.isArray(memberships)) {
+    return { billingRef: null, resolved: false };
+  }
+  const firstSponsored = memberships.find(
+    (membership) =>
+      membership.status === "active"
+      && membership.group.billingStatus === HostedBillingStatus.active
+      && membership.group.suspendedAt === null,
+  );
+  if (!firstSponsored) {
+    return { billingRef: null, resolved: true };
+  }
+  if (!("billingRef" in firstSponsored.group)) {
+    return { billingRef: null, resolved: false };
+  }
+  return {
+    billingRef: projectHostedFamilySponsoredBillingRef(firstSponsored),
+    resolved: true,
+  };
+}
+
+async function readHostedFamilySponsoredBillingRefForMember(input: {
+  memberId: string;
+  tx: Prisma.TransactionClient;
+}): Promise<HostedAiUsageAllowanceBillingRef | null> {
+  const familyAccess = await input.tx.hostedAccountGroupMembership.findFirst({
+    relationLoadStrategy: "join",
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    where: {
+      memberId: input.memberId,
+      status: "active",
+      group: { billingStatus: HostedBillingStatus.active, suspendedAt: null },
+    },
+    select: hostedAiUsageFamilyMembershipSelect,
+  });
+  return familyAccess ? projectHostedFamilySponsoredBillingRef(familyAccess) : null;
 }
 
 function isHostedAiUsagePaidBillingRef(
@@ -482,7 +552,7 @@ const HOSTED_AI_USAGE_ALLOWANCE_PRICING_SOURCE =
 const HOSTED_AI_USAGE_ALLOWANCE_GPT_56_PRICING_SOURCE =
   "https://developers.openai.com/api/docs/pricing";
 const HOSTED_AI_USAGE_RECOVERY_URL =
-  "https://withmurph.ai/settings?usageRecovery=true#subscription";
+  "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 const TOKENS_PER_PRICING_UNIT = 1_000_000n;
 
 // GPT Image API pricing has separate text/image token buckets and is not part
@@ -609,6 +679,7 @@ const HOSTED_AI_USAGE_ALLOWANCE_GPT_56_SOL_MODEL_PRICE = {
   outputUsdMicrosPerMillionTokens: 20_000_000n,
 } as const;
 
+// Historical ledger pricing only, like GPT-5.6 Sol above.
 const HOSTED_AI_USAGE_ALLOWANCE_GPT_56_LUNA_MODEL_PRICE = {
   cachedInputUsdMicrosPerMillionTokens: 20_000n,
   cacheWriteUsdMicrosPerMillionTokens: 250_000n,
@@ -625,6 +696,18 @@ const HOSTED_AI_USAGE_ALLOWANCE_OPENAI_MODEL_PRICES: Record<
     cacheWriteUsdMicrosPerMillionTokens: 1_250_000n,
     inputUsdMicrosPerMillionTokens: 1_000_000n,
     outputUsdMicrosPerMillionTokens: 5_000_000n,
+  },
+  "gpt-6.2-sol": {
+    cachedInputUsdMicrosPerMillionTokens: 100_000n,
+    cacheWriteUsdMicrosPerMillionTokens: 2_500_000n,
+    inputUsdMicrosPerMillionTokens: 2_000_000n,
+    outputUsdMicrosPerMillionTokens: 10_000_000n,
+  },
+  "gpt-6.2-astra": {
+    cachedInputUsdMicrosPerMillionTokens: 400_000n,
+    cacheWriteUsdMicrosPerMillionTokens: 10_000_000n,
+    inputUsdMicrosPerMillionTokens: 8_000_000n,
+    outputUsdMicrosPerMillionTokens: 40_000_000n,
   },
   "gpt-6.1-sol": {
     cachedInputUsdMicrosPerMillionTokens: 100_000n,
@@ -713,6 +796,35 @@ const HOSTED_AI_USAGE_ALLOWANCE_MODEL_TOKEN_PRICING_BASES = {
       pricingVersion: "openai-api-pricing-2026-10-26-gpt-6.1-terra-openai-priority",
     },
   },
+  // Use the existing 50% Flex discount until OpenAI publishes 6.2 Flex rates.
+  "gpt-6.2-sol": {
+    standard: {
+      ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES.standard,
+      pricingVersion: "openai-api-pricing-2026-11-17-gpt-6.2-sol-standard",
+    },
+    "openai-flex": {
+      ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES["openai-flex"],
+      pricingVersion: "murph-estimate-2026-11-17-gpt-6.2-sol-openai-flex",
+    },
+    "openai-priority": {
+      ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES["openai-priority"],
+      pricingVersion: "openai-api-pricing-2026-11-17-gpt-6.2-sol-openai-priority",
+    },
+  },
+  "gpt-6.2-astra": {
+    standard: {
+      ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES.standard,
+      pricingVersion: "openai-api-pricing-2026-11-17-gpt-6.2-astra-standard",
+    },
+    "openai-flex": {
+      ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES["openai-flex"],
+      pricingVersion: "murph-estimate-2026-11-17-gpt-6.2-astra-openai-flex",
+    },
+    "openai-priority": {
+      ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES["openai-priority"],
+      pricingVersion: "openai-api-pricing-2026-11-17-gpt-6.2-astra-openai-priority",
+    },
+  },
   "gpt-6.1-sol": {
     standard: {
       ...HOSTED_AI_USAGE_ALLOWANCE_GPT_6_SOL_LUNA_TOKEN_PRICING_BASES.standard,
@@ -748,10 +860,10 @@ const HOSTED_AI_USAGE_ALLOWANCE_MODEL_TOKEN_PRICING_BASES = {
 // Informational rates share the exact allowance-pricing owner. Historical
 // diagnostics always use recorded ledger cost, never reprice old usage.
 export function readHostedUsageDiagnosticModelRates() {
-  return (["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"] as const).flatMap((model) =>
+  return (["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"] as const).flatMap((model) =>
     (["standard", "openai-flex", "openai-priority"] as const).map((pricingBasis) => {
-      const price = HOSTED_AI_USAGE_ALLOWANCE_OPENAI_MODEL_PRICES[model];
       const basis = HOSTED_AI_USAGE_ALLOWANCE_MODEL_TOKEN_PRICING_BASES[model][pricingBasis];
+      const price = HOSTED_AI_USAGE_ALLOWANCE_OPENAI_MODEL_PRICES[model];
       const rate = (value: bigint) => Number(value * basis.multiplierNumerator)
         / Number(basis.multiplierDenominator) / 1_000_000;
       return {
@@ -949,9 +1061,12 @@ function resolveHostedAiUsageAllowancePricingDecision(
   const inputTokenSubsetTokens = cachedInputTokens + (
     cacheWriteUsdMicrosPerMillionTokens > 0n ? cacheWriteTokens : 0n
   );
-  const billableInputTokens = inputTokens > inputTokenSubsetTokens
-    ? inputTokens - inputTokenSubsetTokens
-    : 0n;
+  if (inputTokenSubsetTokens > inputTokens) {
+    throw new ContractValidationError(
+      "Cached and cache-write input tokens exceed total input tokens.",
+    );
+  }
+  const billableInputTokens = inputTokens - inputTokenSubsetTokens;
   const standardCostUsdMicros =
     priceTokenBucketUsdMicros(
       billableInputTokens,
@@ -1018,7 +1133,7 @@ function readTwelveHourCacheWrites(record: AssistantUsageRecord, totalWrites: bi
       ? record.rawUsageJson.cacheWrite12hInputTokens : null,
   );
   if (tokens > totalWrites) {
-    throw new TypeError("Twelve-hour cache writes exceed total cache writes.");
+    throw new ContractValidationError("Twelve-hour cache writes exceed total cache writes.");
   }
   return {
     tokens,
@@ -1191,7 +1306,7 @@ export async function settleHostedAiUsageForAllowanceTx(input: {
     };
   }
 
-  const pricingDecision = resolveHostedAiUsageAllowancePricingDecision(input.record);
+  const pricingDecision = parseInput(input.record, () => resolveHostedAiUsageAllowancePricingDecision(input.record));
   if (
     period.planResetAt
     && at.getTime() < period.planResetAt.getTime()
@@ -1210,6 +1325,7 @@ export async function settleHostedAiUsageForAllowanceTx(input: {
       decision: pricingDecision,
       memberId: input.memberId,
       now,
+      operatorFunded,
       period,
       record: input.record,
       tx: input.tx,
@@ -1320,11 +1436,13 @@ async function accountHostedAiUsageOpenAiImageMalformedForAllowanceTx(input: {
   >;
   memberId: string;
   now: Date;
+  operatorFunded: boolean;
   period: Extract<HostedAiUsageAllowancePeriodResult, { kind: "period" }>;
   record: AssistantUsageRecord;
   tx: Prisma.TransactionClient;
 }): Promise<HostedAiUsageAllowanceSettlement> {
-  const blockCostUsdMicros = input.decision.counted
+  const counted = input.decision.counted && !input.operatorFunded;
+  const blockCostUsdMicros = counted
     ? resolveHostedAiUsageAllowanceRemainingUsdMicros(input.period)
     : 0n;
 
@@ -1336,12 +1454,13 @@ async function accountHostedAiUsageOpenAiImageMalformedForAllowanceTx(input: {
     data: {
       allowanceAccountedAt: input.now,
       allowanceCostUsdMicros: blockCostUsdMicros,
-      allowanceCounted: input.decision.counted,
+      allowanceCounted: counted,
       allowancePeriodEnd: input.period.periodEnd,
       allowancePeriodStart: input.period.periodStart,
       allowancePricingSnapshotJson: {
         blockCostUsdMicros: blockCostUsdMicros.toString(),
         credentialSource: input.decision.credentialSource,
+        ...(input.operatorFunded ? { fundingSource: "operator_task" } : {}),
         model: input.decision.modelResolution.model,
         modelSource: input.decision.modelResolution.source,
         pricingSource: HOSTED_AI_USAGE_ALLOWANCE_OPENAI_IMAGE_PRICING_SOURCE,
@@ -1358,7 +1477,7 @@ async function accountHostedAiUsageOpenAiImageMalformedForAllowanceTx(input: {
     },
   });
 
-  if (accounted.count !== 1 || !input.decision.counted) {
+  if (accounted.count !== 1 || !counted) {
     return buildHostedAiUsageAllowanceSettlementFromPeriod(input.period);
   }
 
@@ -1381,7 +1500,7 @@ async function markHostedAiUsageAllowanceDeniedTx(input: {
   tx: Prisma.TransactionClient;
 }): Promise<void> {
   const tokenPricingBasis =
-    validateHostedAiUsageAllowanceDeniedTokenPricingBasis(input.record);
+    parseInput(input.record, () => validateHostedAiUsageAllowanceDeniedTokenPricingBasis(input.record));
 
   await input.tx.hostedAiUsage.updateMany({
     where: {
@@ -1585,6 +1704,13 @@ async function resolveHostedAiUsageGateWithPolicy(input: {
 }
 
 export const hostedAiUsageMemberSelect = Prisma.validator<Prisma.HostedMemberSelect>()({
+  accountGroupMemberships: {
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: hostedAiUsageFamilyMembershipSelect,
+    where: {
+      status: "active",
+    },
+  },
   billingRef: {
     select: {
       currentBillingPhase: true,
@@ -1613,9 +1739,14 @@ export const hostedAiUsageMemberSelect = Prisma.validator<Prisma.HostedMemberSel
   usageCreditLedgerVersion: true,
 });
 
-export type HostedAiUsageMemberState = Prisma.HostedMemberGetPayload<{
-  select: typeof hostedAiUsageMemberSelect;
-}>;
+export type HostedAiUsageMemberState = Omit<
+  Prisma.HostedMemberGetPayload<{
+    select: typeof hostedAiUsageMemberSelect;
+  }>,
+  "accountGroupMemberships"
+> & {
+  accountGroupMemberships?: HostedAiUsageFamilyMembershipState[];
+};
 
 export async function readHostedAiUsageGate(input: Parameters<typeof readHostedAiUsageGateForMember>[0]): Promise<HostedAiUsageGateDecisionWithSource> {
   return readHostedAiUsageGateForMember(input);
@@ -1656,12 +1787,13 @@ async function readHostedAiUsageGateForMember(input: {
     const beneficiaryMemberId = await readGameChatAllowanceBeneficiary({ memberId: input.memberId, now, prisma });
     if (beneficiaryMemberId && beneficiaryMemberId !== input.memberId) {
       const decision = await readHostedAiUsageGateForMember({ memberId: beneficiaryMemberId, now, prisma }, true);
-      return { ...decision, memberId: input.memberId };
+      return { ...decision, allowanceBeneficiaryMemberId: beneficiaryMemberId, memberId: input.memberId };
     }
   }
   const usageCreditProjection = normalizeHostedAiUsageCreditProjection(memberState);
 
   const allowanceAccess = await resolveHostedAiUsageAllowanceBillingRefForMember({
+    accountGroupMemberships: memberState.accountGroupMemberships,
     billingRef: memberState.billingRef,
     billingStatus: memberState.billingStatus,
     memberId: input.memberId,
@@ -1715,10 +1847,13 @@ async function readHostedAiUsageGateForMember(input: {
     ...usageCreditProjection,
   });
 
-  return buildHostedAiUsageGateDecision({
+  const decision = buildHostedAiUsageGateDecision({
     memberId: input.memberId,
     period,
   });
+  return allowanceAccess.creditOnly
+    ? { ...decision, creditOnly: true }
+    : decision;
 }
 
 /**
@@ -1916,68 +2051,6 @@ function buildHostedAiUsageGateDecision(input: {
     usageCreditBalanceUsdMicros: period.usageCreditBalanceUsdMicros,
     usageCreditLedgerVersion: period.usageCreditLedgerVersion,
   };
-}
-
-export async function reconcileHostedAiUsageAllowancePeriodForMemberTx(input: {
-  memberId: string;
-  now: Date;
-  tx: Prisma.TransactionClient;
-}): Promise<void> {
-  await lockHostedAiUsageAllowanceBeneficiaryTx({
-    memberId: input.memberId,
-    tx: input.tx,
-  });
-  const memberState = await input.tx.hostedMember.findUnique({
-    where: {
-      id: input.memberId,
-    },
-    select: {
-      billingRef: {
-        select: {
-          currentBillingPhase: true,
-          currentBillingPlanCode: true,
-          currentCheckoutOffer: true,
-          currentPeriodEnd: true,
-          currentPeriodStart: true,
-          stripeSubscriptionLookupKey: true,
-          usagePlanTransitionAt: true,
-          usagePlanTransitionFromCode: true,
-          usagePlanTransitionKind: true,
-          usagePlanTransitionToCode: true,
-        },
-      },
-      billingStatus: true,
-      suspendedAt: true,
-      usageCreditBalanceUsdMicros: true,
-      usageCreditLedgerVersion: true,
-    },
-  });
-  if (!memberState || memberState.suspendedAt !== null) {
-    throw new Error("Hosted AI usage allowance member is not active.");
-  }
-  const usageCreditProjection = normalizeHostedAiUsageCreditProjection(memberState);
-  const allowanceAccess = await resolveHostedAiUsageAllowanceBillingRefForMember({
-    billingRef: memberState.billingRef,
-    billingStatus: memberState.billingStatus,
-    memberId: input.memberId,
-    suspendedAt: memberState.suspendedAt,
-    usageCreditBalanceUsdMicros: usageCreditProjection.usageCreditBalanceUsdMicros,
-    tx: input.tx,
-  });
-  if (!allowanceAccess.personalAccessActive && !allowanceAccess.creditOnly) {
-    throw new Error("Hosted AI usage allowance member is not active.");
-  }
-  const period = await ensureHostedAiUsageAllowancePeriodTx({
-    at: input.now,
-    billingRef: allowanceAccess.billingRef,
-    memberId: input.memberId,
-    now: input.now,
-    tx: input.tx,
-    ...usageCreditProjection,
-  });
-  if (period.kind === "denied") {
-    throw new Error("Hosted AI usage allowance period could not be reconciled.");
-  }
 }
 
 async function ensureHostedAiUsageAllowancePeriodTx(input: {
@@ -2800,7 +2873,7 @@ function resolveHostedAiUsageAllowanceTokenPricingBasis(input: {
 
   if (config.requiredProviderKind === "openai") {
     if (!isHostedAiUsageOpenAiTokenPricingProviderName(input.record.providerName)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "OpenAI token pricing adjustments require OpenAI provider evidence.",
       );
     }
@@ -2816,7 +2889,7 @@ function assertHostedAiUsageAllowanceAudioTokenPricingBasis(
   basis: AssistantUsageTokenPricingBasis,
 ): void {
   if (basis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Audio-priced hosted AI usage must use standard token pricing basis.",
     );
   }
@@ -2826,7 +2899,7 @@ function assertHostedAiUsageAllowanceOpenAiImageTokenPricingBasis(
   basis: AssistantUsageTokenPricingBasis,
 ): void {
   if (basis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "OpenAI image hosted AI usage must use standard token pricing basis.",
     );
   }
@@ -2836,7 +2909,7 @@ function assertHostedAiUsageLobPhysicalNoteTokenPricingBasis(
   basis: AssistantUsageTokenPricingBasis,
 ): void {
   if (basis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Lob physical-note hosted usage must use standard token pricing basis.",
     );
   }
@@ -2847,7 +2920,7 @@ function assertHostedAiUsageAllowanceElevenLabsTokenPricingBasis(
   feature: "TTS" | "Music",
 ): void {
   if (basis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       `ElevenLabs ${feature} hosted AI usage must use standard token pricing basis.`,
     );
   }
@@ -3091,7 +3164,7 @@ function assertHostedAiUsageRetellTokenPricingBasis(
   tokenPricingBasis: AssistantUsageTokenPricingBasis,
 ): void {
   if (tokenPricingBasis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Retell phone-call hosted usage must use standard token pricing basis.",
     );
   }
@@ -3147,7 +3220,7 @@ function assertHostedAiUsageXaiSearchTokenPricingBasis(
   tokenPricingBasis: AssistantUsageTokenPricingBasis,
 ): void {
   if (tokenPricingBasis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "xAI x_search hosted usage must use standard token pricing basis.",
     );
   }
@@ -3269,7 +3342,7 @@ function assertHostedAiUsageGeminiVideoTokenPricingBasis(
   tokenPricingBasis: AssistantUsageTokenPricingBasis,
 ): void {
   if (tokenPricingBasis !== "standard") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Gemini video-analysis hosted AI usage must use standard token pricing basis.",
     );
   }
@@ -3861,12 +3934,11 @@ function resolveHostedAiUsageAllowanceModelPrices(input: {
   if (!prices) {
     throw new TypeError("Hosted AI usage allowance pricing is missing for the provider model.");
   }
-  // Hosted Codex caps GPT-6 context at 272K (validated in the runner catalog).
   // Its turn deltas sum multiple requests; cumulative input is not context size.
   const cumulativeCodexUsage = input.record.usageExtractionSourcePath
     ?.endsWith("tokenUsage.total.delta") === true;
   // Exact individual requests above 272K pay long-context rates in every bucket.
-  if ((input.model.startsWith("gpt-6-") || input.model === "gpt-6.1-sol" || input.model === "gpt-6.1-terra") && !cumulativeCodexUsage
+  if ((input.model.startsWith("gpt-6.2-") || input.model.startsWith("gpt-6-") || input.model === "gpt-6.1-sol" || input.model === "gpt-6.1-terra") && !cumulativeCodexUsage
       && normalizeTokenCount(input.record.inputTokens) > 272_000n) {
     return {
       cachedInputUsdMicrosPerMillionTokens: prices.cachedInputUsdMicrosPerMillionTokens * 2n,
@@ -4015,7 +4087,7 @@ function normalizeHostedAiUsageAllowanceDate(value: Date | string): Date {
 
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) {
-    throw new TypeError("Hosted AI usage allowance date is invalid.");
+    throw new ContractValidationError("Hosted AI usage allowance date is invalid.");
   }
 
   return parsed;
@@ -4066,7 +4138,7 @@ export async function isVerifiedOperatorTaskUsage(input: {
     || !["diagnostic", "member_message"].includes(task.kind)
     || !["running", "completed", "failed"].includes(task.status)
     || occurredAt < task.createdAt || occurredAt > task.expiresAt) {
-    throw new TypeError("Operator-funded usage does not match an authorized task.");
+    throw hostedOnboardingError({ code: "INVALID_REQUEST", httpStatus: 400, message: "Invalid request." });
   }
   return true;
 }

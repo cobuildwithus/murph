@@ -1,4 +1,4 @@
-import { eligibleFromDay, remainingPlayers, termsForDay, isScheduledDay, liveEntry, type RuleState } from "./rules";
+import { isGameDue, eligibleFromDay, lastCheckInDay, remainingPlayers, termsForDay, isScheduledDay, liveEntry, entriesForDay, indexGameEntries, type RuleState } from "./rules";
 import { addDays, dayStartInstant, GAME_GRACE_MS } from "./time";
 import { resolveFloatingIsoTimestampInTimeZone } from "@murphai/contracts";
 
@@ -32,10 +32,6 @@ export async function visitGameMissedCheckInPages(input: {
   }
 }
 
-export function canScheduleMissedDayCheckIn(input: { boundRoomId: string | null; gameStatus: string; schedule: { days: readonly number[] } | { count: number } }): boolean {
-  return input.boundRoomId !== null && input.gameStatus === "live" && "days" in input.schedule;
-}
-
 export function firstDatesOfMissRuns(days: readonly MissedCheckInDay[]): Array<{ firstMissedDate: string; missedDates: string[] }> {
   const runs: Array<{ firstMissedDate: string; missedDates: string[] }> = [];
   let current: { firstMissedDate: string; missedDates: string[] } | null = null;
@@ -58,13 +54,15 @@ export function missedCheckInDueAt(firstMissedDate: string, timeZone: string): D
 
 /** Canonical misses exclude incomplete artifacts and any-days capacity. */
 export function gameMissedCheckInRuns(state: RuleState, now: Date) {
-  if (state.game.status !== "live") return [];
+  if (state.game.status !== "live" || state.game.seats === 2 && isGameDue(state, now)) return [];
+  const entries = indexGameEntries(state.entries);
   return remainingPlayers(state).flatMap((player) => {
     if (!player.dayOne) return [];
     const days: MissedCheckInDay[] = Array.from({ length: state.game.lengthDays }, (_, dayIndex) => {
       const date = addDays(player.dayOne!, dayIndex);
       if (dayIndex < eligibleFromDay(state, player) || !("days" in termsForDay(state.game.terms, dayIndex).schedule) || !isScheduledDay(state, dayIndex)) return { date, status: "off" };
-      const entry = liveEntry(state.entries, player.memberId, dayIndex);
+      if (entriesForDay(entries, player.memberId, dayIndex).some(entry => entry.attempt === 0)) return { date, status: "incomplete" };
+      const entry = liveEntry(entries, player.memberId, dayIndex);
       if (entry) return { date, status: entry.incomplete ? "incomplete" : "posted" };
       const closed = now.getTime() >= dayStartInstant(addDays(date, 1), player.timeZone).getTime() + GAME_GRACE_MS;
       return { date, status: closed ? "missed" : "open" };
@@ -90,4 +88,13 @@ export function gameMissedCheckInHorizons(states: readonly RuleState[], dates?: 
     }
   }
   return horizons;
+}
+
+/** Background settlement waits until the morning after the last check-in day, for the last remaining player. */
+export function morningAfterLastDay(state: RuleState): Date {
+  const lastDay = lastCheckInDay(state);
+  const mornings = remainingPlayers(state).map(player => player.dayOne
+    ? missedCheckInDueAt(addDays(player.dayOne, lastDay), player.timeZone) : null);
+  return new Date(mornings.length && mornings.every(date => date !== null)
+    ? Math.max(...mornings.map(date => date!.getTime())) : 8.64e15);
 }

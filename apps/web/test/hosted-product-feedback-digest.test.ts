@@ -1,3 +1,4 @@
+import { HOSTED_ROLEPLAY_REVIEW_SUMMARY, type HostedProductFeedbackKind } from "@murphai/hosted-execution/runtime-control";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -94,6 +95,7 @@ describe("hosted product feedback digest", () => {
         memberId: "member_group_runtime",
         summary: "Asked for treadmill workout support.",
       },
+      { kind: "moderation_review", memberId: "member_alpha", summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY },
     ]));
     const sendEmail = vi.fn(async () => ({ providerMessageId: "email_1" }));
 
@@ -104,7 +106,7 @@ describe("hosted product feedback digest", () => {
       sendEmail,
     })).resolves.toMatchObject({
       dayKey: "2026-07-30",
-      feedbackCount: 4,
+      feedbackCount: 5,
       outcome: "sent",
       windowEndAt: "2026-07-30T22:00:00.000Z",
       windowStartAt: "2026-07-29T22:00:00.000Z",
@@ -130,6 +132,9 @@ describe("hosted product feedback digest", () => {
         "",
         "Product frustrations (1)",
         "- Reminder cadence felt too frequent this week.",
+        "",
+        "Moderation review (1)",
+        `- ${HOSTED_ROLEPLAY_REVIEW_SUMMARY}`,
         "",
         "Member / group 2",
         "",
@@ -208,6 +213,7 @@ describe("hosted product feedback digest", () => {
         feature_interest: 0,
         feature_request: 2,
         frustration: 1,
+        moderation_review: 0,
       },
       rows: [
         {
@@ -228,7 +234,7 @@ describe("hosted product feedback digest", () => {
         lt: new Date("2026-07-30T22:00:00.000Z"),
       },
       kind: {
-        in: ["feature_interest", "feature_request", "frustration"],
+        in: ["feature_interest", "feature_request", "frustration", "moderation_review"],
       },
       NOT: [
         {
@@ -272,7 +278,6 @@ describe("hosted product feedback digest", () => {
     expect(Object.keys(querySelect)).toEqual(["kind", "memberId", "summary"]);
     expect(querySelect).not.toHaveProperty("id");
     expect(querySelect).not.toHaveProperty("member");
-    expect(querySelect).not.toHaveProperty("relatedChangelogItemIdsJson");
 
     const sendEmail = vi.fn(async () => ({ providerMessageId: "email_1" }));
     await runHostedProductFeedbackDigest({
@@ -473,7 +478,7 @@ describe("hosted product feedback digest", () => {
   });
 
   it("sends bounded usage reports separately and retries with independent delivery keys", async () => {
-    const reportSummary = "Usage optimization audit: Synthetic biweekly report.";
+    const reportSummary = "Usage optimization audit: Synthetic monthly report.";
     mocks.groupBy.mockImplementation(async ({ where }) => [{
       kind: "feature_request",
       _count: { _all: where.summary.startsWith ? 203 : 1 },
@@ -511,11 +516,11 @@ describe("hosted product feedback digest", () => {
     try {
       await expect(runDigest({
         env,
-        now: new Date("2026-10-24T22:00:30.000Z"),
+        now: new Date("2026-11-07T23:00:30.000Z"),
       })).rejects.toMatchObject({ code: "RESEND_SEND_FAILED" });
       await expect(runDigest({
         env,
-        now: new Date("2026-10-24T22:10:30.000Z"),
+        now: new Date("2026-11-07T23:10:30.000Z"),
       })).resolves.toMatchObject({ feedbackCount: 1, outcome: "sent" });
     } finally {
       await closeTestServer(server);
@@ -524,16 +529,16 @@ describe("hosted product feedback digest", () => {
     expect(captured[0]).toEqual(captured[2]);
     expect(captured[1]).toEqual(captured[3]);
     expect([...deliveredKeys]).toEqual([
-      "hosted-product-feedback-digest/2026-10-24",
-      "hosted-usage-report-digest/2026-10-24",
+      "hosted-product-feedback-digest/2026-11-07",
+      "hosted-usage-report-digest/2026-11-07",
     ]);
     const feedback = JSON.parse(captured[0]!.body);
     const usage = JSON.parse(captured[1]!.body);
-    expect(feedback.subject).toBe("Murph feedback — 2026-10-24");
+    expect(feedback.subject).toBe("Murph feedback — 2026-11-07");
     expect(feedback.text).toContain("Requested a calendar export.");
     expect(feedback.text).not.toContain(reportSummary);
     expect(usage).toMatchObject({
-      subject: "Biweekly usage reports — 2026-10-24",
+      subject: "Monthly usage reports — 2026-11-07",
       to: feedback.to,
     });
     expect(usage.text).toContain(reportSummary);
@@ -552,8 +557,8 @@ describe("hosted product feedback digest", () => {
       where: {
         ...feedbackQuery.where,
         createdAt: {
-          gte: new Date("2026-10-10T22:00:00.000Z"),
-          lt: new Date("2026-10-24T22:00:00.000Z"),
+          gte: new Date("2026-10-08T22:00:00.000Z"),
+          lt: new Date("2026-11-07T23:00:00.000Z"),
         },
         NOT: feedbackQuery.where.NOT.slice(0, -1),
         summary: { not: null, startsWith: "Usage optimization audit:" },
@@ -562,13 +567,14 @@ describe("hosted product feedback digest", () => {
     expect(mocks.groupBy.mock.calls[1]![0].where).toEqual(usageQuery.where);
   });
 
-  it("collects usage reports only on the fixed 14-day cadence", async () => {
+  it("collects usage reports only on the fixed 30-day cadence", async () => {
     const readUsageReports = vi.fn(async () => createFeedbackDigestBatch());
     const sendEmail = vi.fn(async () => ({ providerMessageId: "email_1" }));
     for (const now of [
       "2026-10-31T22:00:30.000Z",
       "2026-11-06T23:00:30.000Z",
       "2026-11-08T23:00:30.000Z",
+      "2026-11-21T23:00:30.000Z",
     ]) {
       await runDigest({
         env: feedbackDigestEnv,
@@ -580,7 +586,7 @@ describe("hosted product feedback digest", () => {
     }
     expect(readUsageReports).not.toHaveBeenCalled();
 
-    for (const now of ["2026-11-07T23:00:30.000Z", "2026-11-21T23:00:30.000Z"]) {
+    for (const now of ["2026-11-07T23:00:30.000Z", "2026-12-07T23:00:30.000Z"]) {
       await runDigest({
         env: feedbackDigestEnv,
         now: new Date(now),
@@ -592,11 +598,11 @@ describe("hosted product feedback digest", () => {
     expect(readUsageReports.mock.calls).toEqual([
       [{
         endAt: new Date("2026-11-07T23:00:00.000Z"),
-        startAt: new Date("2026-10-24T22:00:00.000Z"),
+        startAt: new Date("2026-10-08T22:00:00.000Z"),
         usageReportsOnly: true,
       }],
       [{
-        endAt: new Date("2026-11-21T23:00:00.000Z"),
+        endAt: new Date("2026-12-07T23:00:00.000Z"),
         startAt: new Date("2026-11-07T23:00:00.000Z"),
         usageReportsOnly: true,
       }],
@@ -609,12 +615,12 @@ describe("hosted product feedback digest", () => {
     const sendEmail = vi.fn(async () => ({ providerMessageId: "email_1" }));
     await runDigest({
       env: feedbackDigestEnv,
-      now: new Date("2026-10-24T22:00:30.000Z"),
+      now: new Date("2026-11-07T23:00:30.000Z"),
       sendEmail,
     });
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({
-      subject: "Murph feedback — 2026-10-24",
+      subject: "Murph feedback — 2026-11-07",
       text: "- No feedback logged.",
     }));
   });
@@ -744,15 +750,11 @@ type CapturedResendRequest = {
 
 function createFeedbackDigestBatch(
   rows: Array<{
-    kind: "feature_interest" | "feature_request" | "frustration";
+    kind: HostedProductFeedbackKind;
     memberId: string | null;
     summary: string;
   }> = [],
-  countOverrides: Partial<{
-    feature_interest: number;
-    feature_request: number;
-    frustration: number;
-  }> = {},
+  countOverrides: Partial<Record<HostedProductFeedbackKind, number>> = {},
 ) {
   return {
     counts: {
@@ -762,6 +764,7 @@ function createFeedbackDigestBatch(
       feature_request:
         countOverrides.feature_request
         ?? rows.filter((row) => row.kind === "feature_request").length,
+      moderation_review: countOverrides.moderation_review ?? rows.filter((row) => row.kind === "moderation_review").length,
       frustration:
         countOverrides.frustration
         ?? rows.filter((row) => row.kind === "frustration").length,

@@ -5,7 +5,7 @@ import { isContractId } from "@murphai/contracts";
 import { assessBrowserVaultReplicaFreshness, parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/browser-vault";
 import { isHostedWorkspaceSnapshotV2Ref, parseHostedExecutionSnapshotRef } from "@murphai/hosted-execution/parsers";
 import { buildHostedWorkspaceSnapshotV2FingerprintSha256 } from "@murphai/hosted-execution/workspace-snapshot-v2";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "@/src/lib/browser-vault/loader";
 import { browserVaultReplicaRefsMatch } from "@/src/lib/browser-vault/ref";
@@ -115,7 +115,7 @@ async function readCanaryCanonicalGoalOutcome(input: {
   const control = readHostedExecutionControlClientIfConfigured(10_000);
   if (!control) throw new Error("Canary control is not configured.");
   setStage("key_generation");
-  const keys = await generateHostedUserRecipientKeyPair();
+  const keys = await generateHostedUserRecipientMlKem768KeyPair();
   // This existing control operation reads R2 and wraps the replica key in memory;
   // it does not persist a session grant or schedule a replica refresh/runtime wake.
   setStage("session_request");

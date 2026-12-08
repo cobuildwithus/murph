@@ -19,7 +19,6 @@ it("resumes Worker and Durable Object checkpoints after their control object hib
       disableExperimentalWarning: true,
       enableContainers: false,
       forceLocal: true,
-      testMode: true,
       watch: false,
     },
   });

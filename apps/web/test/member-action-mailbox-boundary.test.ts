@@ -8,6 +8,7 @@ const preparedCrypto = {
 };
 
 const mocks = vi.hoisted(() => ({
+  after: vi.fn(),
   auth: vi.fn(),
   current: vi.fn(),
   authority: vi.fn(),
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   signalHostedMailboxAppendRuntime: vi.fn(),
 }));
 
+vi.mock("next/server", async importOriginal => ({ ...await importOriginal<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("../src/lib/hosted-mailbox/store", () => ({
   appendHostedMailboxEnvelopeWithPreparedCryptoTx:
     mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx,
@@ -58,7 +60,7 @@ import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 import { recordMemberActionOutcome } from "../src/lib/member-actions/outcome";
 import { submitMemberAction } from "../src/lib/member-actions/submit";
 
-const transactionClient = { marker: "transaction" };
+const transactionClient = { marker: "transaction", hostedMailboxItem: { findUnique: vi.fn() } };
 const prisma = {
   $transaction: vi.fn(async (
     run: (tx: typeof transactionClient) => Promise<unknown>,
@@ -135,6 +137,46 @@ describe("member-action mailbox crypto boundary", () => {
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     mocks.current.mockReset();
     mocks.authority.mockReset();
+  });
+
+  it("uses the first assessment receipt time for a retry after midnight", async () => {
+    const initial = "2028-07-05T23:59:35.000Z";
+    transactionClient.hostedMailboxItem.findUnique.mockResolvedValueOnce({ occurredAt: new Date(initial) });
+    await submitMemberAction({
+      memberId: "synthetic-member", prisma: prisma as never,
+      request: { schemaVersion: 1, actionId: ACTION_ID, requestedAt: "2028-07-06T00:00:04.000Z",
+        action: { kind: "assessment.respond", version: 1, response: {
+          instrument: "you-answer", instrumentVersion: 1, answer: { key: "whoopZones", value: "no" },
+        } } },
+    });
+    expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledWith(expect.objectContaining({
+      envelope: expect.objectContaining({ occurredAt: initial, request: expect.objectContaining({ requestedAt: initial }) }),
+    }));
+  });
+
+  it("returns the receipt immediately after commit via after() while the dispatched wake still awaits acknowledgement", async () => {
+    for (const action of [
+      { kind: "assessment.respond" as const, version: 1 as const, response: {
+        instrument: "you-answer" as const, instrumentVersion: 1 as const, answer: { key: "tea_cups" as const, value: "3" },
+      } },
+      { kind: "demographics.set" as const, version: 1 as const, patch: { biologicalSex: "female" as const } },
+    ]) {
+      mocks.after.mockClear();
+      mocks.signalHostedMailboxAppendRuntime.mockClear();
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      mocks.signalHostedMailboxAppendRuntime.mockImplementationOnce(() => promise);
+      const result = await submitMemberAction({
+        memberId: "synthetic-member", prisma: prisma as never,
+        request: { schemaVersion: 1, actionId: ACTION_ID, requestedAt: "2034-07-02T15:00:00Z", action },
+      });
+      expect(result.accepted).toBe(true);
+      expect(mocks.events.at(-1)).toBe("transaction-commit");
+      expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledOnce();
+      expect(mocks.after).toHaveBeenCalledOnce();
+      resolve();
+      await mocks.after.mock.calls[0][0]();
+    }
   });
 
   it("keeps durable acceptance when post-commit signaling fails", async () => {

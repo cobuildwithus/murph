@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { expect, test, vi } from 'vitest'
 
 import type { AssistantResponseMedia } from '@murphai/operator-config/assistant-cli-contracts'
+import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import type {
   HostedRuntimeProductFeedbackRecord,
 } from '@murphai/hosted-execution/runtime-control'
@@ -135,7 +136,7 @@ test('sendAssistantMessageLocal rejects a superseded provider result before tran
         response: 'runtime answer the member must not see',
         responseDeliveryContextOrdinal: 0,
         route: {
-          routeId: 'route-web-first-turn-race',
+          routeFingerprint: 'route-web-first-turn-race',
         },
         session,
         transcriptResponse: 'runtime answer the member must not see',
@@ -200,7 +201,7 @@ test('sendAssistantMessageLocal attaches runtime-derived context to the exact de
         response: 'Final workout reply.',
         responseContextReferences: contextReferences,
         responseDeliveryContextOrdinal: 0,
-        route: { routeId: 'route-workout-context' },
+        route: { routeFingerprint: 'route-workout-context' },
         session,
         transcriptResponse: 'Final workout reply.',
       },
@@ -232,7 +233,6 @@ test('sendAssistantMessageLocal hands off product feedback only after durable re
   const productFeedbackCandidate: HostedRuntimeProductFeedbackRecord = {
     idempotencyKey: 'feedback-after-reply',
     kind: 'feature_request',
-    relatedChangelogItemIds: [],
     summary: 'Speculative: support the missing Murph path.',
   }
   const acceptProductFeedbackCandidate = vi.fn(() => {
@@ -251,7 +251,7 @@ test('sendAssistantMessageLocal hands off product feedback only after durable re
         response: 'assistant response',
         responseDeliveryContextOrdinal: 0,
         route: {
-          routeId: 'route-product-feedback',
+          routeFingerprint: 'route-product-feedback',
         },
         session,
         transcriptResponse: 'assistant response',
@@ -312,7 +312,7 @@ test('sendAssistantMessageLocal delivers an exact approval URL without persistin
         response: `Approval is required.\n\n${approvalUrl}`,
         responseDeliveryContextOrdinal: 0,
         route: {
-          routeId: 'route-capability-split',
+          routeFingerprint: 'route-capability-split',
         },
         session,
         transcriptResponse: 'Approval is required.',
@@ -481,7 +481,7 @@ test('sendAssistantMessageLocal gives hosted manual phone-call turns a real acce
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'assistant response',
         route: {
-          routeId: 'route-default',
+          routeFingerprint: 'route-default',
         },
         session,
       },
@@ -602,7 +602,7 @@ test('sendAssistantMessageLocal keeps a stored pre-midnight receipt authoritativ
           response: 'Reminder saved.',
           responseDeliveryContextOrdinal: 0,
           route: {
-            routeId: 'route-relative-date-initial',
+            routeFingerprint: 'route-relative-date-initial',
           },
           session,
           transcriptResponse: 'Reminder saved.',
@@ -755,7 +755,7 @@ test('sendAssistantMessageLocal delivers media-only provider replies', async () 
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: '',
         responseMedia: [voiceMemoMedia],
-        route: { routeId: 'route-media-only' },
+        route: { routeFingerprint: 'route-media-only' },
         session,
       },
     },
@@ -809,7 +809,7 @@ test('sendAssistantMessageLocal preserves image presence for media-only image re
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: '',
         responseMedia: [imageMedia],
-        route: { routeId: 'route-image-media-only' },
+        route: { routeFingerprint: 'route-image-media-only' },
         session,
       },
     },
@@ -854,7 +854,7 @@ test('sendAssistantMessageLocal preserves image presence beside transcript text'
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'The image is ready.',
         responseMedia: [imageMedia],
-        route: { routeId: 'route-image-with-text' },
+        route: { routeFingerprint: 'route-image-with-text' },
         session,
       },
     },
@@ -906,7 +906,7 @@ test('sendAssistantMessageLocal preserves image presence for preceding replies',
         response: 'The follow-up is ready.',
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'The follow-up is ready.',
-        route: { routeId: 'route-preceding-image-with-text' },
+        route: { routeFingerprint: 'route-preceding-image-with-text' },
         session,
       },
     },
@@ -954,7 +954,7 @@ test('sendAssistantMessageLocal separates preceding tracked-card delivery from t
         response: 'Follow-up answer.',
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'Follow-up answer.',
-        route: { routeId: 'route-preceding-tracked-card' },
+        route: { routeFingerprint: 'route-preceding-tracked-card' },
         session,
       },
     },
@@ -999,7 +999,7 @@ test('sendAssistantMessageLocal persists the provider transcript for a final tra
         responseCard: TRACKED_COMPACT_TABLE_RESPONSE_CARD,
         responseDeliveryContextOrdinal: 0,
         transcriptResponse,
-        route: { routeId: 'route-final-tracked-card' },
+        route: { routeFingerprint: 'route-final-tracked-card' },
         session,
       },
     },
@@ -1039,7 +1039,7 @@ test('sendAssistantMessageLocal delivers an unresolved DST clarification after A
         responseCard: null,
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: response,
-        route: { routeId: 'route-unresolved-dst-clarification' },
+        route: { routeFingerprint: 'route-unresolved-dst-clarification' },
         session,
       },
     },
@@ -1100,7 +1100,7 @@ test('sendAssistantMessageLocal clears resume state when the provider returns no
         response: 'Answer without a resumable provider thread.',
         responseDeliveryContextOrdinal: 0,
         transcriptResponse: 'Answer without a resumable provider thread.',
-        route: { routeId: 'route-without-provider-thread' },
+        route: { routeFingerprint: 'route-without-provider-thread' },
         session,
       },
     },
@@ -1124,8 +1124,13 @@ test('sendAssistantMessageLocal clears resume state when the provider returns no
   ).toBe('clear')
 })
 
-test('sendAssistantMessageLocal clears rejected resume state after a terminal failure without a confirmed thread', async () => {
-  const terminalError = new Error('stale resume rejected before provider start')
+test.each([
+  { name: 'drops a saved thread Codex could not resume', stale: true },
+  { name: 'keeps the saved thread after any other failure without a thread id', stale: false },
+])('sendAssistantMessageLocal $name', async ({ stale }) => {
+  const terminalError = stale
+    ? new VaultCliError('ASSISTANT_CODEX_RESUME_STALE', 'no rollout found for thread id rejected-provider-thread')
+    : new Error('app-server exited before the thread opened')
   const session = createAssistantSession({
     resumeState: {
       routeFingerprint: 'route-with-rejected-resume',
@@ -1168,10 +1173,9 @@ test('sendAssistantMessageLocal clears rejected resume state after a terminal fa
     }),
   ).rejects.toBe(terminalError)
 
-  expect(mocks.clearAssistantSessionCodexResumeState).toHaveBeenCalledWith({
-    session,
-    vault: '/vaults/test',
-  })
+  expect(mocks.clearAssistantSessionCodexResumeState.mock.calls).toEqual(
+    stale ? [[{ session, vault: '/vaults/test' }]] : [],
+  )
   expect(mocks.saveAssistantSession).not.toHaveBeenCalled()
 })
 
@@ -1535,7 +1539,7 @@ test('sendAssistantMessageLocal retains valid group preceding replies and resolv
           },
         ],
         route: {
-          routeId: 'route-contexts',
+          routeFingerprint: 'route-contexts',
         },
         session,
       },
@@ -2276,7 +2280,7 @@ test('sendAssistantMessageLocal carries the provider reaction patch into the no-
         response: 'suppressed provider text',
         responseDeliveryContextOrdinal: 0,
         route: {
-          routeId: 'route-no-reply-reaction-fence',
+          routeFingerprint: 'route-no-reply-reaction-fence',
         },
         session,
         transcriptResponse: null,
@@ -2853,7 +2857,7 @@ test('sendAssistantMessageLocal keeps automation cron turns on the session Codex
 
 test('sendAssistantMessageLocal prefers the hosted execution default target when resolving the session', async () => {
   const hostedDefaultTarget = createCodexTarget({
-    model: 'gpt-6.1-sol-mini',
+    model: 'gpt-6.2-sol-mini',
   })
   const { mocks, sendAssistantMessageLocal } = await loadLocalServiceModule()
 

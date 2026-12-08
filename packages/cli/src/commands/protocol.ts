@@ -16,12 +16,18 @@ import {
 import {
   healthListResultSchema,
   healthShowResultSchema,
+} from "@murphai/vault-usecases/health-cli-descriptors";
+import {
   inputFileOptionSchema,
   loadJsonInputObject,
   normalizeInputFileOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
-import { suggestedCommandsCta } from "./command-factory-primitives.js";
+} from "@murphai/vault-usecases/json-input";
+import type { VaultServices } from "@murphai/vault-usecases";
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from "./record-read-projection.js";
+import { createDirectEntityDeleteCommandDefinition } from "./record-mutation-command-helpers.js";
 
 const protocolSlugSchema = z
   .string()
@@ -222,17 +228,19 @@ export function registerProtocolCommands(
     args: z.object({}),
     description: "List private regimen records.",
     options: withBaseOptions({
+      kind: regimenKindSchema.optional().describe("Optional regimen kind, such as medication or habit."),
       status: regimenStatusSchema.optional().describe("Optional regimen status to filter by."),
       limit: z.number().int().positive().max(200).default(10),
     }),
     output: healthListResultSchema,
-    run({ options }) {
-      return services.query.listRegimens({
+    async run({ options }) {
+      return projectRecordListResult(await services.query.listRegimens({
         vault: options.vault,
         requestId: requestIdFromOptions(options),
+        kind: options.kind,
         status: options.status,
         limit: options.limit,
-      });
+      }));
     },
   });
 
@@ -243,12 +251,12 @@ export function registerProtocolCommands(
     description: "Show one private regimen record.",
     options: withBaseOptions(),
     output: healthShowResultSchema,
-    run({ args, options }) {
-      return services.query.showRegimen({
+    async run({ args, options }) {
+      return projectRecordShowResult(await services.query.showRegimen({
         vault: options.vault,
         requestId: requestIdFromOptions(options),
         id: args.id,
-      });
+      }));
     },
   });
 
@@ -276,27 +284,7 @@ export function registerProtocolCommands(
         input: normalizeInputFileOption(context.options.input),
       });
 
-      return context.ok(result, {
-        cta: suggestedCommandsCta([
-          {
-            command: "regimen show",
-            args: {
-              id: result.regimenId,
-            },
-            description: "Show the imported regimen record.",
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: "regimen list",
-            description: "List regimens.",
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      });
+      return result;
     },
   });
 
@@ -465,27 +453,7 @@ export function registerProtocolCommands(
         vault: context.options.vault,
       });
 
-      return context.ok(saved, {
-        cta: suggestedCommandsCta([
-          {
-            command: "regimen show",
-            args: {
-              id: saved.regimenId,
-            },
-            description: "Show the saved regimen record.",
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: "regimen list",
-            description: "List regimens.",
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      });
+      return saved;
     },
   });
 
@@ -528,30 +496,24 @@ export function registerProtocolCommands(
         requestId: requestIdFromOptions(context.options),
       });
 
-      return context.ok(result, {
-        cta: suggestedCommandsCta([
-          {
-            command: "regimen show",
-            args: {
-              id: context.args.regimenId,
-            },
-            description: "Show the stopped regimen record.",
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: "regimen list",
-            description: "List stopped regimens.",
-            options: {
-              status: "stopped",
-              vault: true,
-            },
-          },
-        ]),
-      });
+      return result;
     },
   });
+
+  regimen.command("delete", createDirectEntityDeleteCommandDefinition({
+    arg: {
+      name: "regimenId",
+      schema: z.string().min(1).describe("Canonical regimen id to delete."),
+    },
+    description: "Delete one regimen record saved by mistake.",
+    run(input) {
+      return services.core.deleteRegimen({
+        regimenId: input.lookup,
+        vault: input.vault,
+        requestId: input.requestId,
+      });
+    },
+  }));
 
   cli.command(regimen);
 

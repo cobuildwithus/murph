@@ -60,6 +60,8 @@ async function runWranglerUpload() {
         result = { deployments: [{ id: "synthetic-deployment", versions: [{ version_id: versionId, percentage: 100 }] }] };
       } else if (method === "GET" && route.endsWith("/workers/scripts")) {
         result = [{ id: "synthetic-worker", migration_tag: "v10" }];
+      } else if (method === "GET" && route.endsWith("/workers/scripts/synthetic-worker/secrets")) {
+        result = [];
       } else if (method === "GET" && route.endsWith("/settings")) {
         result = { migration_tag: "v10", bindings: [] };
       } else if (method === "GET" && route.endsWith(`/versions/${versionId}`)) {
@@ -88,7 +90,7 @@ async function runWranglerUpload() {
       "export class RunnerContainer {}\nexport class SmallRunnerContainer {}\nexport default { fetch() { return new Response('synthetic'); } };\n");
     const packagePath = require.resolve("wrangler/package.json");
     const { bin } = JSON.parse(await readFile(packagePath, "utf8"));
-    const command = execute(process.execPath, [path.resolve(path.dirname(packagePath), bin.wrangler),
+    await execute(process.execPath, [path.resolve(path.dirname(packagePath), bin.wrangler),
       "versions", "upload", "--config", configPath], {
       cwd: directory, timeout: 30_000,
       env: { PATH: process.env.PATH, CI: "true", XDG_CONFIG_HOME: path.join(directory, "config"),
@@ -96,8 +98,7 @@ async function runWranglerUpload() {
         CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${address.port}/client/v4`,
         WRANGLER_SEND_METRICS: "false", WRANGLER_WRITE_LOGS: "false" },
     });
-    const succeeded = await command.then(() => true, () => false);
-    return { succeeded, requests, metadata };
+    return { requests, metadata };
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -108,7 +109,6 @@ async function runWranglerUpload() {
 describe("installed Wrangler after namespace retirement", () => {
   it("uploads an ordinary version after deletion without another migration or container reconciliation", async () => {
     const result = await runWranglerUpload();
-    expect(result.succeeded).toBe(true);
     expect(result.metadata).toMatchObject({
       containers: classes.map(class_name => ({ class_name })),
       bindings: expect.arrayContaining([

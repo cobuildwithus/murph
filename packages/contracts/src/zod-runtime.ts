@@ -44,7 +44,10 @@ export {
 export type {
   RefinementCtx,
   ZodArray,
+  ZodDiscriminatedUnion,
+  ZodEnum,
   ZodIssue,
+  ZodLiteral,
   ZodNumber,
   ZodOptional,
   ZodRawShape,
@@ -55,6 +58,7 @@ export type {
   input,
   output,
 } from "zod/v4";
+export type { $strict, $strip } from "zod/v4/core";
 
 export type ZodJsonSchema = Record<string, unknown>;
 

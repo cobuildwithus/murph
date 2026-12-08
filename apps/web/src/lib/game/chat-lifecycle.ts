@@ -1,11 +1,14 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { pairRecapShowCapability } from "./access";
 import "server-only";
 import { recordGameRecapWitnessTx } from "./recap-witness";
 import { groupGameRecapPlayers } from "./recap-cohort";
 
 import { isPairRoster, isGameMemberSet } from "./roster";
 import type { Game, HostedLinqDelivery, Prisma, PrismaClient } from "@prisma/client";
+import { dayStartInstant } from "./time";
 import { buildHostedExecutionAssistantNotificationRequestedWake } from "@murphai/hosted-execution";
-import { parseGameRecapEventId, buildGameTalkInstructions, buildGameKickoffInstructions, buildGameRematchInstructions, buildGameChangeCancelledInstructions, buildGameChangeExpiredInstructions, buildGameChangeResolvedInstructions, buildGameInviteCancelledInstructions, buildGameMissedDayInstructions, buildGameRecapInstructions } from "@murphai/hosted-execution/runtime-control";
+import { parseGameRecapEventId, buildGameBothWinOfferInstructions, buildGameTalkInstructions, buildGameKickoffInstructions, buildGameRematchInstructions, buildGameChangeCancelledInstructions, buildGameChangeExpiredInstructions, buildGameChangeResolvedInstructions, buildGameInviteCancelledInstructions, buildGameCalledOffInstructions, buildGameMissedDayInstructions, buildGameEveningCheckInInstructions, buildGameRecapInstructions } from "@murphai/hosted-execution/runtime-control";
 import { gameResolutionNoticeKind, parseGameResolutionNotice, readGameChangeResolution } from "./change-resolution";
 import { openGameTexts } from "./crypto";
 import { readCurrentGameTalk, readGameTalkReceiptIdentity, prepareGameTalkAudience, type GameNoticeAudience } from "./talk";
@@ -16,16 +19,17 @@ import { isHostedMailboxItemConsumed, appendPreparedHostedMailboxEnvelopeTx, pre
 import { assertHostedAssistantNotificationRouteAuthority, bindHostedAssistantNotificationDestination, resolveHostedAssistantNotificationDestination } from "../hosted-routing/assistant-notification-destination";
 import { signalHostedMailboxAppendRuntime } from "../hosted-orchestration/signal-runtime";
 import { readHostedMemberIdentity } from "../hosted-onboarding/hosted-member-identity-store";
-import { GameChatAudienceError, readGroupGameChatAuthority, readGroupGameNoticeAuthority, bindPairGameChat, findExistingGameChat, requireExactChat } from "./chat-membership";
+import { GameChatAudienceError, readGameChatAuthority, readGroupGameNoticeAuthority, bindPairGameChat, findExistingGameChat } from "./chat-membership";
 import { prepareGameChatBootstrap, reconcileFrozenGameChatBootstrapReceipt } from "./chat-bootstrap";
 import { gameChatLifecycleEventId, gameMissedDayEventId, markGameChatGenerationQueuedTx, type GameChatLifecycleKind } from "./chat-lifecycle-receipt";
-import { isGameOn } from "./access";
+import { isGameEnabled } from "./access";
 import { parsePendingGameChange } from "./changes";
 import { deliverGameChangeProposal, readGameProposalDeliveryPlayers } from "./chat-delivery";
 import { createHostedLinqDeliveryIdempotencyLookupKey } from "../hosted-onboarding/linq-observability-identifiers";
 import { currentTerms, parseStoredTerms, gameChallengeKey, isGameInviteExpired } from "./rules";
-import type { HostedGameGroupMissedCheckInPolicy } from "@murphai/hosted-execution/runtime-control";
+import type { HostedGameEveningCheckInPolicy, HostedGameGroupMissedCheckInPolicy } from "@murphai/hosted-execution/runtime-control";
 import { isGroupMissedDayBatchCurrentTx, prepareGroupMissedDay, readGroupMissedDayDeliveryAuthority } from "./group-missed-day";
+import { gameEveningEventId, isEveningBatchCurrentTx, prepareGameEveningCheckIn, readGameEveningDeliveryAuthority } from "./evening-check-in";
 import { isMissedCheckInExpired } from "./missed-check-in";
 import { isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { deriveHostedOnboardingTimingErrorName, logHostedOnboardingDiagnostic, logHostedOnboardingWarning } from "../hosted-onboarding/logging";
@@ -54,7 +58,8 @@ const LIFECYCLE_FROZEN_BATCH = 1;
  * process (for example one written by a newer build before a rollback) must
  * never become the oldest due row that every sweep picks and skips.
  */
-const LIFECYCLE_TEMPLATES = ["game_started", "game_rematch", "game_proposal", "game_talk", "game_change_cancelled", "game_change_expired", "game_change_resolved", "game_cancelled", "game_recap", "game_missed", "game_group_missed", "game_challenge"];
+const LIFECYCLE_TEMPLATES = ["game_both_win", "game_started", "game_rematch", "game_proposal", "game_talk", "game_change_cancelled", "game_change_expired", "game_change_resolved", "game_cancelled", "game_recap", "game_missed", "game_group_missed", "game_evening", "game_private_evening", "game_private_kickoff", "game_challenge"];
+const PRIVATE_GAME_TEMPLATES = new Set<string | null>(["game_private_evening", "game_private_kickoff"]);
 
 /** The existing minute sweep recovers accepted intent even if the app never returns. */
 export async function drainGameChatLifecycle(input: { prisma?: PrismaClient; now?: Date; signal?: AbortSignal } = {}): Promise<{ attempted: number; queued: number; deferred: number }> {
@@ -66,7 +71,18 @@ export async function drainGameChatLifecycle(input: { prisma?: PrismaClient; now
   // A claim can start well after `now`, so its lease runs from the claim, on the same clock as the due check.
   const leaseUntil = () => new Date(now.getTime() + Date.now() - startedAtMs + LIFECYCLE_LEASE_MS);
   const { reserveDueGameMissedDayCheckIns } = await import("./service");
-  await reserveDueGameMissedDayCheckIns(now);
+  const [missed] = await Promise.allSettled([
+    reserveDueGameMissedDayCheckIns(now),
+    import("./evening-check-in").then(({ reserveDueGameEveningCheckIns }) => reserveDueGameEveningCheckIns(now,
+      { signal: input.signal, deadlineMs: startedAtMs + LIFECYCLE_CLAIM_BUDGET_MS })).catch((error: unknown) => logLifecycleItemFailure("game_evening", error)),
+    import("./private-notification").then(({ reserveDuePrivateEveningCheckIns }) => reserveDuePrivateEveningCheckIns(now,
+      { signal: input.signal, deadlineMs: startedAtMs + LIFECYCLE_CLAIM_BUDGET_MS })).catch((error: unknown) => logLifecycleItemFailure("game_private_evening", error)),
+    import("./private-kickoff").then(({ reconcilePrivateGameActivations }) => reconcilePrivateGameActivations(now,
+      { signal: input.signal, deadlineMs: startedAtMs + LIFECYCLE_CLAIM_BUDGET_MS })).catch((error: unknown) => logLifecycleItemFailure("game_private_kickoff", error)),
+    import("./reminder-notification").then(({ sendDueGameReminders }) => sendDueGameReminders(now,
+      { signal: input.signal, deadlineMs: startedAtMs + LIFECYCLE_CLAIM_BUDGET_MS })).catch(() => {}),
+  ]);
+  if (missed.status === "rejected") throw missed.reason;
   const pending = await readOldestReceiptPerChat(prisma, now);
   let queued = 0;
   let attempted = 0;
@@ -120,7 +136,7 @@ export async function drainGameChatLifecycle(input: { prisma?: PrismaClient; now
   return { attempted, queued, deferred: attempted - queued };
 }
 
-type GameChatIntent = Pick<HostedLinqDelivery, "id" | "sourceRef" | "template" | "status" | "idempotencyKey" | "createdAt" | "payloadOwnerMemberId">;
+type GameChatIntent = Pick<HostedLinqDelivery, "id" | "sourceRef" | "template" | "status" | "idempotencyKey" | "createdAt" | "attemptedAt" | "payloadOwnerMemberId">;
 
 /** One line per failed item. The class or fixed code says what broke; messages can carry identifiers, so they stay out. */
 function logLifecycleItemFailure(template: string | null, error: unknown): void {
@@ -132,7 +148,8 @@ function logLifecycleItemFailure(template: string | null, error: unknown): void 
  * Workers run in parallel, so a later notice must not overtake an earlier one in the same chat: the oldest due receipt of
  * each chat, then the limit, so a chat with a long backlog takes one slot and hides no other chat. Its own queue still
  * moves one receipt a pass. `payloadOwnerMemberId` is unset on most receipts until they publish, so the chat comes from the
- * game binding, or the room in a group check-in's reference. Receipts with no known chat are NULL here and collapse into
+ * game binding. Group missed-day and evening receipts carry the room owner; older group receipts can fall back to their
+ * room reference. Receipts with no known chat are NULL here and collapse into
  * one shared slot. The query reads every due row, so its cost grows with the backlog, with no provider or crypto work in
  * it. Only the outer limit may cut rows: a limit before the dedupe would let one chat's backlog hide every other chat.
  */
@@ -141,7 +158,9 @@ export async function readOldestReceiptPerChat(prisma: PrismaClient, now: Date):
     WITH oldest AS (
       SELECT DISTINCT ON (chat) id, attempted_at FROM (
         SELECT due.id, due.attempted_at,
-          CASE WHEN due.template = 'game_group_missed' THEN split_part(due.source_ref, ':', 1) ELSE game.chat_container_member_id END AS chat
+          CASE WHEN due.template IN ('game_group_missed', 'game_evening') THEN COALESCE(due.payload_owner_member_id, split_part(due.source_ref, ':', 1))
+            WHEN due.template IN ('game_private_evening', 'game_private_kickoff') THEN due.payload_owner_member_id
+            ELSE game.chat_container_member_id END AS chat
         FROM hosted_linq_delivery due LEFT JOIN game ON game.id = split_part(due.source_ref, ':', 1)
         WHERE due.source = 'game_lifecycle' AND due.template = ANY(${LIFECYCLE_TEMPLATES}::text[]) AND due.source_ref IS NOT NULL
           AND ((due.status = 'awaiting_generation' AND (due.retry_after_at IS NULL OR due.retry_after_at <= ${now}::timestamp))
@@ -154,6 +173,8 @@ export async function readOldestReceiptPerChat(prisma: PrismaClient, now: Date):
 }
 
 async function processGameChatIntent(receipt: GameChatIntent, now: Date, prisma: PrismaClient): Promise<boolean> {
+  if (PRIVATE_GAME_TEMPLATES.has(receipt.template)) return processPrivateGameIntent(receipt, now);
+  if (receipt.template === "game_evening") return processEveningCheckInIntent(receipt, now);
   if (receipt.template === "game_group_missed") return processGroupMissedDayIntent(receipt, now);
   if (receipt.template === "game_talk") return processGameTalkIntent(receipt, now, prisma);
   if (receipt.template === "game_challenge") return processGameChallengeIntent(receipt, now, prisma);
@@ -172,10 +193,78 @@ async function processGameChatIntent(receipt: GameChatIntent, now: Date, prisma:
   const gameId = receipt.sourceRef;
   if (!gameId) return false;
   if (receipt.template === "game_proposal") return processGameProposalIntent(receipt, gameId, now, prisma);
-  const kind = receipt.template === "game_cancelled" ? "cancelled" : receipt.template === "game_rematch" ? "rematch" : "started";
+  const kinds: Record<string, GameChatLifecycleKind> = { game_both_win: "both_win", game_cancelled: "cancelled", game_rematch: "rematch" };
+  const kind = kinds[receipt.template ?? ""] ?? "started";
   return receipt.status === "generation_queued"
     ? recoverGameNotificationWake(receipt.id, gameId, gameChatLifecycleEventId(gameId, kind), now, kind)
     : deliverGameChatLifecycle(gameId, kind, undefined, now);
+}
+
+function processPrivateGameIntent(receipt: GameChatIntent, now: Date): Promise<boolean> {
+  return receipt.template === "game_private_evening" ? processPrivateEveningIntent(receipt, now) : processPrivateKickoffIntent(receipt, now);
+}
+
+async function processPrivateKickoffIntent(receipt: GameChatIntent, now: Date): Promise<boolean> {
+  const parts = /^([^:]+):([^:]+)$/u.exec(receipt.sourceRef ?? "");
+  if (!parts || receipt.payloadOwnerMemberId !== parts[2]) return false;
+  const [, gameId, memberId] = parts;
+  const { privateKickoffEventId, publishPrivateKickoff, readPrivateKickoffDeliveryAuthority, isPrivateKickoffCurrentTx } = await import("./private-kickoff");
+  const eventId = privateKickoffEventId(gameId, memberId);
+  if (receipt.idempotencyKey !== createHostedLinqDeliveryIdempotencyLookupKey(eventId)) return false;
+  if (receipt.status === "generation_queued") {
+    const policy = await readPrivateKickoffDeliveryAuthority(eventId, memberId);
+    if (!policy || !await getPrisma().$transaction(tx => isPrivateKickoffCurrentTx(policy, tx, now))) return false;
+    return recoverGameNotificationPointer(receipt.id, memberId, eventId);
+  }
+  const published = await publishPrivateKickoff(gameId, memberId, now);
+  const startedAt = await getPrisma().game.findUnique({ where: { id: gameId }, select: { startedAt: true } });
+  if (!published && (!startedAt?.startedAt || now.getTime() >= startedAt.startedAt.getTime() + 24 * 60 * 60_000)) {
+    await getPrisma().hostedLinqDelivery.updateMany({ where: { id: receipt.id, status: "awaiting_generation" },
+      data: { status: "skipped", skippedAt: now, skipReason: "game_private_kickoff_expired", retryAfterAt: null } });
+  }
+  return published;
+}
+
+async function processPrivateEveningIntent(receipt: GameChatIntent, now: Date): Promise<boolean> {
+  const parts = /^([^:]+):(\d{4}-\d{2}-\d{2}):(\d{1,4})$/u.exec(receipt.sourceRef ?? "");
+  if (!parts) return false;
+  const [, memberId, date] = parts, minutes = Number(parts[3]);
+  const { privateEveningEventId, publishPrivateEveningCheckIn, readPrivateEveningDeliveryAuthority, isPrivateEveningCurrentTx } = await import("./private-notification");
+  const eventId = privateEveningEventId(memberId, date, minutes);
+  if (receipt.idempotencyKey !== createHostedLinqDeliveryIdempotencyLookupKey(eventId)) return false;
+  // Like the room's evening: once its half hour is over, unsent work ends and sent work stops being polled.
+  if (now.getTime() >= receipt.createdAt.getTime() + 30 * 60_000) {
+    const published = receipt.status === "generation_queued";
+    if (!published && await readHostedMailboxItemByDedupeKey({ dedupeKey: eventId, userId: memberId })) return false;
+    await getPrisma().hostedLinqDelivery.updateMany({ where: { id: receipt.id, status: receipt.status },
+      data: published ? { retryAfterAt: null } : { status: "skipped", skippedAt: now, skipReason: "game_private_evening_expired", retryAfterAt: null } });
+    return false;
+  }
+  if (receipt.status === "generation_queued") {
+    const authority = await readPrivateEveningDeliveryAuthority(eventId, memberId, now);
+    if (!authority || !await getPrisma().$transaction(tx => isPrivateEveningCurrentTx(authority.policy, tx, now, authority.evidence))) return false;
+    return recoverGameNotificationPointer(receipt.id, memberId, eventId);
+  }
+  return publishPrivateEveningCheckIn(memberId, date, minutes, now);
+}
+
+async function processEveningCheckInIntent(receipt: GameChatIntent, now: Date): Promise<boolean> {
+  const parts = /^([^:]+):(\d{4}-\d{2}-\d{2})$/u.exec(receipt.sourceRef ?? "");
+  if (!parts) return false;
+  const [, roomId, date] = parts;
+  const eventId = gameEveningEventId(roomId, date);
+  if (receipt.idempotencyKey !== createHostedLinqDeliveryIdempotencyLookupKey(eventId)) return false;
+  const expiresAt = new Date(receipt.createdAt.getTime() + 30 * 60_000);
+  if (now >= expiresAt) {
+    const published = receipt.status === "generation_queued";
+    if (!published && await readHostedMailboxItemByDedupeKey({ dedupeKey: eventId, userId: roomId })) return false;
+    await getPrisma().hostedLinqDelivery.updateMany({ where: { id: receipt.id, status: receipt.status },
+      data: published ? { retryAfterAt: null } : { status: "skipped", skippedAt: now, skipReason: "game_evening_expired", retryAfterAt: null } });
+    return false;
+  }
+  return receipt.status === "generation_queued"
+    ? recoverGameNotificationWake(receipt.id, roomId, eventId, now, "missed")
+    : deliverGameEveningLifecycle(roomId, date, now);
 }
 
 async function processPairMissedDayIntent(receipt: GameChatIntent, now: Date): Promise<boolean> {
@@ -234,7 +323,7 @@ async function processGameChallengeIntent(receipt: GameChatIntent, now: Date, pr
       data: { status: "skipped", skippedAt: now, skipReason: "game_lifecycle_superseded", retryAfterAt: null } });
     return false;
   }
-  if (!isGameOn(current.row)) return false;
+  if (!isGameEnabled()) return false;
   if (receipt.status === "generation_queued") return recoverGameNotificationWake(receipt.id, current.row.id, eventId!, now, "challenge");
   const instructions = await readGameChallengeInstructions(current);
   if (!instructions) return false;
@@ -277,12 +366,7 @@ async function isGroupRematchRevisionCurrent(game: Pick<Game, "maxPlayers" | "te
 /** Publishing and the first signal can fail separately; retry the pointer only. */
 async function recoverGameNotificationWake(receiptId: string, gameId: string, eventId: string, now: Date, kind: GameChatLifecycleKind | "proposal"): Promise<boolean> {
   const prisma = getPrisma();
-  if (/^game-missed:[^:]+:group:/u.test(eventId)) {
-    const authority = await readGroupMissedDayDeliveryAuthority(eventId, gameId);
-    const current = authority && await prisma.$transaction(tx => isGroupMissedDayBatchCurrentTx(authority.policy, authority.audience, tx, now));
-    if (!current) return supersedeMissedDay(eventId, now);
-    return recoverGameNotificationPointer(receiptId, gameId, eventId);
-  }
+  if (isRoomCheckInEvent(eventId)) return recoverRoomCheckInWake(receiptId, gameId, eventId, now);
   const notice = parseGameResolutionNotice(eventId);
   const resolution = notice ? await readGameChangeResolution(prisma, notice.gameId, notice.proposalId) : null;
   const game = notice ? resolution?.game : await prisma.game.findUnique({ where: { id: gameId }, include: { invitees: true, players: { take: 11 } } });
@@ -292,14 +376,38 @@ async function recoverGameNotificationWake(receiptId: string, gameId: string, ev
     await prisma.hostedLinqDelivery.updateMany({ where: { id: receiptId, status: "generation_queued" }, data: { status: "skipped", skippedAt: now, skipReason: "game_lifecycle_superseded", retryAfterAt: null } });
     return false;
   }
+  if (kind === "both_win") {
+    const { isBothWinOfferCurrent } = await import("./service");
+    if (!await isBothWinOfferCurrent(prisma, gameId, now)) return skipGameNotice(null, prisma, now, receiptId);
+  }
   if (!game.chatContainerMemberId) return false;
-  if (game.maxPlayers === 10 && !await revalidateGroupNotificationWake(game, eventId, now)) return false;
   const room = game.chatContainerMemberId;
-  return recoverGameNotificationPointer(receiptId, room, eventId, game.maxPlayers === 10 ? undefined
-    : async () => requireExactChat(room, await readPairGamePhones(lifecyclePlayerMemberIds(game, kind), prisma)));
+  return recoverGameNotificationPointer(receiptId, room, eventId, async () => {
+    // Bootstrap recovery precedes its provider route; the bootstrap owner proves it.
+    const needsProof = game.maxPlayers === 10 || await prisma.hostedThreadRoute.findFirst({ where: { containerMemberId: room }, select: { containerMemberId: true } });
+    return !needsProof || revalidateGameNotificationWake(game, eventId, now);
+  });
 }
 
-async function recoverGameNotificationPointer(receiptId: string, roomId: string, eventId: string, verifyRoster?: () => Promise<unknown>): Promise<boolean> {
+function isRoomCheckInEvent(eventId: string): boolean {
+  return eventId.startsWith("game-evening:") || /^game-missed:[^:]+:group:/u.test(eventId);
+}
+
+async function recoverRoomCheckInWake(receiptId: string, roomId: string, eventId: string, now: Date): Promise<boolean> {
+  const prisma = getPrisma();
+  if (eventId.startsWith("game-evening:")) {
+    const authority = await readGameEveningDeliveryAuthority(eventId, roomId);
+    const current = authority && await prisma.$transaction(tx => isEveningBatchCurrentTx(authority.policy, authority.memberIds, authority.audience, tx, now));
+    if (!current) return supersedeMissedDay(eventId, now);
+    return recoverGameNotificationPointer(receiptId, roomId, eventId);
+  }
+  const authority = await readGroupMissedDayDeliveryAuthority(eventId, roomId);
+  const current = authority && await prisma.$transaction(tx => isGroupMissedDayBatchCurrentTx(authority.policy, authority.audience, tx, now));
+  if (!current) return supersedeMissedDay(eventId, now);
+  return recoverGameNotificationPointer(receiptId, roomId, eventId);
+}
+
+async function recoverGameNotificationPointer(receiptId: string, roomId: string, eventId: string, beforeSignal?: () => Promise<boolean>): Promise<boolean> {
   const prisma = getPrisma();
   const mailbox = await readHostedMailboxItemByDedupeKey({ dedupeKey: eventId, userId: roomId, prisma });
   if (!mailbox) return false;
@@ -308,23 +416,22 @@ async function recoverGameNotificationPointer(receiptId: string, roomId: string,
     // provider truth intact and stop this pre-generation wake sweep.
     await prisma.hostedLinqDelivery.updateMany({ where: { id: receiptId, status: "generation_queued" }, data: { retryAfterAt: null } });
   } else {
-    // A bootstrap wake precedes its route, so its fresh container has no provider roster to read yet.
-    if (verifyRoster && await prisma.hostedThreadRoute.findFirst({ where: { containerMemberId: roomId }, select: { containerMemberId: true } })) await verifyRoster();
+    if (beforeSignal && !await beforeSignal()) return false;
     await signalHostedMailboxAppendRuntime({ expectedUserId: roomId, mailboxItemId: mailbox.id });
   }
   return true;
 }
 
-async function revalidateGroupNotificationWake(game: GameChatLifecycleRecord, eventId: string, now: Date): Promise<boolean> {
+async function revalidateGameNotificationWake(game: GameChatLifecycleRecord, eventId: string, now: Date): Promise<boolean> {
   if (!eventId.startsWith("game-talk:") && !eventId.startsWith("game-challenge:")) {
-    return Boolean(await readGroupGameChatAuthority(game, game.chatContainerMemberId!));
+    return Boolean(await readGameChatAuthority(game, game.chatContainerMemberId!));
   }
   const prisma = getPrisma();
   try {
     const authority = await readGameProposalDeliveryPlayers(eventId, game.chatContainerMemberId!);
     await prisma.$transaction(tx => assertGameProposalDeliveryCurrentTx({ tx, deliveryIdempotencyKey: eventId,
       containerMemberId: game.chatContainerMemberId!, now,
-      ...(Array.isArray(authority) ? { playerMemberIds: authority } : { audience: authority as GameNoticeAudience | undefined }) }));
+      audience: authority && !("policy" in authority) ? authority : undefined }));
   } catch (error) {
     if (!isStaleNotice(error)) throw error;
     return skipGameNotice(createHostedLinqDeliveryIdempotencyLookupKey(eventId)!, prisma, now);
@@ -335,7 +442,7 @@ async function revalidateGroupNotificationWake(game: GameChatLifecycleRecord, ev
 function lifecycleStatuses(kind: GameChatLifecycleKind | "proposal", maxPlayers = 2): string[] {
   if (maxPlayers === 10 && ["change_cancelled", "change_expired", "change_resolved"].includes(kind)) return ["live", "settled", "void"];
   if (kind === "talk") return ["negotiating", "invited", "live"];
-  if (kind === "challenge") return ["live"];
+  if (kind === "challenge" || kind === "both_win") return ["live"];
   return kind === "rematch" ? ["invited"] : kind === "recap" ? ["settled"] : kind === "missed" ? ["live"] : kind === "change_expired" ? ["live", "negotiating", "settled", "void"] : kind === "cancelled" ? ["void"] : kind === "started" ? ["live"] : ["live", "negotiating"];
 }
 
@@ -373,13 +480,13 @@ export async function deliverGameChatLifecycle(gameId: string, kind: GameChatLif
   const eventId = gameChatLifecycleEventId(gameId, kind, proposalId, regenerationId);
   const game = await prisma.game.findUnique({ where: { id: gameId }, include: { invitees: true, players: { select: { memberId: true, leftAt: true, seat: true }, take: 11 } } });
   const statuses = lifecycleStatuses(kind, game?.maxPlayers);
-  const boundOnly = game?.maxPlayers === 10 || ["rematch", "cancelled", "change_expired", "recap"].includes(kind);
+  const boundOnly = game?.maxPlayers === 10 || ["rematch", "cancelled", "change_expired", "recap", "both_win"].includes(kind);
   const players = lifecyclePlayerMemberIds(game, kind);
   if (!isCurrentGameChatLifecycle(game, kind, statuses, players, now)) {
     await prisma.hostedLinqDelivery.updateMany({ where: { source: "game_lifecycle", idempotencyKey: createHostedLinqDeliveryIdempotencyLookupKey(eventId), template: `game_${kind}`, status: "awaiting_generation" }, data: { status: "skipped", skippedAt: now, skipReason: "game_lifecycle_superseded", retryAfterAt: null } });
     return false;
   }
-  if (!isGameOn(game)) return false;
+  if (!isGameEnabled()) return false;
   const notice = parseGameResolutionNotice(eventId);
   if (notice) {
     const resolution = await readGameChangeResolution(prisma, gameId, notice.proposalId);
@@ -387,8 +494,8 @@ export async function deliverGameChatLifecycle(gameId: string, kind: GameChatLif
   }
   // Cancellation needs no private words or shared projection (void games are
   // absent there), and must never discover or create a new chat.
-  if (boundOnly && !game.chatContainerMemberId) return false;
-  const instructions = await lifecycleInstructions(game, kind, players, proposalId);
+  if (boundOnly && !game.chatContainerMemberId) return kind === "both_win" ? skipGameNotice(createHostedLinqDeliveryIdempotencyLookupKey(eventId), prisma, now) : false;
+  const instructions = await lifecycleInstructions(game, kind, players, proposalId, now);
   if (!instructions) return false;
   const prepared = typeof instructions === "string" ? { instructions } : instructions;
   return deliverCurrentGameChatLifecycle({ boundOnly, eventId, game, gameId, ...prepared, kind, players, prisma, statuses });
@@ -406,7 +513,7 @@ async function deliverGameTalk(gameId: string, proposalId: string | undefined, n
     return false;
   }
   const { game, actor, noteEncrypted } = current;
-  if (!isGameOn(game)) return false;
+  if (!isGameEnabled()) return false;
   if (receipt?.status === "generation_queued") return recoverGameNotificationWake(receipt.id, gameId, eventId, now, "talk");
   const players = game.players.flatMap(player => player.memberId && (game.maxPlayers !== 10 || !player.leftAt) ? [player.memberId] : []);
   if (game.maxPlayers === 10) {
@@ -492,7 +599,7 @@ async function deliverGroupMissedDayLifecycle(roomId: string, firstMissedDate: s
   const { names, tasks } = await readGameMissedCheckInWords(prepared.games, firstMissedDate);
   const transcript = await readGameChatTranscript({ containerMemberId: roomId,
     playerNamesByMemberId: [...names].map(([memberId, name]) => ({ memberId, name })),
-    since: new Date(`${firstMissedDate}T00:00:00.000Z`), throughConversationLaneSeq: prepared.policy.conversationLaneSeq });
+    since: new Date(`${firstMissedDate}T00:00:00.000Z`) });
   const idsByName = new Map([...names].map(([id, name]) => [name, id]));
   const instructions = buildGameMissedDayInstructions({ group: true, firstMissedDate,
     transcript: transcript.map(message => ({ ...message, memberId: idsByName.get(message.playerName)! })),
@@ -507,6 +614,44 @@ async function deliverGroupMissedDayLifecycle(roomId: string, firstMissedDate: s
   const queued = await enqueueGameLifecycle({ game: prepared.games.find(game => game.row.maxPlayers === 10)!.row,
     gameId: roomId, containerMemberId: roomId, kind: "missed", eventId, instructions, destination,
     players: prepared.audience.memberIds, audience: prepared.audience, groupMissedPolicy: prepared.policy, now });
+  return queued || supersedeMissedDay(eventId, now);
+}
+
+async function deliverGameEveningLifecycle(roomId: string, date: string, now: Date): Promise<boolean> {
+  const eventId = gameEveningEventId(roomId, date);
+  const existing = await readHostedMailboxItemByDedupeKey({ userId: roomId, dedupeKey: eventId });
+  if (existing) {
+    if (!await isHostedMailboxItemConsumed({ item: existing }) && await readGameEveningDeliveryAuthority(eventId, roomId)) {
+      await signalHostedMailboxAppendRuntime({ expectedUserId: roomId, mailboxItemId: existing.id });
+    }
+    return true;
+  }
+  const prepared = await prepareGameEveningCheckIn(roomId, date, now);
+  if (!prepared) return supersedeMissedDay(eventId, now);
+  const { readGameMissedCheckInWords } = await import("./service");
+  const { readTimedGameChatTranscript } = await import("./chat-tool");
+  const { names, tasks } = await readGameMissedCheckInWords(prepared.games, date);
+  const calendars = prepared.games.flatMap(({ row, state }) => state.players.filter(player => !player.leftAt)
+    .map(player => ({ gameId: row.id, memberId: player.memberId, start: dayStartInstant(date, player.timeZone).getTime() })));
+  const messages = await readTimedGameChatTranscript({ containerMemberId: roomId,
+    playerNamesByMemberId: [...names].map(([memberId, name]) => ({ memberId, name })),
+    since: new Date(Math.min(...calendars.map(calendar => calendar.start))), until: now });
+  const transcript = messages.flatMap(message => {
+    const gameIds = calendars.filter(calendar => calendar.memberId === message.memberId && calendar.start <= Date.parse(message.occurredAt))
+      .map(calendar => calendar.gameId);
+    return gameIds.length ? [{ ...message, gameIds }] : [];
+  });
+  const players = [...names].flatMap(([memberId, playerName]) => {
+    const ownTasks = prepared.policy.batch.flatMap(game => game.memberIds.includes(memberId)
+      ? [{ gameId: game.gameId, task: tasks.get(game.gameId)?.get(memberId) ?? "" }] : []);
+    return ownTasks.length ? [{ memberId, playerName, tasks: ownTasks }] : [];
+  });
+  const instructions = buildGameEveningCheckInInstructions({ date, transcript, players });
+  const destination = await resolveHostedAssistantNotificationDestination({ memberId: roomId });
+  if (!destination || destination.conversationShape !== "thread-container" || destination.route.channel !== "linq") return false;
+  const queued = await enqueueGameLifecycle({ game: prepared.games[0]!.row, gameId: roomId, containerMemberId: roomId,
+    kind: "missed", eventId, instructions, destination, players: prepared.memberIds, audience: prepared.audience,
+    eveningPolicy: prepared.policy, now });
   return queued || supersedeMissedDay(eventId, now);
 }
 
@@ -542,21 +687,51 @@ async function deliverCurrentGameChatLifecycle(input: {
     if (!destination || destination.conversationShape !== "thread-container" || destination.route.channel !== "linq") return false;
     return enqueueGameLifecycle({ audience, game, containerMemberId: game.chatContainerMemberId, gameId, kind, eventId, instructions, destination, players, termsVersion: input.termsVersion });
   }
-  const phones = await readPairGamePhones(players, prisma);
   let containerMemberId = game.chatContainerMemberId;
   if (!containerMemberId) {
+    const phones = await readPairGamePhones(players, prisma);
     containerMemberId = await bindPairGameChat(gameId, players, await findExistingGameChat(players, phones));
   }
   const destination = containerMemberId ? await resolveHostedAssistantNotificationDestination({ memberId: containerMemberId, prisma }) : null;
   if (!destination) return boundOnly ? false : (await prepareGameChatBootstrap(gameId, eventId, instructions)) !== null;
   if (destination.conversationShape !== "thread-container" || destination.route.channel !== "linq") throw new Error("Game chat route is unavailable.");
-  await requireExactChat(containerMemberId!, phones);
-  return enqueueGameLifecycle({ game, containerMemberId: containerMemberId!, gameId, kind, eventId, instructions, destination, players });
+  const audience = await readGroupGameNoticeAuthority({ ...game, chatContainerMemberId: containerMemberId }, containerMemberId!);
+  if (!audience) return false;
+  return enqueueGameLifecycle({ audience, game, containerMemberId: containerMemberId!, gameId, kind, eventId, instructions, destination, players });
 }
 
 /** Read shared context only for notices that actually describe game terms. */
-async function lifecycleInstructions(game: Pick<Game, "id" | "chatContainerMemberId" | "maxPlayers">, kind: GameChatLifecycleKind, players: readonly string[], proposalId?: string): Promise<string | { instructions: string; termsVersion: number } | null> {
-  if (kind === "cancelled") return buildGameInviteCancelledInstructions(game.maxPlayers === 10);
+async function lifecycleInstructions(game: Pick<Game, "id" | "chatContainerMemberId" | "maxPlayers">, kind: GameChatLifecycleKind, players: readonly string[], proposalId: string | undefined, now: Date): Promise<string | { instructions: string; termsVersion: number } | null> {
+  if (kind === "both_win") {
+    const { isBothWinOfferCurrent, readGameChatState } = await import("./service");
+    const current = await isBothWinOfferCurrent(getPrisma(), game.id, now);
+    const room = current ? (await readGameChatState(game.chatContainerMemberId!, players)).games : [];
+    const shared = room.find(candidate => candidate.id === game.id);
+    if (!current || !shared) {
+      await skipGameNotice(createHostedLinqDeliveryIdempotencyLookupKey(gameChatLifecycleEventId(game.id, kind)), getPrisma(), now);
+      return null;
+    }
+    const dayReached = Math.min(...current.state.players.map(player => Math.max(...current.state.entries
+      .filter(entry => entry.memberId === player.memberId && !entry.withdrawnAt && !entry.incomplete && entry.kind !== "excuse")
+      .map(entry => entry.dayIndex + 1))));
+    // The same bounded same-room reader the missed-day and evening notices use.
+    const { readGameChatTranscript } = await import("./chat-tool");
+    const transcript = await readGameChatTranscript({ containerMemberId: game.chatContainerMemberId!,
+      playerNamesByMemberId: shared.players.map(player => ({ memberId: player.memberId, name: player.firstName })),
+      since: current.row.startedAt ?? current.row.createdAt });
+    const prize = (candidate: typeof shared) => candidate.terms.stakes.find(stake => stake.kind !== "both_get")?.item ?? "";
+    // Only games these two finished in this same chat: their prizes were already said here.
+    // The room state also lists the pair's games from other chats, which this room may not see.
+    const here = new Set((await getPrisma().game.findMany({ where: { id: { in: room.filter(candidate => candidate.status === "settled").map(candidate => candidate.id) },
+      status: "settled", maxPlayers: 2, chatContainerMemberId: game.chatContainerMemberId!, players: { every: { memberId: { in: [...players] } } } },
+      select: { id: true } })).map(row => row.id));
+    return buildGameBothWinOfferInstructions({ players: shared.players.map(player => ({ firstName: player.firstName,
+      task: shared.terms.tasks.find(task => task.seat === player.seat)?.text ?? "" })), dayReached, lengthDays: shared.lengthDays,
+      currentPrize: prize(shared),
+      earlierPrizes: room.filter(candidate => here.has(candidate.id)).map(prize).filter(Boolean),
+      transcript: transcript.slice(-40).map(({ playerName, text }) => ({ playerName, text })) });
+  }
+  if (kind === "cancelled") return await wasCalledOff(game.id) ? buildGameCalledOffInstructions() : buildGameInviteCancelledInstructions(game.maxPlayers === 10);
   const { readGameNoticeRoom } = await import("./service");
   const noticeRoom = () => game.maxPlayers === 10
     ? readGameNoticeRoom(game.id, players, game.chatContainerMemberId ?? "") : readGameNoticeRoom(game.id, players);
@@ -567,7 +742,7 @@ async function lifecycleInstructions(game: Pick<Game, "id" | "chatContainerMembe
     // Instructions carry no entries; publication fixes the witness.
     const material = await readGameRecapMaterial(game.id, game.chatContainerMemberId, players);
     return material
-      ? buildGameRecapInstructions(await readGameRecapChatMessages({ containerMemberId: game.chatContainerMemberId, material }), await noticeRoom(), game.maxPlayers === 10)
+      ? buildGameRecapInstructions(await readGameRecapChatMessages({ containerMemberId: game.chatContainerMemberId, material }), await noticeRoom(), game.maxPlayers === 10, material.validation.show)
       : null;
   }
   if (kind === "rematch") {
@@ -586,6 +761,11 @@ async function lifecycleInstructions(game: Pick<Game, "id" | "chatContainerMembe
   return kind === "started" ? buildGameKickoffInstructions({ kind, game: shared, room }) : buildGameChangeCancelledInstructions(room);
 }
 
+async function wasCalledOff(gameId: string): Promise<boolean> {
+  const event = await getPrisma().gameEvent.findFirst({ where: { gameId, type: "cancelled" }, select: { payload: true } });
+  return isRecord(event?.payload) && event.payload.calledOff === true;
+}
+
 async function resolutionInstructions(game: Pick<Game, "id" | "maxPlayers">, kind: GameChatLifecycleKind, proposalId: string | undefined, room: Awaited<ReturnType<typeof import("./service").readGameNoticeRoom>>): Promise<string | null> {
   const resolution = proposalId ? await readGameChangeResolution(getPrisma(), game.id, proposalId) : null;
   if (!resolution || gameResolutionNoticeKind(resolution.outcome) !== kind) return null;
@@ -598,6 +778,7 @@ async function resolutionInstructions(game: Pick<Game, "id" | "maxPlayers">, kin
 
 /** Rechecks, inside the append transaction, that the notice still describes the current game and room. */
 async function isGameLifecycleAppendCurrentTx(input: Parameters<typeof enqueueGameLifecycle>[0], tx: Prisma.TransactionClient): Promise<boolean> {
+  if (input.eveningPolicy) return isEveningBatchCurrentTx(input.eveningPolicy, input.players, input.audience, tx, input.now ?? new Date());
   if (input.groupMissedPolicy) return !!input.audience && await isGroupMissedDayBatchCurrentTx(input.groupMissedPolicy, input.audience, tx, input.now ?? new Date());
   const current = await tx.game.findFirst({ where: { id: input.gameId, status: { in: lifecycleStatuses(input.kind, input.game.maxPlayers) }, chatContainerMemberId: input.containerMemberId },
     include: { invitees: { select: { memberId: true, recipientLookupKey: true } }, players: { take: 11 } } });
@@ -609,7 +790,7 @@ async function isGameLifecycleAppendCurrentTx(input: Parameters<typeof enqueueGa
     const resolution = await readGameChangeResolution(tx, input.gameId, notice.proposalId);
     if (!resolution || gameResolutionNoticeKind(resolution.outcome) !== input.kind) return false;
   }
-  return !input.audience || Boolean(await readGroupGameChatAuthority(current, input.containerMemberId, input.audience, tx));
+  return Boolean(input.audience && await readGameChatAuthority(current, input.containerMemberId, input.audience, tx));
 }
 
 async function enqueueGameLifecycle(input: {
@@ -619,6 +800,7 @@ async function enqueueGameLifecycle(input: {
   containerMemberId: string; gameId: string; kind: GameChatLifecycleKind; eventId: string; instructions: string;
   players: readonly string[];
   groupMissedPolicy?: HostedGameGroupMissedCheckInPolicy;
+  eveningPolicy?: HostedGameEveningCheckInPolicy;
   now?: Date;
   destination: NonNullable<Awaited<ReturnType<typeof resolveHostedAssistantNotificationDestination>>>;
 }): Promise<boolean> {
@@ -637,15 +819,15 @@ async function enqueueGameLifecycle(input: {
   const bound = bindHostedAssistantNotificationDestination({ destination: input.destination, memberId: input.containerMemberId });
   const prepared = await prepareHostedMailboxEnvelopeAppend({ prisma, envelope: buildHostedExecutionAssistantNotificationRequestedWake({
     eventId: input.eventId, memberId: input.containerMemberId, occurredAt: new Date().toISOString(),
-    notification: { ...bound, instructions: input.instructions, responsePolicy: input.groupMissedPolicy ?? (input.kind === "recap"
+    notification: { ...bound, instructions: input.instructions, responsePolicy: input.eveningPolicy ?? input.groupMissedPolicy ?? (input.kind === "recap"
       ? { kind: "require_game_recap", gameId: input.gameId, eventId: input.eventId,
           ...(input.game.maxPlayers === 10
             ? { pairFingerprint: gameGroupLoreFingerprint(input.game.audienceKey!), loreAccess: "read" }
-            : { pairFingerprint: gamePairLoreFingerprint(input.players) }) }
+            : { pairFingerprint: gamePairLoreFingerprint(input.players), ...pairRecapShowCapability(input.game.maxPlayers) }) }
       : input.kind === "missed"
       ? (() => {
           const match = /^game-missed:[^:]+:([^:]+):(\d{4}-\d{2}-\d{2})$/u.exec(input.eventId);
-          if (!match) throw new TypeError("Invalid missed-game event authority.");
+          if (!match) throw new ContractValidationError("Invalid missed-game event authority.");
           return { kind: "game_missed_check_in" as const, gameId: input.gameId, eventId: input.eventId,
             memberId: match[1], firstMissedDate: match[2], pairFingerprint: gamePairLoreFingerprint(input.players) };
         })()

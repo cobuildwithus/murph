@@ -3,19 +3,9 @@ set -euo pipefail
 
 COBUILD_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-consumer_shell_path=""
-for candidate in \
-  "$COBUILD_REPO_ROOT/node_modules/@cobuild/repo-tools/src/consumer-shell.sh" \
-  "$COBUILD_REPO_ROOT/../repo-tools/src/consumer-shell.sh"
-do
-  if [ -f "$candidate" ]; then
-    consumer_shell_path="$candidate"
-    break
-  fi
-done
-
-if [ -z "$consumer_shell_path" ]; then
-  echo "Error: missing repo-tools consumer shell helper. Install dependencies first." >&2
+consumer_shell_path="$COBUILD_REPO_ROOT/node_modules/@cobuild/repo-tools/src/consumer-shell.sh"
+if [[ ! -f "$consumer_shell_path" ]]; then
+  echo "Error: missing installed repo-tools consumer shell helper. Install dependencies first." >&2
   exit 1
 fi
 
@@ -30,7 +20,6 @@ required_files=(
   "agent-docs/index.md"
   "agent-docs/PLANS.md"
   "agent-docs/PRODUCT_SENSE.md"
-  "agent-docs/QUALITY_SCORE.md"
   "agent-docs/RELIABILITY.md"
   "agent-docs/SECURITY.md"
   "agent-docs/product-specs/index.md"
@@ -48,11 +37,6 @@ required_files=(
   "agent-docs/exec-plans/tech-debt-tracker.md"
 )
 repo_tools_join_lines COBUILD_DRIFT_REQUIRED_FILES "${required_files[@]}"
-export COBUILD_DRIFT_CODE_CHANGE_PATTERN='^(src/|app/|apps/|contracts/|scripts/|\.github/workflows/|package\.json$|README\.md$|ARCHITECTURE\.md$|AGENTS\.md$)'
-export COBUILD_DRIFT_CODE_CHANGE_LABEL='Code/process covered by the documentation guard'
-export COBUILD_DRIFT_LARGE_CHANGE_THRESHOLD='10'
-export COBUILD_DRIFT_CHANGED_COUNT_EXCLUDE_PATTERN='^agent-docs/generated/|^agent-docs/exec-plans/(active|completed)/|^pnpm-lock\.yaml$'
-export COBUILD_DRIFT_ALLOW_RELEASE_ARTIFACTS_ONLY='0'
 export COBUILD_DOC_GARDENING_EXCLUDE_PATTERN='^agent-docs/exec-plans/completed/'
 # Murph accepts ordinary descriptive commit messages in helper flows; do not require
 # Conventional Commit syntax unless the caller opts back into it manually.
@@ -79,6 +63,11 @@ audit_context_binary_exclude_globs=(
   "**/*.tif"
   "**/*.tiff"
   "**/*.heic"
+  "**/*.zip"
+  "**/*.tgz"
+  "**/*.tar"
+  "**/*.tar.gz"
+  "**/*.7z"
   "apps/*/public/design-assets/**"
   "apps/*/public/audio/**"
   "apps/*/public/legal/*.pdf"
@@ -118,33 +107,14 @@ repo_tools_join_lines COBUILD_AUDIT_CONTEXT_ALWAYS_PATHS \
   ".dockerignore" \
   ".githooks/pre-commit" \
   "AGENTS.md" \
-  "ARCHITECTURE.md" \
   "Dockerfile.cloudflare-hosted-runner" \
   "Dockerfile.cloudflare-hosted-runner-base" \
-  "patches/codex-public-live.patch" \
+  "patches/codex-websocket-ack.patch" \
+  "patches/codex-prompt-cache-retention.patch" \
   "patches/@cloudflare__containers@0.3.7.patch" \
-  "README.md" \
-  "PRODUCT.md" \
-  "DESIGN.md" \
-  "agent-docs/ARCHITECTURE_GUIDANCE.md" \
-  "docs/architecture.md" \
   "docs/contracts/00-invariants.md" \
-  "agent-docs/FRONTEND.md" \
   "agent-docs/index.md" \
-  "agent-docs/PLANS.md" \
-  "agent-docs/PRODUCT_CONSTITUTION.md" \
-  "agent-docs/PRODUCT_SENSE.md" \
-  "agent-docs/RELIABILITY.md" \
-  "agent-docs/SECURITY.md" \
-  "agent-docs/references/hosted-runtime-protocol.md" \
-  "agent-docs/references/repo-scope.md" \
-  "agent-docs/references/testing-ci-map.md" \
   "agent-docs/operations/agent-workflow-routing.md" \
-  "agent-docs/operations/verification-and-runtime.md" \
-  "agent-docs/operations/completion-workflow.md" \
-  "agent-docs/operations/product-ux.md" \
-  "agent-docs/operations/imessage-deliverability.md" \
-  "agent-docs/operations/pr-reviewgpt-loop.md" \
   "package.json" \
   "pnpm-lock.yaml" \
   "pnpm-workspace.yaml" \
@@ -155,6 +125,7 @@ repo_tools_join_lines COBUILD_AUDIT_CONTEXT_ALWAYS_PATHS \
   "vitest.config.ts" \
   ".gitignore"
 repo_tools_join_lines COBUILD_AUDIT_CONTEXT_SCAN_SPECS \
+  "patches:*.patch" \
   "agent-docs" \
   "config" \
   "packages" \

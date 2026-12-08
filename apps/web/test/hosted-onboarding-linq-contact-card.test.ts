@@ -1202,5 +1202,7 @@ describe("sendHostedLinqAttachmentMessage failure phases", () => {
     });
     expect(sendError).toBeTruthy();
     expect(isHostedLinqAttachmentSendPrepareFailure(sendError)).toBe(false);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, expect.any(URL), expect.objectContaining({ redirect: "manual" }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "https://uploads.example.test/att_1", expect.objectContaining({ redirect: "error" }));
   });
 });

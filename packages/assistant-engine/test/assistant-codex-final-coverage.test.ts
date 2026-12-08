@@ -65,8 +65,6 @@ const EXPECTED_GROUP_EMAIL_THREAD_CONFIG = {
 } as const
 const providerMocks = vi.hoisted(() => ({
   executeCodexAssistantTurnAttemptFromInput: vi.fn(),
-  resolveCodexAssistantCapabilities: vi.fn(),
-  resolveCodexAssistantTargetCapabilities: vi.fn(),
   resolveCodexAssistantLabel: vi.fn(() => 'Codex CLI'),
 }))
 
@@ -92,10 +90,6 @@ vi.mock('../src/assistant/codex-runtime.js', () => ({
     ...input.turn,
     providerConfig: input.providerConfig,
   }),
-  resolveCodexAssistantTargetCapabilities:
-    providerMocks.resolveCodexAssistantTargetCapabilities,
-  resolveCodexAssistantCapabilities:
-    providerMocks.resolveCodexAssistantCapabilities,
   resolveCodexAssistantLabel: providerMocks.resolveCodexAssistantLabel,
 }))
 
@@ -134,8 +128,10 @@ import {
   normalizeAssistantProviderConfig,
   serializeAssistantProviderSessionOptions,
 } from '@murphai/operator-config/assistant/provider-config'
-import type { AssistantCodexContinuation } from '../src/assistant/active-turn-input-journal.ts'
 import { executeCodexTurnWithRecovery } from '../src/assistant/codex-turn-runner.ts'
+import { recordAssistantUsageEvent } from '../src/assistant/service-usage.ts'
+import type { AssistantUsageRecord } from '@murphai/hosted-execution/assistant-usage'
+import type { AssistantProviderTurn, AssistantProviderUsageDraft } from '../src/assistant/providers/types.ts'
 import type {
   AssistantCodexAttemptPlan,
   AssistantCodexTurnExecutionPlan,
@@ -173,8 +169,6 @@ import type {
 
 afterEach(() => {
   providerMocks.executeCodexAssistantTurnAttemptFromInput.mockReset()
-  providerMocks.resolveCodexAssistantCapabilities.mockReset()
-  providerMocks.resolveCodexAssistantTargetCapabilities.mockReset()
   providerMocks.resolveCodexAssistantLabel.mockReset()
   providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockReset()
   providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockReset()
@@ -207,14 +201,14 @@ function createRoute(input?: {
   label: string
   provider: 'codex-cli'
   providerOptions: AssistantProviderSessionOptions
-  routeId: string
+  routeFingerprint: string
 } {
   return {
     codexCommand: null,
     label: 'Primary',
     provider: 'codex-cli',
     providerOptions: createProviderOptions(input?.providerOptions),
-    routeId: input?.routeId ?? 'route-primary',
+    routeFingerprint: input?.routeId ?? 'route-primary',
   }
 }
 
@@ -235,8 +229,60 @@ function createRoutePlanningDiagnostics(): AssistantRouteTurnPlan['planningDiagn
     routePlanningSlowestStageElapsedMs: null,
     routePlanningUnaccountedElapsedMs: 0,
     routeResumeBindingElapsedMs: null,
-    routeTargetCapabilitiesElapsedMs: null,
     shouldPrepareBootstrapContext: false,
+  }
+}
+
+function createExecutionPlan(
+  overrides: Pick<AssistantCodexTurnExecutionPlan, 'input' | 'route' | 'turnId'> &
+    Partial<AssistantCodexTurnExecutionPlan>,
+): AssistantCodexTurnExecutionPlan {
+  return {
+    activeTurnSteering: null,
+    executionContext: { hosted: null },
+    profile: {
+      promptProfile: 'conversation',
+      toolProfile: 'provider-turn',
+      threadScope: 'session-thread',
+    },
+    promptTimeContext: {
+      currentLocalDate: '2026-04-29',
+      currentTimeZone: 'UTC',
+    },
+    sharedPlan: createSharedPlan(),
+    ...overrides,
+  }
+}
+
+function createAttemptPlan(
+  input: Omit<AssistantCodexAttemptPlan, 'routePlan'> & {
+    routePlan?: Partial<AssistantRouteTurnPlan>
+  },
+): AssistantCodexAttemptPlan {
+  return {
+    ...input,
+    routePlan: {
+      transcriptBoundary: 'start',
+      assistantContractFingerprint: 'a'.repeat(64),
+      assistantCliContract: null,
+      cliEnv: {},
+      codexContinuation: { kind: 'explicit-structured-history' },
+      developerInstructions: null,
+      diagnosticsPolicy: {
+        environment: 'local',
+        privateIssueCaptureEnabled: false,
+        surface: null,
+      },
+      dynamicTools: [],
+      onboardingGuidanceInjected: false,
+      planningDiagnostics: createRoutePlanningDiagnostics(),
+      resume: null,
+      sessionContext: undefined,
+      systemPrompt: null,
+      turnContextPrompt: null,
+      workingDirectory: '/work',
+      ...input.routePlan,
+    },
   }
 }
 
@@ -268,6 +314,9 @@ async function createHostedCodexFlexCatalog(input: {
     'utf8',
   )
 
+  await writeFile(catalogPath + '.flex', JSON.stringify({ models: ['gpt-6.1-sol', 'gpt-6.1-terra'].map(slug => ({
+    slug, service_tiers: [{ id: 'flex' }],
+  })) }))
   return {
     cleanup: async () => {
       await rm(directory, { force: true, recursive: true })
@@ -379,7 +428,6 @@ function createProviderAttemptResult(): AssistantProviderTurnAttemptResult {
     response: 'provider response',
     responseDeliveryContextOrdinal: 0,
     stderr: '',
-    stdout: '',
     transcriptResponse: 'provider response',
     usage: null,
   }
@@ -387,9 +435,7 @@ function createProviderAttemptResult(): AssistantProviderTurnAttemptResult {
   return {
     metadata: {
       activityLabels: [],
-      executedToolCount: 0,
       providerActionCount: 0,
-      rawToolEvents: [],
       runtimeIssueInputs: [],
     },
     ok: true,
@@ -398,9 +444,90 @@ function createProviderAttemptResult(): AssistantProviderTurnAttemptResult {
 }
 
 describe('Codex provider routing', () => {
+  it.each([
+    { kind: 'private chat', channel: 'linq', direct: true, tool: 'provider-turn', eligible: true },
+    { kind: 'private email', channel: 'email', direct: true, tool: 'provider-turn', eligible: true },
+    { kind: 'scheduled personal', channel: 'telegram', direct: true, tool: 'provider-turn', eligible: true, automation: 'auto_personal' },
+    { kind: 'synthetic group', channel: 'linq', direct: false, tool: 'provider-turn', eligible: false },
+    { kind: 'group email', channel: 'email', direct: false, tool: 'provider-turn', eligible: false },
+    { kind: 'output only', channel: 'linq', direct: true, tool: 'output-only-turn', eligible: false },
+    { kind: 'game host', channel: 'linq', direct: false, tool: 'game-host-turn', eligible: false },
+    { kind: 'follow-up evaluation', channel: 'linq', direct: true, tool: 'provider-turn', eligible: false, followUp: true },
+    { kind: 'onboarding check-in', channel: 'linq', direct: true, tool: 'provider-turn', eligible: false, automation: MURPH_ONBOARDING_GOAL_CHECKIN_AUTOMATION_ID },
+    { kind: 'member maintenance', channel: 'linq', direct: true, tool: 'maintenance-turn', eligible: false, automation: MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID, maintenance: 'member-memory' },
+    { kind: 'room maintenance', channel: 'linq', direct: false, tool: 'maintenance-turn', eligible: false, automation: MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID, maintenance: 'group-room-model' },
+  ] as const)('aligns custom mounts with hosted permissions: $kind', async scenario => {
+    const route = createRoute(), session = createAssistantSession({ providerOptions: route.providerOptions })
+    const input = { prompt: 'Read synthetic notes.', vault: '/synthetic-vault',
+      ...(scenario.automation ? { scheduledInvocationAuthority: { automationId: scenario.automation, occurrenceAt: '2026-11-15T12:00:00Z' } } : {}),
+      ...('maintenance' in scenario ? { maintenanceProfile: scenario.maintenance } : {}),
+    }
+    const sharedPlan = createSharedPlan()
+    sharedPlan.conversationPolicy.audience = { ...sharedPlan.conversationPolicy.audience, channel: scenario.channel, threadIsDirect: scenario.direct }
+    const executionPlan = createExecutionPlan({ input, route, turnId: 'turn-test', sharedPlan,
+      executionContext: { hosted: { memberId: 'synthetic-member', userEnvKeys: [] } },
+      profile: { promptProfile: 'conversation', toolProfile: scenario.tool, threadScope: 'session-thread' },
+    })
+    const entry = { id: 'cc_notes', slug: 'notes', generation: 3, catalog: 'a'.repeat(43) }
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(executionPlan)
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({ route, session, routePlan: {
+      // Deliberately inject stale mounts into a restricted attempt to prove they are not mounted.
+      customConnections: [entry], followUpInvocation: 'followUp' in scenario,
+    } }))
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(createProviderAttemptResult())
+    await executeCodexTurnWithRecovery({ input, plan: sharedPlan, resolvedSession: session, route, turnCreatedAt: '2026-11-15T12:00:00Z', turnId: 'turn-test' })
+    const provider = providerMocks.executeCodexAssistantTurnAttemptFromInput.mock.calls[0]![0]
+    expect(Object.keys(provider.codexThreadConfig?.mcp_servers ?? {})).toEqual(scenario.eligible ? ['notes'] : [])
+    if (scenario.direct) expect(provider.permissions === MURPH_MEMBER_WORKSPACE_PERMISSION_PROFILE).toBe(scenario.eligible)
+    if (scenario.eligible) expect(provider.codexThreadConfig).toEqual({ mcp_servers: { notes: {
+      url: `http://connections.worker/v1/cc_notes/3/${entry.catalog}/mcp`, required: false,
+      default_tools_approval_mode: 'approve', startup_timeout_sec: 10, tool_timeout_sec: 35,
+    } } })
+  })
+
+  it('uses the ordinary hosted workspace profile for recap turns', async () => {
+    const route = createRoute(), session = createAssistantSession({ providerOptions: route.providerOptions })
+    const input = { prompt: 'Build the synthetic recap.', vault: '/vaults/test' }
+    const scope = { gameId: 'synthetic-game', eventId: 'synthetic-event', pairFingerprint: 'a'.repeat(32), show: true as const }
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(createProviderAttemptResult())
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+      executionContext: { hosted: { memberId: 'synthetic-member', userEnvKeys: [] } },
+      hostedToolContext: { currentGameRecapScope: () => scope,
+        currentHostedDeliveryContext: () => null, currentHostedMailboxItemIds: () => [],
+        computerToolsAvailable: false, vaultFileSendAvailable: false,
+        sendVaultFile: async () => { throw new Error('Recaps never send chat media.') } },
+      input,
+      profile: { promptProfile: 'conversation', toolProfile: 'provider-turn', threadScope: 'isolated-thread' },
+      promptTimeContext: { currentLocalDate: '2026-11-10', currentTimeZone: 'UTC' },
+      route,
+      progressDelivery: null,
+      turnId: 'synthetic-recap-turn',
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
+      route,
+      session,
+      routePlan: {
+        diagnosticsPolicy: { environment: 'hosted', privateIssueCaptureEnabled: false, surface: null },
+        environments: [{ PRIVATE_ENVIRONMENT: 'must-not-pass' }],
+        systemPrompt: 'Build a synthetic recap.',
+        workingDirectory: '/vaults/test',
+      },
+    }))
+    const outcome = await executeCodexTurnWithRecovery({ input, plan: createSharedPlan(), resolvedSession: session,
+      route, turnCreatedAt: '2026-11-10T00:00:00.000Z', turnId: 'synthetic-recap-turn' })
+    expect(outcome.kind).toBe('succeeded')
+    const provider = providerMocks.executeCodexAssistantTurnAttemptFromInput.mock.calls[0]?.[0]
+    expect(provider.environments).toEqual([{ PRIVATE_ENVIRONMENT: 'must-not-pass' }])
+    expect(provider.permissions).toBe(MURPH_MEMBER_WORKSPACE_PERMISSION_PROFILE)
+    expect(provider.codexThreadConfig).toEqual(null)
+    expect(provider.promptCacheRetention).toBeNull()
+    expect(provider.workingDirectory).toBe('/vaults/test')
+    expect(provider.runtimeWorkspaceRoots).toEqual(['/vaults/test'])
+  })
+
   it('emits only the final provider reasoning effort after routing overrides resolve', async () => {
     const baseAutomationTarget = createAssistantModelTarget({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       modelProvider: 'hosted-openai',
       provider: 'codex-cli',
       reasoningEffort: 'low',
@@ -418,11 +545,6 @@ describe('Codex provider routing', () => {
     }
     expect(managedAutomationOverride).toEqual({
       reasoningEffort: 'high',
-    })
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
     })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
@@ -463,55 +585,31 @@ describe('Codex provider routing', () => {
         vault: '/vaults/test',
       } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
 
-      providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-        activeTurnSteering: null,
-        executionContext: { hosted: null },
+      providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
         input,
-        profile: {
-          promptProfile: 'conversation',
-          toolProfile: 'provider-turn',
-          threadScope: 'session-thread',
-        },
         promptTimeContext: {
           currentLocalDate: '2026-08-15',
           currentTimeZone: 'UTC',
         },
         route,
-        sharedPlan: createSharedPlan(),
         turnId: 'turn-provider-plan-reasoning-effort',
-      } satisfies AssistantCodexTurnExecutionPlan)
-      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-        attemptCount: 1,
+      }))
+      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
         route,
         routePlan: {
-          assistantContractFingerprint: 'a'.repeat(64),
-          assistantCliContract: null,
-          cliEnv: {},
-          codexContinuation: {
-            kind: 'explicit-structured-history',
-          } satisfies AssistantCodexContinuation,
-          developerInstructions: null,
           diagnosticsPolicy: {
             environment: 'hosted',
             privateIssueCaptureEnabled: false,
             surface: null,
           },
-          dynamicTools: [],
-          onboardingGuidanceInjected: false,
           planningDiagnostics: {
             ...createRoutePlanningDiagnostics(),
             assistantContextSnapshotRefreshElapsedMs: 73,
             followUpContextElapsedMs: 41,
           },
-          promptCacheMetadata: null,
-          resume: null,
-          sessionContext: undefined,
-          systemPrompt: null,
-          turnContextPrompt: null,
-          workingDirectory: '/work',
-        } satisfies AssistantRouteTurnPlan,
+        },
         session,
-      } satisfies AssistantCodexAttemptPlan)
+      }))
 
       await expect(executeCodexTurnWithRecovery({
         input,
@@ -569,11 +667,6 @@ describe('Codex provider routing', () => {
     if (!providerAttempt.ok) {
       throw new Error('Expected a successful provider fixture.')
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue({
       ...providerAttempt,
       result: {
@@ -582,7 +675,7 @@ describe('Codex provider routing', () => {
         responseMedia: null,
       },
     })
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       acceptedInputItems: [
         {
           acceptedAt: '2031-02-15T09:59:58.000Z',
@@ -595,50 +688,18 @@ describe('Codex provider routing', () => {
           source: 'manual',
         },
       ],
-      activeTurnSteering: null,
-      executionContext: { hosted: null },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
       promptTimeContext: {
         currentLocalDate: '2026-07-28',
         currentTimeZone: 'UTC',
       },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-response-card-propagation',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
-      routePlan: {
-        assistantContractFingerprint: 'a'.repeat(64),
-        assistantCliContract: null,
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        developerInstructions: null,
-        diagnosticsPolicy: {
-          environment: 'local',
-          privateIssueCaptureEnabled: false,
-          surface: null,
-        },
-        dynamicTools: [],
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -692,15 +753,10 @@ describe('Codex provider routing', () => {
         source: 'system' as const,
       })),
     }
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           materializeWorkspaceArtifacts: vi.fn(),
@@ -722,41 +778,19 @@ describe('Codex provider routing', () => {
         currentTimeZone: 'UTC',
       },
       route,
-      sharedPlan: createSharedPlan(),
       progressDelivery: unsafeProgressDelivery,
       turnId: 'turn-system-notification',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        developerInstructions: null,
-        diagnosticsPolicy: {
-          environment: 'local',
-          privateIssueCaptureEnabled: false,
-          surface: null,
-        },
         dynamicTools: unsafeDynamicTools,
         followUpInvocation,
         environments: [{ PRIVATE_ENVIRONMENT: 'must-not-pass' }],
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
         systemPrompt: 'Output-only system prompt.',
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -859,15 +893,10 @@ describe('Codex provider routing', () => {
       physicalNotesAvailable: true,
       vaultFileSendAvailable: true,
     })
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    const executionPlan: AssistantCodexTurnExecutionPlan = {
+    const executionPlan: AssistantCodexTurnExecutionPlan = createExecutionPlan({
       activeTurnSteering,
       executionContext: {
         hosted: {
@@ -880,34 +909,20 @@ describe('Codex provider routing', () => {
       },
       hostedToolContext,
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
       promptTimeContext: {
         currentLocalDate: '2026-08-10',
         currentTimeZone: 'UTC',
       },
       progressDelivery,
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-completion-native-authority',
-    }
+    })
     providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(
       executionPlan,
     )
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint: 'a'.repeat(64),
-        assistantCliContract: null,
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        developerInstructions: null,
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: false,
@@ -915,19 +930,13 @@ describe('Codex provider routing', () => {
         },
         dynamicTools,
         environments: [{ PRIVATE_ENVIRONMENT: 'must-not-pass' }],
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
         resume: {
           codexThreadId: 'thread-completion-native-authority',
         },
-        sessionContext: undefined,
         systemPrompt: 'Trusted completion system prompt.',
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const completionOutcome = await executeCodexTurnWithRecovery({
       input,
@@ -945,7 +954,7 @@ describe('Codex provider routing', () => {
       approvalPolicy: null,
       sandbox: 'danger-full-access',
     })
-    expect(completionProviderInput?.codexThreadConfig).toBeNull()
+    expect(completionProviderInput?.codexThreadConfig).toEqual(null)
     expect(completionProviderInput).not.toHaveProperty('codexConfigOverrides')
     expect(completionProviderInput?.activeTurnSteering).toBe(activeTurnSteering)
     expect(completionProviderInput?.environments).toEqual([
@@ -986,7 +995,7 @@ describe('Codex provider routing', () => {
       approvalPolicy: null,
       sandbox: 'danger-full-access',
     })
-    expect(foregroundProviderInput?.codexThreadConfig).toBeNull()
+    expect(foregroundProviderInput?.codexThreadConfig).toEqual(null)
     expect(foregroundProviderInput?.activeTurnSteering).toBe(activeTurnSteering)
     expect(foregroundProviderInput).not.toHaveProperty('codexConfigOverrides')
     expect(foregroundProviderInput?.environments).toEqual([
@@ -1062,16 +1071,10 @@ describe('Codex provider routing', () => {
       },
       vault: '/vaults/group',
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           memberId: 'member-room-model-maintenance',
@@ -1090,22 +1093,12 @@ describe('Codex provider routing', () => {
         currentTimeZone: 'America/New_York',
       },
       route,
-      sharedPlan: createSharedPlan(),
       progressDelivery: null,
       turnId: 'turn-room-model-maintenance',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        developerInstructions: null,
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: false,
@@ -1113,23 +1106,16 @@ describe('Codex provider routing', () => {
         },
         dynamicTools: [MURPH_GROUP_ROOM_MODEL_TOOL],
         followUpInvocation,
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
         systemPrompt: 'Room-model maintenance prompt.',
-        turnContextPrompt: null,
         workingDirectory: '/vaults/group',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
       plan: createSharedPlan(),
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'maintenance',
         threadScope: 'isolated-thread',
         toolProfile: 'maintenance-turn',
@@ -1200,16 +1186,10 @@ describe('Codex provider routing', () => {
       },
       vault: '/vaults/member',
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: input.executionContext,
       hostedToolContext: {
         computerToolsAvailable: false,
@@ -1229,45 +1209,28 @@ describe('Codex provider routing', () => {
         currentTimeZone: 'America/New_York',
       },
       route,
-      sharedPlan: createSharedPlan(),
       progressDelivery: null,
       turnId: 'turn-member-memory-maintenance',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        developerInstructions: null,
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: false,
           surface: 'linq',
         },
         dynamicTools: [MURPH_MEMBER_MEMORY_TOOL],
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
         systemPrompt: 'Member memory maintenance prompt.',
-        turnContextPrompt: null,
         workingDirectory: '/vaults/member',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
       plan: createSharedPlan(),
       profile: {
-        nativeResumePolicy: 'disabled',
         promptProfile: 'maintenance',
         threadScope: 'isolated-thread',
         toolProfile: 'maintenance-turn',
@@ -1334,16 +1297,10 @@ describe('Codex provider routing', () => {
         source: 'system' as const,
       })),
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           materializeWorkspaceArtifacts: vi.fn(),
@@ -1372,21 +1329,13 @@ describe('Codex provider routing', () => {
         currentTimeZone: 'America/New_York',
       },
       route,
-      sharedPlan: createSharedPlan(),
       progressDelivery: unsafeProgressDelivery,
       turnId: 'turn-onboarding-goal-checkin',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
         assistantCliContract: 'Murph CLI Contract: read current vault state.',
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
         developerInstructions: 'Immutable read-only goal check-in policy.',
         diagnosticsPolicy: {
           environment: 'hosted',
@@ -1395,19 +1344,14 @@ describe('Codex provider routing', () => {
         },
         dynamicTools: [MURPH_GENERATE_SONG_TOOL],
         environments: [{ PRIVATE_ENVIRONMENT: 'must-not-pass' }],
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
         sessionContext: {
           binding: session.binding,
         },
         systemPrompt: 'Ordinary Murph prompt plus immutable read-only policy.',
-        turnContextPrompt: null,
         workingDirectory: '/vaults/member',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -1467,17 +1411,10 @@ describe('Codex provider routing', () => {
       prompt: 'Reply to the group email.',
       vault: '/vaults/group',
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
-      executionContext: { hosted: null },
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       hostedToolContext: null,
       input,
       profile: {
@@ -1493,36 +1430,20 @@ describe('Codex provider routing', () => {
       sharedPlan,
       progressDelivery: null,
       turnId: 'turn-group-email',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        developerInstructions: null,
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: false,
           surface: 'email',
         },
-        dynamicTools: [],
-        onboardingGuidanceInjected: false,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
         systemPrompt: 'Group-email prompt.',
-        turnContextPrompt: null,
         workingDirectory: '/vaults/group',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -1547,7 +1468,11 @@ describe('Codex provider routing', () => {
   })
 
   it.each([
+    { name: 'scheduled Sol retains Flex', model: 'gpt-6.2-sol', ageMs: 1, scheduled: true, requested: 'flex', expected: 'flex' },
+    { name: 'scheduled Astra retains Flex', model: 'gpt-6.2-astra', ageMs: 1, scheduled: true, requested: 'flex', expected: 'flex' },
     { name: 'Flex stays Flex during onboarding', ageMs: 1, requested: 'flex', expected: 'flex' },
+    { name: 'recap Flex has no generation deadline', ageMs: 1, recap: true, requested: 'flex', expected: 'flex' },
+    { name: 'recap standard fallback ignores onboarding priority', ageMs: 1, recap: true, expected: null },
     { name: 'signup instant', ageMs: 0, expected: 'priority' },
     { name: 'just before 24 hours', ageMs: 86_399_999, expected: 'priority' },
     { name: 'exactly 24 hours', ageMs: 86_400_000, expected: null },
@@ -1562,10 +1487,11 @@ describe('Codex provider routing', () => {
     const providerScopeEvents: string[] = []
     const now = Date.parse('2026-09-23T12:00:00Z')
     vi.spyOn(Date, 'now').mockReturnValue(now)
-    const flexCatalog = await createHostedCodexFlexCatalog({ model: 'gpt-6.1-sol', priority: !('catalogPriority' in scenario) || scenario.catalogPriority })
+    const model = scenario.model ?? 'gpt-6.1-terra'
+    const flexCatalog = await createHostedCodexFlexCatalog({ model, priority: !('catalogPriority' in scenario) || scenario.catalogPriority })
     const route = createRoute({
       providerOptions: {
-        model: 'gpt-6.1-sol',
+        model,
         modelProvider: HOSTED_LOCAL_TEST_CODEX_MODEL_PROVIDER_ID,
       },
     })
@@ -1594,43 +1520,25 @@ describe('Codex provider routing', () => {
       serviceTier: 'requested' in scenario ? scenario.requested : null,
       ...('scheduled' in scenario ? { turnTrigger: 'automation-cron' as const } : {}),
     } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text', 'image'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockImplementation(
       async () => {
         providerScopeEvents.push('provider')
         return createProviderAttemptResult()
       },
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: 'hosted' in scenario ? { hosted: null } : {
-        hosted: { memberId: 'member-onboarding', userEnvKeys: [] },
+        hosted: { memberId: 'member-onboarding', userEnvKeys: [], ...('recap' in scenario ? {
+          gameRecapScope: { gameId: 'game_synthetic', eventId: 'game-recap:game_synthetic', pairFingerprint: 'synthetic-pair', show: true as const },
+        } : {}) },
       },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-1',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
         cliEnv: {
           ...flexCatalog.env,
           ...(scenario.ageMs === null ? {} : {
@@ -1638,27 +1546,9 @@ describe('Codex provider routing', () => {
               ? 'invalid' : new Date(now + 86_400_000 - scenario.ageMs).toISOString(),
           }),
         },
-        developerInstructions: null,
-        dynamicTools: [],
-        diagnosticsPolicy: {
-          environment: 'local',
-          privateIssueCaptureEnabled: false,
-          surface: null,
-        },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     try {
       const outcome = await executeCodexTurnWithRecovery({
@@ -1689,8 +1579,8 @@ describe('Codex provider routing', () => {
     const providerInput =
       providerMocks.executeCodexAssistantTurnAttemptFromInput.mock.calls[0]?.[0]
     expect(providerInput?.serviceTier).toBe(scenario.expected)
-    if (scenario.expected === 'flex') {
-      expect(timeoutSpy).toHaveBeenCalledWith(600_000)
+    if (scenario.expected === 'flex' && !('recap' in scenario)) {
+      expect(timeoutSpy).toHaveBeenCalledWith(1_200_000)
       expect(providerInput?.abortSignal).not.toBe(upstreamAbort.signal)
     } else {
       expect(timeoutSpy).not.toHaveBeenCalled()
@@ -1799,11 +1689,6 @@ describe('Codex provider routing', () => {
       },
     ] as const
 
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
-
     for (const scenario of scenarios) {
       const input = {
         deliverResponse: scenario.deliverResponse,
@@ -1820,55 +1705,19 @@ describe('Codex provider routing', () => {
       providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValueOnce(
         createProviderAttemptResult(),
       )
-      providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValueOnce({
-        activeTurnSteering: null,
-        executionContext: {
-          hosted: null,
-        },
+      providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValueOnce(createExecutionPlan({
         input,
-        profile: {
-          promptProfile: 'conversation',
-          toolProfile: 'provider-turn',
-          threadScope: 'session-thread',
-        },
-        promptTimeContext: {
-          currentLocalDate: '2026-04-29',
-          currentTimeZone: 'UTC',
-        },
         route,
         sharedPlan,
         turnId: `turn-${scenario.name.replaceAll(' ', '-')}`,
-      } satisfies AssistantCodexTurnExecutionPlan)
-      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValueOnce({
-        attemptCount: 1,
+      }))
+      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValueOnce(createAttemptPlan({
         route,
         routePlan: {
-          assistantContractFingerprint:
-            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-          assistantCliContract: null,
-          cliEnv: {},
-          developerInstructions: null,
-          dynamicTools: [],
-          diagnosticsPolicy: {
-            environment: 'local',
-            privateIssueCaptureEnabled: false,
-            surface: null,
-          },
-          onboardingGuidanceInjected: false,
-          codexContinuation: {
-            kind: 'explicit-structured-history',
-          } satisfies AssistantCodexContinuation,
-          planningDiagnostics: createRoutePlanningDiagnostics(),
-          promptCacheMetadata: null,
-          resume: null,
-          sessionContext: undefined,
-          systemPrompt: null,
-          turnContextPrompt: null,
           voiceMemoDeliveryChannel: scenario.expectedChannel,
-          workingDirectory: '/work',
-        } satisfies AssistantRouteTurnPlan,
+        },
         session,
-      } satisfies AssistantCodexAttemptPlan)
+      }))
 
       const outcome = await executeCodexTurnWithRecovery({
         input,
@@ -1899,63 +1748,20 @@ describe('Codex provider routing', () => {
     } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
     const sharedPlan = createSharedPlan()
     const authorizeAcceptedMessageTarget = vi.fn(async () => null)
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValueOnce(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValueOnce({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValueOnce(createExecutionPlan({
       authorizeAcceptedMessageTarget,
-      executionContext: {
-        hosted: null,
-      },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
       sharedPlan,
       turnId: 'turn-message-targeting',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValueOnce({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValueOnce(createAttemptPlan({
       route,
-      routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
-        diagnosticsPolicy: {
-          environment: 'local',
-          privateIssueCaptureEnabled: false,
-          surface: null,
-        },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       authorizeAcceptedMessageTarget,
@@ -1973,6 +1779,50 @@ describe('Codex provider routing', () => {
     expect(providerInput?.authorizeAcceptedMessageTarget).toBe(
       authorizeAcceptedMessageTarget,
     )
+  })
+
+  it('forwards the digest of the room-model body this turn carries', async () => {
+    const route = createRoute()
+    const session = createAssistantSession({
+      providerOptions: route.providerOptions,
+    })
+    const input = {
+      channel: 'telegram',
+      deliverResponse: true,
+      prompt: 'Run the turn.',
+      vault: '/vaults/test',
+    } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
+    const sharedPlan = createSharedPlan()
+    const injectedDigest = 'c'.repeat(64)
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValueOnce(
+      createProviderAttemptResult(),
+    )
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValueOnce(createExecutionPlan({
+      input,
+      route,
+      sharedPlan,
+      turnId: 'turn-room-model-in-context',
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValueOnce(createAttemptPlan({
+      route,
+      routePlan: { groupRoomModelInjectedDigest: injectedDigest },
+      session,
+    }))
+
+    const outcome = await executeCodexTurnWithRecovery({
+      input,
+      plan: sharedPlan,
+      resolvedSession: session,
+      route,
+      turnCreatedAt: '2026-04-29T00:00:00.000Z',
+      turnId: 'turn-room-model-in-context',
+    })
+
+    expect(outcome.kind).toBe('succeeded')
+    expect(
+      providerMocks.executeCodexAssistantTurnAttemptFromInput.mock.calls.at(-1)?.[0]
+        ?.groupRoomModelInjectedDigest,
+    ).toBe(injectedDigest)
   })
 
   it('does not wait for runtime issue recording on a successful turn', async () => {
@@ -2000,10 +1850,6 @@ describe('Codex provider routing', () => {
       summary: 'Codex command execution failed during provider turn.',
     }
     const providerAttempt = createProviderAttemptResult()
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue({
       ...providerAttempt,
       metadata: {
@@ -2014,8 +1860,7 @@ describe('Codex provider routing', () => {
     providerTurnRunnerMocks.recordAssistantRuntimeIssueInputsBestEffort.mockReturnValue(
       new Promise(() => undefined),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           memberId: 'member-runtime-issue',
@@ -2023,48 +1868,20 @@ describe('Codex provider routing', () => {
         },
       },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-runtime-issue',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
         diagnosticsPolicy: {
           environment: 'local',
           privateIssueCaptureEnabled: true,
           surface: null,
         },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -2112,9 +1929,7 @@ describe('Codex provider routing', () => {
       error: providerError,
       metadata: {
         activityLabels: ['Run Command'],
-        executedToolCount: 0,
         providerActionCount: 3,
-        rawToolEvents: [],
         runtimeIssueInputs: [],
       },
       ok: false,
@@ -2126,16 +1941,10 @@ describe('Codex provider routing', () => {
       ],
       usage: null,
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       failedProviderAttempt,
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           memberId: 'member-terminal-provider-failure',
@@ -2143,47 +1952,21 @@ describe('Codex provider routing', () => {
         },
       },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-terminal-provider-failure',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
         assistantContractFingerprint,
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: true,
           surface: 'linq',
         },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -2206,7 +1989,6 @@ describe('Codex provider routing', () => {
       codexRolloutRelativePath,
       codexThreadId: 'thread-terminal-provider-failure',
       providerRequestOutcome: 'failed',
-      providerTurnId: 'turn-terminal-provider-failure',
     })
     expect(releaseProviderAcceptedInputs).toHaveBeenCalledOnce()
     expect(
@@ -2276,9 +2058,7 @@ describe('Codex provider routing', () => {
       error: providerError,
       metadata: {
         activityLabels: ['Memory Update'],
-        executedToolCount: 0,
         providerActionCount: 2,
-        rawToolEvents: [],
         runtimeIssueInputs: [],
       },
       ok: false,
@@ -2289,16 +2069,10 @@ describe('Codex provider routing', () => {
       ],
       usage: null,
     }
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       failedProviderAttempt,
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           memberId: 'member-maintenance-provider-failure',
@@ -2311,43 +2085,20 @@ describe('Codex provider routing', () => {
         toolProfile: 'provider-turn',
         threadScope: 'isolated-thread',
       },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-maintenance-provider-failure',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: true,
           surface: 'linq',
         },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     const outcome = await executeCodexTurnWithRecovery({
       input,
@@ -2363,7 +2114,6 @@ describe('Codex provider routing', () => {
       kind: 'failed_terminal',
       codexThreadId: 'thread-maintenance-provider-failure',
       providerRequestOutcome: 'failed',
-      providerTurnId: 'turn-maintenance-provider-failure',
     })
     expect(storeMocks.appendAssistantTranscriptEntries).not.toHaveBeenCalled()
     expect(providerTurnRunnerMocks.recordCodexAttemptFailed).toHaveBeenCalledWith(
@@ -2374,10 +2124,135 @@ describe('Codex provider routing', () => {
     )
   })
 
+  it.each([
+    { kind: 'direct chat', trigger: undefined, profile: 'conversation', scope: 'session-thread', expected: '12h' },
+    { kind: 'manual reply', trigger: 'manual-ask', profile: 'conversation', scope: 'session-thread', expected: '12h' },
+    { kind: 'Linq auto-reply', trigger: 'automation-auto-reply', profile: 'conversation', scope: 'session-thread', expected: '12h' },
+    { kind: 'cron', trigger: 'automation-cron', profile: 'conversation', scope: 'session-thread', expected: null },
+    { kind: 'delivery', trigger: 'manual-deliver', profile: 'conversation', scope: 'session-thread', expected: null },
+    { kind: 'operator', trigger: 'manual-ask', profile: 'operator-message', scope: 'session-thread', expected: null },
+    { kind: 'notification', trigger: undefined, profile: 'system-notification', scope: 'session-thread', expected: null },
+    { kind: 'maintenance', trigger: undefined, profile: 'maintenance', scope: 'isolated-thread', expected: null },
+    { kind: 'isolated notification or recap show', trigger: undefined, profile: 'conversation', scope: 'isolated-thread', expected: null },
+  ] as const)('selects cache retention for $kind at the provider boundary', async ({ trigger, profile, scope, expected }) => {
+    const route = createRoute()
+    const session = createAssistantSession({ providerOptions: route.providerOptions })
+    const input = { prompt: 'Synthetic turn', turnTrigger: trigger, vault: '/vaults/test' }
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(createProviderAttemptResult())
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+      input, route, turnId: 'turn-cache',
+      profile: { promptProfile: profile, toolProfile: 'provider-turn', threadScope: scope },
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({ route, session }))
+
+    await executeCodexTurnWithRecovery({
+      input, plan: createSharedPlan(), providerRequestOrdinal: 1, resolvedSession: session, route,
+      turnCreatedAt: '2026-11-12T00:00:00.000Z', turnId: 'turn-cache',
+    })
+
+    expect(providerMocks.executeCodexAssistantTurnAttemptFromInput).toHaveBeenCalledWith(
+      expect.objectContaining({ promptCacheRetention: expected }),
+    )
+  })
+
+  it('uses provider-default 30m cache retention for foreground group replies and isolates flex runs to one-shot processes', async () => {
+    const route = createRoute()
+    const session = createAssistantSession({ providerOptions: route.providerOptions })
+    const groupSharedPlan = createSharedPlan()
+    groupSharedPlan.conversationPolicy.audience.threadIsDirect = false
+    const groupInput = {
+      prompt: 'Synthetic group turn',
+      turnTrigger: 'automation-auto-reply' as const,
+      vault: '/vaults/test',
+    }
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(createProviderAttemptResult())
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+      input: groupInput,
+      route,
+      sharedPlan: groupSharedPlan,
+      turnId: 'turn-group-cache',
+      profile: { promptProfile: 'conversation', toolProfile: 'provider-turn', threadScope: 'session-thread' },
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({ route, session }))
+
+    await executeCodexTurnWithRecovery({
+      input: groupInput,
+      plan: groupSharedPlan,
+      providerRequestOrdinal: 0,
+      resolvedSession: session,
+      route,
+      turnCreatedAt: '2026-11-12T00:00:00.000Z',
+      turnId: 'turn-group-cache',
+    })
+
+    expect(providerMocks.executeCodexAssistantTurnAttemptFromInput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        groupConversation: true,
+        idleCompactEligible: true,
+        promptCacheRetention: null,
+      }),
+    )
+
+    providerMocks.executeCodexAssistantTurnAttemptFromInput.mockClear()
+    const flexCatalog = await createHostedCodexFlexCatalog({ model: 'gpt-6.2-sol' })
+    try {
+      const flexRoute = createRoute({
+        providerOptions: {
+          model: 'gpt-6.2-sol',
+          modelProvider: 'hosted-openai',
+        },
+      })
+      const flexSession = createAssistantSession({ providerOptions: flexRoute.providerOptions })
+      const flexInput = {
+        prompt: 'Synthetic flex turn',
+        serviceTier: 'flex' as const,
+        vault: '/vaults/test',
+      }
+      providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+        executionContext: {
+          hosted: {
+            memberId: 'member-flex-one-shot',
+            userEnvKeys: [],
+          },
+        },
+        input: flexInput,
+        route: flexRoute,
+        turnId: 'turn-flex-one-shot',
+        profile: { promptProfile: 'conversation', toolProfile: 'provider-turn', threadScope: 'session-thread' },
+      }))
+      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
+        route: flexRoute,
+        routePlan: {
+          cliEnv: flexCatalog.env,
+        },
+        session: flexSession,
+      }))
+
+      await executeCodexTurnWithRecovery({
+        input: flexInput,
+        plan: createSharedPlan(),
+        providerRequestOrdinal: 0,
+        resolvedSession: flexSession,
+        route: flexRoute,
+        turnCreatedAt: '2026-11-12T00:00:00.000Z',
+        turnId: 'turn-flex-one-shot',
+      })
+
+      expect(providerMocks.executeCodexAssistantTurnAttemptFromInput).toHaveBeenCalledWith(
+        expect.objectContaining({
+          processLifetime: 'one-shot',
+          serviceTier: 'flex',
+        }),
+      )
+    } finally {
+      await flexCatalog.cleanup()
+    }
+  })
+
   it('drops flex service tier for hosted OpenAI routes without catalog evidence', async () => {
     const route = createRoute({
       providerOptions: {
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'hosted-openai',
       },
     })
@@ -2391,16 +2266,10 @@ describe('Codex provider routing', () => {
       serviceTier: 'flex',
       vault: '/vaults/test',
     } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text', 'image'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           memberId: 'member-flex-openai-no-catalog',
@@ -2408,48 +2277,13 @@ describe('Codex provider routing', () => {
         },
       },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-1',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
-      routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
-        diagnosticsPolicy: {
-          environment: 'local',
-          privateIssueCaptureEnabled: false,
-          surface: null,
-        },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     await executeCodexTurnWithRecovery({
       input,
@@ -2470,7 +2304,7 @@ describe('Codex provider routing', () => {
   it('drops flex service tier for hosted routes on unsupported model providers', async () => {
     const route = createRoute({
       providerOptions: {
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'hosted-openai',
       },
     })
@@ -2484,16 +2318,10 @@ describe('Codex provider routing', () => {
       serviceTier: 'flex',
       vault: '/vaults/test',
     } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
-
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({
-      supportedUserMessageContentTypes: ['text', 'image'],
-      supportsReasoningEffort: true,
-    })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: {
         hosted: {
           memberId: 'member-flex-gateway',
@@ -2501,48 +2329,13 @@ describe('Codex provider routing', () => {
         },
       },
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
-      promptTimeContext: {
-        currentLocalDate: '2026-04-29',
-        currentTimeZone: 'UTC',
-      },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-1',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
-      routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
-        diagnosticsPolicy: {
-          environment: 'local',
-          privateIssueCaptureEnabled: false,
-          surface: null,
-        },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
 
     await executeCodexTurnWithRecovery({
       input,
@@ -2593,52 +2386,27 @@ describe('Codex provider routing', () => {
       vault: '/vaults/test',
     } satisfies Parameters<typeof executeCodexTurnWithRecovery>[0]['input']
 
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
-      activeTurnSteering: null,
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       executionContext: input.executionContext,
       input,
-      profile: {
-        promptProfile: 'conversation',
-        toolProfile: 'provider-turn',
-        threadScope: 'session-thread',
-      },
       promptTimeContext: {
         currentLocalDate: '2026-04-30',
         currentTimeZone: 'UTC',
       },
       route,
-      sharedPlan: createSharedPlan(),
       turnId: 'turn-hosted-device-connect',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({
-      attemptCount: 1,
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
       route,
       routePlan: {
-        assistantContractFingerprint:
-          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        assistantCliContract: null,
-        cliEnv: {},
-        developerInstructions: null,
-        dynamicTools: [],
         diagnosticsPolicy: {
           environment: 'hosted',
           privateIssueCaptureEnabled: false,
           surface: 'linq',
         },
-        onboardingGuidanceInjected: false,
-        codexContinuation: {
-          kind: 'explicit-structured-history',
-        } satisfies AssistantCodexContinuation,
-        planningDiagnostics: createRoutePlanningDiagnostics(),
-        promptCacheMetadata: null,
-        resume: null,
-        sessionContext: undefined,
-        systemPrompt: null,
-        turnContextPrompt: null,
-        workingDirectory: '/work',
-      } satisfies AssistantRouteTurnPlan,
+      },
       session,
-    } satisfies AssistantCodexAttemptPlan)
+    }))
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(
       createProviderAttemptResult(),
     )
@@ -2690,24 +2458,25 @@ describe('attested reaction routing through the admitted provider turn', () => {
       if (decision === 'aborted-leaf') throw new Error('Synthetic outer cancellation')
       return decision.startsWith('quiet') ? 'quiet' : 'escalate'
     })
-    providerMocks.resolveCodexAssistantTargetCapabilities.mockReturnValue({ supportedUserMessageContentTypes: ['text'], supportsReasoningEffort: true })
     providerMocks.executeCodexAssistantTurnAttemptFromInput.mockResolvedValue(createProviderAttemptResult())
-    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue({
+    providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
       acceptedInputItems: [{ id: 'synthetic-reaction-input', source: 'manual' }, ...(decision === 'mixed' ? [{ id: 'synthetic-other-input', source: 'manual' as const }] : [])],
-      activeTurnSteering: null, allowFinishWithoutReply: true,
+      allowFinishWithoutReply: true,
       executionContext: { hosted: { memberId: 'synthetic-member', userEnvKeys: [], usageRecorder: { recordUsage } } },
-      input, onFinishWithoutReplyAccepted: accepted, onFinishWithoutReplyRecorded: recorded,
-      profile: { promptProfile: 'conversation', toolProfile: 'provider-turn', threadScope: 'session-thread' },
-      promptTimeContext: { currentLocalDate: '2026-09-30', currentTimeZone: 'UTC' }, route, sharedPlan: createSharedPlan(), turnId: 'synthetic-parent-turn',
-    } satisfies AssistantCodexTurnExecutionPlan)
-    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue({ attemptCount: 1, route, session, routePlan: {
-      assistantContractFingerprint: 'a'.repeat(64), assistantCliContract: null, cliEnv: {},
-      codexContinuation: { kind: 'explicit-structured-history' }, developerInstructions: null,
-      diagnosticsPolicy: { environment: 'local', privateIssueCaptureEnabled: false, surface: null },
-      dynamicTools: [], onboardingGuidanceInjected: false, planningDiagnostics: createRoutePlanningDiagnostics(),
-      promptCacheMetadata: null, resume: decision === 'quiet-cold' ? null : { codexThreadId: 'unchanged-root-thread' }, sessionContext: undefined,
-      systemPrompt: null, turnContextPrompt: null, workingDirectory: '/work',
-    } } satisfies AssistantCodexAttemptPlan)
+      input,
+      onFinishWithoutReplyAccepted: accepted,
+      onFinishWithoutReplyRecorded: recorded,
+      promptTimeContext: { currentLocalDate: '2026-09-30', currentTimeZone: 'UTC' },
+      route,
+      turnId: 'synthetic-parent-turn',
+    }))
+    providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
+      route,
+      session,
+      routePlan: {
+        resume: decision === 'quiet-cold' ? null : { codexThreadId: 'unchanged-root-thread' },
+      },
+    }))
     const outcome = await executeCodexTurnWithRecovery({ input, plan: createSharedPlan(), resolvedSession: session, route,
       turnCreatedAt: '2026-09-30T12:00:00Z', turnId: 'synthetic-parent-turn',
       onProviderRequestPlanned: async () => { order.push('admitted'); return released },
@@ -2725,4 +2494,109 @@ describe('attested reaction routing through the admitted provider turn', () => {
       expect(resolveAssistantProviderResumeStateAction({ ...outcome.providerTurn, threadScope: 'session-thread' })).toBe('preserve-existing')
     }
   })
+})
+
+
+describe('streamed child usage identity', () => {
+  it.each(['succeeded', 'failed', 'standalone'] as const)(
+    'shares the turn ordinal owner across a %s reconsideration and late children',
+    async (outcomeKind) => {
+      const route = createRoute()
+      const session = createAssistantSession({ providerOptions: route.providerOptions })
+      const input = { prompt: 'Answer the synthetic group update.', vault: '/vaults/test' }
+      const records: Array<{ record: AssistantUsageRecord; inputIds: readonly string[] }> = []
+      const recordUsage = vi.fn(async (
+        record: AssistantUsageRecord,
+        inputIds?: readonly string[],
+      ) => { records.push({ record, inputIds: inputIds ?? [] }) })
+      const executionContext = {
+        hosted: { memberId: 'synthetic-member', userEnvKeys: [], usageRecorder: { recordUsage } },
+      }
+      const turnId = 'synthetic-shared-usage-turn'
+      const callbacks: Array<NonNullable<AssistantProviderTurn['onAdditionalUsage']>> = []
+      let nextOrdinal = 0
+      const allocateUsageRecordOrdinal = () => nextOrdinal++
+      const draft = (ordinal: number, id: string): AssistantProviderUsageDraft => ({
+        occurredAt: '2026-09-30T12:00:00.000Z',
+        provider: 'codex-cli',
+        providerRequestOrdinal: ordinal,
+        providerRequestOutcome: 'succeeded',
+        usage: {
+          apiKeyEnv: null, baseUrl: null, cacheWriteTokens: 0, cachedInputTokens: 0,
+          inputTokens: 180, outputTokens: 8, providerMetadataJson: null,
+          providerName: null, providerRequestId: id, rawUsageJson: null,
+          reasoningTokens: 0, requestedModel: route.providerOptions.model,
+          servedModel: null, totalTokens: 188,
+        },
+      })
+      providerTurnRunnerMocks.buildCodexTurnAttemptPlan.mockResolvedValue(createAttemptPlan({
+        route,
+        session,
+      }))
+      providerMocks.executeCodexAssistantTurnAttemptFromInput.mockImplementation(
+        async (providerInput: AssistantProviderTurn) => {
+          const callback = providerInput.onAdditionalUsage
+          if (!callback) throw new Error('Expected hosted child usage callback.')
+          const requestOrdinal = callbacks.length
+          callbacks.push(callback)
+          await callback(draft(requestOrdinal + 1, `child-${requestOrdinal}`))
+          if (requestOrdinal === 1) {
+            // The previous request's child finishes after the next primary
+            // request has started, reusing the adapter-local ordinal 2.
+            await callbacks[0]!(draft(2, 'late-child-0'))
+          }
+          const result = createProviderAttemptResult()
+          if (!result.ok) throw new Error('Expected synthetic successful result.')
+          const usage = draft(0, `primary-${requestOrdinal}`).usage
+          return requestOrdinal === 1 && outcomeKind === 'failed'
+            ? { ok: false, error: new Error('Synthetic provider failure'),
+                metadata: result.metadata, usage, providerRequestOutcome: 'partial' }
+            : { ...result, result: { ...result.result, usage } }
+        },
+      )
+      for (const providerRequestOrdinal of outcomeKind === 'standalone' ? [0] : [0, 1]) {
+        const primaryOrdinal = allocateUsageRecordOrdinal()
+        const inputIds = [`synthetic-input-${providerRequestOrdinal}`]
+        providerTurnRunnerMocks.buildCodexTurnExecutionPlan.mockResolvedValue(createExecutionPlan({
+          acceptedInputItems: inputIds.map((id) => ({ id, source: 'manual' as const })),
+          allowFinishWithoutReply: true,
+          executionContext,
+          input,
+          promptTimeContext: { currentLocalDate: '2026-09-30', currentTimeZone: 'UTC' },
+          route,
+          turnId,
+        }))
+        const outcome = await executeCodexTurnWithRecovery({
+          input, plan: createSharedPlan(), resolvedSession: session, route,
+          turnCreatedAt: '2026-09-30T12:00:00Z', turnId, providerRequestOrdinal,
+          ...(outcomeKind === 'standalone' ? {} : { allocateUsageRecordOrdinal }),
+        })
+        expect(outcome.kind).toBe(providerRequestOrdinal === 1 && outcomeKind === 'failed'
+          ? 'failed_terminal' : 'succeeded')
+        const providerResult = outcome.kind === 'succeeded'
+          ? outcome.providerTurn
+          : { ...outcome, provider: route.provider, providerOptions: route.providerOptions }
+        await recordAssistantUsageEvent({
+          executionContext, providerResult, turnId,
+          occurredAt: '2026-09-30T12:00:00.000Z',
+          providerRequestAcceptedInputIds: inputIds,
+          providerRequestOrdinal: primaryOrdinal,
+          providerRequestOutcome: outcome.kind === 'failed_terminal'
+            ? outcome.providerRequestOutcome : 'succeeded',
+        })
+      }
+      const expectedOrdinals = outcomeKind === 'standalone' ? [1, 0] : [1, 0, 3, 4, 2]
+      expect(records.map(({ record }) => record.providerRequestOrdinal)).toEqual(expectedOrdinals)
+      expect(new Set(records.map(({ record }) => record.usageId)).size).toBe(records.length)
+      expect(records.map(({ record }) => record.turnId)).toEqual(Array(records.length).fill(turnId))
+      expect(records.map(({ inputIds }) => inputIds)).toEqual(
+        outcomeKind === 'standalone'
+          ? [['synthetic-input-0'], ['synthetic-input-0']]
+          : [
+              ['synthetic-input-0'], ['synthetic-input-0'], ['synthetic-input-1'],
+              ['synthetic-input-0'], ['synthetic-input-1'],
+            ],
+      )
+    },
+  )
 })

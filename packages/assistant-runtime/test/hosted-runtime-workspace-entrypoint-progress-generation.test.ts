@@ -52,9 +52,10 @@ test.each(["completed", "quiesced", "no-progress"] as const)(
     const notify = wake.notify.bind(wake);
     wake.notify = (notification) => {
       notify(notification);
-      // This notification follows workspaceSystemWork.onCompleted's progress
-      // and committed-workspace updates; explicit foreground wakes use an input.
-      if (notification === undefined && deviceFetchStarted) {
+      // This internal notification follows workspaceSystemWork.onCompleted's
+      // progress and committed-workspace updates; explicit foreground wakes use
+      // another input.
+      if (typeof notification === "object" && notification.internal === true && deviceFetchStarted) {
         events.push("system-work.completed");
         backgroundCompleted.resolve();
       }

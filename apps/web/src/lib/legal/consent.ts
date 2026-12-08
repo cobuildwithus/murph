@@ -1,10 +1,11 @@
 import "server-only";
+import { revokeAppleClinicalEnrollmentTx } from "../clinical-records/apple-revocation";
 
 import { createHash, randomBytes } from "node:crypto";
 
 import {
   type HostedConsentGrant,
-  type Prisma,
+  Prisma,
   type PrismaClient,
 } from "@prisma/client";
 
@@ -15,10 +16,10 @@ import {
 } from "../hosted-onboarding/shared";
 
 // Published versions: what every new acceptance records.
-export const HOSTED_TERMS_OF_SERVICE_VERSION = "2026-10-26";
-export const HOSTED_PRIVACY_POLICY_VERSION = "2026-10-26";
-/** Shared by the Consumer Health Data Notice and the Health AI Safety Disclosure. */
-export const HOSTED_HEALTH_NOTICE_DOCUMENT_VERSION = "2026-07-23";
+export const HOSTED_TERMS_OF_SERVICE_VERSION = "2026-11-12";
+export const HOSTED_PRIVACY_POLICY_VERSION = "2026-12-04";
+export const HOSTED_HEALTH_NOTICE_DOCUMENT_VERSION = "2026-12-04";
+export const HOSTED_HEALTH_AI_DISCLOSURE_VERSION = "2026-11-12";
 
 /**
  * The oldest recorded version of each document that a grant still satisfies.
@@ -59,13 +60,14 @@ export const HOSTED_CONSENT_DOCUMENTS = [
   {
     id: "health-ai-safety-disclosure",
     title: "Murph Health AI Safety Disclosure",
-    version: HOSTED_HEALTH_NOTICE_DOCUMENT_VERSION,
+    version: HOSTED_HEALTH_AI_DISCLOSURE_VERSION,
     href: "/legal/health-ai-safety-disclosure",
     pdfHref: "/legal/health-ai-safety-disclosure.pdf",
   },
 ] as const;
 
 export const HOSTED_HEALTH_DATA_CONSENT_SCOPE = "launch.health-data" as const;
+export const PROGRESS_SHARE_CONSENT_SCOPE = "feature.progress-share-images" as const;
 
 // Launch scopes preserve historical acceptance of the required documents. The
 // legal agreement remains immutable, while health-data consent can be withdrawn
@@ -117,6 +119,12 @@ export const HOSTED_CONSENT_SCOPES = [
       "privacy-policy",
       "consumer-health-data-notice",
     ],
+  },
+  {
+    scope: PROGRESS_SHARE_CONSENT_SCOPE,
+    label: "Progress share pictures",
+    revocable: true,
+    documentIds: ["privacy-policy", "consumer-health-data-notice", "health-ai-safety-disclosure"],
   },
 ] as const;
 
@@ -440,49 +448,15 @@ export async function revokeHostedConsentScope(input: {
     // serialization fence. Once this lock is acquired, every later admission
     // must observe the committed revocation before it can persist new work.
     await lockHostedMemberRow(tx, input.memberId);
-    const existingGrant = await tx.hostedConsentGrant.findUnique({
-      where: {
-        memberId_scope: {
-          memberId: input.memberId,
-          scope: input.scope,
-        },
-      },
-    });
-    const documentVersions = existingGrant
-      ? parseDocumentVersionsJson(existingGrant.documentVersionsJson)
-      : buildCurrentHostedConsentDocumentVersions(input.scope);
-
-    const event = await tx.hostedConsentEvent.create({
-      data: {
-        action: "revoked",
-        createdAt: now,
-        documentVersionsJson: documentVersions,
-        id: generateHostedConsentEventId(),
-        memberId: input.memberId,
-        scope: input.scope,
-        source,
-      },
-    });
-
-    if (existingGrant) {
-      await tx.hostedConsentGrant.update({
-        data: {
-          documentVersionsJson: documentVersions,
-          grantedAt: existingGrant.grantedAt,
-          lastEventId: event.id,
-          revokedAt: now,
-          source,
-          status: "revoked",
-          updatedAt: now,
-        },
-        where: {
-          memberId_scope: {
-            memberId: input.memberId,
-            scope: input.scope,
-          },
-        },
+    if (input.scope === HOSTED_HEALTH_DATA_CONSENT_SCOPE) {
+      await revokeAppleClinicalEnrollmentTx(tx, input.memberId, now);
+      await tx.hostedMember.updateMany({
+        where: { id: input.memberId, clinicalRecordMessageMode: { not: "off" } },
+        data: { clinicalRecordMessageMode: "off", clinicalRecordMessageRevision: { increment: 1 } },
       });
     }
+    await recordHostedConsentDecisionTx({ tx, memberId: input.memberId, scope: input.scope,
+      decision: "deny", source, now, metadata: null });
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
 
   return readHostedConsentStatus({
@@ -490,6 +464,52 @@ export async function revokeHostedConsentScope(input: {
     now,
     prisma: input.prisma,
   });
+}
+
+type ProcessorScope = `clinical.processor.${string}`;
+
+/** Caller holds the member lock so consent and the feature's effects commit together. */
+export async function recordHostedConsentDecisionTx(input: ({ scope: HostedConsentScope; acceptedDocumentVersions?: never; expectedDocumentVersions?: never }
+  | { scope: ProcessorScope; acceptedDocumentVersions: Record<string, string>; expectedDocumentVersions: Record<string, string> }) & {
+  tx: Prisma.TransactionClient;
+  memberId: string;
+  decision: "allow" | "deny";
+  source: string;
+  now: Date;
+  metadata: Prisma.InputJsonObject | null;
+}): Promise<void> {
+  const { tx, memberId, scope, decision, source, now } = input;
+  const where = { memberId_scope: { memberId, scope } };
+  const grant = await tx.hostedConsentGrant.findUnique({ where });
+  const prior = grant ? null : await tx.hostedConsentEvent.findFirst({
+    where: { memberId, scope }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { action: true },
+  });
+  const expected = input.expectedDocumentVersions ?? buildCurrentHostedConsentDocumentVersions(input.scope);
+  if (input.acceptedDocumentVersions) validateExactVersions(input.acceptedDocumentVersions, expected, scope);
+  const allowed = matchesConsentDecision(grant, input.acceptedDocumentVersions);
+  if (decision === "allow" ? allowed : (grant?.status === "revoked" || prior?.action === "declined" || prior?.action === "revoked")) return;
+  const documentVersions = decision === "deny" && grant
+    ? grant.documentVersionsJson as Prisma.InputJsonObject
+    : expected;
+  const event = await tx.hostedConsentEvent.create({ data: {
+    id: generateHostedConsentEventId(), memberId, scope, source, createdAt: now,
+    action: decision === "allow" ? "granted" : grant ? "revoked" : "declined",
+    documentVersionsJson: documentVersions,
+    ...(input.metadata === null ? {} : { metadataJson: input.metadata }),
+  } });
+  if (decision === "allow") {
+    await tx.hostedConsentGrant.upsert({ where,
+      create: { memberId, scope, source, status: "granted", grantedAt: now, createdAt: now, updatedAt: now,
+        lastEventId: event.id, documentVersionsJson: documentVersions },
+      update: { source, status: "granted", grantedAt: now, revokedAt: null, updatedAt: now,
+        lastEventId: event.id, documentVersionsJson: documentVersions },
+    });
+  } else if (grant) {
+    await tx.hostedConsentGrant.update({ where, data: {
+      source, status: "revoked", revokedAt: now, updatedAt: now, lastEventId: event.id,
+      documentVersionsJson: documentVersions,
+    } });
+  }
 }
 
 export async function assertHostedConsentScopeGranted(input: {
@@ -536,6 +556,21 @@ export async function assertHostedLaunchRequiredConsentGranted(input: {
       message: "Accept the current Murph legal consent before continuing.",
     });
   }
+}
+
+/** Set-based launch authority for reads that must filter authors before pagination. */
+export function hostedLaunchConsentGrantedSql(memberId: Prisma.Sql): Prisma.Sql {
+  return Prisma.join(HOSTED_LAUNCH_SCOPES.map(scope => {
+    const accepted = getHostedConsentScopeDefinition(scope).documentIds.map(id => {
+      const recorded = Prisma.sql`grant_row.document_versions_json ->> ${id}::text`;
+      return Prisma.sql`(jsonb_typeof(grant_row.document_versions_json -> ${id}::text) = 'string'
+        AND (${recorded}) ~ ${DATE_VERSION_PATTERN.source}
+        AND (${recorded}) COLLATE "C" >= ${HOSTED_CONSENT_MINIMUM_ACCEPTED_VERSIONS[id]})`;
+    });
+    return Prisma.sql`EXISTS (SELECT 1 FROM hosted_consent_grant grant_row
+      WHERE grant_row.member_id = ${memberId} AND grant_row.scope = ${scope}
+        AND grant_row.status = 'granted' AND ${Prisma.join(accepted, " AND ")})`;
+  }), " AND ");
 }
 
 export async function assertHostedHistoricalLaunchConsentGranted(input: {
@@ -760,14 +795,25 @@ function normalizeSubmittedDocumentVersionsForScope(input: {
   scope: HostedConsentScope;
 }): Record<string, string> {
   const expected = buildCurrentHostedConsentDocumentVersions(input.scope);
-  const unknownDocumentIds = Object.keys(input.documentVersions)
+  return validateExactVersions(input.documentVersions, expected, input.scope);
+}
+
+function matchesConsentDecision(grant: HostedConsentGrant | null, exactVersions?: Record<string, string>) {
+  if (grant?.status !== "granted") return false;
+  if (!exactVersions) return true;
+  const recorded = parseDocumentVersionsJson(grant.documentVersionsJson);
+  return Object.entries(exactVersions).every(([id, version]) => recorded[id] === version);
+}
+
+function validateExactVersions(submitted: Record<string, string>, expected: Record<string, string>, scope: HostedConsentScope | ProcessorScope) {
+  const unknownDocumentIds = Object.keys(submitted)
     .filter((documentId) => !Object.prototype.hasOwnProperty.call(expected, documentId));
 
   if (unknownDocumentIds.length > 0) {
     throw hostedOnboardingError({
       code: "CONSENT_DOCUMENT_VERSIONS_INVALID",
       details: {
-        scope: input.scope,
+        scope,
         unknownDocumentIds,
       },
       httpStatus: 400,
@@ -776,7 +822,7 @@ function normalizeSubmittedDocumentVersionsForScope(input: {
   }
 
   const missingOrStale = Object.entries(expected)
-    .filter(([documentId, expectedVersion]) => input.documentVersions[documentId] !== expectedVersion)
+    .filter(([documentId, expectedVersion]) => submitted[documentId] !== expectedVersion)
     .map(([documentId]) => documentId);
 
   if (missingOrStale.length > 0) {
@@ -784,7 +830,7 @@ function normalizeSubmittedDocumentVersionsForScope(input: {
       code: "CONSENT_DOCUMENT_VERSIONS_STALE",
       details: {
         missingOrStaleDocumentIds: missingOrStale,
-        scope: input.scope,
+        scope,
       },
       httpStatus: 409,
       message: "Refresh the current Murph legal documents before accepting consent.",
@@ -880,7 +926,7 @@ function normalizeBoundedString(input: {
   return normalized.slice(0, input.maxLength);
 }
 
-function generateHostedConsentEventId(): string {
+export function generateHostedConsentEventId(): string {
   return `hbce_${randomBytes(12).toString("base64url")}`;
 }
 

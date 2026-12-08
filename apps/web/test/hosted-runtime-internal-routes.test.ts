@@ -1,3 +1,4 @@
+import * as requestParsers from "@murphai/hosted-execution/routes";
 import {
   parseHostedBrowserVaultReplicaPublishResponse,
   parseHostedMailboxFetchResponse,
@@ -11,6 +12,8 @@ import {
 import { Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { HostedMailboxItemRecord } from "../src/lib/hosted-mailbox/store";
 
 import { readRawBodyBuffer } from "../src/lib/http";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
@@ -26,7 +29,6 @@ const mocks = vi.hoisted(() => ({
   reportHostedRuntimeTypingAlerts: vi.fn(),
   after: vi.fn<(task: () => Promise<void> | void) => void>(),
   checkpointHostedWorkspace: vi.fn(),
-  fetchHostedMailboxItemsAfterLaneCursors: vi.fn(),
   fetchHostedMailboxPayload: vi.fn(),
   fetchHostedRuntimeMailboxProjection: vi.fn(),
   hostedRuntimeMailboxMemberFindUnique: vi.fn(),
@@ -82,7 +84,6 @@ vi.mock("@/src/lib/hosted-execution/runtime-owner", () => ({
 
 vi.mock("@/src/lib/hosted-mailbox/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/src/lib/hosted-mailbox/store")>()),
-  fetchHostedMailboxItemsAfterLaneCursors: mocks.fetchHostedMailboxItemsAfterLaneCursors,
   fetchHostedMailboxPayload: mocks.fetchHostedMailboxPayload,
   readHostedMailboxConsumedSeqByLane: mocks.readHostedMailboxConsumedSeqByLane,
   readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
@@ -114,7 +115,8 @@ vi.mock("@/src/lib/hosted-orchestration/runtime-usage-decision", async (importOr
   resolveHostedRuntimeAiUsageGate: mocks.resolveHostedRuntimeAiUsageGate,
 }));
 
-vi.mock("@/src/lib/hosted-workspace/store", () => ({
+vi.mock("@/src/lib/hosted-workspace/store", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/src/lib/hosted-workspace/store")>(),
   checkpointHostedWorkspace: mocks.checkpointHostedWorkspace,
   publishLatestBrowserVaultReplicaRef: mocks.publishLatestBrowserVaultReplicaRef,
   readHostedWorkspace: mocks.readHostedWorkspace,
@@ -204,6 +206,18 @@ describe("hosted runtime internal web routes", () => {
     expect(mocks.recordHostedIngressAssistantMilestone).toHaveBeenCalledOnce();
   });
 
+  it("reports unexpected parser faults as server failures", async () => {
+    const parser = vi.spyOn(requestParsers, "parseHostedRuntimeOwnerReleaseSearch")
+      .mockImplementationOnce(() => { throw new TypeError("Parser invariant failed."); });
+    try {
+      const response = await runtimeOwnerReleasedRoute.POST(new Request("https://example.test/api/internal/hosted-runtime/owner-released", { method: "POST" }));
+      expect(response.status).toBe(500);
+      expect(parser).toHaveBeenCalledOnce();
+    } finally {
+      parser.mockRestore();
+    }
+  });
+
   it("records milestone batches serially with per-event results and immediate typing alerts", async () => {
     const ok = { matchedCount: 1, recorded: true, unmatchedCount: 0 };
     let releaseFirst!: () => void;
@@ -291,7 +305,6 @@ describe("hosted runtime internal web routes", () => {
       schema: "murph.hosted-runtime-crypto-context.v1", userId: "member_routes_1",
       cacheMaxAgeMs: 300_000, cryptoContextVersion: "synthetic-version", envelopes: { ingress: {} },
     });
-    delete process.env.HOSTED_CUSTOM_CHAT_COMPLETIONS_ENABLED;
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValue(
       buildRuntimeMailboxAccessRecord(),
     );
@@ -310,54 +323,15 @@ describe("hosted runtime internal web routes", () => {
       consumedSeq: "999",
       lane,
     }))));
-    mocks.fetchHostedRuntimeMailboxProjection.mockImplementation(async (input: {
-      cursorMode?: "imported_seq" | null;
-      lanes: readonly { importedSeq: string; lane: "conversation" | "system" }[];
-      limitPerLane: number;
-      now: Date;
-      userId: string;
-    }) => {
-      const requestedLanes = input.lanes.map((entry) => entry.lane);
-      const consumedSeqByLane = await mocks.readHostedMailboxConsumedSeqByLane({
-        lanes: requestedLanes,
-        userId: input.userId,
-      });
-      const consumedEntries: Array<[string, bigint]> = consumedSeqByLane.map(
-        (entry: { consumedSeq: string; lane: string }) => [
-          entry.lane,
-          BigInt(entry.consumedSeq),
-        ],
-      );
-      const consumedByLane = new Map<string, bigint>(consumedEntries);
-      const itemsResult = await mocks.fetchHostedMailboxItemsAfterLaneCursors({
-        lanes: input.lanes.map((entry) => {
-          const importedSeq = BigInt(entry.importedSeq);
-          const consumedSeq = consumedByLane.get(entry.lane) ?? 0n;
-          return {
-            afterSeq: input.cursorMode === "imported_seq" || entry.lane !== "conversation"
-              ? entry.importedSeq
-              : (consumedSeq < importedSeq ? consumedSeq : importedSeq).toString(),
-            lane: entry.lane,
-          };
-        }),
-        limitPerLane: input.limitPerLane,
-        now: input.now,
-        userId: input.userId,
-      });
-      const maxSeqByLane = await mocks.readHostedMailboxMaxSeqByLane({
-        lanes: requestedLanes,
-        userId: input.userId,
-      });
-      return {
-        consumedSeqByLane,
-        items: itemsResult.items,
-        maxSeqByLane,
-      };
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValue({
+      consumedSeqByLane: [],
+      items: [],
+      maxSeqByLane: [],
     });
     mocks.readHostedMailboxItemByDedupeKey.mockResolvedValue(null);
     mocks.readHostedMemberAssistantModelPreference.mockResolvedValue({
       availableModels: [],
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       solAvailable: false,
     });
     mocks.readHostedMemberCoreState.mockResolvedValue(buildActiveHostedMemberRecord());
@@ -445,6 +419,7 @@ describe("hosted runtime internal web routes", () => {
     const response = await runtimeOwnerReleasedRoute.POST(request);
 
     expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "HOSTED_RUNTIME_OWNER_RELEASE_QUERY_INVALID" } });
     expect(mocks.requireHostedCloudflareCallbackRequest).toHaveBeenCalledWith(
       request,
       { maxBodyBytes: 0 },
@@ -565,9 +540,9 @@ describe("hosted runtime internal web routes", () => {
       return value;
     };
     mocks.getPrisma.mockReturnValue(prisma);
-    mocks.requireHostedCloudflareCallbackRequest.mockImplementationOnce(async () => {
+    mocks.requireHostedCloudflareCallbackJsonRequest.mockImplementationOnce(async (request: Request) => {
       elapsed += 30;
-      return "member_routes_1";
+      return { userId: "member_routes_1", payload: await request.json() };
     });
     mocks.requireHostedRuntimeCallbackTx.mockImplementationOnce(async () => { elapsed += 40; });
     mocks.hostedRuntimeMailboxMemberFindUnique.mockImplementationOnce(async () => {
@@ -635,66 +610,48 @@ describe("hosted runtime internal web routes", () => {
     },
   );
 
-  it("fetches mailbox DTOs by lane cursor without hydrating sidecar payload bodies", async () => {
+  it("forwards mailbox lane cursors and returns DTOs without hydrating sidecar payload bodies", async () => {
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce(
       buildRuntimeMailboxAccessRecord(),
     );
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "11",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "0",
-        lane: "system",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-1",
-          expiresAt: null,
-          id: "mailbox_item_1",
-          kind: "conversation.message",
+          consumedSeq: "11",
           lane: "conversation",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
-          payloadInlineCiphertext: "cipher_inline_1",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
         },
         {
-          createdAt: FIXED_NOW,
+          consumedSeq: "0",
+          lane: "system",
+        },
+      ],
+      items: [
+        buildMailboxItem({
+          dedupeKey: "conversation-dedupe-1",
+          id: "mailbox_item_1",
+        }),
+        buildMailboxItem({
           dedupeKey: "system-dedupe-1",
-          expiresAt: null,
           id: "mailbox_item_2",
           kind: "assistant.notification.requested",
           lane: "system",
           laneSeq: "3",
-          occurredAt: FIXED_NOW,
           payloadBytes: 128000,
           payloadInlineCiphertext: null,
           payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "conversation",
+          maxSeq: "12",
+        },
+        {
+          lane: "system",
+          maxSeq: "3",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "12",
-      },
-      {
-        lane: "system",
-        maxSeq: "3",
-      },
-    ]);
 
     const response = await mailboxFetchRoute.POST(jsonRequest(
       "/api/internal/hosted-mailbox/fetch",
@@ -717,7 +674,7 @@ describe("hosted runtime internal web routes", () => {
     const payload = parseHostedMailboxFetchResponse(await response.json());
 
     expect(response.status).toBe(200);
-    expect(mocks.requireHostedCloudflareCallbackRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.requireHostedCloudflareCallbackJsonRequest).toHaveBeenCalledTimes(1);
     expect(mocks.fetchHostedRuntimeMailboxProjection).toHaveBeenCalledTimes(1);
     expect(mocks.hostedRuntimeMailboxMemberFindUnique).toHaveBeenCalledTimes(1);
     expect(mocks.readHostedMemberAssistantModelPreference).not.toHaveBeenCalled();
@@ -731,21 +688,6 @@ describe("hosted runtime internal web routes", () => {
         },
         {
           importedSeq: "2",
-          lane: "system",
-        },
-      ],
-      limitPerLane: 10,
-      now: expect.any(Date),
-      userId: "member_routes_1",
-    });
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).toHaveBeenCalledWith({
-      lanes: [
-        {
-          afterSeq: "11",
-          lane: "conversation",
-        },
-        {
-          afterSeq: "2",
           lane: "system",
         },
       ],
@@ -817,71 +759,6 @@ describe("hosted runtime internal web routes", () => {
     expect(payload.items).toHaveLength(items.length);
   });
 
-  it("returns group mailbox work without a sponsorship moment store", async () => {
-    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce(
-      buildRuntimeMailboxAccessRecord({
-        threadContainer: { owner: buildRuntimeMailboxAccessRecord() },
-      }),
-    );
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "11",
-        lane: "conversation",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
-        {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-1",
-          expiresAt: null,
-          id: "mailbox_item_1",
-          kind: "conversation.message",
-          lane: "conversation",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
-          payloadInlineCiphertext: "cipher_inline_1",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
-        },
-      ],
-    });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "12",
-      },
-    ]);
-
-    const response = await mailboxFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/fetch",
-      {
-        cursorMode: "imported_seq",
-        lanes: [
-          {
-            importedSeq: "11",
-            lane: "conversation",
-          },
-        ],
-        limitPerLane: 10,
-        requestId: "request_mailbox_fetch_without_bit",
-      },
-    ));
-    const payload = parseHostedMailboxFetchResponse(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(payload).not.toHaveProperty("groupRunningBit");
-    expect(payload.items).toHaveLength(1);
-    expect(payload.items[0]).toMatchObject({
-      id: "mailbox_item_1",
-      lane: "conversation",
-      laneSeq: "12",
-    });
-  });
-
   it("keeps participant-backed group access", async () => {
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce(
       buildRuntimeMailboxAccessRecord({
@@ -914,200 +791,42 @@ describe("hosted runtime internal web routes", () => {
     expect(mocks.readHostedMemberAssistantModelPreference).not.toHaveBeenCalled();
   });
 
-  it("fetches after the local imported watermark while returning the consumed floor", async () => {
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "13",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "1",
-        lane: "system",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [],
-    });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "14",
-      },
-      {
-        lane: "system",
-        maxSeq: "8",
-      },
-    ]);
-
-    const response = await mailboxFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/fetch",
-      {
-        cursorMode: "imported_seq",
-        lanes: [
-          {
-            importedSeq: "14",
-            lane: "conversation",
-          },
-          {
-            importedSeq: "8",
-            lane: "system",
-          },
-        ],
-        limitPerLane: 10,
-        requestId: "request_mailbox_fetch_replay",
-      },
-    ));
-    const payload = parseHostedMailboxFetchResponse(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(mocks.readHostedMailboxConsumedSeqByLane).toHaveBeenCalledWith({
-      lanes: ["conversation", "system"],
-      userId: "member_routes_1",
-    });
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).toHaveBeenCalledWith({
-      lanes: [
-        {
-          afterSeq: "14",
-          lane: "conversation",
-        },
-        {
-          afterSeq: "8",
-          lane: "system",
-        },
-      ],
-      limitPerLane: 10,
-      now: expect.any(Date),
-      userId: "member_routes_1",
-    });
-    expect(payload.consumedSeqByLane).toEqual([
-      {
-        consumedSeq: "13",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "1",
-        lane: "system",
-      },
-    ]);
-    expect(payload.items).toHaveLength(0);
-  });
-
-  it("anchors legacy conversation fetches at the consumed floor without rewinding system", async () => {
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "13",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "1",
-        lane: "system",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [],
-    });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "14",
-      },
-      {
-        lane: "system",
-        maxSeq: "8",
-      },
-    ]);
-
-    const response = await mailboxFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/fetch",
-      {
-        lanes: [
-          {
-            importedSeq: "14",
-            lane: "conversation",
-          },
-          {
-            importedSeq: "8",
-            lane: "system",
-          },
-        ],
-        limitPerLane: 10,
-        requestId: "request_mailbox_fetch_legacy_replay",
-      },
-    ));
-    const payload = parseHostedMailboxFetchResponse(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).toHaveBeenCalledWith({
-      lanes: [
-        {
-          afterSeq: "13",
-          lane: "conversation",
-        },
-        {
-          afterSeq: "8",
-          lane: "system",
-        },
-      ],
-      limitPerLane: 10,
-      now: expect.any(Date),
-      userId: "member_routes_1",
-    });
-    expect(payload.consumedSeqByLane).toEqual([
-      {
-        consumedSeq: "13",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "1",
-        lane: "system",
-      },
-    ]);
-  });
-
   it("does not strand ungated system work behind consumed conversation metadata when access is denied", async () => {
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
       status: "denied",
     });
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "13",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "1",
-        lane: "system",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
+          consumedSeq: "13",
+          lane: "conversation",
+        },
+        {
+          consumedSeq: "1",
+          lane: "system",
+        },
+      ],
+      items: [
+        buildMailboxItem({
           dedupeKey: "browser-vault-dedupe-denied-replay",
-          expiresAt: null,
           id: "mailbox_browser_vault_denied_replay",
           kind: "runtime.browser-vault-refresh-requested",
           lane: "system",
           laneSeq: "2",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
           payloadInlineCiphertext: "cipher_inline_browser_vault_denied_replay",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "conversation",
+          maxSeq: "14",
+        },
+        {
+          lane: "system",
+          maxSeq: "2",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "14",
-      },
-      {
-        lane: "system",
-        maxSeq: "2",
-      },
-    ]);
 
     const response = await mailboxFetchRoute.POST(jsonRequest(
       "/api/internal/hosted-mailbox/fetch",
@@ -1130,145 +849,38 @@ describe("hosted runtime internal web routes", () => {
     const payload = parseHostedMailboxFetchResponse(await response.json());
 
     expect(response.status).toBe(200);
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).toHaveBeenCalledWith({
-      lanes: [
-        {
-          afterSeq: "14",
-          lane: "conversation",
-        },
-        {
-          afterSeq: "1",
-          lane: "system",
-        },
-      ],
-      limitPerLane: 10,
-      now: expect.any(Date),
-      userId: "member_routes_1",
-    });
     expect(payload.items.map((item) => item.id)).toEqual([
       "mailbox_browser_vault_denied_replay",
     ]);
     expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
   });
 
-  it("fetches the fresh tail when local import is ahead of consume", async () => {
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "0",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "0",
-        lane: "system",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
-        {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-fresh-251",
-          expiresAt: null,
-          id: "mailbox_item_fresh_251",
-          kind: "conversation.message",
-          lane: "conversation",
-          laneSeq: "251",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
-          payloadInlineCiphertext: "cipher_inline_fresh_251",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
-        },
-      ],
-    });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "251",
-      },
-      {
-        lane: "system",
-        maxSeq: "0",
-      },
-    ]);
-
-    const response = await mailboxFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/fetch",
-      {
-        cursorMode: "imported_seq",
-        lanes: [
-          {
-            importedSeq: "250",
-            lane: "conversation",
-          },
-          {
-            importedSeq: "0",
-            lane: "system",
-          },
-        ],
-        limitPerLane: 10,
-        requestId: "request_mailbox_fetch_recovery",
-      },
-    ));
-    const payload = parseHostedMailboxFetchResponse(await response.json());
-
-    expect(response.status).toBe(200);
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).toHaveBeenCalledWith({
-      lanes: [
-        {
-          afterSeq: "250",
-          lane: "conversation",
-        },
-        {
-          afterSeq: "0",
-          lane: "system",
-        },
-      ],
-      limitPerLane: 10,
-      now: expect.any(Date),
-      userId: "member_routes_1",
-    });
-    expect(payload.items).toHaveLength(1);
-    expect(payload.items[0]?.laneSeq).toBe("251");
-  });
-
   it("does not AI-gate consumed-ahead restored context when access is denied", async () => {
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
       status: "denied",
     });
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "250",
-        lane: "conversation",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-consumed-context-001",
-          expiresAt: null,
-          id: "mailbox_item_consumed_context_001",
-          kind: "conversation.message",
+          consumedSeq: "250",
           lane: "conversation",
+        },
+      ],
+      items: [
+        buildMailboxItem({
+          dedupeKey: "conversation-dedupe-consumed-context-001",
+          id: "mailbox_item_consumed_context_001",
           laneSeq: "1",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
           payloadInlineCiphertext: "cipher_inline_consumed_context_001",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "conversation",
+          maxSeq: "251",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "251",
-      },
-    ]);
 
     const response = await mailboxFetchRoute.POST(jsonRequest(
       "/api/internal/hosted-mailbox/fetch",
@@ -1286,17 +898,6 @@ describe("hosted runtime internal web routes", () => {
     const payload = parseHostedMailboxFetchResponse(await response.json());
 
     expect(response.status).toBe(200);
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).toHaveBeenCalledWith({
-      lanes: [
-        {
-          afterSeq: "0",
-          lane: "conversation",
-        },
-      ],
-      limitPerLane: 2,
-      now: expect.any(Date),
-      userId: "member_routes_1",
-    });
     expect(payload.items.map((item) => item.id)).toEqual([
       "mailbox_item_consumed_context_001",
     ]);
@@ -1307,62 +908,45 @@ describe("hosted runtime internal web routes", () => {
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
       status: "denied",
     });
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "13",
-        lane: "conversation",
-      },
-      {
-        consumedSeq: "1",
-        lane: "system",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
+          consumedSeq: "13",
+          lane: "conversation",
+        },
+        {
+          consumedSeq: "1",
+          lane: "system",
+        },
+      ],
+      items: [
+        buildMailboxItem({
           dedupeKey: "conversation-dedupe-tombstone-denied",
           expiresAt: FIXED_NOW,
           id: "mailbox_item_tombstone_denied",
-          kind: "conversation.message",
-          lane: "conversation",
           laneSeq: "14",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
           payloadInlineCiphertext: null,
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
-        },
-        {
-          createdAt: FIXED_NOW,
+        }),
+        buildMailboxItem({
           dedupeKey: "browser-vault-dedupe-tombstone-denied",
-          expiresAt: null,
           id: "mailbox_browser_vault_tombstone_denied",
           kind: "runtime.browser-vault-refresh-requested",
           lane: "system",
           laneSeq: "2",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
           payloadInlineCiphertext: "cipher_inline_browser_vault_tombstone_denied",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "conversation",
+          maxSeq: "14",
+        },
+        {
+          lane: "system",
+          maxSeq: "2",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "14",
-      },
-      {
-        lane: "system",
-        maxSeq: "2",
-      },
-    ]);
 
     const response = await mailboxFetchRoute.POST(jsonRequest(
       "/api/internal/hosted-mailbox/fetch",
@@ -1410,7 +994,6 @@ describe("hosted runtime internal web routes", () => {
 
     expect(response.status).toBe(403);
     expect(mocks.fetchHostedRuntimeMailboxProjection).not.toHaveBeenCalled();
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).not.toHaveBeenCalled();
     expect(mocks.readHostedMailboxMaxSeqByLane).not.toHaveBeenCalled();
   });
 
@@ -1441,43 +1024,31 @@ describe("hosted runtime internal web routes", () => {
 
     expect(response.status).toBe(403);
     expect(mocks.fetchHostedRuntimeMailboxProjection).not.toHaveBeenCalled();
-    expect(mocks.fetchHostedMailboxItemsAfterLaneCursors).not.toHaveBeenCalled();
     expect(mocks.readHostedMailboxMaxSeqByLane).not.toHaveBeenCalled();
   });
 
   it("projects low usage only with an allowed conversation mailbox batch", async () => {
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "11",
-        lane: "conversation",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-low",
-          expiresAt: null,
-          id: "mailbox_item_low",
-          kind: "conversation.message",
+          consumedSeq: "11",
           lane: "conversation",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
+        },
+      ],
+      items: [
+        buildMailboxItem({
+          dedupeKey: "conversation-dedupe-low",
+          id: "mailbox_item_low",
           payloadInlineCiphertext: "cipher_inline_low",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "conversation",
+          maxSeq: "12",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "12",
-      },
-    ]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValueOnce({
       status: "allowed",
       usageRunningLow: true,
@@ -1516,38 +1087,28 @@ describe("hosted runtime internal web routes", () => {
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce(
       buildRuntimeMailboxAccessRecord(),
     );
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "11",
-        lane: "conversation",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-denied",
-          expiresAt: null,
-          id: "mailbox_item_denied",
-          kind: "conversation.message",
+          consumedSeq: "11",
           lane: "conversation",
+        },
+      ],
+      items: [
+        buildMailboxItem({
+          dedupeKey: "conversation-dedupe-denied",
+          id: "mailbox_item_denied",
           laneSeq: "13",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
           payloadInlineCiphertext: "cipher_inline_denied",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "conversation",
+          maxSeq: "13",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "conversation",
-        maxSeq: "13",
-      },
-    ]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValueOnce({
       status: "denied",
     });
@@ -1590,154 +1151,75 @@ describe("hosted runtime internal web routes", () => {
     });
   });
 
-  it("does not AI-gate manual runtime-control mailbox imports", async () => {
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
-        {
-          createdAt: FIXED_NOW,
-          dedupeKey: "manual-dedupe-denied",
-          expiresAt: null,
-          id: "mailbox_manual_denied",
-          kind: "runtime.manual-requested",
-          lane: "system",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
-          payloadInlineCiphertext: "cipher_inline_denied",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
-        },
-      ],
-    });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
+  it.each([
+    "runtime.manual-requested",
+    "runtime.browser-vault-refresh-requested",
+  ] as const)("imports system work without an AI gate: %s", async (kind) => {
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "denied" });
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [{ lane: "system", consumedSeq: "11" }],
+      items: [buildMailboxItem({
+        dedupeKey: "system-dedupe",
+        id: "mailbox_system",
+        kind,
         lane: "system",
-        maxSeq: "12",
-      },
-    ]);
-    const response = await mailboxFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/fetch",
-      {
-        lanes: [
-          {
-            importedSeq: "11",
-            lane: "system",
-          },
-        ],
-        limitPerLane: 10,
-        requestId: "request_mailbox_fetch_manual_denied",
-      },
-    ));
-
-    expect(response.status).toBe(200);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-  });
-
-  it("does not AI-gate non-manual system mailbox consumption", async () => {
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
-        {
-          createdAt: FIXED_NOW,
-          dedupeKey: "browser-vault-dedupe",
-          expiresAt: null,
-          id: "mailbox_browser_vault",
-          kind: "runtime.browser-vault-refresh-requested",
-          lane: "system",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
-          payloadInlineCiphertext: "cipher_inline_browser_vault",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
-        },
-      ],
+      })],
+      maxSeqByLane: [{ lane: "system", maxSeq: "12" }],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "system",
-        maxSeq: "12",
-      },
-    ]);
 
     const response = await mailboxFetchRoute.POST(jsonRequest(
       "/api/internal/hosted-mailbox/fetch",
       {
-        lanes: [
-          {
-            importedSeq: "11",
-            lane: "system",
-          },
-        ],
+        lanes: [{ importedSeq: "11", lane: "system" }],
         limitPerLane: 10,
-        requestId: "request_mailbox_fetch_browser_vault",
+        requestId: "request_system_fetch",
       },
     ));
 
     expect(response.status).toBe(200);
+    expect(parseHostedMailboxFetchResponse(await response.json()).items).toMatchObject([
+      { id: "mailbox_system", kind, laneSeq: "12" },
+    ]);
     expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
   });
 
   it("gates the whole mixed mailbox fetch batch when any item needs the AI usage gate", async () => {
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "11",
-        lane: "system",
-      },
-      {
-        consumedSeq: "11",
-        lane: "conversation",
-      },
-    ]);
-    mocks.fetchHostedMailboxItemsAfterLaneCursors.mockResolvedValue({
-      items: [
+    mocks.fetchHostedRuntimeMailboxProjection.mockResolvedValueOnce({
+      consumedSeqByLane: [
         {
-          createdAt: FIXED_NOW,
+          consumedSeq: "11",
+          lane: "system",
+        },
+        {
+          consumedSeq: "11",
+          lane: "conversation",
+        },
+      ],
+      items: [
+        buildMailboxItem({
           dedupeKey: "browser-vault-dedupe-mixed",
-          expiresAt: null,
           id: "mailbox_browser_vault_mixed",
           kind: "runtime.browser-vault-refresh-requested",
           lane: "system",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
           payloadInlineCiphertext: "cipher_inline_browser_vault_mixed",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+        }),
+        buildMailboxItem({
+          dedupeKey: "conversation-dedupe-mixed",
+          id: "mailbox_item_mixed",
+          payloadInlineCiphertext: "cipher_inline_mixed",
+        }),
+      ],
+      maxSeqByLane: [
+        {
+          lane: "system",
+          maxSeq: "12",
         },
         {
-          createdAt: FIXED_NOW,
-          dedupeKey: "conversation-dedupe-mixed",
-          expiresAt: null,
-          id: "mailbox_item_mixed",
-          kind: "conversation.message",
           lane: "conversation",
-          laneSeq: "12",
-          occurredAt: FIXED_NOW,
-          payloadBytes: 64,
-          payloadInlineCiphertext: "cipher_inline_mixed",
-          payloadRef: null,
-          payloadSchema: "murph.hosted-mailbox-item.v1",
-          updatedAt: FIXED_NOW,
-          userId: "member_routes_1",
+          maxSeq: "12",
         },
       ],
     });
-    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
-      {
-        lane: "system",
-        maxSeq: "12",
-      },
-      {
-        lane: "conversation",
-        maxSeq: "12",
-      },
-    ]);
     mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValueOnce({
       status: "denied",
     });
@@ -1783,6 +1265,9 @@ describe("hosted runtime internal web routes", () => {
   });
 
   it("fetches a mailbox payload sidecar through the separate signed route", async () => {
+    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
+      { lane: "conversation", consumedSeq: "11" },
+    ]);
     const item = {
       id: "mailbox_item_2",
       kind: "conversation.message",
@@ -1831,128 +1316,95 @@ describe("hosted runtime internal web routes", () => {
     expect(JSON.stringify(payload)).not.toContain(UNSAFE_SENTINEL);
   });
 
-  it("rejects mailbox payload fetches for inactive members", async () => {
-    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce(buildRuntimeMailboxAccessRecord({
-      suspendedAt: new Date("2026-04-26T00:00:00.000Z"),
-    }));
-
-    const response = await mailboxPayloadFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/payload/fetch",
-      {
-        dedupeKey: "dedupe_item_2",
-        mailboxItemId: "mailbox_item_2",
-        payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-        requestId: "request_payload_fetch_inactive",
-      },
-    ));
-
-    expect(response.status).toBe(403);
-    expect(mocks.fetchHostedMailboxPayload).not.toHaveBeenCalled();
-  });
-
-  it("rejects conversation mailbox payload fetches when the AI usage gate denies runtime consumption", async () => {
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "11",
-        lane: "conversation",
-      },
-    ]);
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
+  it.each([
+    {
+      scenario: "inactive member",
+      item: {},
+      consumedSeq: "11",
+      inactive: true,
+      status: 403,
+      usageReads: 0,
+      cursorReads: 0,
+      matches: true,
+    },
+    {
+      scenario: "fresh denied conversation",
+      item: {},
+      consumedSeq: "11",
+      inactive: false,
+      status: 403,
+      usageReads: 1,
+      cursorReads: 1,
+      matches: true,
+    },
+    {
+      scenario: "manual runtime control",
+      item: { kind: "runtime.manual-requested", lane: "system" },
+      consumedSeq: "11",
+      inactive: false,
+      status: 200,
+      usageReads: 0,
+      cursorReads: 0,
+      matches: true,
+    },
+    {
+      scenario: "consumed conversation replay",
+      item: { laneSeq: "14" },
+      consumedSeq: "14",
+      inactive: false,
+      status: 200,
+      usageReads: 0,
+      cursorReads: 1,
+      matches: true,
+    },
+    {
+      scenario: "mismatched mailbox identity",
+      item: { id: "mailbox_item_other" },
+      consumedSeq: "11",
+      inactive: false,
+      status: 200,
+      usageReads: 0,
+      cursorReads: 0,
+      matches: false,
+    },
+    {
+      scenario: "browser vault refresh",
+      item: { kind: "runtime.browser-vault-refresh-requested", lane: "system" },
+      consumedSeq: "11",
+      inactive: false,
+      status: 200,
+      usageReads: 0,
+      cursorReads: 0,
+      matches: true,
+    },
+  ] as const)("authorizes sidecar payloads independently: $scenario", async ({ item: overrides, consumedSeq, inactive, status, usageReads, cursorReads, matches }) => {
+    if (inactive) {
+      mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce(buildRuntimeMailboxAccessRecord({
+        suspendedAt: new Date(FIXED_NOW),
+      }));
+    }
+    const item = buildMailboxItem({
+      dedupeKey: "dedupe_item_2",
       id: "mailbox_item_2",
-      kind: "conversation.message",
-      lane: "conversation",
-      laneSeq: "12",
       payloadInlineCiphertext: null,
       payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-      userId: "member_routes_1",
+      ...overrides,
     });
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValueOnce({
-      status: "denied",
-    });
-
-    const response = await mailboxPayloadFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/payload/fetch",
-      {
-        dedupeKey: "dedupe_item_2",
-        mailboxItemId: "mailbox_item_2",
-        payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-        requestId: "request_payload_fetch_usage_denied",
-      },
-    ));
-
-    expect(response.status).toBe(403);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
-      mode: "read_first",
-      prisma: expect.objectContaining({ kind: "prisma" }),
-      userId: "member_routes_1",
-    });
-    expect(mocks.fetchHostedMailboxPayload).not.toHaveBeenCalled();
-  });
-
-  it("does not AI-gate manual runtime-control mailbox payload imports", async () => {
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
-      id: "mailbox_manual_2",
-      kind: "runtime.manual-requested",
-      lane: "system",
-      laneSeq: "12",
-      userId: "member_routes_1",
-    });
-    mocks.fetchHostedMailboxPayload.mockResolvedValue({
-      fetchedAt: FIXED_NOW,
-      payload: {
-        createdAt: FIXED_NOW,
-        mailboxItemId: "mailbox_manual_2",
-        payloadCiphertext: "cipher_ref_manual",
-        payloadSchema: "murph.hosted-mailbox-payload.v1",
-        userId: "member_routes_1",
-      },
-      unavailable: null,
-    });
-
-    const response = await mailboxPayloadFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/payload/fetch",
-      {
-        dedupeKey: "manual-dedupe-2",
-        mailboxItemId: "mailbox_manual_2",
-        payloadRef: "hosted-mailbox-payload:mailbox_manual_2",
-        requestId: "request_payload_fetch_manual_denied",
-      },
-    ));
-
-    expect(response.status).toBe(200);
-    expect(mocks.readHostedMailboxConsumedSeqByLane).not.toHaveBeenCalled();
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-    expect(mocks.fetchHostedMailboxPayload).toHaveBeenCalled();
-  });
-
-  it("does not AI-gate consumed conversation mailbox payload replay", async () => {
-    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
-      status: "denied",
-    });
-    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValueOnce([
-      {
-        consumedSeq: "14",
-        lane: "conversation",
-      },
+    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValue(item);
+    mocks.readHostedMailboxConsumedSeqByLane.mockResolvedValue([
+      { lane: "conversation", consumedSeq },
     ]);
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
-      id: "mailbox_item_2",
-      kind: "conversation.message",
-      lane: "conversation",
-      laneSeq: "14",
-      payloadInlineCiphertext: null,
-      payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-      userId: "member_routes_1",
-    });
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "denied" });
     mocks.fetchHostedMailboxPayload.mockResolvedValue({
       fetchedAt: FIXED_NOW,
-      payload: {
+      payload: matches ? {
         createdAt: FIXED_NOW,
         mailboxItemId: "mailbox_item_2",
-        payloadCiphertext: "payload_cipher_2",
+        payloadCiphertext: "cipher_ref_2",
         payloadSchema: "murph.hosted-mailbox-payload.v1",
         userId: "member_routes_1",
-      },
+      } : null,
+      unavailable: matches ? null : { code: "not_found", retryable: false },
     });
 
     const response = await mailboxPayloadFetchRoute.POST(jsonRequest(
@@ -1961,100 +1413,33 @@ describe("hosted runtime internal web routes", () => {
         dedupeKey: "dedupe_item_2",
         mailboxItemId: "mailbox_item_2",
         payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-        requestId: "request_payload_fetch_replay_denied",
+        requestId: "request_payload_authorization",
       },
     ));
 
-    expect(response.status).toBe(200);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-    expect(mocks.fetchHostedMailboxPayload).toHaveBeenCalledWith({
-      prisma: expect.objectContaining({ kind: "prisma" }),
-      item: expect.objectContaining({
-        id: "mailbox_item_2",
-        laneSeq: "14",
+    expect(response.status).toBe(status);
+    expect(mocks.readHostedMailboxConsumedSeqByLane).toHaveBeenCalledTimes(cursorReads);
+    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledTimes(usageReads);
+    if (usageReads) {
+      expect(mocks.hostedRuntimeMailboxMemberFindUnique).toHaveBeenCalledTimes(1);
+      expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
+        memberState: buildRuntimeMailboxAccessRecord(),
+        mode: "read_first",
+        prisma: expect.objectContaining({ kind: "prisma" }),
         userId: "member_routes_1",
-      }),
-      payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-    });
-  });
-
-  it("does not AI-gate mismatched mailbox payload metadata", async () => {
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
-      id: "mailbox_item_other",
-      kind: "conversation.message",
-      lane: "conversation",
-      laneSeq: "12",
-      userId: "member_routes_1",
-    });
-    mocks.fetchHostedMailboxPayload.mockResolvedValue({
-      fetchedAt: FIXED_NOW,
-      payload: null,
-      unavailable: {
-        code: "not_found",
-        retryable: false,
-      },
-    });
-
-    const response = await mailboxPayloadFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/payload/fetch",
-      {
-        dedupeKey: "dedupe_item_2",
-        mailboxItemId: "mailbox_item_2",
+      });
+    }
+    if (status === 403) {
+      expect(mocks.fetchHostedMailboxPayload).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.fetchHostedMailboxPayload).toHaveBeenCalledExactlyOnceWith({
+        prisma: expect.objectContaining({ kind: "prisma" }),
+        item: matches ? item : null,
         payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-        requestId: "request_payload_fetch_mismatched_metadata",
-      },
-    ));
-
-    expect(response.status).toBe(200);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-    expect(mocks.fetchHostedMailboxPayload).toHaveBeenCalledWith({
-      prisma: expect.objectContaining({ kind: "prisma" }),
-      item: null,
-      payloadRef: MAILBOX_ITEM_2_PAYLOAD_REF,
-    });
-  });
-
-  it("does not AI-gate non-manual system mailbox payload fetches", async () => {
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
-      id: "mailbox_browser_vault",
-      kind: "runtime.browser-vault-refresh-requested",
-      lane: "system",
-      laneSeq: "12",
-      userId: "member_routes_1",
-    });
-    mocks.fetchHostedMailboxPayload.mockResolvedValue({
-      fetchedAt: FIXED_NOW,
-      payload: {
-        createdAt: FIXED_NOW,
-        mailboxItemId: "mailbox_browser_vault",
-        payloadCiphertext: "cipher_ref_browser_vault",
-        payloadSchema: "murph.hosted-mailbox-payload.v1",
-        userId: "member_routes_1",
-      },
-      unavailable: null,
-    });
-
-    const response = await mailboxPayloadFetchRoute.POST(jsonRequest(
-      "/api/internal/hosted-mailbox/payload/fetch",
-      {
-        dedupeKey: "dedupe_browser_vault",
-        mailboxItemId: "mailbox_browser_vault",
-        payloadRef: "hosted-mailbox-payload:mailbox_browser_vault",
-        requestId: "request_payload_fetch_browser_vault",
-      },
-    ));
-
-    expect(response.status).toBe(200);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).not.toHaveBeenCalled();
-    expect(mocks.fetchHostedMailboxPayload).toHaveBeenCalledWith({
-      prisma: expect.objectContaining({ kind: "prisma" }),
-      item: expect.objectContaining({
-        id: "mailbox_browser_vault",
-        lane: "system",
-        userId: "member_routes_1",
-      }),
-      payloadRef: "hosted-mailbox-payload:mailbox_browser_vault",
-    });
+      });
+      const payload = parseHostedMailboxPayloadFetchResponse(await response.json());
+      expect(payload.payload?.payloadCiphertext ?? null).toBe(matches ? "cipher_ref_2" : null);
+    }
   });
 
   it("starts the usage read while workspace and preference reads are still pending", async () => {
@@ -2093,11 +1478,11 @@ describe("hosted runtime internal web routes", () => {
     expect(response.status).toBe(200);
     expect(payload.hostedAssistantSubagentModelOverridesAllowed).toBe(false);
     expect(payload.platformAiUsageAllowed).toBe(false);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
+    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith(expect.objectContaining({
       mode: "read_only",
       prisma: expect.any(Object),
       userId: "member_routes_1",
-    });
+    }));
   });
 
   it.each([
@@ -2141,9 +1526,192 @@ describe("hosted runtime internal web routes", () => {
     expect(workspace.hostedAssistantAstraAllowed).toBe(astraAllowed);
     expect(workspace.hostedAssistantPriorityUntil).toBe(!group
       ? "2026-09-24T12:00:00.000Z" : undefined);
-    // Every listed paid plan (and every group) may select Sol; Astra stays
-    // independently restricted by the assertion above.
-    expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(true);
+    // Every listed paid personal plan may select Sol for subagents; groups stay
+    // inherited on their route's default model/effort, and Astra stays restricted above.
+    expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(!group);
+  });
+
+  it("preloads approved customConnections only on fresh-claim reads, skips tools JSON, falls back without losing assistant settings, and omits invalid rows", async () => {
+    const { EMPTY_APPROVED_CATALOG_DIGEST } = await import("@/src/lib/custom-connections/catalog");
+    const { readHostedWorkspaceStartPayload } = await import("@/src/lib/hosted-workspace/read-response");
+    const catalogA = "a".repeat(43);
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({ version: "4" }));
+
+    // 0. Standalone GET /api/internal/hosted-workspace never selects or discloses customConnections.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "active",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const standaloneGetResponse = await workspaceRoute.GET(new Request("https://join.example.test/api/internal/hosted-workspace"));
+    expect(standaloneGetResponse.status).toBe(200);
+    expect(parseHostedWorkspaceReadResponse(await standaloneGetResponse.json()).customConnections).toBeUndefined();
+    const lastStandaloneArgs = mocks.hostedRuntimeMailboxMemberFindUnique.mock.calls.at(-1)?.[0] as { select?: Record<string, unknown> } | undefined;
+    expect(lastStandaloneArgs?.select?.customConnections).toBeUndefined();
+
+    const prisma = createPrismaClientStub();
+
+    // 1. Fresh claim (includeCustomConnections: true) projects approved connections without selecting tools JSON.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "active",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+        { catalog: EMPTY_APPROVED_CATALOG_DIGEST, generation: 1, id: "cc_off", slug: "off_conn" },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const activeClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(activeClaim.workspaceRead.customConnections).toEqual([
+      { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+    ]);
+    const lastClaimArgs = mocks.hostedRuntimeMailboxMemberFindUnique.mock.calls.at(-1)?.[0] as {
+      select?: { customConnections?: { select?: Record<string, unknown>; where?: Record<string, unknown> } };
+    } | undefined;
+    expect(lastClaimArgs?.select?.customConnections?.select).toEqual({
+      catalog: true,
+      generation: true,
+      id: true,
+      slug: true,
+    });
+    expect(lastClaimArgs?.select?.customConnections?.where).toEqual({
+      catalog: { not: EMPTY_APPROVED_CATALOG_DIGEST },
+      status: "on",
+    });
+
+    // 2. Group thread container always preloads an empty manifest.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "not_started",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+      ],
+      suspendedAt: null,
+      threadContainer: { memberId: "synthetic_group_member", monthlyUsageLimitUsdMicros: 1_000_000n, owner: { accountGroupMemberships: [], billingStatus: "active", suspendedAt: null } },
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const groupClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(groupClaim.workspaceRead.customConnections).toEqual([]);
+
+    // 3. Activation-proof-only member with active connections omits preload so container falls back.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "incomplete",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const incompleteClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(incompleteClaim.workspaceRead.customConnections).toBeUndefined();
+
+    // 4. Invalid catalog digest omits preload instead of failing workspace read.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "active",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: "invalid-short-catalog", generation: 2, id: "cc_bad_catalog", slug: "bad_catalog" },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const badCatalogClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(badCatalogClaim.workspaceRead.workspace?.version).toBe("4");
+    expect(badCatalogClaim.workspaceRead.customConnections).toBeUndefined();
+
+    // 5. Enriched claim query failure falls back once to base member select, preserving assistant settings and omitting preload.
+    const { readHostedMemberAssistantModelPreference: realReadHostedMemberAssistantModelPreference } = await vi.importActual<
+      typeof import("@/src/lib/hosted-onboarding/assistant-model-preference")
+    >("@/src/lib/hosted-onboarding/assistant-model-preference");
+    mocks.readHostedMemberAssistantModelPreference.mockImplementationOnce(realReadHostedMemberAssistantModelPreference);
+    mocks.hostedRuntimeMailboxMemberFindUnique
+      .mockRejectedValueOnce(new Error("customConnections relation unavailable"))
+      .mockResolvedValueOnce({
+        accountGroupMemberships: [],
+        assistantModelPreference: "gpt-6.2-sol",
+        assistantReasoningEffortPreference: "high",
+        billingRef: {
+          currentBillingPhase: "paid",
+          currentBillingPlanCode: "launch_max_monthly",
+          currentCheckoutOffer: null,
+          currentPeriodEnd: null,
+          currentPeriodStart: null,
+          stripeSubscriptionLookupKey: null,
+        },
+        billingStatus: "active",
+        consentGrants: [],
+        createdAt: new Date("2026-09-23T12:00:00Z"),
+        suspendedAt: null,
+        threadContainer: null,
+        usageCreditBalanceUsdMicros: 0n,
+        usageCreditLedgerVersion: 0n,
+      });
+    const fallbackClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(fallbackClaim.workspaceRead.customConnections).toBeUndefined();
+    expect(fallbackClaim.workspaceRead.hostedAssistantModelOverride).toBe("gpt-6.2-sol");
+    expect(fallbackClaim.workspaceRead.hostedAssistantReasoningEffortOverride).toBe("high");
+    expect(fallbackClaim.workspaceRead.hostedAssistantAstraAllowed).toBe(true);
+    expect(fallbackClaim.workspaceRead.platformAiUsageAllowed).toBe(true);
   });
 
   describe("checkpoint failure observations", () => {
@@ -2173,7 +1741,7 @@ describe("hosted runtime internal web routes", () => {
       });
     });
 
-    it("distinguishes independent schema and publication failures with identical HTTP 400 responses", async () => {
+    it("distinguishes caller schema rejection from a server publication failure", async () => {
       const malformed = await workspaceCheckpointRoute.POST(checkpointRequest({
         reason: UNSAFE_SENTINEL,
       }));
@@ -2182,7 +1750,7 @@ describe("hosted runtime internal web routes", () => {
       const publication = await workspaceCheckpointRoute.POST(checkpointRequest());
 
       expect(malformed.status).toBe(400);
-      expect(publication.status).toBe(malformed.status);
+      expect(publication.status).toBe(500);
       expect([...malformed.headers]).toEqual([
         ["cache-control", "no-store"],
         ["content-type", "application/json"],
@@ -2191,13 +1759,15 @@ describe("hosted runtime internal web routes", () => {
       expect(await malformed.clone().json()).toEqual({
         error: { code: "INVALID_REQUEST", message: "Invalid request." },
       });
-      expect(await publication.text()).toBe(await malformed.text());
+      expect(await publication.json()).toEqual({
+        error: { code: "INTERNAL_ERROR", message: "Internal error." },
+      });
       expect(mocks.checkpointHostedWorkspace).toHaveBeenCalledOnce();
       expect(mocks.after).not.toHaveBeenCalled();
       // A later successful request must not inherit or overwrite either observation.
       expect((await workspaceCheckpointRoute.POST(checkpointRequest())).status).toBe(200);
       expect(diagnostics()).toEqual([
-        [failureMessage, { schema: failureSchema, stage: "request_schema", errorClass: "type_error" }],
+        [failureMessage, { schema: failureSchema, stage: "request_schema", errorClass: "request_input" }],
         [failureMessage, { schema: failureSchema, stage: "publication", errorClass: "type_error" }],
       ]);
     });
@@ -2258,7 +1828,7 @@ describe("hosted runtime internal web routes", () => {
         });
         expect(diagnostics()).toEqual([
           [failureMessage, {
-            schema: failureSchema, stage: "publication", errorClass: "type_error", errorCode,
+            schema: failureSchema, stage: "publication", errorClass: "error", errorCode,
           }],
         ]);
       } else {
@@ -2318,12 +1888,15 @@ describe("hosted runtime internal web routes", () => {
       }],
     ] as const)("observes %s at %s", async (_case, stage, request) => {
       const response = await workspaceCheckpointRoute.POST(request());
-      expect(response.status).toBe(400);
+      const callerRejection = stage === "request_body" || stage === "runtime_authority";
+      expect(response.status).toBe(callerRejection ? 400 : 500);
       expect(await response.json()).toEqual({
-        error: { code: "INVALID_REQUEST", message: "Invalid request." },
+        error: callerRejection
+          ? { code: "INVALID_REQUEST", message: "Invalid request." }
+          : { code: "INTERNAL_ERROR", message: "Internal error." },
       });
       expect(diagnostics()).toEqual([
-        [failureMessage, { schema: failureSchema, stage, errorClass: "type_error" }],
+        [failureMessage, { schema: failureSchema, stage, errorClass: callerRejection ? "request_input" : _case === "response schema after publication" ? "validation" : "type_error" }],
       ]);
       expect(mocks.checkpointHostedWorkspace).toHaveBeenCalledTimes(
         stage === "publication" || stage === "response" ? 1 : 0,
@@ -2340,14 +1913,14 @@ describe("hosted runtime internal web routes", () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ error: { code: "INVALID_JSON", message: "Invalid JSON." } });
       expect(diagnostics()).toEqual([
-        [failureMessage, { schema: failureSchema, stage: "request_body", errorClass: "error" }],
+        [failureMessage, { schema: failureSchema, stage: "request_body", errorClass: "request_input" }],
       ]);
       expect(mocks.checkpointHostedWorkspace).not.toHaveBeenCalled();
     });
 
     it.each([
-      ["type_error", new TypeError(UNSAFE_SENTINEL), 400],
-      ["range_error", new RangeError(UNSAFE_SENTINEL), 400],
+      ["type_error", new TypeError(UNSAFE_SENTINEL), 500],
+      ["range_error", new RangeError(UNSAFE_SENTINEL), 500],
       ["error", new Error(UNSAFE_SENTINEL), 500],
       ["non_error", { message: UNSAFE_SENTINEL }, 500],
     ] as const)("logs only the %s error class", async (errorClass, error, status) => {
@@ -2411,9 +1984,9 @@ describe("hosted runtime internal web routes", () => {
         new TypeError(UNSAFE_SENTINEL), code ? { code } : {},
       ));
       const response = await workspaceCheckpointRoute.POST(checkpointRequest());
-      expect(response.status).toBe(400);
+      expect(response.status).toBe(500);
       expect(await response.json()).toEqual({
-        error: { code: "INVALID_REQUEST", message: "Invalid request." },
+        error: { code: "INTERNAL_ERROR", message: "Internal error." },
       });
       expect(diagnostics()).toEqual([
         [failureMessage, {
@@ -2436,10 +2009,10 @@ describe("hosted runtime internal web routes", () => {
       version: "4",
     }));
     mocks.readHostedMemberAssistantModelPreference.mockResolvedValueOnce({
-      availableModels: ["gpt-6.1-sol"],
-      hostedAssistantModelOverride: "gpt-6.1-sol",
+      availableModels: ["gpt-6.2-sol"],
+      hostedAssistantModelOverride: "gpt-6.2-sol",
       hostedAssistantReasoningEffortOverride: "high",
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       reasoningEffort: "high",
       solAvailable: true,
     });
@@ -2475,7 +2048,7 @@ describe("hosted runtime internal web routes", () => {
     expect(parseHostedWorkspaceReadResponse(await readResponse.json()))
       .toMatchObject({
         hostedAssistantSubagentModelOverridesAllowed: true,
-        hostedAssistantModelOverride: "gpt-6.1-sol",
+        hostedAssistantModelOverride: "gpt-6.2-sol",
         hostedAssistantReasoningEffortOverride: "high",
         workspace: {
           nextDefaultProcessingWakeAt: "2026-04-26T00:08:00.000Z",
@@ -2487,10 +2060,10 @@ describe("hosted runtime internal web routes", () => {
           version: "4",
         },
       });
-    expect(mocks.readHostedMemberAssistantModelPreference).toHaveBeenCalledWith({
+    expect(mocks.readHostedMemberAssistantModelPreference).toHaveBeenCalledWith(expect.objectContaining({
       memberId: "member_routes_1",
       prisma: expect.any(Object),
-    });
+    }));
 
     const checkpointResponse = await workspaceCheckpointRoute.POST(jsonRequest(
       "/api/internal/hosted-workspace/checkpoint",
@@ -2964,6 +2537,33 @@ describe("hosted runtime internal web routes", () => {
     });
   });
 
+  it.each([1024, 1025])("bounds signed log member ids at admission: %i", async length => {
+    mocks.requireHostedCloudflareCallbackRequest.mockResolvedValueOnce("x".repeat(length));
+    mocks.recordHostedRuntimeLogs.mockResolvedValue(1);
+    const response = await runtimeLogRoute.POST(jsonRequest("/api/internal/hosted-runtime/log", {
+      entries: [{ at: FIXED_NOW, component: "mailbox", eventCode: "mailbox.imported", level: "info", phase: "import" }],
+    }));
+    expect(response.status).toBe(length === 1025 ? 400 : 200);
+    if (length === 1025) {
+      expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+      expect(mocks.recordHostedRuntimeLogs).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rejects a checkpoint snapshot outside its signed member namespace", async () => {
+    const objectKey = "users/bbbb/workspace-snapshots/snap_synthetic.snapshot.enc";
+    const response = await workspaceCheckpointRoute.POST(jsonRequest("/api/internal/hosted-workspace/checkpoint", {
+      attemptId: "run_synthetic", leaseGeneration: "1", expectedWorkspaceVersion: "7", reason: "idle_shutdown",
+      snapshotRef: { schema: "murph.hosted-workspace-snapshot.v2", userId: "member_routes_1", snapshotId: "snap_synthetic",
+        objectKey, createdAt: FIXED_NOW, upload: "direct-r2-presigned-put",
+        encryption: { scheme: "murph.hosted-workspace-snapshot-single-object.v1", aad: { schema: "murph.hosted-workspace-snapshot.v2", purpose: "workspace-snapshot", userId: "member_routes_1", snapshotId: "snap_synthetic", objectKey }, ivBase64: "AAAAAAAAAAAAAAAA", rootKeyId: "root_synthetic", wrappedDataKey: "wrapped_synthetic" },
+        archive: { compression: "zstd", format: "tar", encryptedByteSize: 128, encryptedObjectSha256: "a".repeat(64), plaintextArchiveSha256: "b".repeat(64), fileCount: 2, totalPlainBytes: 256 } },
+    }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+    expect(mocks.checkpointHostedWorkspace).not.toHaveBeenCalled();
+  });
+
   it("acknowledges stale runtime telemetry without persistence or a runtime signal", async () => {
     mocks.requireHostedCloudflareCallbackRequest.mockRejectedValueOnce(hostedOnboardingError({
       code: "HOSTED_RUNTIME_OWNER_STALE",
@@ -3343,7 +2943,6 @@ describe("hosted runtime internal web routes", () => {
 
     for (const milestone of [
       "pending_reply_admitted",
-      "foreground_input_selected",
       "assistant_input_accepted_for_execution",
     ] as const) {
       const response = await runtimeLatencyRoute.POST(jsonRequest(
@@ -3459,7 +3058,7 @@ describe("hosted runtime internal web routes", () => {
 
     expect(unsafeResponse.status).toBe(400);
     expect(mocks.recordHostedIngressAssistantInputStaged).toHaveBeenCalledTimes(1);
-    expect(mocks.recordHostedIngressAssistantMilestone).toHaveBeenCalledTimes(4);
+    expect(mocks.recordHostedIngressAssistantMilestone).toHaveBeenCalledTimes(3);
     expect(mocks.recordHostedIngressProviderStarted).toHaveBeenCalledTimes(1);
     expect(mocks.recordHostedIngressRuntimeMilestone).toHaveBeenCalledTimes(1);
   });
@@ -4220,5 +3819,25 @@ function createBrowserVaultReplicaRef(sourceBundleHash: string) {
     runtimeRootKeyId: "udrk:runtime:internal-route",
     schema: "murph.hosted-browser-vault-replica-ref.v1",
     sourceBundleHash,
+  };
+}
+
+function buildMailboxItem(
+  overrides: Partial<HostedMailboxItemRecord> & Pick<HostedMailboxItemRecord, "id" | "dedupeKey">,
+): HostedMailboxItemRecord {
+  return {
+    createdAt: FIXED_NOW,
+    expiresAt: null,
+    kind: "conversation.message",
+    lane: "conversation",
+    laneSeq: "12",
+    occurredAt: FIXED_NOW,
+    payloadBytes: 64,
+    payloadInlineCiphertext: "cipher_inline_1",
+    payloadRef: null,
+    payloadSchema: "murph.hosted-mailbox-item.v1",
+    updatedAt: FIXED_NOW,
+    userId: "member_routes_1",
+    ...overrides,
   };
 }

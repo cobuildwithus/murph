@@ -4,6 +4,11 @@ Use this directory for destructive hosted web database cleanup that must run
 after the new Vercel production deployment is live and the prior production
 function window has drained.
 
+Retire the `hosted_clinical_record_message_withdrawal_bridge` trigger and its
+`disable_withdrawn_clinical_record_messages()` function in a later contract
+migration once older Web instances have drained and every supported rollback
+target resets the preference in `revokeHostedConsentScope`.
+
 The immutable `20261031190000_recover_missing_game_recap` was a one-off
 recovery through the normal lifecycle receipt and minute sweep. The direct game
 storage migration `20261102230000_game_seat_storage` removes a column its SQL
@@ -85,3 +90,58 @@ deletion cannot be undone. Billing, recovery and revenue reporting never needed 
 table, and the runner never accesses it directly. #4615 is the rollback floor after
 cleanup; older Web writes this table, so restoring it requires re-expanding the
 table first.
+
+The `20261110231500_drop_computer_awaiting_message` cleanup drops the unused
+computer-run pause-message column after the Web deployment removing its client
+field is live and the ordinary function drain has passed. Computer requests and
+external-retention HTTP cron use the current Web deployment; no deployment-pinned
+Workflow owns this field. Handoff and browser ownership remain unchanged. This
+Web deployment is the rollback floor; older generated clients require the
+nullable column to be re-expanded before rollback.
+
+The retired invite code-send attempt/cooldown columns are deliberately absent from
+this lane. Older deployment-pinned Stripe Workflows still select them during paid
+activation. Retain the physical nullable columns until every older execution capable
+of that read has settled; the ordinary function drain and production-alias check do
+not establish this. See `docs/hosted-auth-migration.md` for the contraction gate.
+
+The `20261111210000_drop_recap_media_scope` cleanup drops the obsolete nullable
+runtime-owner recap admission field after the simplified Web consumer is live
+and drained. Deploy Web before the matching runner, with no recap turns in
+flight. This Web version is the rollback floor after cleanup; older Web requires
+re-expanding the nullable JSON column first. The runtime-local media count is
+in-memory only and needs no data migration.
+
+After the Web writer that prunes daily Health win sets is live and older
+functions have drained, `20261126010000_prune_health_win_sets` keeps each
+member's three newest stored days, including days separated by gaps in use.
+Rolling back Web cannot restore the discarded suggestion history. Published
+posts keep their frozen cards.
+
+`20261202040000_drop_clinical_doctor_directory_after_move` drops the public CMS
+doctor directory from the primary database after the Web deployment that reads
+it from its own database (`MURPH_DOCTOR_DIRECTORY_DB_URL`) is live and drained.
+The weekly import writes only to that database, so nothing refills the primary
+copy. This Web version is the rollback floor after cleanup: older Web reads the
+dropped table during provider search, so restoring it requires re-creating the
+table first.
+
+`20261203130000_retire_area_paintings` retires the shared area paintings once
+the Web deployment that paints each run post itself
+(`health_post.painting_encrypted`) is live and drained. It deletes the `area:`
+rows from `game_place_art`, drops the per-member area allowance, drops
+`released_claims`, which only area refunds ever set (every production row held
+0 on 2026-12-03), and removes `available`, the refunded-claim status, from the
+status check. It also clears the painting from any post an older function
+deleted during the rollout. This Web version is the rollback floor after
+cleanup: older Web reads `released_claims` in every place-art claim, so
+restoring it requires re-adding the column with default 0 first.
+
+`20261208010000_drop_product_feedback_changelog_ids` drops
+`hosted_product_feedback.related_changelog_item_ids_json` once the Web
+deployment that removes its client field is live and drained. The changelog was
+removed earlier, and Web has stored only the column's `'[]'` default since.
+Older generated clients still name the column in every feedback insert, because
+Prisma fills in its `@default` itself. This Web version is the rollback floor
+after cleanup: restoring an older Web requires re-adding the column with that
+default first.

@@ -296,42 +296,6 @@ function hasCoreObservationMetric(events: readonly CoreDeviceImportEvent[], metr
   return events.some((event) => event.kind === "observation" && event.metric === metric);
 }
 
-test("makeNormalizedDeviceBatch preserves the canonical device payload shape and hardcodes device source", () => {
-  const options: NormalizedDeviceBatchOptions = {
-    provider: "polar",
-    accountId: "polar-user-1",
-    importedAt: "2026-03-16T12:00:00.000Z",
-    events: [
-      {
-        kind: "observation",
-        occurredAt: "2026-03-16T12:00:00.000Z",
-        title: "Polar daily steps",
-        fields: {
-          metric: "daily-steps",
-          value: 12345,
-          unit: "count",
-        },
-      },
-    ],
-    provenance: {
-      importedSections: {
-        dailySummaries: 1,
-      },
-    },
-  };
-
-  const payload: DeviceBatchImportPayload = {
-    vaultRoot: "fixture-vault",
-    ...makeNormalizedDeviceBatch(options),
-  };
-
-  assert.deepEqual(payload, {
-    vaultRoot: "fixture-vault",
-    ...options,
-    source: "device",
-  });
-});
-
 test("default provider contract fixtures round-trip canonical records through real core", async () => {
   const fixtures: readonly DeviceProviderCoreContractFixture[] = [
     {
@@ -465,6 +429,16 @@ test("default provider contract fixtures round-trip canonical records through re
           corePort: coreRuntime,
         },
       );
+
+      assert.ok(result.ingestId);
+      const ingest = await readRequiredIntegrationIngest(vaultRoot, result.ingestId);
+      assert.equal(ingest.provider, fixture.provider);
+      assert.equal(ingest.source, "device");
+      assert.equal(ingest.accountId, fixture.snapshot.accountId);
+      if (fixture.provider === "whoop") {
+        assert.equal(ingest.importedAt, "2026-04-22T08:00:00.000Z");
+        assert.partialDeepStrictEqual(ingest.provenance, { importedSections: { recoveries: 1 } });
+      }
 
       assert.ok(result.events.length > 0, `${fixture.label} should write at least one canonical event`);
       assert.equal(result.samples.length, 0, `${fixture.label} should not write generic sample telemetry`);
@@ -632,6 +606,16 @@ test("prepareDeviceProviderSnapshotImport normalizes WHOOP snapshots into canoni
   assert.equal(hrvEvent?.fields?.value, 42.5);
   assert.equal(hrvEvent?.externalRef?.facet, "hrv");
   assert.equal(bmiEvent?.dayKey, undefined);
+  for (const [facet, metric, value, unit] of [
+    ["sleep-rem-minutes", "sleep-rem-minutes", 90, "minutes"],
+    ["skin-temperature", "temperature", 36.5, "celsius"],
+  ] as const) {
+    const event = payload.events?.find((candidate) => candidate.externalRef?.facet === facet);
+    assert.deepEqual([
+      event?.fields?.metric, event?.fields?.value, event?.fields?.unit,
+      event?.fields?.observationGrain, event?.dayKey,
+    ], [metric, value, unit, "summary", undefined]);
+  }
 });
 
 test("importDeviceProviderSnapshot keeps WHOOP provider-local days across UTC-midnight imports", async () => {
@@ -849,72 +833,94 @@ test("importDeviceProviderSnapshot keeps WHOOP provider-local days across UTC-mi
   }
 });
 
-test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonical device payloads", async () => {
+test.each([
+  {
+    label: "numbers",
+    accountId: "oura-user-1",
+    sleepId: "sleep-1",
+    expectedAccountId: "oura-user-1",
+    expectedSleepId: "sleep-1",
+    encodeNumber: (value: number) => value,
+  },
+  {
+    label: "string numerics",
+    accountId: 202,
+    sleepId: 5,
+    expectedAccountId: "202",
+    expectedSleepId: "5",
+    encodeNumber: String,
+  },
+])("prepareDeviceProviderSnapshotImport normalizes Oura $label into canonical device payloads", async ({
+  accountId, sleepId, expectedAccountId, expectedSleepId, encodeNumber,
+}) => {
   const payload = await prepareDeviceProviderSnapshotImport({
     provider: "oura",
     vaultRoot: "fixture-vault",
     snapshot: {
-      accountId: "oura-user-1",
+      accountId,
       importedAt: "2026-03-16T10:00:00.000Z",
       personalInfo: {
-        id: "oura-user-1",
+        id: accountId,
         email: "oura@example.com",
       },
       dailyActivity: [
         {
           day: "2026-03-15",
-          score: 82,
-          steps: 12034,
-          active_calories: 510,
-          total_calories: 2400,
-          equivalent_walking_distance: 9200,
-          non_wear_time: 1200,
+          score: encodeNumber(82),
+          steps: encodeNumber(12034),
+          active_calories: encodeNumber(510),
+          total_calories: encodeNumber(2400),
+          equivalent_walking_distance: encodeNumber(9200),
+          non_wear_time: encodeNumber(1200),
+          low_activity_time: encodeNumber(3600),
+          medium_activity_time: encodeNumber(1200),
+          high_activity_time: encodeNumber(600),
         },
       ],
       dailySleep: [
         {
           day: "2026-03-15",
-          score: 86,
+          score: encodeNumber(86),
         },
       ],
       dailyReadiness: [
         {
           day: "2026-03-15",
-          score: 77,
-          temperature_deviation: -0.12,
-          temperature_trend_deviation: 0.05,
+          score: encodeNumber(77),
+          temperature_deviation: encodeNumber(-0.12),
+          temperature_trend_deviation: encodeNumber(0.05),
         },
       ],
       dailySpO2: [
         {
           day: "2026-03-15",
           spo2_percentage: {
-            average: 97.4,
+            average: encodeNumber(97.4),
           },
-          breathing_disturbance_index: 2,
+          breathing_disturbance_index: encodeNumber(2),
         },
       ],
       sleeps: [
         {
-          id: "sleep-1",
+          id: sleepId,
           type: "sleep",
           bedtime_start: "2026-03-14T22:30:00.000Z",
           bedtime_end: "2026-03-15T06:45:00.000Z",
           timestamp: "2026-03-15T06:50:00.000Z",
-          average_breath: 13.8,
-          average_hrv: 41.2,
-          average_heart_rate: 56,
-          efficiency: 91,
-          total_sleep_duration: 27000,
-          time_in_bed: 29700,
-          awake_time: 1200,
-          deep_sleep_duration: 5400,
-          light_sleep_duration: 14400,
-          rem_sleep_duration: 7200,
-          latency: 600,
-          lowest_heart_rate: 49,
-          sleep_score_delta: 5,
-          readiness_score_delta: 4,
+          average_breath: encodeNumber(13.8),
+          average_hrv: encodeNumber(41.2),
+          average_heart_rate: encodeNumber(56),
+          efficiency: encodeNumber(91),
+          total_sleep_duration: encodeNumber(27000),
+          time_in_bed: encodeNumber(29700),
+          awake_time: encodeNumber(1200),
+          deep_sleep_duration: encodeNumber(5400),
+          light_sleep_duration: encodeNumber(14400),
+          rem_sleep_duration: encodeNumber(7200),
+          latency: encodeNumber(600),
+          lowest_heart_rate: encodeNumber(49),
+          sleep_score_delta: encodeNumber(5),
+          readiness_score_delta: encodeNumber(4),
         },
       ],
       sessions: [
@@ -924,8 +930,8 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
           start_datetime: "2026-03-15T13:00:00.000Z",
           end_datetime: "2026-03-15T13:20:00.000Z",
           timestamp: "2026-03-15T13:20:00.000Z",
-          heart_rate: 62,
-          heart_rate_variability: 48,
+          heart_rate: encodeNumber(62),
+          heart_rate_variability: encodeNumber(48),
         },
       ],
       workouts: [
@@ -935,15 +941,15 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
           start_datetime: "2026-03-15T17:00:00.000Z",
           end_datetime: "2026-03-15T17:45:00.000Z",
           timestamp: "2026-03-15T17:50:00.000Z",
-          calories: 430,
-          total_calories: 470,
-          distance: 6800,
+          calories: encodeNumber(430),
+          total_calories: encodeNumber(470),
+          distance: encodeNumber(6800),
         },
       ],
       heartrate: [
         {
           timestamp: "2026-03-15T12:00:00.000Z",
-          bpm: 64,
+          bpm: encodeNumber(64),
           source: "live",
         },
       ],
@@ -960,9 +966,9 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
 
   assert.equal(payload.vaultRoot, "fixture-vault");
   assert.equal(payload.provider, "oura");
-  assert.equal(payload.accountId, "oura-user-1");
+  assert.equal(payload.accountId, expectedAccountId);
   assert.equal(payload.source, "device");
-  assert.equal(payload.provenance?.ouraUserId, "oura-user-1");
+  assert.equal(payload.provenance?.ouraUserId, expectedAccountId);
   assert.ok(payload.events?.some((event) => event.kind === "sleep_session"));
   assert.ok(
     payload.events?.some(
@@ -990,7 +996,7 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
       (event) =>
         event.kind === "observation" &&
         event.fields?.metric === "external-resource-deleted" &&
-        event.fields?.resourceType === "workout",
+        event.externalRef?.resourceType === "workout",
     ),
   );
   assert.ok(
@@ -1002,7 +1008,7 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
   assert.ok(payload.events?.some((event) => event.fields?.metric === "average-heart-rate" && event.fields?.value === 56));
   assert.equal(payload.samples?.length ?? 0, 0);
   assert.ok(payload.evidenceParts?.some((artifact) => artifact.role === "personal-info"));
-  assert.ok(payload.evidenceParts?.some((artifact) => artifact.role === "sleep:sleep-1"));
+  assert.ok(payload.evidenceParts?.some((artifact) => artifact.role === `sleep:${expectedSleepId}`));
   assert.ok(payload.evidenceParts?.some((artifact) => artifact.role === "session:session-1"));
   assert.ok(payload.evidenceParts?.some((artifact) => artifact.role === "workout:workout-1"));
   assert.equal(payload.evidenceParts?.filter((artifact) => artifact.role === "heartrate").length, 0);
@@ -1033,6 +1039,7 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
     (event) => event.fields?.metric === "respiratory-rate",
   );
 
+  assert.equal(sleepEvent?.externalRef?.resourceId, expectedSleepId);
   assert.deepEqual(sleepEvent?.fields, {
     startAt: "2026-03-14T22:30:00.000Z",
     endAt: "2026-03-15T06:45:00.000Z",
@@ -1051,94 +1058,19 @@ test("prepareDeviceProviderSnapshotImport normalizes Oura snapshots into canonic
     activeCalories: 430,
     totalCalories: 470,
   });
+  for (const [facet, metric, value, unit] of [
+    ["activity-minutes", "activity-minutes", 90, "minutes"],
+    ["steps", "daily-steps", 12034, "count"],
+    ["spo2-average", "spo2", 97.4, "%"],
+    ["non-wear-minutes", "non-wear-minutes", 20, "minutes"],
+  ] as const) {
+    const event = payload.events?.find((candidate) => candidate.externalRef?.facet === facet);
+    assert.deepEqual([
+      event?.fields?.metric, event?.fields?.value, event?.fields?.unit, event?.fields?.observationGrain,
+    ], [metric, value, unit, "summary"]);
+  }
   assert.deepEqual(sessionObservationMetrics, []);
   assert.deepEqual(workoutObservationMetrics, []);
-});
-
-test("prepareDeviceProviderSnapshotImport preserves descriptor-driven Oura and WHOOP unit and facet mappings", async () => {
-  const [ouraPayload, whoopPayload] = await Promise.all([
-    prepareDeviceProviderSnapshotImport({
-      provider: "oura",
-      snapshot: {
-        dailyActivity: [
-          {
-            day: "2026-03-15",
-            high_activity_time: 600,
-            low_activity_time: 3600,
-            medium_activity_time: 1200,
-            steps: 12034,
-            non_wear_time: 1200,
-          },
-        ],
-        dailySpO2: [
-          {
-            day: "2026-03-15",
-            spo2_percentage: {
-              average: 97.4,
-            },
-          },
-        ],
-      },
-    }),
-    prepareDeviceProviderSnapshotImport({
-      provider: "whoop",
-      snapshot: {
-        sleeps: [
-          {
-            id: "sleep-2",
-            start: "2026-03-15T22:00:00.000Z",
-            end: "2026-03-16T07:00:00.000Z",
-            updated_at: "2026-03-16T07:30:00.000Z",
-            score: {
-              stage_summary: {
-                total_rem_sleep_time_milli: 5400000,
-              },
-            },
-          },
-        ],
-        recoveries: [
-          {
-            sleep_id: "sleep-2",
-            updated_at: "2026-03-16T07:30:00.000Z",
-            score: {
-              skin_temp_celsius: 36.5,
-            },
-          },
-        ],
-      },
-    }),
-  ]);
-
-  const ouraStepsEvent = ouraPayload.events?.find((event) => event.externalRef?.facet === "steps");
-  const ouraActivityMinutesEvent = ouraPayload.events?.find(
-    (event) => event.externalRef?.facet === "activity-minutes",
-  );
-  const ouraSpo2Event = ouraPayload.events?.find((event) => event.externalRef?.facet === "spo2-average");
-  const ouraNonWearEvent = ouraPayload.events?.find((event) => event.externalRef?.facet === "non-wear-minutes");
-  const whoopRemEvent = whoopPayload.events?.find((event) => event.externalRef?.facet === "sleep-rem-minutes");
-  const whoopTemperatureEvent = whoopPayload.events?.find(
-    (event) => event.externalRef?.facet === "skin-temperature",
-  );
-
-  assert.equal(ouraActivityMinutesEvent?.fields?.metric, "activity-minutes");
-  assert.equal(ouraActivityMinutesEvent?.fields?.value, 90);
-  assert.equal(ouraActivityMinutesEvent?.fields?.unit, "minutes");
-  assert.equal(ouraStepsEvent?.fields?.metric, "daily-steps");
-  assert.equal(ouraStepsEvent?.fields?.unit, "count");
-  assert.equal(ouraStepsEvent?.fields?.observationGrain, "summary");
-  assert.equal(ouraSpo2Event?.fields?.metric, "spo2");
-  assert.equal(ouraSpo2Event?.fields?.unit, "%");
-  assert.equal(ouraSpo2Event?.fields?.observationGrain, "summary");
-  assert.equal(ouraNonWearEvent?.fields?.value, 20);
-  assert.equal(ouraNonWearEvent?.fields?.unit, "minutes");
-  assert.equal(ouraNonWearEvent?.fields?.observationGrain, "summary");
-  assert.equal(whoopRemEvent?.fields?.metric, "sleep-rem-minutes");
-  assert.equal(whoopRemEvent?.fields?.unit, "minutes");
-  assert.equal(whoopRemEvent?.dayKey, undefined);
-  assert.equal(whoopRemEvent?.fields?.observationGrain, "summary");
-  assert.equal(whoopTemperatureEvent?.fields?.unit, "celsius");
-  assert.equal(whoopTemperatureEvent?.dayKey, undefined);
-  assert.equal(whoopTemperatureEvent?.fields?.observationGrain, "summary");
 });
 
 test("prepareDeviceProviderSnapshotImport rejects incomplete or invalid Oura daily activity durations", async () => {
@@ -1160,106 +1092,6 @@ test("prepareDeviceProviderSnapshotImport rejects incomplete or invalid Oura dai
   });
 
   assert.equal(payload.events?.some((event) => event.fields?.metric === "activity-minutes"), false);
-});
-
-test("prepareDeviceProviderSnapshotImport handles Oura string numerics through shared observation and sample helpers", async () => {
-  const payload = await prepareDeviceProviderSnapshotImport({
-    provider: "oura",
-    vaultRoot: "fixture-vault",
-    snapshot: {
-      accountId: 202,
-      dailyActivity: [
-        {
-          day: "2026-03-15",
-          score: "82",
-          steps: "12034",
-          active_calories: "510",
-          total_calories: "2400",
-          equivalent_walking_distance: "9200",
-          non_wear_time: "1200",
-        },
-      ],
-      dailyReadiness: [
-        {
-          day: "2026-03-15",
-          score: "77",
-          temperature_deviation: "-0.12",
-          temperature_trend_deviation: "0.05",
-        },
-      ],
-      dailySpO2: [
-        {
-          day: "2026-03-15",
-          spo2_percentage: {
-            average: "97.4",
-          },
-          breathing_disturbance_index: "2",
-        },
-      ],
-      sleeps: [
-        {
-          id: 5,
-          type: "sleep",
-          bedtime_start: "2026-03-14T22:30:00.000Z",
-          bedtime_end: "2026-03-15T06:45:00.000Z",
-          timestamp: "2026-03-15T06:50:00.000Z",
-          average_breath: "13.8",
-          average_hrv: "41.2",
-          average_heart_rate: "56",
-          efficiency: "91",
-          total_sleep_duration: "27000",
-          time_in_bed: "29700",
-          awake_time: "1200",
-          deep_sleep_duration: "5400",
-          light_sleep_duration: "14400",
-          rem_sleep_duration: "7200",
-          latency: "600",
-          lowest_heart_rate: "49",
-          sleep_score_delta: "5",
-          readiness_score_delta: "4",
-        },
-      ],
-      heartrate: [
-        {
-          timestamp: "2026-03-15T12:00:00.000Z",
-          bpm: "64",
-          source: "live",
-        },
-      ],
-    },
-  });
-
-  assert.equal(payload.accountId, "202");
-  assert.ok(
-    payload.events?.some(
-      (event) =>
-        event.kind === "observation" &&
-        event.fields?.metric === "activity-score" &&
-        event.fields?.value === 82,
-    ),
-  );
-  assert.ok(
-    payload.events?.some(
-      (event) =>
-        event.kind === "observation" &&
-        event.fields?.metric === "readiness-score" &&
-        event.fields?.value === 77,
-    ),
-  );
-  assert.ok(
-    payload.events?.some(
-      (event) => event.kind === "observation" && event.fields?.metric === "spo2" && event.fields?.value === 97.4,
-    ),
-  );
-  assert.ok(
-    payload.events?.some(
-      (event) => event.kind === "observation" && event.fields?.metric === "respiratory-rate" && event.fields?.value === 13.8,
-    ),
-  );
-  assert.ok(payload.events?.some((event) => event.fields?.metric === "hrv" && event.fields?.value === 41.2));
-  assert.ok(payload.events?.some((event) => event.fields?.metric === "average-heart-rate" && event.fields?.value === 56));
-  assert.equal(payload.evidenceParts?.some((artifact) => artifact.role === "heartrate"), false);
-  assert.equal(payload.samples?.length ?? 0, 0);
 });
 
 test("prepareDeviceProviderSnapshotImport preserves Oura deletion alias precedence through the shared tombstone builder", async () => {
@@ -1288,7 +1120,6 @@ test("prepareDeviceProviderSnapshotImport preserves Oura deletion alias preceden
   assert.equal(deletionEvent?.externalRef?.resourceId, "session-42");
   assert.equal(deletionEvent?.occurredAt, "2026-03-16T10:30:00.000Z");
   assert.equal(deletionEvent?.note, "Webhook event: session.deleted");
-  assert.equal(deletionEvent?.fields?.sourceEventType, "session.deleted");
   assert.match(deletionArtifact?.fileName ?? "", /^deletion-session-session.deleted-[0-9a-f]{64}\.json$/u);
   assert.ok(!deletionArtifact?.role.includes("session-42"));
 });
@@ -1315,8 +1146,7 @@ test("prepareDeviceProviderSnapshotImport records Oura daily aggregate deletions
   );
 
   assert.equal(deletionEvent?.fields?.metric, "external-resource-deleted");
-  assert.equal(deletionEvent?.fields?.resourceType, "daily-readiness");
-  assert.equal(deletionEvent?.fields?.sourceEventType, "daily_readiness.deleted");
+  assert.equal(deletionEvent?.note, "Webhook event: daily_readiness.deleted");
   assert.ok(
     payload.evidenceParts?.some(
       (artifact) => artifact.role.startsWith("deletion:daily-readiness:daily_readiness.deleted:"),
@@ -1340,41 +1170,6 @@ test("prepareDeviceProviderSnapshotImport records Oura daily aggregate deletions
 
 
 
-
-test("importDeviceProviderSnapshot uses the default Oura adapter registry", async () => {
-  const calls: DeviceBatchImportPayload[] = [];
-
-  const result = await importDeviceProviderSnapshot<{ ok: boolean; provider: string }>(
-    {
-      provider: "oura",
-      snapshot: {
-        accountId: "oura-user-2",
-        dailyReadiness: [
-          {
-            day: "2026-03-16",
-            score: 81,
-          },
-        ],
-      },
-    },
-    {
-      corePort: {
-        async importDeviceBatch(payload: DeviceBatchImportPayload) {
-          calls.push(payload);
-          return {
-            ok: true,
-            provider: payload.provider,
-          };
-        },
-      },
-    },
-  );
-
-  assert.deepEqual(result, { ok: true, provider: "oura" });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.provider, "oura");
-  assert.ok(calls[0]?.events?.some((event) => event.fields?.metric === "readiness-score"));
-});
 
 test("importDeviceProviderSnapshot ignores legacy Oura heart-rate raw samples", async () => {
   const vaultRoot = await makeTempDirectory("murph-oura-heartrate-import");
@@ -3258,6 +3053,8 @@ test("importDeviceProviderSnapshot delegates normalized device batches to core",
       canonicalCoreElapsedMs: number;
       canonicalWriteElapsedMs: number;
       eventIdentityIndexCacheHit: boolean;
+      ingestInspectionElapsedMs: number;
+      ingestInventoryCacheHit: boolean;
       eventIdentityIndexElapsedMs: number;
       normalizationElapsedMs: number;
     };
@@ -3288,6 +3085,8 @@ test("importDeviceProviderSnapshot delegates normalized device batches to core",
         options?.onTiming?.({
           canonicalWriteElapsedMs: 12,
           eventIdentityIndexCacheHit: true,
+          ingestInspectionElapsedMs: 25,
+          ingestInventoryCacheHit: true,
           eventIdentityIndexElapsedMs: 34,
           totalElapsedMs: 56,
         });
@@ -3307,6 +3106,8 @@ test("importDeviceProviderSnapshot delegates normalized device batches to core",
     canonicalCoreElapsedMs: 56,
     canonicalWriteElapsedMs: 12,
     eventIdentityIndexCacheHit: true,
+    ingestInspectionElapsedMs: 25,
+    ingestInventoryCacheHit: true,
     eventIdentityIndexElapsedMs: 34,
     normalizationElapsedMs: result.deviceProviderSnapshotImportTiming.normalizationElapsedMs,
   });
@@ -3556,7 +3357,7 @@ test("prepareDeviceProviderSnapshotImport records WHOOP deletions as append-only
 
   assert.equal(deletionEvent?.kind, "observation");
   assert.equal(deletionEvent?.fields?.metric, "external-resource-deleted");
-  assert.equal(deletionEvent?.fields?.deleted, true);
+  assert.equal(deletionEvent?.externalRef?.facet, "deleted");
   assert.match(deletionArtifact?.fileName ?? "", /^deletion-sleep-sleep.deleted-[0-9a-f]{64}\.json$/u);
   assert.ok(!deletionArtifact?.role.includes("sleep-9"));
 });
@@ -4742,7 +4543,7 @@ test("WHOOP record emitters preserve event-count ids and evidence-only records",
   assert.equal(payload.events?.at(-1)?.fields?.distanceKm, 0);
 });
 
-test("WHOOP record emitters retain last-id recovery joins and cycle-day precedence", () => {
+test("WHOOP record emitters retain last-id recovery joins and use the linked sleep day", () => {
   const payload = normalizeWhoopSnapshot({
     importedAt: "2026-04-24T12:00:00.000Z",
     sleeps: [
@@ -4762,7 +4563,7 @@ test("WHOOP record emitters retain last-id recovery joins and cycle-day preceden
   assert.deepEqual(recoveries?.map((event) => [
     event.externalRef?.resourceId, event.occurredAt, event.dayKey, event.fields?.value,
   ]), [
-    ["7", "2026-04-23T02:00:00.000Z", "2026-04-22", 0],
+    ["7", "2026-04-21T02:00:00.000Z", "2026-04-21", 0],
     ["7", "2026-04-21T02:00:00.000Z", "2026-04-21", 0],
   ]);
 });
@@ -4835,4 +4636,89 @@ test("WHOOP record emitters keep lookup indexing before the first record excepti
     }],
   }), (error: unknown) => error === failure);
   assert.deepEqual(reads, ["profile", "sleep.id", "cycle.id", "sleep.id", "sleep.start"]);
+});
+
+test("a provider deletion and a new activity commit in one canonical batch", async () => {
+  const vaultRoot = await makeTempDirectory("mixed-provider-batch");
+  try {
+    await coreRuntime.initializeVault({ vaultRoot });
+    const result = await importDeviceProviderSnapshot<CoreDeviceImportResult>({
+      provider: "strava", vaultRoot, snapshot: {
+        importedAt: "2026-05-07T12:00:00Z",
+        activities: [{ id: 27, sport_type: "Run", start_date: "2026-05-07T08:00:00Z", elapsed_time: 1200 }],
+        deletions: [{ resource_type: "activity", resource_id: "19", occurred_at: "2026-05-07T09:00:00Z" }],
+      },
+    }, { corePort: coreRuntime });
+    assert.equal(result.events.length, 2);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test("closing a WHOOP cycle keeps the original recovery and admits a new workout on replay", async () => {
+  const vaultRoot = await makeTempDirectory("whoop-cycle-replay");
+  try {
+    await coreRuntime.initializeVault({ vaultRoot, timezone: "UTC" });
+    const cycle = { id: 73, start: "2026-04-18T06:15:00Z", timezone_offset: "Z" };
+    const recovery = { cycle_id: cycle.id, updated_at: "2026-04-18T07:40:00Z", score: { resting_heart_rate: 57 } };
+    const next = { ...cycle, end: "2026-04-19T06:24:00Z" };
+    const workout = { id: "trail-run", start: "2026-04-19T10:15:00Z", end: "2026-04-19T10:46:00Z", sport_name: "running" };
+    const write = (cycles: typeof cycle[], workouts: typeof workout[]) => importDeviceProviderSnapshot<CoreDeviceImportResult>({
+      provider: "whoop", vaultRoot, snapshot: { cycles, workouts, recoveries: [recovery] },
+    }, { corePort: coreRuntime });
+    const first = await write([cycle], []);
+    const original = first.events.find(event => event.externalRef?.resourceType === "recovery")!;
+    for (let replay = 0; replay < 2; replay++) {
+      const result = await write([next], [workout]);
+      const saved = result.events.find(event => event.externalRef?.resourceType === "recovery")!;
+      assert.equal(saved.id, original.id);
+      assert.equal(saved.occurredAt, original.occurredAt);
+      assert.equal(saved.dayKey, "2026-04-18");
+      assert.ok(result.events.some(event => event.kind === "activity_session"));
+    }
+    recovery.score.resting_heart_rate++;
+    await assert.rejects(write([next], []), /conflicting content for source revision/);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test("replaying a legacy closed-cycle recovery preserves its placement and verifies its value", async () => {
+  const vaultRoot = await makeTempDirectory("whoop-legacy-cycle");
+  try {
+    await coreRuntime.initializeVault({ vaultRoot, timezone: "UTC" });
+    const cycle = { id: 47, start: "2026-05-04T07:00:00Z", end: "2026-05-05T06:00:00Z", timezone_offset: "Z" };
+    const recovery = { cycle_id: cycle.id, updated_at: "2026-05-04T08:00:00Z", score: { resting_heart_rate: 62 } };
+    const input = { vaultRoot, provider: "whoop", snapshot: { cycles: [cycle], recoveries: [recovery] } };
+    const payload = await prepareDeviceProviderSnapshotImport(input);
+    const legacy = await coreRuntime.importDeviceBatch({
+      vaultRoot, provider: payload.provider, evidenceParts: payload.evidenceParts?.map(part => ({ ...part })),
+      events: payload.events?.map(event => ({ ...event, occurredAt: cycle.end, dayKey: "2026-05-05" })),
+    });
+    const replay = () => importDeviceProviderSnapshot<CoreDeviceImportResult>(input, { corePort: coreRuntime });
+    await replay();
+    const records = await coreRuntime.readJsonlRecords({ vaultRoot, relativePath: legacy.eventShardPaths[0]! });
+    assert.deepEqual(records.filter(row => row.id === legacy.events[0]?.id).map(row => row.dayKey), ["2026-05-05"]);
+    recovery.score.resting_heart_rate++;
+    await assert.rejects(replay(), /conflicting content for source revision/);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test("WHOOP flags exclude ineligible workout evidence across naming conventions", () => {
+  const run = { id: "valley-track", sport_name: "running", start: "2030-09-10T07:11:00Z", end: "2030-09-10T07:39:00Z" };
+  const stamp = (flags: Record<string, unknown>) =>
+    normalizeWhoopSnapshot({ workouts: [{ ...run, ...flags }] }).events?.[0]?.dataOrigin?.normalizerVersion;
+  assert.equal(stamp({}), "whoop-typed-workout.v1");
+  assert.equal(stamp({source: {provider: "unknown"}}), undefined);
+  assert.equal(stamp({source: "whoop_v2", sport_name: "swimming"}), undefined);
+  assert.equal(stamp({source: {provider: "unknown"}, sport_name: "swimming"}), undefined);
+  assert.equal(stamp({source:{provider:"other-recorder"}}),undefined);
+  const correction = normalizeWhoopSnapshot({workouts:[{...run,end:undefined,source:"manual"}]}).events?.[0];
+  assert.ok(correction);
+  assert.equal(correction.externalRef?.resourceId,run.id);
+  assert.equal(correction.dataOrigin?.normalizerVersion,undefined);
+  for (const flags of [{ offBody: true }, { is_partial: true }, { userEntered: true },
+    { sourceType: "watch", source: { type: "phone" } }]) assert.equal(stamp(flags), undefined);
 });

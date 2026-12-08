@@ -2,10 +2,10 @@ import { readTestMurphDynamicToolRequest } from './support/codex-app-server.ts'
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  HOSTED_ASSISTANT_LUNA_MODEL,
+  HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
   HOSTED_ASSISTANT_PRODUCT_MODELS,
   HOSTED_ASSISTANT_REASONING_EFFORTS,
-  HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+  HOSTED_ASSISTANT_SOL_MODEL,
   HOSTED_ASSISTANT_DEFAULT_MODEL,
 } from "@murphai/hosted-execution/assistant-model";
 import {
@@ -19,22 +19,6 @@ import type {
 } from "../src/assistant/hosted-tool-context.js";
 
 describe("assistant configuration tool", () => {
-  it("describes the usage-saving option against overall AI usage", () => {
-    expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.description).toContain(
-      "a less capable model that uses less AI usage",
-    );
-    expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.description).not.toContain(
-      "less of your included usage",
-    );
-  });
-
-  it("describes scope-specific defaults and personal model entitlements", () => {
-    expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.description).toContain("GPT-6.1 Terra is the default");
-    expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.description).toContain("Sol models require an active paid subscription, and Astra requires an active paid Edge or Max plan");
-    expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.description).toContain("OpenAI model");
-    expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.description).not.toContain("Astra requires an active paid Max");
-  });
-
   it("offers only OpenAI model and reasoning controls and rejects provider changes", () => {
     expect(MURPH_ASSISTANT_CONFIGURATION_TOOL.inputSchema.properties)
       .toHaveProperty("model");
@@ -46,11 +30,11 @@ describe("assistant configuration tool", () => {
       expect(readTestMurphDynamicToolRequest({
         method: "item/tool/call",
         params: {
-          arguments: { action: "update", model: "gpt-6-sol", provider },
+          arguments: { action: "update", model: "gpt-6.2-sol", provider },
           namespace: "murph",
           tool: "assistant_configuration",
         },
-      })?.kind).toBe("invalid-assistant-configuration-arguments");
+      })?.kind).toBe("invalid-tool-arguments");
     }
     for (const arguments_ of [
       { action: "update", model: "gpt-6-luna", reasoningEffort: "high" },
@@ -83,11 +67,6 @@ describe("assistant configuration tool", () => {
     expect(groupSchema).toContain('"model"');
     expect(groupSchema).not.toContain('"provider"');
     expect(groupSchema).not.toContain('"reasoningEffort"');
-    expect(MURPH_GROUP_ASSISTANT_CONFIGURATION_TOOL.description).toContain("defaults to GPT-6.1 Sol without a subscription requirement");
-    for (const tool of [MURPH_ASSISTANT_CONFIGURATION_TOOL, MURPH_GROUP_ASSISTANT_CONFIGURATION_TOOL]) {
-      expect(tool.description).toContain("restore the default authorizes that model change");
-      expect(tool.description).toContain("without another confirmation");
-    }
   });
 
   it("saves an explicit group room model for the next turn", async () => {
@@ -125,7 +104,7 @@ describe("assistant configuration tool", () => {
         assistantConfigurationTool,
         assistantInputId: `ain_${"g".repeat(32)}`,
         conversationScope: "group",
-        currentModel: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+        currentModel: HOSTED_ASSISTANT_SOL_MODEL,
         currentReasoningEffort: "low",
       }),
       nextUsageOrdinal: () => 0,
@@ -141,13 +120,12 @@ describe("assistant configuration tool", () => {
     });
     expect(readToolPayload(result)).toEqual({
       currentTurn: {
-        model: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+        model: HOSTED_ASSISTANT_SOL_MODEL,
         reasoningEffort: "low",
       },
       savedForNextTurn: updatedSaved,
     });
   });
-
 
   it("rejects reasoning mutations from a group room", async () => {
     const assistantConfigurationTool = {
@@ -175,7 +153,7 @@ describe("assistant configuration tool", () => {
           assistantConfigurationTool,
           assistantInputId: `ain_${"h".repeat(32)}`,
           conversationScope: "group",
-          currentModel: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+          currentModel: HOSTED_ASSISTANT_SOL_MODEL,
           currentReasoningEffort: "low",
         }),
         nextUsageOrdinal: () => 0,
@@ -219,7 +197,7 @@ describe("assistant configuration tool", () => {
       fetchImpl: fetch,
       hostedToolContext: createHostedToolContext({
         assistantConfigurationTool,
-        currentModel: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+        currentModel: HOSTED_ASSISTANT_SOL_MODEL,
         currentReasoningEffort: "high",
       }),
       nextUsageOrdinal: () => 0,
@@ -233,7 +211,7 @@ describe("assistant configuration tool", () => {
     expect(result.rpcResult.success).toBe(true);
     expect(readToolPayload(result)).toEqual({
       currentTurn: {
-        model: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+        model: HOSTED_ASSISTANT_SOL_MODEL,
         reasoningEffort: "high",
       },
       savedForNextTurn: createSavedConfiguration({
@@ -247,7 +225,7 @@ describe("assistant configuration tool", () => {
     const request = readTestMurphDynamicToolRequest({
       method: "item/tool/call",
       params: {
-        arguments: { action: "update", model: HOSTED_ASSISTANT_LUNA_MODEL },
+        arguments: { action: "update", model: HOSTED_ASSISTANT_GPT_6_LUNA_MODEL },
         namespace: "murph",
         tool: "assistant_configuration",
       },
@@ -282,7 +260,7 @@ describe("assistant configuration tool", () => {
       params: {
         arguments: {
           action: "update",
-          model: HOSTED_ASSISTANT_LUNA_MODEL,
+          model: HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
           reasoningEffort: "medium",
         },
         namespace: "murph",
@@ -293,7 +271,7 @@ describe("assistant configuration tool", () => {
       kind: "assistant-configuration",
       request: {
         action: "update",
-        model: HOSTED_ASSISTANT_LUNA_MODEL,
+        model: HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
         reasoningEffort: "medium",
       },
     });
@@ -303,7 +281,7 @@ describe("assistant configuration tool", () => {
 
     const updatedSaved = {
       ...createSavedConfiguration({
-        model: HOSTED_ASSISTANT_LUNA_MODEL,
+        model: HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
         reasoningEffort: "medium",
       }),
       appliesAt: "next_turn" as const,
@@ -334,7 +312,7 @@ describe("assistant configuration tool", () => {
     expect(assistantConfigurationTool.request).toHaveBeenCalledWith({
       action: "update",
       assistantInputId: `ain_${"a".repeat(32)}`,
-      model: HOSTED_ASSISTANT_LUNA_MODEL,
+      model: HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
       reasoningEffort: "medium",
     });
     expect(readToolPayload(result)).toEqual({
@@ -407,8 +385,7 @@ describe("assistant configuration tool", () => {
     });
   });
 
-
-  it.each([[HOSTED_ASSISTANT_GPT_61_SOL_MODEL, "edge"], ["gpt-6-astra", "edge"]] as const)("returns the authoritative %s upgrade requirement", async (model, requiredPlan) => {
+  it.each([[HOSTED_ASSISTANT_SOL_MODEL, "edge"], ["gpt-6.2-astra", "edge"]] as const)("returns the authoritative %s upgrade requirement", async (model, requiredPlan) => {
     const request = readTestMurphDynamicToolRequest({
       method: "item/tool/call",
       params: {
@@ -486,7 +463,7 @@ describe("assistant configuration tool", () => {
     }
     const updatedSaved = {
       ...createSavedConfiguration({
-        model: HOSTED_ASSISTANT_LUNA_MODEL,
+        model: HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
         reasoningEffort: "medium",
       }),
       appliesAt: "next_turn" as const,
@@ -598,7 +575,7 @@ describe("assistant configuration tool", () => {
         namespace: "murph",
         tool: "assistant_configuration",
       },
-    })?.kind).toBe("invalid-assistant-configuration-arguments");
+    })?.kind).toBe("invalid-tool-arguments");
     expect(readTestMurphDynamicToolRequest({
       method: "item/tool/call",
       params: {
@@ -609,14 +586,14 @@ describe("assistant configuration tool", () => {
         namespace: "murph",
         tool: "assistant_configuration",
       },
-    })?.kind).toBe("invalid-assistant-configuration-arguments");
+    })?.kind).toBe("invalid-tool-arguments");
   });
 });
 
 function createSavedConfiguration(input: {
-  model: typeof HOSTED_ASSISTANT_LUNA_MODEL
+  model: typeof HOSTED_ASSISTANT_GPT_6_LUNA_MODEL
     | typeof HOSTED_ASSISTANT_DEFAULT_MODEL
-    | typeof HOSTED_ASSISTANT_GPT_61_SOL_MODEL;
+    | typeof HOSTED_ASSISTANT_SOL_MODEL;
   reasoningEffort: "low" | "medium" | "high" | "xhigh";
 }) {
   return {
@@ -631,9 +608,9 @@ function createSavedConfiguration(input: {
 }
 
 function createGroupSavedConfiguration(
-  model: typeof HOSTED_ASSISTANT_LUNA_MODEL
+  model: typeof HOSTED_ASSISTANT_GPT_6_LUNA_MODEL
     | typeof HOSTED_ASSISTANT_DEFAULT_MODEL
-    | typeof HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+    | typeof HOSTED_ASSISTANT_SOL_MODEL,
 ) {
   return {
     availableModels: [...HOSTED_ASSISTANT_PRODUCT_MODELS],

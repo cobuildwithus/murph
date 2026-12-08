@@ -11,7 +11,6 @@ export const hostedWebVitestProjectSpecs = resolveVitestBucketFiles(
     {
       name: "hosted-web-onboarding-integrations",
       patterns: [
-        "hosted-onboarding-invite-send-code.test.ts",
         "hosted-onboarding-linq-*.test.ts",
         "hosted-onboarding-privy*.test.ts",
         "hosted-onboarding-telegram-dispatch.test.ts",
@@ -40,7 +39,6 @@ export const hostedWebVitestProjectSpecs = resolveVitestBucketFiles(
         "hosted-billing-settings.test.tsx",
         "hosted-device-sync-*.test.ts",
         "join-*.test.ts",
-        "local-heartbeat-route.test.ts",
         "settings-*.test.ts",
       ],
     },

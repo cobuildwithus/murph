@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { DEFAULT_TIMEZONE, loadVault } from "@murphai/core";
 import type { SampleStream } from "@murphai/contracts";
 
@@ -8,8 +9,6 @@ import type {
   SampleImportPayload,
   SampleImportRecord,
 } from "./core-port.ts";
-import type { SamplePresetRegistry } from "./preset-registry.ts";
-import { resolveSampleImportConfig } from "./preset-registry.ts";
 import {
   summarizeSampleSeries,
   type SampleSummaryProfile,
@@ -27,7 +26,6 @@ import {
 export interface CsvSampleImportInput {
   filePath: string;
   vaultRoot?: string;
-  presetId?: string;
   source?: string;
   stream?: string;
   tsColumn?: string;
@@ -245,14 +243,14 @@ const DEFAULT_SAMPLE_UNITS = Object.freeze({
 } as const satisfies Record<SampleStream, string>);
 
 const SAMPLE_VALUE_SUFFIX_ALIASES = Object.freeze({
-  glucose: ["mg/dl", "mg dl", "mg_dl", "mmol/l", "mmol l", "mmol_l"],
+  glucose: ["mg/dl", "mg dl", "mg_dl"],
   heart_rate: ["bpm", "beats/min", "beats per minute", "beat/min", "beat per minute", "hr"],
   spo2: ["%", "percent", "percentage"],
   hrv: ["ms", "millisecond", "milliseconds"],
   respiratory_rate: ["rpm", "breaths/min", "breaths per minute", "breaths/minute"],
   sleep_stage: [],
   steps: ["steps", "step", "count"],
-  temperature: ["c", "celsius", "f", "fahrenheit", "deg c", "deg f"],
+  temperature: ["celsius", "deg c", "c"],
 } as const satisfies Record<SampleStream, readonly string[]>);
 
 interface RecognizedSampleColumn {
@@ -275,11 +273,19 @@ interface ImportCollector extends PlannedImportColumn {
 
 export async function prepareCsvSampleImport(
   input: unknown,
-  { presetRegistry }: { presetRegistry?: Pick<SamplePresetRegistry, "get"> } = {},
 ): Promise<CsvSampleImportPlan> {
   const request = assertPlainObject(input, "sample import input");
-  const config = resolveSampleImportConfig(request, presetRegistry);
-  const delimiter = normalizeRequiredString(config.delimiter, "delimiter");
+  const config = {
+    source: normalizeOptionalString(request.source, "source"),
+    stream: normalizeOptionalString(request.stream, "stream"),
+    tsColumn: normalizeOptionalString(request.tsColumn, "tsColumn"),
+    valueColumn: normalizeOptionalString(request.valueColumn, "valueColumn"),
+    unit: normalizeOptionalString(request.unit, "unit"),
+  };
+  const delimiter = request.delimiter ?? ",";
+  if (typeof delimiter !== "string" || delimiter.length !== 1) {
+    throw new ContractValidationError("delimiter must be a single character");
+  }
   const vaultRoot = normalizeOptionalString(request.vaultRoot, "vaultRoot");
   const rawArtifact = await inspectFileAsset(request.filePath);
   const csvText = await readUtf8File(rawArtifact.sourcePath);
@@ -300,7 +306,11 @@ export async function prepareCsvSampleImport(
   const timeZone = await resolveCsvImportTimeZone(vaultRoot);
   const recognizedSampleColumns = detectRecognizedSampleColumns(header);
   const tsColumn = resolveTimestampColumnName(header, config.tsColumn);
-  const metadataColumns = config.metadataColumns;
+  const rawMetadataColumns = request.metadataColumns ?? [];
+  if (!Array.isArray(rawMetadataColumns)) {
+    throw new ContractValidationError("metadataColumns must be an array of strings when provided");
+  }
+  const metadataColumns = rawMetadataColumns.map((column) => normalizeRequiredString(column, "metadataColumns"));
   const plannedImports = resolvePlannedImports(config, header, recognizedSampleColumns);
   const tsIndex = requireColumn(header, tsColumn);
   for (const column of metadataColumns) {
@@ -315,7 +325,6 @@ export async function prepareCsvSampleImport(
       importConfig: {
         delimiter,
         metadataColumns: metadataColumns.length === 0 ? undefined : metadataColumns,
-        presetId: config.presetId,
         tsColumn,
         valueColumn: entry.valueColumn,
       },
@@ -342,9 +351,9 @@ export async function prepareCsvSampleImport(
     for (const collector of collectors) {
       collector.rowCount += 1;
       const rawValue = String(row[collector.valueIndex] ?? "");
-      const value = normalizeOptionalNumber(rawValue, collector.stream);
+      const value = parseSampleValue(rawValue, collector.stream, collector.unit);
 
-      if (!recordedAt || value === undefined) {
+      if (!recordedAt || typeof value !== "number") {
         const skipReason = resolveSkipReason(recordedAt, value);
         collector.skipReasonCounts.set(skipReason, (collector.skipReasonCounts.get(skipReason) ?? 0) + 1);
         continue;
@@ -385,14 +394,13 @@ export async function prepareCsvSampleImport(
 
 export async function profileCsvSampleFile(
   input: unknown,
-  { presetRegistry }: { presetRegistry?: Pick<SamplePresetRegistry, "get"> } = {},
 ): Promise<CsvSampleFileProfile> {
   const request = assertPlainObject(input, "sample CSV profile input");
   const includeSummary = Boolean(request.includeSummary);
   const summaryProfile = normalizeSummaryProfile(request.summaryProfile);
   const thresholdBelow = normalizeNumberList(request.thresholdBelow, "thresholdBelow");
   const gapSeconds = normalizeOptionalFiniteNumber(request.gapSeconds, "gapSeconds");
-  const plan = await prepareCsvSampleImport(request, { presetRegistry });
+  const plan = await prepareCsvSampleImport(request);
   const summaries = includeSummary
     ? plan.imports.map((entry) =>
       summarizeSampleSeries({
@@ -550,7 +558,7 @@ function normalizeNumberList(value: unknown, label: string): number[] | undefine
   }
 
   if (!Array.isArray(value)) {
-    throw new TypeError(`${label} must be an array of numbers when provided`);
+    throw new ContractValidationError(`${label} must be an array of numbers when provided`);
   }
 
   return value.map((entry, index) => normalizeFiniteNumber(entry, `${label}[${index}]`));
@@ -567,7 +575,7 @@ function normalizeOptionalFiniteNumber(value: unknown, label: string): number | 
 function normalizeFiniteNumber(value: unknown, label: string): number {
   const numeric = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(numeric)) {
-    throw new TypeError(`${label} must be a finite number`);
+    throw new ContractValidationError(`${label} must be a finite number`);
   }
 
   return numeric;
@@ -878,10 +886,10 @@ function normalizeComparableText(value: string): string {
     .replace(/[^a-z0-9]+/gu, "");
 }
 
-function resolveSkipReason(recordedAt: string | undefined, value: number | undefined): string {
+function resolveSkipReason(recordedAt: string | undefined, value: number | "unit mismatch" | undefined): string {
   const reasons = [
     !recordedAt ? "unparseable timestamp" : null,
-    value === undefined ? "non-numeric value" : null,
+    typeof value === "number" ? null : value ?? "non-numeric value",
   ].filter((entry): entry is string => entry !== null);
 
   return reasons.join("; ");
@@ -896,44 +904,29 @@ function createCsvInferenceError(field: "tsColumn" | "valueColumn"): CsvSampleIm
   return new CsvSampleImportError({ code });
 }
 
-function normalizeOptionalNumber(value: unknown, stream: SampleStream): number | undefined {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-
-  const trimmed = String(value).trim();
-
-  if (trimmed.length === 0 || /^(?:--+|n\/a|na|null|none|nan)$/iu.test(trimmed)) {
-    return undefined;
-  }
-
-  const normalizedBase = trimmed
-    .replace(/[°]/gu, "")
-    .replace(/\s+/gu, " ")
-    .trim();
-  const candidates = new Set([normalizedBase, normalizedBase.toLowerCase()]);
-
-  for (const suffix of SAMPLE_VALUE_SUFFIX_ALIASES[stream]) {
-    candidates.add(stripNumericSuffix(normalizedBase, suffix));
-  }
-
-  for (const candidate of candidates) {
-    const numeric = Number(candidate);
-
-    if (Number.isFinite(numeric)) {
-      return numeric;
-    }
-
-    const groupedNumeric = normalizeGroupedNumberCandidate(candidate);
-    if (groupedNumeric !== null) {
-      const grouped = Number(groupedNumeric);
-      if (Number.isFinite(grouped)) {
-        return grouped;
-      }
+function parseSampleValue(raw: string, stream: SampleStream, unit: string): number | "unit mismatch" | undefined {
+  const cell = raw.replaceAll("°", "").trim().toLowerCase().replace(/\s+/gu, " ");
+  const batchUnit = unit.replaceAll("°", "").trim().toLowerCase().replace(/\s+/gu, " ");
+  const alternative = stream === "glucose" ? ["mmol/l", "mmol l", "mmol_l"]
+    : stream === "temperature" ? ["fahrenheit", "deg f", "f"] : [];
+  for (const aliases of [SAMPLE_VALUE_SUFFIX_ALIASES[stream], alternative]) {
+    for (const suffix of aliases) {
+      const stripped = stripNumericSuffix(cell, suffix);
+      if (stripped === cell) continue;
+      const numeric = parseCellNumber(stripped);
+      if (numeric === undefined) continue;
+      const compatible = (aliases === SAMPLE_VALUE_SUFFIX_ALIASES[stream] && batchUnit === DEFAULT_SAMPLE_UNITS[stream].toLowerCase())
+        || aliases.some(alias => alias === batchUnit);
+      return compatible ? numeric : "unit mismatch";
     }
   }
+  return parseCellNumber(cell);
+}
 
-  return undefined;
+function parseCellNumber(cell: string): number | undefined {
+  if (!cell) return undefined;
+  const numeric = Number(normalizeGroupedNumberCandidate(cell) ?? cell);
+  return Number.isFinite(numeric) ? numeric : undefined;
 }
 
 function normalizeGroupedNumberCandidate(value: string): string | null {

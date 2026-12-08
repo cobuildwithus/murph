@@ -1,4 +1,6 @@
 import { removeHostedLocalWebAuthorityEnvironment } from "../authority-env.ts";
+import { parseCallbackKeyJsonObject, parseCallbackPublicKeyring } from "@murphai/hosted-execution/auth";
+import { createHostedAuthorityVerifyKeyring } from "@murphai/runtime-state";
 import { createHash, createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
 import { lstat, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
@@ -28,12 +30,14 @@ import {
 } from "./constants.ts";
 import { assertNoDeprecatedHostedLocalCodexBridgeEnv } from "./config.ts";
 import {
-  createEcP256JwkPairJson,
-  createEcP256SigningKeyJson,
-  parsePrivateEcP256Jwk,
-  type EcP256JwkPairJson,
-  type EcP256SigningKeyJson,
-  toPublicEcP256Jwk,
+  createMlDsa65JwkPairJson,
+  createMlKem768JwkPair,
+  createLocalAuthoritySigningKey,
+  parsePrivateCallbackSigningJwk,
+  type JwkPairJson,
+  type LocalAuthoritySigningKey,
+  toPublicCallbackSigningJwk,
+  automationPublicJwkFromPrivateJson,
 } from "./crypto.ts";
 import type {
   HostedExecutionOidcIdentity,
@@ -216,12 +220,12 @@ export function mergeCloudflareLocalEnv(input: {
   oidcIdentity: HostedExecutionOidcIdentity;
   overrides?: Record<string, string | undefined>;
   createEnvelopeKey?: () => string;
-  createJwkPair?: () => EcP256JwkPairJson;
-  createSigningKey?: () => EcP256SigningKeyJson;
+  createJwkPair?: () => JwkPairJson;
+  createSigningKey?: () => LocalAuthoritySigningKey;
 }): Record<string, string> {
   const createEnvelopeKey = input.createEnvelopeKey ?? (() => randomBytes(32).toString("base64"));
-  const createJwkPair = input.createJwkPair ?? createEcP256JwkPairJson;
-  const createSigningKey = input.createSigningKey ?? createEcP256SigningKeyJson;
+  const createJwkPair = input.createJwkPair ?? createMlKem768JwkPair;
+  const createSigningKey = input.createSigningKey ?? createLocalAuthoritySigningKey;
   const normalizedOverrides = normalizeOptionalEnvOverrides(input.overrides);
   const resolvedExisting = {
     ...input.existing,
@@ -250,40 +254,21 @@ export function mergeCloudflareLocalEnv(input: {
   const readHostedLocalKey = (key: string): string | null =>
     normalizeOptionalString(hostedLocalKeySource[key]);
 
-  const cloudflareAutomationKeys =
-    readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK")
-      ? {
-        privateJwkJson: readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK")!,
-        publicJwkJson: JSON.stringify(toPublicEcP256Jwk(parsePrivateEcP256Jwk(
-          readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK")!,
-          "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-        ))),
-      }
-      : createJwkPair();
+  const automationPrivateJwk = readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
+  const cloudflareAutomationKeys = automationPrivateJwk
+    ? {
+      privateJwkJson: automationPrivateJwk,
+      publicJwkJson: JSON.stringify(automationPublicJwkFromPrivateJson(automationPrivateJwk)),
+    }
+    : createJwkPair();
   const cloudflareAutomationKeyId =
     readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID")
     ?? "cloudflare-automation:local";
-  const callbackSigningPrivateJwkJson =
-    readHostedLocalKey("HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK")
-    ?? createJwkPair().privateJwkJson;
-  const callbackSigningKeyId =
-    readHostedLocalKey("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID")
-    ?? "v1";
-  const callbackSigningPublicJwkJson = JSON.stringify(
-    toPublicEcP256Jwk(parsePrivateEcP256Jwk(callbackSigningPrivateJwkJson)),
-  );
-  const callbackSigningPublicKeyringJson = buildCallbackSigningPublicKeyringJson({
-    currentKeyId: callbackSigningKeyId,
-    currentPublicJwkJson: callbackSigningPublicJwkJson,
-    existingKeyringJson: readHostedLocalKey("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON"),
-  });
+  const callbackSigningEnv = resolveCallbackSigningEnv(readHostedLocalKey);
   const hostedDeviceRoutingIndexKey =
     readHostedLocalKey("HOSTED_DEVICE_ROUTING_INDEX_KEY") ?? createEnvelopeKey();
   const hostedLogFingerprintSecret =
     normalizeOptionalString(resolvedExisting.HOSTED_LOG_FINGERPRINT_SECRET)
-    ?? createEnvelopeKey();
-  const hostedProviderEgressCredentialSigningSecret =
-    normalizeOptionalString(resolvedExisting.HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET)
     ?? createEnvelopeKey();
   const hostedPrivateMediaCapabilitySecret =
     normalizeOptionalString(resolvedExisting.HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET)
@@ -308,6 +293,11 @@ export function mergeCloudflareLocalEnv(input: {
     currentKeyVersionName: authoritySignKeyVersion,
     currentPublicKeyPem: authoritySignPublicKeyPem,
     existingKeyringJson: readHostedLocalKey("HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON"),
+    overflowKeyringJson: readHostedLocalKey("HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"),
+  });
+  const optionalAuthorityEnv = normalizeOptionalEnvOverrides({
+    HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2: hostedLocalKeySource.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: authoritySigningKey.privateKeyPem,
   });
   const hostedCryptoEnv =
     readHostedLocalKey("HOSTED_CRYPTO_ENV") ?? (useRemoteHostedCryptoKeys ? "development" : "local");
@@ -333,6 +323,7 @@ export function mergeCloudflareLocalEnv(input: {
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: authoritySignKeyVersion,
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: authoritySignPublicKeyPem,
     HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: authorityVerifyKeyringJson,
+    ...optionalAuthorityEnv,
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: cloudflareAutomationKeyId,
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK:
       cloudflareAutomationKeys.privateJwkJson,
@@ -343,16 +334,11 @@ export function mergeCloudflareLocalEnv(input: {
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: authoritySignPublicKeyPem,
     ...(gcpKmsApiRoot ? { HOSTED_CRYPTO_GCP_KMS_API_ROOT: gcpKmsApiRoot } : {}),
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME: webWrapKmsKeyName,
-    ...(authoritySigningKey.privateJwkJson
-      ? { HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: authoritySigningKey.privateJwkJson }
-      : {}),
     ...(localKmsWrapKey ? { HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: localKmsWrapKey } : {}),
     ...hostedLocalR2PresignEnv,
     HOSTED_DEVICE_ROUTING_INDEX_KEY: hostedDeviceRoutingIndexKey,
     HOSTED_LOG_FINGERPRINT_SECRET: hostedLogFingerprintSecret,
     HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET: hostedPrivateMediaCapabilitySecret,
-    HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-      hostedProviderEgressCredentialSigningSecret,
     HOSTED_EXECUTION_VERCEL_OIDC_TEAM_SLUG: input.oidcIdentity.teamSlug,
     HOSTED_EXECUTION_VERCEL_OIDC_PROJECT_NAME: input.oidcIdentity.projectName,
     HOSTED_EXECUTION_VERCEL_OIDC_ENVIRONMENT: input.oidcIdentity.environment,
@@ -362,9 +348,7 @@ export function mergeCloudflareLocalEnv(input: {
             normalizedOverrides.HOSTED_EXECUTION_RUNNER_HOST_ALIAS.trim(),
         }
       : {}),
-    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackSigningPrivateJwkJson,
-    HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: callbackSigningKeyId,
-    HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: callbackSigningPublicKeyringJson,
+    ...callbackSigningEnv,
     HOSTED_WEB_BASE_URL: webOrigin,
   };
 
@@ -423,74 +407,42 @@ function resolveHostedLocalR2PresignEnvironment(
 }
 
 function resolveHostedLocalAuthoritySigningKey(input: {
-  createSigningKey: () => EcP256SigningKeyJson;
+  createSigningKey: () => LocalAuthoritySigningKey;
   readHostedLocalKey: (key: string) => string | null;
   useRemoteHostedCryptoKeys: boolean;
-}): { privateJwkJson: string | null; publicKeyPem: string | null } {
-  const existingPrivateJwk = input.readHostedLocalKey(
-    "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
-  );
+}): Partial<LocalAuthoritySigningKey> {
+  const existingPrivatePem = input.readHostedLocalKey("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM");
   const existingPublicPem =
     input.readHostedLocalKey("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM")
     ?? input.readHostedLocalKey("HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM");
 
-  if (
-    existingPrivateJwk
-    && existingPublicPem
-  ) {
-    if (
-      input.useRemoteHostedCryptoKeys
-      || hostedLocalAuthoritySigningPairMatches({
-        privateJwkJson: existingPrivateJwk,
-        publicKeyPem: existingPublicPem,
-      })
-    ) {
-      return {
-        privateJwkJson: existingPrivateJwk,
-        publicKeyPem: existingPublicPem,
-      };
+  const persisted = {
+    ...(existingPrivatePem ? { privateKeyPem: existingPrivatePem } : {}),
+    ...(existingPublicPem ? { publicKeyPem: existingPublicPem } : {}),
+  };
+  if (input.useRemoteHostedCryptoKeys) return persisted;
+  if (existingPublicPem && existingPrivatePem) {
+    if (hostedLocalAuthoritySigningPairMatches({ privateKeyPem: existingPrivatePem, publicKeyPem: existingPublicPem })) {
+      return persisted;
     }
-
     throw new Error(
       "Persisted local hosted crypto authority state is inconsistent. Restore the local crypto state file, or reset the local hosted database and crypto state together.",
     );
   }
-
-  if (!input.useRemoteHostedCryptoKeys && (existingPrivateJwk || existingPublicPem)) {
+  if (existingPrivatePem || existingPublicPem) {
     throw new Error(
       "Persisted local hosted crypto authority state is incomplete. Restore the local crypto state file, or reset the local hosted database and crypto state together.",
     );
   }
-
-  if (input.useRemoteHostedCryptoKeys) {
-    return {
-      privateJwkJson: existingPrivateJwk,
-      publicKeyPem: existingPublicPem,
-    };
-  }
-
   return input.createSigningKey();
 }
 
-function hostedLocalAuthoritySigningPairMatches(input: {
-  privateJwkJson: string;
-  publicKeyPem: string;
-}): boolean {
+function hostedLocalAuthoritySigningPairMatches(input: LocalAuthoritySigningKey): boolean {
   try {
-    const privateJwk = parsePrivateEcP256Jwk(
-      input.privateJwkJson,
-      "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
-    );
-    const privateKey = createPrivateKey({
-      format: "jwk",
-      key: {
-        crv: privateJwk.crv,
-        d: privateJwk.d,
-        kty: privateJwk.kty,
-        x: privateJwk.x,
-        y: privateJwk.y,
-      } satisfies JsonWebKey,
-    });
+    const privateKey = createPrivateKey(input.privateKeyPem.replaceAll("\\n", "\n"));
+    if (privateKey.asymmetricKeyType !== "ml-dsa-65") {
+      return false;
+    }
     const derivedPublicPem = createPublicKey(privateKey)
       .export({ format: "pem", type: "spki" })
       .toString();
@@ -518,8 +470,11 @@ function buildHostedAuthorityVerifyKeyringJson(input: {
   currentKeyVersionName: string;
   currentPublicKeyPem: string;
   existingKeyringJson: string | null;
+  overflowKeyringJson: string | null;
 }): string {
-  const keyring = parseOptionalJsonObject(input.existingKeyringJson) ?? {};
+  const keyring = input.existingKeyringJson
+    ? parseCallbackKeyJsonObject(input.existingKeyringJson, "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON")
+    : {};
   for (const [keyVersionName, entry] of Object.entries(keyring)) {
     if (
       keyVersionName !== input.currentKeyVersionName
@@ -530,11 +485,16 @@ function buildHostedAuthorityVerifyKeyringJson(input: {
     }
   }
 
-  keyring[input.currentKeyVersionName] = {
+  keyring[input.currentKeyVersionName] ??= {
     publicKeyPem: normalizePublicKeyPem(input.currentPublicKeyPem),
     status: "active",
   };
-  return JSON.stringify(keyring);
+  const keyringJson = JSON.stringify(keyring);
+  createHostedAuthorityVerifyKeyring({
+    activeKeyVersionName: input.currentKeyVersionName, activePublicKeyPem: input.currentPublicKeyPem,
+    keyringJson, keyringJson2: input.overflowKeyringJson,
+  });
+  return keyringJson;
 }
 
 function isJsonRecord(value: unknown): value is Record<string, unknown> {
@@ -591,29 +551,34 @@ function isHostedLocalWorktreeEnvironment(
   return normalizeOptionalString(env[HOSTED_LOCAL_WORKTREE_SCOPE_ENV]) !== null;
 }
 
+function resolveCallbackSigningEnv(
+  readKey: (name: string) => string | null,
+) {
+  const privateJwkJson = readKey("HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK") ?? createMlDsa65JwkPairJson().privateJwkJson;
+  const keyId = readKey("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID") ?? "v1";
+  return {
+    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwkJson,
+    HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: keyId,
+    HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: buildCallbackSigningPublicKeyringJson({
+      currentKeyId: keyId,
+      currentPublicJwkJson: JSON.stringify(toPublicCallbackSigningJwk(parsePrivateCallbackSigningJwk(privateJwkJson))),
+      existingKeyringJson: readKey("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON"),
+    }),
+  };
+}
+
 function buildCallbackSigningPublicKeyringJson(input: {
   currentKeyId: string;
   currentPublicJwkJson: string;
   existingKeyringJson: string | null;
 }): string {
-  const keyring = parseOptionalJsonObject(input.existingKeyringJson) ?? {};
-  keyring[input.currentKeyId] = JSON.parse(input.currentPublicJwkJson);
-  return JSON.stringify(keyring);
-}
-
-function parseOptionalJsonObject(value: string | null): Record<string, unknown> | null {
-  if (!value) {
-    return null;
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
+  const existing = input.existingKeyringJson
+    ? parseCallbackKeyJsonObject(input.existingKeyringJson, "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON")
+    : {};
+  const keyring = Object.fromEntries(
+    Array.from(parseCallbackPublicKeyring(existing), ([id, key]) => [id, key.jwk]),
+  );
+  return JSON.stringify({ ...keyring, [input.currentKeyId]: JSON.parse(input.currentPublicJwkJson) });
 }
 
 function normalizeOptionalEnvOverrides(
@@ -724,7 +689,7 @@ export function buildHostedLocalDevOverrides(
     cloudflareDevVars.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID?.trim();
   const hostedCryptoEnv = cloudflareDevVars.HOSTED_CRYPTO_ENV?.trim();
   const callbackPublicJwkJson = callbackPrivateJwkJson
-    ? JSON.stringify(toPublicEcP256Jwk(parsePrivateEcP256Jwk(callbackPrivateJwkJson)))
+    ? JSON.stringify(toPublicCallbackSigningJwk(parsePrivateCallbackSigningJwk(callbackPrivateJwkJson)))
     : null;
   const callbackPublicKeyringJson =
     callbackPublicJwkJson && callbackKeyId
@@ -750,13 +715,14 @@ export function buildHostedLocalDevOverrides(
       : {}),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON"),
+    ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_ENV"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_GCP_KMS_API_ROOT"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME"),
-    ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK"),
+    ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY"),
     ...copyNonEmptyEnv(cloudflareDevVars, "HOSTED_DEVICE_ROUTING_INDEX_KEY"),
     ...resolveHostedLocalContactPrivacyEnv(cloudflareDevVars),
@@ -767,10 +733,7 @@ export function buildHostedLocalDevOverrides(
       && cloudflareAutomationPrivateJwkJson
       ? {
         HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(
-          toPublicEcP256Jwk(parsePrivateEcP256Jwk(
-            cloudflareAutomationPrivateJwkJson,
-            "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-          )),
+          automationPublicJwkFromPrivateJson(cloudflareAutomationPrivateJwkJson),
         ),
       }
       : {}),
@@ -1023,7 +986,6 @@ export function buildHostedLocalStateEnvFileText(
         key.startsWith("HOSTED_CRYPTO_")
         || key === "HOSTED_LOG_FINGERPRINT_SECRET"
         || key === "HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET"
-        || key === "HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET"
         || key.startsWith("HOSTED_WEB_CALLBACK_SIGNING_")
       )
     ) {
@@ -1117,7 +1079,12 @@ export function buildWranglerLocalDevConfig(
       path.join(cloudflareAppDir, "src", resolveWranglerLocalDevWorkerEntrypoint(source)),
     ),
     compatibility_date: "2026-03-27",
-    compatibility_flags: ["nodejs_compat", "containers_pid_namespace", "enable_request_signal"],
+    compatibility_flags: [
+      "nodejs_compat",
+      "containers_pid_namespace",
+      "enable_request_signal",
+      "webcrypto_modern_algorithms",
+    ],
     containers: [
       buildRunnerContainerConfig({ className: "RunnerContainer", maxInstances: 50 }),
       buildRunnerContainerConfig({ className: "NextRunnerContainer", maxInstances: 50 }),
@@ -1266,11 +1233,7 @@ export function buildWranglerLocalDevConfig(
         persist: true,
         head_sampling_rate: 1,
       },
-      traces: {
-        enabled: true,
-        persist: true,
-        head_sampling_rate: 1,
-      },
+      traces: { enabled: false },
     },
     secrets: {
       required: requiredSecrets,

@@ -1,8 +1,3 @@
-import type {
-  AssistantSessionBinding,
-  AssistantModelTarget,
-} from "@murphai/operator-config/assistant-cli-contracts";
-
 import type { HostedExecutionBundleRef } from "@murphai/runtime-state/node";
 import type {
   HostedRuntimeLogRequest,
@@ -51,7 +46,7 @@ import {
 import { describe, test } from "vitest";
 
 import {
-  markHostedWorkspaceLiveRuntimeStateDirtyForSnapshotRefBestEffort,
+  clearHostedWorkspaceCleanCheckpointMarkerBestEffort,
   restoreHostedWorkspaceRuntimeJobWorkspace,
   writeHostedWorkspaceCleanCheckpointMarkerBestEffort,
 } from "../src/hosted-runtime/workspace-restore.ts";
@@ -191,10 +186,7 @@ describe("hosted workspace restore Codex continuity", () => {
       );
 
       await writeFile(path.join(restoredVaultRoot, "dirty-local-mailbox-state.txt"), "seq=467\n", "utf8");
-      await markHostedWorkspaceLiveRuntimeStateDirtyForSnapshotRefBestEffort({
-        snapshotRef,
-        vaultRoot: restoredVaultRoot,
-      });
+      await clearHostedWorkspaceCleanCheckpointMarkerBestEffort(restoredVaultRoot);
 
       await restoreHostedWorkspaceRuntimeJobWorkspace({
         platform: createRestorePlatform({
@@ -1323,10 +1315,11 @@ describe("hosted workspace restore Codex continuity", () => {
       });
 
       assert.equal(restoreCallCount, 1);
-      await assert.rejects(readFile(path.join(restoredVaultRoot, logicalPath), "utf8"), {
+      // The first replayed amendment restores the month to plain; later ones append plainly.
+      await assert.rejects(readFile(path.join(restoredVaultRoot, `${logicalPath}.gz`)), {
         code: "ENOENT",
       });
-      await readFile(path.join(restoredVaultRoot, `${logicalPath}.gz`));
+      await readFile(path.join(restoredVaultRoot, logicalPath), "utf8");
       assert.deepEqual(
         (await readIntegrationIngestEntries(restoredVaultRoot)).map((entry) => entry.record.id),
         [archivedRecord.id, appendedRecord.id, secondAppendedRecord.id],
@@ -1440,69 +1433,6 @@ describe("hosted workspace restore Codex continuity", () => {
   });
 
 });
-
-function flattenLogEntries(
-  requests: readonly HostedRuntimeLogRequest[],
-): HostedRuntimeLogRequest["entries"] {
-  return requests.flatMap((request) => request.entries);
-}
-
-function createCodexSessionRecord(input: {
-  alias?: string | null;
-  resumeState?: unknown;
-  sessionId: string;
-}): {
-  alias: string | null;
-  binding: AssistantSessionBinding;
-  createdAt: string;
-  lastTurnAt: string | null;
-  resumeState: unknown;
-  schema: "murph.assistant-session.v1";
-  sessionId: string;
-  target: AssistantModelTarget;
-  turnCount: number;
-  updatedAt: string;
-} {
-  return {
-    alias: input.alias ?? null,
-    binding: createEmptyAssistantSessionBinding(),
-    createdAt: "2026-05-05T00:00:00.000Z",
-    lastTurnAt: null,
-    resumeState: input.resumeState ?? null,
-    schema: "murph.assistant-session.v1",
-    sessionId: input.sessionId,
-    target: createHostedCodexSessionTarget(),
-    turnCount: 0,
-    updatedAt: "2026-05-05T00:00:00.000Z",
-  };
-}
-
-function createHostedCodexSessionTarget(): AssistantModelTarget {
-  return {
-    adapter: "codex-cli",
-    approvalPolicy: "never",
-    codexCommand: null,
-    codexHome: null,
-    model: "gpt-6.1-sol",
-    modelProvider: "openai",
-    oss: false,
-    profile: null,
-    reasoningEffort: "medium",
-    sandbox: "danger-full-access",
-  };
-}
-
-function createEmptyAssistantSessionBinding(): AssistantSessionBinding {
-  return {
-    actorId: null,
-    channel: null,
-    conversationKey: null,
-    delivery: null,
-    identityId: null,
-    threadId: null,
-    threadIsDirect: null,
-  };
-}
 
 function makeIntegrationIngestRecord(input: {
   eventId: string;

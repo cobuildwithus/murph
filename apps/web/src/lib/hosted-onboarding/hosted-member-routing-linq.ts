@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { activeHostedPersonAccessWhere } from "./member-access-projections";
 import {
   HostedBillingStatus,
@@ -92,7 +93,7 @@ export async function demoteHostedMemberLinqGroupChatBindingsTx(input: {
     input.linqChatId,
   );
   if (linqChatLookupKeys.length === 0) {
-    throw new TypeError("Hosted Linq group routing requires a non-empty chat id.");
+    throw new ContractValidationError("Hosted Linq group routing requires a non-empty chat id.");
   }
 
   await acquireHostedLinqRoutingWriteLockTx({
@@ -136,6 +137,7 @@ export async function demoteHostedMemberLinqGroupChatBindingsTx(input: {
     },
   });
   const bindingsBeforeLocks = await readBindings();
+  if (bindingsBeforeLocks.length === 0) return { mailboxConsumedAt: null };
   const lockedMemberIds = [...new Set(
     bindingsBeforeLocks.map((binding) => binding.memberId),
   )].sort();
@@ -252,7 +254,7 @@ export async function upsertHostedMemberPendingLinqParticipantContactTx(input: {
   prisma: Prisma.TransactionClient;
 }): Promise<void> {
   if (Number.isNaN(input.observedAt.getTime())) {
-    throw new TypeError("Hosted Linq participant contact observed timestamp must be valid.");
+    throw new ContractValidationError("Hosted Linq participant contact observed timestamp must be valid.");
   }
 
   const contactLookupKeys = readHostedLinqParticipantContactLookupKeys(input.contact);
@@ -323,7 +325,7 @@ export async function tryCreateHostedMemberPendingLinqParticipantContactTx(input
   prisma: Prisma.TransactionClient;
 }): Promise<boolean> {
   if (Number.isNaN(input.observedAt.getTime())) {
-    throw new TypeError("Hosted Linq participant contact observed timestamp must be valid.");
+    throw new ContractValidationError("Hosted Linq participant contact observed timestamp must be valid.");
   }
 
   const contactLookupKeys = readHostedLinqParticipantContactLookupKeys(input.contact);
@@ -420,7 +422,7 @@ export async function finalizeHostedMemberActivationLinqRouteTx(input: {
   const chatLookupKey = createHostedLinqChatLookupKey(chatId);
   const chatLookupKeys = createHostedLinqChatLookupKeyReadCandidates(chatId);
   if (!chatId || !chatLookupKey || chatLookupKeys.length === 0) {
-    throw new TypeError("Hosted Linq activation routing requires a non-empty chat id.");
+    throw new ContractValidationError("Hosted Linq activation routing requires a non-empty chat id.");
   }
 
   const recipientPhone = normalizePhoneNumber(input.recipientPhone);
@@ -529,7 +531,7 @@ export async function upsertHostedMemberHomeLinqRecipientPhoneTx(input: {
   const recipientPhoneLookupKey = createHostedPhoneLookupKey(recipientPhone);
 
   if (!recipientPhone || !recipientPhoneLookupKey) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted Linq home-line assignment requires a non-empty recipient phone.",
     );
   }
@@ -787,14 +789,13 @@ export function readUnchangedHostedLinqHomeRoute(input: {
  * Retains an exact binding after the caller's live member/home/thread resolution
  * under participant, chat, and member locks. Pending conflicts still use repair.
  */
-export async function readUnchangedHostedMemberHomeLinqBindingTx(input: {
+export function readUnchangedHostedMemberHomeLinqBinding(input: {
   chatId: string;
   homeLineAssignedAt: Date | null;
-  memberId: string;
-  prisma: Prisma.TransactionClient;
+  hasForeignPendingOwner: boolean;
   recipientPhone: string | null;
   routingRecord: Pick<HostedMemberRouting, keyof typeof hostedMemberLinqBindingSelect> | null;
-}): Promise<HostedLinqParticipantIdentity | null> {
+}): HostedLinqParticipantIdentity | null {
   const participant = readHostedMemberHomeLinqParticipantIdentity(input.routingRecord);
   const recipientPhone = normalizePhoneNumber(input.recipientPhone);
   const linqChatLookupKey = createHostedLinqChatLookupKey(input.chatId);
@@ -809,14 +810,7 @@ export async function readUnchangedHostedMemberHomeLinqBindingTx(input: {
   })) {
     return null;
   }
-  const pendingConflict = await input.prisma.hostedMemberRouting.findFirst({
-    select: { memberId: true },
-    where: {
-      pendingLinqChatLookupKey: { in: createHostedLinqChatLookupKeyReadCandidates(input.chatId) },
-      NOT: { memberId: input.memberId },
-    },
-  });
-  return pendingConflict ? null : participant;
+  return input.hasForeignPendingOwner ? null : participant;
 }
 
 async function writeHostedMemberLinqBindingTx(input: {
@@ -834,7 +828,7 @@ async function writeHostedMemberLinqBindingTx(input: {
   const linqChatLookupKeys = createHostedLinqChatLookupKeyReadCandidates(input.linqChatId);
 
   if (!linqChatLookupKey || linqChatLookupKeys.length === 0) {
-    throw new TypeError("Hosted Linq routing requires a non-empty chat id.");
+    throw new ContractValidationError("Hosted Linq routing requires a non-empty chat id.");
   }
 
   const recipientPhone = normalizePhoneNumber(input.recipientPhone);
@@ -1242,7 +1236,7 @@ async function tryAcquireHostedMemberHomeLinqRouteLockTx(input: {
 }): Promise<boolean> {
   const memberId = input.memberId.trim();
   if (!memberId) {
-    throw new TypeError("Hosted Linq member routing lock requires a non-empty member id.");
+    throw new ContractValidationError("Hosted Linq member routing lock requires a non-empty member id.");
   }
 
   const rows = await input.prisma.$queryRaw<Array<{ id: string }>>`
@@ -1298,7 +1292,7 @@ async function acquireHostedLinqRoutingWriteLockTx(input: {
 }): Promise<void> {
   const lockValue = input.lockValue?.trim() ?? "";
   if (!lockValue) {
-    throw new TypeError("Hosted Linq routing lock requires a non-empty value.");
+    throw new ContractValidationError("Hosted Linq routing lock requires a non-empty value.");
   }
 
   await acquireHostedLinqChatOwnershipLockTx({
@@ -1316,7 +1310,7 @@ function readHostedLinqParticipantContactLookupKeys(
   });
 
   if (lookupKeys.length === 0) {
-    throw new TypeError("Hosted Linq participant contact requires a valid contact value.");
+    throw new ContractValidationError("Hosted Linq participant contact requires a valid contact value.");
   }
 
   return lookupKeys;

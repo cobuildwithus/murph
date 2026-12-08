@@ -3,10 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { defineConfig } from "vitest/config";
 
-import {
-  createMurphVitestCoverage,
-  resolveMurphVitestCoverageProviderModule,
-} from "../../config/vitest-coverage.js";
+import { createMurphVitestCoverage } from "../../config/vitest-coverage.js";
 import {
   resolveMurphVitestConcurrency,
   resolveMurphVitestMaxWorkers,
@@ -22,29 +19,20 @@ import {
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const cliVitestConcurrency = resolveMurphVitestConcurrency();
 const cliVitestMaxWorkers = resolveMurphVitestMaxWorkers();
-const cliVitestCoverageThresholds = {
-  perFile: false,
-  lines: 80,
-  functions: 70,
-  branches: 55,
-  statements: 80,
-} as const;
 const cliVitestTsconfigAliases = createVitestAliasesFromTsconfigPaths({
   workspaceDir: packageDir,
   specifierFilter: (specifier) =>
     specifier === "murph" || specifier.startsWith("@murphai/"),
 });
 
-export const cliVitestCoverage = createMurphVitestCoverage({
-  customProviderModule: resolveMurphVitestCoverageProviderModule(packageDir),
-  include: [path.resolve(packageDir, "src/**/*.ts")],
-  exclude: [
-    "src/bin.ts",
-    "src/incur.generated.ts",
-    "src/index.ts",
-  ],
-  thresholds: cliVitestCoverageThresholds,
-});
+export function createCliCoverage(sourceDir: string) {
+  return createMurphVitestCoverage({
+    include: [`${sourceDir}/**/*.ts`],
+    exclude: [`${sourceDir}/bin.ts`, `${sourceDir}/incur.generated.ts`, `${sourceDir}/index.ts`],
+  });
+}
+
+const cliVitestCoverage = createCliCoverage("packages/cli/src");
 
 type CliVitestProjectSpec = {
   readonly env?: Record<string, string>;

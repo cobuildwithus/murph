@@ -1,8 +1,22 @@
+import {
+  CLINICAL_RECEIPT_PROTOCOL, isOracleLifetimeSearch, ORACLE_LIFETIME_SEARCH_TIMEOUT_MS,
+  ORACLE_LIFETIME_PAGE_CALLBACK_MS, type ClinicalRetrievalProtocol,
+} from "@murphai/clinical-records/retrieval-limits";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
+import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
+import { hasClinicalProcessorApprovals } from "./processor-registry";
 
 import { renewClinicalAccess, CLEAR_CLINICAL_PERSISTENT_ACCESS, clinicalCredentialsAfterCheck } from "./persistent-access";
 
+import { publishClinicalChangeTx } from "./notification";
+import { closeClinicalRunTx } from "./run-lifecycle";
+import { CLINICAL_RECORD_OPEN_RUN_STATUSES, CLINICAL_RECORD_TERMINAL_RUN_STATUSES } from "./client-contracts";
 import { epicImportQueryEnabled } from "./epic-import-config";
+import { athenaTrafficPaused, isAthenaProviderBinding } from "./athena-integration";
+import { buildAthenaPageUrl, isAthenaQuery } from "./athena-policy";
+import { readOracleQueryGate } from "./oracle-integration";
+import { buildOracleInitialFhirPageUrl } from "./oracle-policy";
 
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
 import { readClinicalTransportAccess } from "./transport-access";
@@ -10,6 +24,7 @@ import { readClinicalTransportAccess } from "./transport-access";
 import { createHash, randomBytes } from "node:crypto";
 
 import {
+  CLINICAL_RAW_MANIFEST_MAX_RESOURCES_PER_FILE,
   clinicalFhirRetrievalPlanSchema,
   clinicalSourceSystemSchema,
   hashClinicalFhirPageUrl,
@@ -86,15 +101,6 @@ const MAX_LOGICAL_REQUEST_CLAIM_VERSION = 20;
 const TOKEN_EXPIRY_LEEWAY_MS = 60_000;
 const RETRIEVAL_REQUEST_ID_PREFIX = "crq_";
 const FHIR_PATIENT_ID_PATTERN = /^[A-Za-z0-9.-]{1,64}$/u;
-const TERMINAL_RUN_STATUSES = new Set([
-  "complete",
-  "partial",
-  "needs_reauth",
-  "failed",
-  "canceled",
-]);
-const ACTIVE_RUN_STATUSES = new Set(["queued", "retrieving", "importing"]);
-
 type ClinicalRetrievalTx = Prisma.TransactionClient;
 
 interface ClinicalMailboxCheckpoint {
@@ -106,6 +112,7 @@ interface ClinicalMailboxCheckpoint {
 
 interface RunnableClinicalRun {
   connection: {
+    requiresProcessorApprovals: boolean | null;
     accessTokenEncrypted: string | null;
     accessTokenExpiresAt: Date | null;
     refreshTokenEncrypted: string | null;
@@ -121,16 +128,17 @@ interface RunnableClinicalRun {
     tokenVersion: number;
   };
   createdAt: Date;
+  startedAt: Date | null;
   egressBytes: number;
-  fetchedBytes: number;
   generation: number;
-  grantedScopesJson: Prisma.JsonValue;
+  grantedScopes: string[];
+  requestedScopes: string[];
   id: string;
   memberId: string;
   pageCount: number;
   providerRequestCount: number;
   retrievalPlan: ClinicalFhirRetrievalPlan;
-  retrievalProtocol: "query-slices-v2";
+  retrievalProtocol: ClinicalRetrievalProtocol;
   resourceTypes: HostedClinicalRecordsFetchPageRequest["resourceType"][];
   status: string;
 }
@@ -151,8 +159,7 @@ export async function readClinicalRetrievalRun(input: {
   const loaded = await loadRunnableClinicalRun(input);
   if ("unavailable" in loaded) return unavailable(loaded.unavailable, loaded.retryable);
   const run = loaded.run;
-  const requestedScopes = parseStoredStringArray(run.connection.requestedScopesJson, "requested scopes");
-  const grantedScopes = parseStoredStringArray(run.grantedScopesJson, "granted scopes");
+  const { requestedScopes, grantedScopes } = run;
   let patientIdHash: string;
   const openedPatientId = await openClinicalConnectionSecret({
     connectionId: run.connection.id,
@@ -165,7 +172,11 @@ export async function readClinicalRetrievalRun(input: {
     const patientId = requireFhirPatientId(openedPatientId);
     patientIdHash = hashClinicalFhirPatientId(patientId);
   } catch {
-    return unavailable("patient-context-unavailable", false);
+    const closed = await getPrisma().$transaction(async tx => {
+      await lockHostedMemberRow(tx, input.memberId);
+      return endUnusableRunTx(tx, input, run.connection, "patient-context-unavailable");
+    });
+    return closed ? unavailable("patient-context-unavailable", false) : unavailable("credentials-updated-retry", true);
   }
   const runDescriptorBase = {
     connectionId: run.connection.id,
@@ -181,17 +192,25 @@ export async function readClinicalRetrievalRun(input: {
     sourceSystem: run.connection.sourceSystem,
   } as const;
   return {
-    run: { ...runDescriptorBase, retrievalProtocol: run.retrievalProtocol, retrievalSlices: run.retrievalPlan.slices },
+    run: { ...runDescriptorBase, ...(run.retrievalPlan.evidenceRepresentation && { evidenceRepresentation: run.retrievalPlan.evidenceRepresentation }), retrievalProtocol: run.retrievalProtocol, retrievalSlices: run.retrievalPlan.slices },
     status: "ready",
   };
 }
 
+function assertClinicalFhirBaseBinding(connection: { sourceSystem: string; providerDirectoryEntryId: string }, fhirBaseUrl: string): void {
+  if (connection.sourceSystem === "athena-fhir" && !isAthenaProviderBinding({ id: connection.providerDirectoryEntryId, fhirBaseUrl })) {
+    throw new TypeError("Invalid athenahealth practice binding.");
+  }
+}
+
 export async function fetchClinicalRetrievalPage(input: {
+  oracleLifetimeSearch?: boolean;
   fetchImpl?: typeof fetch;
   memberId: string;
   request: HostedClinicalRecordsFetchPageRequest;
 }): Promise<HostedClinicalRecordsFetchPageResponse> {
   const loaded = await loadRunnableClinicalRun({
+    expectedProtocol: input.request.retrievalProtocol,
     generation: input.request.generation,
     memberId: input.memberId,
     runId: input.request.runId,
@@ -202,9 +221,8 @@ export async function fetchClinicalRetrievalPage(input: {
   if (!retrievalSlice) {
     return unavailable("retrieval-identity-mismatch", false);
   }
-  if (!epicImportQueryEnabled(run.connection.providerDirectoryEntryId, retrievalSlice.queryScopeId)) {
-    return unavailable("hospital-approval-required", false);
-  }
+  const gated = readClinicalQueryGate(run.connection, retrievalSlice.queryScopeId);
+  if (gated) return unavailable(gated.code, gated.retryable);
   if (!run.resourceTypes.includes(input.request.resourceType)) {
     return unavailable("resource-family-not-requested", false);
   }
@@ -231,7 +249,7 @@ export async function fetchClinicalRetrievalPage(input: {
     ? await openClinicalPageCursor({
         generation: run.generation,
         memberId: input.memberId,
-        ...queryCursorIdentity(retrievalSlice),
+        ...queryCursorIdentity(retrievalSlice, run.retrievalProtocol),
         resourceType: input.request.resourceType,
         runId: run.id,
         value: input.request.cursor,
@@ -239,6 +257,7 @@ export async function fetchClinicalRetrievalPage(input: {
     : null;
   let pageUrl: ValidatedFhirPageUrl;
   try {
+    assertClinicalFhirBaseBinding(run.connection, fhirBaseUrl);
     const patientId = requireFhirPatientId(openedPatientId);
     pageUrl = openedCursor
       ? parsePageCursor(
@@ -250,6 +269,7 @@ export async function fetchClinicalRetrievalPage(input: {
             fhirBaseUrl,
             patientId,
             retrievalSlice,
+            sourceSystem: run.connection.sourceSystem,
           });
           return { raw: url.toString(), url };
         })();
@@ -274,7 +294,12 @@ export async function fetchClinicalRetrievalPage(input: {
         retrievalSlice.sliceId,
         pageUrlHash,
       ].join("\n"));
+  const timing = clinicalPageTiming(input.oracleLifetimeSearch, run.connection.sourceSystem, retrievalSlice);
   const claimed = await claimRetrievalPageRequest({
+    staleMs: timing.staleMs,
+    maxClaimVersion: timing.maxClaimVersion,
+    requiresProcessorApprovals: run.connection.requiresProcessorApprovals,
+    firstStart: run.startedAt === null,
     connectionId: run.connection.id,
     generation: run.generation,
     memberId: input.memberId,
@@ -297,6 +322,7 @@ export async function fetchClinicalRetrievalPage(input: {
       accessToken,
       fetchImpl: input.fetchImpl,
       pageUrl: pageUrl.url,
+      timeoutMs: timing.timeoutMs,
     });
     return await finishClinicalRetrievalPage({ response, input, run, retrievalSlice, pageUrl,
       fhirBaseUrl, openedPatientId: requireFhirPatientId(openedPatientId), claimed });
@@ -308,7 +334,7 @@ export async function fetchClinicalRetrievalPage(input: {
       requestRowId: claimed.requestRowId,
       run,
     });
-    if (error instanceof TypeError) return unavailable("provider-response-invalid", false);
+    if (isInvalidClinicalResponse(error)) return unavailable("provider-response-invalid", false);
     if (isClinicalRecordsControlPlaneError(error)) {
       if (error.code === "CLINICAL_RECORD_SMART_REAUTH_REQUIRED") {
         const marked = await markClinicalConnectionNeedsReauth({
@@ -345,11 +371,11 @@ export async function fetchClinicalRetrievalDocument(input: {
   memberId: string;
   request: HostedClinicalRecordsFetchDocumentRequest;
 }): Promise<HostedClinicalRecordsFetchDocumentResponse> {
-  const loaded = await loadRunnableClinicalRun({ generation: input.request.generation,
+  const loaded = await loadRunnableClinicalRun({ expectedProtocol: input.request.retrievalProtocol ?? "query-slices-v2", generation: input.request.generation,
     memberId: input.memberId, runId: input.request.runId });
   if ("unavailable" in loaded) return unavailable(loaded.unavailable, loaded.retryable);
   const run = loaded.run;
-  const grantedScopes = parseStoredStringArray(run.grantedScopesJson, "granted scopes");
+  const { grantedScopes } = run;
   if (!epicBinaryReadIsGranted(grantedScopes)) return unavailable("document-scope-unavailable", false);
   const prepared = await loadClinicalDocumentRequest({ input, run, grantedScopes });
   if ("unavailable" in prepared) return unavailable(prepared.unavailable, prepared.retryable);
@@ -358,7 +384,9 @@ export async function fetchClinicalRetrievalDocument(input: {
   const requestFingerprint = sha256Hex(["document", run.connection.id, String(run.generation), run.id,
     ticket.queryScopeId, ticket.sliceId, ticket.parentPageSha256, ticket.resourceType,
     ticket.resourceId, ticket.resourceVersion ?? "", String(ticket.attachmentIndex), url.href].join("\n"));
-  const claimed = await claimRetrievalPageRequest({ connectionId: run.connection.id,
+  const claimed = await claimRetrievalPageRequest({
+    requiresProcessorApprovals: run.connection.requiresProcessorApprovals,
+    firstStart: run.startedAt === null, connectionId: run.connection.id,
     generation: run.generation, memberId: input.memberId, queryScopeId: ticket.queryScopeId,
     sliceId: ticket.sliceId, requestFingerprint, runId: run.id,
     reservationBytes: DOCUMENT_EGRESS_RESERVATION_BYTES });
@@ -393,7 +421,7 @@ export async function fetchClinicalRetrievalDocument(input: {
         : unavailable("credentials-updated-retry", true);
     }
     if (error instanceof ClinicalResponseBodyLimitError) return unavailable("document-size-exceeded", false);
-    if (error instanceof TypeError || error instanceof SyntaxError) return unavailable("document-response-invalid", false);
+    if (isInvalidClinicalResponse(error) || error instanceof SyntaxError) return unavailable("document-response-invalid", false);
     if (isClinicalRecordsControlPlaneError(error)) {
       return unavailable(error.code === "CLINICAL_RECORD_FHIR_FAMILY_UNAVAILABLE"
         ? "document-unavailable" : error.retryable ? "provider-temporarily-unavailable" : "document-response-invalid", error.retryable);
@@ -420,7 +448,7 @@ async function loadClinicalDocumentRequest(input: {
       tokenVersion: input.run.connection.tokenVersion });
     patientIdHash = hashClinicalFhirPatientId(requireFhirPatientId(patientId));
   } catch (error) {
-    const invalid = error instanceof TypeError || error instanceof SyntaxError
+    const invalid = isInvalidClinicalResponse(error) || error instanceof SyntaxError
       || (error instanceof DOMException && error.name === "OperationError");
     return invalid ? { unavailable: "document-ticket-invalid", retryable: false }
       : { unavailable: "document-ticket-temporarily-unavailable", retryable: true };
@@ -431,9 +459,8 @@ async function loadClinicalDocumentRequest(input: {
       && entry.sliceId === ticket.sliceId && entry.queryFingerprint === ticket.queryFingerprint
       && entry.resourceType === ticket.resourceType);
     if (!slice) return { unavailable: "document-ticket-invalid", retryable: false };
-    if (!epicImportQueryEnabled(input.run.connection.providerDirectoryEntryId, slice.queryScopeId)) {
-      return { unavailable: "hospital-approval-required", retryable: false };
-    }
+    const gated = readClinicalQueryGate(input.run.connection, slice.queryScopeId);
+    if (gated) return { unavailable: gated.code, retryable: gated.retryable };
     const sourceKind = ticket.sourceKind ?? "binary";
     if (sourceKind === "media" && !epicMediaReadIsGranted(input.grantedScopes)) return { unavailable: "media-scope-unavailable", retryable: false };
     return { ticket, url: resolveClinicalDocumentUrl(ticket.url, fhirBaseUrl, sourceKind), fhirBaseUrl, patientIdHash };
@@ -454,12 +481,12 @@ async function finishClinicalRetrievalPage(input: {
 }): Promise<HostedClinicalRecordsFetchPageResponse> {
   const sanitized = await sanitizeClinicalPageResponse(input);
   const nextCursor = await sealClinicalContinuationCursor({ ...input, nextUrl: sanitized.nextUrl });
-  const documents = await issueClinicalDocumentTickets({
+  const documents = await runWithHostedDomainRootUnwrapCache(() => issueClinicalDocumentTickets({
     body: sanitized.body, fhirBaseUrl: input.fhirBaseUrl, patientId: requireFhirPatientId(input.openedPatientId),
     memberId: input.input.memberId, runId: input.run.id, generation: input.run.generation,
     queryScopeId: input.retrievalSlice.queryScopeId, sliceId: input.retrievalSlice.sliceId,
     queryFingerprint: input.retrievalSlice.queryFingerprint,
-  });
+  }));
   const accounted = await completeRetrievalPageRequest({ bodyBytes: sanitized.bodyBytes, receivedBytes: sanitized.receivedBytes,
     claimVersion: input.claimed.claimVersion, isFirstCompletion: input.claimed.isFirstCompletion,
     requestRowId: input.claimed.requestRowId, run: input.run });
@@ -479,10 +506,10 @@ async function sanitizeClinicalPageResponse(input: {
   claimed: Extract<Awaited<ReturnType<typeof claimRetrievalPageRequest>>, { claimed: true }>;
 }): Promise<Awaited<ReturnType<typeof readSanitizedFhirPage>>> {
   try {
-    return await readSanitizedFhirPage({ fhirBaseUrl: input.fhirBaseUrl,
+    return await readSanitizedFhirPage({ originalText: input.run.retrievalPlan.evidenceRepresentation === "original-json-v1", fhirBaseUrl: input.fhirBaseUrl,
       resourceType: input.input.request.resourceType, response: input.response });
   } catch (error) {
-    if (!(error instanceof TypeError)) throw error;
+    if (!isInvalidClinicalResponse(error)) throw error;
     throw clinicalRecordsError({ cause: error, code: "CLINICAL_RECORD_FHIR_RESPONSE_INVALID", httpStatus: 502,
       message: "The provider returned an invalid FHIR response." });
   }
@@ -496,7 +523,7 @@ async function sealClinicalContinuationCursor(input: {
 }): Promise<string | null> {
   if (!input.nextUrl) return null;
   const cursor = await sealClinicalPageCursor({ generation: input.run.generation, memberId: input.input.memberId,
-    ...queryCursorIdentity(input.retrievalSlice), resourceType: input.input.request.resourceType, runId: input.run.id,
+    ...queryCursorIdentity(input.retrievalSlice, input.run.retrievalProtocol), resourceType: input.input.request.resourceType, runId: input.run.id,
     value: JSON.stringify({ queryFingerprint: input.retrievalSlice.queryFingerprint,
       queryScopeId: input.retrievalSlice.queryScopeId, resourceType: input.retrievalSlice.resourceType,
       schema: "murph.clinical-page-cursor.v3", sliceId: input.retrievalSlice.sliceId, url: input.nextUrl.raw }) });
@@ -528,7 +555,8 @@ export async function recordClinicalRetrievalOutcome(input: {
   request: HostedClinicalRecordsRecordOutcomeRequest;
 }): Promise<void> {
   const now = new Date();
-  await getPrisma().$transaction(async (tx) => {
+  let notification: ClinicalMailboxCheckpoint | null = null;
+  const rejection = await getPrisma().$transaction(async (tx) => {
     await lockHostedMemberRow(tx, input.memberId);
     const run = await tx.clinicalRecordRetrievalRun.findFirst({
       include: { connection: true },
@@ -538,19 +566,18 @@ export async function recordClinicalRetrievalOutcome(input: {
         memberId: input.memberId,
       },
     });
-    if (!run) throw staleRunError();
-    assertOutcomeMatchesRun({
-      request: input.request,
-      pageCount: run.pageCount,
-      retrievalPlanJson: run.retrievalPlanJson,
-      retrievalProtocol: run.retrievalProtocol,
-    });
-    if (input.request.status === "preempted") {
-      if (run.completedAt) throw staleRunError();
-      const connectionIsActive = run.connection.status === "active" || run.connection.status === "error";
-      if (run.connection.retrievalGeneration !== run.generation || !connectionIsActive) {
-        throw staleRunError();
+    if (!run || run.connection.retrievalGeneration !== run.generation) throw staleRunError();
+    assertOutcomeProtocol(input.request.retrievalProtocol, run);
+    const validation = validateOutcomeForRun(input.request, run);
+    if ("rejection" in validation) {
+      const rejection = validation.rejection;
+      if (!run.completedAt && ["active", "error"].includes(run.connection.status)) {
+        await endUnusableRunTx(tx, { ...input.request, memberId: input.memberId }, run.connection,
+          rejection.code === "CLINICAL_RECORD_OUTCOME_COUNT_MISMATCH" ? "outcome-count-mismatch" : "outcome-conflict");
       }
+      return rejection; // Commit the failure before reporting the rejection to the runtime.
+    }
+    if (input.request.status === "preempted") {
       const preempted = await tx.clinicalRecordRetrievalRun.updateMany({
         data: { lastErrorCode: input.request.errorCode ?? null, status: "queued" },
         where: {
@@ -562,7 +589,7 @@ export async function recordClinicalRetrievalOutcome(input: {
           generation: run.generation,
           id: run.id,
           memberId: input.memberId,
-          status: { in: [...ACTIVE_RUN_STATUSES] },
+          status: { in: [...CLINICAL_RECORD_OPEN_RUN_STATUSES] },
         },
       });
       if (preempted.count !== 1) throw staleRunError();
@@ -571,7 +598,6 @@ export async function recordClinicalRetrievalOutcome(input: {
     if (
       run.status === "needs_reauth"
       && run.connection.status === "needs_reauth"
-      && run.connection.retrievalGeneration === run.generation
       && ((input.request.status === "partial" && input.request.errorCode === HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE)
         || (input.request.status === "failed" && input.request.errorCode === "snapshot_rejected"))
     ) {
@@ -582,8 +608,6 @@ export async function recordClinicalRetrievalOutcome(input: {
       await tx.clinicalRecordRetrievalRun.update({
         where: { id: run.id },
         data: {
-          importedCount: input.request.counts.createdCount,
-          reviewCount: input.request.counts.reviewDecisionCount,
           outcomeCountsJson: { ...input.request.counts },
         },
       });
@@ -602,24 +626,9 @@ export async function recordClinicalRetrievalOutcome(input: {
         message: "The Clinical Records retrieval outcome conflicts with the completed run.",
       });
     }
-    const generationIsCurrent = run.connection.retrievalGeneration === run.generation;
-    const connectionIsActive = run.connection.status === "active" || run.connection.status === "error";
-    if (!generationIsCurrent || !connectionIsActive) {
-      throw staleRunError();
-    }
-    const connectionData = input.request.status === "failed"
-      ? {
-          lastErrorCode: input.request.errorCode ?? "retrieval-failed",
-          status: "error",
-        }
-      : {
-          lastErrorCode: input.request.errorCode ?? null,
-          lastSyncCompletedAt: now,
-          status: "active",
-        };
     const updatedConnection = await tx.clinicalRecordConnection.updateMany({
       data: {
-        ...connectionData,
+        ...connectionAfterClinicalOutcome(input.request, run.connection, validation.plan, now),
         lastCheckedAt: now,
         ...clinicalCredentialsAfterCheck(Boolean(run.connection.refreshTokenEncrypted), now),
       },
@@ -634,10 +643,8 @@ export async function recordClinicalRetrievalOutcome(input: {
     const updatedRun = await tx.clinicalRecordRetrievalRun.updateMany({
       data: {
         completedAt: now,
-        importedCount: input.request.counts.createdCount,
         lastErrorCode: input.request.errorCode ?? null,
         outcomeCountsJson: { ...input.request.counts },
-        reviewCount: input.request.counts.reviewDecisionCount,
         status: storedStatus,
       },
       where: {
@@ -646,11 +653,45 @@ export async function recordClinicalRetrievalOutcome(input: {
         generation: run.generation,
         id: run.id,
         memberId: input.memberId,
-        status: { in: [...ACTIVE_RUN_STATUSES] },
+        status: { in: [...CLINICAL_RECORD_OPEN_RUN_STATUSES] },
       },
     });
     if (updatedRun.count !== 1) throw staleRunError();
+    notification = await publishTerminalChangeProof(tx, input, run);
   });
+  if (rejection) throw rejection;
+  if (notification) await signalClinicalRetrievalWake(notification);
+}
+
+function connectionAfterClinicalOutcome(request: HostedClinicalRecordsRecordOutcomeRequest,
+  connection: Pick<RunnableClinicalRun["connection"], "refreshTokenEncrypted" | "requiresProcessorApprovals" | "tokenVersion">,
+  plan: ClinicalFhirRetrievalPlan, now: Date) {
+  if (request.status === "failed") return { lastErrorCode: request.errorCode ?? "retrieval-failed", status: "error" };
+  // The validated terminal outcome matches the frozen slices and Web's page count.
+  // An empty whole-history import qualifies, including when both page counts are zero.
+  const acceptedBaseline = request.status === "completed" && connection.requiresProcessorApprovals && connection.refreshTokenEncrypted
+    && plan.slices.every(slice => slice.coverage === "whole-family");
+  return { lastErrorCode: request.errorCode ?? null, lastSyncCompletedAt: now, status: "active",
+    ...(acceptedBaseline ? { baselineTokenVersion: connection.tokenVersion } : {}) };
+}
+
+function publishTerminalChangeProof(tx: ClinicalRetrievalTx, input: { memberId: string; request: HostedClinicalRecordsRecordOutcomeRequest },
+  run: { notificationTokenVersion: number | null; notificationCoverage: string | null; connection: { requiresProcessorApprovals: boolean | null } }) {
+  if (run.notificationTokenVersion == null) return null;
+  const hasChangeReceipt = input.request.hasChangeReceipt === true || run.notificationCoverage === "proved";
+  if (!hasChangeReceipt && !run.connection.requiresProcessorApprovals) return null;
+  return publishClinicalChangeTx(tx, { memberId: input.memberId, runId: input.request.runId, generation: input.request.generation }, hasChangeReceipt);
+}
+
+/** A delayed enrichment belongs to the original accepted run, even after a later daily admission. */
+export async function recordClinicalChangeProof(input: RunPointer & { kind?: "change-receipt" | "change-scheduled" }): Promise<void> {
+  // Older runners acknowledge a private checkpoint. It proves no provider attempt.
+  if (input.kind === "change-scheduled") return;
+  const notification = await getPrisma().$transaction(async (tx) => {
+    await lockHostedMemberRow(tx, input.memberId);
+    return publishClinicalChangeTx(tx, input);
+  });
+  if (notification) await signalClinicalRetrievalWake(notification);
 }
 
 export async function appendClinicalRetrievalWakeTx(input: {
@@ -719,21 +760,37 @@ export async function signalClinicalRetrievalWake(
   }
 }
 
-async function loadRunnableClinicalRun(input: {
-  generation: number;
-  memberId: string;
-  runId: string;
-}): Promise<
+type RunPointer = { generation: number; memberId: string; runId: string };
+type ClinicalReadPointer = RunPointer & { expectedProtocol?: ClinicalRetrievalProtocol };
+type RunConnection = Pick<RunnableClinicalRun["connection"], "id" | "refreshTokenEncrypted" | "tokenVersion">;
+type UnusableReason = "patient-context-unavailable" | "member-processing-inactive" | "run-configuration-invalid"
+  | "processor-admission-blocked" | "credentials-unavailable" | "run-status-invalid" | "authorization-required";
+
+async function loadRunnableClinicalRun(input: ClinicalReadPointer) {
+  const loaded = await inspectRunnableClinicalRun(input, getPrisma());
+  if (!("terminalize" in loaded) || !loaded.terminalize) return loaded;
+  // Repeat the decision under the member lock. A reconnect, consent renewal or outcome can win the race.
+  return getPrisma().$transaction(async tx => {
+    await lockHostedMemberRow(tx, input.memberId);
+    const current = await inspectRunnableClinicalRun(input, tx);
+    if ("terminalize" in current && current.terminalize) {
+      await endUnusableRunTx(tx, input, current.terminalize, current.unavailable);
+    }
+    return current;
+  });
+}
+
+async function inspectRunnableClinicalRun(input: ClinicalReadPointer, prisma: ClinicalRetrievalTx): Promise<
   | { run: RunnableClinicalRun }
-  | { retryable: boolean; unavailable: string }
+  | { retryable: false; unavailable: UnusableReason; terminalize: RunConnection }
+  | { retryable: boolean; unavailable: string; terminalize?: never }
 > {
-  if (!await readClinicalTransportAccess({ memberId: input.memberId })) {
-    return { unavailable: "member-processing-inactive", retryable: false };
-  }
-  const record = await getPrisma().clinicalRecordRetrievalRun.findFirst({
+  const active = await readClinicalTransportAccess({ memberId: input.memberId, prisma });
+  const record = await prisma.clinicalRecordRetrievalRun.findFirst({
     select: {
       connection: {
         select: {
+          requiresProcessorApprovals: true,
           accessTokenEncrypted: true,
           accessTokenExpiresAt: true,
           refreshTokenEncrypted: true,
@@ -749,9 +806,10 @@ async function loadRunnableClinicalRun(input: {
           tokenVersion: true,
         },
       },
+      completedAt: true,
+      startedAt: true,
       createdAt: true,
       egressBytes: true,
-      fetchedBytes: true,
       generation: true,
       grantedScopesJson: true,
       id: true,
@@ -768,69 +826,98 @@ async function loadRunnableClinicalRun(input: {
       memberId: input.memberId,
     },
   });
-  if (!record) return { retryable: false, unavailable: "run-not-found" };
-  if (record.connection.retrievalGeneration !== record.generation) {
-    return { retryable: false, unavailable: "run-generation-stale" };
+  // Inactive callers get the same response for absent, obsolete and current pointers.
+  const obsolete = (code: string) => ({ retryable: false as const, unavailable: active ? code : "member-processing-inactive" });
+  if (!record) return obsolete("run-not-found");
+  if (record.connection.retrievalGeneration !== record.generation) return obsolete("run-generation-stale");
+  if (input.expectedProtocol && input.expectedProtocol !== record.retrievalProtocol) {
+    return active ? { unavailable: "retrieval-protocol-mismatch", retryable: true } : obsolete("member-processing-inactive");
   }
-  if (record.connection.status === "needs_reauth") {
-    return {
-      retryable: false,
-      unavailable: HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
-    };
+  if (record.completedAt || CLINICAL_RECORD_TERMINAL_RUN_STATUSES.some(status => status === record.status)) {
+    return obsolete(record.connection.status === "needs_reauth" && record.status === "needs_reauth"
+      ? HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE : "run-already-terminal");
   }
-  if (TERMINAL_RUN_STATUSES.has(record.status)) {
-    return { retryable: false, unavailable: "run-already-terminal" };
+  if (!["active", "error", "needs_reauth"].includes(record.connection.status)) return obsolete("connection-inactive");
+  const unusable = (unavailable: UnusableReason) => ({ retryable: false as const, unavailable, terminalize: record.connection });
+  if (!active) return unusable("member-processing-inactive");
+  if (record.connection.requiresProcessorApprovals && !await hasClinicalProcessorApprovals(input.memberId, prisma)) {
+    return unusable("processor-admission-blocked");
   }
-  if (!ACTIVE_RUN_STATUSES.has(record.status)) {
-    return { retryable: false, unavailable: "run-status-invalid" };
-  }
-  if (record.connection.status !== "active" && record.connection.status !== "error") {
-    return { retryable: false, unavailable: "connection-inactive" };
-  }
-  if (
-    !record.connection.patientIdEncrypted
-    || !record.connection.accessTokenEncrypted
-  ) {
-    return { retryable: false, unavailable: "credentials-unavailable" };
-  }
-  let retrievalPlan: ClinicalFhirRetrievalPlan;
-  let sourceSystem: ClinicalSourceSystem;
-  try {
-    if (
-      record.retrievalProtocol !== "query-slices-v2"
-    ) {
-      throw new TypeError("Stored Clinical Records retrieval protocol is unsupported.");
-    }
-    retrievalPlan = clinicalFhirRetrievalPlanSchema.parse(record.retrievalPlanJson);
-    sourceSystem = clinicalSourceSystemSchema.parse(record.connection.sourceSystem);
-  } catch {
-    return { retryable: false, unavailable: "run-configuration-invalid" };
-  }
+  if (record.connection.status === "needs_reauth") return unusable("authorization-required");
+  if (hasUnsupportedRetrievalFormat(record)) return { unavailable: "run-format-unsupported", retryable: true };
+  if (!CLINICAL_RECORD_OPEN_RUN_STATUSES.some(status => status === record.status)) return unusable("run-status-invalid");
+  if (!record.connection.accessTokenEncrypted || !record.connection.patientIdEncrypted) return unusable("credentials-unavailable");
+  const configuration = parseRunnableClinicalConfiguration(record);
+  if (!configuration) return unusable("run-configuration-invalid");
+  const { requestedScopes, grantedScopes, retrievalPlan, sourceSystem, retrievalProtocol } = configuration;
   return {
     run: {
       connection: { ...record.connection, sourceSystem },
       createdAt: record.createdAt,
+      startedAt: record.startedAt,
       egressBytes: record.egressBytes,
-      fetchedBytes: record.fetchedBytes,
       generation: record.generation,
-      grantedScopesJson: record.grantedScopesJson,
+      requestedScopes, grantedScopes,
       id: record.id,
       memberId: record.memberId,
       pageCount: record.pageCount,
       providerRequestCount: record.providerRequestCount,
       retrievalPlan,
-      retrievalProtocol: "query-slices-v2",
+      retrievalProtocol,
       resourceTypes: [...new Set(retrievalPlan.slices.map((slice) => slice.resourceType))],
       status: record.status,
     },
   };
 }
 
+function parseRunnableClinicalConfiguration(record: {
+  connection: { requestedScopesJson: Prisma.JsonValue; sourceSystem: string };
+  grantedScopesJson: Prisma.JsonValue; retrievalPlanJson: Prisma.JsonValue; retrievalProtocol: string | null;
+}) {
+  try {
+    const requestedScopes = parseStoredStringArray(record.connection.requestedScopesJson, "requested scopes");
+    const grantedScopes = parseStoredStringArray(record.grantedScopesJson, "granted scopes");
+    const retrievalPlan = clinicalFhirRetrievalPlanSchema.parse(record.retrievalPlanJson);
+    const sourceSystem = clinicalSourceSystemSchema.parse(record.connection.sourceSystem);
+    const retrievalProtocol = record.retrievalProtocol;
+    if (retrievalProtocol !== "query-slices-v2" && retrievalProtocol !== CLINICAL_RECEIPT_PROTOCOL) return null;
+    return { requestedScopes, grantedScopes, retrievalPlan, sourceSystem, retrievalProtocol } as const;
+  } catch {
+    return null;
+  }
+}
+
+/** Each integration's gate covers frozen plans too; it returns the refusal or null. */
+function readClinicalQueryGate(
+  connection: Pick<RunnableClinicalRun["connection"], "providerDirectoryEntryId" | "sourceSystem">,
+  queryScopeId: string,
+): { code: string; retryable: boolean } | null {
+  switch (connection.sourceSystem) {
+    case "epic-fhir":
+      return epicImportQueryEnabled(connection.providerDirectoryEntryId, queryScopeId)
+        ? null : { code: "hospital-approval-required", retryable: false };
+    case "athena-fhir":
+      if (athenaTrafficPaused()) return { code: "integration-disabled", retryable: true };
+      return isAthenaQuery(queryScopeId) ? null : { code: "query-unavailable", retryable: false };
+    case "cerner-fhir":
+      return readOracleQueryGate(queryScopeId);
+    default:
+      return { code: "integration-unavailable", retryable: false };
+  }
+}
+
+/** Frozen slices resolve only inside their own vendor catalog. */
 function buildInitialFhirPageUrl(input: {
   fhirBaseUrl: string;
   patientId: string;
   retrievalSlice: ClinicalFhirRetrievalSlice;
+  sourceSystem: ClinicalSourceSystem;
 }): URL {
+  if (input.sourceSystem === "athena-fhir") {
+    return buildAthenaPageUrl(input);
+  }
+  if (input.sourceSystem === "cerner-fhir") return buildOracleInitialFhirPageUrl(input);
+  if (input.sourceSystem !== "epic-fhir") throw new TypeError("Unsupported clinical source system.");
   return buildEpicBetaInitialFhirPageUrl({
     fhirBaseUrl: input.fhirBaseUrl,
     pageCount: EPIC_BETA_FHIR_PAGE_COUNT,
@@ -844,7 +931,7 @@ function parsePageCursor(
   expectedSlice: ClinicalFhirRetrievalSlice,
 ): ValidatedFhirPageUrl {
   const parsed: unknown = JSON.parse(plaintext);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new TypeError("Invalid cursor.");
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ContractValidationError("Invalid cursor.");
   const record = parsed as Record<string, unknown>;
   if (
       Object.keys(record).sort().join(",")
@@ -854,12 +941,12 @@ function parsePageCursor(
       || record.queryScopeId !== expectedSlice.queryScopeId
       || record.resourceType !== expectedSlice.resourceType
       || record.sliceId !== expectedSlice.sliceId
-    ) throw new TypeError("Invalid cursor.");
+    ) throw new ContractValidationError("Invalid cursor.");
   if (
     typeof record.url !== "string"
     || hasSurroundingAsciiWhitespace(record.url)
     || record.url.length > FHIR_NEXT_URL_MAX_CHARS
-  ) throw new TypeError("Invalid cursor.");
+  ) throw new ContractValidationError("Invalid cursor.");
   return { raw: record.url, url: new URL(record.url) };
 }
 
@@ -873,17 +960,17 @@ function resolveRequestedRetrievalSlice(
 }
 
 function queryCursorIdentity(
-  slice: ClinicalFhirRetrievalSlice,
+  slice: ClinicalFhirRetrievalSlice, retrievalProtocol: ClinicalRetrievalProtocol,
 ): {
   queryFingerprint: string;
   queryScopeId: string;
-  retrievalProtocol: "query-slices-v2";
+  retrievalProtocol: ClinicalRetrievalProtocol;
   sliceId: string;
 } {
   return {
     queryFingerprint: slice.queryFingerprint,
     queryScopeId: slice.queryScopeId,
-    retrievalProtocol: "query-slices-v2",
+    retrievalProtocol,
     sliceId: slice.sliceId,
   };
 }
@@ -909,7 +996,7 @@ function assertFhirPageUrlAllowed(input: {
     || input.candidate.password
     || input.candidate.hash
     || !pathAllowed
-  ) throw new TypeError("FHIR page URL escaped the configured endpoint.");
+  ) throw new ContractValidationError("FHIR page URL escaped the configured endpoint.");
 }
 
 async function requireCurrentAccessToken(input: {
@@ -937,7 +1024,24 @@ async function requireCurrentAccessToken(input: {
   return accessToken;
 }
 
+// Only a capable caller and the Web-owned frozen slice can extend this request.
+function clinicalPageTiming(capable: boolean | undefined, sourceSystem: string, slice: ClinicalFhirRetrievalSlice) {
+  if (!isOracleLifetimeSearch(sourceSystem, slice)) {
+    return { maxClaimVersion: MAX_LOGICAL_REQUEST_CLAIM_VERSION, timeoutMs: FHIR_REQUEST_TIMEOUT_MS, staleMs: PAGE_REQUEST_CLAIM_STALE_MS };
+  }
+  // The saved slice alone sets the claim window and ceiling, so a caller rolled back mid-run
+  // cannot strand a page. A shorter-lived caller can encounter a claim held by a longer-lived one.
+  // A foreground interruption costs a claim and a completion. Scale the ceiling with the
+  // wider window so interruptions per second of provider wait stay within the ordinary budget.
+  return {
+    maxClaimVersion: Math.ceil(MAX_LOGICAL_REQUEST_CLAIM_VERSION * ORACLE_LIFETIME_SEARCH_TIMEOUT_MS / FHIR_REQUEST_TIMEOUT_MS),
+    timeoutMs: capable ? ORACLE_LIFETIME_SEARCH_TIMEOUT_MS : FHIR_REQUEST_TIMEOUT_MS,
+    staleMs: ORACLE_LIFETIME_PAGE_CALLBACK_MS,
+  };
+}
+
 async function fetchFhirPage(input: {
+  timeoutMs?: number;
   accessToken: string;
   accept?: string;
   fetchImpl?: typeof fetch;
@@ -953,7 +1057,7 @@ async function fetchFhirPage(input: {
       },
       method: "GET",
       redirect: "manual",
-      signal: AbortSignal.timeout(FHIR_REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(input.timeoutMs ?? FHIR_REQUEST_TIMEOUT_MS),
     });
   } catch (cause) {
     throw clinicalRecordsError({
@@ -984,6 +1088,7 @@ async function fetchFhirPage(input: {
 }
 
 async function readSanitizedFhirPage(input: {
+  originalText: boolean;
   fhirBaseUrl: string;
   resourceType: string;
   response: Response;
@@ -1007,8 +1112,10 @@ async function readSanitizedFhirPage(input: {
     });
   }
   let raw: unknown;
+  let text: string;
   try {
-    raw = JSON.parse(decodeClinicalResponseUtf8(bytes));
+    text = decodeClinicalResponseUtf8(bytes);
+    raw = JSON.parse(text);
   } catch (cause) {
     throw clinicalRecordsError({
       cause,
@@ -1025,7 +1132,8 @@ async function readSanitizedFhirPage(input: {
     validated = record;
   } else {
     if (record.resourceType !== "Bundle") throw invalidFhirResponseError();
-    const entries = record.entry === undefined ? [] : requireBoundedArray(record.entry, 500);
+    // The shared raw-manifest bound, so Web never rejects a page the runtime and importer accept.
+    const entries = record.entry === undefined ? [] : requireBoundedArray(record.entry, CLINICAL_RAW_MANIFEST_MAX_RESOURCES_PER_FILE);
     entries.forEach((entry) => {
       const entryRecord = requireRecord(entry);
       const resource = requireRecord(entryRecord.resource);
@@ -1037,7 +1145,7 @@ async function readSanitizedFhirPage(input: {
     nextUrl = readNextFhirUrl(record.link, input.fhirBaseUrl, input.resourceType);
     validated = record;
   }
-  const body = JSON.stringify(validated);
+  const body = input.originalText ? text : JSON.stringify(validated);
   const bodyBytes = new TextEncoder().encode(body).byteLength;
   if (body.length > HOSTED_CLINICAL_RECORDS_MAX_PAGE_BODY_CHARS || bodyBytes > HOSTED_CLINICAL_RECORDS_MAX_PAGE_BODY_CHARS) {
     throw invalidFhirResponseError();
@@ -1089,6 +1197,10 @@ function hasSurroundingAsciiWhitespace(value: string): boolean {
 }
 
 async function claimRetrievalPageRequest(input: {
+  staleMs?: number;
+  maxClaimVersion?: number;
+  requiresProcessorApprovals: boolean | null;
+  firstStart: boolean;
   reservationBytes?: number;
   connectionId: string;
   generation: number;
@@ -1137,17 +1249,26 @@ async function claimRetrievalPageRequest(input: {
     || record.queryScopeId !== (input.queryScopeId ?? null)
     || record.sliceId !== (input.sliceId ?? null)
   ) return { claimed: false, errorCode: "request-page-conflict", retryable: false };
-  if (record.claimVersion >= MAX_LOGICAL_REQUEST_CLAIM_VERSION) {
+  if (record.claimVersion >= (input.maxClaimVersion ?? MAX_LOGICAL_REQUEST_CLAIM_VERSION)) {
     return { claimed: false, errorCode: "request-retry-limit-reached", retryable: false };
   }
   const isFirstCompletion = record.responseBytes === null;
   const previousCompletedAt = record.completedAt;
-  const staleBefore = new Date(now.getTime() - PAGE_REQUEST_CLAIM_STALE_MS);
+  const staleBefore = new Date(now.getTime() - (input.staleMs ?? PAGE_REQUEST_CLAIM_STALE_MS));
   try {
     return await prisma.$transaction(async (tx) => {
       await lockHostedMemberRow(tx, input.memberId);
-      if (!await readClinicalTransportAccess({ memberId: input.memberId, prisma: tx })) {
-        return { claimed: false, errorCode: "member-processing-inactive", retryable: false } as const;
+      const active = await readClinicalTransportAccess({ memberId: input.memberId, prisma: tx });
+      if (!active || (input.requiresProcessorApprovals && !await hasClinicalProcessorApprovals(input.memberId, tx))) {
+        const errorCode = active ? "processor-admission-blocked" : "member-processing-inactive";
+        const current = await tx.clinicalRecordRetrievalRun.findFirst({
+          where: { id: input.runId, generation: input.generation, memberId: input.memberId }, include: { connection: true },
+        });
+        if (current && !current.completedAt && current.connection.retrievalGeneration === input.generation
+          && ["active", "error"].includes(current.connection.status)) {
+          await endUnusableRunTx(tx, input, current.connection, errorCode);
+        }
+        return { claimed: false, errorCode, retryable: false } as const;
       }
       const reclaimed = await tx.clinicalRecordRetrievalRequest.updateMany({
         data: {
@@ -1172,7 +1293,6 @@ async function claimRetrievalPageRequest(input: {
         data: {
           egressBytes: { increment: (input.reservationBytes ?? PAGE_EGRESS_RESERVATION_BYTES) },
           providerRequestCount: { increment: 1 },
-          startedAt: now,
           status: "retrieving",
         },
         where: {
@@ -1185,10 +1305,13 @@ async function claimRetrievalPageRequest(input: {
           memberId: input.memberId,
           connection: { retrievalGeneration: input.generation, status: { in: ["active", "error"] } },
           providerRequestCount: { lt: RETRIEVAL_COUNTER_MAX },
-          status: { in: [...ACTIVE_RUN_STATUSES] },
+          status: { in: [...CLINICAL_RECORD_OPEN_RUN_STATUSES] },
         },
       });
       if (reserved.count !== 1) throw new ClinicalRetrievalClaimRejection();
+      if (input.firstStart) {
+        await tx.clinicalRecordRetrievalRun.updateMany({ where: { id: input.runId, startedAt: null }, data: { startedAt: now } });
+      }
       return {
         claimed: true,
         claimVersion: record.claimVersion + 1,
@@ -1236,7 +1359,6 @@ async function completeRetrievalPageRequest(input: {
     const updated = await tx.clinicalRecordRetrievalRun.updateMany({
       data: {
         egressBytes: { decrement: (input.reservationBytes ?? PAGE_EGRESS_RESERVATION_BYTES) - input.receivedBytes },
-        fetchedBytes: { increment: input.bodyBytes },
         pageCount: input.isFirstCompletion && input.countAsPage !== false ? { increment: 1 } : undefined,
       },
       where: {
@@ -1244,7 +1366,7 @@ async function completeRetrievalPageRequest(input: {
         generation: input.run.generation,
         id: input.run.id,
         memberId: input.run.memberId,
-        status: { in: [...ACTIVE_RUN_STATUSES] },
+        status: { in: [...CLINICAL_RECORD_OPEN_RUN_STATUSES] },
       },
     });
     if (updated.count !== 1) {
@@ -1288,7 +1410,7 @@ async function releaseRetrievalPageRequest(input: {
         generation: input.run.generation,
         id: input.run.id,
         memberId: input.run.memberId,
-        status: { in: [...ACTIVE_RUN_STATUSES] },
+        status: { in: [...CLINICAL_RECORD_OPEN_RUN_STATUSES] },
       },
     });
   });
@@ -1303,41 +1425,28 @@ async function markClinicalConnectionNeedsReauth(input: {
   observedTokenVersion: number;
   runId: string;
 }): Promise<boolean> {
-  const now = new Date();
-  return getPrisma().$transaction(async (tx) => {
-    const connection = await tx.clinicalRecordConnection.updateMany({
-      data: {
-        accessTokenEncrypted: null,
-        accessTokenExpiresAt: null,
-        lastErrorCode: HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
-        ...CLEAR_CLINICAL_PERSISTENT_ACCESS,
-        patientIdEncrypted: null,
-        status: "needs_reauth",
-      },
-      where: {
-        id: input.connectionId,
-        memberId: input.memberId,
-        retrievalGeneration: input.generation,
-        status: { in: ["active", "error"] },
-        tokenVersion: input.observedTokenVersion,
-      },
-    });
-    if (connection.count !== 1) return false;
-    await tx.clinicalRecordRetrievalRun.updateMany({
-      data: {
-        completedAt: now,
-        lastErrorCode: HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
-        status: "needs_reauth",
-      },
-      where: {
-        completedAt: null,
-        generation: input.generation,
-        id: input.runId,
-        memberId: input.memberId,
-      },
-    });
-    return true;
+  return getPrisma().$transaction(async tx => {
+    await lockHostedMemberRow(tx, input.memberId);
+    return endUnusableRunTx(tx, input, { id: input.connectionId, tokenVersion: input.observedTokenVersion,
+      refreshTokenEncrypted: null }, "authorization-required");
   });
+}
+
+export async function endUnusableRunTx(tx: ClinicalRetrievalTx, pointer: RunPointer, connection: RunConnection,
+  reason: UnusableReason | "outcome-count-mismatch" | "outcome-conflict", now = new Date()) {
+  const reauth = reason === "authorization-required" || reason === "credentials-unavailable" || reason === "patient-context-unavailable";
+  const closed = await closeClinicalRunTx(tx, pointer, reauth ? "needs_reauth" : "failed", reason, now, connection.tokenVersion);
+  if (!closed) return false;
+  const updated = await tx.clinicalRecordConnection.updateMany({
+    where: { id: connection.id, memberId: pointer.memberId, retrievalGeneration: pointer.generation,
+      tokenVersion: connection.tokenVersion, status: { in: ["active", "error", "needs_reauth"] } },
+    data: { lastErrorCode: reason, lastCheckedAt: now, ...(reauth ? {
+      ...CLEAR_CLINICAL_PERSISTENT_ACCESS, accessTokenEncrypted: null, accessTokenExpiresAt: null,
+      patientIdEncrypted: null, status: "needs_reauth",
+    } : { ...clinicalCredentialsAfterCheck(Boolean(connection.refreshTokenEncrypted), now), status: "error" }) },
+  });
+  if (updated.count !== 1) throw staleRunError(); // Roll back the run write as well.
+  return true;
 }
 
 function unavailable(
@@ -1352,34 +1461,47 @@ function mapOutcomeStatus(status: HostedClinicalRecordsRecordOutcomeRequest["sta
   return status;
 }
 
-function assertOutcomeMatchesRun(input: {
+function hasUnsupportedRetrievalFormat(run: { retrievalProtocol: string | null; retrievalPlanJson: Prisma.JsonValue }) {
+  const plan = run.retrievalPlanJson;
+  return (run.retrievalProtocol !== "query-slices-v2" && run.retrievalProtocol !== CLINICAL_RECEIPT_PROTOCOL) || (plan !== null && typeof plan === "object"
+    && "schemaVersion" in plan && plan.schemaVersion !== clinicalFhirRetrievalPlanSchema.shape.schemaVersion.value);
+}
+
+function assertOutcomeProtocol(protocol: ClinicalRetrievalProtocol, run: { retrievalProtocol: string | null; retrievalPlanJson: Prisma.JsonValue }) {
+  if (hasUnsupportedRetrievalFormat(run)) throw clinicalRecordsError({
+    code: "CLINICAL_RECORD_RETRIEVAL_FORMAT_UNSUPPORTED", httpStatus: 503, retryable: true,
+    message: "This server cannot read the stored retrieval format.",
+  });
+  if (protocol !== run.retrievalProtocol) throw outcomeConflictError();
+}
+
+function validateOutcomeForRun(request: HostedClinicalRecordsRecordOutcomeRequest, run: {
   pageCount: number;
-  request: HostedClinicalRecordsRecordOutcomeRequest;
   retrievalPlanJson: Prisma.JsonValue | null;
-  retrievalProtocol: string | null;
-}): void {
+}): { plan: ClinicalFhirRetrievalPlan } | { rejection: ReturnType<typeof clinicalRecordsError> } {
   if (
-    input.request.status !== "preempted" &&
-    (input.request.counts.fetchedPageCount > input.pageCount ||
-      (input.request.status === "completed" &&
-        input.request.counts.fetchedPageCount !== input.pageCount))
+    request.status !== "preempted" &&
+    (request.counts.fetchedPageCount > run.pageCount ||
+      (request.status === "completed" &&
+        request.counts.fetchedPageCount !== run.pageCount))
   ) {
-    throw clinicalRecordsError({
+    return { rejection: clinicalRecordsError({
       code: "CLINICAL_RECORD_OUTCOME_COUNT_MISMATCH",
       httpStatus: 409,
       message: "The Clinical Records retrieval page count does not match the control plane.",
-    });
+    }) };
   }
 
-  if (input.retrievalProtocol !== "query-slices-v2") throw outcomeConflictError();
-  const plan = clinicalFhirRetrievalPlanSchema.parse(input.retrievalPlanJson);
-  const expected = plan.slices.map((slice) => ({
+  const plan = clinicalFhirRetrievalPlanSchema.safeParse(run.retrievalPlanJson);
+  if (!plan.success) return { rejection: outcomeConflictError() };
+  const expected = plan.data.slices.map((slice) => ({
     queryScopeId: slice.queryScopeId,
     sliceId: slice.sliceId,
   }));
-  if (JSON.stringify(input.request.retrievalSlices) !== JSON.stringify(expected)) {
-    throw outcomeConflictError();
+  if (JSON.stringify(request.retrievalSlices) !== JSON.stringify(expected)) {
+    return { rejection: outcomeConflictError() };
   }
+  return { plan: plan.data };
 }
 
 function outcomeConflictError() {
@@ -1462,4 +1584,10 @@ function canonicalizeJson(
     );
   }
   return value;
+}
+
+// A provider response or document our validators reject. The native TypeError
+// branch is what these sites matched before validation had its own class.
+function isInvalidClinicalResponse(error: unknown): boolean {
+  return error instanceof ContractValidationError || error instanceof TypeError;
 }

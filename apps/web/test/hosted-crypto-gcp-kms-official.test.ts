@@ -11,6 +11,7 @@ interface CapturedAuthRequest {
 interface CapturedKmsCall {
   canceled: boolean;
   method: string;
+  name: string;
   options: Record<PropertyKey, unknown>;
   request: Record<PropertyKey, unknown>;
 }
@@ -26,10 +27,10 @@ const googleSdkMocks = vi.hoisted(() => ({
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: URL, options: RequestInit) => {
     const method = url.pathname.split(":").at(-1)!;
-    const name = url.pathname.slice(4).split(":")[0];
+    const name = url.pathname.slice(4).split(":")[0]!;
     const captured: CapturedKmsCall = {
-      canceled: false, method, options: { ...options },
-      request: { ...JSON.parse(String(options.body)), name },
+      canceled: false, method, name, options: { ...options },
+      request: JSON.parse(String(options.body)),
     };
     googleSdkMocks.kmsCalls.push(captured);
     return new Promise<Response>((resolve, reject) => {
@@ -260,12 +261,13 @@ describe("Google Cloud KMS REST boundary", () => {
     });
 
     expect(googleSdkMocks.authClients).toHaveLength(1);
-    expect(googleSdkMocks.kmsCalls.map((call) => call.method)).toEqual([
-      "encrypt",
-      "decrypt",
-      "asymmetricSign",
-      "macSign",
+    expect(googleSdkMocks.kmsCalls.map(({ name, method }) => [name, method])).toEqual([
+      [KMS_KEY_NAME, "encrypt"],
+      [KMS_KEY_NAME, "decrypt"],
+      [SIGN_KEY_VERSION_NAME, "asymmetricSign"],
+      [MAC_KEY_VERSION_NAME, "macSign"],
     ]);
+    for (const call of googleSdkMocks.kmsCalls) expect(call.request).not.toHaveProperty("name");
     expect(googleSdkMocks.kmsCalls.every((call) =>
       call.options.signal instanceof AbortSignal
       && call.options.redirect === "error"
@@ -277,7 +279,39 @@ describe("Google Cloud KMS REST boundary", () => {
     expect(encryptRequest?.plaintextCrc32c).toEqual(String(0xf130f21e));
     expect(encryptRequest?.additionalAuthenticatedDataCrc32c).toEqual(String(0x481d3603));
     expect(encryptRequest?.plaintext).toBe("AQID");
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", Uint8Array.of(1, 2, 3)));
+    expect(googleSdkMocks.kmsCalls[2]?.request).toEqual({
+      digest: { sha256: Buffer.from(digest).toString("base64") },
+      digestCrc32c: String(crc32c(digest)),
+    });
 
+  });
+
+  it("binds raw signing to the data checksum, response signature checksum and key version", async () => {
+    const message = Uint8Array.of(11, 27, 44);
+    const signature = new Uint8Array(3309).fill(7);
+    const response = {
+      name: SIGN_KEY_VERSION_NAME, signature, signatureCrc32c: crc32c(signature), verifiedDataCrc32c: true,
+    };
+    const client = createHostedGcpKmsClientFromEnv(STATIC_ENV);
+    const input = { keyVersionName: SIGN_KEY_VERSION_NAME, message, mode: "raw-data" } as const;
+    googleSdkMocks.kmsCall = async () => response;
+    await expect(client.asymmetricSign(input)).resolves.toEqual({
+      keyVersionName: SIGN_KEY_VERSION_NAME, signature: Buffer.from(signature).toString("base64"),
+    });
+    expect(googleSdkMocks.kmsCalls[0]?.name).toBe(SIGN_KEY_VERSION_NAME);
+    expect(googleSdkMocks.kmsCalls[0]?.request).toEqual({
+      data: Buffer.from(message).toString("base64"), dataCrc32c: String(crc32c(message)),
+    });
+    await expect(client.asymmetricSign({ keyVersionName: SIGN_KEY_VERSION_NAME, message })).rejects.toThrow(/verified_digest_crc32c/);
+    for (const overrides of [
+      { verifiedDataCrc32c: false, verifiedDigestCrc32c: true },
+      { verifiedDataCrc32c: null }, { signatureCrc32c: 0 }, { signatureCrc32c: null },
+      { name: MAC_KEY_VERSION_NAME }, { signature: new Uint8Array() },
+    ]) {
+      googleSdkMocks.kmsCall = async () => ({ ...response, ...overrides });
+      await expect(client.asymmetricSign(input)).rejects.toThrow(/integrity/);
+    }
   });
 
   it("rejects malformed high-bit CRC wrappers and missing provider verification flags", async () => {
@@ -703,7 +737,7 @@ function defaultKmsResponse(call: CapturedKmsCall): Record<PropertyKey, unknown>
     return {
       ciphertext,
       ciphertextCrc32c: String(crc32c(ciphertext)),
-      name: `${String(call.request.name)}/cryptoKeyVersions/1`,
+      name: `${call.name}/cryptoKeyVersions/1`,
       verifiedAdditionalAuthenticatedDataCrc32c: true,
       verifiedPlaintextCrc32c: true,
     };
@@ -719,7 +753,7 @@ function defaultKmsResponse(call: CapturedKmsCall): Record<PropertyKey, unknown>
   if (call.method === "asymmetricSign") {
     const signature = new Uint8Array([8, 9, 10]);
     return {
-      name: call.request.name,
+      name: call.name,
       signature,
       signatureCrc32c: String(crc32c(signature)),
       verifiedDigestCrc32c: true,
@@ -729,7 +763,7 @@ function defaultKmsResponse(call: CapturedKmsCall): Record<PropertyKey, unknown>
   return {
     mac,
     macCrc32c: String(crc32c(mac)),
-    name: call.request.name,
+    name: call.name,
     verifiedDataCrc32c: true,
   };
 }

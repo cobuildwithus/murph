@@ -10,6 +10,7 @@ export async function writeHostedOpenAiMixedModeModelCatalogJson(input: {
   codexCommand: string
   directory: string
   dockerfile?: string
+  includeFlexCatalog?: boolean
   astraAllowed?: boolean
   toolMode?: 'code_mode_only'
 }): Promise<string> {
@@ -21,9 +22,9 @@ export async function writeHostedOpenAiMixedModeModelCatalogJson(input: {
   const patchFilter = /\| jq '([^']+)'/u.exec(dockerfile)?.[1]
   const standardFilter = /&& jq '([^']+)' \/tmp\/murph-codex-model-catalog\.openai-flex\.json/u.exec(dockerfile)?.[1]
   if (!patchFilter || !standardFilter) throw new Error('Image catalog filters are missing.')
-  const mergeFilter = /jq --slurpfile terra \/tmp\/codex-model-catalog\.terra\.json '([^']+)'/u.exec(dockerfile)?.[1] ?? '.'
+  const mergeFilter = /jq --slurpfile launch \/tmp\/codex-model-catalog\.6\.2\.json '([^']+)'/u.exec(dockerfile)?.[1] ?? '.'
   const catalogJson = execFileSync('jq', [
-    '--slurpfile', 'terra', fileURLToPath(new URL('../../../../apps/cloudflare/codex-model-catalog.terra.json', import.meta.url)),
+    '--slurpfile', 'launch', fileURLToPath(new URL('../../../../apps/cloudflare/codex-model-catalog.6.2.json', import.meta.url)),
     [
       mergeFilter,
       input.astraAllowed ? patchFilter : `${patchFilter} | ${standardFilter}`,
@@ -32,5 +33,9 @@ export async function writeHostedOpenAiMixedModeModelCatalogJson(input: {
   ], { input: stdout, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
   const modelCatalogJson = path.join(input.directory, 'codex-model-catalog.openai-flex.json')
   await writeFile(modelCatalogJson, catalogJson, { encoding: 'utf8', mode: 0o600 })
+  if (!input.includeFlexCatalog) return modelCatalogJson
+  const flexFilter = /&& jq '([^']+)' \/tmp\/native-codex-models\.json/u.exec(dockerfile)?.[1]
+  if (!flexFilter) throw new Error('Scheduled catalog filter is missing.')
+  await writeFile(modelCatalogJson + '.flex', execFileSync('jq', [flexFilter], { input: stdout, maxBuffer: 10 * 1024 * 1024 }), { mode: 0o600 })
   return modelCatalogJson
 }

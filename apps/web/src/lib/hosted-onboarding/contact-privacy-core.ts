@@ -22,10 +22,15 @@ const HOSTED_BLIND_INDEX_PATTERN =
 
 export type HostedBlindIndexKind =
   | "assistant-input"
+  | "custom-connection-action"
   | "email"
   | "external-thread"
   | "external-thread-identity"
   | "group-disclosure-permission"
+  | "health-time-task"
+  | "health-time"
+  | "health-idea"
+  | "profile-factor"
   | "game-audience"
   | "linq-chat"
   | "linq-message"
@@ -87,9 +92,37 @@ export function createHostedPhoneLookupKey(value: string | null | undefined): st
   return createHostedLookupKey("phone", normalizePhoneNumber(value));
 }
 
+export function profileFactorLookupKeys(memberId: string, factor: string) {
+  const value = JSON.stringify([memberId, factor]);
+  return { current: createHostedLookupKey("profile-factor", value)!, candidates: createHostedLookupKeyReadCandidates("profile-factor", value) };
+}
+
+export function healthTimeTaskLookupKeys(text: string) {
+  return { current: createHostedLookupKey("health-time-task", text)!, candidates: createHostedLookupKeyReadCandidates("health-time-task", text) };
+}
+
+export function healthTimeLookupKeys(memberId: string, identity: readonly ["occurrence", string, string] | readonly ["week_pin" | "week_seal", string]) {
+  const value = JSON.stringify([memberId, ...identity]);
+  return { current: createHostedLookupKey("health-time", value)!, candidates: createHostedLookupKeyReadCandidates("health-time", value) };
+}
+
+/** One member's Health page idea, so stored commitments and snoozes don't name it. */
+export function healthIdeaLookupKeys(memberId: string, idea: string) {
+  const value = JSON.stringify([memberId, idea]);
+  return { current: createHostedLookupKey("health-idea", value)!, candidates: createHostedLookupKeyReadCandidates("health-idea", value) };
+}
+
 /** Exact normalized handle set, serialized by the game audience owner. */
 export function createHostedGameAudienceLookupKeys(value: string): { current: string; candidates: string[] } {
   return { current: createHostedLookupKey("game-audience", value)!, candidates: createHostedLookupKeyReadCandidates("game-audience", value) };
+}
+
+/** One custom connection action's identity, canonically serialized by the custom connection owner. */
+export function createHostedCustomConnectionActionLookupKeys(value: string): { current: string; candidates: string[] } {
+  return {
+    current: createHostedLookupKey("custom-connection-action", value)!,
+    candidates: createHostedLookupKeyReadCandidates("custom-connection-action", value),
+  };
 }
 
 export function createHostedPhoneLookupKeyReadCandidates(
@@ -395,6 +428,11 @@ export function readHostedContactPrivacyCurrentVersion(): string {
   return readHostedPrivacyKeyring().currentVersion;
 }
 
+/** An unpadded digest for opaque IDs whose wire format supplies its own prefix. */
+export function createHostedOpaqueDigest(kind: string, value: string): string {
+  return digestHostedPrivacyValue(kind, readHostedContactPrivacyCurrentVersion(), value, "base64url");
+}
+
 export function createHostedOpaqueIdentifier(
   kind: string,
   value: string | number | null | undefined,
@@ -499,10 +537,10 @@ function createHostedBlindIndex(
   return `${HOSTED_BLIND_INDEX_PREFIX}:${kind}:${version}:${digestHostedPrivacyValue(kind, version, value)}`;
 }
 
-function digestHostedPrivacyValue(kind: string, version: string, value: string): string {
+function digestHostedPrivacyValue(kind: string, version: string, value: string, encoding: "hex" | "base64url" = "hex"): string {
   return createHmac("sha256", deriveHostedPrivacyKey(`blind-index:${kind}`, version))
     .update(value)
-    .digest("hex");
+    .digest(encoding);
 }
 
 function deriveHostedPrivacyKey(purpose: string, version: string): Buffer {

@@ -17,10 +17,14 @@ export {
   RUNTIME_TEMP_ROOT_RELATIVE_PATH,
 } from "./local-state-taxonomy.ts";
 
-export const QUERY_DB_RELATIVE_PATH = `${RUNTIME_PROJECTION_ROOT_RELATIVE_PATH}/query.sqlite`;
+/** The query projection is one write-once SQLite file per section. */
+export const QUERY_PROJECTION_SECTION_RELATIVE_PATHS = Object.freeze({
+  entities: `${RUNTIME_PROJECTION_ROOT_RELATIVE_PATH}/query-entities.sqlite`,
+  metrics: `${RUNTIME_PROJECTION_ROOT_RELATIVE_PATH}/query-metrics.sqlite`,
+  wearables: `${RUNTIME_PROJECTION_ROOT_RELATIVE_PATH}/query-wearables.sqlite`,
+});
 export const INBOX_DB_RELATIVE_PATH = `${RUNTIME_PROJECTION_ROOT_RELATIVE_PATH}/inboxd.sqlite`;
 export const INBOX_RUNTIME_DIRECTORY_RELATIVE_PATH = `${RUNTIME_OPERATIONAL_ROOT_RELATIVE_PATH}/inbox`;
-export const INBOX_CONFIG_RELATIVE_PATH = `${INBOX_RUNTIME_DIRECTORY_RELATIVE_PATH}/config.json`;
 export const INBOX_STATE_RELATIVE_PATH = `${INBOX_RUNTIME_DIRECTORY_RELATIVE_PATH}/state.json`;
 export const INBOX_PROMOTIONS_RELATIVE_PATH = `${INBOX_RUNTIME_DIRECTORY_RELATIVE_PATH}/promotions.json`;
 export const DEVICE_SYNC_DB_RELATIVE_PATH = `${RUNTIME_OPERATIONAL_ROOT_RELATIVE_PATH}/device-sync/state.sqlite`;
@@ -41,10 +45,8 @@ export interface RuntimePaths {
   cacheRoot: string;
   clinicalRecordsRuntimeRoot: string;
   tempRoot: string;
-  queryDbPath: string;
   inboxDbPath: string;
   inboxRuntimeRoot: string;
-  inboxConfigPath: string;
   inboxStatePath: string;
   inboxPromotionsPath: string;
   deviceSyncDbPath: string;
@@ -64,7 +66,6 @@ export type InboxRuntimePaths = Pick<
   | "projectionsRoot"
   | "inboxDbPath"
   | "inboxRuntimeRoot"
-  | "inboxConfigPath"
   | "inboxStatePath"
   | "inboxPromotionsPath"
 >;
@@ -107,10 +108,8 @@ export function resolveRuntimePaths(vaultRoot: string): RuntimePaths {
       CLINICAL_RECORDS_RUNTIME_DIRECTORY_RELATIVE_PATH,
     ),
     tempRoot: path.join(absoluteVaultRoot, RUNTIME_TEMP_ROOT_RELATIVE_PATH),
-    queryDbPath: path.join(absoluteVaultRoot, QUERY_DB_RELATIVE_PATH),
     inboxDbPath: path.join(absoluteVaultRoot, INBOX_DB_RELATIVE_PATH),
     inboxRuntimeRoot: path.join(absoluteVaultRoot, INBOX_RUNTIME_DIRECTORY_RELATIVE_PATH),
-    inboxConfigPath: path.join(absoluteVaultRoot, INBOX_CONFIG_RELATIVE_PATH),
     inboxStatePath: path.join(absoluteVaultRoot, INBOX_STATE_RELATIVE_PATH),
     inboxPromotionsPath: path.join(absoluteVaultRoot, INBOX_PROMOTIONS_RELATIVE_PATH),
     deviceSyncDbPath: path.join(absoluteVaultRoot, DEVICE_SYNC_DB_RELATIVE_PATH),
@@ -133,7 +132,6 @@ export function resolveInboxRuntimePaths(vaultRoot: string): InboxRuntimePaths {
     projectionsRoot: runtimePaths.projectionsRoot,
     inboxDbPath: runtimePaths.inboxDbPath,
     inboxRuntimeRoot: runtimePaths.inboxRuntimeRoot,
-    inboxConfigPath: runtimePaths.inboxConfigPath,
     inboxStatePath: runtimePaths.inboxStatePath,
     inboxPromotionsPath: runtimePaths.inboxPromotionsPath,
   };

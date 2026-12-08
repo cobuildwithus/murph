@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import process from "node:process";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -64,22 +65,11 @@ const ports = {
 function buildValidHostedLocalWorktreeCryptoStateText(
   overrides: Record<string, string> = {},
 ): string {
-  const privateJwk = JSON.stringify({
-    crv: "P-256",
-    d: "test-d",
-    kty: "EC",
-    x: "test-x",
-    y: "test-y",
-  });
-  const publicJwkRecord = {
-    crv: "P-256",
-    kty: "EC",
-    x: "test-x",
-    y: "test-y",
-  };
-  const publicJwk = JSON.stringify(publicJwkRecord);
-  const publicKeyPem =
-    "-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----";
+  const pair = generateKeyPairSync("ml-dsa-65");
+  const automation = generateKeyPairSync("ml-kem-768");
+  const privateJwk = JSON.stringify(pair.privateKey.export({ format: "jwk" }));
+  const publicJwkRecord = pair.publicKey.export({ format: "jwk" });
+  const publicKeyPem = pair.publicKey.export({ format: "pem", type: "spki" }).toString();
   const authorityVersion =
     "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/local-test";
   const values = {
@@ -93,22 +83,20 @@ function buildValidHostedLocalWorktreeCryptoStateText(
     }),
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:
       "cloudflare-automation:local",
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: privateJwk,
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: publicJwk,
+    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify(automation.privateKey.export({ format: "jwk" })),
+    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(automation.publicKey.export({ format: "jwk" })),
     HOSTED_CRYPTO_ENV: "local",
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: authorityVersion,
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: publicKeyPem,
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: privateJwk,
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "local-wrap-key",
     HOSTED_DEVICE_ROUTING_INDEX_KEY: "device-routing-key",
     HOSTED_LOG_FINGERPRINT_SECRET: "local-log-fingerprint-secret",
     HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET:
       "local-private-media-capability-secret",
-    HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-      "local-provider-egress-signing-secret",
     HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "v1",
     HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwk,
     HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({
@@ -690,7 +678,7 @@ describe("hosted-local worktree config", () => {
     ).toThrow("worktree slug");
   });
 
-  it("validates paired crypto state when the explicit database create skip flag is set", async () => {
+  it.each(["ES256", "ML-DSA-65"])("validates persisted %s callback keys before reusing a worktree", async (alg) => {
     const config = buildHostedLocalWorktreeConfig({
       env: {
         MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1",
@@ -698,10 +686,20 @@ describe("hosted-local worktree config", () => {
       ports,
       slug: "feature-a",
     });
+    const pair = alg === "ES256"
+      ? generateKeyPairSync("ec", { namedCurve: "P-256" })
+      : generateKeyPairSync("ml-dsa-65");
     worktreeMocks.readFile.mockResolvedValueOnce(
-      buildValidHostedLocalWorktreeCryptoStateText(),
+      buildValidHostedLocalWorktreeCryptoStateText({
+        HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: JSON.stringify(pair.privateKey.export({ format: "jwk" })),
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ v1: pair.publicKey.export({ format: "jwk" }) }),
+      }),
     );
 
+    if (alg === "ES256") {
+      await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow(/invalid HOSTED_WEB_CALLBACK/);
+      return;
+    }
     await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({
       created: false,
     });
@@ -711,6 +709,61 @@ describe("hosted-local worktree config", () => {
       "utf8",
     );
     expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it("refuses persisted callback keys with mismatched private and public material", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "feature-a" });
+    for (const generate of [
+      () => generateKeyPairSync("ml-dsa-65"),
+      () => generateKeyPairSync("ec", { namedCurve: "P-256" }),
+    ]) {
+      const jwk = { ...generate().privateKey.export({ format: "jwk" }), ...generate().publicKey.export({ format: "jwk" }) };
+      worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+        HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: JSON.stringify(jwk),
+      }));
+      await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow("has invalid HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK");
+    }
+    expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it("refuses persisted keyrings containing private fields or malformed retained keys", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "feature-a" });
+    const publicJwk = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "jwk" });
+    for (const invalid of [{ ...publicJwk, priv: "" }, { ...publicJwk, d: "" }, { ...publicJwk, y: "AA" }]) {
+      worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ retained: invalid }),
+      }));
+      await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow("has invalid HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON");
+    }
+    expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it("reuses a worktree database with a persisted ML-KEM automation key", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "kem-state" });
+    const pair = generateKeyPairSync("ml-kem-768");
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify(pair.privateKey.export({ format: "jwk" })),
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(pair.publicKey.export({ format: "jwk" })),
+    }));
+    await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({ created: false });
+  });
+
+  it("rejects an ML-KEM automation JWK whose declared public key belongs to a different seed", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "kem-state" });
+    const privateJwk = generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" });
+    const publicJwk = generateKeyPairSync("ml-kem-768").publicKey.export({ format: "jwk" });
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify({ ...privateJwk, ...publicJwk }),
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(publicJwk),
+    }));
+    await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow("has invalid HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
+    expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it("admits persisted ML-DSA-65 authority state for an existing worktree database", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "pqc-state" });
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText());
+    await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({ created: false });
   });
 
   it("refuses the database create skip flag when paired crypto state is missing", async () => {

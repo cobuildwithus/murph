@@ -5,12 +5,21 @@ import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 vi.mock("server-only", () => ({}));
 
 const mocks = vi.hoisted(() => ({
+  assertHostedNativeMemberAuthCurrentForRead: vi.fn(),
+  assertHostedHistoricalLaunchConsentGranted: vi.fn(),
   createHostedDeviceSyncPublicIngressService: vi.fn(),
   createSdkSignInSession: vi.fn(),
   getPrisma: vi.fn(),
   readOptionalJsonObject: vi.fn(),
-  requireHostedCompanionMemberIdFromRequest: vi.fn(),
+  requireHostedCompanionMemberAuthFromRequest: vi.fn(),
   validateCompanionSignInRequestBody: vi.fn(),
+}));
+
+vi.mock("@/src/lib/better-auth/native-auth", () => ({
+  assertHostedNativeMemberAuthCurrentForRead: mocks.assertHostedNativeMemberAuthCurrentForRead,
+}));
+vi.mock("@/src/lib/legal/consent", () => ({
+  assertHostedHistoricalLaunchConsentGranted: mocks.assertHostedHistoricalLaunchConsentGranted,
 }));
 
 vi.mock("@/src/lib/device-sync/companion", () => ({
@@ -30,8 +39,8 @@ vi.mock("@/src/lib/http", async (importOriginal) => ({
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/companion-member-access", () => ({
-  requireHostedCompanionMemberIdFromRequest:
-    mocks.requireHostedCompanionMemberIdFromRequest,
+  requireHostedCompanionMemberAuthFromRequest:
+    mocks.requireHostedCompanionMemberAuthFromRequest,
 }));
 
 vi.mock("@/src/lib/prisma", () => ({
@@ -43,6 +52,7 @@ type RouteModule = typeof import(
 );
 
 let route: RouteModule;
+const admittedAuth = { member: { id: "member_native" }, sessionId: "admitted-session" };
 
 function request(body?: unknown): Request {
   return new Request(
@@ -75,10 +85,11 @@ describe("native companion signup token route", () => {
       platform: "ios",
       timeZone: "America/Denver",
     });
-    mocks.validateCompanionSignInRequestBody.mockReturnValue("connect");
-    mocks.requireHostedCompanionMemberIdFromRequest.mockResolvedValue(
-      "member_native",
-    );
+    mocks.validateCompanionSignInRequestBody.mockReturnValue({
+      connectionIntent: "connect",
+      sourceProviderSlug: "apple_health_kit",
+    });
+    mocks.requireHostedCompanionMemberAuthFromRequest.mockResolvedValue(admittedAuth);
     mocks.createSdkSignInSession.mockResolvedValue({
       environment: "sandbox",
       signInToken: "junction-token-do-not-log",
@@ -100,20 +111,22 @@ describe("native companion signup token route", () => {
     expect(
       mocks.validateCompanionSignInRequestBody.mock.invocationCallOrder[0],
     ).toBeLessThan(
-      mocks.requireHostedCompanionMemberIdFromRequest.mock
+      mocks.requireHostedCompanionMemberAuthFromRequest.mock
         .invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
     );
     expect(
-      mocks.requireHostedCompanionMemberIdFromRequest,
+      mocks.requireHostedCompanionMemberAuthFromRequest,
     ).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
       request: incoming,
       timeZone: "America/Denver",
     });
+    expect(mocks.assertHostedNativeMemberAuthCurrentForRead).toHaveBeenCalledWith(admittedAuth, { label: "test-prisma" });
     expect(mocks.createSdkSignInSession).toHaveBeenCalledWith(
       "member_native",
       "junction",
       "connect",
+      "apple_health_kit",
     );
   });
 
@@ -130,13 +143,13 @@ describe("native companion signup token route", () => {
 
     expect(response.status).toBe(400);
     expect(
-      mocks.requireHostedCompanionMemberIdFromRequest,
+      mocks.requireHostedCompanionMemberAuthFromRequest,
     ).not.toHaveBeenCalled();
     expect(mocks.createSdkSignInSession).not.toHaveBeenCalled();
   });
 
   it("never reaches Junction when hosted signup or consent is incomplete", async () => {
-    mocks.requireHostedCompanionMemberIdFromRequest.mockRejectedValueOnce(
+    mocks.requireHostedCompanionMemberAuthFromRequest.mockRejectedValueOnce(
       hostedOnboardingError({
         code: "HOSTED_CONSENT_REQUIRED",
         httpStatus: 403,

@@ -18,6 +18,7 @@ export interface CompleteDeviceProviderSourceDay {
 }
 
 export interface DeviceProviderNormalizationContext {
+  connectionId?: string;
   completeSourceDay?: CompleteDeviceProviderSourceDay;
   defaultTimeZone?: string;
 }

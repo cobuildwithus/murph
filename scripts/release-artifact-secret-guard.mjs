@@ -64,6 +64,25 @@ const privateJwkPatterns = [
   /\bd\s*["']?\s*:\s*["']([A-Za-z0-9_-]{32,})["'][\s\S]{0,2000}?\bkty\s*["']?\s*:\s*["'](?:EC|OKP|RSA)["']/iu,
   /\bkty\s*["']?\s*:\s*["']oct["'][\s\S]{0,1000}?\bk\s*["']?\s*:\s*["']([A-Za-z0-9_-]{32,})["']/iu,
 ];
+const akpMemberPattern =
+  /(?<=^|[{,\s])(?:(["'`]?)(kty)\1\s*:\s*(["'`])AKP\3|(["'`]?)(priv)\4\s*:\s*(["'`])[a-z0-9_-]+\6)/giu;
+// A member takes precedence over a quoted string. Consume other strings whole
+// so braces in metadata cannot open or close an object.
+const objectSyntaxPattern =
+  /[{}]|"[^"\\]*(?:\\[\s\S][^"\\]*)*"?|'[^'\\]*(?:\\[\s\S][^'\\]*)*'?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/u;
+const akpObjectTokenPattern = new RegExp(akpMemberPattern.source + '|' + objectSyntaxPattern.source, 'giu');
+const privateKeyringAssignmentPattern =
+  /(?:\b|_)private_keyring_json\\?["'`]?(?:\s*\])?\s*(?:=\s*\\?["'`]?\{|:\s*\\?["'`]\{)/iu;
+const privateKeyringObjectLiteralPattern =
+  /(?:\b|_)private_keyring_json\\?["'`]?(?:\s*\])?\s*:\s*\{/iu;
+const seedAssignmentPattern =
+  /(?<![\w$-])(?=[\w$-]*seed)([\w$-]+)\\?["'`]?(?:\s*\])?\s*[:=]\s*/giu;
+const seedStringPattern =
+  /^(?:(["'`])((?:\\[^\r\n]|(?!\1)[^\\\r\n]){1,384})\1|([a-z0-9+/_=-]{1,130})(?=$|[\s"'`,;#&|})\]]))/iu;
+const encodedSeedPattern =
+  /^(?:(?:0x)?(?:[0-9a-f]{64}|[0-9a-f]{128})|[a-z0-9+/_-]{43}=?|[a-z0-9+/_-]{86}(?:==)?)$/iu;
+const seedBytesPattern =
+  /(?:new\s+Uint8Array\s*\(\s*|\{\s*\\?["']type\\?["']\s*:\s*\\?["']Buffer\\?["']\s*,\s*\\?["']data\\?["']\s*:\s*)?\[\s*((?:(?:0x[\da-f]{1,2}|\d{1,3})\s*,\s*){31,63}(?:0x[\da-f]{1,2}|\d{1,3}))\s*(?:,\s*)?\]/iyu;
 const credentialUrlPattern =
   /\b(?:amqps?|https?|mongodb(?:\+srv)?|mysql|nats|postgres(?:ql)?|redis|sftp):\/\/[^:\s/@]+:[^@\s/]+@[^\s"'`,;]+/giu;
 const credentialParameterPattern =
@@ -82,6 +101,14 @@ const walletPrivateKeyPattern =
   /["'`]?\b(?:eth(?:ereum)?[_-]?)?(?:wallet[_-]?)?private[_-]?key\b["'`]?\s*[:=]\s*["'`]?(0x[0-9a-f]{64})["'`]?/iu;
 const mnemonicPattern =
   /["'`]?\b(?:mnemonic|seed[_-]?phrase)\b["'`]?\s*[:=]\s*["'`]([a-z]+(?:\s+[a-z]+){11,23})["'`]/iu;
+
+const contentPatterns = [
+  ...providerPatterns,
+  { ruleId: 'private-key:block', pattern: privateKeyBlockPattern },
+  ...privateJwkPatterns.map((pattern) => ({ ruleId: 'private-key:jwk', pattern })),
+  { ruleId: 'private-key:wallet', pattern: walletPrivateKeyPattern },
+  { ruleId: 'private-key:mnemonic', pattern: mnemonicPattern },
+];
 
 const exactPlaceholderValues = new Set([
   '...',
@@ -302,10 +329,84 @@ function isCredentialLiteral(key, value) {
 function credentialKeyParts(key) {
   return key
     .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
+    .replace(/([A-Z])([A-Z][a-z])/gu, '$1_$2')
     .toLowerCase()
     .split(/[^a-z0-9]+/u)
     .filter(Boolean);
+}
+
+// Search for the first interesting member anywhere in the artifact. From there,
+// visit tokens once, pairing members only at the same open object depth.
+function hasPrivateAkpObject(text) {
+  const members = new Map();
+  let depth = 0;
+  let offset = 0;
+  while (true) {
+    const pattern = members.size ? akpObjectTokenPattern : akpMemberPattern;
+    pattern.lastIndex = offset;
+    const match = pattern.exec(text);
+    if (!match) return false;
+    offset = pattern.lastIndex;
+    if (match[0] === '{') {
+      depth += 1;
+    } else if (match[0] === '}') {
+      members.delete(depth);
+      depth -= 1;
+    } else if (match[2] || match[5]) {
+      const member = (match[2] ?? match[5]).toLowerCase();
+      if (members.has(depth) && members.get(depth) !== member) return true;
+      members.set(depth, member);
+    }
+  }
+}
+
+function hasPrivateKeyring(text, isDeclarationFile) {
+  return privateKeyringAssignmentPattern.test(text)
+    || (!isDeclarationFile && privateKeyringObjectLiteralPattern.test(text));
+}
+
+function hasPrivateAkp(text) {
+  if (!/\bAKP\b/iu.test(text) || !/\bpriv\b/iu.test(text)) return false;
+  return hasPrivateAkpObject(text) || (
+    /\\["']AKP\\["']/iu.test(text)
+    && hasPrivateAkpObject(text.replace(/\\(["'\\])/gu, '$1'))
+  );
+}
+
+function hasSeedString(text, start, includeUnquoted) {
+  // Even 64 bytes written entirely as Unicode escapes fit in this prefix
+  // after an extra layer of JSON string escaping.
+  let source = text.slice(start, start + 1024);
+  if (/^\\["'`]/u.test(source)) source = source.replace(/\\(["'`\\])/gu, '$1');
+  const literal = seedStringPattern.exec(source);
+  if (!literal || (!literal[1] && !includeUnquoted)) return false;
+  const value = literal[2] ?? literal[3];
+  if (literal[1] === '`' && value.includes('${')) return false;
+  if (isCredentialReference(value)) return false;
+  // Each simple string escape represents one character. Hex and Unicode
+  // escapes can contribute multiple UTF-8 bytes.
+  const raw = literal[1]
+    ? value.replace(/\\(?:u([\da-f]{4})|x([\da-f]{2})|(.))/giu,
+      (_, unicode, hex, char) => char ?? String.fromCharCode(Number.parseInt(unicode ?? hex, 16)))
+    : value;
+  return encodedSeedPattern.test(raw) || [32, 64].includes(Buffer.byteLength(raw));
+}
+
+function hasPqSeed(text, includeUnquoted) {
+  if (!/seed/iu.test(text)) return false;
+  for (const match of text.matchAll(seedAssignmentPattern)) {
+    const key = match[1].replace(/(?:[_-]?(?:base64url|base64|b64|hex|bytes))$/iu, '');
+    if (credentialKeyParts(key).at(-1) !== 'seed') continue;
+    const start = match.index + match[0].length;
+    seedBytesPattern.lastIndex = start;
+    const bytes = seedBytesPattern.exec(text);
+    if (bytes) {
+      const values = bytes[1].split(',').map(Number);
+      if ([32, 64].includes(values.length) && values.every((byte) => byte <= 255)) return true;
+    }
+    if (hasSeedString(text, start, includeUnquoted)) return true;
+  }
+  return false;
 }
 
 function isCredentialKey(key, options = {}) {
@@ -458,15 +559,15 @@ function contentRuleIds(text, options = {}) {
     options.includeUnquotedEqualsAssignments ?? true;
   const ruleIds = new Set();
 
-  for (const { pattern, ruleId } of providerPatterns) {
-    if (pattern.test(text)) {
+  for (const { pattern, ruleId } of contentPatterns) {
+    if (!ruleIds.has(ruleId) && pattern.test(text)) {
       ruleIds.add(ruleId);
     }
   }
 
-  if (privateKeyBlockPattern.test(text)) {
-    ruleIds.add('private-key:block');
-  }
+  if (hasPrivateAkp(text)) ruleIds.add('private-key:jwk');
+  if (hasPrivateKeyring(text, Boolean(options.isDeclarationFile))) ruleIds.add('private-key:keyring');
+  if (hasPqSeed(text, includeUnquotedEqualsAssignments)) ruleIds.add('private-key:pq-seed');
   if (
     authorizationHasCredential(authorizationCredentialPattern, text)
     || authorizationHasCredential(scopedAuthorizationCredentialPattern, text)
@@ -477,15 +578,6 @@ function contentRuleIds(text, options = {}) {
     parameterHasCredential(serializedHeaderCredentialPattern, text, 2, 3)
   ) {
     ruleIds.add('credential:serialized-header');
-  }
-  if (privateJwkPatterns.some((pattern) => pattern.test(text))) {
-    ruleIds.add('private-key:jwk');
-  }
-  if (walletPrivateKeyPattern.test(text)) {
-    ruleIds.add('private-key:wallet');
-  }
-  if (mnemonicPattern.test(text)) {
-    ruleIds.add('private-key:mnemonic');
   }
 
   credentialUrlPattern.lastIndex = 0;
@@ -589,6 +681,7 @@ async function scanExtractedTarball(rootPath) {
       includeUnquotedColonAssignments: !isJavaScriptOrTypeScript,
       includeUnquotedEqualsAssignments:
         !isJavaScriptOrTypeScript || isDeclarationFile,
+      isDeclarationFile,
     })) {
       findings.push({ path: file.relativePath, ruleId });
     }

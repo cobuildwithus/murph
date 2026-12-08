@@ -1,3 +1,5 @@
+import { parseInput } from "@murphai/hosted-execution/request-input";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   HOSTED_CANONICAL_WRITE_RECEIPT_REDACTED_STATUS_KEYS,
   HOSTED_WORKSPACE_CHECKPOINT_HANDLED_CONVERSATION_ITEM_MAX_IDS,
@@ -202,7 +204,7 @@ export async function checkpointHostedWorkspaceTx(input: {
     input.expectedVersion,
     "Hosted workspace expectedVersion",
   );
-  const checkpointedAt = input.checkpointedAt === undefined || input.checkpointedAt === null
+  const checkpointedAt = input.checkpointedAt == null
     ? new Date()
     : requireDate(input.checkpointedAt, "Hosted workspace checkpointedAt");
   const progressProjectionKeys = [
@@ -215,41 +217,27 @@ export async function checkpointHostedWorkspaceTx(input: {
     progressProjectionKeyCount !== 0
     && progressProjectionKeyCount !== progressProjectionKeys.length
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace checkpoint system progress projection must include generation, wake, and reason together.",
     );
   }
-  const requestedSystemMailboxProgressGeneration =
-    progressProjectionKeyCount === 0
-      || input.systemMailboxProgressGeneration === undefined
-      || input.systemMailboxProgressGeneration === null
-      ? null
-      : normalizeBigInt(
-          input.systemMailboxProgressGeneration,
-          "Hosted workspace checkpoint systemMailboxProgressGeneration",
-        );
-  const requestedNextDefaultProcessingWakeAt =
-    progressProjectionKeyCount === 0
-      || input.nextDefaultProcessingWakeAt === undefined
-      || input.nextDefaultProcessingWakeAt === null
-      ? null
-      : requireDate(
-          input.nextDefaultProcessingWakeAt,
-          "Hosted workspace nextDefaultProcessingWakeAt",
-        );
-  const requestedNextDefaultProcessingWakeReason =
-    progressProjectionKeyCount === 0
-      ? null
-      : normalizeNullableString(input.nextDefaultProcessingWakeReason);
+  const requestedSystemMailboxProgressGeneration = normalizeNullableBigInt(
+    input.systemMailboxProgressGeneration,
+    "Hosted workspace checkpoint systemMailboxProgressGeneration",
+  );
+  const requestedNextDefaultProcessingWakeAt = parseNullableCheckpointDate(
+    input.nextDefaultProcessingWakeAt,
+    "Hosted workspace nextDefaultProcessingWakeAt",
+  );
+  const requestedNextDefaultProcessingWakeReason = normalizeNullableString(input.nextDefaultProcessingWakeReason);
   if (
-    progressProjectionKeyCount > 0
-    && requestedSystemMailboxProgressGeneration === null
+    requestedSystemMailboxProgressGeneration === null
     && (
       requestedNextDefaultProcessingWakeAt !== null
       || requestedNextDefaultProcessingWakeReason !== null
     )
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace checkpoint disabled system progress projection must be entirely null.",
     );
   }
@@ -263,9 +251,7 @@ export async function checkpointHostedWorkspaceTx(input: {
   // Omitted projection fields retain their current values.
   if ("nextWakeAt" in input) {
     workspaceAssignments.push(Prisma.sql`next_wake_at = ${
-      input.nextWakeAt === undefined || input.nextWakeAt === null
-        ? null
-        : requireDate(input.nextWakeAt, "Hosted workspace nextWakeAt")
+      parseNullableCheckpointDate(input.nextWakeAt, "Hosted workspace nextWakeAt")
     }::timestamp`);
   }
   if ("nextWakeReason" in input) {
@@ -282,30 +268,26 @@ export async function checkpointHostedWorkspaceTx(input: {
   }
   if ("inboxMediaRetentionWakeAt" in input) {
     workspaceAssignments.push(Prisma.sql`inbox_media_retention_wake_at = ${
-      input.inboxMediaRetentionWakeAt === undefined || input.inboxMediaRetentionWakeAt === null
-        ? null
-        : requireDate(input.inboxMediaRetentionWakeAt, "Hosted workspace inboxMediaRetentionWakeAt")
+      parseNullableCheckpointDate(input.inboxMediaRetentionWakeAt, "Hosted workspace inboxMediaRetentionWakeAt")
     }::timestamp`);
   }
   if ("redactedStatusJson" in input) {
-    const redactedStatusJson = input.redactedStatusJson === undefined
-      ? null
-      : sanitizeHostedRuntimeRedactedJson(
-        input.redactedStatusJson,
-        "Hosted workspace redactedStatusJson",
-        HOSTED_CANONICAL_WRITE_RECEIPT_REDACTED_STATUS_KEY_SET,
-      );
+    const redactedStatusJson = sanitizeHostedRuntimeRedactedJson(
+      input.redactedStatusJson,
+      "Hosted workspace redactedStatusJson",
+      HOSTED_CANONICAL_WRITE_RECEIPT_REDACTED_STATUS_KEY_SET,
+    );
     workspaceAssignments.push(Prisma.sql`redacted_status_json = ${
       redactedStatusJson === null ? null : JSON.stringify(redactedStatusJson)
     }::jsonb`);
   }
 
-  const conversationImportedSeq = readCheckpointConversationImportedSeq(input.redactedStatusJson);
+  const conversationImportedSeq = readCheckpointMailboxSeq(input.redactedStatusJson, "hostedMailboxConversationImportedSeq");
   const handledConversationMailboxItemIds =
     normalizeCheckpointHandledConversationMailboxItemIds(
       input.handledConversationMailboxItemIds,
     );
-  const systemHandledThroughSeq = readCheckpointSystemHandledThroughSeq(input.redactedStatusJson);
+  const systemHandledThroughSeq = readCheckpointMailboxSeq(input.redactedStatusJson, "hostedMailboxSystemHandledThroughSeq");
   const shouldHandleConversation = reason === "idle_shutdown" && conversationImportedSeq !== null;
   const shouldObserveConversationAhead = shouldHandleConversation
     && !isHostedRuntimeMailboxContinuation({
@@ -314,10 +296,7 @@ export async function checkpointHostedWorkspaceTx(input: {
       redactedStatus: input.redactedStatusJson,
     });
   const systemMailboxProgressGenerationAllowed =
-    (
-      progressProjectionKeyCount === 0
-      || requestedSystemMailboxProgressGeneration === null
-    )
+    requestedSystemMailboxProgressGeneration === null
       ? Prisma.sql`TRUE`
       : Prisma.sql`(
           (
@@ -372,7 +351,6 @@ export async function checkpointHostedWorkspaceTx(input: {
     if (
       currentWorkspace
       && currentWorkspace.version === expectedVersion
-      && progressProjectionKeyCount > 0
       && requestedSystemMailboxProgressGeneration !== null
     ) {
       assertHostedSystemMailboxProgressGenerationTransition({
@@ -521,31 +499,12 @@ export async function checkpointHostedWorkspaceTx(input: {
   };
 }
 
-function readCheckpointSystemHandledThroughSeq(
+function readCheckpointMailboxSeq(
   redactedStatusJson: Record<string, unknown> | null | undefined,
+  key: "hostedMailboxConversationImportedSeq" | "hostedMailboxSystemHandledThroughSeq",
 ): bigint | null {
-  if (!redactedStatusJson || typeof redactedStatusJson !== "object" || Array.isArray(redactedStatusJson)) {
-    return null;
-  }
-  const value = redactedStatusJson["hostedMailboxSystemHandledThroughSeq"];
-  return typeof value === "string" && /^\d+$/u.test(value)
-    ? normalizeBigInt(
-        value,
-        "Hosted workspace checkpoint redactedStatus hostedMailboxSystemHandledThroughSeq",
-      )
-    : null;
-}
-
-function readCheckpointConversationImportedSeq(
-  redactedStatusJson: Record<string, unknown> | null | undefined,
-): bigint | null {
-  const value = readCheckpointRedactedConversationImportedSeq(redactedStatusJson);
-  return value === null
-    ? null
-    : normalizeBigInt(
-        value,
-        "Hosted workspace checkpoint redactedStatus hostedMailboxConversationImportedSeq",
-      );
+  const value = redactedStatusJson?.[key];
+  return typeof value === "string" && /^\d+$/u.test(value) ? BigInt(value) : null;
 }
 
 function normalizeCheckpointHandledConversationMailboxItemIds(
@@ -558,35 +517,25 @@ function normalizeCheckpointHandledConversationMailboxItemIds(
     value.length
       > HOSTED_WORKSPACE_CHECKPOINT_HANDLED_CONVERSATION_ITEM_MAX_IDS
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted workspace checkpoint handled conversation mailbox item ids must contain at most ${HOSTED_WORKSPACE_CHECKPOINT_HANDLED_CONVERSATION_ITEM_MAX_IDS} entries.`,
     );
   }
   const itemIds = value.map((itemId) => {
     const normalized = normalizeNullableString(itemId);
     if (!normalized || !/^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,191}$/u.test(normalized)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted workspace checkpoint handled conversation mailbox item id must be a bounded opaque token.",
       );
     }
     return normalized;
   });
   if (new Set(itemIds).size !== itemIds.length) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace checkpoint handled conversation mailbox item ids must not contain duplicates.",
     );
   }
   return itemIds;
-}
-
-function readCheckpointRedactedConversationImportedSeq(
-  redactedStatusJson: Record<string, unknown> | null | undefined,
-): string | null {
-  if (!redactedStatusJson || typeof redactedStatusJson !== "object" || Array.isArray(redactedStatusJson)) {
-    return null;
-  }
-  const value = redactedStatusJson["hostedMailboxConversationImportedSeq"];
-  return typeof value === "string" && /^\d+$/u.test(value) ? value : null;
 }
 
 export async function publishLatestBrowserVaultReplicaRef(input: {
@@ -621,20 +570,17 @@ async function publishBrowserVaultReplicaRefTx(input: {
   userId: string;
 }): Promise<HostedBrowserVaultReplicaPublishResult> {
   const userId = requireNonEmptyString(input.userId, "Hosted browser-vault replica publish userId");
-  const expectedWorkspaceVersion = input.expectedWorkspaceVersion === undefined
-    || input.expectedWorkspaceVersion === null
-    ? null
-    : normalizeBigInt(
-        input.expectedWorkspaceVersion,
-        "Hosted browser-vault replica publish expectedWorkspaceVersion",
-      );
+  const expectedWorkspaceVersion = normalizeNullableBigInt(
+    input.expectedWorkspaceVersion,
+    "Hosted browser-vault replica publish expectedWorkspaceVersion",
+  );
   const replicaRef = parseHostedBrowserVaultReplicaRef(
     input.replicaRef,
     "Hosted browser-vault replica publish replicaRef",
   );
 
   if (!replicaRef) {
-    throw new TypeError("Hosted browser-vault replica publish replicaRef must not be null.");
+    throw new ContractValidationError("Hosted browser-vault replica publish replicaRef must not be null.");
   }
 
   let current = await input.tx.hostedWorkspace.findUnique({
@@ -658,39 +604,15 @@ async function publishBrowserVaultReplicaRefTx(input: {
       tx: input.tx,
       userId,
     });
-
-    const row = await input.tx.hostedWorkspace.findUnique({
-      where: {
-        userId,
-      },
-    });
-
-    if (!row) {
-      return {
-        status: "missing",
-        workspace: null,
-      };
+    current = await input.tx.hostedWorkspace.findUnique({ where: { userId } });
+    if (!current) {
+      return { status: "missing", workspace: null };
     }
-
     if (publish.status === "published") {
-      return {
-        status: "published",
-        workspace: projectHostedWorkspace(row),
-      };
+      return { status: "published", workspace: projectHostedWorkspace(current) };
     }
-
-    if (attempt === 0) {
-      current = row;
-      continue;
-    }
-
-    return {
-      status: "conflict",
-      workspace: projectHostedWorkspace(row),
-    };
   }
-
-  throw new Error("Unreachable browser-vault replica publish retry state.");
+  return { status: "conflict", workspace: projectHostedWorkspace(current) };
 }
 
 async function publishBrowserVaultReplicaRefAgainstCurrentWorkspace(input: {
@@ -761,28 +683,15 @@ function isOlderBrowserVaultReplicaRef(input: {
     "Hosted browser-vault replica publish current generatedAt",
   );
 
-  if (nextGeneratedAt < currentGeneratedAt) {
-    return true;
-  }
-
-  if (nextGeneratedAt > currentGeneratedAt) {
-    return false;
-  }
-
-  return !browserVaultReplicaRefsMatch(current, input.next);
-}
-
-function browserVaultReplicaRefsMatch(
-  current: HostedBrowserVaultReplicaRef,
-  next: HostedBrowserVaultReplicaRef,
-): boolean {
-  return JSON.stringify(current) === JSON.stringify(next);
+  return nextGeneratedAt === currentGeneratedAt
+    ? JSON.stringify(current) !== JSON.stringify(input.next)
+    : nextGeneratedAt < currentGeneratedAt;
 }
 
 function parseBrowserVaultReplicaGeneratedAt(value: string, label: string): number {
   const timestamp = Date.parse(value);
   if (Number.isNaN(timestamp) || new Date(timestamp).toISOString() !== value) {
-    throw new TypeError(`${label} must be a valid ISO-8601 timestamp.`);
+    throw new ContractValidationError(`${label} must be a valid ISO-8601 timestamp.`);
   }
 
   return timestamp;
@@ -834,6 +743,18 @@ export function projectHostedWorkspace(record: HostedWorkspaceRow): HostedWorksp
   };
 }
 
+export class HostedWorkspaceProgressError extends Error {
+  readonly httpStatus = 400;
+  readonly code: string;
+
+  constructor(current: bigint | null, requested: bigint) {
+    super("Hosted workspace systemMailboxProgressGeneration must stay equal or advance by one.");
+    this.code = current === null ? "HOSTED_WORKSPACE_PROGRESS_INVALID_INITIAL"
+      : requested < current ? "HOSTED_WORKSPACE_PROGRESS_REGRESSED"
+      : "HOSTED_WORKSPACE_PROGRESS_SKIPPED_INCREMENT";
+  }
+}
+
 function assertHostedSystemMailboxProgressGenerationTransition(input: {
   current: bigint | null;
   requested: bigint;
@@ -842,13 +763,7 @@ function assertHostedSystemMailboxProgressGenerationTransition(input: {
     ? input.requested === 0n || input.requested === 1n
     : input.requested === input.current || input.requested === input.current + 1n;
   if (!transitionAllowed) {
-    throw Object.assign(new TypeError(
-      "Hosted workspace systemMailboxProgressGeneration must stay equal or advance by one.",
-    ), {
-      code: input.current === null ? "HOSTED_WORKSPACE_PROGRESS_INVALID_INITIAL"
-        : input.requested < input.current ? "HOSTED_WORKSPACE_PROGRESS_REGRESSED"
-        : "HOSTED_WORKSPACE_PROGRESS_SKIPPED_INCREMENT",
-    });
+    throw new HostedWorkspaceProgressError(input.current, input.requested);
   }
 }
 
@@ -904,7 +819,7 @@ function normalizeBigInt(
     return BigInt(value);
   }
 
-  throw new TypeError(`${label} must be a non-negative integer.`);
+  throw new ContractValidationError(`${label} must be a non-negative integer.`);
 }
 
 function requireAllowedString<const Value extends string>(
@@ -918,24 +833,28 @@ function requireAllowedString<const Value extends string>(
     return normalized as Value;
   }
 
-  throw new TypeError(`${label} is invalid: ${normalized}`);
+  throw new ContractValidationError(`${label} is invalid: ${normalized}`);
 }
 
 function requireNonEmptyString(value: string, label: string): string {
   const normalized = normalizeNullableString(value);
 
   if (!normalized) {
-    throw new TypeError(`${label} must not be blank.`);
+    throw new ContractValidationError(`${label} must not be blank.`);
   }
 
   return normalized;
 }
 
-function requireDate(value: Date | string, label: string): Date {
-  const date = value instanceof Date ? value : new Date(value);
+function parseNullableCheckpointDate(value: Date | string | null | undefined, label: string): Date | null {
+  return value == null ? null : parseInput(value, (raw) => requireDate(raw, label));
+}
+
+function requireDate(value: unknown, label: string): Date {
+  const date = value instanceof Date ? value : new Date(typeof value === "string" ? value : NaN);
 
   if (Number.isNaN(date.getTime())) {
-    throw new TypeError(`${label} must be a valid ISO-8601 timestamp.`);
+    throw new ContractValidationError(`${label} must be a valid ISO-8601 timestamp.`);
   }
 
   return date;

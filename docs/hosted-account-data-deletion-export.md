@@ -1,6 +1,6 @@
 # Hosted account data deletion and vault export
 
-Last verified: 2026-09-10
+Last verified: 2026-12-03
 
 ## Purpose
 
@@ -10,16 +10,18 @@ Settings supports private vault export and canonical account deletion. Vault exp
 
 - `/settings` includes a **Data & privacy** section.
 - **Export vault** opens a confirmation dialog that requires a sensitive-data acknowledgement, creates a short-lived authorization challenge, signs it with an enrolled approval passkey, then loads the current browser-vault replica through `/api/settings/vault-export/session` and downloads it as JSON in the browser.
-- **Delete account** explains that deletion is permanent and requires the exact phrase `DELETE MY ACCOUNT`. It uses the current authenticated Murph app session without creating or signing a passkey challenge, and remains available if secure approval is unavailable while vault export stays disabled. After success the Settings page shows a short confirmation and redirects home; the hosted session is revoked server-side.
+- **Delete account** explains that deletion is permanent and requires the exact phrase `DELETE MY ACCOUNT`. It uses the current authenticated Murph app session without creating or signing a passkey challenge, and remains available if secure approval is unavailable while vault export stays disabled. After suspension, an authenticated owner can reopen `/settings/data-privacy` and retry deletion with export disabled. After success the Settings page shows a short confirmation and redirects home; the hosted session is revoked server-side.
 
 ## Security model
 
-Account deletion is intentionally deliberate but does not introduce a separate passkey identity requirement. The current authenticated Murph app session identifies the member, browser mutation-origin protection blocks cross-origin admission, and the exact typed phrase records explicit destructive intent before any vendor cancel, Prisma delete, or vendor-account cleanup runs. Vault export remains an explicit user-intent confirmation gesture for the bulk JSON download, not a stricter session-trust upgrade: an active hosted session can already read the same encrypted browser-vault replica through `POST /api/browser-vault/session` to render the dashboard, so the user-verified passkey assertion on export protects against confused-deputy and forced-action paths (browser extensions, embedded iframes, accidental UI activation) rather than against an attacker who already has the live session cookie.
+Account deletion is intentionally deliberate but does not introduce a separate passkey identity requirement. The current authenticated Murph app session identifies the member, browser mutation-origin protection blocks cross-origin admission, and the exact typed phrase records explicit destructive intent before any vendor cancel, Prisma delete, or vendor-account cleanup runs. Settings export requires a fresh user-verified passkey assertion for the bulk download. Server-side dashboard reads use the internal Worker session route under their own member-authority checks.
+
+Server reads use v2 ML-KEM-768. The passkey-confirmed Settings export may request v1 P-256 when native ML-KEM is unavailable. See the [export exception](../agent-docs/SECURITY.md#browser-vault-session-key-transport).
 
 1. For vault export, `POST /api/settings/sensitive-action-challenge` derives a binding from the authenticated member, action kind, and Murph app-session id. It stores only a SHA-256 hash of the random challenge token and expires the row after 15 minutes. The endpoint temporarily admits the legacy `account.delete` kind so Settings pages loaded before the deletion change can finish during rollout, but the deletion route neither requires nor consumes that challenge.
 2. The browser obtains a WebAuthn assertion for the complete server-generated action challenge with user verification required.
 3. The export route verifies the assertion against the current encrypted approval aggregate, canonical RP/origin, member and session. It retains the verified snapshot for the final atomic counter/challenge commit; there is no provider-wallet lookup.
-4. Settings vault export uses the same encrypted browser-vault replica plumbing as dashboard reads but runs through a self-contained `POST /api/settings/vault-export/session` route. The route verifies the user-verified passkey assertion first, then re-reads workspace state and pending device-sync state, compares the current workspace source-state hash against the replica's `sourceBundleHash`, fetches the encrypted retained replica from the hosted execution control client, and only then atomically consumes the one-time challenge. An existing retained replica remains exportable while source changes or device imports are pending; the response marks that state so the client explains that recent changes may be absent, and active processing receives a best-effort refresh signal. A missing workspace or replica returns a retryable error without consuming the challenge. Withdrawn consent never wakes processing and can export only the latest replica already retained.
+4. Settings vault export uses the same encrypted browser-vault replica plumbing as dashboard reads but runs through a self-contained `POST /api/settings/vault-export/session` route. The route verifies the user-verified passkey assertion first, then re-reads workspace state and pending device-sync state, compares the current workspace source-state hash against the replica's `sourceBundleHash`, fetches the encrypted retained replica from the hosted execution control client, and only then atomically consumes the one-time challenge. An existing retained replica remains exportable while source changes or device imports are pending; the response marks that state so the client explains that recent changes may be absent, and active processing receives a best-effort refresh signal. When the browser requests recorded activities, saved summaries remain exportable even if the workspace has no retained replica. Otherwise a missing replica returns a retryable error and preserves the challenge. Members with current legal consent who never granted health-data consent can export the latest retained replica. Both missing and withdrawn health-data consent prevent the export from waking processing.
 5. The Settings client decrypts the browser-vault replica in-browser and downloads the decrypted JSON. The decrypted vault payload never passes through a separate hosted metadata-export endpoint; the obsolete public `/api/settings/data-export` route was removed.
 6. `POST /api/settings/privacy/delete` keeps authenticated privacy access for members without active billing, resolves the current app-session member, enforces browser mutation-origin protection and the exact typed phrase, then suspends that member before starting provider cleanup. It requires and consumes no passkey authorization; any legacy authorization field is ignored.
 7. All challenge and action routes enforce browser mutation-origin protection and bounded JSON request bodies.
@@ -53,7 +55,41 @@ owns its alias check and drain; it must not run in the predeploy Prisma lane.
 
 ## Export contract
 
-The Settings **Export vault** workflow downloads the browser-vault replica schema `murph.browser-vault-replica`.
+The Settings **Export vault** workflow downloads the browser-vault replica schema
+`murph.browser-vault-replica` with an additional `progressShares` array. Each share
+contains its opaque award ID, admission timestamp, current attempt status, closed
+failure code and a base64 JPEG only when ready. No storage key, source photo key,
+prompt or provider response is exported. Retired/failed/generating attempts export
+metadata only. The current medal photo is exported as a JPEG in its own record. Changing the profile photo does not remove a made share.
+
+The authenticated, passkey-approved session endpoint emits newline-delimited JSON.
+Settings requests recorded activities with `includeRecordedActivities: true`.
+The first record contains the encrypted replica session, or `state: "no_replica"`
+when the member has saved activities and the replica is absent. In that case the
+download includes `browserVault: null` and the export timestamp. The remaining
+records carry saved activities and Progress shares. The browser decrypts the
+replica and appends these records as Blob parts.
+
+Settings includes the member's retained summaries in `recordedActivities`, with
+their activity ID, local day, saved timestamp and optional post ID. Web reads
+and opens summaries in bounded batches, rechecking the session before each
+batch is released. The same explicit export remains available after withdrawal,
+even when health recording is disabled.
+
+Progress selects at most 10,001 narrow share rows and refuses overflow before
+consuming the approval or loading media. Processing is serial, with one image in
+memory and one pooled transaction at a time. For N shares there is one collection
+query, N status reads and up to N final status reads. The session owner rechecks in a
+short transaction at each of those boundaries. Each ready picture and the
+current medal photo require either one signed Images delivery and a bounded
+JPEG download or one legacy Progress read and a secure-box open with the
+original table and storage-key AAD. These reads run serially outside
+transactions. Web rechecks the current photo selection after reading it and
+clears each buffer after encoding or on failure. Privacy denial atomically retires rows, so a download racing denial or
+account deletion fails before releasing that image. Revoked health-processing
+consent still allows export of retained data without starting new processing,
+matching vault export. A missing object or failed read fails the download; it is
+never silently omitted. The route has a 300-second limit and no retry.
 
 The export includes:
 
@@ -119,6 +155,11 @@ The Settings vault export does not include:
    source/target identity, routing, and email-authorization snapshot, then
    allocates both mailbox sequences and inserts the prepared row atomically
    with the other database-only mutations.
+   After suspension and before cascading Health wins rows or deleting their
+   owner's keys, Web retires the member's photo attachments and purges their
+   sealed objects from the Progress store. Each attempt handles up to 50
+   attachments per member and retains the record for any failed purge. A full
+   page with more work returns a retryable response before the cascade.
    The game owner prepares shared-word transfers and viewer-private departure
    labels before this transaction. Under ordered game locks it revalidates the
    snapshot, transfers encryption ownership to the lowest-seat survivor, deletes
@@ -140,8 +181,13 @@ The Settings vault export does not include:
 
 | Store | Delete mode | Export mode | Notes |
 | --- | --- | --- | --- |
+| `prisma.health_time_entry` | Member cascade for occurrences, week pins and week seals | Approved Settings export | Exports occurrences and weekly adjustments in server sequence, including zero-second receipts, their recorded valuations and versions. Derived pricing pins are omitted. Retained receipts remain exportable after health consent withdrawal. |
+| `prisma.health_activity` | Member cascade | Approved Settings export | Includes saved activity summaries and their local day. |
+| Health wins posts, comments, cheers, hides and win sets | Cascade from member or parent post | Outside the vault-only Settings export | Deletes the member's posts and comments, activity on their posts, their cheers, hides involving them in either direction, and their suggestion sets. A run post's sealed painting is a field of the post: deleting the post or removing its route card clears it. |
+| Health win text history | Member cascade | Omitted | Deletes the member's opaque achievement digests, version, presentation watermark and evaluation metadata. |
+| Health wins photo attachments and sealed Progress objects | Retire and purge before member cascade | Outside the vault-only Settings export | Attachment ownership and the sealed storage key survive a failed purge. The object lifecycle covers staged, published and retired photos. |
 | Weekly game replies (`game_reply`) | Cascade from author profile or parent entry/game | Not included in the vault-only Settings export | Encrypted text or inline AAC audio, no transcript. Report evidence is reporter-owned and follows report lifetime. |
-| `prisma.hosted_member` | Live delete | Metadata/counts | Deletes the member row after explicit child cleanup. Prisma cascade remains a safety net. |
+| `prisma.hosted_member` | Live delete | Metadata/counts | Deletes the member row, including companion contact timestamps and latest client platform/version/build/OS/model, after explicit child cleanup. These diagnostics are omitted from the vault-only Settings export. Prisma cascade remains a safety net. |
 | `prisma.hosted_auth_record` | Member cascade | Not exported secret | Deletes member-bound login users, accounts and sessions. Independent pre-member verification/rate-limit records expire through bounded retention. No login record or bearer is exported. |
 | `prisma.hosted_member_approval_credentials` | Member cascade | Not exported secret | Deletes the encrypted approval credential aggregate and saved recovery-key digest. |
 | `prisma.hosted_sensitive_action_challenge` | Live delete | Not exported secret | Deletes hashed authorization challenges and durable Assistant approval decisions stored in the same member-scoped table. Raw tokens, signatures, action hashes, and approval material are never exported. |
@@ -152,6 +198,7 @@ The Settings vault export does not include:
 | `prisma.hosted_member_routing` | Live delete | Confirmed data export | Deletes encrypted Linq, Telegram, and reply-alias routing bindings. Confirmed export includes decrypted user-facing routing IDs while omitting lookup keys. |
 | `prisma.hosted_member_email_authorization` | Live delete | Confirmed data export | Deletes verified-email and direct-public-sender authorization records. Confirmed export includes addresses when available while omitting lookup keys. |
 | `prisma.hosted_member_billing_ref` | Local reference delete | Confirmed data export | Deletes local encrypted Stripe references. Confirmed export includes local Stripe customer/subscription references. The Stripe subscription and customer themselves are canceled/deleted by the vendor-account deletion step. |
+| `prisma.hosted_account_deletion_request` | Member cascade | Omitted | The suspension transaction records a confirmed member request and its next retry time. External retention claims one due request per run and retries the deletion service independently of the browser session. |
 | `prisma.hosted_account_deletion_cleanup` | Receipt delete after external convergence | Not exported secret | Foreign-key-free retry owner created atomically before canonical member deletion. Stores only a KMS-encrypted minimal identifier payload, per-target completion, bounded lease, and retry metadata; the hourly retention sweep deletes it after isolated runtime-log, Cloudflare and Stripe-customer cleanup all converge. |
 | `prisma.hosted_account_group` | Live delete | Metadata/counts | Deletes Family plan groups owned by the member. Export reports counts only and never exposes other members' private account data. |
 | `prisma.hosted_account_group_membership` | Live delete | Metadata/counts | Deletes the member's Family memberships and memberships in groups they own. Export reports counts only. |
@@ -184,6 +231,7 @@ The Settings vault export does not include:
 | `prisma.device_oauth_session` | Live delete | Metadata/counts | Deletes pending provider OAuth state. Admission-expiry, invalid-browser-proof, definitive first-delivery no-provider callbacks, and inactive-owner cleanup apply only to exact unconsumed rows. Every consumed callback state is retained across expiry, replay, suspension, and ambiguous provider outcomes until the exact epoch transfers atomically into a successful connection, durable cleanup owner, or confirmed no-authority terminal outcome. Terminal erasure fails closed while such a claim remains. |
 | `prisma.device_agent_session` | Live delete | Metadata/counts | Deletes local agent bearer-token hashes and agent session metadata. |
 | `prisma.companion_push_route` | Live delete | Not exported secret | Deletes the Apple push token, installation id, environment, and alert preference used for companion app and game notifications. Browser-vault export omits the route and token. |
+| `prisma.apple_health_reopen_push` | Live delete | Metadata/counts | Deletes the record of each "Open Murph" push sent after the phone stopped delivering Apple Health data: when data last arrived, the schedule step, the outcome, and when it was sent. Rows hold no health values or message content. |
 | `prisma.device_browser_assertion_nonce` | Live delete | Metadata/counts | Deletes outstanding browser assertion nonces. |
 | `prisma.clinical_record_connect_intent` | Live delete | Metadata/counts | Deletes short-lived member-bound Clinical Records claims; raw claims are never stored or exported. |
 | `prisma.clinical_record_oauth_session` | Live delete | Not exported secret | Deletes SMART state rows and encrypted PKCE verifiers; state, verifier, endpoint, and scope details are omitted from export. |

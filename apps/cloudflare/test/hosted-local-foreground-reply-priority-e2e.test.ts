@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -84,6 +84,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -103,7 +104,7 @@ const linqWebhookSecret = "linq-local-foreground-reply-priority-secret";
 const latencyAlertEmail = "operator@example.test";
 const latencyAlertCronSecret = "hosted-local-priority-latency-cron-secret";
 const latencyAlertTimeZone = buildDaytimeTestTimeZone(new Date());
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
 const testIdleCheckpointDelayMs = 180_000;
 const orderingIdleCheckpointDelayMs = 10_000;
 const promptReplyDeadlineMs = 30_000;
@@ -163,7 +164,7 @@ let resendStub: HostedLocalResendStub | null = null;
 let orderingScenario: HostedLocalFullStackScenario | null = null;
 let orderingLinqStub: HostedLocalLinqStub | null = null;
 
-describe.sequential("hosted local foreground reply priority e2e", () => {
+describe("hosted local foreground reply priority e2e", { concurrent: false }, () => {
   beforeAll(async () => {
     linqStub = await startHostedLocalLinqStub();
     resendStub = await startHostedLocalResendStub();
@@ -1224,7 +1225,7 @@ describe.sequential("hosted local foreground reply priority e2e", () => {
 // The idle checkpoint delay is process-wide. The scenario registry runs this
 // suite in its own Vitest process so the production-floor latency proofs above
 // remain unchanged while this race reaches a real idle snapshot deterministically.
-describe.sequential("hosted local foreground checkpoint ordering e2e", () => {
+describe("hosted local foreground checkpoint ordering e2e", { concurrent: false }, () => {
   beforeAll(async () => {
     orderingLinqStub = await startHostedLocalLinqStub({
       expectedAuthorizationToken: "linq-local-ordering-token",
@@ -2995,24 +2996,35 @@ function buildEverySystemWake(
     Date.parse(requestedAt) + HOSTED_EXECUTION_ASSISTANT_ASK_REQUEST_TTL_MS,
   ).toISOString();
   const askRequestId = `haask_priority_${runId}`;
+  const clinicalRunId = `clinical_run_priority_${runId}`;
   const requestedActionId = "2f1c1fdc-c7b0-4d90-b902-8e6295959243";
   const completedActionId = "3f1c1fdc-c7b0-4d90-b902-8e6295959243";
-  const runtimeControlKinds = [
-    "runtime.manual-requested",
-    "runtime.maintenance-requested",
-    "runtime.browser-vault-refresh-requested",
-    "runtime.device-sync-recovery-requested",
-    "runtime.mailbox-lag-observed",
-  ] as const;
+  const buildRuntimeControlWake = (
+    kind:
+      | "runtime.manual-requested"
+      | "runtime.maintenance-requested"
+      | "runtime.browser-vault-refresh-requested"
+      | "runtime.device-sync-recovery-requested"
+      | "runtime.mailbox-lag-observed",
+  ) =>
+    buildHostedExecutionRuntimeControlWake({
+      eventId: `${kind}:priority:${runId}`,
+      kind,
+      occurredAt: requestedAt,
+      userId: identity.userId,
+    });
 
-  return [
-    buildHostedExecutionDeviceSyncWake({
+  const wakesByKind: Record<
+    Exclude<HostedExecutionWake["kind"], "conversation.message">,
+    HostedExecutionWake
+  > = {
+    "device-sync.wake": buildHostedExecutionDeviceSyncWake({
       eventId: `device-sync.wake:priority:${runId}`,
       occurredAt: requestedAt,
       reason: "webhook_hint",
       userId: identity.userId,
     }),
-    buildHostedExecutionMemberActivatedWake({
+    "member.activated": buildHostedExecutionMemberActivatedWake({
       eventId: `member.activated:priority:${runId}`,
       memberChannels: {
         email: false,
@@ -3022,7 +3034,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionMemberChannelsUpdatedWake({
+    "member.channels.updated": buildHostedExecutionMemberChannelsUpdatedWake({
       eventId: `member.channels.updated:priority:${runId}`,
       memberChannels: {
         email: false,
@@ -3032,7 +3044,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionMemberPreferencesUpdatedWake({
+    "member.preferences.updated": buildHostedExecutionMemberPreferencesUpdatedWake({
       eventId: `member.preferences.updated:priority:${runId}`,
       memberId: identity.userId,
       occurredAt: requestedAt,
@@ -3043,7 +3055,7 @@ function buildEverySystemWake(
         tone: "casual",
       },
     }),
-    buildHostedExecutionMemberActionRequestedWake({
+    "member.action.requested": buildHostedExecutionMemberActionRequestedWake({
       eventId: `member.action.requested:${requestedActionId}`,
       memberId: identity.userId,
       occurredAt: requestedAt,
@@ -3072,7 +3084,7 @@ function buildEverySystemWake(
         schemaVersion: 1,
       },
     }),
-    buildHostedExecutionMemberActionCompletedWake({
+    "member.action.completed": buildHostedExecutionMemberActionCompletedWake({
       eventId: `member.action.completed:${completedActionId}`,
       memberId: identity.userId,
       occurredAt: completedAt,
@@ -3084,7 +3096,7 @@ function buildEverySystemWake(
         status: "rejected",
       },
     }),
-    buildHostedExecutionAssistantNotificationRequestedWake({
+    "assistant.notification.requested": buildHostedExecutionAssistantNotificationRequestedWake({
       eventId: `assistant.notification.requested:priority:${runId}`,
       memberId: identity.userId,
       notification: {
@@ -3103,7 +3115,7 @@ function buildEverySystemWake(
       },
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionAssistantAskRequestedWake({
+    "assistant.ask.requested": buildHostedExecutionAssistantAskRequestedWake({
       ask: {
         expiresAt,
         originAssistantInputId: `ain_${"1".repeat(32)}`,
@@ -3119,7 +3131,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionAssistantAskCompletedWake({
+    "assistant.ask.completed": buildHostedExecutionAssistantAskCompletedWake({
       ask: {
         expiresAt,
         originAssistantInputId: `ain_${"1".repeat(32)}`,
@@ -3136,21 +3148,37 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: completedAt,
     }),
-    buildHostedExecutionClinicalRecordsSyncRequestedWake({
+    "clinical-records.apple-batch": {
+      batchId: randomUUID(),
+      enrollmentId: randomUUID(),
+      eventId: randomUUID(),
+      kind: "clinical-records.apple-batch",
+      occurredAt: requestedAt,
+      userId: identity.userId,
+    },
+    "clinical-records.sync-requested": buildHostedExecutionClinicalRecordsSyncRequestedWake({
       eventId: `clinical-records.sync-requested:priority:${runId}`,
       generation: 1,
       occurredAt: requestedAt,
-      runId: `clinical_run_priority_${runId}`,
+      runId: clinicalRunId,
       userId: identity.userId,
     }),
-    {
+    "clinical-records.change-recorded": {
+      eventId: `clinical-change:v1:${clinicalRunId}`,
+      generation: 1,
+      kind: "clinical-records.change-recorded",
+      occurredAt: completedAt,
+      runId: clinicalRunId,
+      userId: identity.userId,
+    },
+    "clinical-records.enrichment-requested": {
       eventId: `clinical-records.enrichment-requested:priority:${runId}`,
       jobId: createHash("sha256").update(`clinical-enrichment:priority:${runId}`).digest("hex"),
       kind: "clinical-records.enrichment-requested",
       occurredAt: requestedAt,
       userId: identity.userId,
     },
-    buildHostedExecutionDailyMetricReportedWake({
+    "health.daily-metric.reported": buildHostedExecutionDailyMetricReportedWake({
       date: requestedAt.slice(0, 10),
       eventId: `health.daily-metric.reported:priority:${runId}`,
       memberId: identity.userId,
@@ -3159,7 +3187,7 @@ function buildEverySystemWake(
       unit: "count",
       value: 8_000,
     }),
-    buildHostedExecutionGroupJournalFactRecordedWake({
+    "journal.group-fact.recorded": buildHostedExecutionGroupJournalFactRecordedWake({
       eventId: `journal.group-fact.recorded:priority:${runId}`,
       journalFact: {
         date: requestedAt.slice(0, 10),
@@ -3171,7 +3199,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionMealPhotoCapturedWake({
+    "meal-photo.captured": buildHostedExecutionMealPhotoCapturedWake({
       byteLength: mealPhoto.byteLength,
       captureId: mealPhoto.captureId,
       capturedAt: requestedAt,
@@ -3185,7 +3213,7 @@ function buildEverySystemWake(
       occurredAt: requestedAt,
       sha256: mealPhoto.sha256,
     }),
-    buildHostedExecutionVaultShareDeliveryWake({
+    "vault-share.delivery": buildHostedExecutionVaultShareDeliveryWake({
       delivery: {
         grantorMemberId: `member_grantor_${runId}`,
         projectionKind: "steps-days.v0",
@@ -3208,7 +3236,7 @@ function buildEverySystemWake(
       eventId: `vault-share.delivery:priority:${runId}`,
       memberId: identity.userId,
     }),
-    buildHostedExecutionVaultShareRevokeWake({
+    "vault-share.revoke": buildHostedExecutionVaultShareRevokeWake({
       eventId: `vault-share.revoke:priority:${runId}`,
       memberId: identity.userId,
       revoke: {
@@ -3222,21 +3250,20 @@ function buildEverySystemWake(
         shareId: `share_priority_${runId}`,
       },
     }),
-    ...runtimeControlKinds.map((kind) =>
-      buildHostedExecutionRuntimeControlWake({
-        eventId: `${kind}:priority:${runId}`,
-        kind,
-        occurredAt: requestedAt,
-        userId: identity.userId,
-      })
-    ),
-    buildHostedExecutionPendingEffectsReconcileRequestedWake({
+    "runtime.manual-requested": buildRuntimeControlWake("runtime.manual-requested"),
+    "runtime.maintenance-requested": buildRuntimeControlWake("runtime.maintenance-requested"),
+    "runtime.browser-vault-refresh-requested": buildRuntimeControlWake("runtime.browser-vault-refresh-requested"),
+    "runtime.device-sync-recovery-requested": buildRuntimeControlWake("runtime.device-sync-recovery-requested"),
+    "runtime.mailbox-lag-observed": buildRuntimeControlWake("runtime.mailbox-lag-observed"),
+    "runtime.pending-effects-reconcile-requested": buildHostedExecutionPendingEffectsReconcileRequestedWake({
       effectId: `effect_priority_${runId}`,
       eventId: `runtime.pending-effects-reconcile-requested:priority:${runId}`,
       occurredAt: requestedAt,
       userId: identity.userId,
     }),
-  ];
+  };
+
+  return Object.values(wakesByKind);
 }
 
 async function stageMealPhotoForProbe(identity: ProbeIdentity): Promise<{
@@ -3266,6 +3293,7 @@ async function stageMealPhotoForProbe(identity: ProbeIdentity): Promise<{
   }).stageMealPhoto({
     bytes,
     captureId,
+    contentType: "image/jpeg",
     sha256,
     userId: identity.userId,
   });
@@ -3412,28 +3440,16 @@ async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Re
   return await postSignedLinqWebhookForScenario(requireScenario(), event);
 }
 
-async function postSignedLinqWebhookForScenario(
+function postSignedLinqWebhookForScenario(
   targetScenario: HostedLocalFullStackScenario,
   event: Record<string, unknown>,
 ): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(
-    `${targetScenario.harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: targetScenario.harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 function writeLatencyProof(mode: string, latencyMs: number): void {

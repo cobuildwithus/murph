@@ -1,3 +1,4 @@
+export { readMedicalSummary, readMedicalSummaryIdentity } from "./medical-summary-source.ts";
 export { createBrowserVaultReplica } from "./browser-replica/build.ts";
 export { stringifyJsonCooperatively } from "./browser-replica/json.ts";
 export {
@@ -9,5 +10,6 @@ export { listMetricPointsRuntime as listMetricPoints } from "./query-projection.
 export { readVault } from "./vault-reader.ts";
 export {
   hashCanonicalQuerySources,
+  listCanonicalSourceManifest,
   readBrowserVaultReplicaExperiments,
 } from "./vault-source.ts";

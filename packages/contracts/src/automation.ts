@@ -1,3 +1,4 @@
+import { ContractValidationError } from "./validation-error.ts";
 import * as z from "./zod-runtime.ts";
 
 import { CONTRACT_SCHEMA_VERSION, FRONTMATTER_DOC_TYPES } from "./constants.ts";
@@ -136,6 +137,14 @@ export const AUTOMATION_SUPPORT_SERIES_TAG_PREFIX = "system:support-series:";
  */
 export const AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG =
   "system:automation-support:reconciled-archive";
+/**
+ * Durable ownership marker added only when hosted cron pauses an active
+ * member-managed automation after Web proves its Linq route is unavailable and
+ * no live direct thread exists. Ordinary upserts and patches strip this marker
+ * so an explicit member pause revokes automatic reactivation.
+ */
+export const AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG =
+  "system:managed-automation:route-unavailable-pause";
 const automationSupportSeriesIdPattern = /^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,199})$/u;
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 export const automationDeviceActivityKindPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -158,7 +167,7 @@ export interface AutomationSupportSeriesTag {
 export function buildAutomationSupportSeriesTag(seriesId: string): string {
   const normalized = seriesId.trim();
   if (!automationSupportSeriesIdPattern.test(normalized)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Automation support series id must be 1-200 characters using letters, numbers, colon, period, underscore, or hyphen.",
     );
   }

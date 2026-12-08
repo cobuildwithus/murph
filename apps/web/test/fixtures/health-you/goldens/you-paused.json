@@ -1,0 +1,26 @@
+{
+  "version": "r26.3",
+  "asOf": "2025-03-29",
+  "state": "paused",
+  "profile": {
+    "memberId": "synthetic-member",
+    "firstName": "Example"
+  },
+  "paused": {
+    "text": "Murph works out ages 20 to 80"
+  },
+  "thisWeek": [],
+  "ideas": [],
+  "factors": [],
+  "notCounted": [
+    {
+      "key": "strength",
+      "label": "Strength",
+      "icon": "strength",
+      "action": "combine",
+      "primary": true
+    }
+  ],
+  "questions": [],
+  "lifestyle": null
+}

@@ -1,23 +1,20 @@
 import { RECIPE_STATUSES } from '@murphai/contracts'
-import { upsertRecipe } from '@murphai/core'
+import type { upsertRecipe } from '@murphai/core'
 import { Cli, z } from 'incur'
 
 import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
-  listItemSchema,
   pathSchema,
-  showResultSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
+import type { VaultServices } from '@murphai/vault-usecases'
 import {
   deleteRecipeRecord,
   editRecipeRecord,
 } from '@murphai/vault-usecases/records'
-import { suggestedCommandsCta } from './command-factory-primitives.js'
 import { createRegistryDocEntityGroup } from './entity-command-groups.js'
 import {
   appendTypedClear,
@@ -29,6 +26,10 @@ import {
   stringArrayOption,
   stringOption,
 } from './record-mutation-command-helpers.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const recipeIdSchema = z
   .string()
@@ -67,7 +68,7 @@ const recipeListResultSchema = z.object({
     status: z.string().nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listItemSchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -241,13 +242,13 @@ export function registerRecipeCommands(cli: Cli.Cli, services: VaultServices) {
       description: 'Show one recipe by canonical id or slug.',
       argName: 'id',
       argSchema: z.string().min(1).describe('Recipe id or slug to show.'),
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return services.query.showRecipe({
+        return projectRecordShowResult(await services.query.showRecipe({
           lookup: input.id,
           vault: input.vault,
           requestId: input.requestId,
-        })
+        }))
       },
     },
     list: {
@@ -255,12 +256,12 @@ export function registerRecipeCommands(cli: Cli.Cli, services: VaultServices) {
       output: recipeListResultSchema,
       statusOption: recipeStatusSchema.optional(),
       async run(input) {
-        return services.query.listRecipes({
+        return projectRecordListResult(await services.query.listRecipes({
           vault: input.vault,
           requestId: input.requestId,
           status: input.status,
           limit: input.limit ?? 10,
-        })
+        }))
       },
     },
     additionalCommands: [
@@ -484,6 +485,7 @@ export function registerRecipeCommands(cli: Cli.Cli, services: VaultServices) {
     }),
     output: recipeUpsertResultSchema,
     async run(context) {
+      const { upsertRecipe } = await import('@murphai/core')
       const result = await upsertRecipe(
         buildRecipeSaveInput({
           recipeId: context.options.id,
@@ -509,27 +511,7 @@ export function registerRecipeCommands(cli: Cli.Cli, services: VaultServices) {
       )
       const saved = toRecipeUpsertResult(context.options.vault, result)
 
-      return context.ok(saved, {
-        cta: suggestedCommandsCta([
-          {
-            command: 'recipe show',
-            args: {
-              id: saved.recipeId,
-            },
-            description: 'Show the saved recipe record.',
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: 'recipe list',
-            description: 'List recipes.',
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      })
+      return saved
     },
   })
 

@@ -12,6 +12,10 @@ import { buildHostedDeviceSyncWake } from "@/src/lib/device-sync/wake";
 import { runHostedDeviceSyncDueReconcileSweeper } from "@/src/lib/device-sync/due-reconcile-sweeper";
 import { runHostedDeviceSyncRecoverySweep } from "@/src/lib/device-sync/recovery-sweeper";
 import { runHostedDeviceSyncDeferredWakeSweeper } from "@/src/lib/device-sync/deferred-wake-sweeper";
+import {
+  postponeHostedDeviceSyncQuietReconcile,
+  releaseHostedDeviceSyncReturnedQuietDeferrals,
+} from "@/src/lib/device-sync/quiet-member";
 import { appendHostedDeviceSyncScheduledReconcileWake } from "@/src/lib/device-sync/wake-service";
 import * as cryptoEnv from "@/src/lib/hosted-crypto/env";
 import * as runtimeSignal from "@/src/lib/hosted-orchestration/signal-runtime";
@@ -109,6 +113,109 @@ describe.skipIf(!runPostgresProof)(
       await f.client.hostedConsentGrant.create({ data: { memberId: f.memberId, scope: "launch.health-data", status: "revoked",
         documentVersionsJson: {}, source: "web_onboarding", grantedAt: f.now, revokedAt: f.now } });
       expect(await select()).toEqual([]);
+    });
+
+    it("keeps parked device work due without occupying the scheduled or deferred sweep", async () => {
+      const parkedScheduled = await seedDueBudgetConnection();
+      const parkedDeferred = await seedDueBudgetConnection(true);
+      const activeScheduled = await seedDueBudgetConnection();
+      const activeDeferred = await seedDueBudgetConnection(true);
+      const { client, now, options: { store } } = activeScheduled;
+      const earlier = new Date(now.getTime() - 60_000);
+      await client.hostedMember.updateMany({
+        where: { id: { in: [parkedScheduled.memberId, parkedDeferred.memberId] } },
+        data: { runtimeDormantAt: earlier },
+      });
+      await client.deviceConnection.update({
+        where: { id: parkedScheduled.connectionId }, data: { nextReconcileAt: earlier },
+      });
+      await client.deviceSyncDirtyConnection.update({
+        where: { connectionId: parkedDeferred.connectionId }, data: { wakeDeferredUntil: earlier },
+      });
+      const selectScheduled = () => store.listDueReconcileConnectionsForSweep({
+        dueAt: now, limit: 1, recoveryBucketStartedAt: now,
+      });
+      const selectDeferred = () => store.listDueDeferredDirtyConnectionWakes({ dueAt: now, limit: 1 });
+
+      expect(await selectScheduled()).toMatchObject([{ connectionId: activeScheduled.connectionId }]);
+      expect(await selectDeferred()).toMatchObject([{ connectionId: activeDeferred.connectionId }]);
+      expect((await parkedScheduled.read()).nextReconcileAt).toEqual(earlier);
+      expect((await parkedDeferred.read()).dirtyState?.wakeDeferredUntil).toEqual(earlier);
+
+      await client.hostedMember.updateMany({
+        where: { id: { in: [parkedScheduled.memberId, parkedDeferred.memberId] } },
+        data: { runtimeDormantAt: null },
+      });
+      expect(await selectScheduled()).toMatchObject([{ connectionId: parkedScheduled.connectionId }]);
+      expect(await selectDeferred()).toMatchObject([{ connectionId: parkedDeferred.connectionId }]);
+    });
+
+    it("postpones a quiet member's reconcile under the admission lock and releases on return", async () => {
+      const f = await seedDueBudgetConnection();
+      await f.client.hostedMember.update({
+        where: { id: f.memberId }, data: { createdAt: new Date(f.now.getTime() - 90 * 86_400_000) },
+      });
+      // Connected at 11:00 UTC; the 11:00-12:00 window has just ended.
+      const connection = {
+        connectedAt: new Date(f.now.getTime() - 3_600_000).toISOString(), connectionId: f.connectionId,
+        nextReconcileAt: f.now.toISOString(), userId: f.memberId,
+      };
+      const postpone = () => postponeHostedDeviceSyncQuietReconcile({
+        connection, now: f.now, prisma: f.client, store: f.options.store,
+      });
+      expect(await postpone()).toBe(true);
+      expect((await f.read()).nextReconcileAt).toEqual(new Date("2026-09-05T11:00:00.000Z"));
+      // The sweep's observation is now stale, so a repeat changes nothing.
+      expect(await postpone()).toBe(false);
+      expect((await f.read()).nextReconcileAt).toEqual(new Date("2026-09-05T11:00:00.000Z"));
+
+      const routine = new Date(f.now.getTime() + 20 * 60_000);
+      await f.client.deviceSyncDirtyConnection.create({ data: {
+        connectionId: f.connectionId, userId: f.memberId, provider: "oura", dirtyRevision: 2n, processedRevision: 1n,
+        firstDirtyAt: f.now, latestDirtyAt: f.now, wakeDeferredUntil: new Date("2026-09-05T11:10:00.000Z"),
+      } });
+      const releaseReturned = () => releaseHostedDeviceSyncReturnedQuietDeferrals({ now: f.now, prisma: f.client });
+      // Still quiet: the batch keeps waiting for its window.
+      expect(await releaseReturned()).toBe(0);
+      expect((await f.read()).dirtyState?.wakeDeferredUntil).toEqual(new Date("2026-09-05T11:10:00.000Z"));
+      // Opening the app ends the wait on the next sweep.
+      await f.client.hostedMember.update({ where: { id: f.memberId }, data: { companionLastForegroundAt: f.now } });
+      expect(await releaseReturned()).toBe(1);
+      expect((await f.read()).dirtyState?.wakeDeferredUntil).toEqual(f.now);
+      // A routine two-hour batch keeps its own timing.
+      await f.client.deviceSyncDirtyConnection.update({
+        where: { connectionId: f.connectionId }, data: { wakeDeferredUntil: routine },
+      });
+      expect(await releaseReturned()).toBe(0);
+      expect((await f.read()).dirtyState?.wakeDeferredUntil).toEqual(routine);
+    });
+
+    it("leaves a deferred dirty batch to its sweeper instead of orphan recovery", async () => {
+      const f = await seedDueBudgetConnection();
+      await f.client.deviceSyncDirtyConnection.create({ data: {
+        connectionId: f.connectionId, userId: f.memberId, provider: "oura",
+        dirtyRevision: 2n, processedRevision: 1n, firstDirtyAt: f.now, latestDirtyAt: f.now,
+      } });
+      await f.client.hostedWorkspace.create({ data: { userId: f.memberId, redactedStatusJson: {
+        hostedMailboxSystemDeviceSyncContinuationSeqs: [],
+        hostedMailboxSystemFirstPendingSeq: null,
+        hostedMailboxSystemHandledThroughSeq: "3",
+      } } });
+      await f.client.hostedMailboxLaneCounter.create({ data: {
+        userId: f.memberId, lane: "system", nextSeq: 4n, consumedSeq: 3n,
+      } });
+      const select = () => f.options.store.listDueReconcileConnectionsForSweep({
+        dueAt: f.now, limit: 5, recoveryBucketStartedAt: f.now,
+      });
+      expect(await select()).toMatchObject([{ connectionId: f.connectionId, orphanedDirtyRecoveryKey: "3" }]);
+
+      await f.client.deviceSyncDirtyConnection.update({
+        where: { connectionId: f.connectionId },
+        data: { wakeDeferredUntil: new Date(f.now.getTime() + 3_600_000) },
+      });
+      const [deferred] = await select();
+      expect(deferred).toMatchObject({ connectionId: f.connectionId });
+      expect(deferred).not.toHaveProperty("orphanedDirtyRecoveryKey");
     });
 
     it("waits for pool checkout without returning an open transaction to the pool", async () => {
@@ -1410,7 +1517,7 @@ const LOCAL_CRYPTO_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -1418,13 +1525,11 @@ function configureLocalCryptoForTest(): () => void {
   const previous = new Map(
     LOCAL_CRYPTO_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -1439,8 +1544,8 @@ function configureLocalCryptoForTest(): () => void {
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/murph-test/locations/global/keyRings/test/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 23).toString("base64"),
   });
   return () => {

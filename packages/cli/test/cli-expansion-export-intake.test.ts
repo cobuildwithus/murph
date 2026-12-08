@@ -121,8 +121,8 @@ test('intake and export pack help use generic id selectors plus from/to list fil
   )
 })
 
-test.sequential(
-  'intake import forwards richer metadata and exposes the manifest follow-up command',
+test(
+  'intake import forwards richer metadata and exposes the manifest follow-up command', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-intake-'))
     const assessmentPath = path.join(vaultRoot, 'assessment.json')
@@ -269,8 +269,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'export pack create stores the pack under the vault even without --out',
+test(
+  'export pack create stores the pack under the vault even without --out', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-pack-vault-'))
 
@@ -306,8 +306,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'export pack create stores the pack under the vault and treats --out as an additional copy target',
+test(
+  'export pack create stores the pack under the vault and treats --out as an additional copy target', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-pack-'))
     const outRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-pack-out-'))
@@ -347,8 +347,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'export pack show/list/materialize/prune operate on stored pack manifests under exports/packs',
+test(
+  'export pack show/list/materialize/prune operate on stored pack manifests under exports/packs', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-'))
     const outRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-out-'))
@@ -510,8 +510,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'export pack helpers rebuild or reject when stored pack paths traverse symlinks',
+test(
+  'export pack helpers rebuild or reject when stored pack paths traverse symlinks', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-pack-symlink-'))
     const outRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-pack-symlink-out-'))

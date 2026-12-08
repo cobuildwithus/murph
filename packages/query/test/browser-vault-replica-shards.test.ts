@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { sampleLabs } from "./medical-summary-fixture.ts";
 
 import type { ExperimentOutcome } from "@murphai/contracts";
 import { test } from "vitest";
@@ -62,6 +63,17 @@ test("legacy Patterns payloads are ignored without losing Journal data", async (
   });
   assert.equal("personalPatterns" in parsedCore, false);
   assert.deepEqual(parsedCore.journal, replica.journal);
+});
+
+test("an unreadable summary leaves the other lab rows available in both replica formats", async () => {
+  const replica = createReplica();
+  replica.labResultRows = sampleLabs();
+  const { labs } = await splitBrowserVaultReplica(replica);
+  const medicalSummary = { sections: [{ heading: "Future section" }] };
+  for (const parsed of [parseBrowserVaultReplica({ ...replica, medicalSummary }), parseBrowserVaultLabsShard({ ...labs, medicalSummary })]) {
+    assert.equal("medicalSummary" in parsed, false);
+    assert.deepEqual(parsed.labResultRows, replica.labResultRows);
+  }
 });
 
 test("browser vault replicas split into independently parseable core, metrics index, buckets, and labs shards", async () => {
@@ -555,6 +567,25 @@ test("demographics survives split, parse and assemble without collapsing legacy 
     assert.deepEqual(assembleBrowserVaultCoreReplica(parsed.core).demographics, current.demographics);
     assert.deepEqual(parseBrowserVaultReplica(current).demographics, current.demographics);
   }
+  const withBirthYearSource = {
+    ...legacy,
+    generation: 18,
+    demographics: {
+      birthYear: 1986,
+      birthYearPrecision: "exact" as const,
+      birthYearSource: "dob" as const,
+      biologicalSex: "female" as const,
+      status: "resolved" as const,
+      revision: "b".repeat(64),
+    },
+  };
+  const parsedWithSource = await parseBrowserVaultReplicaShards(
+    JSON.parse(JSON.stringify(await splitBrowserVaultReplica(withBirthYearSource))),
+  );
+  assert.deepEqual(
+    assembleBrowserVaultCoreReplica(parsedWithSource.core).demographics,
+    withBirthYearSource.demographics,
+  );
 });
 
 
@@ -571,4 +602,21 @@ test("displayName survives the core and monolith parsers while legacy absence st
   assert.equal(parseBrowserVaultReplica(current).displayName, "Avery");
   assert.equal("displayName" in parsed.labs, false);
   assert.equal("displayName" in parsed.metrics, false);
+});
+
+test("memberActionsThrough survives split, parse and assemble and core searchRows stays lazy until accessed", async () => {
+  const legacy = createReplica();
+  assert.equal("memberActionsThrough" in parseBrowserVaultReplica(legacy), false);
+  const current = { ...legacy, memberActionsThrough: "42" };
+  const shards = await splitBrowserVaultReplica(current);
+  const parsed = await parseBrowserVaultReplicaShards(JSON.parse(JSON.stringify(shards)));
+  const coreAssembled = assembleBrowserVaultCoreReplica(parsed.core);
+  assert.equal(coreAssembled.memberActionsThrough, "42");
+  assert.equal(assembleBrowserVaultReplicaShards(parsed).memberActionsThrough, "42");
+  assert.equal(parseBrowserVaultReplica(current).memberActionsThrough, "42");
+  // searchRows is exposed as a lazy enumerable getter so core reads avoid wasted allocations.
+  const descriptor = Object.getOwnPropertyDescriptor(coreAssembled, "searchRows");
+  assert.equal(typeof descriptor?.get, "function");
+  assert.equal(descriptor?.enumerable, true);
+  assert.deepEqual(coreAssembled.searchRows, current.searchRows);
 });

@@ -47,12 +47,12 @@ vi.mock('@murphai/operator-config/operator-config', async (original) => ({
   resolveAssistantOperatorDefaults: vi.fn(async () => ({ backend: null, identityId: null, selfDeliveryTargets: null })),
 }))
 const cleanup: string[] = []
-const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6.1-sol', reasoningEffort: 'medium',
+const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6.2-sol', reasoningEffort: 'medium',
   modelProvider: 'openai', approvalPolicy: 'never', sandbox: 'read-only' })
 if (!target) throw new Error('Expected test target')
 const candidate: HostedRuntimeProductFeedbackRecord = {
   kind: 'feature_request', summary: 'Usage optimization audit: Repeated broad reads dominate usage. Prefer bounded results.',
-  relatedChangelogItemIds: [], idempotencyKey: 'synthetic-usage-review-occurrence',
+  idempotencyKey: 'synthetic-usage-review-occurrence',
 }
 let decision: 'skip' | 'send_message'
 let failAt: 'provider' | 'commit' | 'delivery' | 'finalize' | 'cancel' | null
@@ -75,7 +75,7 @@ beforeEach(() => {
       provider: input.route.provider, providerOptions: input.route.providerOptions,
       productFeedbackCandidate: candidate, rawEvents: [], response,
       responseDeliveryContextOrdinal: 0, responseMedia: [], route: input.route,
-      session: input.resolvedSession, stderr: '', stdout: '', transcriptResponse: response,
+      session: input.resolvedSession, stderr: '',  transcriptResponse: response,
       usage: null, workingDirectory: input.plan.requestedWorkingDirectory,
     } }
   })
@@ -149,7 +149,7 @@ describe('cron notification product feedback commit boundary', () => {
         const request = readMurphDynamicToolRequest({ id: 1, method: 'item/tool/call', params: {
           namespace: 'murph', tool: 'submit_product_feedback',
           threadId: 'synthetic-thread', turnId: 'synthetic-turn', callId: 'synthetic-call',
-          arguments: { kind: candidate.kind, relatedChangelogItemIds: [], summary: candidate.summary },
+          arguments: { kind: candidate.kind, summary: candidate.summary },
         } })
         if (!request) throw new Error('Expected the parsed audit request')
         expect(request.kind).toBe('submit-product-feedback')

@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type {
   HostedAssistantWorkspaceRuntimeJobInput,
   HostedAssistantWorkspaceRuntimeJobResult,
@@ -6,8 +7,10 @@ import {
   parseHostedAssistantWorkspaceRuntimeJobInput,
 } from "@murphai/assistant-runtime/hosted-runtime-worker-contracts";
 import {
+  parseHostedCustomConnectionManifestEntries,
   parseHostedWorkspaceInvocationResult,
 } from "@murphai/hosted-execution/parsers";
+import type { HostedWorkspaceReadResponse } from "@murphai/hosted-execution/runtime-control";
 
 import {
   parseHostedWorkspaceSnapshotPreparedRestore,
@@ -23,6 +26,7 @@ export interface HostedExecutionWorkspaceInvocationDiagnostics {
 
 export interface HostedExecutionWorkspaceInvocationJobInput
   extends HostedAssistantWorkspaceRuntimeJobInput {
+  customConnections?: NonNullable<HostedWorkspaceReadResponse["customConnections"]>;
   diagnostics?: HostedExecutionWorkspaceInvocationDiagnostics;
   kind: typeof HOSTED_EXECUTION_WORKSPACE_INVOCATION_JOB_KIND;
   preparedSnapshotRestore?: HostedWorkspaceSnapshotPreparedRestore;
@@ -44,6 +48,12 @@ export function parseHostedExecutionRunnerJobInput(
 ): HostedExecutionRunnerJobInput {
   const record = requireRecord(value, "Hosted execution runner job input");
   const kind = requireHostedExecutionWorkspaceJobKind(record.kind);
+  const customConnections = record.customConnections === undefined
+    ? undefined
+    : parseHostedCustomConnectionManifestEntries(
+        record.customConnections,
+        "Hosted execution runner job input.customConnections",
+      );
   const diagnostics = parseHostedExecutionWorkspaceInvocationDiagnostics(record.diagnostics);
   const preparedSnapshotRestore = record.preparedSnapshotRestore === undefined
     ? undefined
@@ -54,16 +64,11 @@ export function parseHostedExecutionRunnerJobInput(
 
   return {
     ...parsers.parseWorkspaceJobInput(record),
+    ...(customConnections === undefined ? {} : { customConnections }),
     ...(diagnostics ? { diagnostics } : {}),
     kind,
     ...(preparedSnapshotRestore ? { preparedSnapshotRestore } : {}),
   };
-}
-
-export function isHostedExecutionWorkspaceInvocationJob(
-  job: HostedExecutionRunnerJobInput,
-): job is HostedExecutionWorkspaceInvocationJobInput {
-  return job.kind === HOSTED_EXECUTION_WORKSPACE_INVOCATION_JOB_KIND;
 }
 
 export function readHostedExecutionRunnerJobUserId(
@@ -86,7 +91,7 @@ function requireHostedExecutionWorkspaceJobKind(
     return HOSTED_EXECUTION_WORKSPACE_INVOCATION_JOB_KIND;
   }
 
-  throw new TypeError("Hosted execution runner job input.kind must be workspace-invocation.");
+  throw new ContractValidationError("Hosted execution runner job input.kind must be workspace-invocation.");
 }
 
 function parseHostedExecutionWorkspaceInvocationDiagnostics(
@@ -116,7 +121,7 @@ function parseHostedExecutionWorkspaceInvocationDiagnostics(
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+    throw new ContractValidationError(`${label} must be an object.`);
   }
 
   return value as Record<string, unknown>;
@@ -128,7 +133,7 @@ function requireOptionalDerivedDiagnosticsKey(value: unknown, label: string): st
   }
 
   if (typeof value !== "string") {
-    throw new TypeError(`${label} must be a string.`);
+    throw new ContractValidationError(`${label} must be a string.`);
   }
 
   const normalized = value.trim();
@@ -137,7 +142,7 @@ function requireOptionalDerivedDiagnosticsKey(value: unknown, label: string): st
   }
 
   if (!HOSTED_WORKSPACE_SNAPSHOT_PATH_HASH_SECRET_PATTERN.test(normalized)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must be a 64-character lowercase hexadecimal derived diagnostics key.`,
     );
   }

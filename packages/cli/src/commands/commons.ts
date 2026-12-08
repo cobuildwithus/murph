@@ -13,6 +13,9 @@ import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
 type CommonsGoalIndexEntry = ReturnType<
   typeof getGeneratedHealthCommonsWebGoalIndex
 >["goals"][number];
+type CommonsKnowledgeItem = ReturnType<
+  typeof searchGeneratedHealthCommonsKnowledge
+>["items"][number];
 
 const goalRevisionSchema = z.object({
   pageRevisionId: z.string().min(1),
@@ -51,15 +54,15 @@ const commonsGoalSummarySchema = z.object({
   }),
 });
 
+// List rows carry only what matching needs; `commons goal show` owns the guide.
 export const commonsGoalListResultSchema = z.object({
-  catalogHash: z.string().min(1),
-  filters: z.object({
-    query: z.string().min(1).nullable(),
-    categories: z.array(z.enum(HEALTH_COMMONS_GOAL_CATEGORIES)),
-    limit: z.number().int().positive().max(500),
-  }),
   total: z.number().int().nonnegative(),
-  goals: z.array(commonsGoalSummarySchema),
+  goals: z.array(z.object({
+    key: z.string().min(1),
+    title: z.string().min(1),
+    goalPhrase: z.string().min(1),
+    aliases: z.array(z.string().min(1)),
+  })),
 });
 
 export const commonsGoalShowResultSchema = z.object({
@@ -68,40 +71,42 @@ export const commonsGoalShowResultSchema = z.object({
   goal: commonsGoalSummarySchema,
 });
 
-const commonsKnowledgeItemSchema = z.object({
-  caveat: z.string().min(1).nullable(),
-  entityKey: z.string().min(1),
-  entityTitle: z.string().min(1),
-  kind: z.enum(["claim", "safety", "source_finding"]),
-  strength: z.string().min(1).nullable(),
-  text: z.string().min(1),
-  sources: z.array(z.object({
-    authors: z.string().min(1).nullable(),
-    designKind: z.string().min(1).nullable(),
-    doi: z.string().min(1).nullable(),
-    participantCount: z.number().int().nonnegative().nullable(),
-    pmid: z.string().min(1).nullable(),
-    sourceKey: z.string().min(1),
-    title: z.string().min(1),
-    url: z.string().url().nullable(),
-    year: z.number().int().nullable(),
-  })).min(1).max(4),
+const COMMONS_KNOWLEDGE_MAX_SOURCES_PER_ITEM = 3;
+
+const commonsKnowledgeSourceSchema = z.object({
+  id: z.number().int().positive(),
+  title: z.string().min(1),
+  year: z.number().int().optional(),
+  designKind: z.string().min(1).optional(),
+  url: z.string().url().optional(),
 });
 
+// Entity fields appear only when an item belongs to a topic member other than
+// the resolved topic itself. Repeated sources are deduplicated at the top level.
+const commonsKnowledgeItemSchema = z.object({
+  kind: z.enum(["claim", "safety", "source_finding"]),
+  text: z.string().min(1),
+  caveat: z.string().min(1).optional(),
+  strength: z.string().min(1).optional(),
+  entityKey: z.string().min(1).optional(),
+  entityTitle: z.string().min(1).optional(),
+  sourceIds: z.array(z.number().int().positive()).min(1).max(COMMONS_KNOWLEDGE_MAX_SOURCES_PER_ITEM),
+});
+
+// `warning` is present only when the generated index is unavailable.
 export const commonsKnowledgeSearchResultSchema = z.object({
-  available: z.boolean(),
-  candidates: z.array(z.object({
-    key: z.string().min(1),
-    title: z.string().min(1),
-  })).max(3),
-  items: z.array(commonsKnowledgeItemSchema).max(HEALTH_COMMONS_KNOWLEDGE_MAX_LIMIT),
-  query: z.string().min(1).max(500),
-  safety: commonsKnowledgeItemSchema.nullable(),
   topic: z.object({
     key: z.string().min(1),
     title: z.string().min(1),
   }).nullable(),
-  warning: z.string().min(1).nullable(),
+  candidates: z.array(z.object({
+    key: z.string().min(1),
+    title: z.string().min(1),
+  })).min(1).max(3).optional(),
+  items: z.array(commonsKnowledgeItemSchema).max(HEALTH_COMMONS_KNOWLEDGE_MAX_LIMIT),
+  safety: commonsKnowledgeItemSchema.nullable(),
+  sources: z.array(commonsKnowledgeSourceSchema).min(1).optional(),
+  warning: z.string().min(1).optional(),
 });
 
 export function registerCommonsCommands(cli: Cli.Cli) {
@@ -179,14 +184,13 @@ export function registerCommonsCommands(cli: Cli.Cli) {
         });
 
       return {
-        catalogHash: index.catalogHash,
-        filters: {
-          query,
-          categories,
-          limit: options.limit,
-        },
         total: goals.length,
-        goals: goals.slice(0, options.limit).map(toGoalSummary),
+        goals: goals.slice(0, options.limit).map((entry) => ({
+          key: entry.key,
+          title: entry.title,
+          goalPhrase: entry.goalPhrase,
+          aliases: entry.aliases,
+        })),
       };
     },
   });
@@ -263,19 +267,27 @@ export function registerCommonsCommands(cli: Cli.Cli) {
         });
       } catch {
         return commonsKnowledgeSearchResultSchema.parse({
-          available: false,
-          candidates: [],
-          items: [],
-          query: args.query,
-          safety: null,
           topic: null,
+          items: [],
+          safety: null,
           warning: "Health Commons knowledge index is unavailable; continue without corpus context.",
         });
       }
+      const topicKey = result.topic?.key ?? null;
+      const sourceRegistry = createCommonsKnowledgeSourceRegistry();
+      const items = result.items.map((item) =>
+        toCompactKnowledgeItem(item, topicKey, sourceRegistry)
+      );
+      const safety = result.safety
+        ? toCompactKnowledgeItem(result.safety, topicKey, sourceRegistry)
+        : null;
+      const sources = sourceRegistry.list();
       return commonsKnowledgeSearchResultSchema.parse({
-        available: true,
-        ...result,
-        warning: null,
+        topic: result.topic,
+        ...(result.candidates.length > 0 ? { candidates: result.candidates } : {}),
+        items,
+        safety,
+        ...(sources.length > 0 ? { sources } : {}),
       });
     },
   });
@@ -311,6 +323,73 @@ function toGoalSummary(
     summary: entry.summary,
     title: entry.title,
     workflow: entry.workflow,
+  };
+}
+
+type CompactCommonsKnowledgeSource = z.infer<typeof commonsKnowledgeSourceSchema>;
+
+function createCommonsKnowledgeSourceRegistry() {
+  const byKey = new Map<string, number>();
+  const sources: CompactCommonsKnowledgeSource[] = [];
+
+  return {
+    register(source: CommonsKnowledgeItem["sources"][number]): number {
+      const url = source.url
+        ?? (source.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${source.pmid}/` : null)
+        ?? (source.doi ? `https://doi.org/${source.doi}` : null);
+      const dedupeKey = [
+        source.title.trim().toLowerCase(),
+        source.year ?? "",
+        source.designKind ?? "",
+        url ?? "",
+      ].join("|");
+      const existing = byKey.get(dedupeKey);
+      if (existing !== undefined) {
+        return existing;
+      }
+
+      const id = sources.length + 1;
+      byKey.set(dedupeKey, id);
+      sources.push({
+        id,
+        title: source.title,
+        ...(source.year !== null ? { year: source.year } : {}),
+        ...(source.designKind !== null ? { designKind: source.designKind } : {}),
+        ...(url !== null ? { url } : {}),
+      });
+      return id;
+    },
+    list(): CompactCommonsKnowledgeSource[] {
+      return sources;
+    },
+  };
+}
+
+function toCompactKnowledgeItem(
+  item: CommonsKnowledgeItem,
+  topicKey: string | null,
+  sourceRegistry: ReturnType<typeof createCommonsKnowledgeSourceRegistry>,
+) {
+  const sourceIds: number[] = [];
+  for (const source of item.sources) {
+    const id = sourceRegistry.register(source);
+    if (!sourceIds.includes(id)) {
+      sourceIds.push(id);
+      if (sourceIds.length >= COMMONS_KNOWLEDGE_MAX_SOURCES_PER_ITEM) {
+        break;
+      }
+    }
+  }
+
+  return {
+    kind: item.kind,
+    text: item.text,
+    ...(item.caveat !== null ? { caveat: item.caveat } : {}),
+    ...(item.strength !== null ? { strength: item.strength } : {}),
+    ...(item.entityKey === topicKey
+      ? {}
+      : { entityKey: item.entityKey, entityTitle: item.entityTitle }),
+    sourceIds,
   };
 }
 

@@ -8,6 +8,7 @@ import {
   createHostedPhoneLookupKey,
 } from "@/src/lib/hosted-onboarding/contact-privacy";
 import {
+  HOSTED_LINQ_CHAT_HEALTH_PAGE_MAX_BYTES,
   HOSTED_LINQ_CHAT_HEALTH_SYNC_LIMIT,
   listHostedLinqChatHealthInventory,
   parseHostedLinqChatHealthInventoryRecord,
@@ -241,6 +242,25 @@ describe("listHostedLinqChatHealthInventory", () => {
     );
   });
 
+  it("reads chat pages under a cap that fits large group rosters", async () => {
+    inventoryMocks.listChats.mockResolvedValueOnce({
+      chats: [buildChatInventoryRecord("chat-1")],
+      next_cursor: null,
+    });
+
+    await listHostedLinqChatHealthInventory({ maxChats: 1 });
+
+    expect(inventoryMocks.runLinqApiRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        maxResponseBytes: HOSTED_LINQ_CHAT_HEALTH_PAGE_MAX_BYTES,
+      }),
+    );
+    // A full page of 100-person chats at about 210 bytes per handle.
+    expect(HOSTED_LINQ_CHAT_HEALTH_PAGE_MAX_BYTES).toBeGreaterThan(
+      100 * 100 * 210,
+    );
+  });
+
   it("fails visibly instead of returning a partial fleet snapshot", async () => {
     inventoryMocks.listChats.mockResolvedValueOnce({
       chats: [
@@ -428,7 +448,7 @@ describe("Linq provider health inventory synchronization", () => {
       });
     const queryRaw = vi.fn(async () => {
       callOrder.push("database");
-      return [{ syncedCount: 101n }];
+      return [{ syncedCount: 1n }];
     });
     const projection = createChatHealthProjectionPrisma(queryRaw, {
       onLock: () => callOrder.push("database-lock"),
@@ -436,9 +456,12 @@ describe("Linq provider health inventory synchronization", () => {
 
     await expect(syncHostedLinqChatHealthInventory({
       prisma: projection.prisma,
-    })).resolves.toEqual({ skippedCount: 0, syncedCount: 101 });
+    })).resolves.toEqual({
+      skippedCount: 0,
+      syncedCount: Math.ceil(101 / HOSTED_LINQ_CHAT_HEALTH_PROJECTION_CHUNK_SIZE),
+    });
 
-    expect(callOrder).toEqual([
+    expect(callOrder.slice(0, 4)).toEqual([
       "provider-page-1",
       "provider-page-2",
       "database-lock",
@@ -548,7 +571,9 @@ describe("Linq provider health inventory synchronization", () => {
         values: unknown[];
       };
       const query = queryRaw.mock.calls[0]?.[0] as { values: unknown[] };
-      expect(lockQuery.values).toHaveLength(1_001);
+      expect(lockQuery.values).toHaveLength(
+        HOSTED_LINQ_CHAT_HEALTH_PROJECTION_CHUNK_SIZE * 4 + 1,
+      );
       expect(query.values.length).toBeLessThan(65_535);
     } finally {
       restore();

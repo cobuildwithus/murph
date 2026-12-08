@@ -1,8 +1,10 @@
+import { isRequestInputError, RequestBodyTooLargeError, RequestInputError } from "@murphai/hosted-execution/request-input";
 import { Buffer } from "node:buffer";
 
 import { NextResponse } from "next/server";
 
 import { isRecord } from "./primitives";
+import { readCompanionClientInfo, type CompanionClientInfo } from "./companion/client-info";
 
 export function jsonOk(payload: unknown, status = 200): NextResponse {
   return NextResponse.json(payload, { status });
@@ -104,24 +106,46 @@ export interface JsonRouteHelpers {
   jsonOk(payload: unknown, status?: number, headers?: HeadersInit): NextResponse;
   withJsonError<TArgs extends unknown[]>(
     handler: (...args: TArgs) => Promise<Response>,
+    logOptions?: Pick<JsonRouteHelpersOptions, "sanitizeLogString">,
   ): (...args: TArgs) => Promise<Response>;
 }
 
 interface JsonRouteLogContext {
   requestMethod?: string;
+  clientPlatform?: CompanionClientInfo["platform"];
+  clientVersion?: string;
+  clientBuild?: string;
+  clientOsVersion?: string | null;
+  clientDeviceModel?: string | null;
 }
 
-export class InvalidRouteParamEncodingError extends TypeError {
+export class InvalidRouteParamEncodingError extends RequestInputError {
   constructor(key: string) {
     super(`Route parameter ${key} contained an invalid encoding.`);
     this.name = "InvalidRouteParamEncodingError";
   }
 }
 
-export class InvalidJsonObjectBodyError extends TypeError {
+export class InvalidJsonObjectBodyError extends RequestInputError {
   constructor() {
     super("Request body must be a JSON object.");
     this.name = "InvalidJsonObjectBodyError";
+  }
+}
+
+export class InvalidJsonBodyError extends RequestInputError {
+  override name = "InvalidJsonBodyError";
+}
+
+export function parseRequestJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      // Native parse errors can quote the request body in their message.
+      throw new InvalidJsonBodyError("Request body is not valid JSON.");
+    }
+    throw error;
   }
 }
 
@@ -133,7 +157,7 @@ export async function readJsonObject(
   request: Request,
   options: JsonBodyReadOptions = {},
 ): Promise<Record<string, unknown>> {
-  return requireJsonObject(JSON.parse(await readRequestBodyText(request, options)));
+  return requireJsonObject(parseRequestJson(await readRequestBodyText(request, options)));
 }
 
 export async function readOptionalJsonObject(
@@ -146,7 +170,7 @@ export async function readOptionalJsonObject(
     return {};
   }
 
-  return requireJsonObject(JSON.parse(text));
+  return requireJsonObject(parseRequestJson(text));
 }
 
 async function readRequestBodyText(
@@ -170,7 +194,7 @@ export async function readRawBodyBuffer(
     const parsedContentLength = Number.parseInt(declaredContentLength, 10);
 
     if (Number.isFinite(parsedContentLength) && parsedContentLength > limitBytes) {
-      throw new RangeError(`Request body exceeded ${limitBytes} bytes.`);
+      throw new RequestBodyTooLargeError(limitBytes);
     }
   }
 
@@ -198,7 +222,7 @@ export async function readRawBodyBuffer(
 
       if (totalBytes > limitBytes) {
         await reader.cancel();
-        throw new RangeError(`Request body exceeded ${limitBytes} bytes.`);
+        throw new RequestBodyTooLargeError(limitBytes);
       }
 
       chunks.push(Buffer.from(value));
@@ -224,10 +248,12 @@ export async function resolveDecodedRouteParam<
   key: TKey,
 ): Promise<string> {
   const resolvedParams = await resolveRouteParams(params);
+  const value = resolvedParams[key];
 
   try {
-    return decodeURIComponent(resolvedParams[key]);
-  } catch {
+    return decodeURIComponent(value);
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error;
     throw new InvalidRouteParamEncodingError(key);
   }
 }
@@ -277,22 +303,17 @@ export function createJsonErrorResponse(
     );
   }
 
-  if (error instanceof SyntaxError) {
-    logJsonError("warn", error, options, {
-      errorResponseCode: "INVALID_JSON",
-    });
+  if (isRequestInputError(error)) {
+    const invalidJson = error instanceof InvalidJsonBodyError;
+    const code = invalidJson ? "INVALID_JSON" : "INVALID_REQUEST";
+    logJsonError("warn", error, options, { errorResponseCode: code });
     return NextResponse.json(
-      {
-        error: {
-          code: "INVALID_JSON",
-          message: "Invalid JSON.",
-        },
-      },
+      { error: { code, message: invalidJson ? "Invalid JSON." : "Invalid request." } },
       buildJsonResponseInit(options, 400),
     );
   }
 
-  if (isRequestBodyTooLargeError(error)) {
+  if (error instanceof RequestBodyTooLargeError) {
     logJsonError("warn", error, options, {
       errorResponseCode: "REQUEST_BODY_TOO_LARGE",
     });
@@ -304,21 +325,6 @@ export function createJsonErrorResponse(
         },
       },
       buildJsonResponseInit(options, 413),
-    );
-  }
-
-  if (error instanceof TypeError || error instanceof RangeError || error instanceof URIError) {
-    logJsonError("warn", error, options, {
-      errorResponseCode: "INVALID_REQUEST",
-    });
-    return NextResponse.json(
-      {
-        error: {
-          code: "INVALID_REQUEST",
-          message: "Invalid request.",
-        },
-      },
-      buildJsonResponseInit(options, 400),
     );
   }
 
@@ -336,10 +342,6 @@ export function createJsonErrorResponse(
   );
 }
 
-function isRequestBodyTooLargeError(error: unknown): error is RangeError {
-  return error instanceof RangeError && error.message.startsWith("Request body exceeded ");
-}
-
 export function createJsonRouteHelpers(
   options: JsonRouteHelpersOptions,
 ): JsonRouteHelpers {
@@ -347,6 +349,7 @@ export function createJsonRouteHelpers(
     error: unknown,
     headers?: HeadersInit,
     routeContext?: JsonRouteLogContext | null,
+    sanitizeLogString = options.sanitizeLogString,
   ): NextResponse =>
     createJsonErrorResponse(error, {
       defaultHeaders: options.defaultHeaders,
@@ -355,7 +358,7 @@ export function createJsonRouteHelpers(
       logMessage: options.logMessage,
       logDetails: options.logDetails,
       routeContext,
-      sanitizeLogString: options.sanitizeLogString,
+      sanitizeLogString,
       warnLogDetails: options.warnLogDetails,
       matchers: options.matchers,
     });
@@ -373,12 +376,13 @@ export function createJsonRouteHelpers(
     jsonOk,
     withJsonError<TArgs extends unknown[]>(
       handler: (...args: TArgs) => Promise<Response>,
+      logOptions?: Pick<JsonRouteHelpersOptions, "sanitizeLogString">,
     ): (...args: TArgs) => Promise<Response> {
       return async (...args) => {
         try {
           return await handler(...args);
         } catch (error) {
-          return jsonErrorWithContext(error, undefined, describeJsonRouteLogContext(args));
+          return jsonErrorWithContext(error, undefined, describeJsonRouteLogContext(args), logOptions?.sanitizeLogString);
         }
       };
     },
@@ -406,7 +410,7 @@ export function mergeJsonHeaders(
   return merged;
 }
 
-function requireJsonObject(body: unknown): Record<string, unknown> {
+export function requireJsonObject(body: unknown): Record<string, unknown> {
   if (!isRecord(body)) {
     throw new InvalidJsonObjectBodyError();
   }
@@ -549,12 +553,20 @@ function describeJsonRouteLogContext(args: readonly unknown[]): JsonRouteLogCont
     return null;
   }
 
+  const clientInfo = readCompanionClientInfo(request.headers);
   return {
     requestMethod: request.method,
+    ...(clientInfo ? {
+      clientPlatform: clientInfo.platform,
+      clientVersion: clientInfo.version,
+      clientBuild: clientInfo.build,
+      clientOsVersion: clientInfo.osVersion,
+      clientDeviceModel: clientInfo.deviceModel,
+    } : {}),
   };
 }
 
-function describeLoggedErrorType(error: unknown): string {
+export function describeLoggedErrorType(error: unknown): string {
   if (error instanceof Error) {
     const constructorName = error.constructor?.name;
 
@@ -566,6 +578,17 @@ function describeLoggedErrorType(error: unknown): string {
   }
 
   return error === null ? "null" : typeof error;
+}
+
+const diagnosticClasses = new Set([
+  "Error", "TypeError", "RangeError", "SyntaxError", "DOMException",
+  "PrismaClientKnownRequestError", "PrismaClientInitializationError", "PrismaClientUnknownRequestError",
+]);
+
+/** A dependency's error message and even its class name can contain private data. */
+export function describeKnownLoggedErrorType(error: unknown): string {
+  const type = describeLoggedErrorType(error);
+  return diagnosticClasses.has(type) ? type : "UnknownError";
 }
 
 export function sanitizeJsonLogString(

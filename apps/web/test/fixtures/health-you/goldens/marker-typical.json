@@ -1,0 +1,25 @@
+{
+  "key": "hs-crp",
+  "label": "Inflammation",
+  "value": 0.6,
+  "valueText": "0.6",
+  "unit": "mg/L",
+  "flag": "normal",
+  "labRange": {
+    "low": null,
+    "high": 2,
+    "unit": "mg/L",
+    "source": "murph"
+  },
+  "years": null,
+  "target": null,
+  "history": [
+    {
+      "date": "2025-01-22",
+      "value": 0.6
+    }
+  ],
+  "whatItIs": "hs-CRP is a protein your liver makes when there's inflammation in your body. A cold, an injury or a hard workout can raise it for a few days.",
+  "whatLowersIt": "Regular exercise, losing extra weight, stopping smoking, and some medicines like statins.",
+  "whatRaisesIt": "Recent illness or injury, hard exercise, smoking, extra body weight, and long-lasting inflammation."
+}

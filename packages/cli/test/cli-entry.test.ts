@@ -35,7 +35,7 @@ const mockedCliEntryModules = [
   "../src/vault-cli-shell.js",
   "../src/vault-cli-vault-context.js",
   "@murphai/assistant-engine/codex-lifecycle",
-  "@murphai/operator-config/operator-config",
+  "@murphai/operator-config/operator-config/storage",
 ] as const;
 
 function mockCliActionModules(input: {
@@ -97,7 +97,7 @@ function mockCliActionModules(input: {
     stopWarmCodexAppServer: vi.fn(async () => undefined),
     ...input.codexLifecycleModule,
   }));
-  vi.doMock("@murphai/operator-config/operator-config", () => ({
+  vi.doMock("@murphai/operator-config/operator-config/storage", () => ({
     ...input.operatorConfigModule,
   }));
 }
@@ -110,6 +110,17 @@ afterEach(() => {
   process.emitWarning = originalEmitWarning;
   delete (process as ProcessWithSqliteWarningFilterFlag)[SQLITE_WARNING_FILTER_FLAG];
   delete (process as ProcessWithSqliteWarningFilterFlag)[SQLITE_WARNING_FILTER_INCLUDES_FLAG];
+});
+
+test("hosted CLI skips repository dotenv discovery", () => {
+  vi.stubEnv("MURPH_HOSTED_RUNTIME_PROCESS", "1");
+  const load = vi.spyOn(process, "loadEnvFile");
+  try {
+    loadCliEnvFiles("/repo/worktree");
+    assert.equal(load.mock.calls.length, 0);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("loadCliEnvFiles attempts .env.local before .env and skips missing files", () => {
@@ -386,7 +397,7 @@ test("runMurphCliAction prints --version through the requested stdout without im
   vi.doMock("../src/vault-cli.js", () => {
     throw new Error("vault CLI graph should not be imported for --version");
   });
-  vi.doMock("@murphai/operator-config/operator-config", () => {
+  vi.doMock("@murphai/operator-config/operator-config/storage", () => {
     throw new Error("operator config should not be imported for --version");
   });
 
@@ -802,4 +813,26 @@ test("runMurphCliEntrypoint surfaces warm Codex shutdown failure after success",
     () => runMurphCliEntrypoint(["assistant", "status"]),
     (error) => error === cleanupError,
   );
+});
+
+test("runMurphCliEntrypoint skips codex-lifecycle teardown on non-assistant scoped routes", async () => {
+  const serve = vi.fn(async () => undefined);
+  const loadEnvFile = vi.spyOn(process, "loadEnvFile").mockImplementation(() => {});
+
+  mockCliActionModules({
+    cli: { serve },
+    operatorConfigModule: {
+      expandConfiguredVaultPath: vi.fn(),
+      resolveDefaultVault: vi.fn(async () => "/vaults/default"),
+      resolveOperatorHomeDirectory: vi.fn(() => "/operator-home"),
+    },
+  });
+  vi.doMock("@murphai/assistant-engine/codex-lifecycle", () => {
+    throw new Error("codex-lifecycle should not be imported for non-assistant scoped routes");
+  });
+
+  await runMurphCliEntrypoint(["goal", "list"]);
+
+  assert.equal(loadEnvFile.mock.calls.length, 2);
+  assert.equal(serve.mock.calls.length, 1);
 });

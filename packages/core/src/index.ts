@@ -1,3 +1,9 @@
+export { clinicalUnitPublication, heldAppleClinicalParents, readClinicalPresentationAliases } from "./clinical-presentation.ts";
+export type { ClinicalRetrievalBinding } from "./clinical-proof-types.ts";
+export { readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "./clinical-evidence.ts";
+export { readClinicalReviewChanges, hasClinicalRunChanges, clinicalChangeRunRef, listClinicalChangeReceipts, readClinicalChangeReceipt,
+  listClinicalReceiptRawReferences,
+  type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity } from "./clinical-change-receipts.ts";
 export {
   BASELINE_EVENT_KINDS,
   BASELINE_SAMPLE_STREAMS,
@@ -142,9 +148,11 @@ export {
   deleteFood,
   deleteProvider,
   deleteRecipe,
+  deleteRegimen,
   ensureJournalDay,
   importAssessmentResponse,
   importDeviceBatch,
+  withDeviceBatchImportPass,
   importDocument,
   importEventBatch,
   importSamples,
@@ -462,4 +470,7 @@ export * from "./integration-ingest-migration.ts";
 export { archiveClosedAuditShards, listAuditShardPaths, listAuditShardSources, readAuditShardRows } from "./audit-storage.ts";
 
 export { runMealPhotoMaintenance, type MealPhotoMaintenanceInput, type MealPhotoMaintenanceResult } from "./domains/events/meal-photo-maintenance.ts";
+export { findMealHoldingUpload, linkUploadToMealWithSamePhoto, type LinkUploadToMealWithSamePhotoInput } from "./domains/events/meal-photo-already-logged.ts";
 export { materializeIntegrationIngestHistory, withIntegrationIngestMaterializer } from "./integration-ingest-cold-storage.ts";
+
+export { saveMemberCheckIn } from "./assessment/member-check-in.ts";

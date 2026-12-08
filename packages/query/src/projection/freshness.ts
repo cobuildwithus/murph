@@ -1,193 +1,125 @@
-import { rm } from "node:fs/promises";
-
-import { hasLocalStatePath } from "@murphai/runtime-state/node";
-
-import type {
-  QueryProjectionStatus,
-} from "../query-projection-types.ts";
-import type { QuerySourceManifestEntry } from "../vault-source.ts";
+import type { QueryProjectionStatus } from "../query-projection-types.ts";
+import { manifestForSection, type QuerySourceManifestEntry } from "../vault-source.ts";
 import {
+  QUERY_PROJECTION_CERTIFICATE_KEY,
+  QUERY_PROJECTION_SCHEMA_ID,
+  TENTATIVE_CERTIFICATE_PREFIX,
+  QUERY_PROJECTION_SECTION_NAMES,
   countRows,
-  emptyQueryProjectionStatus as emptySchemaQueryProjectionStatus,
-  expectNumber,
-  expectString,
-  type DatabaseSync,
-  hasCurrentQueryProjectionSchema,
-  hasQueryProjectionTables,
-  openQueryProjectionDatabase,
+  emptyQueryProjectionStatus,
+  isCurrentQueryProjectionSection,
+  openQueryProjectionSection,
   readMeta,
-  writeMeta,
+  type DatabaseSync,
   type QueryProjectionLocation,
-  type SqliteRow,
+  type QueryProjectionSection,
 } from "./schema.ts";
 
-interface QuerySourceManifestRow {
-  mtimeMs: number;
-  relativePath: string;
-  sizeBytes: number;
-}
-
-export { emptySchemaQueryProjectionStatus as emptyQueryProjectionStatus };
-
-export async function resetUnsupportedQueryProjection(
-  location: QueryProjectionLocation,
-): Promise<void> {
-  if (!(await hasLocalStatePath({ currentPath: location.absolutePath }))) {
-    return;
-  }
-
-  let supportedProjection = false;
-
+/** The caller owns the handle to this immutable generation. An absent,
+ * unsupported or unreadable certificate is a cache miss. */
+export function openCertifiedSection(location: QueryProjectionLocation, section: QueryProjectionSection) {
+  let database: DatabaseSync | undefined;
   try {
-    const database = openQueryProjectionDatabase(location, {
-      create: false,
-      readOnly: true,
-    });
-
-    try {
-      supportedProjection = hasCurrentQueryProjectionSchema(database);
-    } finally {
-      database.close();
+    database = openQueryProjectionSection(location, section);
+    if (isCurrentQueryProjectionSection(database)) {
+      const certificate = readMeta(database, QUERY_PROJECTION_CERTIFICATE_KEY);
+      if (certificate?.startsWith(TENTATIVE_CERTIFICATE_PREFIX)) {
+        return { database, tentative: true, certificate: certificate.slice(TENTATIVE_CERTIFICATE_PREFIX.length) };
+      }
+      return { database, tentative: false, certificate };
     }
   } catch {
-    supportedProjection = false;
+    // A failed open or metadata read is repaired by the publisher.
   }
-
-  if (supportedProjection) {
-    return;
-  }
-
-  await Promise.all([
-    rm(location.absolutePath, { force: true }),
-    rm(`${location.absolutePath}-wal`, { force: true }),
-    rm(`${location.absolutePath}-shm`, { force: true }),
-  ]);
+  database?.close();
+  return null;
 }
 
-export async function readProjectionStatus(
+export function sectionCertificate(manifest: readonly QuerySourceManifestEntry[], section: QueryProjectionSection) {
+  return encodeSourceManifest(manifestForSection(manifest, section));
+}
+
+/** Read counts and certificates from the same file generation, once per section. */
+export function readProjectionStatus(
   location: QueryProjectionLocation,
   currentManifest: readonly QuerySourceManifestEntry[],
-): Promise<QueryProjectionStatus | null> {
-  if (!(await hasLocalStatePath({ currentPath: location.absolutePath }))) {
-    return null;
-  }
-
-  let database: DatabaseSync | undefined;
-
-  try {
-    database = openQueryProjectionDatabase(location, {
-      create: false,
-      readOnly: true,
-    });
-
-    const hasGlobalTables = hasQueryProjectionTables(database);
-    if (!hasGlobalTables && !hasCurrentQueryProjectionSchema(database)) return null;
-
-    return {
-      dbPath: location.dbPath,
-      exists: true,
-      schemaVersion: readMeta(database, "schema_version"),
-      builtAt: readMeta(database, "built_at"),
-      entityCount: hasGlobalTables ? countRows(database, "query_entities") : 0,
-      searchDocumentCount: hasGlobalTables ? countRows(database, "query_search_document") : 0,
-      fresh:
-        hasGlobalTables &&
-        hasCurrentQueryProjectionSchema(database) &&
-        readMeta(database, "built_at") !== null &&
-        sameSourceManifest(currentManifest, readStoredSourceManifest(database)) &&
-        wearableSourceManifestMatches(database, currentManifest),
-    };
-  } catch {
-    return null;
-  } finally {
-    database?.close();
-  }
+  locked = false,
+  options: { allowTentativeFresh?: boolean } = {},
+): QueryProjectionStatus {
+  return readProjectionStatusWithTentative(location, currentManifest, locked, options).status;
 }
 
-/** The same canonical manifest contract, independently certified for wearable
- * rows in the existing metadata owner. No timestamp or global freshness proxy. */
-export async function isWearableProjectionFresh(
+export function readProjectionStatusWithTentative(
   location: QueryProjectionLocation,
   currentManifest: readonly QuerySourceManifestEntry[],
-): Promise<boolean> {
-  if (!(await hasLocalStatePath({ currentPath: location.absolutePath }))) return false;
-  let database: DatabaseSync | undefined;
+  locked = false,
+  options: { allowTentativeFresh?: boolean } = {},
+): { status: QueryProjectionStatus; tentativeEntities: boolean } {
+  const allowTentativeFresh = options.allowTentativeFresh ?? locked;
+  const status = emptyQueryProjectionStatus();
+  status.fresh = true;
+  let tentativeEntities = false;
+  for (const section of QUERY_PROJECTION_SECTION_NAMES) {
+    const opened = openCertifiedSection(location, section);
+    if (!opened) {
+      status.fresh = false;
+      continue;
+    }
+    try {
+      status.exists = true;
+      status.schemaVersion = QUERY_PROJECTION_SCHEMA_ID;
+      const matches = opened.certificate === sectionCertificate(currentManifest, section);
+      if (opened.tentative) {
+        if (!allowTentativeFresh) status.fresh = false;
+        if (!locked) {
+          if (section === "entities") tentativeEntities = true;
+          continue;
+        }
+        if (!matches) {
+          status.fresh = false;
+          continue;
+        }
+      } else if (!matches) {
+        status.fresh = false;
+      }
+      if (section === "entities") {
+        status.builtAt = readMeta(opened.database, "built_at");
+        status.entityCount = countRows(opened.database, "query_entities");
+        status.searchDocumentCount = countRows(opened.database, "query_search_document");
+      }
+    } catch {
+      status.fresh = false;
+    } finally {
+      opened.database.close();
+    }
+  }
+  return { status, tentativeEntities };
+}
+
+export function readSectionFreshness(
+  location: QueryProjectionLocation,
+  section: QueryProjectionSection,
+  certificate: string,
+): "fresh" | "tentative" | "stale" {
+  const opened = openCertifiedSection(location, section);
+  if (!opened) return "stale";
   try {
-    database = openQueryProjectionDatabase(location, { create: false, readOnly: true });
-    return hasCurrentQueryProjectionSchema(database)
-      && wearableSourceManifestMatches(database, currentManifest);
-  } catch {
-    return false;
+    if (opened.certificate !== certificate) return "stale";
+    return opened.tentative ? "tentative" : "fresh";
   } finally {
-    database?.close();
+    opened.database.close();
   }
 }
 
-/** Must be committed in the same transaction as the corresponding rows. */
-export function writeWearableSourceManifest(
-  database: DatabaseSync,
-  currentManifest: readonly QuerySourceManifestEntry[],
-): void {
-  writeMeta(database, "wearable_source_manifest", encodeSourceManifest(currentManifest));
+export function readFreshQueryProjectionSections(
+  location: QueryProjectionLocation,
+  manifest: readonly QuerySourceManifestEntry[],
+): ReadonlySet<QueryProjectionSection> {
+  return new Set(QUERY_PROJECTION_SECTION_NAMES.filter(section =>
+    readSectionFreshness(location, section, sectionCertificate(manifest, section)) === "fresh"));
 }
 
-function wearableSourceManifestMatches(
-  database: DatabaseSync,
-  currentManifest: readonly QuerySourceManifestEntry[],
-): boolean {
-  return readMeta(database, "wearable_source_manifest") === encodeSourceManifest(currentManifest);
-}
-
-function encodeSourceManifest(manifest: readonly QuerySourceManifestEntry[]): string {
+export function encodeSourceManifest(manifest: readonly QuerySourceManifestEntry[]): string {
   return JSON.stringify(manifest.map(({ relativePath, sizeBytes, mtimeMs }) =>
     [relativePath, sizeBytes, mtimeMs]));
-}
-
-function sameSourceManifest(
-  currentManifest: readonly QuerySourceManifestEntry[],
-  storedManifest: readonly QuerySourceManifestEntry[],
-): boolean {
-  if (currentManifest.length !== storedManifest.length) {
-    return false;
-  }
-
-  for (let index = 0; index < currentManifest.length; index += 1) {
-    const current = currentManifest[index];
-    const stored = storedManifest[index];
-
-    if (!stored) {
-      return false;
-    }
-
-    if (
-      current.relativePath !== stored.relativePath ||
-      current.sizeBytes !== stored.sizeBytes ||
-      current.mtimeMs !== stored.mtimeMs
-    ) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function readStoredSourceManifest(
-  database: DatabaseSync,
-): QuerySourceManifestEntry[] {
-  return database.prepare(`
-    SELECT
-      relative_path AS relativePath,
-      size_bytes AS sizeBytes,
-      mtime_ms AS mtimeMs
-    FROM query_source_manifest
-    ORDER BY relative_path ASC
-  `).all().map((row) => decodeQuerySourceManifestRow(row));
-}
-
-function decodeQuerySourceManifestRow(row: SqliteRow): QuerySourceManifestRow {
-  return {
-    relativePath: expectString(row.relativePath, "query_source_manifest.relativePath"),
-    sizeBytes: expectNumber(row.sizeBytes, "query_source_manifest.sizeBytes"),
-    mtimeMs: expectNumber(row.mtimeMs, "query_source_manifest.mtimeMs"),
-  };
 }

@@ -106,6 +106,7 @@ describe.skipIf(process.env.MURPH_MEASURE_GAME_INPUT !== '1')('group game tools 
         currentHostedDeliveryContext: () => null, currentHostedMailboxItemIds: () => [], sendVaultFile: async () => { throw new Error('No media') } }
       const availability = {
         allowFinishWithoutReply: true, automationAvailable: true,
+        myGameRemindersAvailable: scope === 'direct', leaveGroupAvailable: scope === 'group',
         personalizationAvailable: scope === 'direct', groupSharedReadAvailable: scope === 'group', gameReadAvailable: scope === 'group', gamesAvailable: scope === 'group', gamePhotosAvailable: scope === 'group',
         imageGenerationAvailable: false, progressUpdatesAvailable: true, progressUpdateMode: scope,
         productFeedbackAvailable: true, usageDiagnosticsAvailable: scope === 'direct',
@@ -116,7 +117,7 @@ describe.skipIf(process.env.MURPH_MEASURE_GAME_INPUT !== '1')('group game tools 
         const tools = (phase === 'base' ? baselineCatalog.resolveMurphDynamicTools : resolveMurphDynamicTools)(availability)
         const configSource = await nativeDelegationSource(phase)
         const scenario = await prepareScriptedTurnScenario(stub, temporaryPaths, {
-          model: 'gpt-6.1-sol', additionalTomlLines: nativeDelegationConfig(configSource),
+          model: 'gpt-6.2-sol', additionalTomlLines: nativeDelegationConfig(configSource),
         })
         const build = phase === 'base' ? baseline.buildAssistantSystemPromptLayers : buildAssistantSystemPromptLayers
         const layers = build({
@@ -137,7 +138,10 @@ describe.skipIf(process.env.MURPH_MEASURE_GAME_INPUT !== '1')('group game tools 
           ...scenario.turnInput, dynamicTools: tools, groupConversation: scope === 'group',
           hostedToolContext: scope === 'group' ? context : null,
           baseInstructions: MURPH_CODEX_BASE_INSTRUCTIONS,
-          developerInstructions: [layers.staticCacheableCorePrompt, layers.stableRouteCapabilityPrompt, layers.threadContextPrompt].join('\n\n'),
+          developerInstructions: [layers.staticCacheableCorePrompt, layers.stableRouteCapabilityPrompt, layers.threadContextPrompt,
+            ...(scope === 'direct'
+              ? [(phase === 'base' ? baselineGame : gameTools).GAME_PRIVATE_REMINDER_DIRECT_GUIDANCE].filter(Boolean)
+              : [])].join('\n\n'),
           prompt: [layers.dynamicTurnContextPrompt, 'Read the current games and summarize their tasks.'].join('\n\n'),
           env: { ...scenario.turnInput.env, [HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV]: catalog },
         })
@@ -147,7 +151,7 @@ describe.skipIf(process.env.MURPH_MEASURE_GAME_INPUT !== '1')('group game tools 
         assert.ok(capture)
         const body = readRecord(JSON.parse(capture.json))
         assert.ok(body)
-        expect(body.model).toBe('gpt-6.1-sol')
+        expect(body.model).toBe('gpt-6.2-sol')
         expect(capture.json).toContain('functions')
         const outputDirectory = process.env.MURPH_GAME_INPUT_OUTPUT_DIRECTORY
         if (outputDirectory) {
@@ -168,11 +172,11 @@ describe.skipIf(process.env.MURPH_MEASURE_GAME_INPUT !== '1')('group game tools 
       const [before, after] = captures
       assert.ok(before && after)
       process.stdout.write(`[game-input-proof] ${JSON.stringify({
-        scope, fixture, base, model: 'gpt-6.1-sol', nativeDelegation: true, captures,
+        scope, fixture, base, model: 'gpt-6.2-sol', nativeDelegation: true, captures,
         deltaBytes: after.bytes - before.bytes, deltaPercent: (after.bytes - before.bytes) / before.bytes * 100,
         afterReadDeltaBytes: before.afterReadBytes && after.afterReadBytes ? after.afterReadBytes - before.afterReadBytes : null,
         afterReadDeltaPercent: before.afterReadBytes && after.afterReadBytes ? (after.afterReadBytes - before.afterReadBytes) / before.afterReadBytes * 100 : null,
-        tokens: null, tokenDelta: null, tokenLimitation: 'No exact GPT-6.1 Sol tokenizer is configured; no estimate is substituted.',
+        tokens: null, tokenDelta: null, tokenLimitation: 'No exact GPT-6.2 Sol tokenizer is configured; no estimate is substituted.',
       })}\n`)
     } finally {
       vi.restoreAllMocks()

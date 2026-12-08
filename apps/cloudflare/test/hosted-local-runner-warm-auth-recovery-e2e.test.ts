@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +31,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -45,7 +45,7 @@ const chatId = `chat_local_warm_reuse_${runId}`;
 const pendingUserId = `member_local_pending_linq_typing_${runId}`;
 const pendingChatId = `chat_local_pending_linq_typing_${runId}`;
 const linqWebhookSecret = "linq-local-warm-reuse-secret";
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
 const firstUserText = "warm reuse setup input";
 const secondUserText = "warm reuse followup input";
 const firstReplyText = "Warm reuse setup reply.";
@@ -388,18 +388,12 @@ function createBrowserVaultReplicaRef(input: {
   };
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const body = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, body, timestamp);
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
 }
 
@@ -416,13 +410,6 @@ function buildActivationWake(userId: string) {
   });
 }
 
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
-}
 
 function requireScenario(): HostedLocalFullStackScenario {
   if (!scenario) {

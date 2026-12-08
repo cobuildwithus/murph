@@ -29,7 +29,7 @@ import {
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { normalizePhoneNumber } from "../hosted-onboarding/phone";
 import { assertActiveHostedMemberAccessAllowed } from "../hosted-onboarding/member-access";
-import { readHostedAiUsageGate } from "../hosted-execution/usage-allowance";
+import { readHostedPaidCapabilityAccess } from "../hosted-onboarding/image-generation-access";
 import {
   HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
   lockHostedMemberRow,
@@ -692,15 +692,10 @@ async function resolveHostedPhoneCallBlockerForNewRequest(input: {
     continuationArmed = reconciled.status === "failed";
   }
 
-  let current: HostedPhoneCall;
-  try {
-    current = await waitForAbortableOperation(input.signal, () =>
-      input.store.hostedPhoneCall.findUniqueOrThrow({
-        where: { id: input.call.id },
-      }));
-  } catch {
-    throwHostedPhoneCallStartPending();
-  }
+  const current = await waitForAbortableOperation(input.signal, () =>
+    input.store.hostedPhoneCall.findUniqueOrThrow({
+      where: { id: input.call.id },
+    }));
   if (!isHostedPhoneCallNewRequestBlocker(current)) {
     return;
   }
@@ -754,7 +749,9 @@ async function resolveExistingHostedPhoneCall(input: {
   ) {
     throw new Error("Hosted phone call request key collision.");
   }
-  assertHostedPhoneCallBriefMatches({
+  // A replay of the same message may reword the brief. It gets the first
+  // call's receipt, so only the number it dialed has to match.
+  assertHostedPhoneCallDestinationMatches({
     actual: await readHostedPhoneCallBrief({
       call: input.call,
       crypto: input.crypto,
@@ -913,6 +910,7 @@ function resolveHostedPhoneCallStore(
     reserve: async (input) => prisma.$transaction(async (tx) => {
       await lockHostedMemberRow(tx, input.data.memberId);
       await assertActiveHostedMemberAccessAllowed({
+        allowActiveThreadContainerParticipant: true,
         memberId: input.data.memberId,
         prisma: tx,
       });
@@ -931,10 +929,18 @@ function resolveHostedPhoneCallStore(
         };
       }
 
-      // Product admission includes lapsed people. A new paid provider effect
-      // additionally needs current AI capacity; replaying an existing call does not.
-      const usage = await readHostedAiUsageGate({ memberId: input.data.memberId, prisma: tx });
-      if (!usage.allowed) {
+      // Product admission includes lapsed people and free Starter accounts. A new
+      // outbound phone call needs paid funding and current AI capacity; replaying
+      // an existing call does not.
+      const access = await readHostedPaidCapabilityAccess({ memberId: input.data.memberId, prisma: tx });
+      if (!access.allowed) {
+        if (access.reason === "subscription_required") {
+          throw hostedOnboardingError({
+            code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED",
+            httpStatus: 403,
+            message: "Phone calls require a subscription.",
+          });
+        }
         throw hostedOnboardingError({
           code: "HOSTED_PHONE_CALL_USAGE_REQUIRED",
           httpStatus: 403,
@@ -967,33 +973,12 @@ function resolveHostedPhoneCallStore(
   };
 }
 
-function assertHostedPhoneCallBriefMatches(input: {
+function assertHostedPhoneCallDestinationMatches(input: {
   actual: unknown;
   expected: HostedPhoneCallBrief;
 }): void {
   const actual = hostedPhoneCallBriefSchema.safeParse(input.actual);
-  if (!actual.success || stableJson(actual.data) !== stableJson(input.expected)) {
+  if (!actual.success || actual.data.to.phoneNumber !== input.expected.to.phoneNumber) {
     throw new Error("Hosted phone call request key collision.");
   }
-}
-
-function stableJson(value: unknown): string {
-  return JSON.stringify(stabilizeJsonValue(value));
-}
-
-function stabilizeJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => stabilizeJsonValue(item));
-  }
-
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>)
-      .filter(([, entryValue]) => entryValue !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, entryValue]) => [key, stabilizeJsonValue(entryValue)]),
-  );
 }

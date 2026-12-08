@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
@@ -28,6 +28,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildHostedLinqSignupWelcomeWake,
   buildLinqHomePhoneNumber,
@@ -39,7 +40,7 @@ import {
 const userId = `member_local_snapshot_stress_${Date.now()}`;
 const replyText = "Got it - snapshot stress reply delivered.";
 const linqWebhookSecret = "linq-local-snapshot-stress-secret";
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
 const stressCodexThreadId = "00000000-0000-4000-8000-000000000025";
 const stressCodexRolloutRelativePath =
   `sessions/2026/05/05/rollout-2026-05-05T01-02-03-${stressCodexThreadId}.jsonl`;
@@ -284,28 +285,13 @@ async function createSnapshotStressFixture(): Promise<HostedWorkspaceSnapshotV2R
   });
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, rawBody, timestamp);
-
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body: rawBody,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
-}
-
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
 }
 
 async function writeSyntheticVaultMetadata(vaultRoot: string): Promise<void> {
@@ -446,33 +432,6 @@ function createBrowserVaultReplicaRef(
   };
 }
 
-function findLargestCheckpointLog(
-  logs: readonly HostedRuntimeLogEntry[] | undefined,
-  input: {
-    eventCode: string;
-    reason: string | readonly string[];
-  },
-): HostedRuntimeLogEntry {
-  const expectedReasons = Array.isArray(input.reason) ? input.reason : [input.reason];
-  const matches = logs?.filter((entry) =>
-    entry.eventCode === input.eventCode
-    && expectedReasons.includes(readRedactedJsonString(entry, "checkpointReason") ?? "")
-  ) ?? [];
-  const match = matches.sort((left, right) =>
-    readRedactedJsonNumberOrZero(right, "bundlePutBytes")
-    - readRedactedJsonNumberOrZero(left, "bundlePutBytes")
-  )[0] ?? null;
-  if (!match) {
-    throw new Error(
-      [
-        `Expected hosted runtime log ${input.eventCode} for ${expectedReasons.join(" or ")}.`,
-        `available checkpoint logs: ${JSON.stringify(summarizeCheckpointLogs(logs))}`,
-      ].join("\n"),
-    );
-  }
-  return match;
-}
-
 function findLargestCheckpointLogOrNull(
   logs: readonly HostedRuntimeLogEntry[] | undefined,
   input: {
@@ -502,24 +461,6 @@ function hasCheckpointLog(
     entry.eventCode === input.eventCode
     && expectedReasons.includes(readRedactedJsonString(entry, "checkpointReason") ?? "")
   );
-}
-
-function summarizeCheckpointLogs(
-  logs: readonly HostedRuntimeLogEntry[] | undefined,
-): Array<{
-  bundlePutBytes: number;
-  eventCode: string;
-  reason: string | null;
-  snapshotMode: string | null;
-}> {
-  return (logs ?? [])
-    .filter((entry) => entry.eventCode.startsWith("checkpoint."))
-    .map((entry) => ({
-      bundlePutBytes: readRedactedJsonNumberOrZero(entry, "bundlePutBytes"),
-      eventCode: entry.eventCode,
-      reason: readRedactedJsonString(entry, "checkpointReason"),
-      snapshotMode: readRedactedJsonString(entry, "snapshotMode"),
-    }));
 }
 
 function readRedactedJsonNumberOrZero(entry: HostedRuntimeLogEntry, key: string): number {

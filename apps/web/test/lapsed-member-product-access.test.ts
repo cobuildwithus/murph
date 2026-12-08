@@ -9,6 +9,7 @@ const edge = vi.hoisted(() => ({
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: edge.prisma }));
 vi.mock("@/src/lib/better-auth/native-auth", () => ({
   readHostedNativeMemberAuth: edge.auth, assertHostedNativeMemberAuthCurrentTx: edge.current,
+  assertHostedNativeMemberAuthCurrentForRead: edge.current,
 }));
 vi.mock("@/src/lib/legal/consent", async original => ({
   ...await original<typeof import("@/src/lib/legal/consent")>(),
@@ -34,7 +35,7 @@ vi.mock("@/src/lib/device-sync/control-plane", () => ({
     listMemberConnectionStatuses: async () => [], listBoundedConnectionSourcesForConnections: async () => [],
   } }),
 }));
-vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedWorkspace: edge.workspace }));
+vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedWorkspace: edge.workspace, readHostedBrowserVaultReplicaState: edge.workspace }));
 vi.mock("@/src/lib/hosted-execution/control", () => ({
   readHostedExecutionControlClientIfConfigured: () => ({ createBrowserVaultSession: async () => ({ state: "ready" }) }),
 }));
@@ -45,6 +46,7 @@ vi.mock("@/src/lib/browser-vault/loader", () => ({
 import { assertActiveHostedMemberAccessAllowed, readActiveHostedMemberAccessState, readHostedRuntimeAiAccessDecision } from "@/src/lib/hosted-onboarding/member-access";
 import { readHostedAiUsageGate } from "@/src/lib/hosted-execution/usage-allowance";
 import { recordCompanionHeartbeat, readRuntimeCompanionPresence } from "@/src/lib/companion/presence";
+import { requireHostedMemberAuthFromBearerToken } from "@/src/lib/hosted-onboarding/request-auth";
 import { registerCompanionPushRoute } from "@/src/lib/companion/push-route";
 import { POST as admit } from "../app/api/device-sync/companion/admission/route";
 import { GET as onboarding } from "../app/api/device-sync/companion/initial-onboarding/route";
@@ -68,11 +70,11 @@ const member = {
   companionLastContactAt: null, companionLastForegroundAt: null,
 };
 const db = {
-  $queryRaw: vi.fn(), $transaction: vi.fn(),
+  $queryRaw: vi.fn(), $executeRaw: vi.fn(), $transaction: vi.fn(),
   hostedMember: { findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   hostedThreadContainer: { findUnique: vi.fn() },
   hostedAccountGroupMembership: { findFirst: vi.fn() },
-  companionPushRoute: { findUnique: vi.fn(), upsert: vi.fn() },
+  companionPushRoute: { deleteMany: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
 };
 function request(path: string, body?: unknown, method = body === undefined ? "GET" : "POST") {
   return new Request(`https://www.withmurph.ai${path}`, { method,
@@ -94,6 +96,7 @@ beforeEach(() => {
   // same canceled person to the real product guard and the real usage owner.
   db.hostedMember.findUnique.mockImplementation(async ({ where }: { where: { OR?: unknown } }) => where.OR ? null : member);
   db.hostedMember.findUniqueOrThrow.mockResolvedValue(member);
+  db.hostedMember.update.mockResolvedValue({ runtimeDormantAt: null });
   db.hostedMember.updateMany.mockResolvedValue({ count: 0 });
   db.hostedThreadContainer.findUnique.mockResolvedValue(null);
   db.hostedAccountGroupMembership.findFirst.mockResolvedValue(null);
@@ -110,6 +113,7 @@ beforeEach(() => {
   edge.decode.mockResolvedValue({ client: {
     replica: { generation: 18, generatedAt: savedAt, demographics: null, entities: [], meals: { schemaVersion: 1, timeZone: "UTC", days: [] } },
     metrics: { series: () => [] },
+    metricSelections: { get: () => null },
   } });
 });
 
@@ -124,10 +128,7 @@ describe("lapsed member product access with real guards and companion services",
     expect(edge.enroll).not.toHaveBeenCalled(); expect(edge.welcome).not.toHaveBeenCalled();
     expect(edge.wake).not.toHaveBeenCalled(); expect(edge.completion).not.toHaveBeenCalled();
     expect(db.hostedMember.update).not.toHaveBeenCalled();
-    expect(db.hostedMember.updateMany).toHaveBeenCalledExactlyOnceWith({
-      where: { id: member.id, billingStatus: { in: ["incomplete", "not_started"] } },
-      data: { pendingActivationTimeZone: "UTC" },
-    });
+    expect(db.hostedMember.updateMany).not.toHaveBeenCalled();
     expect(member.billingStatus).toBe(billingStatus);
   });
 
@@ -144,7 +145,7 @@ describe("lapsed member product access with real guards and companion services",
     ];
     for (const response of responses) expect({ status: response.status, body: await response.json() }).not.toMatchObject({ status: 403 });
     expect(responses.map(response => response.status)).toEqual(Array(8).fill(200));
-    expect(db.hostedMember.update).toHaveBeenCalledExactlyOnceWith({ where: { id: member.id }, data: {
+    expect(db.hostedMember.update).toHaveBeenCalledExactlyOnceWith({ select: { runtimeDormantAt: true }, where: { id: member.id }, data: {
       companionLastContactAt: expect.any(Date), companionLastForegroundAt: expect.any(Date),
     } });
     expect(db.companionPushRoute.upsert).toHaveBeenCalledOnce();
@@ -154,7 +155,7 @@ describe("lapsed member product access with real guards and companion services",
 
   it("runs real heartbeat and push registration behind the deeper product authority", async () => {
     await recordCompanionHeartbeat(member.id, "background");
-    await registerCompanionPushRoute(member.id, address);
+    await registerCompanionPushRoute(await requireHostedMemberAuthFromBearerToken(request("/api/companion/push-route")), address);
     expect(db.hostedMember.update).toHaveBeenCalledOnce();
     expect(db.companionPushRoute.upsert).toHaveBeenCalledOnce();
     expect(db.$queryRaw).toHaveBeenCalledTimes(4); // member and sponsorship locks per transaction
@@ -179,9 +180,9 @@ describe("lapsed member product access with real guards and companion services",
     await expect(recordCompanionHeartbeat(member.id, "foreground")).rejects.toMatchObject({ code: "HOSTED_MEMBER_SUSPENDED" });
     member.suspendedAt = null;
     edge.consent.mockRejectedValueOnce(new Error("synthetic consent denial"));
-    await expect(registerCompanionPushRoute(member.id, address)).rejects.toThrow("synthetic consent denial");
+    await expect(registerCompanionPushRoute(await requireHostedMemberAuthFromBearerToken(request("/api/companion/push-route")), address)).rejects.toThrow("synthetic consent denial");
     member.billingStatus = "active";
-    db.hostedThreadContainer.findUnique.mockResolvedValue({ memberId: member.id });
+    member.threadContainer = { owner: { billingStatus: "active", suspendedAt: null, accountGroupMemberships: [] } };
     await expect(recordCompanionHeartbeat(member.id, "foreground")).rejects.toThrow("private member conversation");
     expect(db.hostedMember.update).not.toHaveBeenCalled(); expect(db.companionPushRoute.upsert).not.toHaveBeenCalled();
   });
@@ -191,7 +192,7 @@ describe("lapsed member product access with real guards and companion services",
       status: "active", group: { billingStatus: HostedBillingStatus.active, suspendedAt: null },
     }] };
     db.hostedMember.findUnique.mockImplementation(async ({ where }: { where: { OR?: unknown } }) => where.OR ? null : sponsored);
-    await expect(assertActiveHostedMemberAccessAllowed({ memberId: member.id })).resolves.toBeUndefined();
+    await expect(assertActiveHostedMemberAccessAllowed({ memberId: member.id })).resolves.toMatchObject({ threadContainer: null });
     await expect(readActiveHostedMemberAccessState({ memberId: member.id })).resolves.not.toBeNull();
     expect(db.hostedMember.findUnique.mock.calls.filter(([query]) => query.where.OR)).toEqual([]);
   });

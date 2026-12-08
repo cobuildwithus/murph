@@ -716,7 +716,8 @@ test('typing indicator stop does not wait for a pending start', async () => {
   await vi.waitFor(() => {
     expect(stop).toHaveBeenCalledTimes(1)
   })
-  expect(stop).toHaveBeenCalledWith({
+  // A start that lands after delivery needs a real stop: the reply cannot have cleared it.
+  expect(stop).not.toHaveBeenCalledWith({
     providerStop: false,
   })
 })
@@ -842,7 +843,7 @@ function createAssistantSession(input?: {
 }): AssistantSession {
   const providerOptions = serializeAssistantProviderSessionOptions({
     approvalPolicy: 'never',
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider: 'hosted-openai',
     reasoningEffort: 'medium',
     sandbox: 'danger-full-access',

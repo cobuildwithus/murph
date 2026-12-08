@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { Prisma, type PrismaClient } from "@prisma/client";
 
 import {
@@ -805,6 +806,12 @@ async function claimHostedLinqDeliveryProviderDispatchWithIdTx(
   });
 }
 
+export const CLINICAL_LINQ_DELIVERY_TEMPLATE = "clinical_change";
+
+function runtimeDeliveryTemplate(key: string | null | undefined) {
+  return key?.startsWith("clinical-change:") ? CLINICAL_LINQ_DELIVERY_TEMPLATE : null;
+}
+
 export async function recordHostedLinqRuntimeProviderDispatchFenceTx(input: {
   attemptedAt?: Date;
   idempotencyKey: string;
@@ -825,6 +832,7 @@ export async function recordHostedLinqRuntimeProviderDispatchFenceTx(input: {
     sourceRef: input.sourceRef,
     status: HOSTED_LINQ_DELIVERY_PROVIDER_DISPATCH_STARTED_STATUS,
     targetKind: input.targetKind,
+    template: runtimeDeliveryTemplate(input.idempotencyKey),
   });
 }
 
@@ -888,6 +896,26 @@ function resolveHostedLinqInstantFirstTurnDeliveryDisposition(input: {
     return sealed ? "sealed" : "held";
   }
   return "held";
+}
+
+export async function hasAnyHostedLinqInstantFirstTurnRowForChat(input: {
+  linqChatId: string | null | undefined;
+  prisma: HostedLinqDeliveryClient;
+}): Promise<boolean> {
+  const linqChatLookupKeys = createHostedLinqChatLookupKeyReadCandidates(
+    input.linqChatId,
+  );
+  if (linqChatLookupKeys.length === 0) {
+    return true;
+  }
+  const existing = await input.prisma.hostedLinqDelivery.findFirst({
+    select: { id: true },
+    where: {
+      linqChatLookupKey: { in: linqChatLookupKeys },
+      template: HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
+    },
+  });
+  return existing !== null;
 }
 
 export async function resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx(
@@ -1136,7 +1164,7 @@ export function buildHostedAiUsageGateNoticeIdempotencyKey(input: {
     ? null
     : normalizeHostedAiUsageNoticePeriodStart(input.planResetAt);
   if (input.usageCreditLedgerVersion < 0n) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted AI usage notice ledger version must be a non-negative integer.",
     );
   }
@@ -1160,7 +1188,7 @@ export function buildHostedAiUsageNoticeProviderIdempotencyKey(
 ): string {
   const normalized = deliveryId.trim();
   if (!normalized) {
-    throw new TypeError("Hosted AI usage notice delivery id is required.");
+    throw new ContractValidationError("Hosted AI usage notice delivery id is required.");
   }
   return `ai-usage-attempt:${normalized}`;
 }
@@ -1168,7 +1196,7 @@ export function buildHostedAiUsageNoticeProviderIdempotencyKey(
 function normalizeHostedAiUsageNoticePeriodStart(value: Date | string): Date {
   const date = value instanceof Date ? new Date(value.getTime()) : new Date(value);
   if (Number.isNaN(date.getTime())) {
-    throw new TypeError("Hosted AI usage notice period start must be a valid date.");
+    throw new ContractValidationError("Hosted AI usage notice period start must be a valid date.");
   }
   return date;
 }
@@ -1404,7 +1432,7 @@ export async function recordHostedLinqRuntimeDeliveryOutcomeTx(input: {
     source: "hosted_runtime_linq_delivery",
     sourceRef: createHostedLinqDeliverySourceRefLookupKey(normalizeNullable(input.sourceRef)),
     targetKind: normalizeNullable(input.targetKind),
-    template: null,
+    template: runtimeDeliveryTemplate(input.idempotencyKey),
     threadIsDirect:
       typeof input.threadIsDirect === "boolean" ? input.threadIsDirect : null,
   };
@@ -2057,8 +2085,61 @@ export async function markHostedLinqDeliverySkippedTx(input: {
   }
 }
 
+function readHostedLinqReceiptMessageTx(prisma: HostedLinqDeliveryClient, messageLookupKeys: string[]) {
+  return prisma.hostedLinqDeliveryMessage?.findFirst({
+    where: {
+      OR: [
+        { messageLookupKey: { in: messageLookupKeys } },
+        { terminalRetryOriginalMessageLookupKey: { in: messageLookupKeys } },
+        { terminalRetryPreviousMessageLookupKeys: { hasSome: messageLookupKeys } },
+      ],
+    },
+    select: {
+      delivery: {
+        select: {
+          id: true,
+          idempotencyKey: true,
+          phoneNumberLookupKey: true,
+          sourceRef: true,
+          template: true,
+        },
+      },
+      id: true,
+      messageLookupKey: true,
+      terminalRetryOriginalMessageLookupKey: true,
+    },
+  });
+}
+
+/** Resolve multipart, replacement and older single-message ownership under the receipt lock. */
+export async function readHostedLinqReceiptOwnerTx(event: ParsedHostedLinqProviderEvent, prisma: HostedLinqDeliveryClient) {
+  if (!event.messageLookupKey) return null;
+  const messageLookupKeys = event.messageLookupKeyReadCandidates.length
+    ? event.messageLookupKeyReadCandidates : [event.messageLookupKey];
+  const message = await readHostedLinqReceiptMessageTx(prisma, messageLookupKeys);
+  if (message) return { kind: "part", delivery: message.delivery, message, messageLookupKeys } as const;
+  const delivery = await prisma.hostedLinqDelivery.findFirst({
+    where: {
+      messageLookupKey: { in: messageLookupKeys },
+    },
+    select: {
+      failureCode: true,
+      id: true,
+      idempotencyKey: true,
+      phoneNumberLookupKey: true,
+      sourceRef: true,
+      status: true,
+      template: true,
+    },
+  });
+  return delivery ? { kind: "single", delivery, messageLookupKeys } as const : null;
+}
+
+type ReceiptOwner = Awaited<ReturnType<typeof readHostedLinqReceiptOwnerTx>>;
+
 export async function applyHostedLinqDeliveryReceiptTx(input: {
   event: ParsedHostedLinqProviderEvent;
+  owner?: ReceiptOwner;
   prisma: HostedLinqDeliveryClient;
 }): Promise<{
   advanced: boolean;
@@ -2074,30 +2155,9 @@ export async function applyHostedLinqDeliveryReceiptTx(input: {
       restoreOnboardingLink: null,
     };
   }
-  const ownedMessageReceipt =
-    await applyHostedLinqDeliveryMessageReceiptTx(input);
-  if (ownedMessageReceipt) {
-    return ownedMessageReceipt;
-  }
-  const messageLookupKeys = input.event.messageLookupKeyReadCandidates.length > 0
-    ? input.event.messageLookupKeyReadCandidates
-    : [input.event.messageLookupKey];
-  const delivery = await input.prisma.hostedLinqDelivery.findFirst({
-    where: {
-      messageLookupKey: { in: messageLookupKeys },
-    },
-    select: {
-      failureCode: true,
-      id: true,
-      idempotencyKey: true,
-      phoneNumberLookupKey: true,
-      sourceRef: true,
-      status: true,
-      template: true,
-    },
-  });
-
-  if (!delivery) {
+  const owner = input.owner === undefined ? await readHostedLinqReceiptOwnerTx(input.event, input.prisma) : input.owner;
+  if (owner?.kind === "part") return applyHostedLinqDeliveryMessageReceiptTx(input, owner);
+  if (!owner) {
     return {
       advanced: true,
       deliveryId: null,
@@ -2105,6 +2165,7 @@ export async function applyHostedLinqDeliveryReceiptTx(input: {
       restoreOnboardingLink: null,
     };
   }
+  const { delivery, messageLookupKeys } = owner;
   if (
     delivery.status === "failed"
     && delivery.failureCode
@@ -2131,8 +2192,8 @@ export async function applyHostedLinqDeliveryReceiptTx(input: {
   // A terminal retry can promote a legacy parent-only delivery to a message
   // owner after our first lookup. Recheck under the same lock as promotion.
   const previousStatus = await lockHostedLinqDeliveryRow(input.prisma, delivery.id);
-  const promotedMessageReceipt = await applyHostedLinqDeliveryMessageReceiptTx(input);
-  if (promotedMessageReceipt) return promotedMessageReceipt;
+  const promoted = await readHostedLinqReceiptMessageTx(input.prisma, messageLookupKeys);
+  if (promoted) return applyHostedLinqDeliveryMessageReceiptTx(input, { message: promoted, messageLookupKeys });
 
   if (input.event.deliveryStatus === "delivered") {
     const deliveredAt = input.event.providerDeliveredAt ?? input.event.providerCreatedAt;
@@ -2183,50 +2244,13 @@ export async function applyHostedLinqDeliveryReceiptTx(input: {
 async function applyHostedLinqDeliveryMessageReceiptTx(input: {
   event: ParsedHostedLinqProviderEvent;
   prisma: HostedLinqDeliveryClient;
-}): Promise<{
+}, owner: Pick<Extract<ReceiptOwner, { kind: "part" }>, "message" | "messageLookupKeys">): Promise<{
   advanced: boolean;
   deliveryId: string;
   phoneNumberLookupKey: string | null;
   restoreOnboardingLink: HostedLinqDeliveredOnboardingLink | null;
-} | null> {
-  const messageClient = input.prisma.hostedLinqDeliveryMessage;
-  if (
-    !messageClient
-    || !input.event.messageLookupKey
-    || !input.event.deliveryStatus
-  ) {
-    return null;
-  }
-  const messageLookupKeys =
-    input.event.messageLookupKeyReadCandidates.length > 0
-      ? input.event.messageLookupKeyReadCandidates
-      : [input.event.messageLookupKey];
-  const message = await messageClient.findFirst({
-    where: {
-      OR: [
-        { messageLookupKey: { in: messageLookupKeys } },
-        { terminalRetryOriginalMessageLookupKey: { in: messageLookupKeys } },
-        { terminalRetryPreviousMessageLookupKeys: { hasSome: messageLookupKeys } },
-      ],
-    },
-    select: {
-      delivery: {
-        select: {
-          id: true,
-          idempotencyKey: true,
-          phoneNumberLookupKey: true,
-          sourceRef: true,
-          template: true,
-        },
-      },
-      id: true,
-      messageLookupKey: true,
-      terminalRetryOriginalMessageLookupKey: true,
-    },
-  });
-  if (!message) {
-    return null;
-  }
+}> {
+  const { message, messageLookupKeys } = owner;
   const delivery = message.delivery;
   // Once replaced, receipts for the definitively failed original cannot
   // overwrite the retry's lifecycle or reopen any sending authority.
@@ -2251,7 +2275,7 @@ async function applyHostedLinqDeliveryMessageReceiptTx(input: {
     ? input.event.providerDeliveredAt ?? receipt.providerCreatedAt
     : null;
   const refined = deliveredAt
-    ? await messageClient.updateMany({
+    ? await input.prisma.hostedLinqDeliveryMessage.updateMany({
         where: {
           id: message.id,
           messageLookupKey: { in: messageLookupKeys },
@@ -2542,76 +2566,77 @@ async function applyLatestHostedLinqDeliveryReceiptsForOwnedMessagesTx(input: {
   advanced: boolean;
   receipt: HostedLinqDeliveryReceiptData | null;
 }> {
-  const receipts: HostedLinqDeliveryReceiptData[] = [];
-  let advanced = false;
-  let timingRefined = false;
-  for (const messageId of input.messageIds) {
-    const messageLookupKeys =
-      createHostedLinqMessageLookupKeyReadCandidates(messageId);
-    const providerReceipts = await input.prisma.hostedLinqProviderEvent.findMany({
-      where: {
-        deliveryStatus: {
-          in: ["delivered", "failed"],
-        },
-        messageLookupKey: {
-          in: messageLookupKeys,
-        },
-      },
-      orderBy: [
-        { providerCreatedAt: "desc" },
-        { eventId: "desc" },
-      ],
-      select: {
-        deliveryStatus: true,
-        eventId: true,
-        failureCode: true,
-        failureReason: true,
-        phoneNumberLookupKey: true,
-        providerCreatedAt: true,
-        service: true,
-      },
-      take: 20,
-    });
-    const receipt = selectLatestHostedLinqReceiptData(providerReceipts);
-    if (!receipt) {
-      continue;
-    }
-    receipts.push(receipt);
-    const message = await input.prisma.hostedLinqDeliveryMessage.findFirst({
-      where: {
-        deliveryId: input.deliveryId,
-        messageLookupKey: { in: messageLookupKeys },
-      },
-      select: { id: true },
-    });
-    if (!message) {
-      continue;
-    }
-    const deliveredAt = await readFirstHostedLinqDeliveryAtTx({
-      messageLookupKeys,
-      prisma: input.prisma,
-    });
-    if (deliveredAt) {
-      const refined = await input.prisma.hostedLinqDeliveryMessage.updateMany({
-        where: {
-          id: message.id,
-          messageLookupKey: { in: messageLookupKeys },
-          OR: [{ deliveredAt: null }, { deliveredAt: { gt: deliveredAt } }],
-        },
-        data: { deliveredAt },
-      });
-      timingRefined = refined.count === 1 || timingRefined;
-    }
-    const updated = await input.prisma.hostedLinqDeliveryMessage.updateMany({
-      where: {
-        id: message.id,
-        messageLookupKey: { in: messageLookupKeys },
-        OR: buildHostedLinqDeliveryMessageReceiptOrderingWhere(receipt),
-      },
-      data: buildHostedLinqDeliveryMessageReceiptUpdate(receipt),
-    });
-    advanced = updated.count === 1 || advanced;
+  const parts = [...new Set(input.messageIds)].map((messageId, ordinal) => ({
+    ordinal,
+    keys: createHostedLinqMessageLookupKeyReadCandidates(messageId),
+  })).filter(part => part.keys.length > 0);
+  if (!parts.length) return { advanced: false, receipt: null };
+
+  type ReceiptRow = Parameters<typeof selectLatestHostedLinqReceiptData>[0][number] & {
+    ordinal: number;
+    messageId: string | null;
+    deliveredAt: Date | null;
+  };
+  // Keep the latest twenty events per logical message across all lookup-key versions.
+  // The minimum delivery time includes receipts older than that status window.
+  const rows = await input.prisma.$queryRaw<ReceiptRow[]>(Prisma.sql`
+    SELECT part.ordinal, owned.id AS "messageId", receipt.*
+    FROM (VALUES ${Prisma.join(parts.map(part => Prisma.sql`(${part.ordinal}::int, ARRAY[${Prisma.join(part.keys)}]::text[])`))}) AS part(ordinal, keys)
+    CROSS JOIN LATERAL (
+      SELECT event_id AS "eventId", delivery_status AS "deliveryStatus",
+             failure_code AS "failureCode", failure_reason AS "failureReason",
+             phone_number_lookup_key AS "phoneNumberLookupKey", provider_created_at AS "providerCreatedAt", service,
+             MIN(COALESCE((payload_sanitized_json->>'delivered_at')::timestamp, provider_created_at))
+               FILTER (WHERE delivery_status = 'delivered') OVER () AS "deliveredAt"
+      FROM hosted_linq_provider_event WHERE message_lookup_key = ANY(part.keys) AND delivery_status IN ('delivered', 'failed')
+      ORDER BY provider_created_at DESC, event_id DESC LIMIT 20
+    ) receipt
+    LEFT JOIN LATERAL (
+      SELECT id FROM hosted_linq_delivery_message WHERE delivery_id = ${input.deliveryId} AND message_lookup_key = ANY(part.keys)
+      ORDER BY ordinal, id LIMIT 1
+    ) owned ON true
+    ORDER BY part.ordinal, receipt."providerCreatedAt" DESC, receipt."eventId" DESC
+  `);
+  const grouped = new Map<number, ReceiptRow[]>();
+  for (const row of rows) {
+    const group = grouped.get(row.ordinal);
+    if (group) group.push(row);
+    else grouped.set(row.ordinal, [row]);
   }
+
+  const receipts: HostedLinqDeliveryReceiptData[] = [];
+  const timings: Prisma.Sql[] = [];
+  const updates: Prisma.Sql[] = [];
+  for (const { ordinal, keys } of parts) {
+    const group = grouped.get(ordinal);
+    if (!group?.length) continue;
+    const receipt = selectLatestHostedLinqReceiptData(group);
+    if (!receipt) continue;
+    receipts.push(receipt);
+    const { messageId, deliveredAt } = group[0]!;
+    if (!messageId) continue;
+    const identity = Prisma.sql`${messageId}::text, ARRAY[${Prisma.join(keys)}]::text[]`;
+    if (deliveredAt) timings.push(Prisma.sql`(${identity}, ${deliveredAt}::timestamp)`);
+    const { eventLookupKey } = createHostedLinqProviderEventProgress(receipt);
+    updates.push(Prisma.sql`(${identity}, ${receipt.providerCreatedAt}::timestamp, ${eventLookupKey}::text,
+      ${receipt.deliveryStatus}::text, ${receipt.service}::text, ${receipt.failureCode}::text, ${receipt.failureReason}::text)`);
+  }
+  const timingRefined = timings.length > 0 && await input.prisma.$executeRaw(Prisma.sql`
+    UPDATE hosted_linq_delivery_message AS m SET delivered_at = v.at, updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'
+    FROM (VALUES ${Prisma.join(timings)}) AS v(id, keys, at)
+    WHERE m.id = v.id AND m.delivery_id = ${input.deliveryId} AND m.message_lookup_key = ANY(v.keys)
+      AND (m.delivered_at IS NULL OR m.delivered_at > v.at)
+  `) > 0;
+  const advanced = updates.length > 0 && await input.prisma.$executeRaw(Prisma.sql`
+    UPDATE hosted_linq_delivery_message AS m SET last_receipt_at = v.at, last_provider_event_id = v.event,
+      status = v.status, service = v.service, failed_at = CASE WHEN v.status = 'failed' THEN v.at END,
+      failure_code = CASE WHEN v.status = 'failed' THEN v.code END,
+      failure_reason = CASE WHEN v.status = 'failed' THEN v.reason END, updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'
+    FROM (VALUES ${Prisma.join(updates)}) AS v(id, keys, at, event, status, service, code, reason)
+    WHERE m.id = v.id AND m.delivery_id = ${input.deliveryId} AND m.message_lookup_key = ANY(v.keys)
+      AND (m.last_receipt_at IS NULL OR m.last_receipt_at < v.at OR
+        (m.last_receipt_at = v.at AND (m.last_provider_event_id IS NULL OR m.last_provider_event_id < v.event)))
+  `) > 0;
 
   if (!advanced && !timingRefined) {
     return {
@@ -3254,6 +3279,10 @@ async function claimExistingHostedLinqDeliveryProviderDispatchTx(
     return { claimed: false, id: input.delivery.id, outcome: "incompatible" };
   }
 
+  // A prior clinical grant may already have sent a native memo. An uncorrelated failure
+  // or restored outbox can never reclaim that bubble, even without a provider message ID.
+  if (input.delivery.template === CLINICAL_LINQ_DELIVERY_TEMPLATE) return { claimed: false, id: input.delivery.id };
+
   if (input.data.template === HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE
     && input.delivery.template === HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE) {
     return claimHostedLinqInstantFirstTurnDeliveryTx(input);
@@ -3649,7 +3678,7 @@ function normalizeHostedLinqProviderMessageIds(
 function requireHostedLinqMessageLookupKey(messageId: string): string {
   const lookupKey = createHostedLinqMessageLookupKey(messageId);
   if (!lookupKey) {
-    throw new TypeError("Hosted Linq provider message id is required.");
+    throw new ContractValidationError("Hosted Linq provider message id is required.");
   }
   return lookupKey;
 }
@@ -3909,12 +3938,12 @@ function assertHostedLinqDeliveryGroupJoinContext(input: {
     input.groupJoinReplyOccurredAt
     && (!input.groupJoinOutreachId || !isSignup)
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted Linq group-join reply occurrence requires a related signup delivery.",
     );
   }
   if (isSignup && input.groupJoinOutreachId && !input.groupJoinReplyOccurredAt) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted Linq group-aware signup delivery requires the exact reply occurrence time.",
     );
   }
@@ -3932,7 +3961,7 @@ function normalizeNullableDate(
     return null;
   }
   if (Number.isNaN(value.getTime())) {
-    throw new TypeError(`${label} must be valid.`);
+    throw new ContractValidationError(`${label} must be valid.`);
   }
   return value;
 }

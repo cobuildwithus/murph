@@ -242,6 +242,10 @@ vi.mock("../src/hosted-runtime/maintenance.ts", () => ({
   runHostedAssistantAutomationLane: mocks.runHostedAssistantAutomationLane,
 }));
 
+vi.mock("../src/hosted-runtime/device-sync-wake-projection.ts", () => ({
+  resolveHostedDeviceSyncNextWakeAt: mocks.resolveHostedDeviceSyncNextWakeAt,
+}));
+
 vi.mock("../src/hosted-runtime/device-sync-maintenance-import.ts", () => ({
   isHostedDeviceSyncMaintenanceModuleLoadError: vi.fn(() => false),
   loadHostedDeviceSyncMaintenanceModule: vi.fn(async () => ({
@@ -430,32 +434,7 @@ async function setPendingAutomationDeliveryIntentForTest(input: {
   await writeFile(runtimeStatePath, `${JSON.stringify(runtimeStore, null, 2)}\n`);
 }
 
-function extractTopLevelFunctionBody(source: string, functionName: string): string {
-  const declarationIndex = source.indexOf(`function ${functionName}`);
-  if (declarationIndex < 0) {
-    throw new Error(`Missing function ${functionName}.`);
-  }
-  const signatureEnd = source.indexOf("): Promise", declarationIndex);
-  const bodyStart = source.indexOf("{", signatureEnd >= 0 ? signatureEnd : declarationIndex);
-  if (bodyStart < 0) {
-    throw new Error(`Missing function body for ${functionName}.`);
-  }
 
-  let depth = 0;
-  for (let index = bodyStart; index < source.length; index += 1) {
-    const character = source[index];
-    if (character === "{") {
-      depth += 1;
-    } else if (character === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(bodyStart + 1, index);
-      }
-    }
-  }
-
-  throw new Error(`Unclosed function body for ${functionName}.`);
-}
 
 function createNoDirtyRuntimeDeviceSyncPortMethods(): Pick<
   RuntimeDeviceSyncPort,
@@ -1545,10 +1524,10 @@ function createAssistantUsageRecord(): AssistantUsageRecord {
     rawUsageJsonHash: null,
     reasoningTokens: null,
     reportingUserId: null,
-    requestedModel: "gpt-6.1-sol",
+    requestedModel: "gpt-6.2-sol",
     routeId: "primary",
     schema: ASSISTANT_USAGE_SCHEMA,
-    servedModel: "gpt-6.1-sol",
+    servedModel: "gpt-6.2-sol",
     sessionId: "asst_direct_usage",
     surface: null,
     tokenPricingBasis: "standard",
@@ -1629,7 +1608,7 @@ async function seedDirectLinqAssistantInputRoute(input: {
       approvalPolicy: "never",
       codexCommand: null,
       codexHome: null,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       modelProvider: "hosted-openai",
       oss: false,
       profile: null,
@@ -2126,7 +2105,6 @@ export {
   createTerminalFailureOutboxIntent,
   createVaultShareProjectionSystemMailboxItem,
   expectAssistantLaneCallWithoutDeviceSyncOptions,
-  extractTopLevelFunctionBody,
   isUnknownRecord,
   loadHostedSystemMailboxRealImplementation,
   mocks,

@@ -1,3 +1,5 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { parseInput } from "@murphai/hosted-execution/request-input";
 import { readFileSync } from "node:fs";
 import {
   request as httpRequest,
@@ -8,6 +10,7 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { getHeapStatistics } from "node:v8";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -110,6 +113,9 @@ vi.mock("../src/container-runtime-completion.js", () => ({
 import {
   classifyRunnerJobError,
   createRequestAbortController,
+  HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV,
+  isHostedContainerCpuProfilerEnabled,
+  shouldWarmHostedContainerCodexBinary,
   startHostedContainerEntrypoint,
 } from "../src/container-entrypoint.js";
 import {
@@ -240,6 +246,7 @@ async function sendHostedContainerJsonRequest(input: {
 }
 
 async function sendHostedContainerGetRequest(input: {
+  headers?: Record<string, string>;
   path: string;
   port: number;
 }): Promise<{ json: unknown; status: number }> {
@@ -247,6 +254,7 @@ async function sendHostedContainerGetRequest(input: {
     const request = httpRequest({
       headers: {
         "connection": "close",
+        ...input.headers,
       },
       host: "127.0.0.1",
       method: "GET",
@@ -416,60 +424,6 @@ function createDeferred<T = void>() {
 }
 
 describe("startHostedContainerEntrypoint", () => {
-  it("binds voice HTTP commands to the active invocation and releases them with it", async () => {
-    const ready = createDeferred();
-    const release = createDeferred();
-    const connect = vi.fn(async () => "v=0\r\nanswer");
-    const closeCall = vi.fn(async () => ({ providerConfirmed: true, providerSessionId: "synthetic-provider", seconds: 12 }));
-    vi.spyOn(hostedInvocation, "runHostedWorkspaceInvocation").mockImplementation(async (_job, options) => {
-      options.onVoiceReady?.({ connect, closeCall });
-      ready.resolve();
-      await release.promise;
-      return buildWorkspaceRunnerResult();
-    });
-    const server = await startHostedContainerEntrypoint({ port: 0 });
-    servers.push(server);
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("TCP listener missing.");
-    const origin = `http://127.0.0.1:${address.port}`;
-    const invocation = fetch(origin + "/internal/workspace-invocation", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify(buildJobBody({ wake: {
-        event: { kind: "runtime.timer", triggerKind: "runtime_timer", userId: "u1" },
-        eventId: "voice-control", occurredAt: "2026-09-21T12:00:00.000Z",
-      } })),
-    });
-    const command = { userId: "u1", attemptId: "attempt_voice-control", leaseGeneration: "1",
-      callId: "call-synthetic", action: "connect", sdp: "v=0\r\noffer" };
-    const post = (body: unknown) => fetch(origin + "/internal/voice-control", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-    });
-    try {
-      await ready.promise;
-      for (const change of [{ userId: "other" }, { attemptId: "old" }, { leaseGeneration: "2" }]) {
-        expect(await (await post({ ...command, ...change })).json()).toEqual({ kind: "unavailable" });
-      }
-      expect(connect).not.toHaveBeenCalled();
-      expect(await (await post(command)).json()).toEqual({ kind: "connected", sdp: "v=0\r\nanswer" });
-      expect(connect).toHaveBeenCalledExactlyOnceWith("call-synthetic", command.sdp);
-      const { sdp: _sdp, ...close } = { ...command, action: "close" };
-      expect(await (await post(close)).json()).toEqual({ kind: "closed", providerConfirmed: true, seconds: 12 });
-      expect(closeCall).toHaveBeenCalledExactlyOnceWith("call-synthetic");
-      expect((await post({ ...command, extra: true })).status).toBe(400);
-      expect((await post({ ...command, sdp: "x".repeat(74000) })).status).toBe(413);
-      const malformed = await fetch(origin + "/internal/voice-control", {
-        method: "POST", headers: { "content-type": "application/json" }, body: "private-synthetic-offer",
-      });
-      expect(malformed.status).toBe(400);
-      expect(await malformed.text()).not.toContain("private-synthetic-offer");
-      expect(JSON.stringify(mocks.emitHostedExecutionStructuredLog.mock.calls)).not.toContain("private-synthetic-offer");
-    } finally {
-      release.resolve();
-      await invocation;
-    }
-    expect(await (await post(command)).json()).toEqual({ kind: "unavailable" });
-    expect(connect).toHaveBeenCalledTimes(1);
-  });
   it("serves a lightweight health endpoint", async () => {
     const server = await startHostedContainerEntrypoint({
       port: 0,
@@ -495,16 +449,13 @@ describe("startHostedContainerEntrypoint", () => {
       hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION,
       ok: true,
       poisoned: false,
+      // scripts/container-latency-boot.mjs subtracts this from hydration completion.
       processStartedAtEpochMs: expect.any(Number),
       service: "cloudflare-hosted-runner-node",
-      serverListeningAtEpochMs: expect.any(Number),
     });
-    const health = response.json as Record<string, unknown>;
-    expect(health.processStartedAtEpochMs as number)
-      .toBeLessThanOrEqual(health.serverListeningAtEpochMs as number);
   });
 
-  it("warms the Codex binary once after hydration without holding up work", async () => {
+  it("warms the Codex binary once on the first Codex-capable invocation without holding up work", async () => {
     const warmCodexBinary = vi.fn(
       (_input: { signal: AbortSignal }) => new Promise<void>(() => {}),
     );
@@ -529,21 +480,191 @@ describe("startHostedContainerEntrypoint", () => {
     }
 
     await vi.waitFor(() => {
+      expect(loadHeavyRuntime).toHaveBeenCalledTimes(1);
+    });
+    // Boot hydration alone does not spawn a throwaway Codex process.
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    // Non-Codex modes and AI-blocked runs do not trigger Codex binary warmup.
+    for (const [attemptId, requestPatch] of [
+      ["attempt_system_mailbox", { processingMode: "system_mailbox" }],
+      ["attempt_retention", { processingMode: "inbox_media_retention" }],
+      ["attempt_ai_blocked", { assistantExecutionBlocked: true }],
+    ] as const) {
+      const body = buildWorkspaceJobBody({ attemptId });
+      Object.assign(body.job.request, requestPatch);
+      const response = await sendHostedContainerJsonRequest({
+        body: JSON.stringify(body),
+        path: "/internal/workspace-invocation",
+        port: address.port,
+      });
+      expect(response.status).toBe(200);
+      expect(warmCodexBinary).not.toHaveBeenCalled();
+    }
+
+    // First Codex-capable (default) invocation warms once without blocking work.
+    const firstDefault = await sendHostedContainerJsonRequest({
+      body: JSON.stringify(buildWorkspaceJobBody({ attemptId: "attempt_default_1" })),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+    expect(firstDefault.status).toBe(200);
+    await vi.waitFor(() => {
       expect(warmCodexBinary).toHaveBeenCalledTimes(1);
     });
     // The container shutdown signal: still live while the runner serves work.
     expect(warmCodexBinary.mock.calls[0]![0].signal.aborted).toBe(false);
 
-    // The warmup never settles here; invocations still run normally.
+    // Subsequent default invocations do not repeat the warmup.
+    const secondDefault = await sendHostedContainerJsonRequest({
+      body: JSON.stringify(buildWorkspaceJobBody({ attemptId: "attempt_default_2" })),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+    expect(secondDefault.status).toBe(200);
+    expect(mocks.runHostedWorkspaceInvocation).toHaveBeenCalledTimes(5);
+    expect(warmCodexBinary).toHaveBeenCalledTimes(1);
+    expect(loadHeavyRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the V8 CPU profiler opt-in and gates Codex warmup to unblocked default runs", () => {
+    expect(isHostedContainerCpuProfilerEnabled({})).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "" })).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "0" })).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "true" })).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "1" })).toBe(true);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: " 1 " })).toBe(true);
+
+    expect(shouldWarmHostedContainerCodexBinary({})).toBe(true);
+    expect(shouldWarmHostedContainerCodexBinary({ processingMode: "default" })).toBe(true);
+    expect(shouldWarmHostedContainerCodexBinary({ processingMode: "system_mailbox" })).toBe(false);
+    expect(shouldWarmHostedContainerCodexBinary({ processingMode: "inbox_media_retention" })).toBe(false);
+    expect(shouldWarmHostedContainerCodexBinary({ assistantExecutionBlocked: true, processingMode: "default" })).toBe(false);
+  });
+
+  it("warms Codex on /health with x-murph-warm-codex: 1 (standby and cold-default) but not plain /health", async () => {
+    const warmCodexBinary = vi.fn(async (_input: { signal: AbortSignal }) => undefined);
+    const loadHeavyRuntime = vi.fn(async () => ({
+      ...hostedContainerHeavyRuntime,
+      warmCodexBinary,
+    }));
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: {
+        loadHeavyRuntime,
+        prepareWorkspaceRestore: vi.fn().mockResolvedValue(
+          createTestHostedWorkspaceRestorePreparation(),
+        ),
+      },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const plainHealth = await sendHostedContainerGetRequest({
+      path: "/health",
+      port: address.port,
+    });
+    expect(plainHealth.status).toBe(200);
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    const warmHealth = await sendHostedContainerGetRequest({
+      headers: { "x-murph-warm-codex": "1" },
+      path: "/health",
+      port: address.port,
+    });
+    expect(warmHealth.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(warmCodexBinary).toHaveBeenCalledTimes(1);
+    });
+
+    // Repeated warm health or later default invocation does not re-warm.
+    await sendHostedContainerGetRequest({
+      headers: { "x-murph-warm-codex": "1" },
+      path: "/health",
+      port: address.port,
+    });
     const invocation = await sendHostedContainerJsonRequest({
       body: JSON.stringify(buildWorkspaceJobBody()),
       path: "/internal/workspace-invocation",
       port: address.port,
     });
     expect(invocation.status).toBe(200);
-    expect(mocks.runHostedWorkspaceInvocation).toHaveBeenCalledTimes(1);
     expect(warmCodexBinary).toHaveBeenCalledTimes(1);
-    expect(loadHeavyRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms Codex when an unblocked system_mailbox job is promoted via default runtime wake", async () => {
+    const warmCodexBinary = vi.fn(async (_input: { signal: AbortSignal }) => undefined);
+    const invocationGate = createDeferred();
+    mocks.runHostedWorkspaceInvocation.mockImplementationOnce(async (_job, options) => {
+      options?.onRuntimeWakeReady?.(() => true);
+      await invocationGate.promise;
+      return { nextWakeAt: null, redactedStatus: null, status: "idle" };
+    });
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: {
+        loadHeavyRuntime: vi.fn(async () => ({
+          ...hostedContainerHeavyRuntime,
+          warmCodexBinary,
+        })),
+        prepareWorkspaceRestore: vi.fn().mockResolvedValue(
+          createTestHostedWorkspaceRestorePreparation(),
+        ),
+      },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const body = buildWorkspaceJobBody({ attemptId: "attempt_sys_promoted", leaseGeneration: "9" });
+    Object.assign(body.job.request, { processingMode: "system_mailbox" });
+    const pendingInvocation = sendHostedContainerJsonRequest({
+      body: JSON.stringify(body),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+    await vi.waitFor(() => {
+      expect(mocks.runHostedWorkspaceInvocation).toHaveBeenCalledTimes(1);
+    });
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    // System-only wake keeps warmup skipped.
+    const systemWake = await sendHostedContainerJsonRequest({
+      body: JSON.stringify({
+        attemptId: "attempt_sys_promoted",
+        leaseGeneration: "9",
+        requestedProcessingMode: "system_mailbox",
+        userId: "u_container_workspace",
+      }),
+      path: "/internal/runtime-wake",
+      port: address.port,
+    });
+    expect(systemWake.status).toBe(204);
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    // Foreground promotion wake triggers warmup once.
+    const defaultWake = await sendHostedContainerJsonRequest({
+      body: JSON.stringify({
+        attemptId: "attempt_sys_promoted",
+        leaseGeneration: "9",
+        requestedProcessingMode: "default",
+        userId: "u_container_workspace",
+      }),
+      path: "/internal/runtime-wake",
+      port: address.port,
+    });
+    expect(defaultWake.status).toBe(204);
+    await vi.waitFor(() => {
+      expect(warmCodexBinary).toHaveBeenCalledTimes(1);
+    });
+
+    invocationGate.resolve();
+    await expect(pendingInvocation).resolves.toMatchObject({ status: 200 });
   });
 
   it("starts workspace restore preparation while one heavy hydration remains pending", async () => {
@@ -965,7 +1086,6 @@ describe("startHostedContainerEntrypoint", () => {
     const releaseSuccessor = createDeferred();
     const oldSend = vi.fn(() => true);
     const successorSend = vi.fn(() => true);
-    const connect = vi.fn(async () => "v=0\r\nanswer");
     vi.spyOn(hostedInvocation, "runHostedWorkspaceInvocation")
       .mockImplementationOnce(async (_job, options) => {
         options.onRuntimeWakeReady?.(oldSend);
@@ -975,7 +1095,6 @@ describe("startHostedContainerEntrypoint", () => {
         successorStarted.resolve(options.signal);
         await allowSuccessorReady.promise;
         options.onRuntimeWakeReady?.(successorSend);
-        options.onVoiceReady?.({ connect, closeCall: vi.fn() });
         successorReady.resolve();
         await releaseSuccessor.promise;
         return buildWorkspaceRunnerResult();
@@ -1037,10 +1156,6 @@ describe("startHostedContainerEntrypoint", () => {
       expect(direct.headers["x-runtime-wake-pending"]).toBeUndefined();
       expect(successorSend).toHaveBeenCalledTimes(2);
       expect(oldSend).not.toHaveBeenCalled();
-      expect((await post("/internal/voice-control", {
-        ...successorIdentity, action: "connect", callId: "call-synthetic", sdp: "v=0\r\noffer",
-      })).json).toEqual({ kind: "connected", sdp: "v=0\r\nanswer" });
-      expect(connect).toHaveBeenCalledExactlyOnceWith("call-synthetic", "v=0\r\noffer");
       expect((await post("/internal/workspace-invocation/abort", oldIdentity)).headers["x-workspace-invocation-abort-status"]).toBe("stale");
       expect(signal?.aborted).toBe(false);
       expect((await post("/internal/workspace-invocation/abort", successorIdentity)).headers["x-workspace-invocation-abort-status"]).toBe("accepted");
@@ -1061,10 +1176,8 @@ describe("startHostedContainerEntrypoint", () => {
       await releaseCompletion.promise;
     });
     const oldSend = vi.fn(() => true);
-    const connect = vi.fn(async () => "v=0\r\nanswer");
     vi.spyOn(hostedInvocation, "runHostedWorkspaceInvocation").mockImplementationOnce(async (_job, options) => {
       options.onRuntimeWakeReady?.(oldSend);
-      options.onVoiceReady?.({ connect, closeCall: vi.fn() });
       return buildWorkspaceRunnerResult();
     });
     const successorSignal = createDeferred<AbortSignal>();
@@ -1093,10 +1206,6 @@ describe("startHostedContainerEntrypoint", () => {
       expect(wake.headers["x-runtime-wake-accepted"]).toBe("0");
       expect(wake.headers["x-runtime-wake-absent"]).toBe("1");
       expect(oldSend).not.toHaveBeenCalled();
-      expect((await post("/internal/voice-control", {
-        ...oldIdentity, action: "connect", callId: "call-synthetic", sdp: "v=0\r\noffer",
-      })).json).toEqual({ kind: "unavailable" });
-      expect(connect).not.toHaveBeenCalled();
       expect((await post("/internal/workspace-invocation/abort", successorIdentity)).headers["x-workspace-invocation-abort-status"]).toBe("queued");
       expect((await post("/internal/workspace-invocation", buildWorkspaceJobBody(successorIdentity))).status).toBe(204);
       expect((await successorSignal.promise).aborted).toBe(true);
@@ -2080,10 +2189,36 @@ describe("startHostedContainerEntrypoint", () => {
     });
   });
 
-  it("runs the managed-container live model turn smoke through the codex exec hook", async () => {
+  it("configures native web admission with the image catalog for each model", () => {
+    const catalog = "/synthetic/catalog.json";
+    vi.stubEnv("MURPH_HOSTED_CODEX_MODEL_CATALOG_JSON", catalog);
+    try {
+      for (const [model, file] of [["gpt-6.2-sol", catalog], ["gpt-6.2-astra", catalog + ".astra"]] as const) {
+        const config = buildHostedContainerCodexShellSmokeConfig(model, "default");
+        expect(config).toContain(`model_catalog_json = "${file}"`);
+        expect(config).toContain('web_search = "live"');
+        expect(config).toContain("standalone_web_search = true");
+        expect(config).toContain("supports_standalone_web_search = true");
+        expect(config).not.toContain("service_tier =");
+        expect(buildHostedContainerCodexShellSmokeConfig(model, "priority")).toContain('service_tier = "priority"');
+      }
+      for (const model of ["gpt-6.1-sol", "gpt-6.1-terra"]) {
+        const config = buildHostedContainerCodexShellSmokeConfig(model, "flex");
+        expect(config).toContain(`model_catalog_json = "${catalog}.flex"`);
+        expect(config).toContain('service_tier = "flex"');
+      }
+      vi.stubEnv("MURPH_HOSTED_CODEX_MODEL_CATALOG_JSON", "");
+      expect(() => buildHostedContainerCodexShellSmokeConfig("gpt-6.2-sol", "default")).toThrow(/catalog/u);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([undefined, "gpt-6.2-sol", "gpt-6.2-astra", "unconfigured"])("dispatches only admitted smoke models to Codex (%s)", async selected => {
+    const model = selected ?? DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL;
     const runLiveModelTurnSmoke = vi.fn(async () => ({
       durationMs: 1_234,
-      model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+      model,
       stdoutBytes: 2_048,
     }));
     const server = await startHostedContainerEntrypoint({
@@ -2101,21 +2236,27 @@ describe("startHostedContainerEntrypoint", () => {
 
     const response = await sendHostedContainerJsonRequest({
       body: "",
+      headers: selected ? { "x-murph-smoke-model": selected } : {},
       path: "/internal/deploy-live-model-turn-smoke",
       port: address.port,
     });
 
+    if (selected === "unconfigured") {
+      expect(response.status).toBe(400);
+      expect(runLiveModelTurnSmoke).not.toHaveBeenCalled();
+      return;
+    }
     expect(response.status).toBe(200);
     expect(response.json).toEqual({
       liveModelTurn: {
         durationMs: 1_234,
-        model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+        model,
         stdoutBytes: 2_048,
       },
       ok: true,
     });
     expect(runLiveModelTurnSmoke).toHaveBeenCalledWith({
-      model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+      model,
       signal: expect.any(AbortSignal),
     });
   });
@@ -2403,9 +2544,9 @@ describe("startHostedContainerEntrypoint", () => {
     expect((smokeErrorMessage as string).length).toBeLessThanOrEqual(512);
   });
 
-  it("runs the managed-container direct R2 presigned PUT smoke through the container network", async () => {
+  it.each([4096, "4096", [4096], true])("runs the managed-container direct R2 presigned PUT smoke with byteLength %j", async (byteLength) => {
     const runDirectR2PresignedPutSmoke = vi.fn(async () => ({
-      byteLength: 4096,
+      byteLength: Number(byteLength),
       durationMs: 12,
       ok: true,
       payloadSha256: "a".repeat(64),
@@ -2427,7 +2568,7 @@ describe("startHostedContainerEntrypoint", () => {
 
     const response = await sendHostedContainerJsonRequest({
       body: JSON.stringify({
-        byteLength: 4096,
+        byteLength,
         presignedPutUrl:
           "https://example-account.r2.cloudflarestorage.com/test-bucket/snapshot.enc?X-Amz-Signature=test",
       }),
@@ -2438,7 +2579,7 @@ describe("startHostedContainerEntrypoint", () => {
     expect(response.status).toBe(200);
     expect(response.json).toEqual({
       directR2PresignedPut: {
-        byteLength: 4096,
+        byteLength: Number(byteLength),
         durationMs: 12,
         ok: true,
         payloadSha256: "a".repeat(64),
@@ -2448,11 +2589,52 @@ describe("startHostedContainerEntrypoint", () => {
       ok: true,
     });
     expect(runDirectR2PresignedPutSmoke).toHaveBeenCalledWith({
-      byteLength: 4096,
+      byteLength: Number(byteLength),
       presignedPutUrl:
         "https://example-account.r2.cloudflarestorage.com/test-bucket/snapshot.enc?X-Amz-Signature=test",
       signal: expect.any(AbortSignal),
     });
+  });
+
+  it.each([
+    ["invalid URL", { presignedPutUrl: "not-a-url" }],
+    ["unsupported URL protocol", { presignedPutUrl: "ftp://example.test/object" }],
+    ["object byte length", { byteLength: { valueOf: 1, toString: 1 } }],
+    ["null byte length", { byteLength: null }],
+    ["non-numeric byte length", { byteLength: "invalid" }],
+    ["zero byte length", { byteLength: 0 }],
+    ["fractional byte length", { byteLength: 1.5 }],
+    ["excessive byte length", { byteLength: Number.MAX_SAFE_INTEGER }],
+    ["oversized CA certificate", { tlsCaCertificatePem: "x".repeat(8193) }],
+  ])("rejects direct R2 smoke %s before network work", async (_label, fields) => {
+    const runDirectR2PresignedPutSmoke = vi.fn();
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: { runDirectR2PresignedPutSmoke },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const response = await sendHostedContainerJsonRequest({
+      body: JSON.stringify({ presignedPutUrl: "https://example.test/object", ...fields }),
+      path: "/internal/direct-r2-presigned-put-smoke",
+      port: address.port,
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.json).toMatchObject({
+      code: _label === "invalid URL" || _label === "object byte length" ? "type_error" : "runtime_error",
+      error: "Invalid request.",
+      errorName: _label === "invalid URL" || _label === "object byte length" ? "TypeError" : "ContractValidationError",
+    });
+    expect(runDirectR2PresignedPutSmoke).not.toHaveBeenCalled();
+    expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(expect.objectContaining({
+      level: "warn",
+      message: "Hosted container entrypoint rejected the direct R2 presigned PUT smoke request body.",
+    }));
   });
 
   it("rejects the removed legacy internal run alias", async () => {
@@ -2547,7 +2729,12 @@ describe("startHostedContainerEntrypoint", () => {
     );
   });
 
-  it("returns a stable invalid JSON error for malformed invocation requests", async () => {
+  it.each([
+    "/internal/workspace-invocation",
+    "/internal/runtime-wake",
+    "/internal/workspace-invocation/abort",
+    "/internal/direct-r2-presigned-put-smoke",
+  ])("returns a stable invalid JSON error for malformed requests to %s", async (requestPath) => {
     const server = await startHostedContainerEntrypoint({
       port: 0,
     });
@@ -2558,7 +2745,7 @@ describe("startHostedContainerEntrypoint", () => {
       throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
     }
 
-    const response = await fetch(`http://127.0.0.1:${address.port}/internal/workspace-invocation`, {
+    const response = await fetch(`http://127.0.0.1:${address.port}${requestPath}`, {
       body: "{]",
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -2575,6 +2762,10 @@ describe("startHostedContainerEntrypoint", () => {
       error: "Invalid JSON.",
       errorName: "SyntaxError",
     });
+    expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(expect.objectContaining({
+      level: "warn",
+      message: expect.stringContaining("rejected"),
+    }));
   });
 
   it("rejects oversized invocation requests before parsing JSON", async () => {
@@ -2797,6 +2988,90 @@ describe("startHostedContainerEntrypoint", () => {
     );
   });
 
+  it.each([
+    {
+      case: "Linux /proc/self/status",
+      expected: { processRssAnonBytes: 300 * 1024, processRssFileBytes: 40 * 1024 },
+      procStatus: "Name:\tnode\nVmRSS:\t     340 kB\nRssAnon:\t     300 kB\nRssFile:\t      40 kB\nRssShmem:\t       0 kB\n",
+    },
+    {
+      case: "unreadable /proc/self/status",
+      expected: { processRssAnonBytes: null, processRssFileBytes: null },
+      procStatus: null,
+    },
+  ])("splits V8, external, and native memory on active job diagnostics ($case)", async ({ expected, procStatus }) => {
+    const attemptId = procStatus ? "attempt-memory-diag-linux" : "attempt-memory-diag-missing";
+    const memoryUsageSpy = vi.spyOn(process, "memoryUsage").mockReturnValue({
+      arrayBuffers: 5,
+      external: 4,
+      heapTotal: 3,
+      heapUsed: 2,
+      rss: 1,
+    });
+    try {
+      const files = new Map([
+        ["/proc/self/status", procStatus],
+        ["/sys/fs/cgroup/memory.current", "4096\n"],
+        ["/sys/fs/cgroup/memory.max", "max\n"],
+      ]);
+      const server = await startHostedContainerEntrypoint({
+        port: 0,
+        runtime: {
+          prepareWorkspaceRestore: createTestHostedWorkspaceRestorePreparer(),
+          processApi: {
+            async readFile(filePath) {
+              const contents = files.get(filePath);
+              if (typeof contents !== "string") {
+                throw Object.assign(new Error("missing"), { code: "ENOENT" });
+              }
+              return contents;
+            },
+          },
+          runWorkspaceInvocation: vi.fn().mockResolvedValue(buildWorkspaceRunnerResult()),
+        },
+      });
+      servers.push(server);
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+      }
+
+      const response = await sendHostedContainerJsonRequest({
+        body: JSON.stringify(buildWorkspaceJobBody({ attemptId })),
+        path: "/internal/workspace-invocation",
+        port: address.port,
+      });
+
+      expect(response.status).toBe(200);
+      const readDiagnostics = () => mocks.emitHostedExecutionStructuredLog.mock.calls
+        .map(([input]) => input.details)
+        .filter((details) =>
+          details?.lifecycleStage === "entrypoint-active-job-diagnostic"
+          && details?.workspaceAttemptId === attemptId);
+      await vi.waitFor(() => {
+        expect(readDiagnostics().map((details) => details?.stage)).toEqual([
+          "active-job-started",
+          "active-job-finished",
+        ]);
+      });
+      for (const details of readDiagnostics()) {
+        expect(details).toMatchObject({
+          cgroupMemoryCurrentBytes: 4096,
+          cgroupMemoryMaxBytes: null,
+          processArrayBuffersBytes: 5,
+          processExternalBytes: 4,
+          processHeapTotalBytes: 3,
+          processHeapUsedBytes: 2,
+          processRssBytes: 1,
+          v8HeapSizeLimitBytes: getHeapStatistics().heap_size_limit,
+          ...expected,
+        });
+      }
+    } finally {
+      memoryUsageSpy.mockRestore();
+    }
+  });
+
   it("rejects malformed workspace snapshot diagnostics keys before direct invocation", async () => {
     const runHostedWorkspaceInvocation = vi
       .spyOn(hostedInvocation, "runHostedWorkspaceInvocation")
@@ -2832,14 +3107,14 @@ describe("startHostedContainerEntrypoint", () => {
 
       expect(response.status).toBe(400);
       await expect(response.json()).resolves.toMatchObject({
-        code: "type_error",
+        code: "runtime_error",
         details: {
           errorDetail: expect.stringContaining(
             "workspaceSnapshotPathHashSecret must be a 64-character lowercase hexadecimal derived diagnostics key",
           ),
         },
         error: "Invalid request.",
-        errorName: "TypeError",
+        errorName: "ContractValidationError",
       });
       expect(runHostedWorkspaceInvocation).not.toHaveBeenCalled();
     } finally {
@@ -3095,6 +3370,87 @@ describe("startHostedContainerEntrypoint", () => {
     }
   });
 
+  it.each([
+    [new ContractValidationError("Parser bug."), "runtime_error"],
+    [new TypeError("Parser bug."), "type_error"],
+    [new RangeError("Parser bug."), "range_error"],
+    [new URIError("Parser bug."), "uri_error"],
+    [new SyntaxError("Parser bug."), "syntax_error"],
+  ])("reports a decoder %s as a server fault", async (error, code) => {
+    const runWorkspaceInvocation = vi.fn();
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: {
+        parseRunnerJobInput: () => {
+          if (error instanceof ContractValidationError) return Object.defineProperty({}, "request", { get() { throw error; } }) as never;
+          throw error;
+        },
+        runWorkspaceInvocation,
+      },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const response = await sendHostedContainerJsonRequest({
+      body: JSON.stringify({ hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION, job: {} }),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+
+    expect(response.status).toBe(500);
+    expect(response.json).toMatchObject({
+      code,
+      details: { errorDetail: "Parser bug." },
+      error: "Internal error.",
+      errorName: (error as Error).name,
+    });
+    expect(runWorkspaceInvocation).not.toHaveBeenCalled();
+    expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(expect.objectContaining({
+      error,
+      level: "error",
+      message: "Hosted container entrypoint rejected the request body.",
+    }));
+  });
+
+  it("answers explicit request rejection through the existing decode envelope", async () => {
+    const parseRunnerJobInput = vi.fn((value: unknown) => parseInput(value, () => {
+      throw new ContractValidationError("Invalid shape.");
+    }));
+    const runWorkspaceInvocation = vi.fn();
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: { parseRunnerJobInput, runWorkspaceInvocation },
+    });
+    servers.push(server);
+    const address = server.address();
+
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const response = await fetch(`http://127.0.0.1:${address.port}/internal/workspace-invocation`, {
+      body: JSON.stringify({ hostedRuntimeArchitectureVersion: HOSTED_RUNTIME_ARCHITECTURE_VERSION, job: {} }),
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+      },
+      method: "POST",
+    });
+
+    expect(response.status).toBe(400);
+    // Preserve the validator diagnostics after boundary translation.
+    await expect(response.json()).resolves.toMatchObject({
+      code: "runtime_error",
+      details: { errorDetail: "Invalid shape." },
+      error: "Invalid request.",
+      errorName: "ContractValidationError",
+    });
+    expect(parseRunnerJobInput).toHaveBeenCalledTimes(1);
+    expect(runWorkspaceInvocation).not.toHaveBeenCalled();
+  });
+
   it("returns a stable invalid request error when the run body is not an object", async () => {
     const server = await startHostedContainerEntrypoint({
       port: 0,
@@ -3116,12 +3472,12 @@ describe("startHostedContainerEntrypoint", () => {
 
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({
-      code: "type_error",
+      code: "runtime_error",
       details: {
         errorDetail: "Hosted container runner request must be an object.",
       },
       error: "Invalid request.",
-      errorName: "TypeError",
+      errorName: "ContractValidationError",
     });
   });
 
@@ -3184,12 +3540,12 @@ describe("startHostedContainerEntrypoint", () => {
 
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({
-      code: "type_error",
+      code: "runtime_error",
       details: {
         errorDetail: expect.stringContaining("config.userEnv.OPENAI_API_KEY must be a string"),
       },
       error: "Invalid request.",
-      errorName: "TypeError",
+      errorName: "ContractValidationError",
     });
   });
 
@@ -3567,7 +3923,7 @@ describe("startHostedContainerEntrypoint", () => {
     ["GET", "/health", "health", 200],
     ["POST", "/internal/runtime-wake", "runtime-wake", 400],
     ["POST", "/internal/workspace-invocation/abort", "workspace-invocation-abort", 400],
-    ["POST", "/internal/voice-control", "voice-control", 400],
+    ["POST", "/internal/voice-control", "unknown", 404],
     ["POST", "/internal/deploy-codex-shell-smoke", "codex-shell-smoke", 500],
     ["POST", "/internal/deploy-live-model-turn-smoke", "live-model-smoke", 500],
     ["POST", "/internal/direct-r2-presigned-put-smoke", "direct-r2-smoke", 400],

@@ -911,3 +911,48 @@ it('honors rejected local evidence and propagates materialization control flow',
     materializeWorkspaceArtifacts: async () => { throw interrupted },
   })).rejects.toBe(interrupted)
 })
+
+it('budgets group inline images to 6 and avoids original detail on group photos', async () => {
+  const vaultRoot = await createTempVaultRoot()
+  const bundles = []
+  for (let ordinal = 1; ordinal <= 8; ordinal += 1) {
+    const rawPath = `raw/inbox/group-burst/0${ordinal}__photo.jpg`
+    await writeVaultFile(vaultRoot, rawPath, Buffer.from([0xff, 0xd8, 0xff, 0xdb]))
+    bundles.push(await buildAssistantInputAttachmentPromptBundle({
+      attachment: createAttachmentEvidence({
+        kind: 'image',
+        mime: 'image/jpeg',
+        ordinal,
+        rawPath,
+      }),
+      vaultRoot,
+    }))
+  }
+
+  const singleGroup = await prepareAssistantInputMultimodalUserMessageContent({
+    attachmentSources: [bundles[0]!],
+    groupConversation: true,
+    prompt: 'Single group photo',
+    vaultRoot,
+  })
+  const singleImages = (singleGroup.userMessageContent ?? []).filter((part) => part.type === 'image')
+  expect(singleImages).toHaveLength(1)
+  expect(singleImages[0]).toMatchObject({ detail: 'high' })
+
+  const burstGroup = await prepareAssistantInputMultimodalUserMessageContent({
+    attachmentSources: bundles,
+    groupConversation: true,
+    prompt: 'Eight group photos',
+    vaultRoot,
+  })
+  const burstImages = (burstGroup.userMessageContent ?? []).filter((part) => part.type === 'image')
+  expect(burstImages).toHaveLength(6)
+  expect(burstImages.every((img) => img.detail === 'high')).toBe(true)
+  expect(
+    (burstGroup.userMessageContent ?? []).some(
+      (part) =>
+        part.type === 'text' &&
+        part.text.includes('2 additional group image attachment(s) were omitted'),
+    ),
+  ).toBe(true)
+})

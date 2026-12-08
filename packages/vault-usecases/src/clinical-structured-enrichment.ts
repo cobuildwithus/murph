@@ -3,14 +3,17 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
-  CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalFhirResourceText, clinicalFhirResourceExtractionText, clinicalRawPathSchema,
-  externalRefForFhir, hashClinicalFhirPatientId, normalizeClinicalFhirPatientReference,
-  resolveClinicalFhirSourceRevision, selectClinicalFhirResource, indexClinicalFhirResources,
+  CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, classifyClinicalFhirSourceRevision, clinicalFhirResourceText, clinicalFhirResourceExtractionText,
+  clinicalRawPathSchema, externalRefForFhir, hashClinicalFhirPatientId, normalizeClinicalFhirPatientReference,
+  resolveClinicalFhirSourceRevision, indexClinicalFhirResources,
   type ClinicalImportPlan, type ClinicalRawManifest,
 } from "@murphai/clinical-records";
-import { isWritableIsoDateTime } from "@murphai/contracts";
+import { compareIsoTimestampsAscending, isWritableIsoDateTime } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 import { findEventByExternalRef, resolveVaultPathOnDisk } from "@murphai/core";
+
+import { readPageOnce, type ClinicalPageReads } from "./clinical-page-reads.ts";
+import { clinicalSourceDigest, createClinicalSourceDigests } from "./clinical-source-resources.ts";
 
 export const clinicalStructuredSourceSchema = z.object({
   rawRef: clinicalRawPathSchema,
@@ -43,20 +46,24 @@ export function clinicalStructuredSources(plan: ClinicalImportPlan, pages: Reado
   });
 }
 
-/** Bind one model assignment to immutable source bytes and a still-active canonical source note. */
-export async function attestClinicalStructuredSource(input: {
-  vaultRoot: string; manifestPath: string; manifest: ClinicalRawManifest; source: ClinicalStructuredSource;
+/** Parsed resource pages of one job, so a caller reading many of its sources parses each page once. */
+export type ClinicalStructuredPages = ClinicalPageReads<{ absolutePath: string; byteLength: number; resources: ReturnType<typeof indexClinicalFhirResources> }>;
+
+/**
+ * What a structured source's manifest-bound bytes fix: its resource, revision
+ * and clinical date. It reads no canonical state.
+ */
+export async function readClinicalStructuredSourceFile(input: {
+  vaultRoot: string; manifestPath: string; manifest: ClinicalRawManifest; source: ClinicalStructuredSource; pages?: ClinicalStructuredPages;
 }) {
   const source = clinicalStructuredSourceSchema.parse(input.source);
   const files = input.manifest.resourceFiles.filter((file) => file.resourceType === source.resourceType
     && path.posix.join(path.posix.dirname(input.manifestPath), file.relativePath) === source.rawRef);
   if (files.length !== 1) throw new Error("Clinical structured source is not manifest-bound.");
-  const resolved = await resolveVaultPathOnDisk(input.vaultRoot, source.rawRef);
-  const info = await stat(resolved.absolutePath);
-  if (!info.isFile() || info.size > CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES) throw new Error("Clinical structured page exceeds its bound.");
-  const bytes = await readFile(resolved.absolutePath);
-  if (bytes.length > CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES || hash(bytes) !== files[0]!.sha256) throw new Error("Clinical structured page integrity mismatch.");
-  const resource = selectClinicalFhirResource(bytes.toString("utf8"), source.resourceType, source.resourceId);
+  const page = await readPageOnce(input.pages, `${source.rawRef}\n${files[0]!.sha256}`,
+    () => readClinicalStructuredPage(input.vaultRoot, source.rawRef, files[0]!.sha256));
+  const resource = page.resources.get(`${source.resourceType}/${source.resourceId}`);
+  if (!resource) throw new Error("Clinical resource selection is not unique.");
   const text = clinicalFhirResourceText(resource);
   if (Buffer.byteLength(text) > 600_000 || hash(text) !== source.sha256) throw new Error("Clinical structured resource integrity mismatch.");
   const subject = object(resource.subject) ? resource.subject : object(resource.patient) ? resource.patient : undefined;
@@ -64,25 +71,64 @@ export async function attestClinicalStructuredSource(input: {
     fhirBaseUrlHash: input.manifest.fhirBaseUrlHash, reference: subject.reference,
   }) : null;
   if (!patient || hashClinicalFhirPatientId(patient) !== input.manifest.patientIdHash) throw new Error("Clinical structured patient binding mismatch.");
-  const revision = resolveClinicalFhirSourceRevision({ lastUpdated: object(resource.meta) ? resource.meta.lastUpdated : undefined, fetchedAt: input.manifest.fetchedAt });
+  const lastUpdated = object(resource.meta) ? resource.meta.lastUpdated : undefined;
+  const revision = resolveClinicalFhirSourceRevision({ lastUpdated, fetchedAt: input.manifest.fetchedAt, sourceSystem: input.manifest.sourceSystem });
   if (!revision) throw new Error("Clinical structured revision is unavailable.");
-  const parentExternalRef = externalRefForFhir({ sourceSystem: input.manifest.sourceSystem,
+  const ref = externalRefForFhir({ connectionId: input.manifest.connectionId, sourceSystem: input.manifest.sourceSystem,
     fhirBaseUrlHash: input.manifest.fhirBaseUrlHash, patientIdHash: input.manifest.patientIdHash,
     resourceType: source.resourceType, resourceId: source.resourceId, version: revision });
-  const eligible = await hasActiveClinicalSourceParent(input.vaultRoot, source, parentExternalRef, revision);
-  return { documentPath: resolved.absolutePath, extractedText: clinicalFhirResourceExtractionText(resource),
-    source: { rawRef: source.rawRef, sha256: files[0]!.sha256, byteLength: bytes.length, mediaType: "application/fhir+json", resource: source },
-    parent: { eligible, reason: eligible ? undefined : "Clinical structured source parent is withdrawn, changed or unavailable.",
-      parentExternalRef, parentRevision: revision, retrievedAt: input.manifest.fetchedAt,
-      clinicalOccurredAt: clinicalDate(resource) } };
+  return { source, resource, ref, revision, retrievalDated: classifyClinicalFhirSourceRevision(lastUpdated).source === "batch",
+    documentPath: page.absolutePath, mediaType: "application/fhir+json" as const, clinicalOccurredAt: clinicalDate(resource),
+    stored: { rawRef: source.rawRef, sha256: files[0]!.sha256, byteLength: page.byteLength } };
 }
 
-async function hasActiveClinicalSourceParent(vaultRoot: string, source: ClinicalStructuredSource, parentExternalRef: ReturnType<typeof externalRefForFhir>, revision: string): Promise<boolean> {
-  const parent = await findEventByExternalRef({ vaultRoot, ...parentExternalRef, facet: null, includeDeleted: true });
-  return parent?.kind === "note" && parent.noteType?.startsWith("fhir_") === true
+async function readClinicalStructuredPage(vaultRoot: string, rawRef: string, sha256: string) {
+  const resolved = await resolveVaultPathOnDisk(vaultRoot, rawRef);
+  const info = await stat(resolved.absolutePath);
+  if (!info.isFile() || info.size > CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES) throw new Error("Clinical structured page exceeds its bound.");
+  const bytes = await readFile(resolved.absolutePath);
+  if (bytes.length > CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES || hash(bytes) !== sha256) throw new Error("Clinical structured page integrity mismatch.");
+  return { absolutePath: resolved.absolutePath, byteLength: bytes.length, resources: indexClinicalFhirResources(bytes.toString("utf8")) };
+}
+
+/** Bind one model assignment to immutable source bytes and a still-active canonical source note. */
+export async function attestClinicalStructuredSource(input: Parameters<typeof readClinicalStructuredSourceFile>[0]) {
+  const file = await readClinicalStructuredSourceFile(input);
+  const { source, ref, revision } = file;
+  const active = await readActiveClinicalSourceRevision({ vaultRoot: input.vaultRoot, manifest: input.manifest, source, ref,
+    resource: file.resource, retrievalDated: file.retrievalDated });
+  const parentRevision = active ?? revision;
+  return { documentPath: file.documentPath, extractedText: clinicalFhirResourceExtractionText(file.resource),
+    source: { ...file.stored, mediaType: file.mediaType, resource: source },
+    parent: { eligible: active !== undefined, reason: active !== undefined ? undefined : "Clinical structured source parent is withdrawn, changed or unavailable.",
+      parentExternalRef: { ...ref, version: parentRevision }, parentRevision, retrievedAt: input.manifest.fetchedAt,
+      ...(active !== undefined && active !== revision ? { boundToEarlierRead: true } : {}),
+      clinicalOccurredAt: file.clinicalOccurredAt } };
+}
+
+/**
+ * The parent revision derived facts bind to, or undefined when the source note
+ * is withdrawn or was replaced by a newer revision. A later retrieval that reads
+ * the same source leaves the earlier revision active, so a retrieval-dated
+ * source binds to it only when the parent's stored resource equals this one.
+ */
+async function readActiveClinicalSourceRevision(input: { vaultRoot: string; manifest: ClinicalRawManifest;
+  source: ClinicalStructuredSource; ref: ReturnType<typeof externalRefForFhir>; resource: Record<string, unknown>; retrievalDated: boolean;
+}): Promise<string | undefined> {
+  const { source, ref } = input;
+  const { version: _version, ...identity } = ref;
+  const parent = await findEventByExternalRef({ vaultRoot: input.vaultRoot, ...identity, facet: null, includeDeleted: true });
+  const active = parent?.externalRef?.version;
+  const label = `${source.resourceType}/${source.resourceId}`;
+  const evidence = parent?.evidence?.find((item) => item.sourceLabel === label);
+  const current = parent?.kind === "note" && parent.noteType?.startsWith("fhir_") === true
     && !["DocumentReference", "DiagnosticReport"].includes(source.resourceType)
-    && parent.lifecycle?.state !== "deleted" && parent.externalRef?.version === revision
-    && parent.evidence?.some((evidence) => evidence.sourceLabel === `${source.resourceType}/${source.resourceId}`) === true;
+    && parent.lifecycle?.state !== "deleted" && evidence !== undefined;
+  if (!current || !active) return undefined;
+  if (active === ref.version) return active;
+  const earlier = input.retrievalDated && isWritableIsoDateTime(active) && compareIsoTimestampsAscending(active, ref.version) < 0;
+  return earlier && await createClinicalSourceDigests(input.vaultRoot, input.manifest)(evidence) === clinicalSourceDigest(input.resource)
+    ? active : undefined;
 }
 
 function clinicalDate(resource: Record<string, unknown>): string | undefined {

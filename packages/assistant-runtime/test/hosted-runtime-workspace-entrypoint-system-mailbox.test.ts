@@ -1,4 +1,5 @@
 import {
+  createWorkspaceRunRequest,
   TEST_NOW,
   TEST_USER_ID,
   createBrowserVaultReplicaRef,
@@ -50,119 +51,80 @@ import {
 
 import assert from "node:assert/strict";
 import { listCanonicalEntities } from "@murphai/query";
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  addCaptureWithLookup,
-  CURRENT_VAULT_FORMAT_VERSION,
-  HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
-  buildIntegrationEvidencePart,
-  buildIntegrationIngestRecord,
-  findCaptureByLookup,
+  addMeal,
   findEventByExternalRef,
   initializeVault,
   applyCanonicalWriteBatch,
   patchAutomation,
-  readJsonlRecords,
-  repairVault,
   runCanonicalWrite,
   showAutomation,
   upsertAutomation,
-  validateVault,
 } from "@murphai/core";
 import {
   buildHostedExecutionAssistantNotificationRequestedWake,
   buildHostedExecutionDailyMetricReportedWake,
   buildHostedExecutionGroupJournalFactRecordedWake,
-  buildHostedExecutionLinqConversationMessageWake,
-  buildHostedExecutionMemberActivatedWake,
   buildHostedExecutionMemberActionRequestedWake,
   buildHostedExecutionMemberChannelsUpdatedWake,
   buildHostedExecutionRuntimeControlWake,
-  deriveHostedExecutionErrorCode,
   type HostedExecutionWake,
 } from "@murphai/hosted-execution";
+import { clinicalChangeDeliveryKey, CLINICAL_REPLY_DEFERRED } from "@murphai/hosted-execution/clinical-records-boundary";
+import { HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON } from "@murphai/hosted-execution/orchestration-control";
 import {
   HOSTED_VAULT_SHARE_FIRST_MATERIALIZATION_MODE,
   type HostedVaultShareDeliverRequest,
 } from "@murphai/hosted-execution/vault-share";
 import {
-  appendAssistantTranscriptEntries,
   createAssistantOutboxIntent,
   ensureAutomaticMealCloseoutAutomation,
   getAssistantCronStatus,
-  listAssistantTranscriptEntries,
   MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
   listAssistantOutboxIntents,
   markAssistantOutboxIntentSentById,
-  readAssistantContextSnapshotState,
-  refreshAssistantContextSnapshotBestEffort,
-  recordHostedMailboxAssistantInputItem,
   saveAssistantOutboxIntent,
-  saveAssistantSession,
-  type AssistantHostedImageGenerationLauncher,
   type RunAssistantAutomationPassInput,
 } from "@murphai/assistant-engine";
 import {
   resolveAssistantStatePaths,
   sha256HostedBundleHex,
-  createHostedPortableWorkspaceManifestFromBundle,
   listPendingAssistantRuntimeIssueRecords,
   restoreHostedBundleRoots,
-  restoreHostedExecutionContext,
-  snapshotHostedPortableWorkspaceDelta,
-  snapshotHostedBundleRoots,
   writePendingAssistantRuntimeIssueRecord,
-  writeHostedBundleTextFile,
 } from "@murphai/runtime-state/node";
 import {
-  HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA,
   HOSTED_MAILBOX_PAYLOAD_SCHEMA,
-  readHostedRuntimeFailurePhaseCode,
   type HostedMailboxFetchRequest,
-  type HostedMailboxFetchResponse,
   type HostedMailboxItem,
-  type HostedMailboxPayloadFetchRequest,
-  type HostedMailboxPayloadFetchResponse,
-  type HostedRuntimeRedactedJson,
-  type HostedRuntimeLatencyTraceRequest,
   type HostedRuntimeLogRequest,
-  type HostedRuntimeAssistantConfigurationControlRequest,
-  type HostedRuntimeAssistantConfigurationSnapshot,
-  type HostedRuntimeAssistantConfigurationToolResponse,
   type HostedWorkspaceCheckpointRequest,
   type HostedWorkspaceCheckpointResponse,
-  type HostedWorkspaceReadResponse,
-  type HostedWorkspaceInvocationRequest,
   type HostedWorkspaceState,
 } from "@murphai/hosted-execution/runtime-control";
 import {
   buildHostedWorkspaceSnapshotV2Aad,
   HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
-  HOSTED_WORKSPACE_SNAPSHOT_UPLOAD_KIND,
-  HOSTED_WORKSPACE_SNAPSHOT_V2_AAD_PURPOSE,
   HOSTED_WORKSPACE_SNAPSHOT_V2_ENCRYPTION_SCHEME,
-  HOSTED_WORKSPACE_SNAPSHOT_V2_REF_SCHEMA,
   type HostedWorkspaceSnapshotV2Ref,
 } from "@murphai/hosted-execution/workspace-snapshot-v2";
 import {
-  buildHostedExecutionLayeredSnapshotRef,
-  buildHostedExecutionWorkingSnapshotRef,
   isHostedWorkspaceSnapshotV2Ref,
-  readHostedExecutionSnapshotBaseRef,
 } from "@murphai/hosted-execution/parsers";
 import { describe, expect, test, vi } from "vitest";
 import * as hostedExecution from "@murphai/hosted-execution";
 import {
   createCoalescingRuntimeWakeSignal,
-  HostedRuntimeCheckpointInterruptedByWakeError,
-  HostedWorkspaceRuntimeJobWorkspaceVersionMismatchError,
-  HostedWorkspaceRunnerUserMismatchError,
-  drainHostedRuntimeDeferredUsageCompletionsBestEffort,
-  parseHostedAssistantWorkspaceRuntimeJobInput,
-  type HostedWorkspaceRuntimeJobOptions,
-  type HostedWorkspaceSnapshotCheckpointRequestBuilderInput,
 } from "../src/hosted-runtime.ts";
 import {
   runHostedWorkspaceAssistantPhase,
@@ -172,18 +134,11 @@ import {
   type HostedWorkspaceSnapshotArchiveBuilder,
 } from "../src/hosted-runtime/snapshot-bridge.ts";
 import {
-  markHostedWorkspaceLiveRuntimeStateDirtyForSnapshotRefBestEffort,
-  restoreHostedWorkspaceRuntimeJobWorkspace,
   writeHostedWorkspaceCleanCheckpointMarkerBestEffort,
 } from "../src/hosted-runtime/workspace-restore.ts";
 import {
   createEmptyHostedMailboxImportState,
-  HOSTED_MAILBOX_IMPORT_STATE_SCHEMA,
-  HOSTED_MAILBOX_IMPORT_STATE_SCHEMA_VERSION,
-  HOSTED_MAILBOX_IMPORT_STATE_RELATIVE_PATH,
   readHostedMailboxImportState,
-  writeHostedMailboxImportState,
-  type HostedMailboxImportState,
 } from "../src/hosted-runtime/mailbox-state.ts";
 import type {
   HostedMailboxResolvedImportItem,
@@ -202,9 +157,7 @@ import {
   updateHostedSystemMailboxState,
 } from "../src/hosted-runtime/system-mailbox-state.ts";
 import {
-  HostedRuntimeArtifactReadError,
   type HostedRuntimeDeviceSyncPort,
-  type HostedRuntimePlatform,
   type HostedRuntimeWorkspacePort,
   type HostedRuntimeWorkspaceSnapshotPort,
 } from "../src/hosted-runtime-contracts.ts";
@@ -214,10 +167,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     const events: string[] = [];
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
     const items = [
-      createMailboxItem({
-        id: "mailbox_item_entrypoint_001",
-        laneSeq: "1",
-      }),
+      createMailboxItem({}),
     ];
     const workspacePort = createWorkspacePort({
       checkpointRequests,
@@ -250,8 +200,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
               maxMailboxItems: 10,
             },
             leaseGeneration: "7",
-            userId: TEST_USER_ID,
-            workspaceVersion: "0",
           },
         }),
         {
@@ -437,8 +385,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
               maxMailboxItems: 10,
             },
             leaseGeneration: "7",
-            userId: TEST_USER_ID,
-            workspaceVersion: "0",
           },
         }),
         {
@@ -536,9 +482,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
 
     const conversationItem = createMailboxItem({
       id: "mailbox_item_entrypoint_image_only_001",
-      kind: "conversation.message",
-      lane: "conversation",
-      laneSeq: "1",
     });
     const systemItem = createMailboxItem({
       id: "mailbox_item_entrypoint_member_activated_001",
@@ -555,10 +498,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
             budget: {
               maxMailboxItems: 10,
             },
-            runnerIdleTtlMs: 1,
             leaseGeneration: "7",
-            userId: TEST_USER_ID,
-            workspaceVersion: "0",
           },
         }),
         {
@@ -831,6 +771,24 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           },
           async importItem(item) {
             imported.push(`${item.item.lane}:${item.item.kind}`);
+            const photoStagingDir = await mkdtemp(path.join(tmpdir(), "murph-meal-photo-"));
+            try {
+              const photoPath = path.join(photoStagingDir, "synthetic-meal.jpg");
+              await writeFile(photoPath, "synthetic meal photo");
+              await addMeal({
+                externalRef: {
+                  resourceId: "synthetic-system-mailbox-meal-photo",
+                  resourceType: "photo",
+                  system: "meal-photo-capture",
+                },
+                occurredAt: TEST_NOW,
+                photoPath,
+                source: "device",
+                vaultRoot,
+              });
+            } finally {
+              await removeTempRoot(photoStagingDir);
+            }
             await ensureAutomaticMealCloseoutAutomation({
               defaultRoute: {
                 channel: "linq",
@@ -868,9 +826,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
                 mealPhotoItem,
                 createMailboxItem({
                   id: "mailbox_item_system_mailbox_only_conversation",
-                  kind: "conversation.message",
-                  lane: "conversation",
-                  laneSeq: "1",
                 }),
               ],
             }),
@@ -1475,7 +1430,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         const pending = (await readHostedSystemMailboxState(vaultRoot)).pending;
         assert.equal(pending.length, 2);
         assert.deepEqual(pending.find((item) => item.itemId === deviceItem.id), {
-          ...retainedBefore, attemptCount: 2,
+          ...retainedBefore, attemptCount: 2, consecutiveFailureCount: 1,
           lastErrorCode: "HOSTED_SYSTEM_MAILBOX_AMBIGUOUS",
           lastErrorMessage: "Hosted device-sync control-plane sync requires a configured hosted device-sync control-plane port.",
           nextAttemptAt: "2026-04-27T00:01:00.000Z",
@@ -1673,10 +1628,11 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         const recovered = (await readHostedSystemMailboxState(vaultRoot)).pending;
         assert.ok(recovered.some((item) => item.itemId === owner.id));
         const recoveredOwner = recovered.find((item) => item.itemId === owner.id);
-        assert.deepEqual(recoveredOwner?.wake.kind === "device-sync.wake" ? recoveredOwner.wake.hint?.jobs : null, futureJobs);
+        assert.deepEqual(recoveredOwner?.wake.kind === "device-sync.wake" ? recoveredOwner.wake.hint?.jobs : null,
+          futureJobs.map((job) => ({ ...job, attempts: 0 })));
         assert.equal(currentWorkspace.redactedStatus?.hostedMailboxSystemImportedSeq, "2");
         if (scenario === "followup_failure") {
-          assert.equal(providerFetch.mock.calls.length, 4, "restored recording must not rerun admitted device work");
+          assert.equal(providerFetch.mock.calls.length, 3, "restored recording must not rerun admitted device work");
           assert.equal(effectsFinished, 1, "restored import progress must not repeat effects");
           assert.equal(recovered.length, 1, "recovered recording compacts the checkpointed late request");
         }
@@ -1702,7 +1658,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       assert.equal(typeof returnTiming.details?.checkpointStage,
         returnTiming.details?.checkpointMs === undefined ? "undefined" : "string");
       assert.equal(lateArrived, true);
-      assert.equal(providerFetch.mock.calls.length, 4, "one Junction summary pass plus source authority and historical status reads");
+      assert.equal(providerFetch.mock.calls.length, 3, "one Junction summary pass plus source authority and historical status reads");
       assert.equal(canonicalNextReconcileAt, cadenceAt);
       assert.equal(effectsFinished, 1, "each imported prefix finishes effects once after checkpoint");
       assert.equal(result.redactedStatus?.hostedMailboxSystemImportedSeq, "2");
@@ -1710,7 +1666,8 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       const pending = (await readHostedSystemMailboxState(vaultRoot)).pending;
       const retained = pending.find((item) => item.itemId === owner.id);
       assert.ok(retained);
-      assert.deepEqual(retained.wake.kind === "device-sync.wake" ? retained.wake.hint?.jobs : null, futureJobs);
+      assert.deepEqual(retained.wake.kind === "device-sync.wake" ? retained.wake.hint?.jobs : null,
+        futureJobs.map((job) => ({ ...job, attempts: 0 })));
       const uncovered = ["equal", "manual", "new_epoch", "other_connection"].includes(scenario);
       assert.deepEqual(pending.filter((item) => item.itemId !== owner.id).map((item) => item.itemId), uncovered ? [lateItem.id] : []);
       assert.equal(checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemHandledThroughSeq, uncovered ? "1" : "2");
@@ -1723,7 +1680,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         await rm(vaultRoot, { recursive: true, force: true });
         await mkdir(vaultRoot, { recursive: true });
         const restored = await runPass();
-        assert.equal(providerFetch.mock.calls.length, 4);
+        assert.equal(providerFetch.mock.calls.length, 3);
         assert.equal(effectsFinished, 1);
         assert.deepEqual((await readHostedSystemMailboxState(vaultRoot)).pending, pending);
         assert.equal(restored.redactedStatus?.hostedMailboxSystemImportedSeq, "2");
@@ -1968,9 +1925,9 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         assert.equal(checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemHandledThroughSeq, "3");
         return;
       }
-      assert.equal(baseDeviceSyncPort.fetchSnapshotCalls, schedule === "connected" ? 6 : retainedRetry ? 5 : 1);
+      assert.equal(baseDeviceSyncPort.fetchSnapshotCalls, schedule === "connected" ? 5 : retainedRetry ? 4 : 1);
       assert.equal(fetchDirtyStatesCalls, 1);
-      assert.equal(providerFetch.mock.calls.length, schedule === "connected" ? 6 : retainedRetry ? 4 : 0);
+      assert.equal(providerFetch.mock.calls.length, schedule === "connected" ? 5 : retainedRetry ? 3 : 0);
       assert.equal(result.status, retainedRetry ? "scheduled" : "idle");
       if (retainedRetry) {
         assert.ok(result.nextWakeAt);
@@ -1994,7 +1951,8 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         if (schedule === "equal") {
           assert.ok(Date.parse(pending[0]?.nextAttemptAt ?? "") > Date.parse(TEST_NOW));
         } else assert.equal(pending[0]?.nextAttemptAt, result.nextWakeAt);
-        assert.deepEqual(pending[0]?.wake.kind === "device-sync.wake" ? pending[0].wake.hint?.jobs : null, futureJobs);
+        assert.deepEqual(pending[0]?.wake.kind === "device-sync.wake" ? pending[0].wake.hint?.jobs : null,
+          futureJobs.map((job) => ({ ...job, attempts: 0 })));
         assert.deepEqual(checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemDeviceSyncContinuationSeqs, ["1"]);
       } else {
         assert.deepEqual(pending, []);
@@ -2048,7 +2006,8 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         const continued = (await readHostedSystemMailboxState(vaultRoot)).pending;
         assert.equal(continued.length, 1);
         assert.equal(continued[0]?.itemId, deviceItem.id);
-        assert.deepEqual(continued[0]?.wake.kind === "device-sync.wake" ? continued[0].wake.hint?.jobs : null, futureJobs);
+        assert.deepEqual(continued[0]?.wake.kind === "device-sync.wake" ? continued[0].wake.hint?.jobs : null,
+          futureJobs.map((job) => ({ ...job, attempts: 0 })));
         assert.equal(providerPaths.filter((entry) => new URL(entry).searchParams.get("start_date")?.startsWith(retryAt.slice(0, 10))).length, 0);
         assert.equal(checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemHandledThroughSeq, "3");
         assert.equal(canonicalNextReconcileAt, continued[0]?.wake.kind === "device-sync.wake"
@@ -2264,28 +2223,12 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         fetchRequests.map((request) => request.lanes.map((lane) => lane.lane)),
         [["system"]],
       );
-      assert.deepEqual(
-        (await readHostedSystemMailboxState(vaultRoot)).pending.map((item) =>
-          item.itemId
-        ),
-        [refreshItem.id],
-      );
-      assert.equal(
-        checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemHandledThroughSeq,
-        "1",
-      );
       assert.ok(browserWriteCalls >= 1);
       assert.ok(browserPublishCalls >= 1);
       assert.ok(
         requireEventIndex(events, "workspace.checkpoint")
           < requireEventIndex(events, "browser-vault.publish:1"),
       );
-      assert.equal(firstResult.status, "scheduled");
-
-      const secondResult = await runSystemPass(
-        "attempt_group_journal_model_free_second",
-      );
-
       assert.deepEqual((await readHostedSystemMailboxState(vaultRoot)).pending, []);
       assert.equal(
         checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemHandledThroughSeq,
@@ -2293,24 +2236,36 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       );
       expect(mocks.prepareHostedCodexRuntimeEnvironment).not.toHaveBeenCalled();
       expect(mocks.prepareHostedCodexAssistantProcess).not.toHaveBeenCalled();
-      assert.equal(secondResult.status, "idle");
-      assert.equal(secondResult.nextWakeAt, null);
-      assert.equal(secondResult.nextWakeReason ?? null, null);
+      assert.equal(firstResult.status, "idle");
+      assert.equal(firstResult.nextWakeAt, null);
+      assert.equal(firstResult.nextWakeReason ?? null, null);
     } finally {
       vi.useRealTimers();
       await removeTempRoot(vaultRoot);
     }
   });
 
-  test("blocked system mailbox mode delivers one exact group-join confirmation without draining a generic notification", async () => {
+  test.each(["group join", "age ready", "age ready overnight", "health win", "health win link fallback", "health goals"])("blocked system mailbox mode delivers one exact %s while a generic notification and a records review wait for allowance", async (kind) => {
+    const ageReady = kind.startsWith("age ready");
+    const overnight = kind === "age ready overnight";
+    const healthWin = kind.startsWith("health win");
+    const linkFallback = kind === "health win link fallback";
+    const healthGoals = kind === "health goals";
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
     const events: string[] = [];
-    const exactText = "You are now part of the synthetic group.";
+    const winQuestion = "Would you like to share your new win?";
+    const winLink = `https://www.withmurph.ai/wins/${"a".repeat(43)}`;
+    const exactText = healthWin
+      ? `${winQuestion}\n${winLink}`
+      : ageReady ? "Your estimate is ready in Health."
+      : healthGoals ? "New week: 8k steps on 5 days." : "You are now part of the synthetic group.";
     const deliveryBodies: unknown[] = [];
-    const exactDeliveryKey = "group-join:membership_blocked_exact";
-    const exactDedupeKey =
-      `assistant.notification.requested:${exactDeliveryKey}`;
+    const exactDeliveryKey = healthWin
+      ? `health-win:v1:${TEST_USER_ID}:${TEST_NOW.slice(0, 10)}`
+      : ageReady ? `health-age-ready:v1:${TEST_USER_ID}`
+      : healthGoals ? `health-commitments:v1:${TEST_USER_ID}:${TEST_NOW}` : "group-join:membership_blocked_exact";
+    const exactDedupeKey = `assistant.notification.requested:${exactDeliveryKey}`;
     const genericDeliveryKey = "generic:blocked_after_group_join";
     const genericDedupeKey =
       `assistant.notification.requested:${genericDeliveryKey}`;
@@ -2328,6 +2283,16 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       lane: "system",
       laneSeq: "2",
     });
+    const clinicalRunId = "synthetic-daily-run";
+    const clinicalDedupeKey = `clinical-change:v1:${clinicalRunId}`;
+    const clinicalItem = createMailboxItem({
+      dedupeKey: clinicalDedupeKey,
+      id: "mailbox_item_clinical_waiting",
+      kind: "clinical-records.change-recorded",
+      lane: "system",
+      laneSeq: "3",
+    });
+    const readNotification = vi.fn().mockResolvedValue({ mode: "detail", threadId: "synthetic-private" });
     const buildResolvedNotificationItem = (
       item: HostedMailboxItem,
     ): HostedMailboxResolvedImportItem => ({
@@ -2340,7 +2305,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         status: "resolved",
       },
       route: {
-        action: "dispatch-assistant-notification",
+        action: item.kind === "clinical-records.change-recorded" ? "consume-clinical-change" : "dispatch-assistant-notification",
         advanceProgress: true,
         itemRef: {
           id: item.id,
@@ -2363,6 +2328,9 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           deliveryDispatchMode: "queue-only",
           deliveryDedupeToken: input.deliveryKey,
           deliveryIdempotencyKey: input.deliveryKey,
+          ...(ageReady && input.deliveryKey === exactDeliveryKey ? {
+            externalThreadRouteAuthority: { channel: "linq" as const, containerMemberId: TEST_USER_ID, threadId: "linq_private_group_join_thread" },
+          } : {}),
           instructions: "Send the exact private confirmation text.",
           responsePolicy: {
             kind: "require_send_exact_text",
@@ -2372,7 +2340,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
             actorId: null,
             channel: "linq",
             delivery: {
-              kind: "thread",
+              kind: ageReady && input.deliveryKey === exactDeliveryKey ? "explicit" : "thread",
               target: "linq_private_group_join_thread",
             },
             identityId: "hbidx:phone:v1:group-join-test",
@@ -2389,8 +2357,11 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       const url = request instanceof Request ? request.url : String(request);
       if (method === "POST" && url.includes("/messages")) {
         deliveryBodies.push(JSON.parse(String(init?.body)));
+        if (linkFallback && deliveryBodies.length === 2) {
+          return Response.json({ error: { code: "LINK_REJECTED" } }, { status: 400 });
+        }
         return new Response(JSON.stringify({
-          message: { id: "provider_group_join_confirmation" },
+          message: { id: `provider_exact_${deliveryBodies.length}` },
         }), {
           headers: { "content-type": "application/json" },
           status: 200,
@@ -2405,7 +2376,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       mocks.prepareHostedCodexAssistantProcess.mockClear();
       mocks.prepareHostedCodexRuntimeEnvironment.mockClear();
       mocks.runAssistantAutomationPass.mockClear();
-      await initializeVault({ createdAt: TEST_NOW, vaultRoot });
+      await initializeVault({ createdAt: TEST_NOW, vaultRoot, ...(ageReady ? { timezone: overnight ? "UTC" : "Pacific/Honolulu" } : {}) });
       await enqueueHostedSystemMailboxItem({
         item: buildResolvedNotificationItem(exactItem),
         vaultRoot,
@@ -2424,8 +2395,20 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           text: "Generic automatic message.",
         }),
       });
+      await enqueueHostedSystemMailboxItem({
+        item: buildResolvedNotificationItem(clinicalItem),
+        vaultRoot,
+        wake: {
+          kind: "clinical-records.change-recorded",
+          runId: clinicalRunId,
+          generation: 1,
+          eventId: clinicalDedupeKey,
+          occurredAt: TEST_NOW,
+          userId: TEST_USER_ID,
+        },
+      });
       const importState = createEmptyHostedMailboxImportState();
-      importState.watermarks.system = "2";
+      importState.watermarks.system = "3";
       await writeMailboxImportStateFile(vaultRoot, importState);
       const restoredWorkspace = await createVaultSnapshotBundle({
         vaultRoot,
@@ -2484,9 +2467,18 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
                 }),
               }),
             }),
+            clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(), searchDirectory: vi.fn() },
             effectsPort: {
+              async assertExternalThreadRouteAuthority(authority) {
+                expect(authority).toEqual({ channel: "linq", containerMemberId: TEST_USER_ID, threadId: "linq_private_group_join_thread" });
+                return { threadIsDirect: true };
+              },
               async assertLinqRecentInboundEngagement(request) {
                 assert.equal(request.target, "linq_private_group_join_thread");
+                if (healthWin && !request.authorityCheckOnly) {
+                  assert.equal(request.idempotencyKey, exactDeliveryKey);
+                  events.push("health-win.dispatch");
+                }
                 return {
                   providerDispatchClaimed: true,
                   resolvedRoute: {
@@ -2520,7 +2512,13 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
 
       const pendingAfter = await readHostedSystemMailboxState(vaultRoot);
       const outboxAfter = await listAssistantOutboxIntents(vaultRoot);
-      assert.equal(deliveryBodies.length, 1, JSON.stringify({
+      if (overnight) {
+        expect(deliveryBodies).toEqual([]);
+        expect(outboxAfter).toMatchObject([{ deliveryIdempotencyKey: exactDeliveryKey,
+          nextAttemptAt: "2026-04-27T09:00:00.000Z" }]);
+        return;
+      }
+      expect(deliveryBodies, JSON.stringify({
         events,
         outbox: outboxAfter.map((intent) => ({
           deliveryIdempotencyKey: intent.deliveryIdempotencyKey,
@@ -2532,8 +2530,18 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           status: item.status,
         })),
         result: completedResult,
-      }));
-      expect(JSON.stringify(deliveryBodies[0])).toContain(exactText);
+      })).toMatchObject([
+        { message: { idempotency_key: exactDeliveryKey, parts: [{ type: "text", value: healthWin ? winQuestion : exactText }] } },
+        ...(healthWin ? [
+          { message: { idempotency_key: `${exactDeliveryKey}:link`, parts: [{ type: "link", value: winLink }] } },
+        ] : []),
+        ...(linkFallback ? [
+          { message: { idempotency_key: `${exactDeliveryKey}:link:fallback`, parts: [{ type: "text", value: winLink }] } },
+        ] : []),
+      ]);
+      if (healthWin) {
+        expect(events.filter((event) => event === "health-win.dispatch")).toHaveLength(1);
+      }
       assert.deepEqual(
         outboxAfter.map((intent) => ({
           deliveryIdempotencyKey: intent.deliveryIdempotencyKey,
@@ -2547,6 +2555,8 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       assert.equal(mocks.prepareHostedCodexAssistantProcess.mock.calls.length, 0);
       assert.equal(mocks.prepareHostedCodexRuntimeEnvironment.mock.calls.length, 0);
       assert.equal(mocks.runAssistantAutomationPass.mock.calls.length, 0);
+      expect(readNotification).toHaveBeenCalledOnce();
+      expect(await getAssistantCronStatus(vaultRoot)).toMatchObject({ dueJobs: 1, runningJobs: 0 });
       assert.equal(
         checkpointRequests.at(-1)?.redactedStatus
           ?.hostedMailboxSystemHandledThroughSeq,
@@ -2567,6 +2577,96 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       assert.equal(completedResult.status, "scheduled", JSON.stringify(completedResult));
       assert.equal(completedResult.nextWakeAt, TEST_NOW);
       assert.equal(completedResult.nextWakeReason, "assistant");
+    } finally {
+      vi.useRealTimers();
+      await removeTempRoot(vaultRoot);
+    }
+  });
+
+  test("blocked system mailbox mode resumes a held saved records review for delivery without the model", async () => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
+    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+    const events: string[] = [];
+    const runId = "synthetic-held-review";
+    const threadId = "synthetic-private-review-thread";
+    const savedTurnId = `turn_${"c".repeat(32)}`;
+    const root = `${clinicalChangeDeliveryKey(runId)}:${savedTurnId}`;
+    const dedupeKey = `clinical-resume:v1:${runId}:1`;
+    const item = createMailboxItem({ dedupeKey, id: "mailbox_item_clinical_resume",
+      kind: "clinical-records.change-recorded", lane: "system", laneSeq: "1" });
+    const readNotification = vi.fn().mockResolvedValue({ mode: "detail", threadId, savedTurnId });
+    const stage = async (key: string, message: string) => createAssistantOutboxIntent({
+      bindingDelivery: { kind: "thread", target: threadId }, channel: "linq", createdAt: TEST_NOW,
+      dedupeToken: key, deliveryIdempotencyKey: key, message, sessionId: "session_synthetic_review",
+      threadId, threadIsDirect: true, turnId: savedTurnId, turnTrigger: "automation-cron", vault: vaultRoot,
+    });
+    try {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(TEST_NOW));
+      mocks.prepareHostedCodexAssistantProcess.mockClear();
+      mocks.runAssistantAutomationPass.mockClear();
+      await initializeVault({ createdAt: TEST_NOW, vaultRoot });
+      // Bubble zero went out before quiet hours. The final bubble waits for Web's resume wake.
+      const first = await stage(`${root}:bubble:0`, "Synthetic first part.");
+      await markAssistantOutboxIntentSentById({ intentId: first.intentId, vault: vaultRoot, delivery: {
+        channel: "linq", idempotencyKey: first.deliveryIdempotencyKey, messageLength: 21, providerMessageId: "provider_synthetic_first",
+        providerThreadId: threadId, sentAt: TEST_NOW, target: threadId, targetKind: "thread" } });
+      const held = await stage(root, "Synthetic final part.");
+      await saveAssistantOutboxIntent(vaultRoot, { ...held, status: "retryable", nextAttemptAt: null, updatedAt: TEST_NOW,
+        lastError: { code: CLINICAL_REPLY_DEFERRED, message: "Synthetic quiet hours." } });
+      await enqueueHostedSystemMailboxItem({
+        item: { item, payload: { payloadCiphertext: "ciphertext", payloadSchema: HOSTED_MAILBOX_PAYLOAD_SCHEMA,
+          requestId: `request_${item.id}`, source: "inline", status: "resolved" },
+        route: { action: "consume-clinical-change", advanceProgress: true, state: "route",
+          itemRef: { id: item.id, kind: item.kind, lane: item.lane, laneSeq: item.laneSeq } } },
+        vaultRoot,
+        wake: { kind: "clinical-records.change-recorded", runId, generation: 1, eventId: dedupeKey,
+          occurredAt: TEST_NOW, userId: TEST_USER_ID },
+      });
+      const importState = createEmptyHostedMailboxImportState();
+      importState.watermarks.system = "1";
+      await writeMailboxImportStateFile(vaultRoot, importState);
+      const restoredWorkspace = await createVaultSnapshotBundle({ vaultRoot });
+      const completedResult = await runHostedWorkspaceRuntimeJobInProcess(
+        createWorkspaceRuntimeJobInput({
+          request: { assistantExecutionBlocked: true, attemptId: "attempt_synthetic_blocked_review_resume",
+            processingMode: "system_mailbox", workspaceVersion: "0" },
+        }),
+        {
+          async createCheckpointSnapshot() {
+            return { snapshotRef: createSnapshotFixtureRef({ hash: "d".repeat(64), size: 512 }) };
+          },
+          async importItem() {
+            throw new Error("Already-imported records wakes must not import a new row.");
+          },
+          platform: {
+            ...createPlatform({
+              artifactBytesByHash: new Map([[restoredWorkspace.hash, restoredWorkspace.bytes]]),
+              mailboxPort: createMailboxPort({ events, items: [] }),
+              workspacePort: createWorkspacePort({ checkpointRequests, events,
+                workspace: createWorkspaceState({ snapshotRef: restoredWorkspace.snapshotRef, version: "0" }) }),
+            }),
+            clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(), searchDirectory: vi.fn() },
+          },
+          async runAssistantPhase() {
+            throw new Error("A saved records review must not start assistant execution.");
+          },
+          vaultRoot,
+        },
+      );
+
+      expect(readNotification).toHaveBeenCalledExactlyOnceWith({ generation: 1, runId }, expect.anything());
+      expect((await listAssistantOutboxIntents(vaultRoot)).map(({ deliveryIdempotencyKey, status }) =>
+        ({ deliveryIdempotencyKey, status })).sort((a, b) => String(a.deliveryIdempotencyKey).localeCompare(String(b.deliveryIdempotencyKey))))
+        .toEqual([{ deliveryIdempotencyKey: root, status: "pending" }, { deliveryIdempotencyKey: `${root}:bubble:0`, status: "sent" }]);
+      expect(await getAssistantCronStatus(vaultRoot)).toMatchObject({ dueJobs: 0, runningJobs: 0 });
+      assert.equal(mocks.prepareHostedCodexAssistantProcess.mock.calls.length, 0);
+      assert.equal(mocks.runAssistantAutomationPass.mock.calls.length, 0);
+      assert.deepEqual((await readHostedSystemMailboxState(vaultRoot)).pending, []);
+      // Cloudflare keeps a due delivery wake on the outbox-owning phase while metered egress stays denied.
+      assert.equal(completedResult.status, "scheduled", JSON.stringify(completedResult));
+      assert.equal(completedResult.nextWakeAt, TEST_NOW);
+      assert.equal(completedResult.nextWakeReason, HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON);
     } finally {
       vi.useRealTimers();
       await removeTempRoot(vaultRoot);
@@ -4440,9 +4540,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     const events: string[] = [];
     const conversationItem = createMailboxItem({
       id: "mailbox_item_default_browser_vault_foreground",
-      kind: "conversation.message",
-      lane: "conversation",
-      laneSeq: "1",
     });
     const refreshItem = createMailboxItem({
       dedupeKey: "runtime.browser-vault-refresh-requested:default-timeout-retry",
@@ -4792,7 +4889,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
 
       const publicationCheckpoint = checkpointRequests.at(-1);
       const expectedRetentionWakeAt = new Date(
-        Date.parse(conversationItem.createdAt) + 14 * 24 * 60 * 60 * 1000,
+        Date.parse(conversationItem.createdAt) + 30 * 24 * 60 * 60 * 1000,
       ).toISOString();
       assert.equal(forcedRefreshCalls, 2);
       assert.equal(published.status, "scheduled");
@@ -5519,18 +5616,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       refreshCalls += 1;
       return {
         byteLength: 51 * 1024 * 1024,
-        content: {
-          entities: 1,
-          hasPrivateContent: true,
-          labResultRows: 0,
-          metricGoalProgressRows: 0,
-          metricRows: 1,
-          metricSelectionRows: 0,
-          searchRows: 0,
-          sourceHealthRows: 0,
-          timelineRows: 0,
-          weeklySampleSummaries: 0,
-        },
         maxBytes: 50 * 1024 * 1024,
         source: { fileCount: 1, totalBytes: 51 * 1024 * 1024 },
         status: "refresh_failed_too_large",
@@ -6094,7 +6179,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       "GET /v2/user/providers/synthetic-whoop-account-closed-loop",
       "GET /v2/summary/sleep/synthetic-whoop-account-closed-loop",
       "GET /v2/user/providers/synthetic-whoop-account-closed-loop",
-      "GET /v2/user/providers/synthetic-whoop-account-closed-loop",
       "GET /v2/summary/sleep/synthetic-whoop-account-closed-loop",
       "GET /v2/introspect/historical_pull",
     ] as const;
@@ -6186,7 +6270,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
               externalAccountId: "synthetic-whoop-account-closed-loop",
               id: connectionId,
               metadata: {
-                junctionHistoricalBackfillStatus: "coverage_v3_complete",
+                junctionHistoricalBackfillStatus: "coverage_v4_complete",
                 junctionHistoricalBackfillWindowStart: "2026-04-26T00:00:00.000Z",
                 junctionHistoricalBackfillWindowEnd: "2026-04-27T00:00:00.000Z",
               },
@@ -6197,6 +6281,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
             },
             credential: { kind: "provider_config", providerConfigKey: "junction", credentialMetadata: {} },
             sources: [{
+              sourceInstanceKey: "synthetic_whoop_source",
               sourceProviderSlug: "whoop_v2", displayName: "WHOOP", status: "connected",
               firstSeenAt: connectedAt, lastSeenAt: connectedAt, lastDataAt: null,
               resourceCount: 1, resourceAvailabilitySummary: { sleep: true },
@@ -6318,6 +6403,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
           encryptedByteSize: encryptedBytes.byteLength,
           encryptedFilePath,
+          encryptedMd5: "0".repeat(32),
           encryptedObjectSha256: sha256HostedBundleHex(encryptedBytes),
           fileCount: snapshotFiles.size,
           plaintextArchiveSha256: sha256HostedBundleHex(manifestBytes),
@@ -6893,8 +6979,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     const deviceSyncPort = createEmptyDeviceSyncPort();
     const pendingInputItem = createMailboxItem({
       id: "mailbox_item_restored_reply_before_ask",
-      lane: "conversation",
-      laneSeq: "1",
       occurredAt: "2026-04-27T00:00:01.000Z",
     });
     const firstAsk = createMailboxItem({
@@ -7171,8 +7255,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     const deviceSyncPort = createEmptyDeviceSyncPort();
     const pendingInputItem = createMailboxItem({
       id: "mailbox_item_same_key_reply",
-      lane: "conversation",
-      laneSeq: "1",
       occurredAt: "2026-04-27T00:00:01.000Z",
     });
     const firstAsk = createMailboxItem({
@@ -7395,9 +7477,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         createWorkspaceRuntimeJobInput({
           request: {
             attemptId: "attempt_synthetic_pre_barrier_approved_asks",
-            runnerIdleTtlMs: 1,
             processingMode: "system_mailbox",
-            workspaceVersion: "0",
           },
           resolvedConfig: createDeviceSyncResolvedConfig(),
         }),
@@ -7560,8 +7640,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     });
     const conversationItem = createMailboxItem({
       id: "mailbox_item_pre_watcher_conversation",
-      lane: "conversation",
-      laneSeq: "1",
       occurredAt: "2026-04-27T00:00:01.000Z",
     });
     const followUpConversationItem = createMailboxItem({
@@ -7902,9 +7980,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         createWorkspaceRuntimeJobInput({
           request: {
             attemptId: "attempt_synthetic_exact_assistant_ask_owner",
-            runnerIdleTtlMs: 1,
             processingMode: "system_mailbox",
-            workspaceVersion: "0",
           },
           resolvedConfig: createDeviceSyncResolvedConfig(),
         }),
@@ -8060,8 +8136,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     });
     const conversationItem = createMailboxItem({
       id: "mailbox_item_foreground_requeue_conversation",
-      lane: "conversation",
-      laneSeq: "1",
       occurredAt: "2026-04-27T00:00:01.000Z",
     });
     const approvedAsk = createMailboxItem({
@@ -8428,8 +8502,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     });
     const pendingInputItem = createMailboxItem({
       id: "mailbox_item_system_mailbox_pending_assistant_source",
-      lane: "conversation",
-      laneSeq: "1",
       occurredAt: "2026-04-27T00:00:01.000Z",
     });
 
@@ -8793,8 +8865,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         await stagePendingLinqAssistantInputForMailboxItem({
           item: createMailboxItem({
             id: "mailbox_item_system_mailbox_pending_dirty_ack_follow_up",
-            lane: "conversation",
-            laneSeq: "1",
           }),
           vaultRoot,
         });
@@ -9151,7 +9221,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
 
         const firstCheckpoint = checkpointRequests.at(-1);
         assert.ok(firstCheckpoint);
-
 
         assert.equal(
           events.filter((event) =>

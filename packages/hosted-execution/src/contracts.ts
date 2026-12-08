@@ -1,4 +1,5 @@
-import type { HostedGameGroupMissedCheckInPolicy } from "./game-group-missed.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import type { HostedGameEveningCheckInPolicy, HostedGameGroupMissedCheckInPolicy, HostedGamePrivateEveningCheckInPolicy, HostedGamePrivateKickoffPolicy } from "./game-group-missed.ts";
 import type {
   HostedDataKeyEnvelopeV1,
   HostedExecutionBundleKind as RuntimeHostedExecutionBundleKind,
@@ -31,6 +32,9 @@ import type {
 import type {
   HostedExecutionLogLevel,
 } from "./observability.ts";
+import type { HostedCompanionFile } from "./companion-file.ts";
+
+export * from "./companion-file.ts";
 
 export const HOSTED_EXECUTION_DEFAULT_RUNNER_IDLE_TTL_MS = 10 * 60 * 1_000;
 
@@ -76,7 +80,9 @@ export const HOSTED_EXECUTION_EVENT_KINDS = [
   "assistant.notification.requested",
   "assistant.ask.requested",
   "assistant.ask.completed",
+  "clinical-records.apple-batch",
   "clinical-records.sync-requested",
+  "clinical-records.change-recorded",
   "device-sync.wake",
   "member.action.requested",
   "member.action.completed",
@@ -99,7 +105,9 @@ export const HOSTED_EXECUTION_WAKE_KINDS = [
   "assistant.notification.requested",
   "assistant.ask.requested",
   "assistant.ask.completed",
+  "clinical-records.apple-batch",
   "clinical-records.sync-requested",
+  "clinical-records.change-recorded",
   "clinical-records.enrichment-requested",
   "device-sync.wake",
   "journal.group-fact.recorded",
@@ -256,6 +264,9 @@ export function isHostedRetiredAssistantNotificationProfile(
 
 export type HostedExecutionAssistantNotificationResponsePolicy =
   | HostedGameGroupMissedCheckInPolicy
+  | HostedGameEveningCheckInPolicy
+  | HostedGamePrivateEveningCheckInPolicy
+  | HostedGamePrivateKickoffPolicy
   | { kind: "allow_send_or_skip" }
   | { kind: "require_send" }
   | { kind: "require_game_rematch"; gameId: string; eventId: string; termsVersion: number }
@@ -266,6 +277,9 @@ export type HostedExecutionAssistantNotificationResponsePolicy =
       gameId: string;
       pairFingerprint: string;
       loreAccess?: "read";
+      show?: true;
+      /** Web asks for the show as one video too. Durable in queued wakes and saved pending state. */
+      video?: true;
     }
   | {
       kind: "game_missed_check_in";
@@ -588,10 +602,23 @@ export interface HostedExecutionDeviceSyncWakeEvent extends HostedExecutionBaseE
     | "reconcile_due";
 }
 
+export interface HostedExecutionAppleClinicalEvent extends HostedExecutionBaseEvent {
+  kind: "clinical-records.apple-batch";
+  batchId: string;
+  enrollmentId: string;
+}
+
 export interface HostedExecutionClinicalRecordsSyncRequestedEvent
   extends HostedExecutionBaseEvent {
   generation: number;
   kind: "clinical-records.sync-requested";
+  runId: string;
+}
+
+export interface HostedExecutionClinicalRecordsChangeRecordedEvent
+  extends HostedExecutionBaseEvent {
+  generation: number;
+  kind: "clinical-records.change-recorded";
   runId: string;
 }
 
@@ -620,6 +647,11 @@ export type HostedExecutionDirectRoute =
 export type HostedExecutionDirectRouteChannel =
   HostedExecutionDirectRoute["channel"];
 
+/** Where a direct route delivers: the member's thread, or their verified email. */
+export function readHostedExecutionDirectRouteTarget(route: HostedExecutionDirectRoute): string {
+  return route.channel === "email" ? route.deliveryTarget : route.threadId;
+}
+
 export interface HostedExecutionPlainRuntimeControlRequestedEvent
   extends HostedExecutionBaseEvent {
   kind: HostedExecutionPlainRuntimeControlWakeKind;
@@ -642,6 +674,8 @@ export type HostedExecutionEvent =
   | HostedExecutionAssistantNotificationRequestedEvent
   | HostedExecutionAssistantAskRequestedEvent
   | HostedExecutionAssistantAskCompletedEvent
+  | HostedExecutionClinicalRecordsChangeRecordedEvent
+  | HostedExecutionAppleClinicalEvent
   | HostedExecutionClinicalRecordsSyncRequestedEvent
   | HostedExecutionDeviceSyncWakeEvent
   | HostedExecutionMemberActionRequestedEvent
@@ -809,11 +843,35 @@ export interface HostedExecutionVoiceConversationMessagePayload {
   text: string;
 }
 
+/**
+ * A file the member sent from the app, with a short line in their voice.
+ * Murph handles it as a message on their direct route and replies there.
+ */
+export interface HostedExecutionCompanionConversationMessagePayload {
+  channel: "companion";
+  /**
+   * Linq routes only: the member's contact lookup key, which keys their texted
+   * Linq conversation, so the upload joins that conversation.
+   */
+  contactLookupKey?: string;
+  directRoute: HostedExecutionDirectRoute;
+  file: HostedCompanionFile;
+  text: string;
+}
+
 export type HostedExecutionConversationMessagePayload =
+  | HostedExecutionCompanionConversationMessagePayload
   | HostedExecutionLinqConversationMessagePayload
   | HostedExecutionTelegramConversationMessagePayload
   | HostedExecutionEmailConversationMessagePayload
   | HostedExecutionVoiceConversationMessagePayload;
+
+/** The channel Murph replies on: an app upload is answered on its direct route. */
+export function readHostedConversationMessageReplyChannel(
+  payload: HostedExecutionConversationMessagePayload,
+): HostedExecutionConversationMessageChannel {
+  return payload.channel === "companion" ? payload.directRoute.channel : payload.channel;
+}
 
 /**
  * Returns only the human-authored text represented by a conversation wake.
@@ -830,7 +888,7 @@ export function readHostedExecutionConversationMessageText(
       .join("\n")
     : payload.channel === "telegram"
       ? payload.telegramMessage.text ?? ""
-      : payload.channel === "voice" ? payload.text : "";
+      : payload.channel === "voice" || payload.channel === "companion" ? payload.text : "";
   const normalized = text.trim();
   return normalized.length > 0 ? normalized : null;
 }
@@ -901,6 +959,12 @@ export interface HostedExecutionDeviceSyncWake extends HostedExecutionBaseWake {
   reason: HostedExecutionDeviceSyncWakeEvent["reason"];
 }
 
+export interface HostedExecutionAppleClinicalWake extends HostedExecutionBaseWake {
+  kind: "clinical-records.apple-batch";
+  batchId: string;
+  enrollmentId: string;
+}
+
 export interface HostedExecutionClinicalRecordsSyncRequestedWake
   extends HostedExecutionBaseWake {
   generation: number;
@@ -908,10 +972,19 @@ export interface HostedExecutionClinicalRecordsSyncRequestedWake
   runId: string;
 }
 
+export interface HostedExecutionClinicalRecordsChangeRecordedWake
+  extends HostedExecutionBaseWake {
+  generation: number;
+  kind: "clinical-records.change-recorded";
+  runId: string;
+}
+
 /** Local durable work points to retained clinical evidence, never provider credentials. */
+
 export interface HostedExecutionClinicalEnrichmentRequestedWake
   extends HostedExecutionBaseWake {
   jobId: string;
+  changeRun?: { runId: string; generation: number };
   kind: "clinical-records.enrichment-requested";
 }
 
@@ -953,8 +1026,6 @@ export interface HostedExecutionGroupJournalFactRecordedWake
   journalFact: HostedExecutionGroupJournalFactPayload;
   kind: "journal.group-fact.recorded";
 }
-
-export const HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES = 4 * 1024 * 1024;
 
 export interface HostedExecutionMealPhotoCapturedPayload {
   uploadId?: string;
@@ -1010,6 +1081,8 @@ export type HostedExecutionWake =
   | HostedExecutionAssistantNotificationRequestedWake
   | HostedExecutionAssistantAskRequestedWake
   | HostedExecutionAssistantAskCompletedWake
+  | HostedExecutionClinicalRecordsChangeRecordedWake
+  | HostedExecutionAppleClinicalWake
   | HostedExecutionClinicalRecordsSyncRequestedWake
   | HostedExecutionClinicalEnrichmentRequestedWake
   | HostedExecutionDeviceSyncWake
@@ -1107,6 +1180,8 @@ export interface HostedBrowserVaultReplicaRef {
   /** Absent only on legacy refs produced before generation-aware freshness. */
   generation?: number;
   keyId: string;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   objectKey: string;
   replicaSchema: typeof BROWSER_VAULT_REPLICA_SCHEMA;
   runtimeRootKeyId: string;
@@ -1138,6 +1213,8 @@ export type HostedRuntimeTimerTriggerKind =
 export const HOSTED_EXECUTION_USER_ID_HEADER = "x-hosted-execution-user-id";
 export const DEFAULT_HOSTED_RUNTIME_PROCESSING_TIMEOUT_MS = 20_000;
 export const HOSTED_RUNTIME_PROCESSING_COMMAND_RESPONSE_MARGIN_MS = 1_000;
+// The runner waits at least this much longer than the Worker's Web-control call it is waiting on.
+export const HOSTED_EXECUTION_RUNNER_COMMIT_RESPONSE_MARGIN_MS = 5_000;
 export const MIN_HOSTED_RUNTIME_PROCESSING_TIMEOUT_MS =
   HOSTED_RUNTIME_PROCESSING_COMMAND_RESPONSE_MARGIN_MS + 1;
 export const HOSTED_RUNTIME_ENSURE_PROCESSING_TIMEOUT_MS_HEADER =
@@ -1165,7 +1242,7 @@ export function assertHostedRuntimeProcessingTimeoutMs(
     !Number.isSafeInteger(value)
     || value < MIN_HOSTED_RUNTIME_PROCESSING_TIMEOUT_MS
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must be greater than ${HOSTED_RUNTIME_PROCESSING_COMMAND_RESPONSE_MARGIN_MS}.`,
     );
   }

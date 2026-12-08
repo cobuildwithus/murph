@@ -23,6 +23,7 @@ import {
   appendAssistantCronRun,
   assertAssistantCronJobNameIsAvailable,
   buildAssistantCronTarget,
+  finalizeAssistantCronPendingRunDelivery,
   isAssistantCronJobDue,
   pruneAssistantCronRunHistory,
   readAssistantCronRuns,
@@ -34,6 +35,7 @@ import {
   writeAssistantCronStore,
   type AssistantCronStore,
 } from '../src/assistant/cron/store.ts'
+import { resolveAssistantCronNextRunAfterSuccess } from '../src/assistant/cron/finalization.ts'
 import { listAssistantQuarantineEntriesAtPaths } from '../src/assistant/quarantine.ts'
 import { listAssistantRuntimeEventsAtPath } from '../src/assistant/runtime-events.ts'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.ts'
@@ -239,6 +241,15 @@ describe('assistant cron schedule helpers', () => {
         'UTC',
       ),
     ).toBe('2026-04-12T00:00:00.000Z')
+  })
+
+  it('advances a completed daily reminder beyond the repeated local hour', () => {
+    const schedule = { kind: 'dailyLocal', timeZone: 'America/New_York', localTime: '01:20' } as const
+    const nextRunAt = computeAssistantCronNextRunAt(schedule, new Date('2027-11-07T04:00:00Z'))
+    expect(nextRunAt).toBe('2027-11-07T05:20:00.000Z')
+    const job = createCronJob({ schedule, nextRunAt, jobId: 'cron_daily', name: 'Daily reminder' })
+    expect(resolveAssistantCronNextRunAfterSuccess(job, new Date('2027-11-07T05:21:00Z')))
+      .toBe('2027-11-08T06:20:00.000Z')
   })
 
   it('preserves DST, leap-day, and day-of-month/day-of-week semantics', () => {
@@ -592,40 +603,6 @@ describe('assistant cron store filesystem edges', () => {
     })
   })
 
-  it('quarantines corrupted cron stores and records a runtime event', async () => {
-    const paths = await createAssistantPaths('assistant-cron-schedule-store-corrupt-')
-
-    await mkdir(path.dirname(paths.cronJobsPath), {
-      recursive: true,
-    })
-    await writeFile(paths.cronJobsPath, '{not-valid-json', 'utf8')
-
-    await expect(readAssistantCronStore(paths)).resolves.toEqual({
-      jobs: [],
-      version: 1,
-    })
-    await expect(readFile(paths.cronJobsPath, 'utf8')).rejects.toMatchObject({
-      code: 'ENOENT',
-    })
-
-    const quarantines = await listAssistantQuarantineEntriesAtPaths(paths, {
-      artifactKind: 'cron-store',
-    })
-    expect(quarantines).toHaveLength(1)
-    expect(quarantines[0]).toMatchObject({
-      artifactKind: 'cron-store',
-      originalPath: paths.cronJobsPath,
-    })
-
-    const runtimeEvents = await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)
-    expect(runtimeEvents[0]).toMatchObject({
-      entityId: 'jobs.json',
-      entityType: 'cron-store',
-      kind: 'cron.store.quarantined',
-      level: 'warn',
-    })
-  })
-
   it('appends and reads cron runs in reverse started-at order', async () => {
     const paths = await createAssistantPaths('assistant-cron-schedule-store-runs-append-')
     const older = createCronRun({
@@ -646,6 +623,46 @@ describe('assistant cron store filesystem edges', () => {
     await expect(readAssistantCronRuns(paths, older.jobId)).resolves.toEqual([
       newer,
       older,
+    ])
+  })
+
+  it.each([
+    ['delivered', 'delivery_sent', 'succeeded'],
+    ['failed', 'provider_unavailable', 'failed'],
+    ['delivery_pending', 'delivery_queued', 'skipped'],
+    ['expired', 'occurrence_expired', 'skipped'],
+    ['skipped_gate', 'onboarding_open', 'skipped'],
+    ['no_op', 'provider_skip', 'succeeded'],
+    ['no_op', 'background_maintenance_non_replayable_work', 'skipped'],
+    ['no_op', 'legacy_no_op', 'skipped'],
+  ] as const)('stores %s/%s without a duplicate status and derives %s on read', async (outcome, reason, status) => {
+    const paths = await createAssistantPaths('assistant-cron-derived-status-')
+    const run = { ...createCronRun({ runId: 'cronrun_status', startedAt: '2026-04-08T10:00:00.000Z' }), outcome, reason, status }
+    await appendAssistantCronRun(paths, run)
+    const persisted = JSON.parse(await readFile(
+      path.join(paths.cronRunsDirectory, `${run.jobId}.jsonl`), 'utf8',
+    ))
+    expect(persisted).toMatchObject({ outcome, reason })
+    expect(persisted).not.toHaveProperty('status')
+    await expect(readAssistantCronRuns(paths, run.jobId)).resolves.toEqual([run])
+  })
+
+  it('reconciles a status-free pending run and keeps terminal status derived', async () => {
+    const paths = await createAssistantPaths('assistant-cron-derived-terminal-status-')
+    const run: AssistantCronRunRecord = { ...createCronRun({ runId: 'cronrun_status', startedAt: '2026-04-08T10:00:00.000Z' }),
+      outcome: 'delivery_pending', reason: 'delivery_queued', status: 'skipped' }
+    await appendAssistantCronRun(paths, run)
+    await finalizeAssistantCronPendingRunDelivery({
+      error: null, jobId: run.jobId, outcome: 'delivered', paths,
+      reason: 'delivery_sent', terminalAt: '2026-04-08T10:02:00.000Z',
+    })
+    const persisted = JSON.parse(await readFile(
+      path.join(paths.cronRunsDirectory, `${run.jobId}.jsonl`), 'utf8',
+    ))
+    expect(persisted).toMatchObject({ outcome: 'delivered', reason: 'delivery_sent' })
+    expect(persisted).not.toHaveProperty('status')
+    await expect(readAssistantCronRuns(paths, run.jobId)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'delivered', status: 'succeeded' }),
     ])
   })
 

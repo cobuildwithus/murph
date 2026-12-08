@@ -82,13 +82,19 @@ test("full audit packaging includes unchanged native patch and skill imports and
     const changedTest = "packages/example/test/preview.test.mjs";
     const dependencies = [
       ...["normalize", "fetch-preview", "ocr-preview"].map(name => `${skillRoot}/${name}.mjs`),
-      "patches/codex-public-live.patch",
+      "patches/codex-websocket-ack.patch",
+      "patches/codex-prompt-cache-retention.patch",
+      "patches/@example__unchanged@1.0.0.patch",
     ];
     const excluded = [
       ".agents/skills/example/.env",
+      "packages/example/assets/nested/image.png",
+      "packages/example/assets/nested/archive.zip",
       ".agents/skills/example/cache/residue.mjs",
       ".agents/skills/example/node_modules/residue.mjs",
       ".agents/friction-log/example/friction.md",
+      "agent-docs/exec-plans/completed/2026-01-01-historical-plan.md",
+      "agent-docs/prompts/seam-audits/example.md",
     ];
     const files = {
       [changedSource]: "import { normalize } from './normalize.mjs';\nexport const preview = normalize;\n",

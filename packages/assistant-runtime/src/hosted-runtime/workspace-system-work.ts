@@ -1,3 +1,5 @@
+import { HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS } from "./clinical-enrichment-controller.ts";
+import { hasDueHostedClinicalSyncWake } from "./clinical-enrichment-wake.ts";
 import type { RuntimeWakeNotification, RuntimeWakeSignal } from "./runtime-wake.ts";
 import {
   deferHostedSystemMailboxItemAfterVaultShareProjectionFailure,
@@ -15,11 +17,32 @@ import {
 import {
   readHostedSystemMailboxState,
   updateHostedSystemMailboxState,
+  type HostedSystemMailboxPendingItem,
   type HostedSystemMailboxRouteAction,
 } from "./system-mailbox-state.ts";
 
+/**
+ * An enrichment pointer with nothing to publish is removed when its final apply
+ * commits. Losing that removal only reruns the apply, which finishes through its
+ * saved receipt, so the job end joins the batched checkpoint.
+ */
+function finishesWithItsApply(item: HostedSystemMailboxPendingItem): boolean {
+  return item.routeAction === "apply-clinical-enrichment" && item.postCheckpointRecord === null;
+}
+
+function takeDeferredRouteActions(
+  deferred: Set<HostedSystemMailboxRouteAction>,
+  requested: readonly HostedSystemMailboxRouteAction[],
+): readonly HostedSystemMailboxRouteAction[] {
+  if (deferred.size === 0) return requested;
+  const merged = [...new Set([...requested, ...deferred])];
+  deferred.clear();
+  return merged;
+}
+
 export const HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS = [
   "run-device-sync-wake",
+  "import-apple-clinical-batch",
   "run-clinical-records-sync",
   "apply-clinical-enrichment",
 ] as const satisfies readonly HostedSystemMailboxRouteAction[];
@@ -32,7 +55,12 @@ export function createHostedWorkspaceSystemWork(input: {
   >;
   runnerInput: HostedWorkspaceRunnerInput;
   onCompleted(
-    result: HostedWorkspaceRunnerAssistantPhasePostCheckpoint & { systemProgressed?: true; alreadyCheckpointed?: true },
+    result: HostedWorkspaceRunnerAssistantPhasePostCheckpoint & {
+      alreadyCheckpointed?: true;
+      clinicalSyncObserved?: true;
+      clinicalSyncProgressed?: true;
+      systemProgressed?: true;
+    },
     notify: boolean,
   ): void;
   onFailure(error: unknown, notify: boolean): void;
@@ -40,6 +68,28 @@ export function createHostedWorkspaceSystemWork(input: {
 }) {
   let paused = true;
   let cancellation = new AbortController();
+  let pendingClinicalApplies = 0;
+  let clinicalApplyDrained = new AbortController();
+  let pendingClinicalSync = 0;
+  let clinicalSyncWindowDeadline: number | null = null;
+  let clinicalSyncDrained = new AbortController();
+  const pendingClinicalSyncProbes = new Set<Promise<void>>();
+  const deferredForegroundActions = new Set<HostedSystemMailboxRouteAction>();
+  let deferredForegroundTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearDeferredForegroundTimer = (): void => {
+    if (deferredForegroundTimer !== null) {
+      clearTimeout(deferredForegroundTimer);
+      deferredForegroundTimer = null;
+    }
+  };
+  const scheduleDeferredForegroundCheck = (): void => {
+    if (deferredForegroundTimer !== null) return;
+    deferredForegroundTimer = setTimeout(() => {
+      deferredForegroundTimer = null;
+      flushDeferredKick();
+    }, 250);
+    deferredForegroundTimer.unref?.();
+  };
   const completed = async (
     preparation: HostedSystemMailboxCheckpointPreparation,
   ): Promise<void> => {
@@ -48,15 +98,21 @@ export function createHostedWorkspaceSystemWork(input: {
       ...(input.preparation.now ? { now: input.preparation.now } : {}),
       vaultRoot: input.preparation.vaultRoot,
     });
+    const isClinicalSync = preparation.status !== "retryable_failed"
+      && preparation.item.routeAction === "run-clinical-records-sync";
     input.onCompleted({
       ...(preparation.status === "recording" && preparation.item.routeAction === "run-device-sync-wake"
         ? { alreadyCheckpointed: true as const } : {}),
+      ...(isClinicalSync ? { clinicalSyncObserved: true as const } : {}),
+      ...(isClinicalSync && preparation.status === "processed"
+        ? { clinicalSyncProgressed: true as const } : {}),
       checkpointReason: "system_mailbox_receipt",
       ...(preparation.status === "processed" && preparation.metrics.systemProgressed === true
         ? { systemProgressed: true as const } : {}),
       nextWakeAt: nextWake.at,
       nextWakeReason: nextWake.reason,
-      ...(preparation.status === "processed" || preparation.status === "recording"
+      ...(preparation.status === "recording"
+        || (preparation.status === "processed" && !finishesWithItsApply(preparation.item))
         ? {
             afterDurableCheckpoint: async (context) => {
               (context?.signal ?? input.preparation.signal)?.throwIfAborted();
@@ -94,21 +150,57 @@ export function createHostedWorkspaceSystemWork(input: {
         : {}),
     }, !paused);
   };
+  const probeDueClinicalSyncWindow = (signal: AbortSignal): Promise<boolean> => {
+    const probe = (async () => {
+      const nowMs = input.preparation.now ? Date.parse(input.preparation.now()) : Date.now();
+      const state = await readHostedSystemMailboxState(input.preparation.vaultRoot);
+      if (paused || signal.aborted || !hasDueHostedClinicalSyncWake(state, nowMs)) {
+        return false;
+      }
+      if (pendingClinicalSync === 0) {
+        clinicalSyncWindowDeadline = Date.now() + HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS;
+      }
+      pendingClinicalSync++;
+      return true;
+    })();
+    const tracking = probe.then(() => undefined, () => undefined);
+    pendingClinicalSyncProbes.add(tracking);
+    void tracking.finally(() => { pendingClinicalSyncProbes.delete(tracking); });
+    return probe;
+  };
   const kick = (
     allowedRouteActions: readonly HostedSystemMailboxRouteAction[] =
       HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS,
   ): void => {
-    if (paused || input.preparation.signal?.aborted
-      || input.runnerInput.shouldYieldBackgroundMaintenance?.()) {
+    if (paused || input.preparation.signal?.aborted) return;
+    if (input.runnerInput.shouldYieldDeviceImportPreparation?.() === true) {
+      for (const action of allowedRouteActions) deferredForegroundActions.add(action);
+      scheduleDeferredForegroundCheck();
       return;
     }
+    clearDeferredForegroundTimer();
+    const effectiveRouteActions = takeDeferredRouteActions(
+      deferredForegroundActions,
+      allowedRouteActions,
+    );
     const signal = input.preparation.signal
       ? AbortSignal.any([input.preparation.signal, cancellation.signal])
       : cancellation.signal;
     for (const routeAction of HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS) {
-      if (!allowedRouteActions.includes(routeAction)) continue;
+      const isClinicalApply = routeAction === "apply-clinical-enrichment";
+      const isClinicalSync = routeAction === "run-clinical-records-sync";
+      const isClinical = isClinicalApply || isClinicalSync;
+      const shouldYieldBackgroundMaintenance = isClinical
+        ? input.runnerInput.shouldYieldClinicalApply ?? input.runnerInput.shouldYieldBackgroundMaintenance
+        : input.runnerInput.shouldYieldBackgroundMaintenance;
+      if (!effectiveRouteActions.includes(routeAction) || shouldYieldBackgroundMaintenance?.()) continue;
+      if (isClinicalApply) pendingClinicalApplies++;
       const completion = (async () => {
+        let claimedSyncWindow = false;
         try {
+          if (isClinicalSync) {
+            claimedSyncWindow = await probeDueClinicalSyncWindow(signal);
+          }
           const { result: preparation } = await runHostedWorkspaceCanonicalWriteAtBoundary({
             previousRedactedStatus: input.runnerInput.checkpointRequestBuilder.readRedactedStatus(),
             runnerInput: input.runnerInput,
@@ -117,21 +209,50 @@ export function createHostedWorkspaceSystemWork(input: {
               allowedRouteActions: [routeAction],
               pendingOnly: true,
               runtimeLogContext: input.runnerInput.runtimeLogContext,
-              retainProcessedItemUntilRecorded: true,
+              retainProcessedItemUntilRecorded: !isClinicalApply,
               shouldYieldDeviceImportPreparation: input.runnerInput.shouldYieldDeviceImportPreparation,
-              shouldYieldBackgroundMaintenance: input.runnerInput.shouldYieldBackgroundMaintenance,
+              shouldYieldBackgroundMaintenance,
               backgroundMaintenanceYieldReason: input.runnerInput.backgroundMaintenanceYieldReason,
               signal,
             }),
           });
           if (!preparation) return;
           await completed(preparation);
+          // A completed claim frees the lane for the next eligible clinical job.
+          if (isClinical) kick([routeAction]);
         } catch (error) {
           input.onFailure(error, !paused);
+        } finally {
+          // A chained apply or sync takes ownership above before its predecessor settles.
+          if (isClinicalApply && --pendingClinicalApplies === 0) {
+            const drained = clinicalApplyDrained;
+            clinicalApplyDrained = new AbortController();
+            drained.abort();
+          }
+          if (claimedSyncWindow && --pendingClinicalSync === 0) {
+            clinicalSyncWindowDeadline = null;
+            const drained = clinicalSyncDrained;
+            clinicalSyncDrained = new AbortController();
+            drained.abort();
+          }
         }
       })();
       input.runnerInput.trackLocalWorkspaceMutationCompletion?.(completion);
     }
+  };
+  const flushDeferredKick = (): void => {
+    if (deferredForegroundActions.size === 0 || paused || input.preparation.signal?.aborted) {
+      clearDeferredForegroundTimer();
+      return;
+    }
+    if (input.runnerInput.shouldYieldDeviceImportPreparation?.() === true) {
+      scheduleDeferredForegroundCheck();
+      return;
+    }
+    clearDeferredForegroundTimer();
+    const actions = [...deferredForegroundActions];
+    deferredForegroundActions.clear();
+    kick(actions);
   };
   const recoverProjectedWake = async (workspace: HostedWorkspaceRunnerInput["workspace"]): Promise<void> => {
     const occurredAt = input.preparation.now?.() ?? new Date().toISOString();
@@ -175,7 +296,22 @@ export function createHostedWorkspaceSystemWork(input: {
     }
   };
   return {
+    flushDeferredKick,
     kick,
+    // A checkpoint can start waiting while the provider is still preparing its first apply.
+    readClinicalApplies: () => ({ pending: pendingClinicalApplies > 0, drained: clinicalApplyDrained.signal }),
+    // Clinical retrieval is default-owned and waits within a bounded window instead of
+    // aborting at an immediate idle checkpoint.
+    readClinicalSync: () => ({
+      deadlineMs: pendingClinicalSync > 0 ? clinicalSyncWindowDeadline : null,
+      drained: clinicalSyncDrained.signal,
+      pending: pendingClinicalSync > 0,
+    }),
+    async settleClinicalSyncProbe(): Promise<void> {
+      while (pendingClinicalSyncProbes.size > 0) {
+        await Promise.allSettled([...pendingClinicalSyncProbes]);
+      }
+    },
     recoverProjectedWake,
     async waitForCompletion(
       wakeSignal: RuntimeWakeSignal | null,
@@ -257,6 +393,8 @@ export function createHostedWorkspaceSystemWork(input: {
     },
     async quiesce() {
       paused = true;
+      deferredForegroundActions.clear();
+      clearDeferredForegroundTimer();
       cancellation.abort(new DOMException("Workspace boundary paused background work.", "AbortError"));
       await input.settleOwnedMutations();
     },

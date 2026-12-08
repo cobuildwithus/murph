@@ -1014,6 +1014,7 @@ test('sendTelegramMessage posts Telegram Bot API sendMessage payloads, including
         TELEGRAM_BOT_TOKEN: 'token-123',
       },
       fetchImplementation: async (url, init) => {
+        assert.equal(init.redirect, 'manual')
         requests.push({
           body: parseTelegramJsonBody(init.body),
           headers: init.headers,
@@ -1292,6 +1293,7 @@ test('startTelegramTypingIndicator posts sendChatAction payloads and refreshes u
           TELEGRAM_BOT_TOKEN: 'token-123',
         },
         fetchImplementation: async (url, init) => {
+          assert.equal(init.redirect, 'manual')
           requests.push({
             body: parseTelegramJsonBody(init.body),
             headers: init.headers,

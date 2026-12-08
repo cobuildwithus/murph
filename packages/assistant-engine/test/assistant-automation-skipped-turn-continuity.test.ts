@@ -58,7 +58,7 @@ beforeEach(() => {
 
 describe('skipped automation continuity', () => {
   it('preserves the attended thread when a turn-scoped automation commits no history', async () => {
-    const solTarget = requireTarget('gpt-6.1-sol', 'low')
+    const solTarget = requireTarget('gpt-6.2-sol', 'low')
     const attendedThreadId = 'provider-attended-sol-thread'
     const session = createGroupSession(
       solTarget,
@@ -67,7 +67,7 @@ describe('skipped automation continuity', () => {
     const lunaRoute = resolveAssistantExecutionPlan({
       defaults: null,
       override: {
-        model: 'gpt-5.6-luna',
+        model: 'gpt-6-luna',
         reasoningEffort: 'high',
       },
       sessionTarget: solTarget,
@@ -77,7 +77,7 @@ describe('skipped automation continuity', () => {
       assistantTranscriptText: null,
       input: {
         assistantTargetOverride: {
-          model: 'gpt-5.6-luna',
+          model: 'gpt-6-luna',
         },
         prompt: 'Decide whether the scheduled reminder is still useful.',
         turnTrigger: 'automation-cron',
@@ -163,7 +163,6 @@ function createProviderResult(input: {
     acceptedNoReplyDeliveryContextOrdinals: [],
     additionalUsages: [],
     assistantContractFingerprint: 'b'.repeat(64),
-    attemptCount: 1,
     codexContinuation: {
       kind: 'provider-state-optimization',
     },
@@ -179,7 +178,6 @@ function createProviderResult(input: {
     route: input.route,
     session: input.session,
     stderr: '',
-    stdout: '',
     transcriptResponse: input.text,
     usage: null,
     workingDirectory: '/vault',

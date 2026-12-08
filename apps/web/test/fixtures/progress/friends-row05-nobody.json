@@ -1,0 +1,65 @@
+{
+  "pills": [
+    {
+      "id": "pushups.reps",
+      "label": "Pushups",
+      "icon": "pushups",
+      "everyone": true
+    },
+    {
+      "id": "pullups.reps",
+      "label": "Pull-ups",
+      "icon": "pullups",
+      "everyone": true
+    },
+    {
+      "id": "steps",
+      "label": "Steps",
+      "icon": "steps",
+      "everyone": false
+    },
+    {
+      "id": "sleep",
+      "label": "Sleep",
+      "icon": "sleep",
+      "everyone": false
+    }
+  ],
+  "pill": "pushups.reps",
+  "range": "month",
+  "from": "2026-11-01",
+  "to": "2026-11-30",
+  "back": 0,
+  "earlier": true,
+  "top": null,
+  "rows": [
+    {
+      "memberId": "member-0-ava",
+      "firstName": "Ava",
+      "avatarUrl": null,
+      "me": true,
+      "rank": null,
+      "total": {
+        "value": 0,
+        "text": "0",
+        "unit": "reps"
+      },
+      "private": false,
+      "invited": false,
+      "joinedOn": "2026-10-21"
+    }
+  ],
+  "chart": [
+    {
+      "memberId": "member-0-ava",
+      "points": []
+    }
+  ],
+  "shareAsk": false,
+  "shareAudience": [],
+  "departureNotice": null,
+  "incomplete": false,
+  "challenge": null,
+  "scope": "friends",
+  "everyoneJoined": false
+}

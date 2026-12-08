@@ -160,12 +160,6 @@ const mocks = vi.hoisted(() => {
       owner: { id: string };
     } | null> => null),
     readHostedMailboxItemByDedupeKey: vi.fn(async () => null),
-    readHostedMailboxItemOwnerById: vi.fn(async (input: {
-      mailboxItemId: string;
-    }) => ({
-      id: input.mailboxItemId,
-      userId: "member_telegram_123",
-    })),
     runtimeEnv: {
       contactPrivacyKeyring: {
         currentVersion: "v1",
@@ -263,7 +257,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", async () => {
     appendHostedMailboxEnvelopeWithPreparedCryptoTx:
       mocks.appendHostedMailboxEnvelopeTx,
     readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-    readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
   };
 });
 
@@ -542,12 +535,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     mocks.readHostedThreadRouteByThreadIdentity.mockResolvedValue(null);
     mocks.drainHostedExecutionOutboxBestEffort.mockResolvedValue(undefined);
     mocks.enqueueHostedExecutionOutbox.mockResolvedValue(undefined);
-    mocks.readHostedMailboxItemOwnerById.mockImplementation(async (input: {
-      mailboxItemId: string;
-    }) => ({
-      id: input.mailboxItemId,
-      userId: "member_telegram_123",
-    }));
     mocks.runtimeEnv.telegramWebhookSecret = null;
   });
 
@@ -742,7 +729,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     ).toBeLessThan(
       mocks.materializePendingHostedGroupJoinConfirmationsBestEffort.mock.invocationCallOrder[0],
     );
-    expect(readHostedWebhookSideEffectUpsertCalls(prisma)).toEqual([]);
+    expect(prisma.hostedWebhookReceiptSideEffect?.upsert).not.toHaveBeenCalled();
 
     const rearmError = Object.assign(
       new Error("phone-call result recovery unavailable"),
@@ -821,6 +808,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       },
       memberId,
       telegramUserIdEncrypted,
+      telegramUserLookupKey: createHostedTelegramUserLookupKey("456"),
     }));
     const prisma = withPrismaTransaction({
       hostedMemberRouting: {
@@ -843,7 +831,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     }
 
     expect(hostedMemberRoutingUpsert).toHaveBeenCalledTimes(100);
-    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(700);
+    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(600);
     expect(
       mocks.rearmHostedPhoneCallResultNotificationRecovery,
     ).not.toHaveBeenCalled();
@@ -1334,13 +1322,13 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     expect(mocks.providerKmsWork).toHaveBeenCalledTimes(4);
   });
 
-  it("accepts randomized direct Telegram route ciphertext on the same prepared root", async () => {
+  it.each([true, false])("accepts randomized direct Telegram route ciphertext (current root: %s)", async (currentRoot) => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const member = buildTelegramRoutingCore("member_telegram_randomized_route");
     setHostedSecureBoxStringTestCodecForTests(null);
     try {
       mocks.preparedRootKeyIdsByDomain.set("control", [
-        "root_control_historical",
+        currentRoot ? "root_control_active" : "root_control_historical",
       ]);
       const firstRouting = await buildHostedMemberRoutingPrivateColumns({
         linqChatId: null,
@@ -1353,7 +1341,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         telegramUserId: "456",
       });
       mocks.preparedRootKeyIdsByDomain.set("control", [
-        "root_control_historical",
+        currentRoot ? "root_control_active" : "root_control_historical",
       ]);
       const secondRouting = await buildHostedMemberRoutingPrivateColumns({
         linqChatId: null,
@@ -1385,6 +1373,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         member,
         memberId: member.id,
         telegramUserIdEncrypted: secondRouting.telegramUserIdEncrypted,
+        telegramUserLookupKey: createHostedTelegramUserLookupKey("456"),
       };
       const hostedMemberRoutingFindUnique = vi.fn()
         .mockResolvedValueOnce(firstRecord)
@@ -1411,10 +1400,10 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       });
 
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(3);
-      expect(hostedMemberRoutingUpsert).toHaveBeenCalledTimes(1);
+      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(2);
+      expect(hostedMemberRoutingUpsert).toHaveBeenCalledTimes(currentRoot ? 0 : 1);
       expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledTimes(1);
-      expect(mocks.providerKmsWork).toHaveBeenCalledTimes(3);
+      expect(mocks.providerKmsWork).toHaveBeenCalledTimes(currentRoot ? 2 : 3);
       expect(mocks.providerKmsWork.mock.calls.every(
         ([call]) => call.transactionOpen === false,
       )).toBe(true);
@@ -1552,13 +1541,13 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       });
 
       expect(prisma.$transaction).toHaveBeenCalledTimes(2);
-      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(5);
+      expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(4);
       expect(hostedMemberRoutingFindMany).toHaveBeenCalledTimes(7);
       expect(hostedMemberFindUnique).toHaveBeenCalledTimes(4);
       expect(hostedMemberRoutingFindUnique.mock.calls.filter(([query]) =>
         Object.keys(query.select ?? {}).length === 1
         && query.select?.telegramUserIdEncrypted === true
-      )).toHaveLength(4);
+      )).toHaveLength(2);
       expect(hostedMemberRoutingFindMany.mock.calls.every(([query]) =>
         query.select
         && query.select.telegramUserIdEncrypted !== true
@@ -2886,12 +2875,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       targetTelegramUsernameLookupKey: createHostedTelegramUsernameLookupKey("@alice_user"),
       updatedAt: new Date("2026-06-18T12:00:00.000Z"),
     };
-    mocks.readHostedMailboxItemOwnerById.mockImplementation(async (input: {
-      mailboxItemId: string;
-    }) => ({
-      id: input.mailboxItemId,
-      userId: acceptedMemberId,
-    }));
     const hostedAccountGroupInviteFindUnique = vi.fn(async () => invite);
     const hostedAccountGroupMembershipFindFirst = vi.fn().mockResolvedValue(null);
     const prisma = withPrismaTransaction({
@@ -2964,21 +2947,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         ]),
         findUnique: vi.fn().mockResolvedValue(null),
         upsert: vi.fn().mockResolvedValue({}),
-      },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 333,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
     });
 
@@ -3216,21 +3184,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         findUnique: vi.fn().mockResolvedValue(routingRecord),
         upsert: vi.fn().mockResolvedValue({}),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 334,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
     });
 
     await expect(handleHostedOnboardingTelegramWebhook({
@@ -3414,21 +3367,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const hostedMemberRoutingUpsert = vi.fn().mockResolvedValue({});
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 654,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: vi.fn().mockResolvedValue({
           member: {
@@ -3603,21 +3541,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     });
     const hostedMemberRoutingUpsert = vi.fn().mockResolvedValue({});
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 655,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: vi.fn().mockResolvedValue({
           member: {
@@ -3710,21 +3633,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       },
     ]);
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 321,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findMany: hostedMemberRoutingFindMany,
       },
@@ -3792,21 +3700,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
   it("bounds hosted Telegram replyContextPreview before writing the hosted wake payload", async () => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 322,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: vi.fn().mockResolvedValue({
           member: {
@@ -3868,272 +3761,49 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     expect(preview).toMatch(/\.\.\.$/u);
   });
 
-  it("requires the hosted execution nudge before returning active-member success", async () => {
-    mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
-    const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 654,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
-      hostedMemberRouting: {
-        findUnique: vi.fn().mockResolvedValue({
-          member: {
-            billingStatus: HostedBillingStatus.active,
-            id: "member_telegram_123",
-            suspendedAt: null,
-          },
-        }),
-      },
-    });
-
-    await expect(handleHostedOnboardingTelegramWebhook({
-      prisma,
-      rawBody: JSON.stringify({
-        message: {
-          chat: {
-            id: 123,
-            type: "private",
-          },
-          date: 1_774_522_600,
-          from: {
-            first_name: "Alice",
-            id: 456,
-          },
-          message_id: 1,
-          text: "hello",
-        },
-        update_id: 654,
-      }),
-      secretToken: "telegram-secret",
-    })).resolves.toMatchObject({
-      ok: true,
-      reason: "wake-appended-active-member",
-    });
-
-    expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledWith({
-      onSignalStarted: expect.any(Function),
-      abortSignal: expect.any(AbortSignal),
-      expectedUserId: "member_telegram_123",
-      mailboxItemId: "mailbox_telegram:update:654",
-    });
-  });
-
-  it("signals Temporal for active-member Telegram messages", async () => {
-    mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
-    const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 655,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
-      hostedMemberRouting: {
-        findUnique: vi.fn().mockResolvedValue({
-          member: {
-            billingStatus: HostedBillingStatus.active,
-            id: "member_telegram_123",
-            suspendedAt: null,
-          },
-        }),
-      },
-    });
-
-    await expect(handleHostedOnboardingTelegramWebhook({
-      prisma,
-      rawBody: JSON.stringify({
-        message: {
-          chat: {
-            id: 123,
-            type: "private",
-          },
-          date: 1_774_522_600,
-          from: {
-            first_name: "Alice",
-            id: 456,
-          },
-          message_id: 1,
-          text: "hello",
-        },
-        update_id: 655,
-      }),
-      secretToken: "telegram-secret",
-    })).resolves.toMatchObject({
-      ok: true,
-      reason: "wake-appended-active-member",
-    });
-
-    expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledWith({
-      onSignalStarted: expect.any(Function),
-      abortSignal: expect.any(AbortSignal),
-      expectedUserId: "member_telegram_123",
-      mailboxItemId: "mailbox_telegram:update:655",
-    });
-  });
-
-  it("accepts Telegram webhooks whose secret header is missing", async () => {
-    mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
-    const hostedMemberRoutingFindUnique = vi.fn().mockResolvedValue({
-      member: {
-        billingStatus: HostedBillingStatus.active,
-        id: "member_telegram_123",
-        invitedAt: "2026-03-01T00:00:00.000Z",
-        paymentGraceEndsAt: null,
-        stripeCurrentPeriodEndsAt: "2026-04-01T00:00:00.000Z",
-        stripeSubscriptionStatus: "active",
-        suspendedAt: null,
-      },
-    });
-    const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 321,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
-      hostedMemberRouting: {
-        findUnique: hostedMemberRoutingFindUnique,
-      },
-    });
-
-    await expect(
-      handleHostedOnboardingTelegramWebhook({
-        prisma,
-        rawBody: JSON.stringify({
-          message: {
-            chat: {
-              id: 123,
-              type: "private",
-            },
-            date: 1_774_522_600,
-            from: {
-              first_name: "Alice",
-              id: 456,
-            },
-            message_id: 1,
-            text: "hello",
-          },
-          update_id: 321,
-        }),
-        secretToken: null,
-      }),
-    ).rejects.toMatchObject({
+  it.each([
+    {
+      name: "missing secret header",
+      configuredSecret: "telegram-secret",
+      secretToken: null,
       code: "TELEGRAM_WEBHOOK_SECRET_INVALID",
       httpStatus: 401,
-    });
-    expect(hostedMemberRoutingFindUnique).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-  });
-
-  it("rejects Telegram webhooks when the secret token does not match", async () => {
-    mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
-    const hostedMemberRoutingFindUnique = vi.fn();
-    const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn(),
-        findUnique: vi.fn(),
-        updateMany: vi.fn(),
-      },
-      hostedMemberRouting: {
-        findUnique: hostedMemberRoutingFindUnique,
-      },
-    });
-
-    await expect(
-      handleHostedOnboardingTelegramWebhook({
-        prisma,
-        rawBody: JSON.stringify({
-          message: {
-            chat: {
-              id: 123,
-              type: "private",
-            },
-            date: 1_774_522_600,
-            from: {
-              first_name: "Alice",
-              id: 456,
-            },
-            message_id: 1,
-            text: "hello",
-          },
-          update_id: 321,
-        }),
-        secretToken: "wrong-secret",
-      }),
-    ).rejects.toMatchObject({
+    },
+    {
+      name: "mismatched secret header",
+      configuredSecret: "telegram-secret",
+      secretToken: "wrong-secret",
       code: "TELEGRAM_WEBHOOK_SECRET_INVALID",
       httpStatus: 401,
-    });
-    expect(hostedMemberRoutingFindUnique).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-  });
-
-  it("rejects Telegram webhooks when the server-side secret is not configured", async () => {
-    const hostedMemberRoutingFindUnique = vi.fn();
-    const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn(),
-        findUnique: vi.fn(),
-        updateMany: vi.fn(),
-      },
-      hostedMemberRouting: {
-        findUnique: hostedMemberRoutingFindUnique,
-      },
-    });
-
-    await expect(
-      handleHostedOnboardingTelegramWebhook({
-        prisma,
-        rawBody: JSON.stringify({
-          message: {
-            chat: {
-              id: 123,
-              type: "private",
-            },
-            date: 1_774_522_600,
-            from: {
-              first_name: "Alice",
-              id: 456,
-            },
-            message_id: 1,
-            text: "hello",
-          },
-          update_id: 321,
-        }),
-        secretToken: "telegram-secret",
-      }),
-    ).rejects.toMatchObject({
+    },
+    {
+      name: "unconfigured server secret",
+      configuredSecret: null,
+      secretToken: "telegram-secret",
       code: "TELEGRAM_WEBHOOK_SECRET_NOT_CONFIGURED",
       httpStatus: 500,
+    },
+  ])("rejects Telegram webhooks with $name before storage", async ({
+    configuredSecret,
+    secretToken,
+    code,
+    httpStatus,
+  }) => {
+    mocks.runtimeEnv.telegramWebhookSecret = configuredSecret;
+    const hostedMemberRoutingFindUnique = vi.fn();
+    const prisma = withPrismaTransaction({
+      hostedMemberRouting: {
+        findUnique: hostedMemberRoutingFindUnique,
+      },
     });
+
+    await expect(handleHostedOnboardingTelegramWebhook({
+      prisma,
+      rawBody: buildDirectTelegramWebhookRawBody({ updateId: 321 }),
+      secretToken,
+    })).rejects.toMatchObject({ code, httpStatus });
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(hostedMemberRoutingFindUnique).not.toHaveBeenCalled();
     expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
     expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
@@ -4411,21 +4081,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const hostedMemberRoutingFindUnique = vi.fn();
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 654,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: hostedMemberRoutingFindUnique,
       },
@@ -4472,21 +4127,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const hostedMemberRoutingFindUnique = vi.fn();
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 655,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: hostedMemberRoutingFindUnique,
       },
@@ -4527,21 +4167,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
   it("dispatches direct-messages topic chats using the shared local direct-thread model", async () => {
     mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 777,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: vi.fn().mockResolvedValue({
           member: {
@@ -4614,21 +4239,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       },
     });
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventPayload: {
-              updateId: 880,
-            },
-            receiptState: {
-              attemptCount: 1,
-              status: "processing",
-            },
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
       hostedMemberRouting: {
         findUnique: hostedMemberRoutingFindUnique,
       },
@@ -4771,7 +4381,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       });
     }
 
-    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(cases.length * 7);
+    expect(hostedMemberRoutingFindUnique).toHaveBeenCalledTimes(cases.length * 6);
   });
 
   it("rejects malformed Telegram message payloads before receipt persistence", async () => {
@@ -4807,10 +4417,23 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         }),
         secretToken: "telegram-secret",
       }),
-    ).rejects.toThrowError(new TypeError("message.chat must be a JSON object."));
+    ).rejects.toMatchObject({ name: "RequestInputError", message: "message.chat must be a JSON object." });
 
     expect(hostedWebhookReceiptCreate).not.toHaveBeenCalled();
     expect(hostedMemberRoutingFindUnique).not.toHaveBeenCalled();
+    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+  });
+
+  it("rejects an out-of-range provider timestamp before admission", async () => {
+    mocks.runtimeEnv.telegramWebhookSecret = "telegram-secret";
+    await expect(handleHostedOnboardingTelegramWebhook({
+      prisma: withPrismaTransaction({}),
+      rawBody: JSON.stringify({ update_id: 1, message: {
+        chat: { id: 42, type: "private" }, date: Number.MAX_SAFE_INTEGER,
+        from: { id: 42, first_name: "Synthetic" }, message_id: 17, text: "hello",
+      } }),
+      secretToken: "telegram-secret",
+    })).rejects.toMatchObject({ name: "RequestInputError", message: expect.stringContaining("Invalid ISO timestamp") });
     expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
   });
 
@@ -4854,7 +4477,7 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
         }),
         secretToken: "telegram-secret",
       }),
-    ).rejects.toThrowError(new TypeError("message.direct_messages_topic.topic_id must be an integer."));
+    ).rejects.toMatchObject({ name: "RequestInputError", message: "message.direct_messages_topic.topic_id must be an integer." });
 
     expect(hostedWebhookReceiptCreate).not.toHaveBeenCalled();
     expect(hostedMemberRoutingFindUnique).not.toHaveBeenCalled();
@@ -4975,7 +4598,7 @@ function buildTelegramRootEnvelope(input: {
   const timestamp = "2026-08-11T12:00:00.000Z";
   return {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: "GCP-KMS-ML-DSA-65",
       keyVersionName: "test-authority-key",
       signature: "test-signature",
       signedAt: timestamp,
@@ -5108,47 +4731,6 @@ async function handleHostedOnboardingTelegramWebhook(
   input: HostedOnboardingTelegramWebhookTestInput,
 ) {
   return handleHostedOnboardingTelegramWebhookImpl(input as HostedOnboardingTelegramWebhookInput);
-}
-
-function readHostedWebhookSideEffectUpsertCalls(prisma: object | null | undefined): Record<string, unknown>[] {
-  const hostedWebhookReceiptSideEffect = (prisma as {
-    hostedWebhookReceiptSideEffect?: {
-      upsert?: {
-        mock?: {
-          calls?: unknown[][];
-        };
-      };
-    };
-  }).hostedWebhookReceiptSideEffect;
-
-  return (hostedWebhookReceiptSideEffect?.upsert?.mock?.calls ?? []).map((call) =>
-    normalizeHostedWebhookSideEffectUpsertCall(
-      ((call[0] as Record<string, unknown> | undefined) ?? {}),
-    )
-  );
-}
-
-function normalizeHostedWebhookSideEffectUpsertCall(
-  call: Record<string, unknown>,
-): Record<string, unknown> {
-  return {
-    ...call,
-    create: normalizeHostedWebhookSideEffectRecord(call.create),
-    update: normalizeHostedWebhookSideEffectRecord(call.update),
-  };
-}
-
-function normalizeHostedWebhookSideEffectRecord(value: unknown): Record<string, unknown> | unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-
-  const record = value as Record<string, unknown>;
-
-  return {
-    ...record,
-    dispatchPayloadJson: record.kind === "hosted_execution_dispatch" ? record.payloadJson ?? null : null,
-  };
 }
 
 function restoreEnvValue(key: string, value: string | undefined): void {

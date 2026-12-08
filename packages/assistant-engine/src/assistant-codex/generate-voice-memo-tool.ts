@@ -16,11 +16,15 @@ import {
   type AssistantVoiceMemoGeneration,
 } from '@murphai/operator-config/assistant-cli-contracts'
 import {
+  HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE,
   resolveElevenLabsApiKey,
   resolveElevenLabsModelId,
   resolveElevenLabsVoiceId,
 } from '@murphai/operator-config/elevenlabs-runtime'
-import { describeVaultCliFailure } from '@murphai/operator-config/vault-cli-errors'
+import {
+  describeVaultCliFailure,
+  VaultCliError,
+} from '@murphai/operator-config/vault-cli-errors'
 
 import { normalizeNullableString } from '../assistant/shared.js'
 import { createManagedLinqVoiceMemoRuntimeFromEnv } from './managed-voice-memo-runtime.js'
@@ -194,7 +198,7 @@ export async function executeGenerateVoiceMemoTool(input: {
     return {
       failureDiagnostic: toolFailureDiagnostic('unavailable'),
       rpcSuccess: false,
-      rpcText: 'MURPH_ELEVENLABS_VOICE_ID is required for voice memo generation',
+      rpcText: 'No voice is configured for voice memos on this deployment, so no voice memo was made. Reply in text.',
     }
   }
 
@@ -203,7 +207,7 @@ export async function executeGenerateVoiceMemoTool(input: {
     return {
       failureDiagnostic: toolFailureDiagnostic('unavailable'),
       rpcSuccess: false,
-      rpcText: 'MURPH_ELEVENLABS_MODEL_ID must be a priced ElevenLabs TTS model',
+      rpcText: 'No supported speech model is configured for voice memos on this deployment, so no voice memo was made. Reply in text.',
     }
   }
 
@@ -244,6 +248,8 @@ function resolveVoiceMemoVoiceId(input: {
 export async function executeGenerateSongTool(input: {
   abortSignal?: AbortSignal | null
   args: GenerateSongToolArgs
+  conversationScope?: 'direct' | 'group' | 'unverified-external' | null
+  env?: NodeJS.ProcessEnv
   currentResponseMedia?: readonly AssistantResponseMedia[] | null
   recordPhaseTiming?: VoiceMemoPhaseTimingRecorder | null
   runtime?: VoiceMemoToolRuntime | null
@@ -267,6 +273,7 @@ export async function executeGenerateSongTool(input: {
   }
 
   return await executeGeneratedVoiceMemo({
+    conversationScope: input.conversationScope ?? null,
     filenameBase: `song-${randomUUID()}`,
     generation: {
       durationMs: input.args.durationSeconds * 1_000,
@@ -283,6 +290,7 @@ export async function executeGenerateSongTool(input: {
 }
 
 async function executeGeneratedVoiceMemo(input: {
+  conversationScope?: 'direct' | 'group' | 'unverified-external' | null
   filenameBase: string
   generation: AssistantVoiceMemoGeneration
   recordPhaseTiming: VoiceMemoPhaseTimingRecorder | null
@@ -335,6 +343,16 @@ async function executeGeneratedVoiceMemo(input: {
     if (isAbortError(error)) {
       throw error
     }
+    if (
+      error instanceof VaultCliError &&
+      error.code === 'ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED'
+    ) {
+      return {
+        failureDiagnostic: toolFailureDiagnostic('authority_rejected', error),
+        rpcSuccess: false,
+        rpcText: formatMusicSubscriptionRequiredMessage(input.conversationScope),
+      }
+    }
     return {
       failureDiagnostic: toolFailureDiagnostic('handler_exception', error),
       rpcSuccess: false,
@@ -349,7 +367,11 @@ async function executeGeneratedVoiceMemo(input: {
     return {
       failureDiagnostic: voiceMemoRuntimeFailureDiagnostic(runtimeResult.failure),
       rpcSuccess: false,
-      rpcText: describeVoiceMemoRuntimeFailure(label, runtimeResult.failure),
+      rpcText: describeVoiceMemoRuntimeFailure(
+        label,
+        runtimeResult.failure,
+        input.conversationScope,
+      ),
     }
   }
 
@@ -372,10 +394,37 @@ async function executeGeneratedVoiceMemo(input: {
 
 type VoiceMemoGenerationLabel = 'song' | 'voice memo'
 
+const GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE =
+  'Song generation in a group requires paid group funding (a subscribed group owner, active group sponsorship, or purchased group credits). Group text chat still works within its remaining allowance.'
+
+function formatMusicSubscriptionRequiredMessage(
+  conversationScope?: 'direct' | 'group' | 'unverified-external' | null,
+): string {
+  return conversationScope === 'group'
+    ? GROUP_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE
+    : HOSTED_ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED_MESSAGE
+}
+
+function isMusicSubscriptionRequiredRuntimeFailure(
+  failure: VoiceMemoToolRuntimeFailure,
+): boolean {
+  if (failure.kind !== 'generation_failed' || !failure.detail) {
+    return false
+  }
+  return (
+    failure.detail.includes('ELEVENLABS_MUSIC_SUBSCRIPTION_REQUIRED') ||
+    failure.detail.includes('MURPH_MUSIC_SUBSCRIPTION_REQUIRED')
+  )
+}
+
 function describeVoiceMemoRuntimeFailure(
   label: VoiceMemoGenerationLabel,
   failure: VoiceMemoToolRuntimeFailure,
+  conversationScope?: 'direct' | 'group' | 'unverified-external' | null,
 ): string {
+  if (isMusicSubscriptionRequiredRuntimeFailure(failure)) {
+    return formatMusicSubscriptionRequiredMessage(conversationScope)
+  }
   switch (failure.kind) {
     case 'generation_failed':
       return appendFailureDetail(`${label} generation failed`, failure.detail)
@@ -388,8 +437,8 @@ function describeVoiceMemoRuntimeFailure(
       )
     case 'missing_configuration':
       return failure.variable === 'LINQ_API_TOKEN'
-        ? `${failure.variable} is required for ${label} attachment upload`
-        : `${failure.variable} is required for ${label} generation`
+        ? `${label} generated but attachment upload is not set up on this deployment, so nothing was attached`
+        : `${label} generation is not set up on this deployment, so nothing was generated`
   }
 }
 
@@ -415,7 +464,7 @@ function validateElevenLabsApiKeyPrecondition(
     return {
       failureDiagnostic: toolFailureDiagnostic('unavailable'),
       rpcSuccess: false,
-      rpcText: `ELEVENLABS_API_KEY is required for ${label} generation`,
+      rpcText: `${label} generation is not set up on this deployment, so nothing was generated`,
     }
   }
   return null
@@ -488,6 +537,9 @@ function describeVoiceMemoGeneration(
 function voiceMemoRuntimeFailureDiagnostic(
   failure: VoiceMemoToolRuntimeFailure,
 ): ToolFailureDiagnostic {
+  if (isMusicSubscriptionRequiredRuntimeFailure(failure)) {
+    return toolFailureDiagnostic('authority_rejected')
+  }
   switch (failure.kind) {
     case 'missing_configuration':
       return toolFailureDiagnostic('unavailable')

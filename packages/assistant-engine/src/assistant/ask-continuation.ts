@@ -5,7 +5,6 @@ import { createDefaultLocalAssistantModelTarget } from '@murphai/operator-config
 import { resolveAssistantOperatorDefaults } from '@murphai/operator-config/operator-config'
 
 import {
-  clearAssistantSessionCodexResumeState,
   persistAssistantTurnAndSession,
 } from './turn-finalizer.js'
 import {
@@ -60,7 +59,6 @@ const ASSISTANT_ASK_CONTINUATION_RECEIPT_PROMPT =
 export const ASSISTANT_ASK_CONTINUATION_TURN_PROFILE: Required<
   AssistantCodexTurnThreadScopeProfile
 > = {
-  nativeResumePolicy: 'disabled',
   promptProfile: 'assistant-ask-continuation',
   threadScope: 'isolated-thread',
   toolProfile: 'output-only-turn',
@@ -281,7 +279,6 @@ export async function sendAssistantAskContinuationLocal(
 
       if (providerOutcome.kind === 'failed_terminal') {
         const failedProviderResult = {
-          attemptCount: providerOutcome.attemptCount,
           provider: providerOutcome.route.provider,
           providerOptions: providerOutcome.route.providerOptions,
           route: providerOutcome.route,
@@ -394,14 +391,9 @@ export async function sendAssistantAskContinuationLocal(
           turnCreatedAt,
           turnId,
         })
-        const continuityResetSession =
-          await clearAssistantSessionCodexResumeState({
-            session: savedSession,
-            vault: input.vault,
-          })
         committedDeliveryOutcome = {
           ...deliveryOutcome,
-          session: continuityResetSession,
+          session: savedSession,
         }
         await finalizeAssistantTurnFromDeliveryOutcome({
           outcome: committedDeliveryOutcome,

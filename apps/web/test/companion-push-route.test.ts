@@ -27,7 +27,7 @@ describe("companion push route", () => {
 
   it("registers only an allowlisted bundle for the active authenticated member", async () => {
     expect((await POST(request("POST", registration))).status).toBe(200);
-    expect(m.register).toHaveBeenCalledExactlyOnceWith("member-bound", registration);
+    expect(m.register).toHaveBeenCalledExactlyOnceWith({ member: { id: "member-bound" } }, registration);
     m.register.mockClear();
     for (const invalid of [
       { ...registration, topic: "com.example.other" },
@@ -47,5 +47,12 @@ describe("companion push route", () => {
     expect((await DELETE(request("DELETE", { installationId }))).status).toBe(200);
     expect(m.remove).toHaveBeenCalledExactlyOnceWith("member-bound", installationId);
     expect(m.active).not.toHaveBeenCalled();
+  });
+  it.each([POST, DELETE])("rejects malformed push-route JSON %#", async handler => {
+    const response = await handler(new Request("https://example.test/push-route", { method: "POST", body: "{" }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: { code: "INVALID_JSON", message: "Invalid JSON." } });
+    expect(m.register).not.toHaveBeenCalled();
+    expect(m.remove).not.toHaveBeenCalled();
   });
 });

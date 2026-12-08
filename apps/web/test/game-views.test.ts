@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { GameSchedule } from "@/src/lib/game/contract";
 import { decideJoin, type RuleChallenge, type RuleEntry, type RuleState, type TermWords } from "@/src/lib/game/rules";
 import { addDays, dayStartInstant } from "@/src/lib/game/time";
-import { buildGameView, gameMediaUrl, termsView, ticketView, visibleEntryIds, type GameViewInput } from "@/src/lib/game/views";
+import { buildGameView, gameMediaUrl, ticketView, visibleEntryIds, type GameTicketRow, type GameViewInput } from "@/src/lib/game/views";
 
 const LEO = "hbm_leo";
 const AVA = "hbm_ava";
@@ -63,8 +63,8 @@ function entry(memberId: string, dayIndex: number, attempt: number, overrides: P
   };
 }
 
-function view(state: RuleState, viewerId: string, now: Date, overrides: Partial<GameViewInput> = {}) {
-  return buildGameView({
+function viewInput(state: RuleState, viewerId: string, now: Date, overrides: Partial<GameViewInput> = {}): GameViewInput {
+  return {
     avatarKeys: new Map(),
     entryWords: new Map(state.entries.map((item) => [item.id, { text: `caption ${item.id}` }])),
     invitee: null,
@@ -83,7 +83,11 @@ function view(state: RuleState, viewerId: string, now: Date, overrides: Partial<
     viewerId,
     words: WORDS,
     ...overrides,
-  });
+  };
+}
+
+function view(state: RuleState, viewerId: string, now: Date, overrides: Partial<GameViewInput> = {}) {
+  return buildGameView(viewInput(state, viewerId, now, overrides));
 }
 
 /** `hour` o'clock local on a player's game day (defaults to noon). */
@@ -93,10 +97,39 @@ function noonOnDay(state: RuleState, memberId: string, dayIndex: number, hour = 
 }
 
 describe("weekly game views: tickets", () => {
-  it.each([false, true])("preserves pair terms JSON bytes with multiplayer=%s", multiplayer => {
-    expect(JSON.stringify(termsView(liveState({ count: 7 }), WORDS, multiplayer))).toBe(
-      '{"checkInKind":"photo","fromDay":0,"n":1,"schedule":{"count":7},"stakes":[{"item":"Breakfast in bed","key":"gsk_breakfast","kind":"winner_gets"}],"tasks":[{"seat":0,"text":"100 pushups"},{"seat":1,"text":"10 min abs"}]}',
-    );
+  it.each([
+    "eligible", "a year old", "owed by viewer", "redeemed", "deleted player", "left player",
+    "hidden owing player", "hidden holder", "group", "unverified phone", "missing phone", "own number",
+  ])("projects the ticket message address only when eligible: %s", scenario => {
+    const state = liveState();
+    const phones = new Map([[AVA, "+12125550181"], [LEO, "+12125550182"]]);
+    const input = viewInput(state, LEO, JOIN_AT, { verifiedPhones: phones });
+    const row: GameTicketRow = {
+      id: "gtk_address", gameId: state.game.id, stakeKey: "gsk_breakfast",
+      owedBySeats: [1], owedToSeats: [0], players: state.players,
+      createdAt: JOIN_AT, redeemedAt: null, status: "open",
+    };
+    switch (scenario) {
+      case "owed by viewer": input.viewerId = AVA; break;
+      case "redeemed": row.status = "redeemed"; row.redeemedAt = JOIN_AT; break;
+      case "a year old": row.createdAt = new Date(JOIN_AT.getTime() - 365 * 86_400_000); break;
+      case "deleted player": row.players = [{ seat: 0, memberId: LEO }, { seat: 1, memberId: null }]; break;
+      case "left player": state.players[1].leftAt = JOIN_AT; break;
+      case "hidden owing player": input.hiddenMemberIds = new Set([AVA]); break;
+      case "hidden holder": input.hiddenMemberIds = new Set([LEO]); break;
+      case "group": state.game.seats = 10; input.multiplayer = true; break;
+      // The store admits only verified non-null phones to this map.
+      case "unverified phone": phones.delete(AVA); break;
+      case "missing phone": input.verifiedPhones = undefined; break;
+      case "own number": row.owedBySeats = [0]; break;
+    }
+    const ticket = ticketView(row, WORDS, input.viewerId, state.game.terms, input.hiddenMemberIds, input);
+    if (scenario === "eligible" || scenario === "a year old") {
+      expect(ticket).toMatchObject({ owedByPhone: phones.get(AVA), youHold: true, status: "open" });
+      expect(ticketView(row, WORDS, LEO)).not.toHaveProperty("owedByPhone");
+    } else {
+      expect(ticket).not.toHaveProperty("owedByPhone");
+    }
   });
 
   it.each([2, 10] as const)("keeps case budget but omits entry case state at maxPlayers=%s", seats => {
@@ -195,6 +228,21 @@ describe("weekly game views: tickets", () => {
     });
   });
 
+  it("shows Not for me only for visible current players and bound invitees", () => {
+    const state = liveState();
+    const input = { profileNotForMe: new Map([[AVA, ["swimming", "yoga"]]]) };
+    expect(view(state, LEO, JOIN_AT, input).players[1].notForMe).toEqual(["swimming", "yoga"]);
+    expect(view(state, LEO, JOIN_AT, { profileNotForMe: new Map([[AVA, []]]) }).players[1]).not.toHaveProperty("notForMe");
+    expect(view(state, LEO, JOIN_AT, { ...input, hiddenMemberIds: new Set([AVA]) }).players[1]).not.toHaveProperty("notForMe");
+    state.players[1].leftAt = JOIN_AT;
+    expect(view(state, LEO, JOIN_AT, input).players[1]).not.toHaveProperty("notForMe");
+    state.players = [state.players[0]];
+    state.game.status = "invited";
+    const invitee = { memberId: AVA, name: "Opponent", photoKey: null, relationship: null };
+    expect(view(state, LEO, JOIN_AT, { ...input, invitee }).players[1].notForMe).toEqual(["swimming", "yoga"]);
+    expect(view(state, LEO, JOIN_AT, { ...input, invitee: { ...invitee, memberId: null } }).players[1]).not.toHaveProperty("notForMe");
+  });
+
   it("prefers canonical profile photos and keeps private fallbacks out of shared exports", () => {
     const state = liveState();
     const profile = "game/hbm_ava/profile.jpg";
@@ -211,7 +259,7 @@ describe("weekly game views: tickets", () => {
     expect(removed.avatarUrl).toContain(encodeURIComponent(privatePhoto));
   });
 
-  it("expires an open ticket just after its 14-day use-by time, and never a redeemed one", () => {
+  it("never expires a ticket: an open one has no use-by date and stays open", () => {
     const row = {
       createdAt: new Date("2026-10-24T17:00:00Z"),
       gameId: "game_views_1",
@@ -222,16 +270,11 @@ describe("weekly game views: tickets", () => {
       stakeKey: "gsk_breakfast",
       status: "open" as const,
     };
-    const useBy = new Date("2026-11-07T17:00:00Z");
-    expect(ticketView(row, WORDS, LEO, useBy)).toMatchObject({
-      status: "open",
-      useBy: useBy.toISOString(),
-      what: "Breakfast in bed",
-      youHold: true,
-    });
-    expect(ticketView(row, WORDS, LEO, new Date(useBy.getTime() + 1)).status).toBe("expired");
+    const view = ticketView(row, WORDS, LEO);
+    expect(view).toMatchObject({ status: "open", what: "Breakfast in bed", youHold: true });
+    expect(view).not.toHaveProperty("useBy");
     const redeemed = { ...row, redeemedAt: new Date("2026-10-25T09:00:00Z"), status: "redeemed" as const };
-    expect(ticketView(redeemed, WORDS, AVA, new Date("2027-01-01T00:00:00Z")).status).toBe("redeemed");
+    expect(ticketView(redeemed, WORDS, AVA).status).toBe("redeemed");
   });
 });
 
@@ -392,7 +435,7 @@ it("derives streaks from scheduled live posts, ignoring off days and unposted to
 it.each(["prize","dare","winner_gets","per_miss"] as const)("returns ticket kind %s from its canonical stake key", (kind) => {
   const state=liveState();state.game.terms.versions[0].stakes[0].kind=kind;
   const row={id:"ticket_kind",gameId:state.game.id,stakeKey:"gsk_breakfast",owedBySeats: [1],owedToSeats: [0], players: state.players,status:"open" as const,createdAt:JOIN_AT,redeemedAt:null};
-  expect(ticketView(row,WORDS,LEO,JOIN_AT,state.game.terms)).toMatchObject({kind,youHold:true});
+  expect(ticketView(row,WORDS,LEO,state.game.terms)).toMatchObject({kind,youHold:true});
 });
 
 
@@ -480,4 +523,17 @@ it("hydrates app replies on the target entry and omits the feature from groups",
   state.game.seats = 10;
   expect(JSON.stringify(view(state, AVA, JOIN_AT, { ...inputs, multiplayer: true }))).not.toContain('"reply":');
   expect(JSON.stringify(view(state, AVA, JOIN_AT, { ...inputs, multiplayer: true }))).not.toContain('"canReply":');
+});
+
+
+describe("recap UI wait projection", () => {
+  it("omits the optional wait when the game is live or a recap exists", () => {
+    const state = liveState();
+    const now = new Date("2030-03-05T12:00:00Z");
+    expect(view(state, LEO, now, { recapPending: true }).recapPending).toBeUndefined();
+    state.game.status = "settled";
+    expect(view(state, LEO, now, { recapPending: true }).recapPending).toBe(true);
+    expect(view(state, LEO, now, { recapPending: true, recap: { pages: [], chatLine: "Ready" } }).recapPending).toBeUndefined();
+    expect(view(state, LEO, now).recapPending).toBeUndefined();
+  });
 });

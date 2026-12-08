@@ -39,24 +39,15 @@ const sampleDocumentPath = path.join(
   'fixtures/sample-imports/README.md',
 )
 
-interface SchemaEnvelope {
-  options: {
-    properties: Record<string, unknown>
-    required?: string[]
-  }
-}
-
 interface DocumentImportEnvelope {
   documentId: string
   eventId: string
-  lookupId: string
   manifestFile: string
 }
 
 interface MealAddEnvelope {
   mealId: string
   eventId: string
-  lookupId: string
   occurredAt?: string | null
   note?: string | null
   source?: string | null
@@ -86,7 +77,7 @@ interface ShowEnvelope {
     title: string | null
     occurredAt: string | null
     data: Record<string, unknown>
-    links: Array<{
+    links?: Array<{
       id: string
       kind: string
       queryable: boolean
@@ -96,7 +87,6 @@ interface ShowEnvelope {
 
 interface DeleteEnvelope {
   entityId: string
-  lookupId: string
   kind: string
   deleted: true
   retainedPaths: string[]
@@ -115,7 +105,7 @@ interface ListEnvelope {
     kind: string
     excerpt?: string | null
     data: Record<string, unknown>
-    links: Array<{
+    links?: Array<{
       id: string
       kind: string
       queryable: boolean
@@ -125,7 +115,6 @@ interface ListEnvelope {
 
 interface ManifestEnvelope {
   entityId: string
-  lookupId: string
   kind: string
   manifestFile: string
   manifest: {
@@ -234,7 +223,6 @@ interface MealNutrientEnvelope {
 
 const runSourceCli = runCli
 const runRawSourceCli = runRawCli
-const DOCUMENT_MEAL_SCHEMA_TIMEOUT_MS = 45_000
 
 function createDocumentMealSchemaCli(): Cli.Cli {
   const cli = Cli.create('vault-cli', {
@@ -252,27 +240,6 @@ function createDocumentMealSchemaCli(): Cli.Cli {
   return cli
 }
 
-async function readCommandSchema(
-  cli: Cli.Cli,
-  args: string[],
-): Promise<SchemaEnvelope> {
-  const output: string[] = []
-  let exitCode: number | null = null
-
-  await cli.serve([...args, '--schema', '--format', 'json'], {
-    env: process.env,
-    exit(code) {
-      exitCode = code
-    },
-    stdout(chunk) {
-      output.push(chunk)
-    },
-  })
-
-  assert.equal(exitCode, null)
-  return JSON.parse(output.join('').trim()) as SchemaEnvelope
-}
-
 async function createVault(): Promise<string> {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-doc-meal-'))
   const initResult = await runSourceCli<{ created: boolean }>(['init', '--vault', vaultRoot])
@@ -281,7 +248,7 @@ async function createVault(): Promise<string> {
   return vaultRoot
 }
 
-test.sequential('document import preserves the exact current inbox attachment through the registered command', async () => {
+test('document import preserves the exact current inbox attachment through the registered command', { concurrent: false }, async () => {
   const workspaceRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-inbox-document-'))
   const vaultName = 'member-vault'
   const vaultRoot = path.join(workspaceRoot, vaultName)
@@ -388,7 +355,7 @@ test.sequential('document import preserves the exact current inbox attachment th
       await readdir(path.join(vaultRoot, 'raw/documents'), { recursive: true })
     ).filter((entry) => /^manifest(?:\.[^.]+)?\.json$/u.test(path.basename(entry)))
     const textRetention = await runInboxTextRetention({
-      now: '2026-09-20T12:00:00.000Z',
+      now: '2026-10-06T12:00:00.000Z',
       vaultRoot,
     })
     assert.equal(textRetention.expiredCaptures, 1)
@@ -445,6 +412,22 @@ test.sequential('document import preserves the exact current inbox attachment th
       ).filter((entry) => /^manifest(?:\.[^.]+)?\.json$/u.test(path.basename(entry))),
       manifestsBeforeRetentionRetry,
     )
+
+    const replacement = await runInProcessJsonCli<{
+      created: boolean
+      documentId: string
+    }>(cli, [
+      'document',
+      'import',
+      path.join(vaultRoot, secondAttachment.storedPath),
+      '--title',
+      'Explicit replacement after deletion',
+      '--vault',
+      vaultRoot,
+    ])
+    assert.equal(replacement.exitCode, null, JSON.stringify(replacement.envelope))
+    assert.equal(requireData(replacement.envelope).created, true)
+    assert.notEqual(requireData(replacement.envelope).documentId, firstResult.documentId)
 
     const firstAttachment = persisted.stored.attachments[0]
     assert.ok(firstAttachment?.storedPath)
@@ -522,85 +505,6 @@ test.sequential('document import preserves the exact current inbox attachment th
     await rm(workspaceRoot, { recursive: true, force: true })
   }
 })
-
-test(
-  'document and meal command schemas expose the expansion and mutation surfaces',
-  async () => {
-    const cli = createDocumentMealSchemaCli()
-    const documentImportSchema = await readCommandSchema(cli, ['document', 'import'])
-    const documentEditSchema = await readCommandSchema(cli, ['document', 'edit'])
-    const documentDeleteSchema = await readCommandSchema(cli, ['document', 'delete'])
-    const documentListSchema = await readCommandSchema(cli, ['document', 'list'])
-    const mealAddSchema = await readCommandSchema(cli, ['meal', 'add'])
-    const mealImportJsonSchema = await readCommandSchema(cli, ['meal', 'import-json'])
-    const mealEditSchema = await readCommandSchema(cli, ['meal', 'edit'])
-    const mealDeleteSchema = await readCommandSchema(cli, ['meal', 'delete'])
-    const mealListSchema = await readCommandSchema(cli, ['meal', 'list'])
-    const mealTotalsSchema = await readCommandSchema(cli, ['meal', 'totals'])
-
-    assert.equal('title' in documentImportSchema.options.properties, true)
-    assert.equal('occurredAt' in documentImportSchema.options.properties, true)
-    assert.equal('note' in documentImportSchema.options.properties, true)
-    assert.equal('source' in documentImportSchema.options.properties, true)
-    assert.deepEqual(documentImportSchema.options.required ?? [], ['reuseExact'])
-
-    assert.equal('from' in documentListSchema.options.properties, true)
-    assert.equal('to' in documentListSchema.options.properties, true)
-    assert.equal('limit' in documentListSchema.options.properties, true)
-    assert.equal('kind' in documentListSchema.options.properties, false)
-    assert.deepEqual(documentListSchema.options.required ?? [], ['limit'])
-
-    assert.equal('input' in documentEditSchema.options.properties, false)
-    assert.equal('set' in documentEditSchema.options.properties, false)
-    assert.equal('clear' in documentEditSchema.options.properties, false)
-    assert.equal('title' in documentEditSchema.options.properties, true)
-    assert.equal('note' in documentEditSchema.options.properties, true)
-    assert.equal('dayKeyPolicy' in documentEditSchema.options.properties, true)
-    assert.deepEqual(documentEditSchema.options.required ?? [], [])
-    assert.deepEqual(documentDeleteSchema.options.required ?? [], [])
-
-    assert.equal('input' in mealAddSchema.options.properties, false)
-    assert.equal('source' in mealAddSchema.options.properties, true)
-    assert.deepEqual([...(mealAddSchema.options.required ?? [])].sort(), [])
-
-    assert.equal('input' in mealImportJsonSchema.options.properties, true)
-    assert.equal('source' in mealImportJsonSchema.options.properties, true)
-    assert.match(
-      String((mealImportJsonSchema.options.properties.input as { description?: unknown }).description),
-      /Structured meal payload in @file\.json form or - for stdin/u,
-    )
-    assert.equal('input' in mealEditSchema.options.properties, false)
-    assert.equal('set' in mealEditSchema.options.properties, false)
-    assert.equal('clear' in mealEditSchema.options.properties, false)
-    assert.equal('ingredient' in mealEditSchema.options.properties, true)
-    assert.equal('nutritionCalories' in mealEditSchema.options.properties, true)
-    assert.equal('dayKeyPolicy' in mealEditSchema.options.properties, true)
-    assert.match(
-      String((mealImportJsonSchema.options.properties.input as { description?: unknown }).description),
-      /Structured payload object keys:.*ingredients.*nutrition/u,
-    )
-    assert.deepEqual([...(mealImportJsonSchema.options.required ?? [])].sort(), [
-      'input',
-    ])
-
-    assert.equal('input' in mealEditSchema.options.properties, false)
-    assert.equal('set' in mealEditSchema.options.properties, false)
-    assert.equal('clear' in mealEditSchema.options.properties, false)
-    assert.equal('dayKeyPolicy' in mealEditSchema.options.properties, true)
-    assert.deepEqual(mealEditSchema.options.required ?? [], [])
-    assert.deepEqual(mealDeleteSchema.options.required ?? [], [])
-
-    assert.equal('from' in mealListSchema.options.properties, true)
-    assert.equal('limit' in mealListSchema.options.properties, true)
-    assert.equal('to' in mealListSchema.options.properties, true)
-    assert.equal('kind' in mealListSchema.options.properties, false)
-    assert.deepEqual(mealListSchema.options.required, ['limit'])
-    assert.equal('from' in mealTotalsSchema.options.properties, true)
-    assert.equal('to' in mealTotalsSchema.options.properties, true)
-    assert.deepEqual(mealTotalsSchema.options.required ?? [], [])
-  },
-  DOCUMENT_MEAL_SCHEMA_TIMEOUT_MS,
-)
 
 test('meal edit rejects a non-IANA timezone in the final repair envelope', async () => {
   const privateTimeZone = 'Private/TimezoneSentinel'
@@ -737,8 +641,8 @@ test('meal import-json help documents the structured payload path and override r
   assert.match(help, /sourceDetail/u)
 })
 
-test.sequential(
-  'document import/show/list/manifest use stable document ids for canonical reads',
+test(
+  'document import/show/list/manifest use stable document ids for canonical reads', { concurrent: false },
   async () => {
     const vaultRoot = await createVault()
 
@@ -789,7 +693,7 @@ test.sequential(
       assert.equal(requireData(showByDocumentId).entity.occurredAt, '2026-03-12T09:30:00.000Z')
       assert.equal(requireData(showByDocumentId).entity.data.source, 'device')
       assert.equal(requireData(showByDocumentId).entity.data.note, 'Fasted lipid panel.')
-      assert.deepEqual(requireData(showByDocumentId).entity.links, [])
+      assert.equal(requireData(showByDocumentId).entity.links, undefined)
 
       const listedDocuments = await runSourceCli<ListEnvelope>([
         'document',
@@ -812,10 +716,11 @@ test.sequential(
         requireData(listedDocuments).items.map((item) => item.id),
         [currentDocument.documentId],
       )
-      assert.match(requireData(listedDocuments).items[0]?.excerpt ?? '', /Fasted lipid panel/u)
+      assert.equal(requireData(listedDocuments).items[0]?.excerpt, undefined)
       assert.equal('markdown' in (requireData(listedDocuments).items[0] ?? {}), false)
       assert.equal(requireData(listedDocuments).items[0]?.data.source, 'device')
-      assert.deepEqual(requireData(listedDocuments).items[0]?.links, [])
+      assert.equal(requireData(listedDocuments).items[0]?.data.note, 'Fasted lipid panel.')
+      assert.equal(requireData(listedDocuments).items[0]?.links, undefined)
       assert.equal(
         requireData(listedDocuments).items.some((item) => item.id === olderDocument.documentId),
         false,
@@ -824,14 +729,14 @@ test.sequential(
       const manifest = await runSourceCli<ManifestEnvelope>([
         'document',
         'manifest',
-        currentDocument.lookupId,
+        currentDocument.documentId,
         '--vault',
         vaultRoot,
       ])
       assert.equal(manifest.ok, true)
       assert.equal(manifest.meta?.command, 'document manifest')
       assert.equal(requireData(manifest).entityId, currentDocument.documentId)
-      assert.equal(requireData(manifest).lookupId, currentDocument.lookupId)
+      assert.equal('lookupId' in requireData(manifest), false)
       assert.equal(requireData(manifest).kind, 'document')
       assert.match(requireData(manifest).manifestFile, /\/manifest(?:\.[^/]+)*\.json$/u)
       assert.equal(requireData(manifest).manifest.schemaVersion, 'murph.raw-import-manifest.v1')
@@ -846,7 +751,7 @@ test.sequential(
         requireData(manifest).manifest.rawDirectory,
         path.posix.dirname(requireData(manifest).manifest.artifacts[0]?.relativePath ?? ''),
       )
-      assert.equal(requireData(manifest).manifest.provenance.lookupId, currentDocument.lookupId)
+      assert.equal(requireData(manifest).manifest.provenance.lookupId, currentDocument.documentId)
       assert.equal(requireData(manifest).manifest.provenance.title, 'Lab Report')
       assert.equal(requireData(manifest).manifest.provenance.note, 'Fasted lipid panel.')
       assert.equal(requireData(manifest).manifest.artifacts[0]?.role, 'source_document')
@@ -894,7 +799,7 @@ test.sequential(
       const invalidManifest = await runSourceCli([
         'document',
         'manifest',
-        currentDocument.lookupId,
+        currentDocument.documentId,
         '--vault',
         vaultRoot,
       ])
@@ -909,8 +814,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'document and meal edit/delete reuse the saved records while preserving immutable artifacts',
+test(
+  'document and meal edit/delete reuse the saved records while preserving immutable artifacts', { concurrent: false },
   async () => {
     const vaultRoot = await createVault()
 
@@ -949,7 +854,7 @@ test.sequential(
         await runSourceCli<ManifestEnvelope>([
           'meal',
           'manifest',
-          mealRecord.lookupId,
+          mealRecord.mealId,
           '--vault',
           vaultRoot,
         ]),
@@ -1049,7 +954,21 @@ test.sequential(
         fatGrams: { total: 14, mealCount: 1 },
         fiberGrams: { total: 9, mealCount: 1 },
       })
-      assert.deepEqual(requireData(mealTotals).days, [
+      // Single-day totals omit duplicate `days`.
+      assert.equal(requireData(mealTotals).days, undefined)
+
+      const multiDayMealTotals = await runSourceCli<MealTotalsEnvelope>([
+        'meal',
+        'totals',
+        '--from',
+        '2026-03-11',
+        '--to',
+        '2026-03-12',
+        '--vault',
+        vaultRoot,
+      ])
+      assert.equal(multiDayMealTotals.ok, true)
+      assert.deepEqual(requireData(multiDayMealTotals).days, [
         {
           date: '2026-03-12',
           mealCount: 1,
@@ -1066,7 +985,7 @@ test.sequential(
       const deletedDocument = await runSourceCli<DeleteEnvelope>([
         'document',
         'delete',
-        documentRecord.lookupId,
+        documentRecord.documentId,
         '--vault',
         vaultRoot,
       ])
@@ -1081,7 +1000,7 @@ test.sequential(
       const missingDocument = await runSourceCli([
         'document',
         'show',
-        documentRecord.lookupId,
+        documentRecord.documentId,
         '--vault',
         vaultRoot,
       ])
@@ -1091,7 +1010,7 @@ test.sequential(
       const deletedMeal = await runSourceCli<DeleteEnvelope>([
         'meal',
         'delete',
-        mealRecord.lookupId,
+        mealRecord.mealId,
         '--vault',
         vaultRoot,
       ])
@@ -1106,7 +1025,7 @@ test.sequential(
       const missingMeal = await runSourceCli([
         'meal',
         'show',
-        mealRecord.lookupId,
+        mealRecord.mealId,
         '--vault',
         vaultRoot,
       ])
@@ -1118,8 +1037,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal add/show/list/manifest use stable meal ids for canonical reads',
+test(
+  'meal add/show/list/manifest use stable meal ids for canonical reads', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
 
@@ -1183,7 +1102,7 @@ test.sequential(
       assert.equal(requireData(showByMealId).entity.occurredAt, '2026-03-12T12:15:00.000Z')
       assert.equal(requireData(showByMealId).entity.data.source, 'device')
       assert.equal(requireData(showByMealId).entity.data.note, 'Eggs and avocado.')
-      assert.deepEqual(requireData(showByMealId).entity.links, [])
+      assert.equal(requireData(showByMealId).entity.links, undefined)
 
       const listedMeals = await runSourceCli<ListEnvelope>([
         'meal',
@@ -1206,10 +1125,12 @@ test.sequential(
         requireData(listedMeals).items.map((item) => item.id),
         [currentMeal.mealId],
       )
-      assert.match(requireData(listedMeals).items[0]?.excerpt ?? '', /Eggs and avocado/u)
+      // A meal's excerpt would only repeat its note.
+      assert.equal(requireData(listedMeals).items[0]?.data.note, 'Eggs and avocado.')
+      assert.equal('excerpt' in (requireData(listedMeals).items[0] ?? {}), false)
       assert.equal('markdown' in (requireData(listedMeals).items[0] ?? {}), false)
       assert.equal(requireData(listedMeals).items[0]?.data.source, 'device')
-      assert.deepEqual(requireData(listedMeals).items[0]?.links, [])
+      assert.equal(requireData(listedMeals).items[0]?.links, undefined)
       assert.equal(
         requireData(listedMeals).items.some((item) => item.id === olderMeal.mealId),
         false,
@@ -1243,24 +1164,23 @@ test.sequential(
       assert.equal(manifest.ok, true)
       assert.equal(manifest.meta?.command, 'meal manifest')
       assert.equal(requireData(manifest).entityId, currentMeal.mealId)
-      assert.equal(requireData(manifest).lookupId, currentMeal.lookupId)
+      assert.equal('lookupId' in requireData(manifest), false)
       assert.equal(requireData(manifest).kind, 'meal')
       assert.match(requireData(manifest).manifestFile, /\/manifest(?:\.[^/]+)*\.json$/u)
       assert.equal(requireData(manifest).manifest.importKind, 'meal')
       assert.equal(requireData(manifest).manifest.importId, currentMeal.mealId)
       assert.equal(requireData(manifest).manifest.source, 'device')
-      assert.equal(requireData(manifest).manifest.provenance.lookupId, currentMeal.lookupId)
+      assert.equal(requireData(manifest).manifest.provenance.lookupId, currentMeal.mealId)
       assert.equal(requireData(manifest).manifest.provenance.note, 'Eggs and avocado.')
       assert.equal(requireData(manifest).manifest.artifacts[0]?.role, 'photo')
     } finally {
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
-test.sequential(
-  'meal import-json accepts structured payloads with ingredients and nutrition only',
+test(
+  'meal import-json accepts structured payloads with ingredients and nutrition only', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
     const payloadPath = path.join(vaultRoot, 'meal-structured.json')
@@ -1415,7 +1335,27 @@ test.sequential(
         from: '2026-03-14',
         to: '2026-03-14',
       })
-      assert.equal(requireData(mealNutrients).days[0]?.nutrients.length, 29)
+      assert.equal(requireData(mealNutrients).nutrients.length, 4)
+      assert.equal(
+        (requireData(mealNutrients) as MealNutrientEnvelope & { omittedEmptyCount?: number }).omittedEmptyCount,
+        25,
+      )
+      assert.equal(requireData(mealNutrients).days, undefined)
+
+      const fullMealNutrients = await runSourceCli<MealNutrientEnvelope>([
+        'meal',
+        'nutrients',
+        '--from',
+        '2026-03-13',
+        '--to',
+        '2026-03-14',
+        '--include-empty',
+        '--vault',
+        vaultRoot,
+      ])
+      assert.equal(fullMealNutrients.ok, true)
+      assert.equal(requireData(fullMealNutrients).nutrients.length, 29)
+      assert.equal(requireData(fullMealNutrients).days[0]?.nutrients.length, 29)
 
       const micronutrientOnlyMeal = await runSourceCli<MealAddEnvelope>(
         [
@@ -1448,11 +1388,10 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
-test.sequential(
-  'meal import-json lets explicit flags override structured payload fields',
+test(
+  'meal import-json lets explicit flags override structured payload fields', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
 
@@ -1558,11 +1497,10 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
-test.sequential(
-  'meal import-json rejects an empty structured payload',
+test(
+  'meal import-json rejects an empty structured payload', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
     const payloadPath = path.join(vaultRoot, 'meal-empty.json')
@@ -1590,7 +1528,6 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
 

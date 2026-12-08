@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 
@@ -8,7 +9,7 @@ import {
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
   HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -40,8 +41,8 @@ import {
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures.ts";
 
 test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto context verifies signatures and unwraps the %s root", async (domain) => {
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const env = {
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: signer.publicKeyPem,
@@ -108,10 +109,10 @@ test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto con
 });
 
 test.each(["ingress", "runtime"] as const)("rendered production standby keyrings preserve active %s envelope reads", async (domain) => {
-  const activeRecipient = await generateP256EcdhKeyPair();
-  const standbyRecipient = await generateP256EcdhKeyPair();
-  const activeSigner = await generateP256SigningKeyPair();
-  const standbySigner = await generateP256SigningKeyPair();
+  const activeRecipient = await generateKemKeyPair();
+  const standbyRecipient = await generateKemKeyPair();
+  const activeSigner = await generateAuthoritySigningKeyPair();
+  const standbySigner = await generateAuthoritySigningKeyPair();
   const activeAuthorityKeyVersion =
     "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
   const standbyAuthorityKeyVersion =
@@ -130,7 +131,7 @@ test.each(["ingress", "runtime"] as const)("rendered production standby keyrings
     CF_WORKER_NAME: "hosted-worker",
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: activeAuthorityKeyVersion,
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: activeSigner.publicKeyPem,
-    HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
+    HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2: JSON.stringify({
       [standbyAuthorityKeyVersion]: {
         publicKeyPem: standbySigner.publicKeyPem,
         status: "verify_only",
@@ -202,10 +203,10 @@ test.each(["ingress", "runtime"] as const)("rendered production standby keyrings
 });
 
 test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto context can verify and decrypt rotated %s keyring entries", async (domain) => {
-  const oldCloudflareRecipient = await generateP256EcdhKeyPair();
-  const activeCloudflareRecipient = await generateP256EcdhKeyPair();
-  const oldSigner = await generateP256SigningKeyPair();
-  const activeSigner = await generateP256SigningKeyPair();
+  const oldCloudflareRecipient = await generateKemKeyPair();
+  const activeCloudflareRecipient = await generateKemKeyPair();
+  const oldSigner = await generateAuthoritySigningKeyPair();
+  const activeSigner = await generateAuthoritySigningKeyPair();
   const env = {
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "authority-v2",
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: activeSigner.publicKeyPem,
@@ -263,8 +264,8 @@ test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto con
 });
 
 test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto context requires an authority key version in production for %s", async (domain) => {
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const keyVersionName =
     "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
   const env = {
@@ -338,8 +339,8 @@ test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto con
   ] as const;
 
   for (const scenario of scenarios) {
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const env = {
@@ -385,8 +386,8 @@ test.each(["ingress", "runtime"] as const)("Cloudflare hosted runtime crypto con
 
 
 test("Cloudflare hosted runtime crypto context fetches just the ingress root when asked for mailbox decrypt", async () => {
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const env = {
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: signer.publicKeyPem,
@@ -455,8 +456,8 @@ test("Cloudflare runtime user crypto context caches verified envelope JSON witho
   try {
     vi.setSystemTime(new Date("2026-05-01T00:00:00.000Z"));
 
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 150 + index);
@@ -565,8 +566,8 @@ test("supplied ingress context verifies before caching and avoids the context re
   vi.useFakeTimers();
   try {
     vi.setSystemTime(new Date("2026-05-01T00:00:00Z"));
-    const recipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const recipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName = "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const rootKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
     const runtimeRootKey = Uint8Array.from({ length: 32 }, (_, index) => 100 + index);
@@ -623,8 +624,8 @@ test("Cloudflare runtime user crypto context does not cache failed web-control r
   clearHostedRuntimeCryptoContextEnvelopeCacheForTests();
 
   try {
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 100 + index);
@@ -698,9 +699,9 @@ test("Cloudflare runtime user crypto context refetches when cached envelope veri
   try {
     vi.setSystemTime(new Date("2026-05-01T00:00:00.000Z"));
 
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const staleSigner = await generateP256SigningKeyPair();
-    const freshSigner = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const staleSigner = await generateAuthoritySigningKeyPair();
+    const freshSigner = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const staleRuntimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 20 + index);
@@ -793,8 +794,8 @@ test("Cloudflare runtime user crypto context refetches when cached envelope pars
   clearHostedRuntimeCryptoContextEnvelopeCacheForTests();
 
   try {
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 40 + index);
@@ -867,8 +868,8 @@ test("Cloudflare runtime user crypto context clamps future fetchedAt before retu
   try {
     vi.setSystemTime(new Date("2026-05-01T00:00:00.000Z"));
 
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 180 + index);
@@ -928,8 +929,8 @@ test("Cloudflare runtime user crypto context skips oversized envelope cache entr
   try {
     vi.setSystemTime(new Date("2026-05-01T00:00:00.000Z"));
 
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 60 + index);
@@ -994,8 +995,8 @@ test("Cloudflare runtime user crypto context does not cache envelopes older than
   try {
     vi.setSystemTime(new Date("2026-05-01T00:06:00.000Z"));
 
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 90 + index);
@@ -1059,8 +1060,8 @@ test("Cloudflare runtime user crypto context caches the verified canonical envel
   try {
     vi.setSystemTime(new Date("2026-05-01T00:00:00.000Z"));
 
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const keyVersionName =
       "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
     const runtimeRoot = Uint8Array.from({ length: 32 }, (_, index) => 120 + index);
@@ -1122,8 +1123,8 @@ test("Cloudflare runtime user crypto context caches the verified canonical envel
 });
 
 test("Cloudflare hosted runtime crypto context can use the local internal web-control host", async () => {
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const env = {
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: signer.publicKeyPem,
@@ -1200,7 +1201,7 @@ async function createSignedWorkerEnvelope(input: {
 }): Promise<HostedDomainRootKeyEnvelopeV1> {
   const rootKeyId = `udrk:${input.domain}:test-root`;
   const now = "2026-05-01T00:00:00.000Z";
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: input.domain,
       env: input.cryptoEnv ?? "test",
@@ -1224,11 +1225,12 @@ async function createSignedWorkerEnvelope(input: {
     wraps: [wrap],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: input.keyVersionName,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -1236,34 +1238,32 @@ async function createSignedWorkerEnvelope(input: {
   });
 }
 
-async function generateP256EcdhKeyPair(): Promise<{
+async function generateKemKeyPair(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keyPair.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
   };
 }
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateAuthoritySigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   privateJwk: JsonWebKey;
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
     privateKey: keyPair.privateKey,
-    privateJwk: await crypto.subtle.exportKey("jwk", keyPair.privateKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
     publicKeyPem: toSpkiPem(await crypto.subtle.exportKey("spki", keyPair.publicKey)),
   };
 }

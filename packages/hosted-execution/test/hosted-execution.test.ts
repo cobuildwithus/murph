@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { describe, expect, it } from "vitest";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -753,7 +754,9 @@ describe("hosted execution coverage gaps", () => {
       "assistant.notification.requested",
       "assistant.ask.requested",
       "assistant.ask.completed",
+      "clinical-records.apple-batch",
       "clinical-records.sync-requested",
+      "clinical-records.change-recorded",
       "device-sync.wake",
       "member.action.requested",
       "member.action.completed",
@@ -792,7 +795,7 @@ describe("hosted execution coverage gaps", () => {
 
     const exportKeys = Object.keys(packageJson.exports ?? {}).sort();
 
-    expect(packageJson.dependencies?.zod).toBe("^4.5.4");
+    expect(packageJson.dependencies?.zod).toBe("^4.6.7");
     expect(packageJson.devDependencies?.zod).toBeUndefined();
     expect(exportKeys).toEqual([
       ".",
@@ -826,6 +829,8 @@ describe("hosted execution coverage gaps", () => {
       "./phone-calls",
       "./physical-notes",
       "./plan-usage",
+      "./provider-webhook-events",
+      "./request-input",
       "./return-contact",
       "./routes",
       "./runtime-control",
@@ -839,7 +844,6 @@ describe("hosted execution coverage gaps", () => {
       "./temporal-env",
       "./usage-diagnostics",
       "./vault-share",
-      "./voice-control",
       "./workspace-snapshot-store",
       "./workspace-snapshot-v2",
     ]);
@@ -889,11 +893,9 @@ describe("hosted execution coverage gaps", () => {
     );
     expect(assistantModelModule.HOSTED_ASSISTANT_PRODUCT_MODELS).toEqual([
       "gpt-6.1-terra",
-      "gpt-6.1-sol",
-      "gpt-6-sol",
+      "gpt-6.2-sol",
       "gpt-6-luna",
-      "gpt-5.6-luna",
-      "gpt-6-astra",
+      "gpt-6.2-astra",
     ]);
     expect("parseHostedWakeLinqMessageReceivedPayload" in rootModule).toBe(
       false,
@@ -1026,7 +1028,6 @@ describe("hosted execution coverage gaps", () => {
       "HOSTED_RUNTIME_VAULT_SHARE_DELIVER_CONTINUATION_FIELD",
       "HOSTED_RUNTIME_VAULT_SHARE_DELIVER_CONTINUATION_MAX_LENGTH",
       "HOSTED_RUNTIME_VAULT_SHARE_DELIVER_PATH",
-      "HOSTED_RUNTIME_VOICE_INPUT_PATH",
       "HOSTED_RUNTIME_WORKSPACE_CHECKPOINT_PATH",
       "HOSTED_RUNTIME_WORKSPACE_PATH",
       "buildHostedRuntimeOwnerReleaseSearch",
@@ -1181,25 +1182,25 @@ describe("hosted execution coverage gaps", () => {
         profileKey: "appointments",
         startUrl: "https://example.test/start",
       }),
-    ).toThrow(TypeError);
+    ).toThrow(ContractValidationError);
     expect(() =>
       parseHostedComputerOpenRunRequest({
         legacyProfileKey: "appointments",
         startUrl: "https://example.test/start",
       }),
-    ).toThrow(TypeError);
+    ).toThrow(ContractValidationError);
     expect(() =>
       parseHostedComputerOpenRunRequest({
         memberScopedProfileRequired: true,
         startUrl: "https://example.test/start",
       }),
-    ).toThrow(TypeError);
+    ).toThrow(ContractValidationError);
     expect(() =>
       parseHostedComputerOpenRunRequest({
         resumeRunId: "hcr_paused_run",
         startUrl: "https://example.test/start",
       }),
-    ).toThrow(TypeError);
+    ).toThrow(ContractValidationError);
     expect(
       parseHostedComputerOpenRunRequest({
         goal: "Runner goal.",

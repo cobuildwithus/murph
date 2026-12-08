@@ -187,7 +187,7 @@ describe("startAssistantProviderStubServer", () => {
               }),
             },
             input: [],
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
             stream: true,
           }),
           headers: {
@@ -254,7 +254,7 @@ describe("startAssistantProviderStubServer", () => {
         {
           body: JSON.stringify({
             input: [],
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
             stream: true,
           }),
           headers: {
@@ -309,7 +309,7 @@ describe("startAssistantProviderStubServer", () => {
           body: JSON.stringify({
             client_metadata: { "x-codex-turn-metadata": metadata },
             input: [],
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
           }),
           headers: { "content-type": "application/json; charset=utf-8" },
           method: "POST",
@@ -368,7 +368,7 @@ describe("startAssistantProviderStubServer", () => {
               },
             }),
             input,
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
           }),
           headers: {
             "content-type": "application/json; charset=utf-8",
@@ -449,7 +449,7 @@ describe("startAssistantProviderStubServer", () => {
       let returned = false;
       const response = fetch(`${buildHostLoopbackStubBaseUrl(server, "tool barrier")}/v1/responses`, {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ input: [], model: "gpt-6.1-sol", stream: true }),
+        body: JSON.stringify({ input: [], model: "gpt-6.2-sol", stream: true }),
       }).then(value => { returned = true; return value; });
       await started;
       expect(requests).toHaveLength(1);
@@ -484,7 +484,7 @@ describe("startAssistantProviderStubServer", () => {
     const init = {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ input: [], model: "gpt-6.1-sol", stream: true }),
+      body: JSON.stringify({ input: [], model: "gpt-6.2-sol", stream: true }),
     };
     try {
       const response = await fetch(url, { ...init, signal: controller.signal });
@@ -533,7 +533,7 @@ describe("startAssistantProviderStubServer", () => {
       const toolCallResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -553,7 +553,7 @@ describe("startAssistantProviderStubServer", () => {
       const followupResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -588,7 +588,7 @@ describe("startAssistantProviderStubServer", () => {
         {
           body: JSON.stringify({
             input: [],
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
             stream: true,
           }),
           headers: {
@@ -636,7 +636,7 @@ describe("startAssistantProviderStubServer", () => {
       const backgroundResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [{ content: "background wake", role: "user" }],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
         }),
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -658,7 +658,7 @@ describe("startAssistantProviderStubServer", () => {
       const targetResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [{ content: "please handle this target message", role: "user" }],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
         }),
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -702,7 +702,7 @@ describe("startAssistantProviderStubServer", () => {
     try {
       const body = JSON.stringify({
         input: [{ content: "background wake", role: "user" }],
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
       });
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const response = await fetch(
@@ -767,7 +767,7 @@ describe("startAssistantProviderStubServer", () => {
                 role: "user",
               },
             ],
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
           }),
           headers: {
             "content-type": "application/json; charset=utf-8",
@@ -811,7 +811,7 @@ describe("startAssistantProviderStubServer", () => {
       const toolCallResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [{ content: triggerText, role: "user" }],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -837,7 +837,7 @@ describe("startAssistantProviderStubServer", () => {
               role: "user",
             },
           ],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -877,7 +877,7 @@ describe("startAssistantProviderStubServer", () => {
         {
           body: JSON.stringify({
             input: [{ content: "please handle this target message", role: "user" }],
-            model: "gpt-6.1-sol",
+            model: "gpt-6.2-sol",
           }),
           headers: {
             "content-type": "application/json; charset=utf-8",
@@ -916,7 +916,7 @@ describe("startAssistantProviderStubServer", () => {
       const firstResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
         }),
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -926,7 +926,7 @@ describe("startAssistantProviderStubServer", () => {
       const secondResponse = await fetch(baseUrl, {
         body: JSON.stringify({
           input: [],
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
         }),
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -946,16 +946,20 @@ describe("startAssistantProviderStubServer", () => {
 describe("expectAdvertisedMurphDynamicTools", () => {
   it("expects gated tools only when the scenario enables them", () => {
     const allToolNames = listMurphDynamicToolNames();
-    const ordinaryToolNames = allToolNames.filter((name) => name !== "murph.game_lore");
+    const ordinaryToolNames = allToolNames.filter((name) => name !== "murph.game_lore" && name !== "murph.journal_source_read");
     const baseToolNames = allToolNames.filter((name) =>
       name !== "murph.analyze_video"
       && name !== "murph.create_calendar_link"
       && !name.startsWith("murph.computer_")
       && !name.startsWith("murph.connected_apps_")
+      && name !== "murph.journal_source_read"
       && !hostedGroupFamilyToolNames.includes(name)
       && name !== "murph.group_room_model"
+      && name !== "murph.leave_group"
       && name !== "murph.read_game"
       && name !== "murph.update_game"
+      && name !== "murph.my_game_reminders"
+      && name !== "murph.my_game_not_for_me"
       && name !== "murph.game_lore"
       && name !== "murph.game_photo"
       && name !== "murph.imessage_contact"
@@ -984,12 +988,14 @@ describe("expectAdvertisedMurphDynamicTools", () => {
       calendarLinkAvailable: true,
       connectedAppsAvailable: true,
       computerToolsAvailable: true,
-      exerciseRoutineResponseCardAvailable: true,
+      telegramPresentationResponseCardAvailable: true,
       groupAvailable: true,
       gameReadAvailable: true,
       gamesAvailable: true,
       gamePhotosAvailable: true,
+      myGameRemindersAvailable: true,
       groupRoomModelAvailable: true,
+      leaveGroupAvailable: true,
       imessageContactAvailable: true,
       messageTargetingAvailable: true,
       pendingVaultFilesAvailable: true,
@@ -999,7 +1005,6 @@ describe("expectAdvertisedMurphDynamicTools", () => {
       physicalNotesAvailable: true,
       progressUpdatesAvailable: true,
       responseCardAvailable: true,
-      telegramRichContentResponseCardAvailable: true,
       vaultFileSendAvailable: true,
       usageDiagnosticsAvailable: true,
     } as const;
@@ -1015,6 +1020,7 @@ describe("expectAdvertisedMurphDynamicTools", () => {
     expect(allToolNames)
       .toEqual(expect.arrayContaining(hostedGroupFamilyToolNames));
     expect(allToolNames).toContain("murph.group_room_model");
+    expect(allToolNames).toContain("murph.leave_group");
     expect(allToolNames).toContain("murph.read_game");
     expect(allToolNames).toContain("murph.update_game");
     expect(allToolNames).toContain("murph.game_lore");
@@ -1036,7 +1042,7 @@ describe("expectAdvertisedMurphDynamicTools", () => {
     expect(() => expectAdvertisedMurphDynamicTools([
       buildResponsesRequest([...baseToolNames, "murph.usage_diagnostics"]),
     ])).toThrow();
-    // Responses Lite models (e.g. gpt-6.1-sol) relocate the structured
+    // Responses Lite models (e.g. gpt-6.2-sol) relocate the structured
     // namespace into an additional_tools input item; it must still be read.
     expectAdvertisedMurphDynamicTools([
       buildResponsesRequest(baseToolNames, "additional-tools"),
@@ -1129,7 +1135,7 @@ describe("resolveHostedAssistantLocalDevEnv", () => {
     );
 
     expect(env).toMatchObject({
-      HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+      HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
       HOSTED_ASSISTANT_PROVIDER: "openai",
       HOSTED_ASSISTANT_REASONING_EFFORT: "low",
       [HOSTED_RUNTIME_CODEX_MODEL_PROVIDER_BASE_URL_ENV]: "http://127.0.0.1:1234/v1",
@@ -1186,7 +1192,7 @@ describe("resolveHostedAssistantLocalDevEnv", () => {
     expect(
       resolveHostedAssistantLocalDevEnv(
         {
-          HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
           HOSTED_ASSISTANT_PROVIDER: "openai",
           [HOSTED_RUNTIME_CODEX_MODEL_PROVIDER_BASE_URL_ENV]:
             "http://127.0.0.1:4567/v1",
@@ -1325,6 +1331,21 @@ function buildResponsesRequest(
     description: namespacedToolNames
       .filter((name) =>
         name !== "murph.automation"
+        && name !== "murph.automation_inspect"
+        && name !== "murph.assistant_configuration"
+        && name !== "murph.assistant_style"
+        && name !== "murph.personalization"
+        && name !== "murph.device"
+        && name !== "murph.labs"
+        && name !== "murph.poll"
+        && name !== "murph.create_calendar_link"
+        && name !== "murph.connected_apps_manage"
+        && name !== "murph.computer_act"
+        && name !== "murph.computer_os_control"
+        && name !== "murph.computer_pause_for_user"
+        && name !== "murph.computer_finish_run"
+        && name !== "murph.my_game_reminders"
+        && name !== "murph.my_game_not_for_me"
         && name !== "murph.attach_response_card"
         && name !== "murph.attach_sleep_card"
         && name !== "murph.attach_exercise_routine_card"
@@ -1338,6 +1359,11 @@ function buildResponsesRequest(
         && name !== "murph.usage_diagnostics"
         && name !== "murph.family_plan"
         && name !== "murph.create_phone_call"
+        && name !== "murph.get_phone_call_status"
+        && name !== "murph.stop_phone_call"
+        && name !== "murph.update_game"
+        && name !== "murph.leave_group"
+        && name !== "murph.pending_vault_files"
         && name !== "murph.get_sender_contact"
         && name !== "murph.send_physical_note"
         && name !== "murph.resolve_physical_note"

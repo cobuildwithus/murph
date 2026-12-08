@@ -1,4 +1,5 @@
 import {
+  createWorkspaceRunRequest,
   TEST_NOW,
   TEST_USER_ID,
   createSnapshotFixtureRef,
@@ -21,73 +22,37 @@ import {
 } from "./hosted-runtime-workspace-entrypoint.harness.ts";
 
 import assert from "node:assert/strict";
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { readdirSync } from "node:fs";
+import {
+  mkdtemp,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  addCaptureWithLookup,
-  CURRENT_VAULT_FORMAT_VERSION,
-  HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
-  buildIntegrationEvidencePart,
-  buildIntegrationIngestRecord,
-  findCaptureByLookup,
   initializeVault,
-  patchAutomation,
-  readJsonlRecords,
-  repairVault,
-  runCanonicalWrite,
-  showAutomation,
-  upsertAutomation,
-  validateVault,
 } from "@murphai/core";
 import {
   HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
 } from "@murphai/hosted-execution/orchestration-control";
 import {
   readAssistantInputEvent,
-  shouldGroupAdjacentAssistantInputCandidates,
-  updateAssistantInputAttachmentEvidence,
-  updateAssistantInputProjection,
-  upsertAssistantInputEvent,
-  writeAssistantAutoReplyReplyTerminalEvidence,
 } from "@murphai/assistant-engine/assistant-automation";
 import {
-  HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA,
-  HOSTED_MAILBOX_PAYLOAD_SCHEMA,
-  readHostedRuntimeFailurePhaseCode,
   type HostedMailboxFetchRequest,
-  type HostedMailboxFetchResponse,
   type HostedMailboxItem,
-  type HostedMailboxPayloadFetchRequest,
-  type HostedMailboxPayloadFetchResponse,
   type HostedRuntimeRedactedJson,
-  type HostedRuntimeLatencyTraceRequest,
-  type HostedRuntimeLogRequest,
-  type HostedRuntimeAssistantConfigurationControlRequest,
-  type HostedRuntimeAssistantConfigurationSnapshot,
-  type HostedRuntimeAssistantConfigurationToolResponse,
   type HostedWorkspaceCheckpointRequest,
-  type HostedWorkspaceCheckpointResponse,
-  type HostedWorkspaceReadResponse,
-  type HostedWorkspaceInvocationRequest,
-  type HostedWorkspaceState,
 } from "@murphai/hosted-execution/runtime-control";
 import { describe, expect, test, vi } from "vitest";
 import {
   createCoalescingRuntimeWakeSignal,
-  HostedRuntimeCheckpointInterruptedByWakeError,
-  HostedWorkspaceRuntimeJobWorkspaceVersionMismatchError,
-  HostedWorkspaceRunnerUserMismatchError,
-  drainHostedRuntimeDeferredUsageCompletionsBestEffort,
-  parseHostedAssistantWorkspaceRuntimeJobInput,
   runHostedWorkspaceRuntimeJobInProcess,
-  type HostedWorkspaceRuntimeJobOptions,
-  type HostedWorkspaceSnapshotCheckpointRequestBuilderInput,
 } from "../src/hosted-runtime.ts";
 import {
   readHostedProviderCleanupCheckpoint,
   recordHostedProviderCleanupBeforeCommit,
 } from "../src/hosted-runtime/provider-cleanup.ts";
+import { resolveWorkspaceScratchRoot } from "../src/hosted-runtime/workspace-paths.ts";
 
 describe("hosted workspace runtime entrypoint", () => {test("keeps one projection owned while a conversation reaches the provider", async () => {
     const vaultRoot = await mkdtemp(
@@ -102,6 +67,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
     const offerRelease = createDeferred<void>();
     const conversationAssistantStarted = createDeferred<void>();
     const secondConversationAssistantStarted = createDeferred<void>();
+    const secondConversationRelease = createDeferred<void>();
     const mailboxItems: HostedMailboxItem[] = [
       createMailboxItem({
         dedupeKey:
@@ -144,9 +110,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
         createWorkspaceRuntimeJobInput({
           request: {
             attemptId: "attempt_synthetic_runtime_vault_share_conversation_preempt",
-            runnerIdleTtlMs: 1,
             leaseGeneration: "9",
-            userId: TEST_USER_ID,
             workspaceVersion: "4",
           },
         }),
@@ -275,6 +239,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
               conversationAssistantStarted.resolve();
             } else if (processedConversationInputs === 2) {
               secondConversationAssistantStarted.resolve();
+              await secondConversationRelease.promise;
             }
             const afterDurableCheckpoint = Object.assign(
               async (context?: {
@@ -423,13 +388,36 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
         occurredAt: "2026-04-27T00:00:08.000Z",
       }));
       runtimeWakeSignal.notify();
-      offerRelease.resolve();
 
       await withRealTimeout(
         secondConversationAssistantStarted.promise,
         10_000,
         () => events.join(","),
       );
+      offerRelease.resolve();
+      const scratchRoot = resolveWorkspaceScratchRoot(vaultRoot);
+      await withRealTimeout(
+        waitUntil(() => {
+          assert.equal(projectionDeliveryCalls, 3);
+          assert.equal(activeProjectionDeliveries, 0);
+          let scratchEntries: string[] = [];
+          try {
+            scratchEntries = readdirSync(scratchRoot);
+          } catch {
+            scratchEntries = [];
+          }
+          assert.equal(
+            scratchEntries.some((entry) => entry.startsWith("vault-share-")),
+            false,
+          );
+        }),
+        10_000,
+        () => events.join(","),
+      );
+      // Let projection #1's .then(settled) callback clear pendingOwnedVaultShareProjection
+      // before conversation #2 finishes its turn and checkpoints.
+      await new Promise((resolve) => setImmediate(resolve));
+      secondConversationRelease.resolve();
 
       const result = await withRealTimeout(resultPromise, 15_000, () => events.join(","));
       assert.ok(events.includes("vault-share.deliver:done"), events.join(","));
@@ -455,6 +443,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
       assert.ok(checkpointRequests.length >= 1);
     } finally {
       offerRelease.resolve();
+      secondConversationRelease.resolve();
       runtimeAbortController.abort();
       await resultPromise?.catch(() => undefined);
       mocks.summarizeWearableSleepRuntime.mockClear();
@@ -1378,61 +1367,6 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
       assert.equal(result.nextWakeAt, initialDeviceSyncWakeAt);
     } finally {
       runtimeAbortController.abort(runtimeAbortReason);
-      await removeTempRoot(vaultRoot);
-    }
-  });
-
-  test("dirty runtime checkpoints after the idle delay", async () => {
-    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-runtime-idle-checkpoint-"));
-    const events: string[] = [];
-    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
-
-    try {
-      await initializeVault({ createdAt: TEST_NOW, vaultRoot });
-      const startedAt = performance.now();
-      await runHostedWorkspaceRuntimeJobInProcess(
-        createWorkspaceRuntimeJobInput({
-          request: {
-            attemptId: "attempt_synthetic_runtime_idle_checkpoint_timer",
-            runnerIdleTtlMs: 250,
-            leaseGeneration: "9",
-            userId: TEST_USER_ID,
-            workspaceVersion: "4",
-          },
-        }),
-        {
-          async createCheckpointSnapshot(snapshotInput) {
-            assert.equal(snapshotInput.idleCheckpointTrigger, "idle_window");
-            return {
-              snapshotRef: createSnapshotFixtureRef({
-                hash: "d".repeat(64),
-                size: 640,
-              }),
-            };
-          },
-          async importItem() {
-            return { status: "imported" };
-          },
-          platform: createPlatform({
-            mailboxPort: createMailboxPort({
-              events,
-              items: [createMailboxItem({ laneSeq: "1" })],
-            }),
-            workspacePort: createWorkspacePort({
-              checkpointRequests,
-              events,
-              workspace: createWorkspaceState({ version: "4" }),
-            }),
-          }),
-          vaultRoot,
-        },
-      );
-
-      const elapsedMs = performance.now() - startedAt;
-      assert.equal(checkpointRequests.length, 1);
-      assert.ok(elapsedMs >= 200);
-      assert.ok(elapsedMs < 5_000);
-    } finally {
       await removeTempRoot(vaultRoot);
     }
   });

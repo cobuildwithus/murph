@@ -1,6 +1,7 @@
+import { handleHostedRunnerCustomConnectionsOutbound } from "./runner-custom-connections.ts";
 import { parseHostedRuntimeUsageRecordResponse } from "@murphai/hosted-execution/parsers";
 import { HOSTED_RUNTIME_DATA_API_PATHS } from "@murphai/hosted-execution/routes";
-import { readNativeRuntimeProviderAuthority, type RuntimeProviderCaller } from "./runtime-provider-authorization.ts";
+import { readNativeRuntimeProviderAuthority, readNativeRuntimeProviderContainer, type RuntimeProviderCaller } from "./runtime-provider-authorization.ts";
 import { Buffer } from "node:buffer";
 import { waitUntil } from "cloudflare:workers";
 
@@ -74,12 +75,8 @@ import {
 import {
   readHostedProviderCredentialDiagnosticKind,
 } from "./hosted-provider-credential-diagnostics.ts";
+import { fetchCloudflareProvider } from "./worker-fetch.ts";
 import { readHostedOpenAiImageRequest } from "./runner-egress-openai-image-request.ts";
-import {
-  HOSTED_OPENAI_LIVE_PATH, HOSTED_OPENAI_LIVE_BODY_LIMIT,
-  readHostedLiveAttachReference, isHostedLiveCreationBody,
-  createHostedLiveSessionReference, authorizeHostedLiveAttachment,
-} from "./runner-egress-openai-live.ts";
 import {
   DEFAULT_ELEVENLABS_API_BASE_URL,
   HOSTED_ELEVENLABS_MAX_BODY_BYTES,
@@ -107,7 +104,7 @@ import {
   type HostedRunnerDiagnosticJson,
 } from "./runner-egress-responses-diagnostics.ts";
 import {
-  readDeployLiveModelTurnSmokeOpenAiModel,
+  readDeployLiveModelTurnSmokeRequest,
 } from "./deploy-smoke-live-model.ts";
 export {
   HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
@@ -135,7 +132,7 @@ const OPENAI_AUTHORIZATION_ALERT_REPORT_FAILURE_MESSAGE =
 
 const DEFAULT_MAPBOX_API_BASE_URL = "https://api.mapbox.com";
 const DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org";
-const DEFAULT_TELEGRAM_FILE_BASE_URL = "https://api.telegram.org/file";
+const DEFAULT_TELEGRAM_FILE_BASE_URL = `${DEFAULT_TELEGRAM_API_BASE_URL}/file`;
 const HOSTED_DATA_API_RUNTIME_BASE_URL = "http://murph-data-api.worker";
 const HOSTED_DATA_API_ALLOWED_PATHS = new Set(HOSTED_RUNTIME_DATA_API_PATHS);
 const HOSTED_DATA_API_RUNTIME_HOST =
@@ -158,22 +155,23 @@ const HOSTED_OPENAI_IMAGES_EDITS_MAX_BODY_BYTES = 36 * 1024 * 1024;
 export const HOSTED_DEPLOY_SMOKE_OPENAI_REQUEST_MAX_BODY_BYTES = 256 * 1024;
 
 export const HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS = {
+  customConnections: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.customConnections,
   artifactStore: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.artifactStore,
   browserVaultReplicaStore: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.browserVaultReplicaStore,
   dataApi: HOSTED_DATA_API_RUNTIME_HOST,
   effectsPort: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.effectsPort,
-  elevenLabs: "api.elevenlabs.io",
-  gemini: "generativelanguage.googleapis.com",
-  linq: "api.linqapp.com",
-  mapbox: "api.mapbox.com",
+  elevenLabs: new URL(DEFAULT_ELEVENLABS_API_BASE_URL).hostname,
+  gemini: new URL(DEFAULT_GEMINI_API_BASE_URL).hostname,
+  linq: new URL(DEFAULT_LINQ_API_BASE_URL).hostname,
+  mapbox: new URL(DEFAULT_MAPBOX_API_BASE_URL).hostname,
   mediaStore: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.mediaStore,
-  openAi: "api.openai.com",
+  openAi: new URL(DEFAULT_OPENAI_API_BASE_URL).hostname,
   runnerControl: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.runnerControl,
-  telegram: "api.telegram.org",
+  telegram: new URL(DEFAULT_TELEGRAM_API_BASE_URL).hostname,
   transcribe: CLOUDFLARE_HOSTED_TRANSCRIBE_HOST,
   webControlPlane: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.webControlPlane,
   workspaceSnapshotStore: CLOUDFLARE_HOSTED_RUNTIME_HOSTS.workspaceSnapshotStore,
-  xai: "api.x.ai",
+  xai: new URL(DEFAULT_XAI_API_BASE_URL).hostname,
 } as const;
 
 const OPENAI_EGRESS_POLICY = [
@@ -257,6 +255,7 @@ interface HostedProviderEgressAuthorization {
   durationMs: number;
   mode: HostedProviderEgressValidationMode;
   platformAiUsageAllowed?: boolean;
+  recapMediaScoped?: boolean;
   rejectReason?: HostedProviderEgressRejectReason;
   userId: string | null;
   writeFence: HostedProviderEgressWriteFenceMetadata | null;
@@ -278,6 +277,7 @@ const HOSTED_PLATFORM_METERED_PROVIDER_KINDS = new Set([
 ]);
 
 export const HOSTED_RUNNER_OUTBOUND_BY_HOST: Record<string, HostedRunnerOutboundHandler> = {
+  [HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS.customConnections]: handleHostedRunnerCustomConnectionsOutbound,
   [HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS.artifactStore]: handleHostedRunnerInternalOutbound,
   [HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS.browserVaultReplicaStore]: handleHostedRunnerInternalOutbound,
   [HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS.dataApi]: handleHostedRunnerOpenInternetOutbound,
@@ -350,6 +350,9 @@ export async function handleHostedRunnerInternalOutbound(
 ): Promise<Response> {
   const startedAt = Date.now();
   const url = new URL(request.url);
+  if (url.hostname === CLOUDFLARE_HOSTED_RUNTIME_HOSTS.customConnections) {
+    return handleHostedRunnerCustomConnectionsOutbound(request, env, ctx);
+  }
   if (!CLOUDFLARE_HOSTED_RUNTIME_INTERNAL_HOSTNAMES.has(url.hostname)) {
     return disallowedProviderEgress();
   }
@@ -631,14 +634,11 @@ async function maybeHandleHostedDataApiRequest(input: {
     providerKind: "murph_data_api",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       createHostedDataApiUpstreamUrl(input.url, upstreamBaseUrl),
       headers,
-      {
-        body: upstreamBody,
-        redirect: "manual",
-      },
+      { body: upstreamBody },
     ),
     url: input.url,
   });
@@ -1153,7 +1153,7 @@ async function readHostedOpenAiRequestBody(input: {
     boundedBody = body;
   } else if (
     input.request.method === "POST"
-    && input.pathnameSuffix === "/v1/images/edits"
+    && (input.pathnameSuffix === "/v1/images/edits" || input.pathnameSuffix === "/v1/images/generations")
   ) {
     const body = await readBoundedRequestBody(
       input.request,
@@ -1185,9 +1185,6 @@ async function maybeHandleOpenAiRequest(input: {
     return null;
   }
   const { pathnameSuffix } = pathMatch;
-  const liveReference = readHostedLiveAttachReference(pathnameSuffix);
-  if (liveReference) return handleHostedLiveAttachment({ ...input, pathMatch, reference: liveReference });
-  if (pathnameSuffix === HOSTED_OPENAI_LIVE_PATH) return handleHostedLiveCreation({ ...input, pathMatch });
   if (!isAllowedOpenAiRequest(input.request, pathnameSuffix)) {
     return disallowedProviderEgress();
   }
@@ -1219,11 +1216,11 @@ async function maybeHandleOpenAiRequest(input: {
   const { boundedBody, imageGenerationRequested } = bodyRead;
 
   const imageDenied = await checkHostedOpenAiImageRequestAccess({
-    request: input.request, env: input.env, authorization, pathnameSuffix, imageGenerationRequested,
+    request: input.request, env: input.env, authorization, pathnameSuffix, imageGenerationRequested, boundedBody,
   });
   if (imageDenied) return imageDenied;
 
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1275,90 +1272,29 @@ async function maybeHandleOpenAiRequest(input: {
 
 async function checkHostedOpenAiImageRequestAccess(input: {
   request: Request; env: RunnerOutboundEnvironmentSource; authorization: HostedProviderEgressAuthorization;
-  pathnameSuffix: string; imageGenerationRequested: boolean;
+  pathnameSuffix: string; imageGenerationRequested: boolean; boundedBody: ArrayBuffer | undefined;
 }): Promise<Response | null> {
+  if (input.authorization.recapMediaScoped && (input.imageGenerationRequested || input.pathnameSuffix.startsWith('/v1/images/'))) {
+    if (input.imageGenerationRequested || !await boundedRecapImage(new Request(input.request.url, { method: 'POST', headers: input.request.headers, body: input.boundedBody }))) return new Response('Use the file image tool with one bounded image.', { status: 400 });
+    const result = await consumeRecapMediaRequest(input.env, input.authorization);
+    if (result !== true) return result;
+    input.authorization.platformAiUsageAllowed = true;
+    return null;
+  }
   // An opaque Responses socket cannot inspect later image-tool requests.
+  // Keep this handshake check tightly bounded so a slow Web callback falls back
+  // promptly to HTTPS (426) instead of stalling a text turn for 30 seconds.
   if (input.request.method === "GET" && input.pathnameSuffix === "/v1/responses") {
-    const denied = await checkHostedImageGenerationAccess(input);
+    const denied = await checkHostedImageGenerationAccess({
+      ...input,
+      maxTimeoutMs: HOSTED_OPENAI_WEBSOCKET_IMAGE_ACCESS_TIMEOUT_MS,
+    });
     return denied ? new Response("Use HTTPS Responses for this account.", { status: 426 }) : null;
   }
   if (input.imageGenerationRequested || input.pathnameSuffix === "/v1/images/generations" || input.pathnameSuffix === "/v1/images/edits") {
     return checkHostedImageGenerationAccess(input);
   }
   return null;
-}
-
-async function handleHostedLiveCreation(input: {
-  request: Request; url: URL; pathMatch: ProviderPathMatch; env: RunnerOutboundEnvironmentSource;
-  upstreamFetchImpl?: typeof fetch; userId: string | null; ctx?: HostedRunnerOutboundContext;
-}): Promise<Response> {
-  if (input.request.method !== "POST" || input.url.search) return disallowedProviderEgress();
-  const startedAt = Date.now();
-  const authorization = await authorizeHostedProviderEgress({ ...input, providerKind: "openai" });
-  if (!authorization.authorized || !authorization.writeFence) return disallowedProviderEgress();
-  const body = await readBoundedRequestBody(input.request, HOSTED_OPENAI_LIVE_BODY_LIMIT);
-  if (body === null) return new Response("Payload Too Large", { status: 413 });
-  if (!isHostedLiveCreationBody(body)) return new Response("Invalid Live request.", { status: 400 });
-  const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
-  headers.set("authorization", `Bearer ${readRequiredInterceptSecret(input.env.OPENAI_API_KEY, "OPENAI_API_KEY")}`);
-  const response = await fetchAuthorizedProviderUpstream({
-    authorization, providerKind: "openai", request: input.request, startedAt, url: input.url,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(input.request, createProviderUpstreamUrl(input.url, input.pathMatch), headers, { body, redirect: "manual" }),
-    upstreamFetchImpl: input.upstreamFetchImpl,
-  });
-  if (response.status === 401 || response.status === 403) {
-    await reportOpenAiAuthorizationFailureSafely({ ctx: input.ctx, env: input.env, status: response.status });
-  }
-  return response.ok ? wrapHostedLiveCreationResponse(response, authorization.writeFence, input.env) : response;
-}
-
-async function handleHostedLiveAttachment(input: {
-  request: Request; url: URL; pathMatch: ProviderPathMatch; reference: string;
-  env: RunnerOutboundEnvironmentSource; upstreamFetchImpl?: typeof fetch; ctx?: HostedRunnerOutboundContext;
-}): Promise<Response> {
-  if (input.request.method !== "GET" || input.url.search || !isWebSocketUpgradeRequest(input.request.headers)) return disallowedProviderEgress();
-  const startedAt = Date.now();
-  const resource = await authorizeHostedLiveAttachment({ caller: input.ctx, reference: input.reference, source: input.env });
-  if (!resource) return disallowedProviderEgress();
-  const url = new URL(createProviderUpstreamUrl(input.url, input.pathMatch));
-  url.pathname = url.pathname.replace(`/${input.reference}/attach`, `/${encodeURIComponent(resource.sessionId)}/attach`);
-  const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
-  headers.set("authorization", `Bearer ${readRequiredInterceptSecret(input.env.OPENAI_API_KEY, "OPENAI_API_KEY")}`);
-  // This grants attachment only to an existing exact-owner resource, including
-  // closure after revocation. It cannot create another Live session.
-  const response = await fetchAuthorizedProviderUpstream({
-    authorization: { authorized: true, mode: "native_container", durationMs: Date.now() - startedAt,
-      userId: resource.owner.userId, writeFence: { ...resource.owner, workspaceVersion: null } },
-    providerKind: "openai", request: input.request, startedAt, url: input.url,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(input.request, url, headers, { redirect: "manual" }),
-    upstreamFetchImpl: input.upstreamFetchImpl,
-  });
-  if (response.status === 401 || response.status === 403) {
-    await reportOpenAiAuthorizationFailureSafely({ ctx: input.ctx, env: input.env, status: response.status });
-  }
-  // Leave the upgrade unaccepted; Cloudflare forwards bytes and native Codex owns frames.
-  return response;
-}
-
-async function wrapHostedLiveCreationResponse(
-  response: Response, owner: HostedProviderEgressWriteFenceMetadata, source: RunnerOutboundEnvironmentSource,
-): Promise<Response> {
-  const body = await readBoundedRequestBody(response, HOSTED_OPENAI_LIVE_BODY_LIMIT);
-  let value: unknown;
-  try { value = body === null ? null : JSON.parse(new TextDecoder().decode(body)); }
-  catch { return new Response("Live creation outcome unconfirmed.", { status: 502 }); }
-  if (!value || typeof value !== "object" || !("session" in value) || !("transport" in value)) return new Response("Live creation outcome unconfirmed.", { status: 502 });
-  const session = value.session;
-  const transport = value.transport;
-  if (!session || typeof session !== "object" || !("id" in session) || typeof session.id !== "string"
-    || session.id.length === 0 || session.id === "." || session.id === ".." || new TextEncoder().encode(session.id).byteLength > 1024
-    || !transport || typeof transport !== "object" || !("sdp" in transport) || typeof transport.sdp !== "string") {
-    return new Response("Live creation outcome unconfirmed.", { status: 502 });
-  }
-  return Response.json({
-    session: { id: await createHostedLiveSessionReference(session.id, owner, source) },
-    transport: { type: "webrtc", sdp: transport.sdp },
-  }, { status: response.status });
 }
 
 async function maybeHandleElevenLabsRequest(input: {
@@ -1419,6 +1355,15 @@ async function maybeHandleElevenLabsRequest(input: {
     return disallowedProviderEgress();
   }
 
+  const musicDenied = await checkHostedElevenLabsMusicAccess({
+    authorization,
+    env: input.env,
+    providerRequest,
+  });
+  if (musicDenied) {
+    return musicDenied;
+  }
+
   const token = readRequiredInterceptSecret(
     input.env.ELEVENLABS_API_KEY,
     "ELEVENLABS_API_KEY",
@@ -1426,7 +1371,7 @@ async function maybeHandleElevenLabsRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("xi-api-key", token);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1606,11 +1551,11 @@ async function maybeHandleGeminiRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("x-goog-api-key", token);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     input.url,
     headers,
-    { body: JSON.stringify(parsedBody), redirect: "manual" },
+    { body: JSON.stringify(parsedBody) },
   );
   const providerRequestStartedAt = Date.now();
   const response = await fetchAuthorizedProviderUpstream({
@@ -1784,7 +1729,7 @@ async function maybeHandleXaiRequest(input: {
   const headers = stripHostedProviderUpstreamHeaders(input.request.headers);
   headers.set("content-type", "application/json");
   headers.set("authorization", `Bearer ${token}`);
-  const upstreamRequest = await createHostedRunnerUpstreamRequest(
+  const upstreamRequest = createHostedRunnerUpstreamRequest(
     input.request,
     createProviderUpstreamUrl(input.url, pathMatch),
     headers,
@@ -1889,10 +1834,10 @@ function recordHostedXaiSearchUsage(input: {
   });
 }
 
-async function readDeploySmokeLiveModelTurnOpenAiModel(input: {
+async function readDeploySmokeLiveModelTurnRequest(input: {
   pathnameSuffix: string;
   request: Request;
-}): Promise<string | null> {
+}): Promise<ReturnType<typeof readDeployLiveModelTurnSmokeRequest>> {
   if (input.request.method !== "POST" || input.pathnameSuffix !== "/v1/responses") {
     return null;
   }
@@ -1904,7 +1849,7 @@ async function readDeploySmokeLiveModelTurnOpenAiModel(input: {
     return null;
   }
 
-  return readDeployLiveModelTurnSmokeOpenAiModel(
+  return readDeployLiveModelTurnSmokeRequest(
     PROVIDER_REQUEST_TEXT_DECODER.decode(body),
   );
 }
@@ -2003,7 +1948,7 @@ async function maybeHandleMapboxRequest(input: {
     providerKind: "mapbox",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       upstreamUrl,
       stripHostedProviderUpstreamHeaders(input.request.headers),
@@ -2070,7 +2015,7 @@ async function maybeHandleLinqRequest(input: {
     providerOperation,
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       createProviderUpstreamUrl(input.url, pathMatch),
       headers,
@@ -2169,7 +2114,7 @@ async function handleTelegramTokenRewrite(
     providerKind: "telegram",
     request: input.request,
     startedAt,
-    upstreamRequest: await createHostedRunnerUpstreamRequest(
+    upstreamRequest: createHostedRunnerUpstreamRequest(
       input.request,
       upstreamUrl,
       stripHostedProviderUpstreamHeaders(input.request.headers),
@@ -2294,6 +2239,10 @@ function isAllowedTelegramOperation(operation: string): boolean {
     || operation === "getFile";
 }
 
+function isScopedRecapMedia(owner: { recapMediaScoped?: boolean }, providerKind: string, pathname = ''): boolean {
+  return owner.recapMediaScoped === true && (providerKind === 'elevenlabs' || providerKind === 'openai' && pathname.startsWith('/v1/images/'));
+}
+
 async function authorizeHostedProviderEgress(input: {
   ctx?: HostedRunnerOutboundContext;
   env: RunnerOutboundEnvironmentSource;
@@ -2307,19 +2256,19 @@ async function authorizeHostedProviderEgress(input: {
   if (!owner && input.providerKind === "openai") {
     const smoke = await authorizeHostedProviderEgressDeploySmokeLiveModelTurn({
       ctx: input.ctx, env: input.env, startedAt, userId: input.userId,
-      deploySmokeLiveModelTurnModel: await readDeploySmokeLiveModelTurnOpenAiModel({
+      smokeRequest: await readDeploySmokeLiveModelTurnRequest({
         pathnameSuffix: input.openAiPathnameSuffix ?? "", request: input.request }),
     });
     if (smoke) return smoke;
   }
-  const settlementPending = owner?.settlementPending
+  const settlementPending = owner?.settlementPending && !isScopedRecapMedia(owner, input.providerKind, input.openAiPathnameSuffix)
     && (HOSTED_PLATFORM_METERED_PROVIDER_KINDS.has(input.providerKind) || input.providerKind === "workers_ai_transcribe");
   return {
     caller: input.ctx,
     authorized: Boolean(owner) && !owner?.retiring && !settlementPending,
     durationMs: Date.now() - startedAt, mode: "native_container",
     userId: owner?.userId ?? null,
-    ...(owner ? { platformAiUsageAllowed: owner.platformAiUsageAllowed } : {}),
+    ...(owner ? { platformAiUsageAllowed: owner.platformAiUsageAllowed, recapMediaScoped: owner.recapMediaScoped } : {}),
     ...(settlementPending ? { rejectReason: "usage_settlement_pending" as const }
       : !owner || owner.retiring ? { rejectReason: "bound_container_inactive" as const } : {}),
     writeFence: owner ? { attemptId: owner.attemptId, leaseGeneration: owner.generation,
@@ -2329,12 +2278,12 @@ async function authorizeHostedProviderEgress(input: {
 
 async function authorizeHostedProviderEgressDeploySmokeLiveModelTurn(input: {
   ctx?: HostedRunnerOutboundContext;
-  deploySmokeLiveModelTurnModel: string | null;
+  smokeRequest: ReturnType<typeof readDeployLiveModelTurnSmokeRequest>;
   env: RunnerOutboundEnvironmentSource;
   startedAt: number;
   userId: string | null;
 }): Promise<HostedProviderEgressAuthorization | null> {
-  if (!input.deploySmokeLiveModelTurnModel) {
+  if (!input.smokeRequest) {
     return null;
   }
   if (input.userId !== null) {
@@ -2359,11 +2308,7 @@ async function authorizeHostedProviderEgressDeploySmokeLiveModelTurn(input: {
       return null;
     }
     const fence = await container.readDeploySmokeLiveModelTurnFence();
-    if (
-      !isHostedDeploySmokeLiveModelTurnFenceResult(fence)
-      || !fence.active
-      || fence.model !== input.deploySmokeLiveModelTurnModel
-    ) {
+    if (!matchesDeploySmokeModelGrant(fence, input.smokeRequest)) {
       return null;
     }
     return {
@@ -2380,6 +2325,15 @@ async function authorizeHostedProviderEgressDeploySmokeLiveModelTurn(input: {
   }
 }
 
+function matchesDeploySmokeModelGrant(
+  fence: unknown,
+  request: NonNullable<ReturnType<typeof readDeployLiveModelTurnSmokeRequest>>,
+): boolean {
+  if (!isHostedDeploySmokeLiveModelTurnFenceResult(fence) || !fence.active || fence.model !== request.model) return false;
+  if (fence.serviceTier === undefined) return request.serviceTier === "default";
+  return fence.serviceTier === request.serviceTier && request.web && (fence.serviceTier !== "default" || request.image);
+}
+
 function readHostedRunnerDeploySmokeContainerNamespace(
   env: RunnerOutboundEnvironmentSource,
 ): RunnerOutboundEnvironmentSource["RUNNER_CONTAINER_SMOKE"] | null {
@@ -2393,6 +2347,7 @@ function readHostedRunnerDeploySmokeContainerNamespace(
 function isHostedDeploySmokeLiveModelTurnFenceResult(value: unknown): value is {
   active: boolean;
   model?: string;
+  serviceTier?: unknown;
 } {
   return Boolean(
     value
@@ -2459,7 +2414,11 @@ async function fetchAuthorizedProviderUpstream(input: {
   }
   const upstreamStartedAt = Date.now();
   try {
-    const response = await (input.upstreamFetchImpl ?? fetch)(input.upstreamRequest);
+    const response = await fetchCloudflareProvider(
+      input.upstreamRequest,
+      undefined,
+      input.upstreamFetchImpl,
+    );
     emitHostedProviderEgressDiagnostic({
       authorization: input.authorization,
       providerKind: input.providerKind,
@@ -2669,22 +2628,21 @@ function createHostedRunnerOpenInternetPassthroughRequest(source: Request): Requ
   });
 }
 
-async function createHostedRunnerUpstreamRequest(
+function createHostedRunnerUpstreamRequest(
   source: Request,
   url: URL,
   headers: Headers,
   options: {
     body?: BodyInit | null;
-    redirect?: RequestRedirect;
   } = {},
-): Promise<Request> {
+): Request {
   return new Request(url, {
+    ...{ duplex: "half" as const },
     body: source.method === "GET" || source.method === "HEAD"
       ? null
-      : options.body ?? await source.arrayBuffer(),
+      : options.body ?? source.body,
     headers,
     method: source.method,
-    redirect: options.redirect ?? source.redirect,
     signal: source.signal,
   });
 }
@@ -2903,14 +2861,6 @@ function createProviderUpstreamUrl(sourceUrl: URL, match: ProviderPathMatch): UR
   return upstreamUrl;
 }
 
-function createProviderCanonicalUpstreamUrl(match: ProviderPathMatch): URL {
-  const upstreamUrl = new URL(match.upstreamBaseUrl.toString());
-  upstreamUrl.pathname = `${normalizedProviderBasePath(match.upstreamBaseUrl)}${match.pathnameSuffix}`;
-  upstreamUrl.search = "";
-  upstreamUrl.hash = "";
-  return upstreamUrl;
-}
-
 function normalizedProviderBasePath(base: URL): string {
   return base.pathname.replace(/\/+$/u, "");
 }
@@ -3037,20 +2987,29 @@ function uniqueProviderHosts(...hosts: string[]): string[] {
 function normalizeProviderHostname(hostname: string): string {
   return hostname.toLowerCase().replace(/\.+$/u, "");
 }
-async function checkHostedImageGenerationAccess(input: {
+const HOSTED_OPENAI_WEBSOCKET_IMAGE_ACCESS_TIMEOUT_MS = 5_000;
+
+async function checkHostedPaidMediaAccess(input: {
   authorization: HostedProviderEgressAuthorization;
   env: RunnerOutboundEnvironmentSource;
+  maxTimeoutMs?: number;
+  mediaKind: "image" | "music";
 }): Promise<Response | null> {
   try {
     const fence = requireHostedDirectUsageWriteFence(input.authorization);
     const environment = readHostedExecutionEnvironment(asWorkerStringEnvironment(input.env));
+    const timeoutMs = input.maxTimeoutMs !== undefined
+      ? Math.min(environment.webControlTimeoutMs, input.maxTimeoutMs)
+      : environment.webControlTimeoutMs;
     const result = await fetchHostedWebControlPlaneJson({
       body: {},
       boundUserId: fence.userId,
-      description: "Hosted image generation access",
+      description: input.mediaKind === "music"
+        ? "Hosted music generation access"
+        : "Hosted image generation access",
       fetchImpl: fetch,
       route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.imageGenerationAccess,
-      timeoutMs: environment.webControlTimeoutMs,
+      timeoutMs,
       transport: {
         callbackSigning: environment.webCallbackSigning,
         mode: "direct",
@@ -3061,17 +3020,100 @@ async function checkHostedImageGenerationAccess(input: {
     if (result && typeof result === "object" && "allowed" in result && "reason" in result) {
       if (result.allowed === true && result.reason === "allowed") return null;
       if (result.allowed === false && result.reason === "subscription_required") {
-        return Response.json({ error: {
-          code: "MURPH_IMAGE_SUBSCRIPTION_REQUIRED",
-          message: "Image generation requires a subscription. Start Pulse or, if eligible, Group at https://www.withmurph.ai/settings#subscription, then ask for the image again.",
-        } }, { status: 403 });
+        return input.mediaKind === "music"
+          ? Response.json({ detail: {
+              code: "MURPH_MUSIC_SUBSCRIPTION_REQUIRED",
+              message: "Song generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the song again.",
+              status: "subscription_required",
+            } }, { status: 403 })
+          : Response.json({ error: {
+              code: "MURPH_IMAGE_SUBSCRIPTION_REQUIRED",
+              message: "Image generation requires a subscription. Start Pulse or, if eligible, Core at https://www.withmurph.ai/settings#subscription, then ask for the image again.",
+            } }, { status: 403 });
+      }
+      if (
+        input.mediaKind === "music"
+        && result.allowed === false
+        && result.reason === "usage_unavailable"
+      ) {
+        return platformAiUsageDenied();
       }
     }
   } catch {
-    // An unavailable or old Web deployment cannot grant paid image access.
+    // An unavailable or old Web deployment cannot grant paid media access.
   }
-  return Response.json({ error: {
-    code: "MURPH_IMAGE_ACCESS_UNAVAILABLE",
-    message: "Image generation access could not be confirmed. Try again later.",
-  } }, { status: 503 });
+  return input.mediaKind === "music"
+    ? Response.json({ detail: {
+        code: "MURPH_MUSIC_ACCESS_UNAVAILABLE",
+        message: "Song generation access could not be confirmed. Try again later.",
+        status: "access_unavailable",
+      } }, { status: 503 })
+    : Response.json({ error: {
+        code: "MURPH_IMAGE_ACCESS_UNAVAILABLE",
+        message: "Image generation access could not be confirmed. Try again later.",
+      } }, { status: 503 });
+}
+
+async function checkHostedImageGenerationAccess(input: {
+  authorization: HostedProviderEgressAuthorization;
+  env: RunnerOutboundEnvironmentSource;
+  maxTimeoutMs?: number;
+}): Promise<Response | null> {
+  return checkHostedPaidMediaAccess({ ...input, mediaKind: "image" });
+}
+
+async function checkHostedElevenLabsMusicAccess(input: {
+  authorization: HostedProviderEgressAuthorization;
+  env: RunnerOutboundEnvironmentSource;
+  providerRequest: NonNullable<ReturnType<typeof parseHostedElevenLabsRequestBody>>;
+}): Promise<Response | null> {
+  if (input.authorization.recapMediaScoped) {
+    if (
+      input.providerRequest.kind !== "music"
+      || !(
+        input.providerRequest.durationMs === 20_000
+        || (
+          input.providerRequest.durationMs >= 25_000
+          && input.providerRequest.durationMs <= 65_000
+          && input.providerRequest.durationMs % 5000 === 0
+        )
+      )
+    ) {
+      return new Response("Recap music uses a twenty-second song or a score.", { status: 400 });
+    }
+    const consumed = await consumeRecapMediaRequest(input.env, input.authorization);
+    if (consumed instanceof Response) return consumed;
+    input.authorization.platformAiUsageAllowed = true;
+    return null;
+  }
+  if (
+    input.providerRequest.kind === "music"
+    && input.authorization.platformAiUsageAllowed !== false
+  ) {
+    return checkHostedPaidMediaAccess({
+      authorization: input.authorization,
+      env: input.env,
+      mediaKind: "music",
+    });
+  }
+  return null;
+}
+
+/** One native in-memory counter; failed forwarded requests remain spent. */
+async function consumeRecapMediaRequest(env: RunnerOutboundEnvironmentSource, authorization: HostedProviderEgressAuthorization): Promise<true | Response> {
+  const fence = requireHostedDirectUsageWriteFence(authorization);
+  return await readNativeRuntimeProviderContainer(env, authorization.caller)?.consumeRecapMediaRequest?.({
+    userId: fence.userId, attemptId: fence.attemptId, generation: fence.leaseGeneration })
+    ? true : new Response('Recap media request limit reached.', { status: 429 });
+}
+
+async function boundedRecapImage(request: Request): Promise<boolean> {
+  const multipart = request.headers.get('content-type')?.includes('multipart/form-data');
+  const value = multipart ? await request.formData() : await request.json() as Record<string, unknown>;
+  const get = (key: string) => value instanceof FormData ? value.get(key) : value[key];
+  return ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'].includes(String(get('model'))) && (get('n') == null || get('n') === 1 || get('n') === '1')
+    && ['1024x1024', '1024x1536', '1536x1024'].includes(String(get('size')))
+    && ['low', 'medium', 'high'].includes(String(get('quality'))) && get('output_format') === 'jpeg'
+    && String(get('prompt') ?? '').length <= 16_384
+    && (!(value instanceof FormData) || value.getAll('image[]').length + value.getAll('image').length <= 16);
 }

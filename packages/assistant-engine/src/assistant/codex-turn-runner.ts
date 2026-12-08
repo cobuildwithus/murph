@@ -1,3 +1,8 @@
+import { resolveHostedFlexModel } from '@murphai/hosted-execution/assistant-model'
+import { resolveCodexAttemptCapabilities, type CodexAttemptCapabilities } from './codex-attempt-capabilities.js'
+import { buildCustomConnectionsThreadConfig } from './custom-connections.js'
+import type { AskGrokTurnState } from '../assistant-codex/ask-grok-tool.js'
+import { relative } from 'node:path'
 import { resolveUsageOptimizerFeedbackScope } from './weekly-usage-optimizer.js'
 import {
   assistantReasoningEffortValues,
@@ -24,11 +29,11 @@ import {
 import { HOSTED_ASSISTANT_PRIORITY_UNTIL_ENV } from '@murphai/hosted-execution/env'
 import { isHostedAiUsageOpenAiTokenPricingProviderName } from '@murphai/hosted-execution/runtime-control'
 import {
+  withHostedFlexCatalog,
   hasHostedCodexModelCatalogServiceTier,
 } from '../assistant-codex/config.js'
 import {
   executeCodexAssistantTurnAttemptFromInput,
-  resolveCodexAssistantTargetCapabilities,
 } from './codex-runtime.js'
 import type {
   AssistantAcceptedMessageTargetAuthorizer,
@@ -51,13 +56,10 @@ import {
   recordAssistantRuntimeIssueInputsBestEffort,
   type AssistantRuntimeIssueInput,
 } from './issue-reporting.js'
-import {
-  MURPH_ONBOARDING_GOAL_CHECKIN_AUTOMATION_ID,
-} from './onboarding-goal-checkin-automation.js'
 import type { CodexThreadIdentity } from './codex-thread-route.js'
 import { maybeThrowInjectedAssistantFault } from './fault-injection.js'
 import {
-  annotateRecoveredCodexThreadIdForDiagnostics,
+  sanitizePublicCodexThreadDiagnostics,
 } from './provider-failure-diagnostics.js'
 import { appendAssistantTranscriptEntries } from './store.js'
 import {
@@ -89,10 +91,6 @@ import {
   createAssistantProductFeedbackRecorder,
   type AssistantProgressDelivery,
 } from './turn-progress.js'
-import {
-  MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
-  MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
-} from './managed-automations.js'
 import type {
   AssistantHostedToolContext,
 } from './hosted-tool-context.js'
@@ -127,7 +125,11 @@ import { classifyAssistantReaction } from './reaction-routing.js'
 const ASSISTANT_PROVIDER_PLAN_TRACE_SCHEMA =
   'murph.assistant-provider-plan-diagnostics.v1'
 const ASSISTANT_PROVIDER_PLAN_TRACE_TYPE = 'assistant.provider.plan'
-const ASSISTANT_PROVIDER_FLEX_TURN_DEADLINE_MS = 600_000
+// Whole-turn bound for a Flex attempt. Scheduled jobs for members with busy
+// connected accounts legitimately run 8-10 minutes on Flex; at ten minutes they
+// were killed near the end and restarted from scratch on the cron backoff.
+// Fresh member input still preempts a scheduled turn, so this never delays a reply.
+const ASSISTANT_PROVIDER_FLEX_TURN_DEADLINE_MS = 1_200_000
 const ASSISTANT_NATIVE_CAPABILITIES_RESTRICTED_THREAD_CONFIG = {
   'features.apps': false,
   'features.browser_use': false,
@@ -185,49 +187,24 @@ export {
 } from './codex-turn/planning.js'
 export type {
   AssistantCodexTurnExecutionProfile,
-  AssistantCodexTurnNativeResumePolicy,
   AssistantCodexTurnPromptProfile,
   AssistantCodexThreadScope,
   AssistantCodexTurnThreadScopeProfile,
   AssistantCodexTurnToolProfile,
 } from './codex-turn/planning.js'
 
-type AssistantCodexAttemptOutcome =
-  | {
-      kind: 'failed_terminal'
-      attemptCount: number
-      error: unknown
-      providerRequestOutcome: Exclude<AssistantProviderRequestOutcome, 'succeeded'>
-      codexContinuation: AssistantCodexContinuation
-      codexRolloutRelativePath: string | null
-      codexThreadId: string | null
-      acceptedNoReplyDeliveryContextOrdinals: readonly number[]
-      reactions: NonNullable<ExecutedAssistantProviderTurnResult['reactions']>
-      providerTurnId: string | null
-      rawEvents: unknown[]
-      session: AssistantSession
-      usage: AssistantProviderUsage | null
-      additionalUsages: readonly AssistantProviderUsageDraft[]
-      usageAttribution: AssistantUsageAttribution | null
-    }
-  | {
-      kind: 'succeeded'
-      result: ExecutedAssistantProviderTurnResult
-    }
-
 export type AssistantCodexTurnRecoveryOutcome =
   | {
       kind: 'failed_terminal'
-      attemptCount: number
       error: unknown
       providerRequestOutcome: Exclude<AssistantProviderRequestOutcome, 'succeeded'>
       assistantContractFingerprint: string
+      transcriptBoundary?: ExecutedAssistantProviderTurnResult['transcriptBoundary']
       codexContinuation: AssistantCodexContinuation
       codexRolloutRelativePath: string | null
       codexThreadId: string | null
       acceptedNoReplyDeliveryContextOrdinals: readonly number[]
       reactions: NonNullable<ExecutedAssistantProviderTurnResult['reactions']>
-      providerTurnId: string | null
       rawEvents: unknown[]
       route: CodexThreadIdentity
       session: AssistantSession
@@ -241,9 +218,11 @@ export type AssistantCodexTurnRecoveryOutcome =
     }
 
 export async function executeCodexTurnWithRecovery(input: {
+  allocateUsageRecordOrdinal?: () => number
   acceptedInputItems?: readonly AssistantAcceptedTurnInputItemInput[] | null
   activeTurnSteering?: AssistantActiveTurnLiveProviderSteering | null
   allowFinishWithoutReply?: boolean | null
+  askGrokTurnState?: AskGrokTurnState | null
   analyzeVideoTurnState?: AnalyzeVideoTurnState | null
   authorizeAcceptedMessageTarget?: AssistantAcceptedMessageTargetAuthorizer | null
   input: AssistantMessageInput
@@ -274,7 +253,6 @@ export async function executeCodexTurnWithRecovery(input: {
 }): Promise<AssistantCodexTurnRecoveryOutcome> {
   const executionPlan = await buildCodexTurnExecutionPlan(input)
   const attemptPlan = await buildCodexTurnAttemptPlan({
-    attemptCount: 1,
     executionPlan,
     session: input.resolvedSession,
   })
@@ -284,9 +262,10 @@ export async function executeCodexTurnWithRecovery(input: {
     codexContinuation: attemptPlan.routePlan.codexContinuation,
   })
 
-  let attemptOutcome: AssistantCodexAttemptOutcome
   try {
-    attemptOutcome = await executeAssistantCodexAttempt({
+    return await executeAssistantCodexAttempt({
+      allocateUsageRecordOrdinal: input.allocateUsageRecordOrdinal,
+      askGrokTurnState: input.askGrokTurnState,
       analyzeVideoTurnState: input.analyzeVideoTurnState ?? null,
       attemptPlan,
       executionPlan,
@@ -298,36 +277,6 @@ export async function executeCodexTurnWithRecovery(input: {
     })
   } finally {
     await releaseProviderAcceptedInputs?.()
-  }
-
-  switch (attemptOutcome.kind) {
-    case 'succeeded':
-      return {
-        kind: 'succeeded',
-        providerTurn: attemptOutcome.result,
-      }
-    case 'failed_terminal':
-      return {
-        kind: 'failed_terminal',
-        attemptCount: attemptOutcome.attemptCount,
-        error: attemptOutcome.error,
-        providerRequestOutcome: attemptOutcome.providerRequestOutcome,
-        assistantContractFingerprint:
-          attemptPlan.routePlan.assistantContractFingerprint,
-        codexContinuation: attemptOutcome.codexContinuation,
-        codexRolloutRelativePath: attemptOutcome.codexRolloutRelativePath,
-        codexThreadId: attemptOutcome.codexThreadId,
-        acceptedNoReplyDeliveryContextOrdinals:
-          attemptOutcome.acceptedNoReplyDeliveryContextOrdinals,
-        reactions: attemptOutcome.reactions,
-        providerTurnId: attemptOutcome.providerTurnId,
-        rawEvents: attemptOutcome.rawEvents,
-        route: attemptPlan.route,
-        session: attemptOutcome.session,
-        usage: attemptOutcome.usage,
-        additionalUsages: attemptOutcome.additionalUsages,
-        usageAttribution: attemptOutcome.usageAttribution,
-      }
   }
 }
 
@@ -387,7 +336,6 @@ async function maybeRouteAssistantReaction(
       executionContext: executionPlan.executionContext,
       providerRequestAcceptedInputIds: (executionPlan.acceptedInputItems ?? []).map((item) => item.id),
       providerResult: {
-        attemptCount: attemptPlan.attemptCount,
         provider: attemptPlan.route.provider,
         providerOptions: attemptPlan.route.providerOptions,
         route: attemptPlan.route,
@@ -405,13 +353,13 @@ async function maybeRouteAssistantReaction(
   await executionPlan.onFinishWithoutReplyRecorded?.({ deliveryContextOrdinal: 0 })
   return {
     ok: true,
-    metadata: { activityLabels: [], executedToolCount: 0, providerActionCount: 1, rawToolEvents: [], runtimeIssueInputs: [] },
+    metadata: { activityLabels: [], providerActionCount: 1, runtimeIssueInputs: [] },
     result: {
       provider: 'codex-cli', providerThreadUnchanged: true,
       codexThreadId: attemptPlan.routePlan.resume?.codexThreadId ?? null,
       rawEvents: [], acceptedNoReplyDeliveryContextOrdinals: [0], finalAction: { kind: 'none' },
       response: '', transcriptResponse: null, responseDeliveryContextOrdinal: 0,
-      stderr: '', stdout: '', usage: null,
+      stderr: '', usage: null,
     },
   }
 }
@@ -487,24 +435,16 @@ function emitCodexPlanTraceEvent(input: {
           input.routePlanningDiagnostics.messageTargetDynamicToolsAvailable,
         routePlanningCliBootstrapElapsedMs:
           input.routePlanningDiagnostics.cliBootstrapElapsedMs,
-        routePlanningMemoryOverviewElapsedMs: null,
-        routePlanningVaultOverviewElapsedMs: null,
-        routePlanningActiveExperimentContextElapsedMs: null,
         routePlanningFollowUpContextElapsedMs:
           input.routePlanningDiagnostics.followUpContextElapsedMs,
         routePlanningAssistantContextSnapshotRefreshElapsedMs:
           input.routePlanningDiagnostics.assistantContextSnapshotRefreshElapsedMs,
         routePlanningAssistantContextSnapshotElapsedMs:
           input.routePlanningDiagnostics.assistantContextSnapshotElapsedMs,
-        routePlanningAnyBootstrapContextPrepared:
-          input.routePlanningDiagnostics.shouldPrepareBootstrapContext,
         routePlanningBootstrapContextPrepared:
           input.routePlanningDiagnostics.shouldPrepareBootstrapContext,
-        routePlanningFallbackInstructionsElapsedMs: null,
         routePlanningMeasuredElapsedMs:
           input.routePlanningDiagnostics.routePlanningMeasuredElapsedMs,
-        routePlanningPrimaryInstructionsElapsedMs:
-          input.routePlanningDiagnostics.primarySystemPromptElapsedMs,
         routePlanningPrimarySystemPromptElapsedMs:
           input.routePlanningDiagnostics.primarySystemPromptElapsedMs,
         routePlanningResumeBindingElapsedMs:
@@ -513,8 +453,6 @@ function emitCodexPlanTraceEvent(input: {
           input.routePlanningDiagnostics.routePlanningSlowestStage,
         routePlanningSlowestStageElapsedMs:
           input.routePlanningDiagnostics.routePlanningSlowestStageElapsedMs,
-        routePlanningTargetCapabilitiesElapsedMs:
-          input.routePlanningDiagnostics.routeTargetCapabilitiesElapsedMs,
         routePlanningUnaccountedElapsedMs:
           input.routePlanningDiagnostics.routePlanningUnaccountedElapsedMs,
         resumeCodexThreadIdPresent: input.resumeCodexThreadIdPresent,
@@ -532,6 +470,8 @@ function emitCodexPlanTraceEvent(input: {
 }
 
 type AssistantCodexAttemptInput = {
+  allocateUsageRecordOrdinal?: () => number
+  askGrokTurnState?: AskGrokTurnState | null
   analyzeVideoTurnState?: AnalyzeVideoTurnState | null
   attemptPlan: AssistantCodexAttemptPlan
   executionPlan: AssistantCodexTurnExecutionPlan
@@ -545,13 +485,11 @@ type AssistantCodexAttemptInput = {
 
 async function executeAssistantCodexAttempt(
   input: AssistantCodexAttemptInput,
-): Promise<AssistantCodexAttemptOutcome> {
+): Promise<AssistantCodexTurnRecoveryOutcome> {
   const { attemptPlan, executionPlan } = input
   let attemptMetadata: AssistantProviderAttemptMetadata = {
     activityLabels: [] as readonly string[],
-    executedToolCount: 0,
     providerActionCount: 0,
-    rawToolEvents: [] as readonly unknown[],
     runtimeIssueInputs: [] as readonly AssistantRuntimeIssueInput[],
   }
   const reasoningEffort =
@@ -573,7 +511,6 @@ async function executeAssistantCodexAttempt(
   let usageAttribution: AssistantUsageAttribution | null = null
   let failedAttemptCodexRolloutRelativePath: string | null = null
   let failedAttemptCodexThreadId: string | null = null
-  let failedAttemptProviderTurnId: string | null = null
   let failedAttemptRawEvents: unknown[] = []
   let failedAttemptUsage: AssistantProviderUsage | null = null
   let failedAttemptAdditionalUsages: readonly AssistantProviderUsageDraft[] = []
@@ -606,7 +543,6 @@ async function executeAssistantCodexAttempt(
       failedAttemptCodexRolloutRelativePath =
         attemptResult.codexRolloutRelativePath ?? null
       failedAttemptCodexThreadId = attemptResult.codexThreadId ?? null
-      failedAttemptProviderTurnId = attemptResult.providerTurnId ?? null
       failedAttemptRawEvents = [...(attemptResult.rawEvents ?? [])]
       failedAttemptUsage = attemptResult.usage ?? null
       failedAttemptAdditionalUsages = attemptResult.additionalUsages ?? []
@@ -626,11 +562,11 @@ async function executeAssistantCodexAttempt(
     const result = attemptResult.result
     return {
       kind: 'succeeded',
-      result: {
+      providerTurn: {
         ...result,
         assistantContractFingerprint:
           attemptPlan.routePlan.assistantContractFingerprint,
-        attemptCount: attemptPlan.attemptCount,
+        transcriptBoundary: attemptPlan.routePlan.transcriptBoundary,
         onboardingGuidanceInjected: attemptPlan.routePlan.onboardingGuidanceInjected,
         codexContinuation: attemptPlan.routePlan.codexContinuation,
         providerOptions: attemptPlan.route.providerOptions,
@@ -645,7 +581,7 @@ async function executeAssistantCodexAttempt(
   } catch (error) {
     const errorCode = readAssistantErrorCode(error)
     if (executionPlan.profile.threadScope === 'session-thread') {
-      annotateRecoveredCodexThreadIdForDiagnostics(error)
+      sanitizePublicCodexThreadDiagnostics(error)
     }
     const session = attemptPlan.session
     recordAssistantRuntimeIssueInputsBestEffort({
@@ -680,7 +616,6 @@ async function executeAssistantCodexAttempt(
         session.sessionId,
         buildAssistantProviderTranscriptAuditEntries({
           error,
-          rawToolEvents: attemptMetadata.rawToolEvents,
           routeLabel: attemptPlan.route.label,
         }),
       ).catch(() => undefined)
@@ -688,7 +623,7 @@ async function executeAssistantCodexAttempt(
 
     await recordCodexAttemptFailed({
       activityLabels: attemptMetadata.activityLabels,
-      attemptCount: attemptPlan.attemptCount,
+      attemptCount: 1,
       detail: errorMessage(error),
       errorCode,
       route: attemptPlan.route,
@@ -699,7 +634,6 @@ async function executeAssistantCodexAttempt(
 
     return {
       kind: 'failed_terminal',
-      attemptCount: attemptPlan.attemptCount,
       error,
       providerRequestOutcome:
         failedAttemptOutcome ??
@@ -714,7 +648,9 @@ async function executeAssistantCodexAttempt(
       acceptedNoReplyDeliveryContextOrdinals:
         failedAttemptAcceptedNoReplyDeliveryContextOrdinals,
       reactions: failedAttemptReactions,
-      providerTurnId: failedAttemptProviderTurnId,
+      assistantContractFingerprint: attemptPlan.routePlan.assistantContractFingerprint,
+      transcriptBoundary: attemptPlan.routePlan.transcriptBoundary,
+      route: attemptPlan.route,
       rawEvents: failedAttemptRawEvents,
       session,
       usage: failedAttemptUsage,
@@ -724,95 +660,32 @@ async function executeAssistantCodexAttempt(
   }
 }
 
-function resolveCodexAttemptCapabilities(
-  attemptPlan: AssistantCodexAttemptPlan,
+
+function resolveCodexAttemptIdleCompactEligible(
+  capabilities: CodexAttemptCapabilities,
   executionPlan: AssistantCodexTurnExecutionPlan,
-) {
-  const outputOnlyTurn =
-    executionPlan.profile.toolProfile === 'output-only-turn'
-  const gameHostTurn =
-    executionPlan.profile.toolProfile === 'game-host-turn'
-  // Process isolation (one-shot member-read process, read-only sandbox, no
-  // resume) covers both follow-up evaluations and the onboarding check-in.
-  // Only follow-up evaluations also lose Murph tools; the onboarding check-in
-  // keeps the planned tools and their host-side context like any private run.
-  const readOnlyAutomationTurn = isReadOnlyScheduledTurn(
-    executionPlan.input, attemptPlan.routePlan.followUpInvocation,
+): boolean {
+  return (
+    executionPlan.profile.threadScope === 'session-thread' &&
+    !capabilities.systemNotificationTurn &&
+    !capabilities.restrictedOneShotTurn
   )
-  const followUpEvaluationTurn =
-    attemptPlan.routePlan.followUpInvocation === true
-  const onboardingGoalCheckinTurn = readOnlyAutomationTurn && !followUpEvaluationTurn
-  const nativeCapabilitiesRestrictedTurn = [
-    outputOnlyTurn,
-    gameHostTurn,
-  ].includes(true)
-  const systemNotificationTurn =
-    executionPlan.profile.promptProfile === 'system-notification'
-  const automationId =
-    executionPlan.input.scheduledInvocationAuthority?.automationId
-  const groupRoomModelMaintenanceTurn =
-    executionPlan.profile.toolProfile === 'maintenance-turn' &&
-    executionPlan.input.maintenanceProfile === 'group-room-model' &&
-    automationId === MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID
-  const memberMemoryMaintenanceTurn =
-    executionPlan.profile.toolProfile === 'maintenance-turn' &&
-    executionPlan.input.maintenanceProfile === 'member-memory' &&
-    automationId === MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID
-  const toolOnlyMaintenanceTurn =
-    groupRoomModelMaintenanceTurn || memberMemoryMaintenanceTurn
-  const restrictedOneShotTurn = [
-    toolOnlyMaintenanceTurn,
-    readOnlyAutomationTurn,
-    gameHostTurn,
-  ].includes(true)
-  const audience = executionPlan.sharedPlan.conversationPolicy.audience
-  const groupConversation =
-    resolveAssistantConversationScope(audience) === 'group'
-  const groupEmailTurn =
-    audience.threadIsDirect === false &&
-    normalizeNullableString(audience.channel)?.toLowerCase() === 'email'
-  const hostedCapabilitiesRestricted =
-    nativeCapabilitiesRestrictedTurn || restrictedOneShotTurn
-  const hostedToolContextRestricted =
-    hostedCapabilitiesRestricted && !gameHostTurn && !onboardingGoalCheckinTurn
-  const toolsRestricted = outputOnlyTurn || followUpEvaluationTurn
-  // The onboarding check-in keeps its tools but not open web access: its
-  // policy limits it to the conversation and targeted vault reads.
-  const publicInternetRestricted =
-    toolsRestricted || toolOnlyMaintenanceTurn || readOnlyAutomationTurn
-  const ordinaryHostedWorkspaceTurn =
-    Boolean(executionPlan.executionContext?.hosted) &&
-    !hostedCapabilitiesRestricted &&
-    !groupEmailTurn
-  const hostedLocalTestProviderTurn =
-    attemptPlan.route.providerOptions.modelProvider ===
-      HOSTED_LOCAL_TEST_CODEX_MODEL_PROVIDER_ID
-  return {
-    outputOnlyTurn,
-    gameHostTurn,
-    readOnlyAutomationTurn,
-    nativeCapabilitiesRestrictedTurn,
-    systemNotificationTurn,
-    groupRoomModelMaintenanceTurn,
-    memberMemoryMaintenanceTurn,
-    toolOnlyMaintenanceTurn,
-    restrictedOneShotTurn,
-    groupConversation,
-    groupEmailTurn,
-    ordinaryHostedWorkspaceTurn,
-    hostedLocalTestProviderTurn,
-    hostedCapabilitiesRestricted,
-    hostedToolContextRestricted,
-    toolsRestricted,
-    publicInternetRestricted,
-  }
 }
 
-type CodexAttemptCapabilities = ReturnType<typeof resolveCodexAttemptCapabilities>
-
-function resolveCodexAttemptThreadConfig(
+function resolveCodexAttemptProcessLifetime(
   capabilities: CodexAttemptCapabilities,
-): AssistantProviderTurnInput['turn']['codexThreadConfig'] {
+  serviceTier: AssistantProviderServiceTier | null,
+): { processLifetime?: 'one-shot' } {
+  return capabilities.restrictedOneShotTurn || serviceTier === 'flex'
+    ? { processLifetime: 'one-shot' }
+    : {}
+}
+
+function resolveCodexAttemptEnvironments(capabilities: CodexAttemptCapabilities, attemptPlan: AssistantCodexAttemptPlan) {
+  return capabilities.hostedCapabilitiesRestricted ? [] : attemptPlan.routePlan.environments
+}
+
+function resolveCodexAttemptThreadConfig(capabilities: CodexAttemptCapabilities): AssistantProviderTurnInput['turn']['codexThreadConfig'] {
   if (capabilities.nativeCapabilitiesRestrictedTurn) {
     return ASSISTANT_NATIVE_CAPABILITIES_RESTRICTED_THREAD_CONFIG
   }
@@ -823,6 +696,18 @@ function resolveCodexAttemptThreadConfig(
     return ASSISTANT_READ_ONLY_AUTOMATION_THREAD_CONFIG
   }
   return capabilities.groupEmailTurn ? ASSISTANT_GROUP_EMAIL_THREAD_CONFIG : null
+}
+
+function resolveCodexAttemptMountConfig(
+  capabilities: CodexAttemptCapabilities,
+  attemptPlan: AssistantCodexAttemptPlan,
+  executionPlan: AssistantCodexTurnExecutionPlan,
+): AssistantProviderTurnInput['turn']['codexThreadConfig'] {
+  const restrictedConfig = resolveCodexAttemptThreadConfig(capabilities)
+  const mounts = executionPlan.executionContext?.hosted && capabilities.customConnectionsEligible
+    ? buildCustomConnectionsThreadConfig(attemptPlan.routePlan.customConnections ?? [])
+    : null
+  return mounts ? { ...restrictedConfig, ...mounts } : restrictedConfig
 }
 
 function resolveCodexAttemptPermissions(
@@ -893,9 +778,8 @@ function buildCodexAttemptProviderInput(
       sandbox: resolveCodexAttemptSandbox(capabilities, attemptPlan),
     },
     turn: {
-      abortSignal: serviceTier === 'flex'
-        ? composeAssistantProviderFlexDeadlineSignal(executionPlan.input.abortSignal)
-        : executionPlan.input.abortSignal,
+      abortSignal: resolveCodexAttemptAbortSignal(executionPlan, serviceTier),
+      askGrokTurnState: input.askGrokTurnState,
       analyzeVideoTurnState: input.analyzeVideoTurnState ?? null,
       activeTurnId: executionPlan.turnId,
       activeTurnSteering: executionPlan.activeTurnSteering,
@@ -907,21 +791,22 @@ function buildCodexAttemptProviderInput(
         ),
       authorizeAcceptedMessageTarget:
         executionPlan.authorizeAcceptedMessageTarget ?? null,
-      codexThreadConfig: resolveCodexAttemptThreadConfig(capabilities),
+      codexThreadConfig: resolveCodexAttemptMountConfig(capabilities, attemptPlan, executionPlan),
       conversationHistoryMessages:
         attemptPlan.routePlan.conversationHistoryMessages,
       developerInstructions: attemptPlan.routePlan.developerInstructions,
       dynamicTools: capabilities.toolsRestricted
         ? []
         : attemptPlan.routePlan.dynamicTools,
-      environments: capabilities.hostedCapabilitiesRestricted
-        ? []
-        : attemptPlan.routePlan.environments,
+      environments: resolveCodexAttemptEnvironments(capabilities, attemptPlan),
       env: attemptEnv,
       followUpAttachmentAllowed: attemptPlan.routePlan.followUpAttachmentAllowed,
       groupConversation: capabilities.groupConversation,
       groupRoomModelMaintenanceAuthorized:
         capabilities.groupRoomModelMaintenanceTurn,
+      groupRoomModelInjectedDigest:
+        attemptPlan.routePlan.groupRoomModelInjectedDigest,
+      resumedGameRuleDigests: attemptPlan.routePlan.resumedGameRuleDigests,
       memberMemoryMaintenanceAuthorized: capabilities.memberMemoryMaintenanceTurn,
       hostedToolContext: capabilities.hostedToolContextRestricted
         ? null
@@ -935,13 +820,19 @@ function buildCodexAttemptProviderInput(
         executionPlan.input.scheduledInvocationAuthority == null,
       onAdditionalUsage: executionPlan.executionContext.hosted?.usageRecorder
         ? (additionalUsage) => recordAdditionalAssistantUsageEvents({
-            additionalUsages: [additionalUsage],
+            additionalUsages: [{
+              ...additionalUsage,
+              // Streamed children are absent from the returned usage drafts.
+              // Rebase them at the same owner as primary and returned usage,
+              // including when a child settles after reconsideration starts.
+              providerRequestOrdinal: input.allocateUsageRecordOrdinal?.()
+                ?? additionalUsage.providerRequestOrdinal,
+            }],
             effectiveEnv: attemptEnv,
             executionContext: executionPlan.executionContext,
             providerRequestAcceptedInputIds:
               (executionPlan.acceptedInputItems ?? []).map((item) => item.id),
             providerResult: {
-              attemptCount: attemptPlan.attemptCount,
               provider: attemptPlan.route.provider,
               providerOptions: attemptPlan.route.providerOptions,
               route: attemptPlan.route,
@@ -984,6 +875,7 @@ function buildCodexAttemptProviderInput(
         productFeedbackCandidateSink:
           executionPlan.executionContext?.hosted?.productFeedbackCandidateSink ?? null,
       }),
+    idleCompactEligible: resolveCodexAttemptIdleCompactEligible(capabilities, executionPlan),
       providerThreadEphemeral:
         capabilities.systemNotificationTurn || capabilities.restrictedOneShotTurn
           ? true
@@ -992,9 +884,7 @@ function buildCodexAttemptProviderInput(
         ? null
         : executionPlan.progressDelivery ?? null,
       permissions: resolveCodexAttemptPermissions(capabilities, executionPlan),
-      ...(capabilities.restrictedOneShotTurn
-        ? { processLifetime: 'one-shot' as const }
-        : {}),
+      ...resolveCodexAttemptProcessLifetime(capabilities, serviceTier),
       providerFetch: capabilities.toolsRestricted
         ? null
         : executionPlan.executionContext?.hosted?.providerFetch ?? null,
@@ -1017,6 +907,12 @@ function buildCodexAttemptProviderInput(
         : attemptPlan.routePlan.resume,
       // Per-turn execution policy from the message input, not route identity.
       serviceTier,
+      promptCacheRetention: resolveConversationPromptCacheRetention({
+        groupConversation: capabilities.groupConversation,
+        profile: executionPlan.profile,
+        turnTrigger: executionPlan.input.turnTrigger,
+      }),
+      turnTrigger: executionPlan.input.turnTrigger,
       sessionContext: attemptPlan.routePlan.sessionContext
         ? {
             binding: attemptPlan.session.binding,
@@ -1024,13 +920,13 @@ function buildCodexAttemptProviderInput(
         : undefined,
       showThinkingTraces: executionPlan.input.showThinkingTraces ?? false,
       systemPrompt: attemptPlan.routePlan.systemPrompt,
+      currentStatePrompt: attemptPlan.routePlan.currentStatePrompt,
       turnContextPrompt: attemptPlan.routePlan.turnContextPrompt,
       trustedContextReferences:
         executionPlan.input.trustedContextReferences ?? null,
       usageAttribution,
       vaultRoot: executionPlan.input.vault,
       userMessageContent: resolveCodexRouteUserMessageContent({
-        route: attemptPlan.route,
         userMessageContent: executionPlan.input.userMessageContent,
       }),
       userPrompt: executionPlan.input.prompt,
@@ -1041,12 +937,31 @@ function buildCodexAttemptProviderInput(
   }
 }
 
+// Isolated conversation profiles include notifications and recap shows.
+// Group conversation replies keep provider-default 30m caching because bursty
+// multi-tool group traffic rarely clears the 12h write break-even (>1.04
+// avoided 30m expiries per written token). New profiles and triggers keep
+// provider defaults unless explicitly added here.
+function resolveConversationPromptCacheRetention(input: {
+  groupConversation: boolean
+  profile: Pick<AssistantCodexTurnExecutionPlan['profile'], 'promptProfile' | 'threadScope'>
+  turnTrigger?: AssistantCodexTurnExecutionPlan['input']['turnTrigger']
+}): '12h' | null {
+  return !input.groupConversation
+    && input.profile.promptProfile === 'conversation'
+    && input.profile.threadScope === 'session-thread'
+    && (input.turnTrigger == null
+      || input.turnTrigger === 'manual-ask'
+      || input.turnTrigger === 'automation-auto-reply')
+    ? '12h'
+    : null
+}
+
 function normalizeAssistantProviderAttemptMetadata(
   metadata: AssistantProviderAttemptMetadata,
 ): AssistantProviderAttemptMetadata {
   return {
     ...metadata,
-    rawToolEvents: metadata.rawToolEvents ?? [],
     runtimeIssueInputs: metadata.runtimeIssueInputs ?? [],
   }
 }
@@ -1155,6 +1070,7 @@ function resolveCodexAttemptServiceTier(input: {
   const priorityUntil = Date.parse(input.env[HOSTED_ASSISTANT_PRIORITY_UNTIL_ENV] ?? '')
   const remainingMs = priorityUntil - Date.now()
   if (requestedServiceTier === null
+    && !executionContext.hosted.gameRecapScope?.show
     && profile.promptProfile === 'conversation'
     && turn.turnTrigger !== 'automation-cron'
     && !turn.scheduledOccurrenceAt
@@ -1180,8 +1096,8 @@ function resolveCodexAttemptServiceTier(input: {
   }
   return hasHostedCodexModelCatalogServiceTier({
     serviceTier: 'flex',
-    env: input.env,
-    model: input.routeModel,
+    env: withHostedFlexCatalog(input.env),
+    model: resolveHostedFlexModel(input.routeModel),
   })
     ? requestedServiceTier
     : null
@@ -1194,6 +1110,13 @@ function composeAssistantProviderFlexDeadlineSignal(
   return signal ? AbortSignal.any([signal, deadline]) : deadline
 }
 
+function resolveCodexAttemptAbortSignal(plan: AssistantCodexTurnExecutionPlan, tier: AssistantProviderServiceTier | null) {
+  // Recap capacity time belongs to the durable retry owner, not active writing.
+  return tier === 'flex' && !plan.executionContext?.hosted?.gameRecapScope?.show
+    ? composeAssistantProviderFlexDeadlineSignal(plan.input.abortSignal)
+    : plan.input.abortSignal
+}
+
 function readAssistantErrorCode(error: unknown): string | null {
   if (!error || typeof error !== 'object' || !('code' in error)) {
     return null
@@ -1204,7 +1127,6 @@ function readAssistantErrorCode(error: unknown): string | null {
 }
 
 function resolveCodexRouteUserMessageContent(input: {
-  route: CodexThreadIdentity
   userMessageContent: readonly AssistantUserMessageContentPart[] | null | undefined
 }): AssistantUserMessageContentPart[] | null {
   const normalized = normalizeAssistantUserMessageContent(input.userMessageContent)
@@ -1216,12 +1138,8 @@ function resolveCodexRouteUserMessageContent(input: {
     return normalized
   }
 
-  const supportedTypes = new Set(
-    resolveCodexAssistantTargetCapabilities(
-      input.route.providerOptions,
-    ).supportedUserMessageContentTypes,
-  )
-  const supported = normalized.filter((part) => supportedTypes.has(part.type))
+  // Codex takes text and images as user message content; files are not sent.
+  const supported = normalized.filter((part) => part.type === 'text' || part.type === 'image')
 
   return hasAssistantRichUserMessageContent(supported) ? supported : null
 }
@@ -1240,10 +1158,4 @@ function hasAssistantRichUserMessageContent(
   userMessageContent: readonly AssistantUserMessageContentPart[],
 ): boolean {
   return userMessageContent.some((part) => part.type !== 'text')
-}
-
-function isReadOnlyScheduledTurn(input: {
-  scheduledInvocationAuthority?: { automationId: string } | null
-}, followUpInvocation?: boolean): boolean {
-  return followUpInvocation === true || input.scheduledInvocationAuthority?.automationId === MURPH_ONBOARDING_GOAL_CHECKIN_AUTOMATION_ID
 }

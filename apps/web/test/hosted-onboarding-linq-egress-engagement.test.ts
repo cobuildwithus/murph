@@ -1,3 +1,6 @@
+import * as winAuthority from "@/src/lib/browser-vault/authority";
+import { healthWinTextKeys } from "@/src/lib/health-wins/nudge-delivery";
+import { readHealthWinIdentities } from "@/src/lib/health-wins/achievement";
 import { linqRoster } from "./support/linq-roster";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { buildHostedExecutionLinqConversationMessageWake, buildHostedExecutionAssistantNotificationRequestedWake, createHostedExecutionPrivateAssistantAskCompletionDeliveryKey, buildHostedMemberChannelWelcomeDeliveryIdentity } from "@murphai/hosted-execution";
@@ -12,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   assertHostedAssistantAskCompletionDeliveryAuthorityTx: vi.fn(),
   getPrisma: vi.fn(),
   readGameProposalDeliveryPlayers: vi.fn(),
+  gameCurrentOverride: null as null | (() => Promise<boolean>),
   decodeHostedMailboxStoredPayload: vi.fn(),
   decryptHostedLinqLinePhoneNumber: vi.fn(),
   encryptHostedLinqLinePhoneNumber: vi.fn(),
@@ -20,12 +24,18 @@ const mocks = vi.hoisted(() => ({
   readHostedMailboxWakeByItemId: vi.fn(),
   readHostedMailboxWakeByDedupeKey: vi.fn(),
   readHostedMemberRoutingPrivateState: vi.fn(),
+  prepareHostedDomainRootForWeb: vi.fn(),
   runWithHostedDomainRootUnwrapCache: vi.fn(),
 }));
 
 vi.mock("@/src/lib/game/chat-delivery", () => ({
   readGameProposalDeliveryPlayers: mocks.readGameProposalDeliveryPlayers,
 }));
+vi.mock("@/src/lib/game/chat-delivery-authority", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/src/lib/game/chat-delivery-authority")>();
+  return { ...actual, assertGameProposalDeliveryCurrentTx: async (input: Parameters<typeof actual.assertGameProposalDeliveryCurrentTx>[0]) =>
+    mocks.gameCurrentOverride ? mocks.gameCurrentOverride() : actual.assertGameProposalDeliveryCurrentTx(input) };
+});
 
 vi.mock("@/src/lib/hosted-groups/group-assistant-ask", () => ({
   assertHostedAssistantAskCompletionDeliveryAuthorityTx:
@@ -43,6 +53,10 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-routing-store", () => ({
 }));
 
 vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({
+  requireHostedCloudflareCallbackJsonRequest: async (request: Request, options: { maxBodyBytes: number }) => ({
+    userId: await mocks.requireHostedCloudflareCallbackRequest(request, options),
+    payload: await request.json(),
+  }),
   requireHostedCloudflareCallbackRequest:
     mocks.requireHostedCloudflareCallbackRequest,
 }));
@@ -61,6 +75,11 @@ vi.mock("@/src/lib/hosted-mailbox/store", async (importOriginal) => ({
 vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", () => ({
   runWithHostedDomainRootUnwrapCache:
     mocks.runWithHostedDomainRootUnwrapCache,
+}));
+
+vi.mock("@/src/lib/hosted-crypto/domain-root-store", () => ({
+  prepareHostedDomainRootForWeb:
+    mocks.prepareHostedDomainRootForWeb,
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/member-private-codecs", () => ({
@@ -106,8 +125,20 @@ import { withJsonError } from "@/src/lib/hosted-onboarding/http";
 import { POST as postHostedLinqEgressEngagement } from "../app/api/internal/hosted-runtime/linq-egress/engagement/route";
 
 describe("hosted Linq egress authority", () => {
+  it.each([256, 257])("bounds private Assistant Ask completion ids: %i", async length => {
+    mocks.getPrisma.mockReturnValue(createPrismaStub({ homeChatId: "chat-home" }));
+    const response = await postHostedLinqEgressEngagement(routeAuthorityRequest({ authorityCheckOnly: true,
+      target: "chat-home", idempotencyKey: "assistant-ask-private:x", answeredMailboxItemIds: ["x".repeat(length)] }));
+    if (length === 257) {
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+      expect(mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx).not.toHaveBeenCalled();
+    } else expect(mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx).toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.gameCurrentOverride = null;
     mocks.readGameProposalDeliveryPlayers.mockReset().mockResolvedValue(undefined);
     mocks.requireHostedCloudflareCallbackRequest.mockResolvedValue("member-1");
     mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx.mockResolvedValue(
@@ -116,6 +147,7 @@ describe("hosted Linq egress authority", () => {
     mocks.decodeHostedMailboxStoredPayload.mockResolvedValue(null);
     mocks.readHostedMailboxWakeByItemId.mockResolvedValue(null);
     mocks.readHostedMailboxWakeByDedupeKey.mockResolvedValue(null);
+    mocks.prepareHostedDomainRootForWeb.mockResolvedValue(undefined);
     mocks.runWithHostedDomainRootUnwrapCache.mockImplementation(
       async (run: () => Promise<unknown>) => run(),
     );
@@ -369,6 +401,69 @@ describe("hosted Linq egress authority", () => {
     expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
     expect(console.warn).not.toHaveBeenCalled();
     expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("keeps a stalled typing read outside both delivery locks and first-turn repair", async () => {
+    stubTypingCoverageEnv("on");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const prisma = createPrismaStub({ homeChatId: "chat-home" });
+    mockPersistedLinqInbound({ prisma, chatId: "chat-home", dedupeKey: "event-later",
+      mailboxItemId: "mailbox-later", messageId: "message-later",
+      occurredAt: new Date().toISOString(), threadIsDirect: true });
+    const stale = { id: "stale-first-turn", status: "pending", attemptedAt: new Date(0),
+      nextAttemptAt: new Date(0), attemptCount: 0 };
+    prisma.hostedLinqDelivery.findFirst.mockImplementation(async () => stale);
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    let reading = false;
+    prisma.$queryRaw.mockImplementation(async (strings: TemplateStringsArray | string) => {
+      const sql = typeof strings === "string" ? strings : strings.join("?");
+      if (sql.includes("hosted_linq_ack_reaction")) {
+        reading = true;
+        await wait;
+        return [{ covered: true }];
+      }
+      return [];
+    });
+    mocks.getPrisma.mockReturnValue(prisma);
+    const coverage = postHostedLinqEgressEngagement(routeAuthorityRequest({ target: "chat-home",
+      authorityCheckOnly: true, deliveryPurpose: "typing", replyToMessageId: "message-later" }));
+    await vi.waitFor(() => expect(reading).toBe(true));
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedMemberHomeLinqRouteLockTx).not.toHaveBeenCalled();
+    expect(prisma.hostedLinqDelivery.findFirst).not.toHaveBeenCalled();
+    expect(prisma.hostedLinqDelivery.updateMany).not.toHaveBeenCalled();
+    // Ordinary final dispatch can complete while the advisory query is stalled.
+    mocks.decodeHostedMailboxStoredPayload.mockResolvedValue(null);
+    prisma.hostedLinqDelivery.findFirst.mockResolvedValue(null);
+    const sent = await postHostedLinqEgressEngagement(routeAuthorityRequest({ target: "chat-home" }));
+    expect(sent.status).toBe(200);
+    expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
+    finish();
+    const response = await coverage;
+    expect(await response.json()).toEqual({ ok: true, ackCovered: true });
+    expect(stale).toEqual({ id: "stale-first-turn", status: "pending", attemptedAt: new Date(0),
+      nextAttemptAt: new Date(0), attemptCount: 0 });
+  });
+
+  it.each([
+    ["disabled", "chat-home", "thread", false, false, "off"],
+    ["foreign", "chat-foreign", "thread", false, false, "on"],
+    ["group", "chat-group", "thread", true, false, "on"],
+    ["participant", "chat-home", "participant", false, false, "on"],
+    ["inactive", "chat-home", "thread", false, true, "on"],
+  ] as const)("returns no typing coverage for %s", async (_label, target, targetKind, group, inactive, flag) => {
+    stubTypingCoverageEnv(flag);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const prisma = createPrismaStub({ homeChatId: "chat-home", activeMemberAccess: !inactive,
+      ...(group ? { threadRouteContainerMemberId: "member-1" } : {}) });
+    mocks.getPrisma.mockReturnValue(prisma);
+    captureRouteAuthorityLogs();
+    const response = await postHostedLinqEgressEngagement(routeAuthorityRequest({ target, targetKind,
+      authorityCheckOnly: true, deliveryPurpose: "typing" }));
+    expect((await response.json()).ackCovered).not.toBe(true);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1090,7 +1185,7 @@ describe("hosted Linq egress authority", () => {
         threadIsDirect: true,
       },
     });
-    expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(2);
+    expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.hostedMemberRouting.findUnique).not.toHaveBeenCalled();
   });
 
@@ -1183,10 +1278,19 @@ describe("hosted Linq egress authority", () => {
     const answeredFirst = (body?.answeredMailboxItemIds?.length ?? 0) > 0;
     const scansHeldRow = rowKind === "held" && candidate !== "edit";
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(
-      (answeredFirst ? 2 : 1) + (scansHeldRow ? 1 : 0),
+      1 + (scansHeldRow ? 1 : 0),
     );
     expect(prisma.hostedMailboxPayload.findMany).not.toHaveBeenCalled();
-    expect(mocks.runWithHostedDomainRootUnwrapCache).toHaveBeenCalledTimes(scansHeldRow ? 2 : 1);
+    expect(mocks.runWithHostedDomainRootUnwrapCache).toHaveBeenCalledTimes(
+      1 + (scansHeldRow ? 2 : 1),
+    );
+    expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledWith({
+      domain: "ingress",
+      prepareMissing: false,
+      prisma,
+      reason: "linq_egress_engagement",
+      userId: "member-1",
+    });
     expect(mocks.decodeHostedMailboxStoredPayload).toHaveBeenCalledTimes(
       (answeredFirst || candidate === "none" || candidate === "older" || candidate === "edit" ? 1 : 2)
         + (scansHeldRow && candidate !== "none" && candidate !== "older" ? 1 : 0),
@@ -1197,6 +1301,137 @@ describe("hosted Linq egress authority", () => {
       expect(prisma.hostedLinqDelivery.findFirst).toHaveBeenCalledWith(expect.objectContaining({
         where: expect.objectContaining({ sourceRef: createHostedLinqDeliverySourceRefLookupKey(other.item.dedupeKey) }),
       }));
+    }
+  });
+
+  it("fast-paths explicit turnCommitProbe without running send-only policy while preserving first-turn ownership", async () => {
+    const prisma = createPrismaStub({ homeChatId: "chat-inbound" });
+    const occurredAt = "2026-07-14T00:02:00.000Z";
+    const item = buildPersistedLinqMailboxItem({
+      dedupeKey: "linq-event-probe",
+      mailboxItemId: "mailbox-probe",
+      occurredAt,
+    });
+    const wake = buildHostedExecutionLinqConversationMessageWake({
+      eventId: "linq-event-probe",
+      occurredAt,
+      userId: "member-1",
+      phoneLookupKey: "synthetic-contact",
+      linqMessage: {
+        chatId: "chat-inbound",
+        from: "+15550100001",
+        isFromMe: false,
+        messageId: "message-probe",
+        parts: [{ type: "text", value: "Synthetic member message" }],
+        threadIsDirect: true,
+      },
+    });
+    prisma.hostedMailboxItem.findMany.mockResolvedValue([item]);
+    mocks.decodeHostedMailboxStoredPayload.mockResolvedValue(wake);
+    prisma.hostedLinqDelivery.findFirst.mockResolvedValue(null);
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        answeredMailboxItemIds: ["mailbox-probe"],
+        authorityCheckOnly: true,
+        replyToMessageId: "message-probe",
+        target: "chat-inbound",
+        targetKind: "thread",
+        turnCommitProbe: true,
+      }),
+    }));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: true,
+      resolvedRoute: {
+        directRecipientPhoneNumber: "+15550100001",
+        target: "chat-inbound",
+        targetKind: "thread",
+        threadIsDirect: true,
+      },
+    });
+    // Exact answered hit skips the 100-row scan, send-only line/proactivity
+    // policy, Ask completion, hostedLinqLine lookup, and chat-locked tx when
+    // no instant-first-turn row exists for this chat.
+    expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.hostedLinqLine.findFirst).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).not.toHaveBeenCalled();
+    expect(mocks.readGameProposalDeliveryPlayers).not.toHaveBeenCalled();
+    expect(mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx).not.toHaveBeenCalled();
+    expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+    expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledTimes(1);
+
+    // When an instant-first-turn row exists for the chat, turnCommitProbe enters
+    // the chat-locked transaction (after pre-tx KMS prewarm) and enforces first-turn ownership.
+    prisma.$transaction.mockClear();
+    mocks.prepareHostedDomainRootForWeb.mockClear();
+    mocks.acquireHostedLinqChatOwnershipLockTx.mockClear();
+    prisma.hostedLinqDelivery.findFirst.mockResolvedValue({
+      acceptedAt: new Date(Date.now() - 500),
+      attemptedAt: new Date(Date.now() - 1_000),
+      deliveredAt: null,
+      failedAt: null,
+      failureCode: null,
+      id: "hld_first_turn_answered",
+      lastReceiptAt: null,
+      messageLookupKey: "msg-lookup-answered",
+      payloadCiphertext: null,
+      payloadOwnerMemberId: null,
+      payloadSchema: null,
+      skippedAt: null,
+      status: "accepted",
+    });
+
+    const answeredResponse = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        answeredMailboxItemIds: ["mailbox-probe"],
+        authorityCheckOnly: true,
+        replyToMessageId: "message-probe",
+        target: "chat-inbound",
+        targetKind: "thread",
+        turnCommitProbe: true,
+      }),
+    }));
+
+    expect(answeredResponse.status).toBe(409);
+    await expect(answeredResponse.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_INSTANT_FIRST_TURN_ALREADY_ANSWERED",
+      },
+    });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).toHaveBeenCalledTimes(1);
+    expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledTimes(1);
+    expect(mocks.prepareHostedDomainRootForWeb.mock.invocationCallOrder[0]).toBeLessThan(
+      prisma.$transaction.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("rejects malformed turnCommitProbe shapes with 400", async () => {
+    mocks.getPrisma.mockReturnValue(createPrismaStub({ homeChatId: "chat-inbound" }));
+    for (const badBody of [
+      { authorityCheckOnly: false, replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, idempotencyKey: "assistant-outbox:1", replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, deliveryPurpose: "reaction", replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: "yes" },
+    ]) {
+      const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(badBody),
+      }));
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: { code: "HOSTED_LINQ_EGRESS_TURN_COMMIT_PROBE_INVALID" },
+      });
     }
   });
 
@@ -1502,17 +1737,20 @@ describe("hosted Linq egress authority", () => {
     });
 
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(2);
-    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenCalledTimes(2);
     expect(mocks.runWithHostedDomainRootUnwrapCache).toHaveBeenCalledTimes(1);
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenNthCalledWith(1, {
       select: expect.any(Object),
       where: {
         createdAt: { gt: expect.any(Date) },
         id: { in: answeredMailboxItemIds },
+        kind: "conversation.message",
+        lane: "conversation",
         OR: [
           { expiresAt: null },
           { expiresAt: { gt: expect.any(Date) } },
         ],
+        userId: "member-1",
       },
     });
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenNthCalledWith(2, {
@@ -1530,7 +1768,7 @@ describe("hosted Linq egress authority", () => {
         userId: "member-1",
       },
     });
-    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenCalledWith({
+    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenNthCalledWith(1, {
       select: {
         mailboxItemId: true,
         payloadCiphertext: true,
@@ -1544,7 +1782,26 @@ describe("hosted Linq egress authority", () => {
           ],
         },
         mailboxItemId: {
-          in: candidates.map((item) => item.id),
+          in: [...answeredRows].reverse().map((item) => item.id),
+        },
+        userId: "member-1",
+      },
+    });
+    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenNthCalledWith(2, {
+      select: {
+        mailboxItemId: true,
+        payloadCiphertext: true,
+      },
+      where: {
+        mailboxItem: {
+          createdAt: { gt: expect.any(Date) },
+          OR: [
+            { expiresAt: null },
+            { expiresAt: { gt: expect.any(Date) } },
+          ],
+        },
+        mailboxItemId: {
+          in: recentRows.map((item) => item.id),
         },
         userId: "member-1",
       },
@@ -1576,7 +1833,7 @@ describe("hosted Linq egress authority", () => {
     expect(
       answeredQuery.where.OR[1].expiresAt.gt.getTime()
       - answeredQuery.where.createdAt.gt.getTime(),
-    ).toBe(14 * 24 * 60 * 60 * 1000);
+    ).toBe(30 * 24 * 60 * 60 * 1000);
   });
 
   it("keeps malformed refs outside payload reads and foreign rows outside decrypts", async () => {
@@ -2186,6 +2443,145 @@ describe("hosted Linq egress authority", () => {
     },
   );
 
+  it.each(["game-talk:game:note", "game-change:game:change", "game-evening:game:day", "game-missed:game:day", "game-recap:game"])("resolves the saved %s target before game validation and refuses a second route change at dispatch", async idempotencyKey => {
+    const lineKey = createHostedPhoneLookupKey("+15555550100")!;
+    const prisma = createPrismaStub({ threadRouteContainerMemberId: "member-1", threadRouteAccountLookupKey: lineKey, activeMemberAccess: true });
+    prisma.hostedLinqGroupLineMove.findMany.mockResolvedValue([{ id: "synthetic-move" }]);
+    Object.assign(prisma.hostedLinqGroupLineMove, { findFirst: vi.fn().mockResolvedValue({ id: "synthetic-move" }) });
+    const oldKeys = contactPrivacy.createHostedExternalThreadIdentityLookupKeyReadCandidates({ channel: "linq", threadId: "chat-before" });
+    prisma.hostedThreadRoute.findMany.mockImplementation(async args => {
+      const where = args.where;
+      return where.threadIdentityLookupKey.in.some((key: string) => oldKeys.includes(key)) ? [] : [buildHostedLinqRouteRow("member-1", lineKey)];
+    });
+    vi.spyOn(await import("@/src/lib/hosted-routing/assistant-notification-destination"), "readHostedThreadContainerLinqRouteAuthorities").mockResolvedValue({
+      authorities: new Map([["member-1", { channel: "linq", accountLookupKey: lineKey, containerMemberId: "member-1", threadId: "chat-after" }]]),
+      nonLinqContainerMemberIds: new Set(), missingContainerMemberIds: new Set(), unavailableContainerMemberIds: new Set(),
+    });
+    mocks.gameCurrentOverride = async () => true;
+    mocks.getPrisma.mockReturnValue(prisma);
+    const request = (body: Record<string, unknown>) => new Request("https://internal.example.test/engagement", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idempotencyKey, targetKind: "thread", ...body }),
+    });
+    const prepared = await postHostedLinqEgressEngagement(request({ authorityCheckOnly: true, target: "chat-before" }));
+    expect(prepared.status).toBe(200);
+    const body = await prepared.json();
+    expect(body.resolvedRoute).toMatchObject({ target: "chat-after", conversationThreadId: expect.any(String), threadIsDirect: false });
+    expect(mocks.readGameProposalDeliveryPlayers).toHaveBeenCalledWith(idempotencyKey, "member-1", "chat-after");
+    expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+    const sent = await postHostedLinqEgressEngagement(request({ authorityCheckOnly: false, target: "chat-after", expectedResolvedRoute: body.resolvedRoute }));
+    expect(sent.status).toBe(200); expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
+    prisma.hostedThreadRoute.findMany.mockResolvedValue([buildHostedLinqRouteRow("another-container", lineKey)]);
+    const changed = await postHostedLinqEgressEngagement(request({ authorityCheckOnly: false, target: "chat-after", expectedResolvedRoute: body.resolvedRoute }));
+    expect(changed.status).toBe(403); expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
+  });
+
+  it("returns retryable 503 instead of 403 when group move route authority lookup is temporarily unavailable", async () => {
+    const lineKey = createHostedPhoneLookupKey("+15555550100")!;
+    const prisma = createPrismaStub({ threadRouteContainerMemberId: "member-1", threadRouteAccountLookupKey: lineKey, activeMemberAccess: true });
+    prisma.hostedLinqGroupLineMove.findMany.mockResolvedValue([{ id: "synthetic-move" }]);
+    prisma.hostedThreadRoute.findMany.mockResolvedValue([]);
+    vi.spyOn(await import("@/src/lib/hosted-routing/assistant-notification-destination"), "readHostedThreadContainerLinqRouteAuthorities").mockResolvedValue({
+      authorities: new Map(),
+      nonLinqContainerMemberIds: new Set(),
+      missingContainerMemberIds: new Set(),
+      unavailableContainerMemberIds: new Set(["member-1"]),
+    });
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_1",
+        target: "chat-before",
+        targetKind: "thread",
+      }),
+    }));
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_UNAVAILABLE",
+        retryable: true,
+      },
+    });
+  });
+
+  it("classifies group container route mismatches into confirmed orphan (403), proven move race (409), or unrelated stale target (403)", async () => {
+    const prisma = createPrismaStub({ activeMemberAccess: true });
+    prisma.hostedMemberRouting.findUnique.mockResolvedValue(null);
+    prisma.hostedThreadContainer.findUnique.mockResolvedValue({ memberId: "member-1" });
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    // 1. Confirmed orphaned group (no live Linq hostedThreadRoute for this container) -> 403 HOSTED_LINQ_GROUP_ROUTE_ORPHANED.
+    prisma.hostedThreadRoute.findMany.mockResolvedValue([]);
+    const orphaned = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_orphan",
+        target: "chat-left-group",
+        targetKind: "thread",
+      }),
+    }));
+    expect(orphaned.status).toBe(403);
+    await expect(orphaned.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_ORPHANED",
+        retryable: false,
+      },
+    });
+
+    // 2. Live group container + adopted line move from this target -> 409 HOSTED_LINQ_GROUP_ROUTE_CHANGED (retryable).
+    prisma.hostedThreadRoute.findMany.mockImplementation(async (args) =>
+      args.where?.containerMemberId === "member-1"
+        ? [{ channel: "linq", containerMemberId: "member-1" }]
+        : [],
+    );
+    prisma.hostedLinqGroupLineMove.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "move-adopted-mid-flight" }]);
+    const moved = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_race",
+        target: "chat-old-before-move",
+        targetKind: "thread",
+      }),
+    }));
+    expect(moved.status).toBe(409);
+    await expect(moved.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_CHANGED",
+        retryable: true,
+      },
+    });
+
+    // 3. Live group container + unrelated target (no move from target) -> generic 403 mismatch (non-archiving, non-retryable).
+    prisma.hostedLinqGroupLineMove.findMany.mockResolvedValue([]);
+    const unrelated = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_unrelated",
+        target: "chat-unrelated-room",
+        targetKind: "thread",
+      }),
+    }));
+    expect(unrelated.status).toBe(403);
+    await expect(unrelated.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH",
+        retryable: false,
+      },
+    });
+  });
+
   it.each(["exact", "extra", "missing", "blocked", "departed", "provider-stale", "outside-join", "unjoined-started", "unjoined-recap", "rotation", "added-after-prepare", "shrunk-recap", "outsider-after-shrink", "rematch-current", "rematch-two-human", "rematch-stale", "rematch-legacy"])("rechecks group game authority through real Linq egress: %s", async scenario => {
     const prisma = Object.assign(createPrismaStub({ threadRouteContainerMemberId: "member-1", activeMemberAccess: true }), {
       gameBlock: { findFirst: vi.fn().mockResolvedValue(scenario === "blocked" ? { blockerMemberId: "person-b" } : null) },
@@ -2240,7 +2636,7 @@ describe("hosted Linq egress authority", () => {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ authorityCheckOnly: false, answeredMailboxItemIds: [], idempotencyKey: eventId, target: "chat-authorized-group", targetKind: "thread" }),
     }));
-    if (["exact", "unjoined-started", "unjoined-recap", "rotation", "shrunk-recap", "rematch-current", "rematch-two-human"].includes(scenario)) {
+    if (["exact", "extra", "outside-join", "added-after-prepare", "outsider-after-shrink", "unjoined-started", "unjoined-recap", "rotation", "shrunk-recap", "rematch-current", "rematch-two-human"].includes(scenario)) {
       expect(response.status).toBe(200);
       expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
       if (rematch) await expect(response.json()).resolves.toMatchObject({ gameRematchAuthorityChecked: true });
@@ -2275,7 +2671,7 @@ describe("hosted Linq egress authority", () => {
         payload: { v: 1, entryId: "entry", ...(scenario === "legacy-deadline" ? { deadlineAt: new Date(now.getTime() - 1).toISOString() } : {}) },
         concessionEventId: ["conceded", "restored"].includes(scenario) ? 11n : null,
       }] : []);
-      mocks.readGameProposalDeliveryPlayers.mockResolvedValue(scenario === "other-audience" ? ["person-a", "outsider"] : ["person-a", "person-b"]);
+      mocks.readGameProposalDeliveryPlayers.mockResolvedValue(gameNoticeAudience(scenario === "other-audience" ? ["person-a", "outsider"] : ["person-a", "person-b", "bystander"]));
       mocks.getPrisma.mockReturnValue(prisma);
       const dispatch = () => postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ authorityCheckOnly: false,
@@ -2321,7 +2717,7 @@ describe("hosted Linq egress authority", () => {
       prisma.game.findMany.mockResolvedValue([game]);
       prisma.game.findUnique.mockResolvedValue(game);
       prisma.gameEvent.findUnique.mockResolvedValue(["recap", "regenerated-recap"].includes(scenario) ? null : { gameId: "game", type: "change_expired", payload: { proposalId: "proposal", reason: "A check-in arrived first." } });
-      mocks.readGameProposalDeliveryPlayers.mockResolvedValue(scenario === "other-audience" ? ["person-a", "person-c"] : ["person-a", "person-b"]);
+      mocks.readGameProposalDeliveryPlayers.mockResolvedValue(gameNoticeAudience(scenario === "other-audience" ? ["person-a", "person-c"] : ["person-a", "person-b", "bystander"]));
       if (scenario === "line-blocked") {
         const line = await prisma.hostedLinqLine.findFirst();
         prisma.hostedLinqLine.findFirst.mockResolvedValue({ ...line, providerServiceStatus: "FLAGGED" });
@@ -2332,6 +2728,14 @@ describe("hosted Linq egress authority", () => {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ authorityCheckOnly: false, answeredMailboxItemIds: [], idempotencyKey, target: "chat-authorized-group", targetKind: "thread" }),
       }));
+      if (["recap", "regenerated-recap"].includes(scenario)) {
+        // The queued pair text may quote app-only posts. A fresh expanded
+        // audience must fail before claiming any provider dispatch.
+        expect((await dispatch()).status).toBe(500);
+        expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+        mocks.readGameProposalDeliveryPlayers.mockResolvedValue(gameNoticeAudience(["person-a", "person-b"]));
+        prisma.game.findFirst.mockClear();
+      }
       const response = await dispatch();
       if (scenario === "current" || scenario === "refusal" || ["recap", "regenerated-recap"].includes(scenario)) {
         expect(response.status).toBe(200);
@@ -2383,6 +2787,27 @@ describe("hosted Linq egress authority", () => {
     }));
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({ deliveryBlockCode: "automation_engagement_paused" });
+    expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+  });
+
+  it("keeps a current evening game notice subject to the dormant-room pause", async () => {
+    const prisma = createPrismaStub({ threadRouteContainerMemberId: "member-1" });
+    prisma.hostedLinqDailyState.findFirst.mockResolvedValue(null);
+    prisma.hostedMailboxItem.findFirst.mockResolvedValue(null);
+    mocks.getPrisma.mockReturnValue(prisma);
+    mocks.gameCurrentOverride = async () => true;
+    const eventId = "game-evening:member-1:2030-03-04";
+    mocks.readGameProposalDeliveryPlayers.mockResolvedValue({ memberIds: ["person-a", "person-b"], audience: undefined,
+      policy: { kind: "game_evening_check_in", eventId, roomId: "member-1", date: "2030-03-04",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(), conversationLaneSeq: "0",
+        batch: [{ gameId: "game", termsVersion: 1, memberIds: ["person-a"], dayIndex: 0 }] } });
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ authorityCheckOnly: false, idempotencyKey: eventId, target: "chat-authorized-group", targetKind: "thread" }),
+    }));
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ deliveryBlockCode: "automation_engagement_paused" });
+    expect(mocks.gameCurrentOverride).not.toBeNull();
     expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
   });
 
@@ -2674,6 +3099,64 @@ describe("hosted Linq egress authority", () => {
     expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
     expect(mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx)
       .not.toHaveBeenCalled();
+  });
+
+  describe("health win dispatch", () => {
+    const memberId = "member-1", day = "2032-05-08";
+    const { base } = healthWinTextKeys(memberId, day);
+    const at = new Date(`${day}T10:15:00Z`);
+    function prepare() {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(at);
+      vi.stubEnv("MURPH_GAME_ENABLED", "true");
+      const authority = vi.spyOn(winAuthority, "assertBrowserVaultMemberAuthority").mockResolvedValue(undefined);
+      onTestFinished(() => { vi.useRealTimers(); vi.unstubAllEnvs(); authority.mockRestore(); });
+      const prisma = createPrismaStub({ homeChatId: "chat-home" });
+      const startedAt = new Date(`${day}T10:02:00Z`);
+      prisma.hostedMailboxItem.findUnique.mockResolvedValue({ expiresAt: new Date(`${day}T13:30:00Z`), occurredAt: startedAt });
+      prisma.$queryRaw.mockResolvedValue([{ baselineAt: new Date("2032-05-06"), lastEvaluatedDay: day,
+        lastPresentedAt: new Date("2032-05-07"), seenVersion: readHealthWinIdentities(memberId, [], day)!.version }]);
+      mocks.getPrisma.mockReturnValue(prisma);
+      return { prisma, authority, startedAt };
+    }
+    const send = (key: string, authorityCheckOnly = false) => postHostedLinqEgressEngagement(routeAuthorityRequest({
+      authorityCheckOnly, target: "chat-home", idempotencyKey: key,
+    }));
+    it.each(["", ":link", ":fallback", ":link:fallback", ":bubble:0:link:fallback"])("admits a current provider request with suffix %s", async suffix => {
+      const { prisma } = prepare();
+      await setService(prisma, "iMessage");
+      const response = await send(base + suffix);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, providerDispatchClaimed: true });
+    });
+    async function setService(prisma: ReturnType<typeof createPrismaStub>, service: string | null, isGroup = false) {
+      const health = await prisma.hostedLinqChatHealth.findFirst();
+      prisma.hostedLinqChatHealth.findFirst.mockResolvedValue({ ...health, service, isGroup });
+    }
+    it.each(["group thread", "flag removed", "consent withdrawn", "dormant", "window ended", "next day", "new time zone", "post", "presentation", "SMS", "RCS", "unknown service"])("rejects queued text and link fallback after %s", async change => {
+      const { prisma, authority, startedAt } = prepare();
+      let service: string | null = "iMessage";
+      switch (change) {
+        case "flag removed": vi.stubEnv("MURPH_GAME_ENABLED", "false"); break;
+        case "consent withdrawn": authority.mockRejectedValue(hostedOnboardingError({ code: "CONSENT_REQUIRED", message: "Consent required.", httpStatus: 403 })); break;
+        case "dormant": prisma.hostedMember.findUnique.mockResolvedValue({ runtimeDormantAt: at }); break;
+        case "window ended": vi.setSystemTime(new Date(`${day}T13:30:00Z`)); break;
+        case "next day": vi.setSystemTime(new Date("2032-05-09T10:15:00Z")); break;
+        case "new time zone": prisma.gameProfile.findUnique.mockResolvedValue({ timeZone: "America/Los_Angeles" }); break;
+        case "post": prisma.healthPost.findFirst.mockResolvedValue({ id: "synthetic-post" }); break;
+        case "presentation": prisma.$queryRaw.mockResolvedValue([{ baselineAt: at, lastEvaluatedDay: day,
+          lastPresentedAt: startedAt, seenVersion: readHealthWinIdentities(memberId, [], day)!.version }]); break;
+        case "SMS": case "RCS": service = change; break;
+        case "unknown service": service = null; break;
+      }
+      await setService(prisma, service, change === "group thread");
+      for (const key of [base, `${base}:link`, `${base}:link:fallback`]) {
+        const response = await send(key);
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ error: { code: "HEALTH_WIN_TEXT_SUPERSEDED", retryable: false } });
+      }
+      expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
@@ -2973,6 +3456,12 @@ async function expectRouteAuthorityMismatchResponse(
   expect(prisma.$executeRaw).not.toHaveBeenCalled();
 }
 
+function stubTypingCoverageEnv(flag: "on" | "off"): void {
+  vi.stubEnv("HOSTED_LINQ_ACK_REACTIONS", flag);
+  vi.stubEnv("HOSTED_LINQ_ACK_REACTION_OPENAI_API_KEY", "test-key");
+  delete (globalThis as { __murphHostedOnboardingEnv?: unknown }).__murphHostedOnboardingEnv;
+}
+
 function captureRouteAuthorityLogs(): void {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -2984,6 +3473,10 @@ function routeAuthorityRequest(body: Record<string, unknown>): Request {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ authorityCheckOnly: false, idempotencyKey: "assistant-outbox:route-authority", targetKind: "thread", ...body }),
   });
+}
+
+function gameNoticeAudience(memberIds: string[]): import("@/src/lib/game/chat-membership").GameChatAudience {
+  return { memberIds, contacts: [], resolvedContacts: [], keys: { candidates: [], current: null }, threadId: "chat-authorized-group" };
 }
 
 function createPrismaStub(input: {
@@ -3030,9 +3523,12 @@ function createPrismaStub(input: {
     $executeRaw: vi.fn().mockResolvedValue(1),
     $queryRaw: vi.fn().mockResolvedValue([]),
     game: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]), findUnique: vi.fn().mockResolvedValue(null) },
+    gameProfile: { findUnique: vi.fn().mockResolvedValue({ timeZone: "UTC" }) },
+    healthPost: { findFirst: vi.fn().mockResolvedValue(null) },
     gameEntry: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
     gameEvent: { findUnique: vi.fn().mockResolvedValue(null) },
     gameReport: { findMany: vi.fn().mockResolvedValue([]) },
+    gameBlock: { findFirst: vi.fn().mockResolvedValue(null) },
     deviceConnectionSource: {
       findUnique: vi.fn().mockResolvedValue(null),
     },
@@ -3043,11 +3539,13 @@ function createPrismaStub(input: {
       findFirst: vi.fn().mockResolvedValue({ memberId: "member-1" }),
     },
     hostedMember: {
+      findFirst: vi.fn().mockResolvedValue(null),
       findUnique: vi.fn().mockResolvedValue(input.activeMemberAccess === false
         ? null
         : {
             accountGroupMemberships: [],
             billingStatus: "active",
+            runtimeDormantAt: null,
             suspendedAt: null,
             threadContainer: null,
           }),
@@ -3088,12 +3586,15 @@ function createPrismaStub(input: {
       }),
     },
     hostedMailboxItem: {
+      findUnique: vi.fn().mockResolvedValue(null),
       findFirst: vi.fn().mockResolvedValue(null),
       findMany: vi.fn().mockResolvedValue([]),
     },
     hostedMailboxPayload: {
       findMany: vi.fn().mockResolvedValue([]),
     },
+    hostedLinqGroupLineMove: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
+    hostedThreadContainer: { findUnique: vi.fn().mockResolvedValue(null) },
     hostedThreadRoute: {
       findMany: vi.fn().mockResolvedValue(input.threadRouteContainerMemberId
         ? [buildHostedLinqRouteRow(
@@ -3107,6 +3608,7 @@ function createPrismaStub(input: {
         linqChatLookupKey: "chat-default",
         phoneNumberLookupKey: defaultLineLookupKey,
         providerObservedAt: new Date("2026-07-29T16:00:00.000Z"),
+        service: null as string | null,
         providerStatus: "HEALTHY",
         providerUpdatedAt: new Date("2026-07-29T15:59:00.000Z"),
       }),

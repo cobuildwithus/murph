@@ -25,6 +25,7 @@ const PROVIDER_PREFIXES = [
 
 export const BROWSER_CALLBACK_ROUTES = [
   "/api/clinical-records/oauth/callback",
+  "/api/settings/custom-connections/callback/[connectionId]",
   "/api/device-sync/connect/[provider]/callback",
   "/api/device-sync/oauth/[provider]/callback",
 ];
@@ -78,6 +79,7 @@ export async function readProtectedMachineRoutes(webRoot = WEB_ROOT): Promise<Pr
   const protectedRoutes = routes.filter((route) => route.path.startsWith(HOSTED_MACHINE_ROUTE_PREFIX)
     // Apple's CDN fetches this association without a browser session.
     || route.path === "/.well-known/apple-app-site-association"
+    || route.path.startsWith("/.well-known/workflow/")
     || cronPaths.has(route.path)
     || HOSTED_RUNTIME_DATA_API_PATHS.includes(route.path)
     || PROVIDER_PREFIXES.some((prefix) => route.path === prefix || route.path.startsWith(`${prefix}/`)));

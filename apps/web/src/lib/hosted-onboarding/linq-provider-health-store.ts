@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { Prisma, type PrismaClient } from "@prisma/client";
 
 import {
@@ -22,10 +23,11 @@ import { normalizeNullableString } from "./shared";
 
 type HostedLinqProviderHealthClient = PrismaClient | Prisma.TransactionClient;
 
-export const HOSTED_LINQ_CHAT_HEALTH_PROJECTION_CHUNK_SIZE = 250;
+export const HOSTED_LINQ_CHAT_HEALTH_PROJECTION_CHUNK_SIZE = 50;
 const HOSTED_LINQ_CHAT_HEALTH_CHUNK_LOCK_TIMEOUT_MS = 2_000;
 
 export type HostedLinqChatHealthSnapshot = {
+  isGroup?: boolean;
   service?: string;
   linqChatLookupKey: string;
   phoneNumberLookupKey: string | null;
@@ -259,7 +261,7 @@ export function prepareHostedLinqChatHealthInventoryProjection(
       || !providerStatus
       || Number.isNaN(chat.providerUpdatedAt.getTime())
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted Linq chat-health inventory requires valid parsed chat records.",
       );
     }
@@ -649,6 +651,7 @@ export async function readHostedLinqChatHealth(input: {
     return null;
   }
   return {
+    ...(typeof state.isGroup === "boolean" ? { isGroup: state.isGroup } : {}),
     ...(typeof state.service === "string" ? { service: state.service } : {}),
     linqChatLookupKey: state.linqChatLookupKey,
     phoneNumberLookupKey: state.phoneNumberLookupKey,

@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { performance } from "node:perf_hooks";
 
 import { isStrictIsoDate, isWritableIsoDateTime } from "@murphai/contracts";
@@ -36,6 +37,8 @@ export interface DeviceProviderSnapshotImportTiming {
   canonicalWriteElapsedMs: number;
   eventIdentityIndexCacheHit: boolean;
   eventIdentityIndexElapsedMs: number;
+  ingestInspectionElapsedMs: number;
+  ingestInventoryCacheHit: boolean;
   normalizationElapsedMs: number;
 }
 
@@ -140,13 +143,14 @@ export async function prepareDeviceProviderSnapshotImport(
   }
 
   if (!adapter) {
-    throw new TypeError(`device provider "${request.provider}" is not registered`);
+    throw new ContractValidationError(`device provider "${request.provider}" is not registered`);
   }
 
   const snapshot = adapter.parseSnapshot
     ? adapter.parseSnapshot(request.snapshot)
     : request.snapshot;
   const normalized = await adapter.normalizeSnapshot(snapshot, {
+    connectionId: request.connectionId,
     completeSourceDay: request.completeSourceDay,
     defaultTimeZone,
   });
@@ -391,9 +395,6 @@ export async function importDeviceProviderSnapshot<TResult = unknown>(
         ...resultRecord,
         junctionCanonicalCoverage: deriveJunctionCanonicalCoverageEvidence(
           resultRecord.events.filter(isEventRecord),
-          {
-            providerPulledAt: resolveJunctionCoverageProviderPulledAt(input),
-          },
         ),
       }
     : resultRecord;
@@ -406,22 +407,14 @@ export async function importDeviceProviderSnapshot<TResult = unknown>(
     canonicalWriteElapsedMs: coreTiming.canonicalWriteElapsedMs,
     eventIdentityIndexCacheHit: coreTiming.eventIdentityIndexCacheHit,
     eventIdentityIndexElapsedMs: coreTiming.eventIdentityIndexElapsedMs,
+    ingestInspectionElapsedMs: coreTiming.ingestInspectionElapsedMs,
+    ingestInventoryCacheHit: coreTiming.ingestInventoryCacheHit,
     normalizationElapsedMs,
   };
   return {
     ...resultWithCoverage,
     deviceProviderSnapshotImportTiming: timing,
   } as TResult;
-}
-
-function resolveJunctionCoverageProviderPulledAt(input: unknown): string | undefined {
-  const request = deviceProviderSnapshotImportSchema.safeParse(input);
-  if (!request.success || request.data.provider !== "junction") {
-    return undefined;
-  }
-  const providerPulledAt = readPlainObject(request.data.snapshot)
-    ?.canonicalCoverageProviderPulledAt;
-  return typeof providerPulledAt === "string" ? providerPulledAt : undefined;
 }
 
 function readPlainObject(value: unknown): Record<string, unknown> | null {

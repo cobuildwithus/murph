@@ -29,6 +29,9 @@ import {
   hostedOnboardingError,
 } from "../hosted-onboarding/errors";
 import {
+  readGameChatAllowanceBorrowers,
+} from "../hosted-onboarding/member-access";
+import {
   ensureHostedWorkspace,
   type HostedWorkspaceRecord,
 } from "../hosted-workspace/store";
@@ -71,11 +74,11 @@ export interface SignalHostedMailboxAppendInput {
   environment?: NodeJS.ProcessEnv;
   expectedUserId?: string | null;
   // Lane facts from the caller's own append row in the current request.
-  // Presence means the appending transaction already proved the mailbox row
-  // and the workspace row, so signaling needs no database rediscovery.
+  // Producers that proved only the mailbox row still require active workspace admission.
   // This pointer is a wake hint, not execution authority: mailbox fetch and
   // runtime admission retain their current access checks.
   knownCheckpoint?: {
+    ensureWorkspace?: true;
     lane: HostedMailboxLane;
     laneSeq: string;
     userId: string;
@@ -156,7 +159,7 @@ export async function signalHostedMailboxAppendRuntime(
     abortSignal: input.abortSignal,
     client: input.client,
     environment: input.environment,
-    ensureWorkspace: input.knownCheckpoint === undefined,
+    ensureWorkspace: !input.knownCheckpoint || input.knownCheckpoint.ensureWorkspace === true,
     onSignalStarted: input.onSignalStarted,
     prisma: input.prisma,
     signal: parseHostedRuntimeSignal({
@@ -252,6 +255,29 @@ export async function signalHostedRuntimeRecheckRuntime(
     }),
     userId: input.userId,
   });
+}
+
+/** A committed billing or allowance change for this member. Game rooms that
+ * borrow its balance hold work on it too, so each is rechecked alongside it,
+ * once. The funding read already admitted them, so their access is not read
+ * again. Every signal runs even when another fails. A borrower failure wins
+ * over the member's own outcome: callers retry on it, while some treat the
+ * member's inactive error as done. */
+export async function signalHostedAllowanceRuntimeRecheck(
+  input: SignalHostedRuntimeControlInput,
+): Promise<HostedRuntimeSignalResult> {
+  const prisma = input.prisma ?? getPrisma();
+  const [borrowers, member] = await Promise.allSettled([
+    readGameChatAllowanceBorrowers({ beneficiaryMemberId: input.userId, prisma }).then((userIds) =>
+      Promise.allSettled(userIds.map((userId) => signalHostedRetentionRuntimeRecheck({ ...input, prisma, userId })))),
+    signalHostedRuntimeRecheckRuntime({ ...input, prisma }),
+  ]);
+  const borrowerFailure = borrowers.status === "rejected"
+    ? borrowers
+    : borrowers.value.find((signal): signal is PromiseRejectedResult => signal.status === "rejected");
+  if (borrowerFailure) throw borrowerFailure.reason;
+  if (member.status === "rejected") throw member.reason;
+  return member.value;
 }
 
 export async function signalHostedRuntimeOwnerReleasedRuntime(

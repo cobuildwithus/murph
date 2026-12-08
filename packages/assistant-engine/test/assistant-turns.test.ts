@@ -54,7 +54,7 @@ describe('assistant turns', () => {
       turnId: 'turn-private-path',
       vault: vaultRoot,
     })
-    expect((await readdir(paths.assistantStateRoot)).sort()).toEqual(['journals', 'receipts'])
+    expect((await readdir(paths.assistantStateRoot)).sort()).toEqual(['receipts'])
     expect((await stat(resolveAssistantTurnReceiptPath(paths, receipt.turnId))).mode & 0o777).toBe(0o600)
     await chmod(paths.turnsDirectory, 0o755)
     await expect(readAssistantTurnReceipt(vaultRoot, receipt.turnId)).resolves.toEqual(receipt)

@@ -28,6 +28,7 @@ import {
   buildHostedUsageCreditInvariantError,
   decryptHostedUsageCreditPurchaseStripeField,
   HOSTED_USAGE_CREDIT_PURCHASE_STRIPE_PRIVATE_FIELDS,
+  isHostedUsageCreditCheckoutFinalNoPayment,
   projectHostedUsageCreditStripeSessionState,
   requireHostedUsageCreditPurchasePayerMemberId,
   retrieveAndExpireHostedUsageCreditStripeSession,
@@ -443,9 +444,9 @@ export async function expireHostedUsageCreditCheckout(input: {
     if (providerState === "expired") {
       await lockHostedUsageCreditPurchaseReservationOwnersTx({
         beneficiaryMemberId: purchase.beneficiaryMemberId,
-        memberLockOrder: readHostedUsageCreditPurchaseMemberLockOrder({
+        memberLockOrder: await readHostedUsageCreditPurchaseMemberLockOrder({
           beneficiaryMemberId: purchase.beneficiaryMemberId,
-          checkoutSuccessUrl: purchase.checkoutSuccessUrl,
+          prisma: tx,
           payerMemberId: input.payerMemberId,
         }),
         payerMemberId: input.payerMemberId,
@@ -469,9 +470,11 @@ export async function expireHostedUsageCreditCheckout(input: {
     }
     if (current.grantSlotReleasedAt !== null) {
       if (
-        current.status !== HostedUsageCreditPurchaseStatus.expired ||
         current.paidAt !== null ||
-        providerState !== "expired"
+        !isHostedUsageCreditCheckoutFinalNoPayment({
+          session,
+          status: current.status,
+        })
       ) {
         throw buildHostedUsageCreditInvariantError(
           "checkout_release_state_invalid",

@@ -33,8 +33,10 @@ private versions. Public Murph contains no worker implementation, private
 reader policy, or second production deployment path.
 
 The compatibility controller persists no private SHA/tag pointer and imports no
-private code. After same-repository human and exact-public-head admission, it
-uses its repository-scoped GitHub App token to resolve private `main`, validates
+private code. App JWTs are signed through GitHub OIDC and Google KMS;
+[GitHub App signing](../operations/github-app-kms.md) owns IAM prerequisites,
+scoped token issuance and post-job revocation. After same-repository human and
+exact-public-head admission, it uses its repository-scoped GitHub App token to resolve private `main`, validates
 the fixed `public-murph-integration.yml` workflow identity, and dispatches that
 workflow at `main` with returned run details. It accepts only the returned first
 attempt whose workflow identity and `head_sha` match the pre-resolved private
@@ -87,11 +89,6 @@ never belong in Temporal history.
 This ADR is the target architecture for the hard cut. Existing Vercel Workflow
 nudge paths and Cloudflare semantic scheduling paths are deletion targets, not
 fallbacks, compatibility modes, or coexisting long-term surfaces.
-
-The completed implementation plan for this migration is
-`agent-docs/exec-plans/completed/TEMPORAL.md`. Use that snapshot for batch
-sequencing and subagent execution details; use this ADR for durable architecture
-ownership, state, and deletion guardrails.
 
 ## Final Architecture
 
@@ -991,7 +988,10 @@ The hard-cut architecture is accepted when:
   pull requests targeting the default branch may publish that SHA-global
   status, so stacked non-default-branch pull requests cannot overwrite it. The
   candidate producer runs only in unprivileged Repo Hygiene and hands the
-  trusted controller a run/head-bound bounded JSON artifact. The controller
+  trusted controller a run/head-bound bounded JSON artifact. When that
+  artifact equals the fixtures trusted `main` builds, the controller reports
+  success without dispatching private work, since release admission already
+  sends those bytes to the readers on every `main` commit. The controller
   never owns worker code or reader policy: private Murph Cloud receives only
   serialized fixture data, derives the live Current and traffic-bearing Ramping
   readers, automatically includes the exact dispatched private candidate and,
@@ -1081,7 +1081,6 @@ admission; a bootstrap merge is not production authorization.
 
 - `agent-docs/references/hosted-runtime-protocol.md` describes the current
   hosted mailbox/runtime protocol that the migration cuts over from.
-- `agent-docs/exec-plans/completed/TEMPORAL.md` is the completed migration
-  plan and execution snapshot for batch order and subagent prompts.
+- The [archived implementation plan](https://github.com/cobuildwithus/murph/blob/43ec85db6452b2ff46cc0f6c3815d577537341fd/agent-docs/exec-plans/completed/TEMPORAL.md) records the migration batch order and subagent prompts.
 - `ARCHITECTURE.md` remains the top-level module map and points here for the
   Temporal hard-cut target.

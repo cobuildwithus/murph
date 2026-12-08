@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
 import { normalizeIanaTimeZone } from "@murphai/contracts";
@@ -8,8 +9,10 @@ import {
   filterHostedVaultShareHistoryRecords,
   isHostedVaultShareRecentDateProjectionKind,
   parseHostedVaultShareDeliveryRecord,
+  parseHostedVaultShareAgeGroup,
   parseHostedVaultShareProjectionScope,
   type HostedVaultShareDeliveryRecord,
+  type HostedVaultShareAgeGroup,
   type HostedVaultShareHistoryDays,
   type HostedVaultShareProjectionScope,
 } from "@murphai/hosted-execution/vault-share";
@@ -46,6 +49,7 @@ export interface HostedVaultShareProjectionSnapshotEntry
 
 export function serializeHostedVaultShareProjectionSnapshot(input: {
   memberTimeZone?: string;
+  memberAgeGroup?: HostedVaultShareAgeGroup;
   records: readonly HostedVaultShareDeliveryRecord[];
   share: HostedVaultShareProjectionSnapshotAuthority;
 }): string {
@@ -55,6 +59,7 @@ export function serializeHostedVaultShareProjectionSnapshot(input: {
   );
   const serialized = JSON.stringify({
     ...(input.memberTimeZone ? { memberTimeZone: requireMemberTimeZone(input.memberTimeZone) } : {}),
+    ...(input.memberAgeGroup ? { memberAgeGroup: parseHostedVaultShareAgeGroup(input.memberAgeGroup, input.share.projectionScope.projectionKind) } : {}),
     records,
     schema: HOSTED_VAULT_SHARE_PROJECTION_SNAPSHOT_SCHEMA,
   });
@@ -72,14 +77,14 @@ export function parseHostedVaultShareProjectionSnapshot(input: {
 function parseSnapshotEnvelope(input: {
   plaintext: string;
   share: HostedVaultShareProjectionSnapshotAuthority;
-}): { memberTimeZone?: string; records: HostedVaultShareDeliveryRecord[] } {
+}): { memberTimeZone?: string; memberAgeGroup?: HostedVaultShareAgeGroup; records: HostedVaultShareDeliveryRecord[] } {
   assertHostedVaultShareProjectionSnapshotSize(input.plaintext);
 
   let value: unknown;
   try {
     value = JSON.parse(input.plaintext);
   } catch {
-    throw new TypeError("Hosted vault-share projection snapshot must be valid JSON.");
+    throw new ContractValidationError("Hosted vault-share projection snapshot must be valid JSON.");
   }
   const snapshot = requirePlainObject(
     value,
@@ -87,23 +92,28 @@ function parseSnapshotEnvelope(input: {
   );
   assertExactKeys(
     snapshot,
-    snapshot.memberTimeZone === undefined ? ["records", "schema"] : ["memberTimeZone", "records", "schema"],
+    ["records", "schema", ...(snapshot.memberTimeZone === undefined ? [] : ["memberTimeZone"]),
+      ...(snapshot.memberAgeGroup === undefined ? [] : ["memberAgeGroup"])],
     "Hosted vault-share projection snapshot",
   );
   if (snapshot.schema !== HOSTED_VAULT_SHARE_PROJECTION_SNAPSHOT_SCHEMA) {
-    throw new TypeError("Hosted vault-share projection snapshot schema is invalid.");
+    throw new ContractValidationError("Hosted vault-share projection snapshot schema is invalid.");
   }
   if (!Array.isArray(snapshot.records)) {
-    throw new TypeError("Hosted vault-share projection snapshot records must be an array.");
+    throw new ContractValidationError("Hosted vault-share projection snapshot records must be an array.");
   }
   return {
     ...(snapshot.memberTimeZone === undefined ? {} : { memberTimeZone: requireMemberTimeZone(snapshot.memberTimeZone) }),
+    ...(snapshot.memberAgeGroup === undefined ? {} : {
+      memberAgeGroup: parseHostedVaultShareAgeGroup(snapshot.memberAgeGroup, input.share.projectionScope.projectionKind),
+    }),
     records: parseHostedVaultShareProjectionSnapshotRecords(snapshot.records, input.share),
   };
 }
 
 export async function encryptHostedVaultShareProjectionSnapshot(input: {
   memberTimeZone?: string;
+  memberAgeGroup?: HostedVaultShareAgeGroup;
   prisma?: HostedSecureBoxPrismaClient;
   records: readonly HostedVaultShareDeliveryRecord[];
   share: HostedVaultShareProjectionSnapshotAuthority;
@@ -131,12 +141,22 @@ export async function decryptHostedVaultShareProjectionSnapshots(input: {
   entries: readonly HostedVaultShareProjectionSnapshotEntry[];
   prisma?: HostedSecureBoxPrismaClient;
 }): Promise<Array<HostedVaultShareDeliveryRecord[] | null>> {
+  const snapshots = await decryptHostedVaultShareProjectionSnapshotsWithAgeGroups(input);
+  return snapshots.map(snapshot => snapshot?.records ?? null);
+}
+
+export async function decryptHostedVaultShareProjectionSnapshotsWithAgeGroups(input: {
+  nowMs?: number;
+  requestedHistoryDays?: HostedVaultShareHistoryDays;
+  entries: readonly HostedVaultShareProjectionSnapshotEntry[];
+  prisma?: HostedSecureBoxPrismaClient;
+}): Promise<Array<{ records: HostedVaultShareDeliveryRecord[]; memberAgeGroup?: HostedVaultShareAgeGroup } | null>> {
   if (input.entries.some((entry) =>
     entry.ciphertext !== null
     && entry.ciphertext !== undefined
     && entry.ciphertext.trim().length === 0
   )) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted vault-share projection snapshot ciphertext must not be blank.",
     );
   }
@@ -161,20 +181,21 @@ export async function decryptHostedVaultShareProjectionSnapshots(input: {
     }
     const snapshot = parseSnapshotEnvelope({ plaintext, share: entry });
     if (!isHostedVaultShareRecentDateProjectionKind(entry.projectionScope.projectionKind)) {
-      return snapshot.records;
+      return { records: snapshot.records, ...(snapshot.memberAgeGroup ? { memberAgeGroup: snapshot.memberAgeGroup } : {}) };
     }
     // Old snapshots remain usable for ordinary reads. Never infer a timezone
     // or promise longer history until a compatible publisher replaces them.
     if (!snapshot.memberTimeZone) {
-      return (input.requestedHistoryDays ?? 7) > 7 ? null : snapshot.records;
+      return (input.requestedHistoryDays ?? 7) > 7 ? null : { records: snapshot.records,
+        ...(snapshot.memberAgeGroup ? { memberAgeGroup: snapshot.memberAgeGroup } : {}) };
     }
-    return filterHostedVaultShareHistoryRecords({
+    return { records: filterHostedVaultShareHistoryRecords({
       nowMs: input.nowMs,
       records: snapshot.records,
       requestedHistoryDays: input.requestedHistoryDays,
       scope: entry.projectionScope,
       timeZone: snapshot.memberTimeZone,
-    });
+    }), ...(snapshot.memberAgeGroup ? { memberAgeGroup: snapshot.memberAgeGroup } : {}) };
   });
 }
 
@@ -210,7 +231,7 @@ function parseHostedVaultShareProjectionSnapshotRecords(
     share.projectionScope,
   );
   if (value.length > maxRecords) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted vault-share projection snapshot records must contain at most ${maxRecords} entries.`,
     );
   }
@@ -222,7 +243,7 @@ function parseHostedVaultShareProjectionSnapshotRecords(
       share.projectionScope,
     );
     if (seenRecordKeys.has(parsed.recordKey)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted vault-share projection snapshot record keys must be unique.",
       );
     }
@@ -243,7 +264,7 @@ function assertHostedVaultShareProjectionSnapshotAuthority(
     || buildHostedVaultShareProjectionScopeKey(projectionScope)
       !== share.projectionScopeKey
   ) {
-    throw new TypeError("Hosted vault-share projection snapshot authority is invalid.");
+    throw new ContractValidationError("Hosted vault-share projection snapshot authority is invalid.");
   }
   for (const [label, value] of [
     ["id", share.id],
@@ -251,20 +272,20 @@ function assertHostedVaultShareProjectionSnapshotAuthority(
     ["destinationMemberId", share.destinationMemberId],
   ] as const) {
     if (!value.trim()) {
-      throw new TypeError(`Hosted vault-share projection snapshot ${label} is required.`);
+      throw new ContractValidationError(`Hosted vault-share projection snapshot ${label} is required.`);
     }
   }
 }
 
 function assertHostedVaultShareProjectionSnapshotSize(value: string): void {
   if (new TextEncoder().encode(value).byteLength > HOSTED_VAULT_SHARE_PROJECTION_SNAPSHOT_MAX_BYTES) {
-    throw new TypeError("Hosted vault-share projection snapshot is too large.");
+    throw new ContractValidationError("Hosted vault-share projection snapshot is too large.");
   }
 }
 
 function requirePlainObject(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object.`);
+    throw new ContractValidationError(`${label} must be an object.`);
   }
   return value as Record<string, unknown>;
 }
@@ -280,12 +301,12 @@ function assertExactKeys(
     actualKeys.length !== expectedKeys.length
     || actualKeys.some((key, index) => key !== expectedKeys[index])
   ) {
-    throw new TypeError(`${label} has unexpected fields.`);
+    throw new ContractValidationError(`${label} has unexpected fields.`);
   }
 }
 
 function requireMemberTimeZone(value: unknown): string {
   const timeZone = typeof value === "string" ? normalizeIanaTimeZone(value) : null;
-  if (!timeZone) throw new TypeError("Hosted vault-share snapshot member timezone is invalid.");
+  if (!timeZone) throw new ContractValidationError("Hosted vault-share snapshot member timezone is invalid.");
   return timeZone;
 }

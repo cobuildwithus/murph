@@ -1,3 +1,5 @@
+import { parseJunctionDiagnosticRequestedTimestamp } from "./junction-config.ts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHmac, createHash, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
@@ -27,6 +29,7 @@ import {
   buildJunctionDailyTimeseriesAggregateResourceId,
   canNormalizeJunctionSleepCycleRecordToCompactStages,
   classifyJunctionSummaryNormalizationEvidence,
+  junctionWorkoutEvidence, junctionWorkoutId,
   countAcceptedJunctionDailyTimeseriesProviderRecords,
   identifyJunctionBloodPressureProviderRecords,
   normalizeJunctionCanonicalBodyTimestamp,
@@ -37,6 +40,7 @@ import {
   resolveJunctionBoundedFeatureRecords,
   resolveJunctionWeightProviderRecordIdentity,
   selectJunctionWorkoutStreamCandidates,
+  selectJunctionSparseCalendarDayRecords,
   type JunctionSnapshotInput,
   type JunctionSummaryNormalizationEvidence,
 } from "@murphai/importers/device-providers/junction";
@@ -48,8 +52,6 @@ import {
 import {
   isJunctionRawDirectIdentityContainerKey,
   isJunctionRawDirectIdentityKey,
-  maxJunctionCanonicalCoverageBoundary,
-  normalizeJunctionCanonicalCoverageBoundary,
 } from "@murphai/importers/device-providers/junction-resources";
 import { JUNCTION_DEVICE_PROVIDER_DESCRIPTOR } from "@murphai/importers/device-providers/provider-descriptors";
 
@@ -59,6 +61,7 @@ import {
   type JunctionReconcileProof,
 } from "../junction-reconcile-proof.ts";
 import { deviceSyncError, isDeviceSyncError, type DeviceSyncError } from "../errors.ts";
+import { fitsPreparedDeviceSyncWebhookInlineString } from "../prepared-webhook.ts";
 import type { JunctionDeviceSyncJobPayloads } from "../config/provider-manifests.ts";
 import { JunctionTimeseriesProgressError } from "../junction-timeseries-progress.ts";
 import {
@@ -97,17 +100,7 @@ import {
   JUNCTION_RECONCILE_PROOF_METADATA_KEY,
   JUNCTION_TEMPORAL_SWEEP_METADATA_KEY,
 } from "../metadata.ts";
-import {
-  buildDeviceSyncSourceCanonicalCoverageBoundaryKey,
-  buildDeviceSyncSourceCanonicalCoverageFinalizedAtKey,
-  DEVICE_SYNC_SOURCE_HISTORICAL_BACKFILL_COMPLETED_AT_KEY,
-  DEVICE_SYNC_SOURCE_PROVIDER_DISCONNECTED_ERROR_CODE,
-  isGoogleHealthFitbitMigrationLegacyTerminal,
-  isGoogleHealthFitbitMigrationLegacyCoverageReady,
-  isDeviceSyncSourceResourceAvailabilityMetadataKey,
-  readDeviceSyncSourceCanonicalCoverageBoundary,
-  readDeviceSyncSourceCanonicalCoverageFinalizedAt,
-} from "../fitbit-migration.ts";
+import { DEVICE_SYNC_SOURCE_PROVIDER_DISCONNECTED_ERROR_CODE } from "../fitbit-migration.ts";
 import {
   DEVICE_SYNC_HISTORICAL_DATA_RECONNECT_REQUIRED_ERROR_CODE,
   DEVICE_SYNC_SOURCE_USER_DISCONNECTED_ERROR_CODE,
@@ -123,7 +116,7 @@ import {
   buildJunctionDeviceSyncRuntimeDescriptor,
   normalizeJunctionClientUserIdNamespace,
   normalizeJunctionDeviceSyncRuntimeConfig,
-} from "../configured-provider-runtime-descriptors.ts";
+} from "../config/provider-manifests.ts";
 import {
   addMilliseconds,
   normalizeString,
@@ -152,13 +145,13 @@ import {
   type JunctionDateQueryFormat,
   type JunctionBulkTriggerHistoricalPullResult,
   type JunctionHistoricalPullSnapshot,
+  type JunctionHistoricalPullSource,
   type JunctionProviderConnection,
   type JunctionWindowInput,
 } from "./junction-client.ts";
 import {
   canonicalizeJunctionProviderSlug,
   JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG,
-  JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG,
   resolveJunctionDeviceConnectRouteByProviderSlug,
 } from "../config/connect-routes.ts";
 import {
@@ -175,7 +168,7 @@ import type {
   DeviceConnectionSourceResourceAvailabilitySummary,
   DeviceConnectionSourceStatus,
   DeviceSyncAccount,
-  DeviceSyncWebhookExternalAccountDiagnostic,
+  DeviceSyncWebhookExternalAccountCandidateDiagnostic,
   DeviceSyncBackfillDiagnosticContext,
   DeviceSyncBackfillDiagnosticResult,
   DeviceSyncJobInput,
@@ -343,7 +336,6 @@ interface JunctionHistoricalUnresolvedProviderRecords {
 }
 
 interface PreparedJunctionImportSnapshot {
-  canonicalCoverageFence?: JunctionSnapshotInput["canonicalCoverageFence"];
   connections: Array<Record<string, unknown>>;
   sourceProviders: readonly JunctionProviderConnection[];
   snapshots: Record<string, unknown[]>;
@@ -1232,20 +1224,6 @@ export function createJunctionDeviceSyncProvider(
     return current ? resolveCurrentSummaryWindow(now, reconcileDays) : window;
   }
 
-  function appendUnboundedReconcileSummaries(
-    proof: JunctionReconcileProof | null, summaryPhaseComplete: boolean,
-    summaries: Record<string, unknown[]>,
-  ): JunctionReconcileProof | null {
-    if (!proof || summaryPhaseComplete) return proof;
-    for (const unit of buildReconcileSummaryResourceUnits(summaryResources)) {
-      proof = appendReconcileSnapshots(proof, "summary", Object.fromEntries(
-        unit.filter((resource) => resource !== JUNCTION_PROFILE_SUMMARY_RESOURCE)
-          .map((resource) => [resource, summaries[resource] ?? []]),
-      ));
-    }
-    return proof;
-  }
-
   function buildReconcileProofMetadata(
     proof: JunctionReconcileProof | null, skipped: readonly JunctionSkippedOptionalResource[],
   ): Record<string, unknown> {
@@ -1526,7 +1504,10 @@ export function createJunctionDeviceSyncProvider(
     now: string,
   ): DeviceSyncJobInput[] {
     const metadata = account.metadata;
-    if (!canCurrentRuntimeMutateJunctionHistoricalBackfillProgress(metadata)) {
+    if (
+      !canCurrentRuntimeMutateJunctionHistoricalBackfillProgress(metadata)
+      || !hasLinkedJunctionSource(account)
+    ) {
       return [];
     }
 
@@ -1771,12 +1752,33 @@ export function createJunctionDeviceSyncProvider(
     };
   }
 
+  async function isLegacyFitbitJobAdmittedBeforeProviderFetch(
+    context: ProviderJobContext,
+    job: DeviceSyncJobRecord,
+  ): Promise<boolean> {
+    const sourceProviderSlug = canonicalizeJunctionProviderSlug(job.payload.sourceProviderSlug);
+    if (sourceProviderSlug !== JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG || (job.kind === "resource"
+      && (job.payload.resource === COMPANION_HRV_RMSSD_RESOURCE
+        || job.payload.resource === JUNCTION_COMPANION_HEALTH_METADATA_RESOURCE
+        || readJunctionSparseCalendarRefreshDay(job)))) {
+      return true;
+    }
+    return isJunctionSourceAdmittedForImport(
+      await readJunctionImportSources(context),
+      sourceProviderSlug,
+      context.connectionSourceAdmissionMode !== "listed_only",
+    );
+  }
+
   async function executeJob(
     context: ProviderJobContext,
     job: DeviceSyncJobRecord,
     passInventories?: Map<string, readonly JunctionProviderConnection[]>,
   ): Promise<ProviderJobResult> {
     const skippedOptionalResources: JunctionSkippedOptionalResource[] = [];
+    if (!await isLegacyFitbitJobAdmittedBeforeProviderFetch(context, job)) {
+      return {};
+    }
 
     if (job.kind === JUNCTION_PUSH_SOURCE_RECOVERY_JOB_KIND) {
       return executePushSourceRecoveryJob(context, job);
@@ -1840,9 +1842,10 @@ export function createJunctionDeviceSyncProvider(
       job.kind === "reconcile" && !isCurrentSummaryReconcile && isFullUtcDayWindow(summaryWindow)
         ? "date"
         : "datetime";
+    let summaryPhaseComplete = job.kind === "reconcile" && job.payload.summaryPhaseComplete === true;
+    let boundedProfileMetadataPatch: Record<string, unknown> = {};
     if (
       job.kind === "reconcile"
-      && context.shouldYield
       && job.payload.summaryPhaseComplete !== true
     ) {
       const boundedSummaryResult = await executeBoundedSummaryReconcile({
@@ -1855,12 +1858,11 @@ export function createJunctionDeviceSyncProvider(
         summaryWindow,
         window,
       });
-      if (boundedSummaryResult) {
-        return boundedSummaryResult;
-      }
+      if (boundedSummaryResult.continuation) return boundedSummaryResult.continuation;
+      summaryPhaseComplete = true;
+      boundedProfileMetadataPatch = boundedSummaryResult.profileMetadataPatch;
+      reconcileProof = boundedSummaryResult.reconcileProof;
     }
-    const summaryPhaseComplete =
-      job.kind === "reconcile" && job.payload.summaryPhaseComplete === true;
     const summaryFetchResult: JunctionFetchedSummarySnapshots = summaryPhaseComplete
       ? { providerRecordsSeen: false, snapshots: {} }
       : await fetchSummarySnapshots(
@@ -1882,7 +1884,7 @@ export function createJunctionDeviceSyncProvider(
       : await fetchProfileSummaryOnce(context, skippedOptionalResources);
     const profileMetadataPatch = profileSummaryResult.checked
       ? buildJunctionProfileSummaryCheckedMetadataPatch(context)
-      : {};
+      : boundedProfileMetadataPatch;
     const summaries = profileSummaryResult.records.length > 0
       ? { ...historicalSummaries, [JUNCTION_PROFILE_SUMMARY_RESOURCE]: profileSummaryResult.records }
       : historicalSummaries;
@@ -1914,7 +1916,7 @@ export function createJunctionDeviceSyncProvider(
             summaries,
             sourceProviders,
             currentSummarySources,
-            {},
+            { workoutConnectionId: context.account.externalAccountId },
             { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
           );
     const importConnections = preparedSummaryImport.connections;
@@ -1953,7 +1955,13 @@ export function createJunctionDeviceSyncProvider(
         context.now,
       );
     }
-    reconcileProof = appendUnboundedReconcileSummaries(reconcileProof, summaryPhaseComplete, summaries);
+    const settledReread = await rereadSettledConnectBackfill(
+      context,
+      job,
+      window,
+      sourceProviders,
+      skippedOptionalResources,
+    );
     const historicalProviderRecordsSeen = sourceProviderSlug !== null
       && (
         job.payload.historicalProviderRecordsSeen === true
@@ -2036,6 +2044,7 @@ export function createJunctionDeviceSyncProvider(
       ? isConnectHistoricalBackfill
         ? buildHistoricalBackfillFollowUp({
             coverageComplete: historicalSummaryCoverage.complete,
+            settledReread,
             terminalFailure:
               historicalSummaryCoverage.pendingProviderSlugs.length > 0
               && historicalSummaryCoverage.pendingProviderSlugs.every((providerSlug) =>
@@ -2115,11 +2124,7 @@ export function createJunctionDeviceSyncProvider(
         );
       }
     }
-    const temporalResources = context.vaultTimeZone
-      ? timeseriesResources.filter((resource) =>
-          JUNCTION_TEMPORAL_AUTHORITY_RESOURCES.has(resource)
-        )
-      : [];
+    const temporalResources = selectTemporalSweepResources(context, settledReread);
     const temporalRecoveryWindows = context.vaultTimeZone
       ? buildLatestAuthoritativeDailyWindows({
           horizonDays: temporalReconcileDays,
@@ -2175,10 +2180,11 @@ export function createJunctionDeviceSyncProvider(
     const shouldScheduleTimeseries = timeseriesResources.length > 0
       && (
         job.kind === "backfill"
-        || shouldImportClosedTimeseriesForReconcile(
-          context.account.lastSyncCompletedAt,
-          window.windowEnd,
-        )
+          ? settledReread === null
+          : shouldImportClosedTimeseriesForReconcile(
+              context.account.lastSyncCompletedAt,
+              window.windowEnd,
+            )
       );
     const historicalProofStillCurrent = !historicalProofAuthorization
       || await isJunctionHistoricalProofAuthorizationCurrent(
@@ -2226,20 +2232,6 @@ export function createJunctionDeviceSyncProvider(
         skippedOptionalResources,
       );
     }
-    if (
-      job.kind === "backfill"
-      && historicalProofStillCurrent
-      && !backfillFollowUp.scheduledJobs?.length
-    ) {
-      await completeSourceScopedHistoricalBackfill({
-        context,
-        historicalProviderRecordsSeen,
-        historicalRecordsSeen,
-        job,
-        sourceProviderSlug,
-        sourceProviders,
-      });
-    }
     return withJunctionSkippedResourceMetadata(
       context,
       withJunctionMetadataPatch(
@@ -2254,6 +2246,85 @@ export function createJunctionDeviceSyncProvider(
       ),
       skippedOptionalResources,
     );
+  }
+
+  /** A settled re-read queues no timeseries work, so it sweeps nothing. */
+  function selectTemporalSweepResources(
+    context: ProviderJobContext,
+    settledReread: JunctionSettledBackfillReread | null,
+  ): string[] {
+    return context.vaultTimeZone && settledReread === null
+      ? timeseriesResources.filter((resource) =>
+          JUNCTION_TEMPORAL_AUTHORITY_RESOURCES.has(resource)
+        )
+      : [];
+  }
+
+  /**
+   * A coverage generation bump re-queues a connect window that had already
+   * settled. That run re-reads summaries, the records such a bump repairs, and
+   * leaves the bounded timeseries window to the jobs its first run queued. A
+   * source added or reconnected after the connection date had its history
+   * fetched then, and a day no webhook delivered was only ever fetched, so
+   * the re-read continues past the connect window (which the caller has just
+   * imported) to the start of the reconcile window, in spans no longer than
+   * the backfill's own. Returns null for every other job.
+   */
+  async function rereadSettledConnectBackfill(
+    context: ProviderJobContext,
+    job: DeviceSyncJobRecord,
+    window: { windowEnd: string; windowStart: string },
+    sourceProviders: readonly JunctionProviderConnection[],
+    skippedOptionalResources: JunctionSkippedOptionalResource[],
+  ): Promise<JunctionSettledBackfillReread | null> {
+    const status = job.kind === "backfill"
+      && !normalizeProviderSlug(job.payload.sourceProviderSlug)
+      && isConnectHistoricalBackfillWindow(context.account, window)
+      ? readSettledPriorHistoricalBackfillStatus(context.account.metadata, window)
+      : null;
+    if (!status) {
+      return null;
+    }
+    const rereadEnd = resolveCurrentSummaryWindow(context.now, reconcileDays).windowStart;
+    let windowStart = window.windowEnd;
+    while (Date.parse(windowStart) < Date.parse(rereadEnd)) {
+      if (context.shouldYield?.() || context.signal?.aborted) {
+        return { finished: false, status };
+      }
+      const windowEnd = minIsoTimestamp(
+        addMilliseconds(windowStart, summaryBackfillDays * TIMESERIES_CHUNK_MS),
+        rereadEnd,
+      );
+      const { snapshots } = await fetchSummarySnapshots(
+        context,
+        windowStart,
+        windowEnd,
+        skippedOptionalResources,
+      );
+      if (hasJunctionSnapshotRecords(snapshots)) {
+        const preparedImport = prepareJunctionImportSnapshotForSources(
+          snapshots,
+          sourceProviders,
+          await readJunctionImportSources(context),
+          { workoutConnectionId: context.account.externalAccountId },
+          { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
+        );
+        await commitPreparedJunctionCanonicalImport(
+          context,
+          preparedImport,
+          {
+            importedAt: windowEnd,
+            windowStart,
+            windowEnd,
+            summaries: preparedImport.snapshots,
+            timeseries: {},
+          },
+          context.now,
+        );
+      }
+      windowStart = windowEnd;
+    }
+    return { finished: true, status };
   }
 
   async function markJunctionHistoricalReconnectRequired(
@@ -2718,7 +2789,7 @@ export function createJunctionDeviceSyncProvider(
     job: DeviceSyncJobRecord,
     passInventories?: Map<string, readonly JunctionProviderConnection[]>,
   ) {
-    const boundedReconcile = job.kind === "reconcile" && Boolean(context.shouldYield);
+    const boundedReconcile = job.kind === "reconcile";
     // Historical attempts and calendar repair require their own inventory read.
     const inventoryKey = passInventories
       && (job.kind === "resource" || boundedReconcile)
@@ -2818,7 +2889,11 @@ export function createJunctionDeviceSyncProvider(
         )
       )
     ) {
-      return {};
+      return settleJunctionWorkForUnadmittedSource({
+        acceptedByWebhook: isJunctionWebhookAcceptedJob(job),
+        sourceProviderSlug,
+        sources: context.account.sources,
+      });
     }
     const inventory = createJobInventoryLoader(context, job, passInventories);
 
@@ -2944,7 +3019,7 @@ export function createJunctionDeviceSyncProvider(
       summaries,
       sourceProviders,
       currentSources,
-      {},
+      { workoutConnectionId: context.account.externalAccountId },
       { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
     );
     await commitPreparedJunctionCanonicalImport(
@@ -2991,7 +3066,7 @@ export function createJunctionDeviceSyncProvider(
         .update(serializeCompanionHrvRmssdObservation(observation))
         .digest("hex");
       if (admissionId !== expectedAdmissionId) {
-        throw new TypeError("Companion HRV admission identity did not match its observation.");
+        throw new ContractValidationError("Companion HRV admission identity did not match its observation.");
       }
     } catch {
       throw deviceSyncError({
@@ -3077,6 +3152,15 @@ export function createJunctionDeviceSyncProvider(
         message: "Junction calendar source authority is temporarily unavailable.",
         retryable: true,
       });
+    }
+    const collectionClosedAt = addMilliseconds(`${calendarRefreshDay}T00:00:00.000Z`, 2 * TIMESERIES_CHUNK_MS);
+    if (Date.parse(context.now) < Date.parse(collectionClosedAt)) {
+      return {
+        scheduledJobs: [buildJunctionSparseCalendarRefreshJob({
+          dayKey: calendarRefreshDay, priority: job.priority, resource, ...queuedCalendarSourceIdentity,
+        })],
+        nextReconcileAt: clampWebhookJobNextReconcileAt(context),
+      };
     }
     const sourceProviders = await inventory.loadAndProjectSourceProviders();
     const calendarSourceIdentity = {
@@ -3213,7 +3297,11 @@ export function createJunctionDeviceSyncProvider(
         directInput.sourceProviderSlug,
       )
     ) {
-      return {};
+      return settleJunctionWorkForUnadmittedSource({
+        acceptedByWebhook: true,
+        sourceProviderSlug: directInput.sourceProviderSlug,
+        sources: context.account.sources,
+      });
     }
     // This lookup uses the stable provider-config authority, not the
     // replaceable per-connection credential epoch. It resolves source
@@ -3234,6 +3322,7 @@ export function createJunctionDeviceSyncProvider(
       directInput.resource,
       [directInput.record],
       connectHistoricalWindow,
+      job.payload.workoutEvidencePrepared === true,
     );
     const directHistoricalWindow = readJunctionDirectHistoricalEvidenceWindow(
       directInput,
@@ -4298,7 +4387,7 @@ export function createJunctionDeviceSyncProvider(
     });
     const eventType = requireJunctionWebhookEventType(verified.payload);
     const data = readPlainObject(verified.payload[JUNCTION_WEBHOOK_ROOT_FIELDS.data]);
-    const externalAccountSelection = requireJunctionWebhookUserIdSelection(verified.payload, data);
+    const externalAccountId = requireJunctionWebhookUserId(verified.payload, data);
     const resource = inferJunctionWebhookResource(eventType, data);
     const envelopeSourceProviderSlug = extractJunctionWebhookSourceProviderSlug(data);
     const objectId = extractJunctionWebhookObjectId(data);
@@ -4307,7 +4396,7 @@ export function createJunctionDeviceSyncProvider(
     const window = buildJunctionWebhookWindow(data, occurredAt, context.now, resource);
     const historicalPullCompleted = isJunctionHistoricalDataEvent(eventType)
       && data !== null
-      && isJunctionHistoricalPullCompletedWebhookData(data, externalAccountSelection.userId);
+      && isJunctionHistoricalPullCompletedWebhookData(data, externalAccountId);
     // A re-sent pull completion names the same declared range, so its job
     // identity comes from that range rather than from the fetch window, whose
     // end is clamped to receipt time and would start a second walk of the
@@ -4324,7 +4413,7 @@ export function createJunctionDeviceSyncProvider(
     const webhookDataJsons = buildJunctionWebhookDataJobJsons({
       data,
       eventType,
-      externalAccountId: externalAccountSelection.userId,
+      externalAccountId,
       resource,
       summaryResources,
       sourceProviderSlug: dataSourceProviderSlug,
@@ -4344,8 +4433,7 @@ export function createJunctionDeviceSyncProvider(
 
     return {
       acceptanceMode: classifyDeviceSyncWebhookAcceptanceMode(jobs),
-      externalAccountId: externalAccountSelection.userId,
-      externalAccountDiagnostic: buildJunctionWebhookExternalAccountDiagnostic(externalAccountSelection),
+      externalAccountId,
       eventType,
       traceId: verified.messageId,
       ...(eventOccurredAt ? { occurredAt: eventOccurredAt } : {}),
@@ -4413,7 +4501,11 @@ export function createJunctionDeviceSyncProvider(
     sourceProviders: readonly JunctionProviderConnection[];
     summaryWindow: { windowEnd: string; windowStart: string };
     window: { windowEnd: string; windowStart: string };
-  }): Promise<ProviderJobResult | null> {
+  }): Promise<{
+    continuation: ProviderJobResult | null;
+    profileMetadataPatch: Record<string, unknown>;
+    reconcileProof: JunctionReconcileProof | null;
+  }> {
     const profileAlreadyChecked = hasCheckedJunctionProfileSummary(
       input.context.account.metadata,
     );
@@ -4425,11 +4517,94 @@ export function createJunctionDeviceSyncProvider(
     const cursorIndex = requestedCursor
       ? eligibleUnits.findIndex((unit) => unit.includes(requestedCursor))
       : 0;
-    const resources = eligibleUnits[cursorIndex >= 0 ? cursorIndex : 0] ?? null;
-    if (!resources) {
-      return null;
-    }
+    const startedAt = Date.now();
+    const capturedSourceFence = input.context.listConnectionSources
+      ? captureJunctionSourceLifecycleFence(input.context.account.sources ?? [])
+      : null;
+    const sourceFence = capturedSourceFence?.size ? capturedSourceFence : null;
+    let sawEmptyUnit = false;
+    let reconcileProof = input.reconcileProof;
+    let profileMetadataPatch: Record<string, unknown> = {};
+    let continuation: ProviderJobResult | null = null;
+    const buildContinuation = (nextResource: string | null): ProviderJobResult => {
+      const sourceProviderSlug = normalizeProviderSlug(input.job.payload.sourceProviderSlug);
+      const continuation = buildExactWindowJob({
+        availableAt: input.context.now,
+        kind: "reconcile",
+        payload: {
+          ...(sourceProviderSlug ? { sourceProviderSlug } : {}),
+          ...(reconcileProof && input.skippedOptionalResources.length === 0 ? {
+            reconcileProof: encodeJunctionReconcileProof(reconcileProof),
+          } : {}),
+          ...(nextResource
+            ? { summaryResourceCursor: nextResource }
+            : { summaryPhaseComplete: true }),
+        },
+        priority: input.job.priority,
+        windowEnd: input.window.windowEnd,
+        windowStart: input.window.windowStart,
+      });
+      return withJunctionSkippedResourceMetadata(
+        input.context,
+        withJunctionMetadataPatch(
+          {
+            nextReconcileAt: resolveJunctionNextReconcileAt(
+              input.context.account,
+              input.context.now,
+              addMilliseconds(input.context.now, reconcileIntervalMs),
+            ),
+            scheduledJobs: [continuation],
+          },
+          profileMetadataPatch,
+        ),
+        input.skippedOptionalResources,
+      );
+    };
+    for (let index = cursorIndex >= 0 ? cursorIndex : 0, units = 1;
+      index < eligibleUnits.length; index += 1, units += 1) {
+      const resources = eligibleUnits[index]!;
+      const unit = await executeBoundedSummaryReconcileUnit(input, resources, sourceFence);
+      const summaries = unit.summaries;
+      Object.assign(profileMetadataPatch, unit.profileMetadataPatch);
+      sawEmptyUnit ||= !hasJunctionSnapshotRecords(summaries);
 
+      if (reconcileProof) {
+        reconcileProof = appendReconcileSnapshots(reconcileProof, "summary", summaries);
+      }
+      const nextResource = eligibleUnits[index + 1]?.[0] ?? null;
+      if (
+        units < JUNCTION_JOB_MAX_OWNER_UNITS
+        && Date.now() - startedAt < JUNCTION_FULL_JOB_TIMESERIES_BATCH_MS
+        && !input.context.shouldYield?.()
+        && !input.context.signal?.aborted
+      ) continue;
+
+      continuation = buildContinuation(nextResource);
+      break;
+    }
+    await readFencedJunctionImportSources({
+      context: input.context,
+      hasCanonicalWork: false,
+      sourceLifecycleFence: sawEmptyUnit ? sourceFence : null,
+    });
+    return {
+      continuation,
+      profileMetadataPatch,
+      reconcileProof,
+    };
+  }
+
+  async function executeBoundedSummaryReconcileUnit(
+    input: {
+      context: ProviderJobContext;
+      dateQueryFormat: JunctionDateQueryFormat;
+      skippedOptionalResources: JunctionSkippedOptionalResource[];
+      sourceProviders: readonly JunctionProviderConnection[];
+      summaryWindow: { windowEnd: string; windowStart: string };
+    },
+    resources: readonly string[],
+    sourceFence: JunctionSourceLifecycleFence | null,
+  ): Promise<{ summaries: Record<string, unknown[]>; profileMetadataPatch: Record<string, unknown> }> {
     const summaries: Record<string, unknown[]> = {};
     let profileMetadataPatch: Record<string, unknown> = {};
     const profileResource = resources.find(isJunctionProfileSummaryResource);
@@ -4440,9 +4615,7 @@ export function createJunctionDeviceSyncProvider(
         { collectionWorkLimit: JUNCTION_FULL_JOB_SUMMARY_COLLECTION_WORK_LIMIT },
       );
       if (profileSummaryResult.checked) {
-        profileMetadataPatch = buildJunctionProfileSummaryCheckedMetadataPatch(
-          input.context,
-        );
+        profileMetadataPatch = buildJunctionProfileSummaryCheckedMetadataPatch(input.context);
       }
       if (profileSummaryResult.records.length > 0) {
         summaries[profileResource] = profileSummaryResult.records;
@@ -4470,13 +4643,19 @@ export function createJunctionDeviceSyncProvider(
       }
     }
 
-    // Empty summaries have no canonical records or authoritative deletions.
-    // The continuation is admitted afresh; there is no import to authorize here.
     if (hasJunctionSnapshotRecords(summaries)) {
-      const preparedSummaryImport = await prepareJunctionImportSnapshot(
-        input.context,
+      const currentSources = await readFencedJunctionImportSources({
+        context: input.context,
+        hasCanonicalWork: true,
+        sourceLifecycleFence: sourceFence,
+      });
+      if (!currentSources) throw junctionTimeseriesSourceLifecycleSuperseded();
+      const preparedSummaryImport = prepareJunctionImportSnapshotForSources(
         summaries,
         input.sourceProviders,
+        currentSources,
+        { workoutConnectionId: input.context.account.externalAccountId },
+        { allowUnlistedSources: input.context.connectionSourceAdmissionMode !== "listed_only" },
       );
       await commitPreparedJunctionCanonicalImport(
         input.context,
@@ -4491,42 +4670,7 @@ export function createJunctionDeviceSyncProvider(
         input.context.now,
       );
     }
-
-    const nextResource = eligibleUnits[cursorIndex >= 0 ? cursorIndex + 1 : 1]?.[0] ?? null;
-    const sourceProviderSlug = normalizeProviderSlug(
-      input.job.payload.sourceProviderSlug,
-    );
-    const continuation = buildExactWindowJob({
-      availableAt: input.context.now,
-      kind: "reconcile",
-      payload: {
-        ...(sourceProviderSlug ? { sourceProviderSlug } : {}),
-        ...(input.reconcileProof && input.skippedOptionalResources.length === 0 ? {
-          reconcileProof: encodeJunctionReconcileProof(appendReconcileSnapshots(input.reconcileProof, "summary", summaries)),
-        } : {}),
-        ...(nextResource
-          ? { summaryResourceCursor: nextResource }
-          : { summaryPhaseComplete: true }),
-      },
-      priority: input.job.priority,
-      windowEnd: input.window.windowEnd,
-      windowStart: input.window.windowStart,
-    });
-    return withJunctionSkippedResourceMetadata(
-      input.context,
-      withJunctionMetadataPatch(
-        {
-          nextReconcileAt: resolveJunctionNextReconcileAt(
-            input.context.account,
-            input.context.now,
-            addMilliseconds(input.context.now, reconcileIntervalMs),
-          ),
-          scheduledJobs: [continuation],
-        },
-        profileMetadataPatch,
-      ),
-      input.skippedOptionalResources,
-    );
+    return { summaries, profileMetadataPatch };
   }
 
   async function fetchProfileSummaryOnce(
@@ -5004,6 +5148,36 @@ export function createJunctionDeviceSyncProvider(
     };
   }
 
+  async function fetchSparseCalendarDaySnapshots(
+    context: ProviderJobContext,
+    dayStart: string,
+    skipped: JunctionSkippedOptionalResource[],
+    resources: readonly string[],
+    sourceProviderSlug?: string | null,
+  ): Promise<Record<string, unknown[]> | null> {
+    const snapshots: Record<string, unknown[]> = {};
+    // The normalizer accepts offsets up to 24 hours in either direction.
+    // Collect the complete envelope before selecting its source-local day.
+    for (const offset of [-1, 0, 1]) {
+      if (context.shouldYield?.()) return null;
+      const start = addMilliseconds(dayStart, offset * TIMESERIES_CHUNK_MS);
+      const skippedBefore = skipped.length;
+      const fetched = await fetchTimeseriesSnapshots(
+        context, start, addMilliseconds(start, TIMESERIES_CHUNK_MS), skipped, resources, sourceProviderSlug,
+        { dateQueryFormat: "datetime", requireStructurallyCompleteCollection: true,
+          collectionWorkLimit: JUNCTION_FULL_JOB_TIMESERIES_COLLECTION_WORK_LIMIT },
+      );
+      if (skipped.length > skippedBefore) {
+        throw deviceSyncError({ code: "JUNCTION_CALENDAR_REFRESH_UNAVAILABLE",
+          message: "Junction calendar refresh is temporarily unavailable.", retryable: true });
+      }
+      for (const resource of resources) {
+        (snapshots[resource] ??= []).push(...(fetched[resource] ?? []));
+      }
+    }
+    return context.shouldYield?.() ? null : snapshots;
+  }
+
   async function importTimeseriesDailyAggregateSnapshots(
     context: ProviderJobContext,
     sourceProviders: readonly JunctionProviderConnection[],
@@ -5044,8 +5218,9 @@ export function createJunctionDeviceSyncProvider(
           yieldedAt: window.windowStart,
         };
       }
-      const skippedResourceCountBeforeFetch = skippedOptionalResources.length;
-      const timeseries = await fetchTimeseriesSnapshots(
+      const timeseries = emptySparseCalendarSource
+        ? await fetchSparseCalendarDaySnapshots(context, window.windowStart, skippedOptionalResources, windowResources, sourceProviderSlug)
+        : await fetchTimeseriesSnapshots(
         context,
         window.windowStart,
         window.windowEnd,
@@ -5054,31 +5229,27 @@ export function createJunctionDeviceSyncProvider(
         sourceProviderSlug,
         {
           dateQueryFormat: "date",
-          requireStructurallyCompleteCollection: Boolean(emptySparseCalendarSource),
         },
       );
-      onFetchedSnapshot(timeseries);
-      if (
-        emptySparseCalendarSource
-        && skippedOptionalResources.length > skippedResourceCountBeforeFetch
-      ) {
-        throw deviceSyncError({
-          code: "JUNCTION_CALENDAR_REFRESH_UNAVAILABLE",
-          message: "Junction calendar refresh is temporarily unavailable.",
-          retryable: true,
-        });
+      if (!timeseries) {
+        return { appliedDailyAggregateResourceIds: [...appliedDailyAggregateResourceIds], yieldedAt: window.windowStart };
       }
+      onFetchedSnapshot(timeseries);
       if (emptySparseCalendarSource) {
         for (const resource of windowResources) {
-          timeseries[resource] = filterJunctionSparseCalendarRecordsToSource(
+          const sourceRecords = filterJunctionSparseCalendarRecordsToSource(
             timeseries[resource] ?? [],
             {
               sourceProviderSlug: emptySparseCalendarSource.sourceProviderSlug,
-              ...(emptySparseCalendarSource.sourceType
-                ? { sourceType: emptySparseCalendarSource.sourceType }
-                : {}),
+              ...(emptySparseCalendarSource.sourceType ? { sourceType: emptySparseCalendarSource.sourceType } : {}),
             },
           );
+          const dayRecords = selectJunctionSparseCalendarDayRecords(sourceRecords, {
+            dayKey: window.windowStart.slice(0, 10),
+            sourceProviderSlug: emptySparseCalendarSource.sourceProviderSlug,
+            defaultTimeZone: context.vaultTimeZone,
+          });
+          timeseries[resource] = dedupeJunctionTimeseriesRecords(resource, dayRecords);
         }
       }
       if (!hasJunctionSnapshotRecords(timeseries) && emptySparseCalendarSource) {
@@ -5461,7 +5632,7 @@ export function createJunctionDeviceSyncProvider(
     batch: JunctionDailyImportBatch,
   ): Promise<void> {
     const { context } = input;
-    const currentSources = await readJunctionTimeseriesImportSources({
+    const currentSources = await readFencedJunctionImportSources({
       context,
       hasCanonicalWork: true,
       sourceLifecycleFence: null,
@@ -5803,6 +5974,10 @@ export function createJunctionDeviceSyncProvider(
     const calendarDayAggregate = JUNCTION_CALENDAR_DAY_AGGREGATE_RESOURCE_SET.has(
       input.resource,
     );
+    // Every canonical id hashes the record's source instance id, so a re-read
+    // must stamp the one the data-webhook fetch stamped or the same sample is
+    // stored again under a second id.
+    const accountSourceIdentity = stampsJunctionAccountSourceIdentity(input.resource);
     // Temporal-authority fetches carry complete vault-local-day authority with
     // their own conservative closure lag; the provider calendar-day closure
     // gate owns only ordinary calendar-day imports.
@@ -5859,7 +6034,7 @@ export function createJunctionDeviceSyncProvider(
       };
     }
 
-    const currentSources = await readJunctionTimeseriesImportSources({
+    const currentSources = await readFencedJunctionImportSources({
       context: input.context,
       deferEmptySourceCheck: input.deferEmptySourceCheck,
       hasCanonicalWork: records.length > 0 || Boolean(input.authorizedLocalDay),
@@ -5876,7 +6051,7 @@ export function createJunctionDeviceSyncProvider(
     const sourceScopedHistoricalRecordsSeen = input.sourceProviderSlug
       ? hasJunctionSourceScopedAdmittedSnapshotRecords({
           listedSources: currentSources,
-          options: { projectAccountSourceIdentities: calendarDayAggregate },
+          options: { projectAccountSourceIdentities: accountSourceIdentity },
           snapshots: { [input.resource]: records },
           sourceProviderSlug: input.sourceProviderSlug,
           sourceProviders: input.sourceProviders,
@@ -5887,7 +6062,7 @@ export function createJunctionDeviceSyncProvider(
       { [input.resource]: records },
       input.sourceProviders,
       currentSources,
-      calendarDayAggregate
+      accountSourceIdentity
         ? { sourceIdentities: resolveJunctionAccountSourceIdentities(currentSources) }
         : {},
       {
@@ -6196,6 +6371,7 @@ export function createJunctionDeviceSyncProvider(
     resource: string,
     records: readonly Record<string, unknown>[],
     historicalEvidenceWindow: { windowEnd: string; windowStart: string },
+    preparedWorkoutEvidence: boolean,
   ): Promise<JunctionDirectSummaryImportResult> {
     const snapshots: Record<string, unknown[]> = { [resource]: [...records] };
     const preparedImport = await prepareJunctionImportSnapshot(
@@ -6204,6 +6380,7 @@ export function createJunctionDeviceSyncProvider(
       sourceProviders,
       {
         blockedStringValues: [context.account.externalAccountId],
+        preparedWorkoutEvidence,
       },
     );
     const connections = preparedImport.connections;
@@ -6467,39 +6644,6 @@ export function createJunctionDeviceSyncProvider(
     };
   }
 
-  async function completeSourceScopedHistoricalBackfill(input: {
-    context: ProviderJobContext;
-    historicalProviderRecordsSeen: boolean;
-    historicalRecordsSeen: boolean;
-    job: DeviceSyncJobRecord;
-    sourceProviderSlug: string | null;
-    sourceProviders: readonly JunctionProviderConnection[];
-  }): Promise<void> {
-    const historicalProofAuthorization = readJunctionHistoricalProofAuthorization(
-      input.job,
-    );
-    if (
-      !input.sourceProviderSlug
-      || !historicalProofAuthorization
-      || !await isJunctionHistoricalProofAuthorizationCurrent(
-        input.context,
-        historicalProofAuthorization,
-      )
-      || (input.historicalProviderRecordsSeen && !input.historicalRecordsSeen)
-      || !input.sourceProviders.some((provider) =>
-        areJunctionProviderSlugsDataEquivalent(
-          provider.origin.sourceProviderSlug ?? provider.slug,
-          input.sourceProviderSlug,
-        )
-      )
-    ) {
-      return;
-    }
-    await projectJunctionSources(input.context, input.sourceProviders, {
-      historicalBackfillCompletedProviderSlug: input.sourceProviderSlug,
-    });
-  }
-
   async function buildFullJobTimeseriesContinuationResult(input: {
     context: ProviderJobContext;
     continuation: JunctionFullJobTimeseriesContinuation | null;
@@ -6545,19 +6689,6 @@ export function createJunctionDeviceSyncProvider(
           now: input.context.now,
           window: input.window,
         });
-    if (!scheduledJob && input.job.kind === "backfill") {
-      await completeSourceScopedHistoricalBackfill({
-        context: input.context,
-        historicalProviderRecordsSeen: input.historicalProviderRecordsSeen,
-        historicalRecordsSeen: input.historicalRecordsSeen,
-        job: input.job,
-        sourceProviderSlug: normalizeProviderSlug(
-          input.job.payload.sourceProviderSlug,
-        ),
-        sourceProviders: input.sourceProviders,
-      });
-    }
-
     return withJunctionWorkoutStreamEmptyReplay({
       job: input.job,
       now: input.context.now,
@@ -6747,26 +6878,6 @@ export function createJunctionDeviceSyncProvider(
         subtractDays(windowEnd, input.days),
       ),
     };
-  }
-
-  function hasTerminalJunctionHistoricalBackfill(
-    account: Pick<StoredDeviceSyncAccount, "connectedAt" | "metadata">,
-  ): boolean {
-    const status = readJunctionHistoricalBackfillStatus(
-      account.metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.status],
-    );
-    const connectWindow = buildConnectHistoricalBackfillWindow(
-      account,
-      summaryBackfillDays,
-    );
-    return status?.coverageVersion === JUNCTION_HISTORICAL_BACKFILL_COVERAGE_VERSION
-      && (status.status === "complete" || status.status === "exhausted")
-      && normalizeString(
-        account.metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.windowStart],
-      ) === connectWindow.windowStart
-      && normalizeString(
-        account.metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.windowEnd],
-      ) === connectWindow.windowEnd;
   }
 
   function buildInitialJobs(
@@ -7106,7 +7217,7 @@ function selectJunctionElectrocardiogramRecordingCandidates(
     || !Number.isFinite(windowEndMs)
     || windowEndMs <= windowStartMs
   ) {
-    throw new TypeError("Junction ECG collection window was invalid.");
+    throw new ContractValidationError("Junction ECG collection window was invalid.");
   }
 
   const selected = new Map<string, JunctionElectrocardiogramRecordingCandidate>();
@@ -8787,28 +8898,6 @@ function resolveDiagnosticBackfillWindow(
   };
 }
 
-function parseJunctionDiagnosticRequestedTimestamp(
-  value: string | null | undefined,
-  field: "windowEnd" | "windowStart",
-): string | null {
-  const normalized = normalizeString(value);
-  if (!normalized) {
-    return null;
-  }
-
-  const timestamp = parseJunctionDiagnosticTimestamp(normalized);
-  if (timestamp) {
-    return timestamp;
-  }
-
-  throw deviceSyncError({
-    code: "JUNCTION_DIAGNOSTIC_WINDOW_INVALID",
-    message: `Junction diagnostic ${field} must be a valid ISO timestamp.`,
-    httpStatus: 400,
-    retryable: false,
-  });
-}
-
 function parseJunctionDiagnosticStoredTimestamp(value: string | null | undefined): string | null {
   const normalized = normalizeString(value);
   return normalized ? parseJunctionDiagnosticTimestamp(normalized) : null;
@@ -9068,7 +9157,7 @@ async function readJunctionImportSources(
     : context.account.sources ?? [];
 }
 
-async function readJunctionTimeseriesImportSources(input: {
+async function readFencedJunctionImportSources(input: {
   context: ProviderJobContext;
   deferEmptySourceCheck?: (fence: JunctionSourceLifecycleFence) => void;
   hasCanonicalWork: boolean;
@@ -9112,7 +9201,7 @@ async function prepareJunctionImportSnapshot(
     snapshots,
     providers,
     currentSources,
-    { ...options, sourceIdentities },
+    { ...options, sourceIdentities, workoutConnectionId: context.account.externalAccountId },
     {
       allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only",
       sourceStatusRequirement,
@@ -9165,8 +9254,7 @@ function hasJunctionSourceScopedAdmittedSnapshotRecords(input: {
   );
 
   // This is evidence that the source-scoped historical pull produced an
-  // admitted record. Canonical import still evaluates every account source,
-  // preserving the Fitbit writer fence until cutover is actually ready.
+  // admitted record. Canonical import still evaluates every account source.
   return hasJunctionSnapshotRecords(prepared.snapshots);
 }
 
@@ -9193,7 +9281,6 @@ function prepareJunctionImportSnapshotForSources(
   );
 
   return {
-    canonicalCoverageFence: buildJunctionGoogleHealthCanonicalCoverageFence(currentSources),
     connections: sanitizeJunctionImportConnections(
       sourceProviders,
       options.sourceIdentities,
@@ -9253,7 +9340,7 @@ async function commitPreparedJunctionCanonicalImport(
   context: ProviderJobContext,
   preparedImport: PreparedJunctionImportSnapshot,
   snapshot: JunctionCanonicalImportSnapshot,
-  providerPulledAt?: string,
+  _providerPulledAt?: string,
   importOptions?: Parameters<ProviderJobContext["importSnapshot"]>[1],
 ) {
   const receipt = await context.importSnapshot({
@@ -9261,151 +9348,10 @@ async function commitPreparedJunctionCanonicalImport(
     accountId: buildJunctionImportAccountId(context.account.externalAccountId),
     connectionId: context.account.id,
     ...snapshot,
+    ...(Object.hasOwn(snapshot.summaries,"workouts") && { preparedWorkoutEvidence: true }),
     connections: preparedImport.connections,
-    canonicalCoverageFence: preparedImport.canonicalCoverageFence,
-    ...(providerPulledAt
-      ? { canonicalCoverageProviderPulledAt: providerPulledAt }
-      : {}),
   }, importOptions);
-  await recordAcceptedJunctionFitbitCoverage(context, receipt);
   return receipt;
-}
-
-async function recordAcceptedJunctionFitbitCoverage(
-  context: ProviderJobContext,
-  receipt: unknown,
-): Promise<void> {
-  const canonicalCoverage = readProviderSnapshotJunctionCanonicalCoverage(receipt);
-  if (
-    !readProviderSnapshotDurableDeliveryAccepted(receipt)
-    || canonicalCoverage.length === 0
-    || !context.upsertConnectionSource
-  ) {
-    return;
-  }
-
-  const coverageByResource = new Map<string, {
-    coverageBoundary: string;
-    coverageFinalizedAt?: string;
-  }>();
-  for (const evidence of canonicalCoverage) {
-    if (
-      normalizeProviderSlug(evidence.sourceProviderSlug)
-        !== JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG
-      || !buildDeviceSyncSourceCanonicalCoverageBoundaryKey(evidence.resource)
-    ) {
-      continue;
-    }
-    const existing = coverageByResource.get(evidence.resource);
-    const coverageBoundary = existing
-      ? maxJunctionCanonicalCoverageBoundary(
-          evidence.resource,
-          existing.coverageBoundary,
-          evidence.coverageBoundary,
-        )
-      : evidence.coverageBoundary;
-    coverageByResource.set(evidence.resource, {
-      coverageBoundary,
-      coverageFinalizedAt: coverageBoundary === evidence.coverageBoundary
-        ? evidence.coverageFinalizedAt ?? existing?.coverageFinalizedAt
-        : existing?.coverageFinalizedAt,
-    });
-  }
-
-  if (coverageByResource.size === 0) {
-    return;
-  }
-
-  const sources: readonly JunctionImportAdmissionSource[] = context.listConnectionSources
-    ? await context.listConnectionSources({
-        sourceProviderSlug: JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG,
-      })
-    : context.account.sources ?? [];
-  const legacy = sources.find((source) =>
-    normalizeProviderSlug(source.sourceProviderSlug)
-      === JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG
-  );
-  if (!legacy || legacy.status === "disconnected") {
-    return;
-  }
-
-  const resourceAvailabilitySummary = {
-    ...(legacy.resourceAvailabilitySummary ?? {}),
-  };
-  let changed = false;
-  for (const [resource, coverage] of coverageByResource) {
-    const key = buildDeviceSyncSourceCanonicalCoverageBoundaryKey(resource);
-    if (!key) {
-      continue;
-    }
-    const existingCoverage = readDeviceSyncSourceCanonicalCoverageBoundary(
-      resourceAvailabilitySummary,
-      resource,
-    );
-    const coverageAdvanced =
-      !existingCoverage
-      || maxJunctionCanonicalCoverageBoundary(
-          resource,
-          existingCoverage,
-          coverage.coverageBoundary,
-        ) !== existingCoverage;
-    if (coverageAdvanced) {
-      resourceAvailabilitySummary[key] = coverage.coverageBoundary;
-      changed = true;
-    }
-    const finalizedAtKey = buildDeviceSyncSourceCanonicalCoverageFinalizedAtKey(resource);
-    if (!finalizedAtKey) {
-      continue;
-    }
-    const existingFinalizedAt = readDeviceSyncSourceCanonicalCoverageFinalizedAt(
-      resourceAvailabilitySummary,
-      resource,
-    );
-    if (coverageAdvanced) {
-      resourceAvailabilitySummary[finalizedAtKey] = coverage.coverageFinalizedAt ?? null;
-      continue;
-    }
-    if (
-      existingCoverage !== coverage.coverageBoundary
-      || !coverage.coverageFinalizedAt
-      || existingFinalizedAt
-    ) {
-      continue;
-    }
-    resourceAvailabilitySummary[finalizedAtKey] = coverage.coverageFinalizedAt;
-    changed = true;
-  }
-
-  if (!changed) {
-    return;
-  }
-
-  const sourceInstanceKey = legacy.sourceInstanceKey
-    ?? buildJunctionProviderSourceInstanceKey({
-      connectionId: context.account.id,
-      sourceProviderSlug: JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG,
-    });
-  if (!sourceInstanceKey) {
-    return;
-  }
-
-  await context.upsertConnectionSource({
-    sourceInstanceKey,
-    sourceProviderSlug: legacy.sourceProviderSlug,
-    ...(legacy.displayName === undefined
-      ? {}
-      : { displayName: legacy.displayName }),
-    status: legacy.status,
-    resourceAvailabilitySummary,
-    ...(legacy.lastErrorCode === undefined
-      ? {}
-      : { lastErrorCode: legacy.lastErrorCode }),
-    ...(legacy.lastErrorMessage === undefined
-      ? {}
-      : { lastErrorMessage: legacy.lastErrorMessage }),
-    ...(legacy.firstSeenAt ? { firstSeenAt: legacy.firstSeenAt } : {}),
-    lastSeenAt: context.now,
-  });
 }
 
 function isJunctionImportRecordAdmitted(
@@ -9451,7 +9397,7 @@ function sanitizeJunctionImportSnapshots(
   return Object.fromEntries(
     Object.entries(snapshots).map(([resource, records]) => [
       resource,
-      records.map((record) => sanitizeJunctionImportSnapshotValue(record, sourceReferences, options)),
+      records.map((record) => sanitizeJunctionImportSnapshotValue(record, sourceReferences, { ...options, workout: resource === "workouts" })),
     ]),
   );
 }
@@ -9485,8 +9431,16 @@ function buildJunctionSourceReferenceMap(
 interface JunctionImportSnapshotSanitizeOptions {
   blockedStringValues?: readonly string[];
   preserveSourceReferenceKeys?: boolean;
+  preparedWorkoutEvidence?: boolean;
+  workout?: boolean;
+  workoutConnectionId?: string;
   projectAccountSourceIdentities?: boolean;
   sourceIdentities?: readonly JunctionAccountSourceIdentity[];
+}
+
+function sanitizedWorkoutEvidence(record: Record<string,unknown>, options: JunctionImportSnapshotSanitizeOptions) {
+  if (!options.workout || options.preparedWorkoutEvidence) return {};
+  return junctionWorkoutId(record) ? { workoutEvidence: junctionWorkoutEvidence(record, options.workoutConnectionId) } : {};
 }
 
 function sanitizeJunctionImportSnapshotValue(
@@ -9528,8 +9482,9 @@ function sanitizeJunctionImportSnapshotValue(
       identity.sourceProviderSlug,
     ));
 
+  const workout = sanitizedWorkoutEvidence(record, options);
   return stripUndefined({
-    ...sanitized,
+    ...sanitized, ...workout,
     sourceProviderSlug:
       projectedSourceIdentity?.sourceProviderSlug
       ?? sourceProviderSlug
@@ -9573,6 +9528,10 @@ function stripJunctionRawSourceIdentityFields(
   const sanitized: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(record)) {
+    if (key === "workoutEvidence") {
+      if (options.preparedWorkoutEvidence) sanitized[key] = value;
+      continue;
+    }
     if (
       (
         isBlockedJunctionImportSourceIdentityKey(key)
@@ -10297,8 +10256,17 @@ function buildJunctionRedirectUrl(callbackUrl: string, state: string): string {
 }
 
 function validateJunctionLinkOutcome(query: URLSearchParams): void {
-  if (normalizeString(query.get("error")) ?? normalizeString(query.get("error_description"))) {
-    throw junctionLinkFailedError("Junction Link callback reported a failed link outcome.", query);
+  const error = normalizeString(query.get("error"));
+  if (error ?? normalizeString(query.get("error_description"))) {
+    // These errors can be stored with the connection. Retain only known
+    // outcomes and keep provider prose and callback state request-local.
+    if (error === "access_denied") {
+      throw junctionLinkFailedError("Junction Link authorization was denied.");
+    }
+    if (query.get("error_type") === "provider_credential_error") {
+      throw junctionLinkFailedError("Junction Link reported a provider credential failure.");
+    }
+    throw junctionLinkFailedError("Junction Link callback reported a failed link outcome.");
   }
 
   const status = normalizeString(query.get("status"))?.toLowerCase();
@@ -10307,32 +10275,19 @@ function validateJunctionLinkOutcome(query: URLSearchParams): void {
     (status && ["cancelled", "canceled", "error", "failed"].includes(status))
     || (linkState && ["cancelled", "canceled", "error", "failed"].includes(linkState))
   ) {
-    throw junctionLinkFailedError("Junction Link callback reported a failed link state.", query);
+    throw junctionLinkFailedError("Junction Link callback reported a failed link state.");
   }
 
   const success = normalizeString(query.get("success"))?.toLowerCase();
   if (success && !["1", "true", "yes"].includes(success)) {
-    throw junctionLinkFailedError("Junction Link callback did not report a successful link outcome.", query);
+    throw junctionLinkFailedError("Junction Link callback did not report a successful link outcome.");
   }
 }
 
-// Junction reports why a hosted Link attempt failed only through these
-// callback query params. Fold them into one sanitized reason inside the error
-// message so the persisted `last_error_message` and hosted logs carry the
-// cause. The diagnostic helper fails closed: it redacts secrets, identifiers,
-// and URLs, and drops a value entirely when it still looks unsafe.
-function junctionLinkFailedError(message: string, query: URLSearchParams): DeviceSyncError {
-  const reason = ["error", "error_type", "error_description", "status", "state", "success"]
-    .map((name) => {
-      const value = sanitizeHostedRuntimeDiagnosticText(normalizeString(query.get(name)) ?? null);
-      return value ? `${name}=${value}` : null;
-    })
-    .filter((part) => part !== null)
-    .join(", ");
-
+function junctionLinkFailedError(message: string): DeviceSyncError {
   return deviceSyncError({
     code: "JUNCTION_LINK_FAILED",
-    message: reason ? `${message} (${reason})` : message,
+    message,
     retryable: false,
     httpStatus: 400,
   });
@@ -10994,6 +10949,24 @@ function floorUtcDayTimestamp(timestamp: string): string {
 // accept multi-day snapshots, as accumulated precise imports do. Capped
 // windows would truncate, calendar-day resources own per-day closure, and
 // workout streams and ECG own their cursors, so those keep one day per write.
+// Calendar-day resources carry the account's source identity on every path.
+// So does the precise importer, which fetches a data webhook for every
+// resource outside the closed-day and bounded-record families; those two keep
+// the record's own identity on the webhook and reconcile paths alike.
+function stampsJunctionAccountSourceIdentity(resource: string): boolean {
+  if (JUNCTION_CALENDAR_DAY_AGGREGATE_RESOURCE_SET.has(resource)) {
+    return true;
+  }
+  const policy = resolveJunctionTimeseriesResourcePolicy(resource);
+  if (!policy || policy.maxCanonicalRecordsPerWindow !== undefined) {
+    return false;
+  }
+  if (policy.historyWindow !== "dense_timeseries") {
+    return true;
+  }
+  return policy.enabledByDefault && !JUNCTION_CLOSED_DAY_TIMESERIES_RESOURCES.has(resource);
+}
+
 function canBatchJunctionDailyTimeseriesImports(resource: string): boolean {
   const policy = resolveJunctionTimeseriesResourcePolicy(resource);
   return policy !== undefined && policy !== null
@@ -11189,11 +11162,13 @@ function evaluateJunctionHistoricalBackfillCoverage(
           : [];
       }) ?? [],
     );
+    const historicalPullSettled = isJunctionHistoricalPullSettled(historicalSource);
     const requiredResources = new Set([
       ...(advertisedResourcesByProvider.get(providerSlug) ?? []),
       ...historicalResources.keys(),
     ].filter((resource) =>
-      !notPulledResources.has(resource) || historicalResources.has(resource)
+      historicalResources.has(resource)
+      || (!notPulledResources.has(resource) && !historicalPullSettled)
     ));
 
     if (status === "connected") {
@@ -11263,6 +11238,20 @@ function evaluateJunctionHistoricalBackfillCoverage(
     reconnectProviderSlugs: [...reconnectProviderSlugs]
       .sort((left, right) => left.localeCompare(right)),
   };
+}
+
+// Junction lists a pull from the moment it is scheduled. Once an entry lists
+// something and every pull it lists has finished, a resource it leaves out of
+// both lists has no pull coming (Garmin never lists sleep_cycle). While a
+// listed pull is unfinished, or nothing is listed, that resource keeps waiting.
+function isJunctionHistoricalPullSettled(
+  source: JunctionHistoricalPullSource | undefined,
+): boolean {
+  return source !== undefined
+    && (source.pulledResources.length > 0 || source.notPulledResources.length > 0)
+    && source.pulledResources.every((entry) =>
+      entry.status === "success" || entry.status === "failure"
+    );
 }
 
 function resolveJunctionHistoricalCoverageProviderSlug(
@@ -11413,11 +11402,17 @@ function buildHistoricalBackfillFollowUp(input: {
   coverageComplete: boolean;
   metadata: Record<string, unknown>;
   now: string;
+  settledReread?: JunctionSettledBackfillReread | null;
   terminalFailure: boolean;
   windowStart: string;
   windowEnd: string;
 }): JunctionHistoricalBackfillFollowUp {
   if (!canCurrentRuntimeMutateJunctionHistoricalBackfillProgress(input.metadata)) {
+    return {};
+  }
+
+  if (input.settledReread?.finished === false) {
+    // The older status stays, so the next scheduled pass queues the re-read again.
     return {};
   }
 
@@ -11430,6 +11425,17 @@ function buildHistoricalBackfillFollowUp(input: {
         windowStart: input.windowStart,
         windowEnd: input.windowEnd,
       }),
+    };
+  }
+
+  if (input.settledReread) {
+    // A settled window stays settled: the re-read can prove an exhausted
+    // window complete, but it never restarts the retry ladder.
+    return {
+      metadataPatch: {
+        [JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.status]:
+          encodeJunctionHistoricalBackfillStatus(input.settledReread.status),
+      },
     };
   }
 
@@ -11618,6 +11624,44 @@ function readHistoricalBackfillEmptyAttempts(
   return typeof rawAttempts === "number" && Number.isInteger(rawAttempts) && rawAttempts >= 0
     ? rawAttempts
     : 0;
+}
+
+/**
+ * Unfinished progress of the current generation owns its sources' reconnect
+ * markers. So does an exhausted window of any generation, until a run of the
+ * current one re-evaluates it.
+ */
+function isHistoricalReconnectOwnedByBackfillProgress(
+  state: ReturnType<typeof readHistoricalBackfillStatus>,
+): boolean {
+  return state !== null
+    && state.status !== "complete"
+    && (
+      state.coverageVersion >= JUNCTION_HISTORICAL_BACKFILL_COVERAGE_VERSION
+      || state.status === "exhausted"
+    );
+}
+
+/** One summary re-read of a connect window an older coverage generation settled. */
+interface JunctionSettledBackfillReread {
+  /** False when the pass asked the re-read to stop before its last span. */
+  finished: boolean;
+  status: "complete" | "exhausted";
+}
+
+/** The terminal status an older coverage generation recorded for this window. */
+function readSettledPriorHistoricalBackfillStatus(
+  metadata: Record<string, unknown>,
+  window: { windowEnd: string; windowStart: string },
+): "complete" | "exhausted" | null {
+  const state = readHistoricalBackfillStatus(metadata);
+  return state
+    && state.status !== "retrying"
+    && state.coverageVersion < JUNCTION_HISTORICAL_BACKFILL_COVERAGE_VERSION
+    && normalizeString(metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.windowStart]) === window.windowStart
+    && normalizeString(metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.windowEnd]) === window.windowEnd
+    ? state.status
+    : null;
 }
 
 function readHistoricalBackfillStatus(metadata: Record<string, unknown>): {
@@ -11832,6 +11876,18 @@ function encodeJunctionHistoricalUnresolvedProviderRecords(
     i: unresolved.identities,
     ...(unresolved.withoutStableIdentity ? { u: true } : {}),
   });
+}
+
+// Connect-window history is owed only while a wearable is linked. With no
+// source, or only disconnected ones, there is nothing to pull and coverage
+// cannot complete, so no connect-window job is queued. The stored status is
+// left as it is, and the first scheduled pass after a wearable links resumes
+// the check. An errored source still schedules, since its outcome can still
+// settle (a Garmin reset, for example). Accounts read without sources keep
+// scheduling.
+function hasLinkedJunctionSource(account: Pick<DeviceSyncAccount, "sources">): boolean {
+  return account.sources === undefined
+    || account.sources.some((source) => source.status !== "disconnected");
 }
 
 function buildConnectHistoricalBackfillWindow(
@@ -12109,6 +12165,7 @@ function buildJunctionSparseCalendarRefreshJob(input: {
       windowStart,
     } satisfies JunctionDeviceSyncJobPayloads["resource"],
     priority: input.priority,
+    availableAt: addMilliseconds(windowEnd, TIMESERIES_CHUNK_MS),
     dedupeKey: sha256Text(JSON.stringify([
       "junction",
       "sparse-calendar-refresh",
@@ -12445,7 +12502,7 @@ function buildJunctionWebhookJobs(input: {
     ];
   }
 
-  if (input.resource) {
+  if (isJunctionDataEvent(input.eventType) && input.resource) {
     const directPayloads = input.webhookDataJsons.length > 0 ? input.webhookDataJsons : [null];
     return directPayloads.map((webhookDataJson, index) => ({
       kind: "resource",
@@ -12457,6 +12514,7 @@ function buildJunctionWebhookJobs(input: {
         resourceCategory: input.resource?.category ?? "",
         sourceProviderSlug: sourceProviderSlug ?? "",
         ...(webhookDataJson ? { webhookDataJson } : {}),
+        ...(webhookDataJson && input.resource?.name === "workouts" && { workoutEvidencePrepared: true }),
         windowStart: input.window.windowStart,
         windowEnd: input.window.windowEnd,
       } satisfies JunctionDeviceSyncJobPayloads["resource"],
@@ -12485,22 +12543,7 @@ function buildJunctionWebhookJobs(input: {
     }));
   }
 
-  return [
-    {
-      kind: "reconcile",
-      payload: {
-        windowStart: input.window.windowStart,
-        windowEnd: input.window.windowEnd,
-      },
-      priority: 50,
-      dedupeKey: sha256Text(JSON.stringify([
-        "junction-webhook",
-        "reconcile",
-        input.window.windowStart,
-        input.window.windowEnd,
-      ])),
-    },
-  ];
+  return [];
 }
 
 function isJunctionProviderConnectionEvent(eventType: string): boolean {
@@ -12661,6 +12704,8 @@ function buildJunctionWebhookDataJobJsons(input: {
     {
       blockedStringValues: [input.externalAccountId],
       preserveSourceReferenceKeys: true,
+      workout: input.resource.name === "workouts",
+      workoutConnectionId: input.externalAccountId,
     },
   );
   const record = readPlainObject(sanitized);
@@ -12671,7 +12716,9 @@ function buildJunctionWebhookDataJobJsons(input: {
     ...record,
     sourceProviderSlug: input.sourceProviderSlug ?? undefined,
   });
-  return [serializeJunctionWebhookDataJobRecord(withSource)];
+  const json = serializeJunctionWebhookDataJobRecord(withSource);
+  // A record too large to carry inline is fetched for its window instead.
+  return fitsPreparedDeviceSyncWebhookInlineString(json) ? [json] : [];
 }
 
 function resolveJunctionWebhookDataSourceProviderSlug(input: {
@@ -13372,16 +13419,10 @@ interface JunctionWebhookIdentityCandidate {
   value: string;
 }
 
-interface JunctionWebhookUserIdSelection {
-  candidates: readonly JunctionWebhookIdentityCandidate[];
-  selectedPath: string;
-  userId: string;
-}
-
-function requireJunctionWebhookUserIdSelection(
+function requireJunctionWebhookUserId(
   payload: Record<string, unknown>,
   data: Record<string, unknown> | null,
-): JunctionWebhookUserIdSelection {
+): string {
   const candidates = collectJunctionWebhookIdentityCandidates(payload, data);
   const externalAccountCandidates = candidates.filter((candidate) =>
     candidate.kind === "external_account_id"
@@ -13395,18 +13436,14 @@ function requireJunctionWebhookUserIdSelection(
       retryable: false,
       httpStatus: 400,
       details: {
-        externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates, null),
+        externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates),
       },
     });
   }
 
   const selected = externalAccountCandidates[0];
   if (selected) {
-    return {
-      candidates,
-      selectedPath: selected.path,
-      userId: selected.value,
-    };
+    return selected.value;
   }
 
   throw deviceSyncError({
@@ -13415,7 +13452,7 @@ function requireJunctionWebhookUserIdSelection(
     retryable: false,
     httpStatus: 400,
     details: {
-      externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates, null),
+      externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates),
     },
   });
 }
@@ -13494,43 +13531,15 @@ function addJunctionWebhookIdentityCandidate(
   });
 }
 
-function buildJunctionWebhookExternalAccountDiagnostic(
-  selection: JunctionWebhookUserIdSelection,
-): DeviceSyncWebhookExternalAccountDiagnostic {
-  return {
-    selectedPath: selection.selectedPath,
-    selectedExternalAccountIdHash: sha256Text(selection.userId),
-    candidates: describeJunctionWebhookIdentityCandidateDiagnostics(selection.candidates, selection),
-  };
-}
-
 function describeJunctionWebhookIdentityCandidateDiagnostics(
   candidates: readonly JunctionWebhookIdentityCandidate[],
-  selection: JunctionWebhookUserIdSelection | null,
-): DeviceSyncWebhookExternalAccountDiagnostic["candidates"] {
-  const seen = new Set<string>();
-  const diagnosticCandidates: DeviceSyncWebhookExternalAccountDiagnostic["candidates"][number][] = [];
-
-  for (const candidate of candidates) {
-    const key = `${candidate.kind}:${candidate.path}:${candidate.value}`;
-    if (seen.has(key)) {
-      continue;
-    }
-
-    seen.add(key);
-    diagnosticCandidates.push({
-      kind: candidate.kind === "external_account_id" ? "external_account_id" : "client_user_id",
-      path: candidate.path,
-      selected:
-        selection !== null
-        && candidate.kind === "external_account_id"
-        && candidate.path === selection.selectedPath
-        && candidate.value === selection.userId,
-      valueHash: sha256Text(candidate.value),
-    });
-  }
-
-  return diagnosticCandidates;
+): DeviceSyncWebhookExternalAccountCandidateDiagnostic[] {
+  return candidates.map(({ kind, path, value }) => ({
+    kind,
+    path,
+    selected: false,
+    valueHash: sha256Text(value),
+  }));
 }
 
 async function projectJunctionSources(
@@ -13538,7 +13547,6 @@ async function projectJunctionSources(
   providers: readonly JunctionProviderConnection[],
   options: {
     admissionSources?: readonly JunctionImportAdmissionSource[];
-    historicalBackfillCompletedProviderSlug?: string;
     preserveHistoricalReconnect?: boolean;
     preserveHistoricalReconnectProviderSlugs?: readonly string[];
   } = {},
@@ -13556,11 +13564,7 @@ async function projectJunctionSources(
   const preserveHistoricalReconnect = options.preserveHistoricalReconnect ?? (
     options.preserveHistoricalReconnectProviderSlugs !== undefined
     || preserveOpaqueHistoricalReconnect
-    || (
-      historicalState !== null
-      && historicalState.coverageVersion >= JUNCTION_HISTORICAL_BACKFILL_COVERAGE_VERSION
-      && historicalState.status !== "complete"
-    )
+    || isHistoricalReconnectOwnedByBackfillProgress(historicalState)
   );
   const preserveHistoricalReconnectProviderSlugs =
     options.preserveHistoricalReconnectProviderSlugs === undefined
@@ -13632,17 +13636,6 @@ async function projectJunctionSources(
           : requiresHistoricalResetDeviceSyncSource(existing)
       );
     const historicalReconnectError = keepHistoricalReconnect ? existing : null;
-    const historicalBackfillCompletedAt =
-      source.sourceProviderSlug === options.historicalBackfillCompletedProviderSlug
-        ? context.now
-        : existing?.resourceAvailabilitySummary?.[
-            DEVICE_SYNC_SOURCE_HISTORICAL_BACKFILL_COMPLETED_AT_KEY
-          ];
-    const existingSourceMetadata = Object.fromEntries(
-      Object.entries(existing?.resourceAvailabilitySummary ?? {}).filter(
-        ([key]) => isDeviceSyncSourceResourceAvailabilityMetadataKey(key),
-      ),
-    );
     const persistedSource = await context.upsertConnectionSource({
       sourceInstanceKey:
         accountSourceIdentity?.sourceInstanceKey ?? source.sourceInstanceKey,
@@ -13655,13 +13648,10 @@ async function projectJunctionSources(
         : source.status,
       resourceAvailabilitySummary: {
         ...source.resourceAvailabilitySummary,
-        ...existingSourceMetadata,
-        ...(typeof historicalBackfillCompletedAt === "string"
-          ? {
-              [DEVICE_SYNC_SOURCE_HISTORICAL_BACKFILL_COMPLETED_AT_KEY]:
-                historicalBackfillCompletedAt,
-            }
-          : {}),
+        ...(existing?.resourceAvailabilitySummary?.sourceInstanceKeyFallback === undefined
+          ? {}
+          : { sourceInstanceKeyFallback:
+              existing.resourceAvailabilitySummary.sourceInstanceKeyFallback }),
       },
       // Only assert error fields when this projection saw an errored entry;
       // omitting the keys lets the store preserve existing detail while the
@@ -13687,58 +13677,6 @@ async function projectJunctionSources(
   }
 }
 
-function buildJunctionGoogleHealthCanonicalCoverageFence(
-  sources: readonly JunctionImportAdmissionSource[],
-): JunctionSnapshotInput["canonicalCoverageFence"] {
-  const legacySources = sources.filter((source) =>
-    normalizeProviderSlug(source.sourceProviderSlug) === JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG
-  );
-  if (
-    legacySources.length === 0
-    || legacySources.some((source) => !isGoogleHealthFitbitMigrationLegacyTerminal(source))
-  ) {
-    return undefined;
-  }
-
-  const coverageBoundaryByResource: Record<string, string | null> = {};
-  for (const resource of [
-    ...JUNCTION_ALLOWED_SUMMARY_RESOURCES,
-    ...JUNCTION_ALLOWED_TIMESERIES_RESOURCES,
-  ]) {
-    const coverageKey = buildDeviceSyncSourceCanonicalCoverageBoundaryKey(resource);
-    if (!coverageKey) {
-      continue;
-    }
-    const summariesWithCoverage = legacySources.flatMap((source) => {
-      const summary = source.resourceAvailabilitySummary;
-      return summary && coverageKey in summary ? [summary] : [];
-    });
-    if (summariesWithCoverage.length === 0) {
-      continue;
-    }
-    const coverageValues = summariesWithCoverage.map((summary) =>
-      readDeviceSyncSourceCanonicalCoverageBoundary(summary, resource)
-    );
-    if (coverageValues.some((coverage) => coverage === null)) {
-      coverageBoundaryByResource[resource] = null;
-      continue;
-    }
-    const validCoverage = coverageValues.filter(
-      (coverage): coverage is string => coverage !== null,
-    );
-    coverageBoundaryByResource[resource] = validCoverage.reduce((latest, coverage) =>
-      maxJunctionCanonicalCoverageBoundary(resource, latest, coverage)
-    );
-  }
-
-  return Object.keys(coverageBoundaryByResource).length > 0
-    ? {
-        coverageBoundaryByResource,
-        sourceProviderSlug: JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG,
-      }
-    : undefined;
-}
-
 function readJunctionSourceLifecycleEpoch(source: { lifecycleEpoch?: number }): number {
   const lifecycleEpoch = source.lifecycleEpoch;
   return typeof lifecycleEpoch === "number" && Number.isSafeInteger(lifecycleEpoch) && lifecycleEpoch >= 1
@@ -13749,13 +13687,14 @@ function readJunctionSourceLifecycleEpoch(source: { lifecycleEpoch?: number }): 
 function captureJunctionSourceLifecycleFence(
   sources: readonly JunctionImportAdmissionSource[],
 ): JunctionSourceLifecycleFence {
-  return new Map(
-    [...buildJunctionCurrentLifecycleSourceMap(sources)]
-      .map(([sourceProviderSlug, sources]) => [
-        sourceProviderSlug,
-        readJunctionSourceLifecycleEpoch(sources[0]!),
-      ] as const),
-  );
+  const epochs = new Map<string, number>();
+  for (const source of sources) {
+    const slug = canonicalizeJunctionProviderSlug(source.sourceProviderSlug);
+    if (slug) {
+      epochs.set(slug, Math.max(epochs.get(slug) ?? 0, readJunctionSourceLifecycleEpoch(source)));
+    }
+  }
+  return epochs;
 }
 
 function isJunctionSourceLifecycleFenceCurrent(
@@ -13778,54 +13717,6 @@ function junctionTimeseriesSourceLifecycleSuperseded(): DeviceSyncError {
   });
 }
 
-function buildJunctionCurrentLifecycleSourceMap<TSource extends JunctionImportAdmissionSource>(
-  sources: readonly TSource[],
-): Map<string, TSource[]> {
-  const currentByProviderSlug = new Map<string, TSource[]>();
-  for (const source of sources) {
-    const sourceProviderSlug = canonicalizeJunctionProviderSlug(source.sourceProviderSlug);
-    if (!sourceProviderSlug) {
-      continue;
-    }
-    const lifecycleEpoch = readJunctionSourceLifecycleEpoch(source);
-    const current = currentByProviderSlug.get(sourceProviderSlug);
-    const currentLifecycleEpoch = current?.[0]
-      ? readJunctionSourceLifecycleEpoch(current[0])
-      : 0;
-    if (!current || lifecycleEpoch > currentLifecycleEpoch) {
-      currentByProviderSlug.set(sourceProviderSlug, [source]);
-    } else if (lifecycleEpoch === currentLifecycleEpoch) {
-      current.push(source);
-    }
-  }
-  return currentByProviderSlug;
-}
-
-function selectCurrentJunctionLifecycleSources(
-  sources: readonly JunctionImportAdmissionSource[],
-  sourceProviderSlug: string,
-): JunctionImportAdmissionSource[] {
-  const canonicalSourceProviderSlug = canonicalizeJunctionProviderSlug(sourceProviderSlug);
-  if (!canonicalSourceProviderSlug) {
-    return [];
-  }
-  return buildJunctionCurrentLifecycleSourceMap(sources).get(canonicalSourceProviderSlug) ?? [];
-}
-
-function isJunctionLifecycleSourceGroupAdmitted(
-  sources: readonly JunctionImportAdmissionSource[],
-  sourceStatusRequirement: JunctionImportSourceStatusRequirement,
-): boolean {
-  if (sources.length === 0 || sources.some(isDeviceSyncSourceDisconnectFenced)) {
-    return false;
-  }
-  const status = sources
-    .map((source) => source.status)
-    .reduce(mergeJunctionSourceStatus);
-  return sourceStatusRequirement === "connected"
-    ? status === "connected"
-      : status !== "disconnected";
-}
 function isJunctionSourceAdmittedForImport(
   sources: readonly JunctionImportAdmissionSource[],
   sourceProviderSlug: string | null | undefined,
@@ -13835,44 +13726,6 @@ function isJunctionSourceAdmittedForImport(
   const normalizedSourceProviderSlug = canonicalizeJunctionProviderSlug(sourceProviderSlug);
   if (!normalizedSourceProviderSlug) {
     return true;
-  }
-
-  // Junction does not deduplicate equivalent Fitbit and Google Health records.
-  // During migration, keep legacy Fitbit as the sole canonical writer until its
-  // access is explicitly terminal through local cutover or provider-confirmed absence.
-  // A disconnect-in-progress fence blocks both sides so a failed revoke cannot
-  // leave a brief dual-writer interval before the legacy row is restored.
-  if (normalizedSourceProviderSlug === JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG) {
-    const legacySources = sources.filter((source) =>
-      normalizeProviderSlug(source.sourceProviderSlug)
-        === JUNCTION_FITBIT_LEGACY_PROVIDER_SLUG
-    );
-    if (legacySources.length > 0) {
-      const canonicalFence = buildJunctionGoogleHealthCanonicalCoverageFence(sources);
-      const successor = sources.find((source) =>
-        normalizeProviderSlug(source.sourceProviderSlug)
-          === JUNCTION_GOOGLE_HEALTH_PROVIDER_SLUG
-      );
-      if (
-        legacySources.some((source) => !isGoogleHealthFitbitMigrationLegacyTerminal(source))
-        || !successor
-        || legacySources.some((source) =>
-          !isGoogleHealthFitbitMigrationLegacyCoverageReady({
-            legacyAccessTerminal: true,
-            legacySummary: source.resourceAvailabilitySummary,
-            successorSummary: successor.resourceAvailabilitySummary,
-          })
-        )
-        || (
-          canonicalFence
-          && Object.values(canonicalFence.coverageBoundaryByResource).some(
-            (boundary) => boundary === null,
-          )
-        )
-      ) {
-        return false;
-      }
-    }
   }
 
   const accountSourceIdentity = resolveJunctionAccountSourceIdentity(
@@ -13919,6 +13772,53 @@ function isJunctionSourceProjectionFenced(
   );
   return sourceState !== null
     && isDeviceSyncSourceDisconnectFenced(sourceState.lifecycleSource);
+}
+
+/** A job a data webhook queued: Web already accepted its data. */
+function isJunctionWebhookAcceptedJob(job: DeviceSyncJobRecord): boolean {
+  const eventType = normalizeString(job.payload.eventType);
+  return typeof eventType === "string" && isJunctionDataEvent(eventType);
+}
+
+/**
+ * Settles a job whose source is not admitted for import.
+ *
+ * A source disconnected with no error has a reconnect open, and its next data
+ * webhook re-admits it. Work a webhook accepted before the source closed
+ * retries on the ordinary bounded job budget, so it imports once the source is
+ * back and is dropped only if the source never returns. Everything else,
+ * including all work for a fenced source, completes without importing.
+ */
+function settleJunctionWorkForUnadmittedSource(input: {
+  acceptedByWebhook: boolean;
+  sourceProviderSlug: string | null | undefined;
+  sources: readonly JunctionImportAdmissionSource[] | undefined;
+}): ProviderJobResult {
+  const sources = input.sources ?? [];
+  const normalizedSourceProviderSlug = canonicalizeJunctionProviderSlug(
+    input.sourceProviderSlug,
+  );
+  const accountSourceIdentity = normalizedSourceProviderSlug
+    ? resolveJunctionAccountSourceIdentity(sources, normalizedSourceProviderSlug)
+    : null;
+  const lifecycleSource = accountSourceIdentity
+    ? resolveJunctionAccountSourceState(
+        sources,
+        accountSourceIdentity.sourceProviderSlug,
+      )?.lifecycleSource
+    : null;
+  if (
+    input.acceptedByWebhook
+    && lifecycleSource?.status === "disconnected"
+    && (lifecycleSource.lastErrorCode ?? null) === null
+  ) {
+    throw deviceSyncError({
+      code: "JUNCTION_SOURCE_ADMISSION_PENDING",
+      message: "Junction source reconnect has not been admitted yet. Retry shortly.",
+      retryable: true,
+    });
+  }
+  return {};
 }
 
 function hasJunctionSourceListing(
@@ -14410,44 +14310,6 @@ function readProviderSnapshotCanonicalEventExternalRefResourceIds(
       && resourceIds.every((resourceId) => typeof resourceId === "string")
     ? resourceIds
     : null;
-}
-
-function readProviderSnapshotJunctionCanonicalCoverage(value: unknown): readonly {
-  coverageBoundary: string;
-  coverageFinalizedAt?: string;
-  resource: string;
-  sourceProviderSlug: string;
-}[] {
-  const entries = readPlainObject(value)?.junctionCanonicalCoverage;
-  if (!Array.isArray(entries)) {
-    return [];
-  }
-
-  return entries.flatMap((entry) => {
-    const evidence = readPlainObject(entry);
-    const resource = typeof evidence?.resource === "string" ? evidence.resource : "";
-    const coverageBoundary = normalizeJunctionCanonicalCoverageBoundary(
-      resource,
-      evidence?.coverageBoundary,
-    );
-    if (
-      !evidence
-      || !coverageBoundary
-      || !resource
-      || typeof evidence.sourceProviderSlug !== "string"
-    ) {
-      return [];
-    }
-    const coverageFinalizedAt = toIsoTimestampIfValid(evidence.coverageFinalizedAt);
-    return [{
-      coverageBoundary,
-      ...(coverageFinalizedAt
-        ? { coverageFinalizedAt }
-        : {}),
-      resource,
-      sourceProviderSlug: evidence.sourceProviderSlug,
-    }];
-  });
 }
 
 function uniqueJunctionProviderRecordIdentities(

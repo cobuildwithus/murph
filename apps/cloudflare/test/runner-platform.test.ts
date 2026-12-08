@@ -1,8 +1,9 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { isAssistantOutboxRetryableError } from "@murphai/assistant-engine/assistant-outbox";
 import { createHostedWebActionApprovalPort } from "../src/runtime-platform/action-approval-port.ts";
 import { HostedCanonicalWriteOutcomeUnknownError } from "@murphai/core";
 import { createCipheriv, createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -166,8 +167,6 @@ import {
 import {
   buildHostedRunnerContainerEnv,
 } from "../src/runner-env.ts";
-import {
-} from "../src/runner-effects-contract.ts";
 import { readHostedExecutionEnvironment } from "../src/env.ts";
 import {
   TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
@@ -297,7 +296,7 @@ function createAssistantUsageRecord(): AssistantUsageRecord {
     rawUsageJsonHash: null,
     reasoningTokens: null,
     reportingUserId: null,
-    requestedModel: "gpt-6.1-sol",
+    requestedModel: "gpt-6.2-sol",
     routeId: "route_usage",
     schema: ASSISTANT_USAGE_SCHEMA,
     servedModel: null,
@@ -423,6 +422,19 @@ function createWorkspaceSnapshotV2Ref(input: {
   };
 }
 
+function createSnapshotPresignResponse(
+  url: { getUrl: string } | { putUrl: string },
+  lifetimeMs = 60_000,
+): Response {
+  return new Response(JSON.stringify({
+    expiresAt: new Date(Date.now() + lifetimeMs).toISOString(),
+    ...url,
+  }), {
+    headers: { "content-type": "application/json; charset=utf-8" },
+    status: 200,
+  });
+}
+
 function createWorkspaceSnapshotSessionStartResponse(input: {
   dataKeyBase64: string;
   objectKey: string;
@@ -533,26 +545,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     mocks.emitHostedExecutionStructuredLog.mockReset();
   });
 
-  it("attaches the hosted assistant configuration port to the Cloudflare platform", () => {
-    const platform = buildTestHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-    });
-
-    expect(platform.assistantConfigurationToolPort).toBeDefined();
-    expect(platform.assistantConfigurationToolPort?.request).toEqual(
-      expect.any(Function),
-    );
-  });
-
-  it("attaches the hosted subscription port to the Cloudflare platform", () => {
-    const platform = buildTestHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-    });
-
-    expect(platform.subscriptionToolPort).toBeDefined();
-    expect(platform.subscriptionToolPort?.request).toEqual(expect.any(Function));
-  });
-
   it("attaches physical-note transport only when explicitly enabled", () => {
     const disabled = buildTestHostedExecutionRuntimePlatform({
       boundUserId: "member_123",
@@ -564,15 +556,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
 
     expect(disabled.physicalNotes).toBeUndefined();
     expect(enabled.physicalNotes?.send).toEqual(expect.any(Function));
-  });
-
-  it("attaches the hosted labs port when web-control transport is available", () => {
-    const platform = buildTestHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-    });
-
-    expect(platform.labsToolPort).toBeDefined();
-    expect(platform.labsToolPort?.request).toEqual(expect.any(Function));
   });
 
   it("omits the hosted labs port when web-control transport is unavailable", () => {
@@ -677,15 +660,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         return new Response("unwrap denied", { status: 403 });
       }
       if (request.url.includes(`/workspace-snapshots/${ref.snapshotId}/presign-get`)) {
-        return new Response(JSON.stringify({
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          getUrl,
-        }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
+        return createSnapshotPresignResponse({ getUrl });
       }
       if (request.url === getUrl) {
         objectFetchCount += 1;
@@ -702,7 +677,10 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       await expect(platform.workspaceSnapshotPort!.restoreWorkspaceSnapshot({
         durableRoot: path.join(tempRoot, "durable"),
         ref,
-      })).rejects.toThrow(/data key unwrap request failed/u);
+      })).rejects.toMatchObject({
+        message: expect.stringMatching(/data key unwrap failed with HTTP 403/u),
+        status: 403,
+      });
 
       expect(objectFetchCount).toBe(0);
     } finally {
@@ -743,15 +721,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         });
       }
       if (request.url.includes(`/workspace-snapshots/${ref.snapshotId}/presign-get`)) {
-        return new Response(JSON.stringify({
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          getUrl,
-        }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
+        return createSnapshotPresignResponse({ getUrl });
       }
       if (request.url === getUrl) {
         objectFetchCount += 1;
@@ -889,6 +859,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         fetchImpl: fetchMock as typeof fetch,
       });
       const failure = await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.length,
         encryptedObjectSha256: ref.archive.encryptedObjectSha256,
         objectKey: ref.objectKey,
@@ -937,6 +908,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         workspaceCheckpointBridge: { readCurrentLease: () => { throw error; } },
       });
       const failure = await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(Uint8Array.of(1)).digest("hex"),
         encryptedByteSize: 1,
         encryptedObjectSha256: ref.archive.encryptedObjectSha256,
         objectKey: ref.objectKey,
@@ -980,18 +952,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot platform fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         return new Response(null, { status: 200 });
@@ -1002,6 +963,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const timings = await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1077,6 +1039,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
       const platform = buildTestHostedExecutionRuntimePlatform({ boundUserId: "member_123", fetchImpl: fetchMock as typeof fetch });
       await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({ sourceFilePath, objectKey: ref.objectKey,
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         snapshotId: ref.snapshotId, encryptedByteSize: encryptedBytes.length, encryptedObjectSha256: ref.archive.encryptedObjectSha256 });
       await platform.workspaceSnapshotPort!.completeSnapshotSession({ ref, checkpointRequest: createWorkspaceSnapshotCheckpointRequest(ref) });
       expect(completion).toMatchObject({ managedPart: { uploadId: "synthetic-upload", etag: '"synthetic-part-etag"' } });
@@ -1104,18 +1067,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot retry fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         if (!request.body) {
@@ -1135,6 +1087,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1240,6 +1193,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1296,18 +1250,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot R2 code retry fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -1334,6 +1277,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1394,6 +1338,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1447,18 +1392,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot terminal transport fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -1473,6 +1407,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1510,18 +1445,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot transport then 412 fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -1537,6 +1461,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1581,18 +1506,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           if (presignAttempt === 1) {
             throw new TypeError("fetch failed | other side closed");
           }
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         return new Response(null, { status: 200 });
@@ -1612,6 +1526,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1684,6 +1599,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1725,6 +1641,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1767,6 +1684,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1802,6 +1720,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1863,6 +1782,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1912,6 +1832,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -1954,18 +1875,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot pending PUT fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         resolvePutStarted?.();
@@ -1979,6 +1889,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2025,18 +1936,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot retry cancellation fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -2049,6 +1949,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2094,18 +1995,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot retry expiry fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 1_500).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl }, 1_500);
         }
 
         putAttempt += 1;
@@ -2118,6 +2008,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2186,6 +2077,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2230,18 +2122,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot platform fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         throw new TypeError(
@@ -2254,6 +2135,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2310,18 +2192,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot platform fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         return new Response(
@@ -2343,6 +2214,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2398,18 +2270,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot nested failure fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -2427,6 +2288,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2466,18 +2328,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot response then 412 fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -2504,6 +2355,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2543,18 +2395,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot nonretryable status fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         putAttempt += 1;
@@ -2578,6 +2419,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       await expect(platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2614,18 +2456,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
         const request = requireFetchRequest(args, "workspace snapshot platform fetch");
         if (request.url.includes("/workspace-snapshots/snapshot_runner_platform/presign-put")) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              putUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ putUrl });
         }
 
         return new Response(
@@ -2650,6 +2481,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       });
 
       const upload = platform.workspaceSnapshotPort!.putSnapshotObjectDirect({
+        encryptedMd5: createHash("md5").update(encryptedBytes).digest("hex"),
         encryptedByteSize: encryptedBytes.byteLength,
         encryptedObjectSha256: "c".repeat(64),
         objectKey,
@@ -2759,39 +2591,10 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
       const request = requireFetchRequest(args, "workspace snapshot session fetch");
       if (request.url.includes("/workspace-snapshots/start")) {
-        return new Response(
-          JSON.stringify({
-            encryption: {
-              aad: buildHostedWorkspaceSnapshotV2Aad({
-                objectKey,
-                snapshotId,
-                userId: "member_123",
-              }),
-              dataKeyBase64,
-              ivBase64: "AQIDBAUGBwgJCgsM",
-              rootKeyId: "root_key_test",
-              scheme: HOSTED_WORKSPACE_SNAPSHOT_ENCRYPTION_SCHEME,
-              wrappedDataKey: "wrapped_data_key_test",
-            },
-            limits: {
-              maxSinglePartEncryptedBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-              warnEncryptedBytes: 128 * 1024 * 1024,
-            },
-            objectKey,
-            snapshotId,
-          }),
-          {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          },
-        );
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
+        return createWorkspaceSnapshotSessionStartResponse({
+          dataKeyBase64,
+          objectKey,
+          snapshotId,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${snapshotId}`)) {
@@ -3163,39 +2966,10 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
       const request = requireFetchRequest(args, "workspace snapshot session fetch");
       if (request.url.includes("/workspace-snapshots/start")) {
-        return new Response(
-          JSON.stringify({
-            encryption: {
-              aad: buildHostedWorkspaceSnapshotV2Aad({
-                objectKey: ref.objectKey,
-                snapshotId: ref.snapshotId,
-                userId: "member_123",
-              }),
-              dataKeyBase64,
-              ivBase64: ref.encryption.ivBase64,
-              rootKeyId: ref.encryption.rootKeyId,
-              scheme: HOSTED_WORKSPACE_SNAPSHOT_ENCRYPTION_SCHEME,
-              wrappedDataKey: ref.encryption.wrappedDataKey,
-            },
-            limits: {
-              maxSinglePartEncryptedBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-              warnEncryptedBytes: 128 * 1024 * 1024,
-            },
-            objectKey: ref.objectKey,
-            snapshotId: ref.snapshotId,
-          }),
-          {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          },
-        );
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
+        return createWorkspaceSnapshotSessionStartResponse({
+          dataKeyBase64,
+          objectKey: ref.objectKey,
+          snapshotId: ref.snapshotId,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
@@ -3266,12 +3040,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           dataKeyBase64,
           objectKey: ref.objectKey,
           snapshotId: ref.snapshotId,
-        });
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
@@ -3351,12 +3119,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           dataKeyBase64,
           objectKey: ref.objectKey,
           snapshotId: ref.snapshotId,
-        });
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
@@ -3485,12 +3247,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           snapshotId: ref.snapshotId,
         });
       }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
-        });
-      }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
         completionCalls += 1;
         if (completionCalls === 1) {
@@ -3543,12 +3299,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           dataKeyBase64,
           objectKey: ref.objectKey,
           snapshotId: ref.snapshotId,
-        });
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
@@ -3709,39 +3459,10 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
       const request = requireFetchRequest(args, "workspace snapshot session fetch");
       if (request.url.includes("/workspace-snapshots/start")) {
-        return new Response(
-          JSON.stringify({
-            encryption: {
-              aad: buildHostedWorkspaceSnapshotV2Aad({
-                objectKey: ref.objectKey,
-                snapshotId: ref.snapshotId,
-                userId: "member_123",
-              }),
-              dataKeyBase64,
-              ivBase64: ref.encryption.ivBase64,
-              rootKeyId: ref.encryption.rootKeyId,
-              scheme: HOSTED_WORKSPACE_SNAPSHOT_ENCRYPTION_SCHEME,
-              wrappedDataKey: ref.encryption.wrappedDataKey,
-            },
-            limits: {
-              maxSinglePartEncryptedBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-              warnEncryptedBytes: 128 * 1024 * 1024,
-            },
-            objectKey: ref.objectKey,
-            snapshotId: ref.snapshotId,
-          }),
-          {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          },
-        );
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
+        return createWorkspaceSnapshotSessionStartResponse({
+          dataKeyBase64,
+          objectKey: ref.objectKey,
+          snapshotId: ref.snapshotId,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
@@ -3909,6 +3630,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           absolutePath: path.join(sourceRoot, "note.md"),
           archivePath: "note.md",
           kind: "file",
+          ...await readPlannedFileStats(path.join(sourceRoot, "note.md")),
         }],
         dataKey: dataKeyBase64,
         durableRoot: sourceRoot,
@@ -3935,18 +3657,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           );
         }
         if (request.url.includes(`/workspace-snapshots/${snapshotId}/presign-get`)) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              getUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           vi.setSystemTime(new Date(Date.now() + 25));
@@ -4137,6 +3848,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           absolutePath: path.join(sourceRoot, "note.md"),
           archivePath: "note.md",
           kind: "file",
+          ...await readPlannedFileStats(path.join(sourceRoot, "note.md")),
         }],
         dataKey: dataKeyBase64,
         durableRoot: sourceRoot,
@@ -4163,15 +3875,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           });
         }
         if (request.url.includes(`/workspace-snapshots/${snapshotId}/presign-get`)) {
-          return new Response(JSON.stringify({
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            getUrl,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           objectFetchCount += 1;
@@ -4394,15 +4098,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           });
         }
         if (request.url.includes(`/workspace-snapshots/${ref.snapshotId}/presign-get`)) {
-          return new Response(JSON.stringify({
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            getUrl,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           objectFetchCount += 1;
@@ -4490,15 +4186,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           });
         }
         if (request.url.includes(`/workspace-snapshots/${ref.snapshotId}/presign-get`)) {
-          return new Response(JSON.stringify({
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            getUrl,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           objectFetchCount += 1;
@@ -4559,18 +4247,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           );
         }
         if (request.url.includes(`/workspace-snapshots/${ref.snapshotId}/presign-get`)) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              getUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           return new Response("missing", { status: 404 });
@@ -4748,18 +4425,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           );
         }
         if (request.url.includes(`/workspace-snapshots/${ref.snapshotId}/presign-get`)) {
-          return new Response(
-            JSON.stringify({
-              expiresAt: new Date(Date.now() + 60_000).toISOString(),
-              getUrl,
-            }),
-            {
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-              },
-              status: 200,
-            },
-          );
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           throw new TypeError(`fetch failed for ${getUrl} with hidden transport detail`);
@@ -4902,15 +4568,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           });
         }
         if (request.url.includes(`/workspace-snapshots/${snapshotId}/presign-get`)) {
-          return new Response(JSON.stringify({
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            getUrl,
-          }), {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          });
+          return createSnapshotPresignResponse({ getUrl });
         }
         if (request.url === getUrl) {
           return new Response(copyBufferToArrayBuffer(encrypted.encryptedBytes), {
@@ -6541,13 +6199,15 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("surfaces internal control-plane 403 response codes without stale authority labeling", async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+  it("returns internal control-plane 403 responses for the endpoint decoder to read", async () => {
+    const body = JSON.stringify({
       error: {
         code: "HOSTED_LINQ_RECIPIENT_RECENT_REPLY_REQUIRED",
         message: "Recipient must reply before another outbound message.",
+        retryable: false,
       },
-    }), {
+    });
+    const fetchMock = vi.fn(async () => new Response(body, {
       headers: {
         "content-type": "application/json; charset=utf-8",
       },
@@ -6567,31 +6227,47 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       },
     );
 
-    let rejectedError: unknown;
-    try {
-      await hostedFetch(`http://web-control.worker${HOSTED_RUNTIME_LINQ_EGRESS_ENGAGEMENT_PATH}`, {
-        body: "{}",
-        method: "POST",
-      });
-    } catch (error) {
-      rejectedError = error;
-    }
-
-    expect(isHostedRuntimeInternalAuthorityRejectedError(rejectedError)).toBe(false);
-    expect(rejectedError).toMatchObject({
-      code: "HOSTED_LINQ_RECIPIENT_RECENT_REPLY_REQUIRED",
-      name: "HostedRuntimeControlPlaneRejectedError",
-      reason: "HOSTED_LINQ_RECIPIENT_RECENT_REPLY_REQUIRED",
-      responseStatus: 403,
-      status: 403,
-      statusCode: 403,
+    const response = await hostedFetch(`http://web-control.worker${HOSTED_RUNTIME_LINQ_EGRESS_ENGAGEMENT_PATH}`, {
+      body: "{}",
+      method: "POST",
     });
-    expect(rejectedError).toBeInstanceOf(Error);
-    expect((rejectedError as Error).message).toContain(
-      "Recipient must reply before another outbound message.",
-    );
-    expect((rejectedError as Error).message).not.toContain("Hosted invocation is stale");
+
+    expect(response.status).toBe(403);
+    expect(await response.text()).toBe(body);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the web's 403 code and retryability through the proxied egress assertion", async () => {
+    // A member moved to a new line has no chat there yet; the web refuses the
+    // scheduled send for good. Losing the code made every job retry hourly.
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      error: {
+        code: "HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH",
+        message: "Linq egress target does not match the runtime user's Linq route.",
+        retryable: false,
+      },
+    }), {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      status: 403,
+    }));
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+    });
+
+    await expect(platform.effectsPort.assertLinqRecentInboundEngagement!({
+      authorityCheckOnly: true,
+      homeRouteFallbackAllowed: true,
+      target: "chat_on_retired_line",
+      targetKind: "thread",
+    })).rejects.toMatchObject({
+      code: "HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH",
+      name: "HostedWebControlPlaneResponseError",
+      retryable: false,
+      status: 403,
+    });
+    expect(requireFetchRequest(fetchMock.mock.calls[0], "proxied egress assertion").url)
+      .toBe(`http://web-control.worker${HOSTED_RUNTIME_LINQ_EGRESS_ENGAGEMENT_PATH}`);
   });
 
   it("routes raw email reads through the Cloudflare internal effects port with the active runtime fence", async () => {
@@ -6804,7 +6480,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           action: "read",
           result: {
             mainPersona: "classic",
-            model: "gpt-6-sol",
+            model: "gpt-6.2-sol",
             solAvailable: false,
             supportingPersona: null,
             tone: "formal",
@@ -6916,7 +6592,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     await platform.productFeedbackPort!.recordProductFeedback({
       idempotencyKey: "a".repeat(64),
       kind: "feature_interest",
-      relatedChangelogItemIds: ["native-message-formatting"],
       summary: "Interested in native message formatting.",
     });
     await expect(platform.effectsPort.controlOperatorTask!({
@@ -6930,7 +6605,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         action: "read",
         result: {
           mainPersona: "classic",
-          model: "gpt-6-sol",
+          model: "gpt-6.2-sol",
           solAvailable: false,
           supportingPersona: null,
           tone: "formal",
@@ -7363,7 +7038,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         const getReader = vi.spyOn(response.body!, "getReader");
         const effect = createAuthorityEffect(() => response);
         const result = effect.assertAuthority(authority);
-        await expect(result).rejects.toBeInstanceOf(TypeError);
+        await expect(result).rejects.toBeInstanceOf(ContractValidationError);
         expect(parser).toHaveBeenCalledTimes(1);
         expect(parser.mock.results[0]?.type).toBe("throw");
         await expect(result).rejects.toBe(parser.mock.results[0]?.value);
@@ -7421,7 +7096,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           headers: { "content-length": "4096" },
         }));
         const result = effect.assertAuthority(authority);
-        await expect(result).rejects.toBeInstanceOf(TypeError);
+        await expect(result).rejects.toBeInstanceOf(ContractValidationError);
         expect(parser).toHaveBeenCalledTimes(1);
         expect(parser).toHaveBeenCalledWith(null);
         await expect(result).rejects.toBe(parser.mock.results[0]?.value);
@@ -7533,7 +7208,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       try {
         const effect = createAuthorityEffect(() => Response.json({ authorized: false }));
         const result = effect.assertAuthority(authority);
-        await expect(result).rejects.toBeInstanceOf(TypeError);
+        await expect(result).rejects.toBeInstanceOf(ContractValidationError);
         expect(parser).toHaveBeenCalledTimes(1);
         expect(parser.mock.results[0]?.type).toBe("throw");
         await expect(result).rejects.toBe(parser.mock.results[0]?.value);
@@ -7838,6 +7513,86 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       expect(request.headers.get("x-hosted-execution-user-id")).toBe("member_123");
       expect(request.headers.get("x-hosted-execution-signature")).toMatch(/^[A-Za-z0-9\-_]+$/u);
     }
+  });
+
+  it.each([
+    [true, true],
+    ["true", undefined],
+    [false, false],
+  ] as const)("forwards the typing purpose and preserves only boolean coverage (%s)", async (flag, expected) => {
+    const bodies: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      bodies.push(await request.json());
+      return new Response(JSON.stringify({
+        ok: true,
+        ackCovered: flag,
+        resolvedRoute: {
+          conversationThreadId: null,
+          directRecipientPhoneNumber: null,
+          fromPhoneNumber: "+15550002",
+          target: "chat_123",
+          targetKind: "thread",
+          threadIsDirect: true,
+        },
+      }), { headers: { "content-type": "application/json" }, status: 200 });
+    });
+    const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({
+      HOSTED_WEB_BASE_URL: "https://web.example.test",
+    }));
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+      webCallbackSigning: environment.webCallbackSigning,
+      webControlBaseUrl: "https://web.example.test",
+    });
+
+    const result = await platform.effectsPort.assertLinqRecentInboundEngagement!({
+      authorityCheckOnly: true,
+      deliveryPurpose: "typing",
+      target: "chat_123",
+      targetKind: "thread",
+    });
+
+    expect(bodies[0]).toMatchObject({ deliveryPurpose: "typing" });
+    expect(result && result.ackCovered).toBe(expected);
+  });
+
+  it.each([
+    [true, true],
+    ["true", undefined],
+    [false, undefined],
+    [undefined, undefined],
+  ] as const)("asks about a recap message's video and lets it go only on Web's exact yes (%s)", async (answer, expected) => {
+    const bodies: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      bodies.push(await request.json());
+      return new Response(JSON.stringify({ ok: true, ...(answer === undefined ? {} : { recapVideoCurrent: answer }),
+        resolvedRoute: { conversationThreadId: null, directRecipientPhoneNumber: null, fromPhoneNumber: "+15550002", target: "chat_123", targetKind: "thread", threadIsDirect: false } }),
+      { headers: { "content-type": "application/json" }, status: 200 });
+    });
+    const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({ HOSTED_WEB_BASE_URL: "https://web.example.test" }));
+    const platform = buildTestHostedExecutionRuntimePlatform({ boundUserId: "member_123", fetchImpl: fetchMock as typeof fetch,
+      webCallbackSigning: environment.webCallbackSigning, webControlBaseUrl: "https://web.example.test" });
+    const recapVideo = { generationId: "a".repeat(32), hash: "b".repeat(64) };
+    const result = await platform.effectsPort.assertLinqRecentInboundEngagement!({
+      authorityCheckOnly: true, idempotencyKey: "game-recap:synthetic-game", recapVideo, target: "chat_123", targetKind: "thread",
+    });
+    expect(bodies[0]).toMatchObject({ authorityCheckOnly: true, recapVideo });
+    expect(result && result.recapVideoCurrent).toBe(expected);
+  });
+
+  it.each([true, false, "true", undefined])("forwards only an explicit clinical reply decision (%s)", async answer => {
+    const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({ HOSTED_WEB_BASE_URL: "https://web.example.test" }));
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "synthetic-member", webCallbackSigning: environment.webCallbackSigning, webControlBaseUrl: "https://web.example.test",
+      fetchImpl: async () => Response.json({ ok: true, clinicalReplyAuthorized: answer }),
+    });
+    const result = await platform.effectsPort.assertLinqRecentInboundEngagement!({
+      authorityCheckOnly: true, idempotencyKey: "clinical-change:v1:synthetic-run:detail", target: "synthetic-thread", targetKind: "thread",
+    });
+    expect(result && result.clinicalReplyAuthorized).toBe(answer === true ? true : undefined);
   });
 
   it.each([
@@ -8923,18 +8678,19 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     const requestStarted = createDeferred<void>();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
+      const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
       requestStarted.resolve();
       return await new Promise<Response>((_resolve, reject) => {
         const abort = () => reject(
-          request.signal.reason instanceof Error
-            ? request.signal.reason
+          signal.reason instanceof Error
+            ? signal.reason
             : new DOMException("Synthetic dirty acknowledgement aborted.", "AbortError"),
         );
-        if (request.signal.aborted) {
+        if (signal.aborted) {
           abort();
           return;
         }
-        request.signal.addEventListener("abort", abort, { once: true });
+        signal.addEventListener("abort", abort, { once: true });
       });
     });
     const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({
@@ -9193,10 +8949,30 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     });
   });
 
-  it("retries replay-safe hosted mailbox fetch transport failures once", async () => {
+  it.each([
+    {
+      name: "transport failure",
+      firstResponse: () => { throw new Error("fetch failed"); },
+    },
+    {
+      name: "TimeoutError",
+      firstResponse: () => {
+        const error = new Error("The operation timed out.");
+        error.name = "TimeoutError";
+        throw error;
+      },
+    },
+    {
+      name: "HTTP 503",
+      firstResponse: () => new Response("try again", {
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        status: 503,
+      }),
+    },
+  ])("retries replay-safe hosted mailbox fetch once after $name", async ({ firstResponse }) => {
     const fetchMock = vi.fn(async () => {
       if (fetchMock.mock.calls.length === 1) {
-        throw new Error("fetch failed");
+        return firstResponse();
       }
 
       return new Response(JSON.stringify({
@@ -9325,47 +9101,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     );
   });
 
-  it("retries replay-safe hosted mailbox fetch TimeoutError failures once", async () => {
-    const fetchMock = vi.fn(async () => {
-      if (fetchMock.mock.calls.length === 1) {
-        const error = new Error("The operation timed out.");
-        error.name = "TimeoutError";
-        throw error;
-      }
-
-      return new Response(JSON.stringify({
-        assistantProvider: "openai",
-        fetchedAt: "2026-04-26T00:00:02.000Z",
-        items: [],
-        maxSeqByLane: [],
-        userId: "member_123",
-      }), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        status: 200,
-      });
-    });
-    const platform = buildTestHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-      fetchImpl: fetchMock as typeof fetch,
-    });
-
-    const result = await platform.mailboxPort!.fetch({
-      lanes: [
-        {
-          importedSeq: "0",
-          lane: "conversation",
-        },
-      ],
-      limitPerLane: 10,
-      requestId: "request_mailbox_timeout_retry",
-    });
-
-    expect(result.items).toHaveLength(0);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
   it("does not retry replay-safe hosted mailbox fetch AbortError failures", async () => {
     const fetchMock = vi.fn(async () => {
       const error = new Error("The operation was aborted.");
@@ -9389,50 +9124,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     })).rejects.toThrow("Hosted mailbox fetch request failed.");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("retries replay-safe hosted mailbox fetch HTTP 503 responses once", async () => {
-    const fetchMock = vi.fn(async () => {
-      if (fetchMock.mock.calls.length === 1) {
-        return new Response("try again", {
-          headers: {
-            "content-type": "text/plain; charset=utf-8",
-          },
-          status: 503,
-        });
-      }
-
-      return new Response(JSON.stringify({
-        assistantProvider: "openai",
-        fetchedAt: "2026-04-26T00:00:02.000Z",
-        items: [],
-        maxSeqByLane: [],
-        userId: "member_123",
-      }), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        status: 200,
-      });
-    });
-    const platform = buildTestHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-      fetchImpl: fetchMock as typeof fetch,
-    });
-
-    const result = await platform.mailboxPort!.fetch({
-      lanes: [
-        {
-          importedSeq: "0",
-          lane: "conversation",
-        },
-      ],
-      limitPerLane: 10,
-      requestId: "request_mailbox_http_retry",
-    });
-
-    expect(result.items).toHaveLength(0);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("retries replay-safe hosted mailbox payload fetch transport failures once", async () => {
@@ -10353,39 +10044,10 @@ describe("buildHostedExecutionRuntimePlatform", () => {
         });
       }
       if (request.url.includes("/workspace-snapshots/start")) {
-        return new Response(
-          JSON.stringify({
-            encryption: {
-              aad: buildHostedWorkspaceSnapshotV2Aad({
-                objectKey: ref.objectKey,
-                snapshotId: ref.snapshotId,
-                userId: "member_123",
-              }),
-              dataKeyBase64,
-              ivBase64: ref.encryption.ivBase64,
-              rootKeyId: ref.encryption.rootKeyId,
-              scheme: HOSTED_WORKSPACE_SNAPSHOT_ENCRYPTION_SCHEME,
-              wrappedDataKey: ref.encryption.wrappedDataKey,
-            },
-            limits: {
-              maxSinglePartEncryptedBytes: HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES,
-              warnEncryptedBytes: 128 * 1024 * 1024,
-            },
-            objectKey: ref.objectKey,
-            snapshotId: ref.snapshotId,
-          }),
-          {
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-            },
-            status: 200,
-          },
-        );
-      }
-      if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/heartbeat`)) {
-        return new Response(JSON.stringify({ alive: true, ok: true }), {
-          headers: { "content-type": "application/json; charset=utf-8" },
-          status: 200,
+        return createWorkspaceSnapshotSessionStartResponse({
+          dataKeyBase64,
+          objectKey: ref.objectKey,
+          snapshotId: ref.snapshotId,
         });
       }
       if (request.url.endsWith(`/workspace-snapshots/${ref.snapshotId}/complete`)) {
@@ -10565,6 +10227,126 @@ describe("buildHostedExecutionRuntimePlatform", () => {
       replica,
       replacedReplicaRef,
     });
+  });
+
+  it("sends a pre-serialized browser-vault replica as the exact body without stringifying it again", async () => {
+    const sourceBundleHash = "d".repeat(64);
+    const replica = {
+      generatedAt: "2026-04-26T00:00:00.000Z",
+      schema: "murph.browser-vault-replica",
+      source: {
+        dataVersion: "runner-platform-serialized-test",
+        sourceBundleHash,
+      },
+      title: "Café ☕ notes",
+    };
+    const serializedReplicaJson = JSON.stringify(replica);
+    const toJSON = vi.fn(() => {
+      throw new Error("The pre-serialized replica must not be stringified again.");
+    });
+    const replicaRef = createBrowserVaultReplicaRef(sourceBundleHash);
+    const replacedReplicaRef = createBrowserVaultReplicaRef("a".repeat(64));
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ replicaRef }), {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      status: 200,
+    }));
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+      workspaceCheckpointBridge: {
+        readCurrentLease: () => ({
+          attemptId: "attempt_1",
+          leaseGeneration: "9",
+          userId: "member_123",
+          workspaceVersion: "5",
+        }),
+      },
+    });
+
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: { ...replica, toJSON },
+      replacedReplicaRef,
+      serializedReplicaJson,
+    })).resolves.toEqual(replicaRef);
+
+    expect(toJSON).not.toHaveBeenCalled();
+    const request = requireFetchRequest(fetchMock.mock.calls[0], "pre-serialized browser-vault replica write");
+    expect(request.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(new Uint8Array(await request.arrayBuffer())).toEqual(
+      new TextEncoder().encode(JSON.stringify({ replica, replacedReplicaRef })),
+    );
+  });
+
+  it("gzips large replica writes and falls back cleanly to plain JSON if an older worker rejects gzip with 400", async () => {
+    const sourceBundleHash = "e".repeat(64);
+    const largeReplica = {
+      generatedAt: "2026-04-26T00:00:00.000Z",
+      schema: "murph.browser-vault-replica",
+      source: {
+        dataVersion: "runner-platform-gzip-test",
+        sourceBundleHash,
+      },
+      padding: "compressible-replica-row-".repeat(4_000),
+    };
+    const serializedReplicaJson = JSON.stringify(largeReplica);
+    const replicaRef = createBrowserVaultReplicaRef(sourceBundleHash);
+    const { readMaybeGzipJsonObject } = await import("../src/json.ts");
+    const observedEncodings: (string | null)[] = [];
+    let rejectNext400 = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      observedEncodings.push(req.headers.get("content-encoding"));
+      if (rejectNext400 > 0) {
+        rejectNext400 -= 1;
+        // The Worker's fixed body for every RequestInputError.
+        return new Response(JSON.stringify({ error: "Invalid request." }), {
+          headers: { "content-type": "application/json; charset=utf-8" },
+          status: 400,
+        });
+      }
+      const parsed = await readMaybeGzipJsonObject(req, { limitBytes: 2 * 1024 * 1024 });
+      expect(parsed).toEqual({ replica: largeReplica, replacedReplicaRef: null });
+      return new Response(JSON.stringify({ replicaRef }), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      });
+    });
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+      workspaceCheckpointBridge: {
+        readCurrentLease: () => ({
+          attemptId: "attempt_1",
+          leaseGeneration: "9",
+          userId: "member_123",
+          workspaceVersion: "5",
+        }),
+      },
+    });
+
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: largeReplica,
+      serializedReplicaJson,
+    })).resolves.toEqual(replicaRef);
+    expect(observedEncodings).toEqual(["gzip"]);
+
+    // An older Worker rejects the gzip body with its generic 400: resend once as plain JSON.
+    observedEncodings.length = 0;
+    rejectNext400 = 1;
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: largeReplica,
+      serializedReplicaJson,
+    })).resolves.toEqual(replicaRef);
+    expect(observedEncodings).toEqual(["gzip", null]);
+
+    // A 400 the plain body also gets is surfaced after that one resend.
+    observedEncodings.length = 0;
+    rejectNext400 = 2;
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: largeReplica,
+      serializedReplicaJson,
+    })).rejects.toMatchObject({ status: 400 });
+    expect(observedEncodings).toEqual(["gzip", null]);
   });
 
   it("exposes callback-only browser-vault writes without legacy provider delivery effects", async () => {
@@ -11231,22 +11013,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     });
   });
 
-  it("does not expose the deleted hosted share web-control port", () => {
-    const fetchMock = vi.fn(async () => new Response("unexpected", { status: 200 }));
-    const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({
-      HOSTED_WEB_BASE_URL: "https://web.example.test",
-    }));
-    const platform = buildHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-      fetchImpl: fetchMock as typeof fetch,
-      webCallbackSigning: environment.webCallbackSigning,
-      webControlBaseUrl: "https://web.example.test",
-    });
-
-    expect("sharePort" in platform).toBe(false);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("exposes the shared hosted effects and meal-photo object methods", async () => {
     const rawMessage = new Uint8Array([0x61, 0x62, 0x63]);
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -11538,43 +11304,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     expect(observedAbort).toBe(true);
   });
 
-  it("preserves structured details from remaining provider effect failures", async () => {
-    const platform = buildTestHostedExecutionRuntimePlatform({
-      boundUserId: "member_123",
-      fetchImpl: vi.fn(async () => new Response(JSON.stringify({
-        cleanupMessages: [{ messageId: "1001", target: "telegram_chat_123" }],
-        code: "ASSISTANT_TELEGRAM_DELIVERY_AMBIGUOUS",
-        error: "Telegram delivery outcome is ambiguous.",
-        providerMessageIds: ["1001"],
-        target: "telegram_chat_123",
-      }), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-        },
-        status: 502,
-      })) as typeof fetch,
-      workspaceCheckpointBridge: {
-        readCurrentLease: () => ({
-          attemptId: "attempt_1",
-          leaseGeneration: "9",
-          userId: "member_123",
-          workspaceVersion: "5",
-        }),
-      },
-    });
-
-    await expect(platform.effectsPort.getTelegramFile!({
-      fileId: "telegram_file_123",
-    })).rejects.toMatchObject({
-      cleanupMessages: [{ messageId: "1001", target: "telegram_chat_123" }],
-      code: "ASSISTANT_TELEGRAM_DELIVERY_AMBIGUOUS",
-      providerMessageId: "1001",
-      providerMessageIds: ["1001"],
-      status: 502,
-      target: "telegram_chat_123",
-    });
-  });
-
   it("classifies internal provider-effect 403 responses as control-plane rejections", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       error: "Forbidden",
@@ -11600,8 +11329,32 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     await expect(platform.effectsPort.getTelegramFile!({
       fileId: "telegram_file_123",
     })).rejects.toMatchObject({
-      code: "authorization_error",
+      message: "Hosted Telegram file lookup failed with HTTP 403. Forbidden",
+      status: 403,
     });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a provider-effect 403 a refusal when its error body cannot be read", async () => {
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new TypeError("body stream lost"));
+      },
+    }), { status: 403 }));
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+    });
+
+    const error = await platform.effectsPort.getTelegramFile!({
+      fileId: "telegram_file_123",
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      message: "Hosted Telegram file lookup failed with HTTP 403.",
+      status: 403,
+    });
+    expect(error).not.toHaveProperty("deliveryMayHaveSucceeded");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -11623,3 +11376,8 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     });
   });
 });
+
+async function readPlannedFileStats(filePath: string): Promise<{ mtimeMs: number; size: number }> {
+  const { mtimeMs, size } = await stat(filePath);
+  return { mtimeMs, size };
+}

@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import {
   buildHostedExecutionDeviceSyncWake,
@@ -30,6 +30,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -42,7 +43,7 @@ const userId = `member_local_linq_sync_fairness_${runId}`;
 const chatId = `chat_local_linq_sync_fairness_${runId}`;
 const linqApiToken = "linq-local-sync-fairness-token";
 const linqWebhookSecret = "linq-local-sync-fairness-secret";
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
 const deviceSyncPublicBaseUrl = "https://device-sync.example.test/api/device-sync";
 const junctionWebhookSecret = "whsec_c3luYy1mYWlybmVzcy10ZXN0";
 const setupRequestText =
@@ -793,26 +794,15 @@ async function withTimeout<T>(
   }
 }
 
-async function postSignedLinqWebhook(
+function postSignedLinqWebhook(
   event: Record<string, unknown>,
 ): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 async function sleep(ms: number): Promise<void> {

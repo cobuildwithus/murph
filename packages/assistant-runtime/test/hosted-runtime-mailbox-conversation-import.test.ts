@@ -50,8 +50,10 @@ import {
   saveAssistantAutomationState,
 } from "@murphai/assistant-engine/assistant-state";
 import {
+  parseHostedEmailThreadTarget,
   serializeHostedEmailThreadTarget,
 } from "@murphai/runtime-state";
+import { createAssistantOutboxIntent } from "@murphai/assistant-engine/assistant-outbox";
 import { VaultError } from "@murphai/core";
 import { resolveAssistantStatePaths } from "@murphai/runtime-state/node";
 import { createAssistantModelTarget } from "@murphai/operator-config/assistant-backend";
@@ -81,6 +83,12 @@ import {
 import {
   HostedConversationInboxProjectionError,
 } from "../src/hosted-runtime/events/conversation.ts";
+import {
+  collectHostedAssistantDeliverySideEffects,
+  drainHostedPreparedAssistantDeliveries,
+} from "../src/hosted-runtime/callbacks.ts";
+import type { HostedEmailSendRequest } from "../src/hosted-email.ts";
+import { createHostedRuntimeEffectsPortStub } from "./hosted-runtime-test-helpers.ts";
 import type {
   HostedMailboxResolvedImportItem,
 } from "../src/hosted-runtime/mailbox-import.ts";
@@ -96,7 +104,7 @@ const TEST_USER_ID = "member_synthetic_conversation_import";
 const HASHED_IDENTIFIER_PATTERN = /^hid_[0-9a-f]{32}$/u;
 const HOSTED_ASSISTANT_SEED_ENV = {
   HOSTED_ASSISTANT_APPROVAL_POLICY: "never",
-  HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+  HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
   HOSTED_ASSISTANT_PROVIDER: "openai",
   HOSTED_ASSISTANT_REASONING_EFFORT: "medium",
   HOSTED_ASSISTANT_SANDBOX: "danger-full-access",
@@ -184,6 +192,219 @@ describe("hosted mailbox conversation import adapter", () => {
     expect(first.sourceRef.kind).toBe("hosted-mailbox");
     expect(first.content.attachmentDescriptors).toEqual([]);
     expect(first.projection.status).toBe("not_attempted");
+  });
+
+  test("stages a file from the app as the member's turn on their direct route", async () => {
+    const parentRoot = await mkdtemp(path.join(tmpdir(), "murph-hosted-companion-input-"));
+    tempRoots.push(parentRoot);
+    const vaultRoot = path.join(parentRoot, "vault");
+    const eventId = `companion-file:lab:${"c".repeat(64)}`;
+    const wake = createConversationWake({
+      eventId,
+      message: {
+        channel: "companion",
+        contactLookupKey: "contact_lookup_synthetic",
+        directRoute: { channel: "linq", threadId: "chat_synthetic_direct" },
+        file: {
+          byteLength: 2048,
+          contentType: "application/pdf",
+          sha256: "a".repeat(64),
+          stagingKey: "b".repeat(40),
+        },
+        text: "Here are my lab results.",
+      },
+    });
+    const projected: HostedExecutionConversationMessageWake[] = [];
+
+    const outcome = await importHostedConversationMailboxItem({
+      decodePayload: createDecodedPayloadDecoder(wake),
+      async importConversationWake(input) {
+        projected.push(input.wake);
+        return { captureId: "cap_companion_pdf", metrics: { nextWakeAt: null, parserProcessed: 0 } };
+      },
+      async prepareWakeContext() {},
+      item: createResolvedConversationMailboxItem({ dedupeKey: eventId }),
+      runtime: createRuntime(),
+      vaultRoot,
+    });
+
+    expect(outcome).toMatchObject({ status: "imported" });
+    expect(projected).toEqual([wake]);
+    const [event] = (await listAssistantInputEvents({ vault: vaultRoot })).events;
+    expect(event?.content.text).toBe("Here are my lab results.");
+    expect(event?.conversation).toMatchObject({
+      accountId: expect.stringMatching(HASHED_IDENTIFIER_PATTERN),
+      actorId: null,
+      actorIsSelf: false,
+      source: "linq",
+      threadId: expect.stringMatching(HASHED_IDENTIFIER_PATTERN),
+      threadIsDirect: true,
+    });
+    expect(event?.replyTarget).toEqual({
+      channel: "linq",
+      messageId: null,
+      threadId: "chat_synthetic_direct",
+    });
+    expect(event?.content.attachmentDescriptors).toEqual([{
+      attachmentId: expect.stringMatching(HASHED_IDENTIFIER_PATTERN),
+      contentType: "application/pdf",
+      fileName: "upload.pdf",
+      kind: "document",
+      sizeBytes: 2048,
+    }]);
+    expect(event?.projection).toMatchObject({ captureId: "cap_companion_pdf", status: "succeeded" });
+    expect(JSON.stringify(event)).not.toContain("b".repeat(40));
+  });
+
+  test.each<{
+    companion: { channel: "linq" | "telegram"; contactLookupKey?: string; threadId: string };
+    texted: HostedExecutionConversationMessageWake["message"];
+  }>([
+    {
+      companion: { channel: "telegram", threadId: "tg_synthetic_direct" },
+      texted: {
+        channel: "telegram",
+        telegramMessage: {
+          attachments: [],
+          messageId: "555001",
+          schema: HOSTED_EXECUTION_TELEGRAM_MESSAGE_SCHEMA,
+          text: "Morning, quick question",
+          threadId: "tg_synthetic_direct",
+        },
+      },
+    },
+    {
+      companion: { channel: "linq", contactLookupKey: "contact_lookup_synthetic", threadId: "chat_synthetic_direct" },
+      texted: {
+        channel: "linq",
+        contactKind: "phone",
+        contactLookupKey: "contact_lookup_synthetic",
+        linqMessage: {
+          chatId: "chat_synthetic_direct",
+          from: "redacted-contact-sentinel",
+          isFromMe: false,
+          messageId: "msg_synthetic_texted",
+          parts: [{ type: "text", value: "Morning, quick question" }],
+          threadIsDirect: true,
+        },
+      },
+    },
+  ])("an app file on $companion.channel lands in the member's texted conversation", async ({ companion, texted }) => {
+    const parentRoot = await mkdtemp(path.join(tmpdir(), "murph-hosted-companion-session-"));
+    tempRoots.push(parentRoot);
+    const vaultRoot = path.join(parentRoot, "vault");
+    const importWake = async (wake: HostedExecutionConversationMessageWake, laneSeq: string) =>
+      await importHostedConversationMailboxItem({
+        decodePayload: createDecodedPayloadDecoder(wake),
+        async importConversationWake() {
+          return { captureId: null, metrics: { nextWakeAt: null, parserProcessed: 0 } };
+        },
+        async prepareWakeContext() {},
+        item: createResolvedConversationMailboxItem({
+          dedupeKey: wake.eventId, id: `mailbox_${laneSeq}`, laneSeq,
+        }),
+        runtime: createRuntime(),
+        vaultRoot,
+      });
+    const { contactLookupKey, ...directRoute } = companion;
+    await importWake(createConversationWake({ eventId: "evt_texted", message: texted }), "1");
+    await importWake(createConversationWake({
+      eventId: `companion-file:lab:${"d".repeat(64)}`,
+      message: {
+        channel: "companion",
+        ...(contactLookupKey ? { contactLookupKey } : {}),
+        directRoute,
+        file: { byteLength: 64, contentType: "application/pdf", sha256: "a".repeat(64), stagingKey: "b".repeat(40) },
+        text: "Here are my lab results.",
+      },
+    }), "2");
+
+    const [textedRef, uploadRef] = (await listAssistantInputEvents({ vault: vaultRoot })).events.map((event) =>
+      conversationRefFromAssistantInputConversation(event.conversation!));
+    const textedKey = resolveAssistantConversationLookupKey({ conversation: textedRef });
+    expect(textedKey).toEqual(expect.any(String));
+    expect(resolveAssistantConversationLookupKey({ conversation: uploadRef })).toBe(textedKey);
+    // The upload carries no actor; within one conversation key that may differ, so it resumes the session.
+    const textedSession = await resolveAssistantSession({ conversation: textedRef, createIfMissing: true, vault: vaultRoot });
+    const uploadSession = await resolveAssistantSession({ conversation: uploadRef, createIfMissing: false, vault: vaultRoot });
+    expect(uploadSession.session.sessionId).toBe(textedSession.session.sessionId);
+  });
+
+  test.each([
+    { label: "the same verified address", current: "member-lab@example.test" },
+    { label: "a changed verified address", current: "member-lab-new@example.test" },
+  ])("replies to an app file on email as a new email to $label", async ({ current }) => {
+    const parentRoot = await mkdtemp(path.join(tmpdir(), "murph-hosted-companion-email-"));
+    tempRoots.push(parentRoot);
+    const vaultRoot = path.join(parentRoot, "vault");
+    const wake = createConversationWake({
+      eventId: `companion-file:lab:${"e".repeat(64)}`,
+      message: {
+        channel: "companion",
+        directRoute: { channel: "email", deliveryTarget: "member-lab@example.test" },
+        file: { byteLength: 64, contentType: "application/pdf", sha256: "a".repeat(64), stagingKey: "b".repeat(40) },
+        text: "Here are my lab results.",
+      },
+    });
+    await importHostedConversationMailboxItem({
+      decodePayload: createDecodedPayloadDecoder(wake),
+      async importConversationWake() {
+        return { captureId: null, metrics: { nextWakeAt: null, parserProcessed: 0 } };
+      },
+      async prepareWakeContext() {},
+      item: createResolvedConversationMailboxItem({ dedupeKey: wake.eventId }),
+      runtime: createRuntime(),
+      vaultRoot,
+    });
+    const [event] = (await listAssistantInputEvents({ vault: vaultRoot })).events;
+    assert.ok(event?.replyTarget?.threadId);
+
+    await saveAssistantAutomationState(vaultRoot, {
+      autoReply: [{ channel: "email", eligibleAfter: null, enabledAt: TEST_NOW }],
+      updatedAt: TEST_NOW,
+      version: 1,
+    });
+    // Ordinary auto-reply delivers to the input's reply target as a thread binding.
+    await createAssistantOutboxIntent({
+      actorId: null,
+      bindingDelivery: { kind: "thread", target: event.replyTarget.threadId },
+      channel: "email",
+      dedupeToken: "companion-email-reply",
+      explicitTarget: null,
+      identityId: event.conversation?.accountId ?? null,
+      message: "Thanks, I read your lab results.",
+      replyToMessageId: event.replyTarget.messageId,
+      sessionId: "session_companion_email",
+      threadId: event.conversation?.threadId ?? null,
+      threadIsDirect: true,
+      turnId: "turn_companion_email",
+      turnTrigger: "automation-auto-reply",
+      vault: vaultRoot,
+    });
+    const sendEmail = vi.fn(async (_request: HostedEmailSendRequest) => {});
+    const resolveCurrentVerifiedEmailRecipient = vi.fn(async () => current);
+
+    const outcomes = await drainHostedPreparedAssistantDeliveries({
+      assistantDeliveryEffects: await collectHostedAssistantDeliverySideEffects({
+        includeBackgroundDueIntents: true,
+        vaultRoot,
+      }),
+      effectsPort: createHostedRuntimeEffectsPortStub({ resolveCurrentVerifiedEmailRecipient, sendEmail }),
+      vaultRoot,
+      wake,
+    });
+
+    expect(outcomes).toEqual([expect.objectContaining({ deliveryChannel: "email", deliveryStatus: "sent" })]);
+    expect(sendEmail).toHaveBeenCalledOnce();
+    const request = sendEmail.mock.calls[0]![0];
+    expect(request).toMatchObject({ replyToMessageId: null, targetKind: "thread" });
+    // The Worker accepts only a serialized thread target; this one starts a new email to the current address.
+    expect(parseHostedEmailThreadTarget(request.target)).toMatchObject({
+      cc: [],
+      lastMessageId: null,
+      references: [],
+      to: [current],
+    });
   });
 
   test("keeps staged link-only Linq input imported when projection is interrupted", async () => {
@@ -354,6 +575,7 @@ describe("hosted mailbox conversation import adapter", () => {
     assert.deepEqual(outcome.linqDeliveryContext, {
       directRecipientPhoneNumber: "redacted-contact-sentinel",
       fromPhoneNumber: null,
+      mailboxItemId: "mailbox_item_conversation_001",
       replyToMessageId: "msg_synthetic_projection_failure",
       routeAuthority: null,
       service: null,
@@ -1897,6 +2119,7 @@ describe("hosted mailbox conversation import adapter", () => {
         linqDeliveryContext: {
           directRecipientPhoneNumber: "redacted-contact-sentinel",
           fromPhoneNumber: null,
+          mailboxItemId: "mailbox_item_conversation_001",
           replyToMessageId: "msg_notify_failure",
           routeAuthority: null,
           service: null,

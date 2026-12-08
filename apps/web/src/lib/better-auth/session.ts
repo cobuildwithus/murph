@@ -1,4 +1,7 @@
 import "server-only";
+import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
+import { recordSignedInRuntimeActivity } from "../hosted-execution/runtime-return";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isNativeError } from "node:util/types";
 import { Prisma, type HostedAuthRecord, type PrismaClient } from "@prisma/client";
@@ -27,45 +30,59 @@ export async function readHostedAuthSession(input: {
   credential: string; transport: HostedAuthTransport; refresh?: boolean;
   purpose?: "account-deletion";
 }) {
-  const headers = input.transport === "browser"
-    ? new Headers({ cookie: `${hostedAuthCookieName(process.env.NODE_ENV === "production")}=${input.credential}` })
-    : new Headers({ authorization: `Bearer ${input.credential}` });
-  const auth = createSessionAuth(input);
-  const result = await auth.api.getSession({ headers, query: { disableRefresh: !input.refresh }, returnHeaders: true });
-  if (!result.response) return { session: null, headers: result.headers };
-  const { session, user } = result.response;
-  const row = await input.prisma.hostedAuthRecord.findUnique({ where: { model_id: { model: "session", id: session.id } } });
-  if (!row) return { session: null, headers: result.headers };
-  const current = await openAuthRecord(row, input.prisma);
-  if (current.userId !== user.id || current.token !== session.token
-    || !(current.expiresAt instanceof Date) || current.expiresAt <= new Date()) return { session: null, headers: result.headers };
-  const member = await readHostedMemberCoreState({ memberId: user.id, prisma: input.prisma });
-  if (!member) return { session: null, headers: result.headers };
-  // Suspension fences runtime access, but must not prevent an authenticated
-  // owner from finishing deletion after a provider failure.
-  if (input.purpose !== "account-deletion") assertHostedMemberNotSuspended(member);
-  const proof: HostedAuthSessionProof = {
-    credentialDigest: credentialDigest(input.credential), expiresAt: current.expiresAt, row,
-  };
-  return { headers: result.headers, session: {
-    member, sessionId: row.id, expiresAt: current.expiresAt,
-    primaryAuthenticatedAt: current.primaryAuthenticatedAt instanceof Date ? current.primaryAuthenticatedAt : null, proof,
-  } };
+  return runWithHostedDomainRootUnwrapCache(async () => {
+    const headers = input.transport === "browser"
+      ? new Headers({ cookie: `${hostedAuthCookieName(process.env.NODE_ENV === "production")}=${input.credential}` })
+      : new Headers({ authorization: `Bearer ${input.credential}` });
+    const auth = createSessionAuth(input);
+    const result = await auth.api.getSession({ headers, query: { disableRefresh: !input.refresh }, returnHeaders: true });
+    if (!result.response) return { session: null, headers: result.headers };
+    const { session, user } = result.response;
+    const row = await input.prisma.hostedAuthRecord.findUnique({ where: { model_id: { model: "session", id: session.id } } });
+    if (!row) return { session: null, headers: result.headers };
+    const current = await openAuthRecord(row, input.prisma);
+    if (current.userId !== user.id || current.token !== session.token
+      || !(current.expiresAt instanceof Date) || current.expiresAt <= new Date()) return { session: null, headers: result.headers };
+    const member = await readHostedMemberCoreState({ memberId: user.id, prisma: input.prisma });
+    if (!member) return { session: null, headers: result.headers };
+    // Suspension fences runtime access, but must not prevent an authenticated
+    // owner from finishing deletion after a provider failure.
+    if (input.purpose !== "account-deletion") assertHostedMemberNotSuspended(member);
+    if (input.transport === "browser" && !input.purpose) await recordSignedInRuntimeActivity(input.prisma, user.id);
+    const proof: HostedAuthSessionProof = {
+      credentialDigest: credentialDigest(input.credential), expiresAt: current.expiresAt, row,
+    };
+    return { headers: result.headers, session: {
+      member, sessionId: row.id, expiresAt: current.expiresAt,
+      primaryAuthenticatedAt: current.primaryAuthenticatedAt instanceof Date ? current.primaryAuthenticatedAt : null, proof,
+    } };
+  });
 }
 
-// The reader already authenticated every field. Exact snapshot comparison
-// rechecks revocation, renewal and tampering without a provider/KMS call under
-// locks. Changed ciphertext requires a fresh read, never a blind re-seal.
-export async function assertHostedAuthSessionCurrentTx(input: {
+interface SessionRecheck {
   credential: string; memberId: string; sessionId: string; proof: HostedAuthSessionProof;
   prisma: Prisma.TransactionClient; now?: Date;
-}): Promise<void> {
+}
+
+export function assertHostedAuthSessionCurrentTx(input: SessionRecheck): Promise<void> {
+  return recheckSession(input, "write");
+}
+
+export function assertHostedAuthSessionCurrentForRead(input: SessionRecheck): Promise<void> {
+  return recheckSession(input, "read");
+}
+
+// The reader already authenticated every field. Comparing the snapshot needs no
+// provider call. Only a pending mutation needs to fence changes until commit.
+async function recheckSession(input: SessionRecheck, access: "read" | "write"): Promise<void> {
   const { proof } = input;
   if (proof.row.model !== "session" || proof.row.id !== input.sessionId || proof.row.memberId !== input.memberId
     || proof.expiresAt <= (input.now ?? new Date())
     || !timingSafeEqual(proof.credentialDigest, credentialDigest(input.credential))) throw authRequired();
-  await lockHostedMemberRow(input.prisma, input.memberId, { timeoutMs: 5_000, noKeyUpdate: true });
-  await input.prisma.$queryRaw`SELECT id FROM hosted_auth_record WHERE model = 'session' AND id = ${input.sessionId} FOR UPDATE`;
+  if (access === "write") {
+    await lockHostedMemberRow(input.prisma, input.memberId, { timeoutMs: 5_000, noKeyUpdate: true });
+    await input.prisma.$queryRaw`SELECT id FROM hosted_auth_record WHERE model = 'session' AND id = ${input.sessionId} FOR UPDATE`;
+  }
   const [row, member] = await Promise.all([
     input.prisma.hostedAuthRecord.findUnique({ where: { model_id: { model: "session", id: input.sessionId } } }),
     readHostedMemberCoreState({ memberId: input.memberId, prisma: input.prisma }),
@@ -151,6 +168,7 @@ function observedSessionErrorCategory(error: unknown) {
   }
   switch (prototype) {
     case AuthRecordChangedError.prototype: return "auth_record_changed";
+    case ContractValidationError.prototype:
     case TypeError.prototype: return "native_type";
     case RangeError.prototype: return "native_range";
     case SyntaxError.prototype: return "native_syntax";

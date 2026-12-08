@@ -20,9 +20,9 @@
       "types": "./dist/auth.d.ts",
       "default": "./dist/auth.js"
     },
-    "./voice-control": {
-      "types": "./dist/voice-control.d.ts",
-      "default": "./dist/voice-control.js"
+    "./provider-webhook-events": {
+      "types": "./dist/provider-webhook-events.d.ts",
+      "default": "./dist/provider-webhook-events.js"
     },
     "./runtime-owner": {
       "types": "./dist/runtime-owner.d.ts",
@@ -199,6 +199,10 @@
     "./usage-diagnostics": {
       "types": "./dist/usage-diagnostics.d.ts",
       "default": "./dist/usage-diagnostics.js"
+    },
+    "./request-input": {
+      "types": "./dist/request-input.d.ts",
+      "default": "./dist/request-input.js"
     }
   },
   "files": [
@@ -216,7 +220,7 @@
     "node": ">=24.22.1"
   },
   "dependencies": {
-    "@junction-api/sdk": "1.2.0",
+    "@junction-api/sdk": "2.0.0",
     "@murphai/clinical-records": "workspace:*",
     "@murphai/contracts": "workspace:*",
     "@murphai/core": "workspace:*",
@@ -225,7 +229,7 @@
     "@murphai/health-metrics": "workspace:*",
     "@murphai/importers": "workspace:*",
     "@murphai/runtime-state": "workspace:*",
-    "sharp": "0.35.5",
-    "zod": "^4.5.4"
+    "sharp": "0.35.6",
+    "zod": "^4.6.7"
   }
 }

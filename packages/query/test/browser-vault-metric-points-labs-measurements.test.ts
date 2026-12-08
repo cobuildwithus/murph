@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  QUERY_DB_RELATIVE_PATH,
+  QUERY_PROJECTION_SECTION_RELATIVE_PATHS,
   openSqliteRuntimeDatabase,
 } from "@murphai/runtime-state/node";
 import { test } from "vitest";
@@ -81,7 +81,7 @@ async function createBrowserVaultReplicaFromVault(input: CreateReplicaInput) {
 
 test("browser-vault metric points project manual measurements, metric samples, and blood-test results through one primitive", async () => {
   const replica = await createBrowserVaultReplicaFromVault({
-    generatedAt: "2026-05-02T12:00:00.000Z",
+    generatedAt: "2026-05-04T12:00:00.000Z",
     sourceBundleHash: "f".repeat(64),
     vault: createVaultReadModel({
       entities: [
@@ -259,6 +259,26 @@ test("browser-vault metric points project manual measurements, metric samples, a
 
   assert.equal(client.metrics.series({ metricKey: "body-weight" }).length, 1);
   assert.equal(client.metrics.latestRow({ metricKey: "apob" })?.sourceKind, "test-result");
+});
+
+test("Apple Health mindful-minute daily sums keep their provider and local date in the replica", async () => {
+  const date = "2026-05-01";
+  const replica = await createBrowserVaultReplicaFromVault({
+    generatedAt: "2026-05-03T12:00:00Z", sourceBundleHash: "f".repeat(64),
+    vault: createVaultReadModel({ metadata: null, vaultRoot: "browser://vault", entities: [
+      createEvent("evt_mindful_daily", "observation", {
+        occurredAt: "2026-05-02T01:45:00Z", attributes: {
+          metric: "mindfulness-minutes", dayKey: date, source: "device", observationGrain: "summary",
+          dataOrigin: { sourceProviderSlug: "apple_health_kit" }, unit: "minutes", value: 19,
+        },
+      }),
+    ] }),
+  });
+  const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).metrics.series({
+    metricKey: "mindfulness-minutes", grain: "day",
+  });
+  assert.deepEqual(rows.map(row => [row.date, row.value, row.unit, row.statistic, row.sourceLabel]),
+    [[date, 19, "minutes", "value", "Apple Health Kit"]]);
 });
 
 test("browser-vault replica surfaces custom observation metrics without catalog enrollment", async () => {
@@ -953,6 +973,38 @@ test("browser-vault metric selections can use old requested points while metric 
   assert.equal(Number((progress.currentValue ?? NaN).toFixed(1)), 81.6);
 });
 
+test("browser-vault selections keep height and weight of any age without a goal while rows stay lookback bounded", async () => {
+  const replica = await createBrowserVaultReplicaFromVault({
+    generatedAt: "2026-05-02T12:00:00.000Z",
+    sourceBundleHash: "f".repeat(64),
+    vault: createVaultReadModel({
+      entities: [
+        createEvent("evt_old_body", "measurement", {
+          occurredAt: "2019-03-01T07:30:00.000Z",
+          title: "Old body check",
+          attributes: {
+            measurements: [
+              { metric: "body_weight", value: 180, unit: "lb" },
+              { metric: "height", value: 66, unit: "in" },
+              { metric: "waist", value: 80, unit: "cm" },
+            ],
+            source: "manual",
+          },
+        }),
+      ],
+      metadata: null,
+      vaultRoot: "browser://vault",
+    }),
+  });
+
+  const client = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica));
+  assert.deepEqual(client.metrics.series({ metricKey: "body-weight" }), []);
+  assert.deepEqual(client.metrics.series({ metricKey: "body-height" }), []);
+  assert.equal(Number((client.metricSelections.get("body-weight")?.value ?? NaN).toFixed(1)), 81.6);
+  assert.equal(Number((client.metricSelections.get("body-height")?.value ?? NaN).toFixed(2)), 167.64);
+  assert.equal(client.metricSelections.get("waist-circumference")?.value ?? null, null, "other body metrics keep the lookback");
+});
+
 test("browser-vault series and selection normalize lean body mass from pounds and kilograms", async () => {
   const replica = await createBrowserVaultReplicaFromVault({
     generatedAt: "2026-05-02T12:00:00.000Z",
@@ -1100,7 +1152,7 @@ test("query projection rebuild stores shared event and wearable metric points in
     const rebuilt = await rebuildQueryProjection(vaultRoot);
     assert.equal(rebuilt.schemaVersion, "murph.query-projection");
 
-    const database = openSqliteRuntimeDatabase(path.join(vaultRoot, QUERY_DB_RELATIVE_PATH), {
+    const database = openSqliteRuntimeDatabase(path.join(vaultRoot, QUERY_PROJECTION_SECTION_RELATIVE_PATHS.metrics), {
       create: false,
       readOnly: true,
     });

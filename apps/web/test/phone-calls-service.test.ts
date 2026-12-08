@@ -1,3 +1,4 @@
+import { withJsonError } from "@/src/lib/hosted-onboarding/http";
 import type { HostedPhoneCall } from "@prisma/client";
 import type {
   HostedPhoneCallBrief,
@@ -600,39 +601,6 @@ describe("createHostedPhoneCall", () => {
     expect(runtime.startCalls).toEqual([]);
   });
 
-  it("replays duplicate request keys for the same member without starting another provider call", async () => {
-    const existing = buildHostedPhoneCall({
-      id: "hpc_existing",
-      providerCallId: "retell_existing",
-      status: "calling",
-    });
-    existing.briefEncrypted = await encryptHostedPhoneCallBrief({
-      callId: existing.id,
-      memberId: existing.memberId,
-      value: VALID_BRIEF,
-    });
-    const store = createPhoneCallStore({
-      existing,
-    });
-    const runtime = createPhoneCallRuntime({ providerCallId: "retell_unused" });
-
-    const response = await createHostedPhoneCall({
-      brief: VALID_BRIEF,
-      memberId: existing.memberId,
-      prisma: store.prisma,
-      requestKey: existing.requestKey,
-      runtime: runtime.runtime,
-    });
-
-    expect(response).toEqual({
-      phoneCallId: "hpc_existing",
-      status: "calling",
-    });
-    expect(store.createCalls).toEqual([]);
-    expect(runtime.startCalls).toEqual([]);
-    expect(store.updateManyCalls).toEqual([]);
-  });
-
   it("replays an existing call before running new-call prerequisites", async () => {
     const existing = buildHostedPhoneCall({
       id: "hpc_existing",
@@ -665,6 +633,7 @@ describe("createHostedPhoneCall", () => {
     expect(transferNumberResolver).not.toHaveBeenCalled();
     expect(store.createCalls).toEqual([]);
     expect(runtime.startCalls).toEqual([]);
+    expect(store.updateManyCalls).toEqual([]);
   });
 
   it("rearms stored unsafe cleanup authority without another provider create", async () => {
@@ -2294,16 +2263,15 @@ describe("createHostedPhoneCall", () => {
     });
     const runtime = createPhoneCallRuntime({ providerCallId: "retell_unused" });
 
-    await expect(createHostedPhoneCallDirect({
+    const failure = await createHostedPhoneCallDirect({
       brief: VALID_BRIEF,
       memberId: pending.memberId,
       prisma: store.prisma,
       requestKey: "phone_call_request_new",
       runtime: runtime.runtime,
-    })).rejects.toMatchObject({
-      code: "HOSTED_PHONE_CALL_START_PENDING",
-      retryable: true,
-    });
+    }).catch(error => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((await withJsonError(async () => { throw failure; })()).status).toBe(500);
 
     expect(store.createCalls).toEqual([]);
     expect(runtime.startCalls).toEqual([]);
@@ -2332,6 +2300,7 @@ describe("createHostedPhoneCall", () => {
       runtime: runtime.runtime,
     })).rejects.toMatchObject({
       code: "HOSTED_PHONE_CALL_START_PENDING",
+      httpStatus: 409,
       retryable: true,
     });
 
@@ -2425,7 +2394,7 @@ describe("createHostedPhoneCall", () => {
     expect(reconciliationWorkflowStarter).toHaveBeenCalledOnce();
   });
 
-  it("fails closed when a duplicate request key carries a different brief", async () => {
+  it("returns the first call when a replay rewords its brief", async () => {
     const existing = buildHostedPhoneCall({
       providerCallId: "retell_existing",
       status: "calling",
@@ -2441,6 +2410,26 @@ describe("createHostedPhoneCall", () => {
         goal: "Ask whether the office is open on Friday, June 26, 2026.",
         successCriteria: "The office confirms whether it is open that Friday.",
       },
+      memberId: existing.memberId,
+      prisma: store.prisma,
+      requestKey: existing.requestKey,
+      runtime: runtime.runtime,
+    })).resolves.toMatchObject({ phoneCallId: existing.id, status: "calling" });
+
+    expect(runtime.startCalls).toEqual([]);
+    expect(store.updateManyCalls).toEqual([]);
+  });
+
+  it("fails closed when a duplicate request key names another number", async () => {
+    const existing = buildHostedPhoneCall({
+      providerCallId: "retell_existing",
+      status: "calling",
+    });
+    const store = createPhoneCallStore({ existing });
+    const runtime = createPhoneCallRuntime({ providerCallId: "retell_unused" });
+
+    await expect(createHostedPhoneCall({
+      brief: { ...VALID_BRIEF, to: { ...VALID_BRIEF.to, phoneNumber: "+15555550188" } },
       memberId: existing.memberId,
       prisma: store.prisma,
       requestKey: existing.requestKey,
@@ -2551,7 +2540,7 @@ describe("createHostedPhoneCall", () => {
     expect(store.createCalls).toEqual([]);
   });
 
-  it("fails closed when a scheduled occurrence retry changes the brief", async () => {
+  it("returns the first call when a scheduled occurrence retry changes the brief", async () => {
     const existing = buildHostedPhoneCall({
       providerCallId: "retell_existing",
       requestKey: SCHEDULED_REQUEST_KEY,
@@ -2570,7 +2559,7 @@ describe("createHostedPhoneCall", () => {
       prisma: store.prisma,
       requestKey: SCHEDULED_REQUEST_KEY,
       runtime: runtime.runtime,
-    })).rejects.toThrow("request key collision");
+    })).resolves.toMatchObject({ phoneCallId: existing.id, status: "calling" });
 
     expect(runtime.startCalls).toEqual([]);
     expect(store.createCalls).toEqual([]);
@@ -3512,38 +3501,6 @@ describe("createHostedPhoneCall", () => {
       status: "completed",
     });
     expect(reconciliationWorkflowStarter).toHaveBeenCalledOnce();
-  });
-
-  it("resolves audience without enabling transfer when the brief disallows transfer", async () => {
-    const created = buildHostedPhoneCall();
-    const store = createPhoneCallStore({ created });
-    const runtime = createPhoneCallRuntime({ providerCallId: "retell_call_123" });
-    let resolverCalls = 0;
-    const brief: HostedPhoneCallBrief = {
-      ...VALID_BRIEF,
-      allowTransferToUser: false,
-    };
-
-    await createHostedPhoneCall({
-      brief,
-      memberId: "member_1",
-      prisma: store.prisma,
-      requestKey: "phone_call_request_1",
-      runtime: runtime.runtime,
-      transferNumberResolver: async () => {
-        resolverCalls += 1;
-        return "+12125550000";
-      },
-    });
-
-    expect(resolverCalls).toBe(1);
-    expect(runtime.startCalls).toEqual([{
-      callAudience: "third_party",
-      brief,
-      id: store.createCalls[0]!.data.id,
-      memberId: "member_1",
-      transferNumber: null,
-    }]);
   });
 
   it("forces transfer off for a container-shaped call before private-number lookup", async () => {

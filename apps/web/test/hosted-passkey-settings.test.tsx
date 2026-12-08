@@ -45,6 +45,15 @@ test("new unprotected account offers initial setup", async () => {
   await rendered.cleanup();
 });
 
+test("retired passkeys with a saved key offer recovery", async () => {
+  const rendered = await renderClientComponent(createElement(HostedPasskeySettings, {
+    authenticated: true, enrollmentEnabled: true, secureApprovalStatus: { status: "not_configured", method: "recovery" },
+  }));
+  expect(rendered.container.textContent).toContain("Replacement required");
+  expect(buttons(rendered.container)).toEqual(["Use a recovery key"]);
+  await rendered.cleanup();
+});
+
 test("unavailable status stays closed without setup, restoration or migration actions", async () => {
   const rendered = await renderClientComponent(createElement(HostedPasskeySettings, {
     authenticated: true, enrollmentEnabled: true, secureApprovalStatus: { status: "unavailable" },

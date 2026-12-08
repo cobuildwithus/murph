@@ -279,6 +279,41 @@ model DeviceBrowserAssertionNonce {
   @@map("device_browser_assertion_nonce")
 }
 
+// Public discovery facts only; no member identity, query text, or location cell.
+model ClinicalDoctorLookupCache {
+  queryHash String   @id @map("query_hash")
+  status    String
+  result    Json
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([expiresAt])
+  @@map("clinical_doctor_lookup_cache")
+}
+
+model ClinicalDoctorOfficeRequest {
+  id                String       @id
+  memberId          String       @map("member_id")
+  officeKey         String       @map("office_key")
+  doctorDisplayName String       @map("doctor_display_name")
+  npi               String?
+  practiceName      String?      @map("practice_name")
+  city              String?
+  state             String?
+  postalCode        String?      @map("postal_code")
+  websiteUrl        String?      @map("website_url")
+  matchSource       String       @map("match_source")
+  alertSentAt       DateTime?    @map("alert_sent_at")
+  createdAt         DateTime     @default(now()) @map("created_at")
+  member            HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, officeKey])
+  @@index([createdAt])
+  @@index([memberId, createdAt])
+  @@map("clinical_doctor_office_request")
+}
+
 model ClinicalRecordConnectIntent {
   claimHash                String       @id @map("claim_hash")
   memberId                 String       @map("member_id")
@@ -299,7 +334,8 @@ model ClinicalRecordOauthSession {
   stateHash                String       @id @map("state_hash")
   memberId                 String       @map("member_id")
   webSessionId             String       @map("web_session_id")
-  connectIntentClaimHash   String       @map("connect_intent_claim_hash")
+  appReturn                String?      @map("app_return")
+  connectIntentClaimHash   String?      @map("connect_intent_claim_hash")
   providerDirectoryEntryId String       @map("provider_directory_entry_id")
   fhirBaseHash             String       @map("fhir_base_hash")
   tokenEndpoint            String       @map("token_endpoint")
@@ -318,6 +354,52 @@ model ClinicalRecordOauthSession {
   @@map("clinical_record_oauth_session")
 }
 
+model AppleClinicalEnrollment {
+  memberId       String   @id @map("member_id")
+  enrollmentId   String   @unique @map("enrollment_id") @db.Uuid
+  digestKeyId    String   @map("digest_key_id")
+  connectedAt    DateTime @default(now()) @map("connected_at")
+  lastCheckedAt  DateTime? @map("last_checked_at")
+  lastActivityAt DateTime? @map("last_activity_at")
+  lastState      String   @default("ready") @map("last_state")
+  lastAddedCount Int?     @map("last_added_count")
+  member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  charts         AppleClinicalChart[]
+
+  @@map("apple_clinical_enrollment")
+}
+
+model AppleClinicalChart {
+  enrollmentId String @map("enrollment_id") @db.Uuid
+  chartKey     String @map("chart_key")
+  enrollment   AppleClinicalEnrollment @relation(fields: [enrollmentId], references: [enrollmentId], onDelete: Cascade)
+
+  @@id([enrollmentId, chartKey])
+  @@map("apple_clinical_chart")
+}
+
+model AppleClinicalBatch {
+  memberId      String    @map("member_id")
+  batchId       String    @map("batch_id") @db.Uuid
+  enrollmentId  String    @map("enrollment_id") @db.Uuid
+  digest        String
+  byteLength    Int       @map("byte_length")
+  chartKey      String?   @map("chart_key")
+  stageId       String?   @map("stage_id")
+  mailboxItemId String    @map("mailbox_item_id")
+  readWorkspaceVersion BigInt? @map("read_workspace_version")
+  acceptedAt    DateTime  @map("accepted_at")
+  expiresAt     DateTime  @map("expires_at")
+  status        String    @default("queued")
+  outcome       Json?
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, batchId])
+  @@index([memberId, status])
+  @@index([expiresAt])
+  @@map("apple_clinical_batch")
+}
+
 model ClinicalRecordConnection {
   id                       String                           @id
   memberId                 String                           @map("member_id")
@@ -327,6 +409,10 @@ model ClinicalRecordConnection {
   fhirBaseUrlEncrypted     String                           @map("fhir_base_url_encrypted")
   fhirBaseHash             String                           @map("fhir_base_hash")
   status                   String                           @default("active")
+  /// True identifies the replacement Epic profile. Both historical NULL and explicit false use legacy admission.
+  requiresProcessorApprovals Boolean?                       @map("requires_processor_approvals")
+  /// Credential epoch of the last accepted complete baseline for replacement ongoing access.
+  baselineTokenVersion     Int?                             @map("baseline_token_version")
   patientBindingEncrypted  String?                          @map("patient_binding_encrypted")
   patientIdEncrypted       String?                          @map("patient_id_encrypted")
   accessTokenEncrypted     String?                          @map("access_token_encrypted")
@@ -357,6 +443,16 @@ model ClinicalRecordConnection {
 }
 
 model ClinicalRecordRetrievalRun {
+  // Frozen together at eligible daily admission. NULL is silent for all legacy and member runs.
+  notificationTokenVersion Int? @map("notification_token_version")
+  notificationRouteKey String? @map("notification_route_key")
+  notificationSettingRevision Int? @map("notification_setting_revision")
+  // Private proof can precede acceptance. Published and scheduled survive mailbox retention.
+  notificationCoverage String? @map("notification_coverage")
+  notificationTurnId String? @map("notification_turn_id")
+  notificationSnapshotId String? @map("notification_snapshot_id")
+  notificationDeferral String? @map("notification_deferral")
+  notificationRetryAt DateTime? @map("notification_retry_at")
   id                   String                           @id
   memberId             String                           @map("member_id")
   connectionId         String                           @map("connection_id")
@@ -369,8 +465,6 @@ model ClinicalRecordRetrievalRun {
   fetchedBytes         Int                              @default(0) @map("fetched_bytes")
   egressBytes          Int                              @default(0) @map("egress_bytes")
   providerRequestCount Int                              @default(0) @map("provider_request_count")
-  importedCount        Int                              @default(0) @map("imported_count")
-  reviewCount          Int                              @default(0) @map("review_count")
   lastErrorCode        String?                          @map("last_error_code")
   outcomeCountsJson    Json?                            @map("outcome_counts_json")
   createdAt            DateTime                         @default(now()) @map("created_at")
@@ -424,6 +518,11 @@ model HostedWebInternalRequestNonce {
   @@index([userId, expiresAt])
   @@index([expiresAt])
   @@map("hosted_web_internal_request_nonce")
+}
+
+enum ClinicalRecordMessageMode {
+  off
+  detail
 }
 
 enum HostedBillingStatus {
@@ -584,18 +683,53 @@ model CompanionPushRoute {
   topic          String
   alertsAllowed  Boolean      @map("alerts_allowed")
   gameSessionId  String?      @map("game_session_id")
+  gameReminders  Boolean      @default(false) @map("game_reminders")
+  // The phone's "Reopen reminders" switch. null: this build has not reported it; treated as on.
+  reopenReminders Boolean?    @map("reopen_reminders")
   updatedAt      DateTime     @map("updated_at")
   member         HostedMember @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@unique([environment, topic, token], map: "companion_push_route_address_key")
   @@map("companion_push_route")
 }
 
+// One row per "Open Murph" push claimed for a member whose phone stopped
+// sending Apple Health data. The key is the idempotency key. Holds no content.
+model AppleHealthReopenPush {
+  userId           String       @map("user_id")
+  // The member's last Apple Health delivery: the start of this silence.
+  episodeStartedAt DateTime     @map("episode_started_at")
+  step             Int
+  // claimed | sent | failed | unregistered | superseded
+  outcome          String
+  createdAt        DateTime     @default(now()) @map("created_at")
+  member           HostedMember @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, episodeStartedAt, step])
+  @@map("apple_health_reopen_push")
+}
+
 model HostedMember {
+  appleClinicalEnrollment AppleClinicalEnrollment?
+  appleClinicalBatches AppleClinicalBatch[]
+  runtimeLastInteractionAt       DateTime?                       @map("runtime_last_interaction_at")
+  runtimeDormantAt               DateTime?                       @map("runtime_dormant_at")
+  clinicalRecordMessageMode      ClinicalRecordMessageMode       @default(detail) @map("clinical_record_message_mode")
+  clinicalRecordMessageRevision  Int                             @default(0) @map("clinical_record_message_revision")
+  accountDeletionRequest HostedAccountDeletionRequest?
+  customConnections HostedMcpConnection[]
+  customConnectionActions HostedMcpActionRequest[]
   gameInvitations GameInvitee[] @relation("GameInviteeMember")
   chatHostedGames Game[] @relation("GameChatContainer")
   companionLastContactAt         DateTime?                       @map("companion_last_contact_at")
+  companionAppPlatform           String?                         @map("companion_app_platform")
+  companionAppVersion            String?                         @map("companion_app_version")
+  companionAppBuild              String?                         @map("companion_app_build")
+  companionOsVersion             String?                         @map("companion_os_version")
+  companionDeviceModel           String?                         @map("companion_device_model")
   companionLastForegroundAt      DateTime?                       @map("companion_last_foreground_at")
   companionPushRoute             CompanionPushRoute?
+  appleHealthReopenPushes        AppleHealthReopenPush[]
   authRecords                    HostedAuthRecord[]
   id                             String                          @id
   billingStatus                  HostedBillingStatus             @default(not_started) @map("billing_status")
@@ -627,6 +761,9 @@ model HostedMember {
   groupJournalCaptureEnabled      Boolean?                       @map("group_journal_capture_enabled")
   groupJournalCaptureConsentRequestedAt DateTime?                @map("group_journal_capture_consent_requested_at")
   suspendedAt                    DateTime?                       @map("suspended_at")
+  /// How the first-party account was first signed in to: email, phone or telegram. Written once by the sign-in
+  /// that claims the member; later sign-in method changes never touch it. Null: not known to be phone or Telegram.
+  firstSignInMethod              String?                         @map("first_sign_in_method")
   createdAt                      DateTime                        @default(now()) @map("created_at")
   updatedAt                      DateTime                        @updatedAt @map("updated_at")
   invites                        HostedInvite[]                 @relation("HostedInviteMember")
@@ -643,6 +780,7 @@ model HostedMember {
   routing                        HostedMemberRouting?
   billingRef                     HostedMemberBillingRef?
   subscriptionCheckouts          HostedMemberSubscriptionCheckout[]
+  acceptedSubscriptions          HostedMemberAcceptedSubscription[]
   emailAuthorization             HostedMemberEmailAuthorization?
   emailPublicBootstrapAttempts   HostedEmailPublicBootstrapAttempt[]
   hostedMailboxItems             HostedMailboxItem[]
@@ -675,6 +813,7 @@ model HostedMember {
   connectedAppsSession           HostedConnectedAppsSession?
   connectedAppConnectIntents     HostedConnectedAppConnectIntent[]
   clinicalRecordConnectIntents       ClinicalRecordConnectIntent[]
+  clinicalDoctorOfficeRequests       ClinicalDoctorOfficeRequest[]
   clinicalRecordOauthSessions        ClinicalRecordOauthSession[]
   clinicalRecordConnections          ClinicalRecordConnection[]
   clinicalRecordRetrievalRuns        ClinicalRecordRetrievalRun[]
@@ -684,6 +823,34 @@ model HostedMember {
   computerHandoffs               HostedComputerHandoff[]
   conversationPolls              HostedConversationPoll[]
   gameProfile                    GameProfile?
+  progressAwards                 GameProgressAward[] @relation("ProgressAwardOwner")
+  progressAwardsAbout            GameProgressAward[] @relation("ProgressAwardSubject")
+  progressMeasures               GameProgressMeasure[]
+  progressPics                   GameProgressPic[]
+  progressShares                 GameProgressShare[]
+  progressSharePhotos            GameProgressSharePhoto[]
+  healthProfilePins              HealthProfilePin[]
+  healthWorkingOn                HealthWorkingOn[]
+  healthTimeEntries              HealthTimeEntry[]
+  healthCommitments              HealthCommitment[]
+  healthIdeaSnoozes              HealthIdeaSnooze[]
+  healthCommitmentReminder       HealthCommitmentReminder?
+  healthWorkingOnCheers          HealthWorkingOnCheer[]
+  healthActivities               HealthActivity[]
+  healthPosts                    HealthPost[]
+  healthPostComments             HealthPostComment[]             @relation("HealthCommentAuthor")
+  healthPostCommentsReceived     HealthPostComment[]             @relation("HealthCommentRecipient")
+  healthPostCheers               HealthPostCheer[]
+  healthPostAttachments          HealthPostAttachment[]
+  healthFeedHides                HealthFeedHide[]                @relation("HealthHideOwner")
+  healthFeedHiddenBy             HealthFeedHide[]                @relation("HealthHideSubject")
+  healthYouCache                 HealthYouCache?
+  healthAgeNotice                HealthAgeNotice?
+  healthAgeWeeks                 HealthAgeWeek[]
+  healthNotificationRead        HealthNotificationRead?
+  healthWinSets                  HealthWinSet[]
+  healthWinNudge                 HealthWinNudge?
+  progressTaskMeasures           GameProgressTaskMeasure[]
   phoneCalls                     HostedPhoneCall[]
   physicalNotes                  HostedPhysicalNote[]
   physicalNoteRecoveries         HostedPhysicalNoteRecovery[]
@@ -719,7 +886,6 @@ model HostedProductFeedback {
   id                          String       @id
   memberId                    String?      @map("member_id")
   kind                        String
-  relatedChangelogItemIdsJson Json         @map("related_changelog_item_ids_json")
   summary                     String?
   createdAt                   DateTime     @default(now()) @map("created_at")
   member                      HostedMember? @relation(fields: [memberId], references: [id], onDelete: Cascade)
@@ -862,7 +1028,6 @@ model HostedComputerRun {
   lastUrl                    String?                        @map("last_url")
   lastTitle                  String?                        @map("last_title")
   awaitingReason             HostedComputerAwaitingReason?  @map("awaiting_reason")
-  awaitingMessage            String?                        @map("awaiting_message")
   suggestedReply             String?                        @map("suggested_reply")
   pausedAt                   DateTime?                      @map("paused_at")
   resumeAfterMailboxLaneSeq  BigInt?                        @map("resume_after_mailbox_lane_seq")
@@ -984,9 +1149,6 @@ model HostedMemberIdentity {
   phoneNumberEncrypted                String?      @map("phone_number_encrypted")
   phoneNumberVerifiedAt               DateTime?    @map("phone_number_verified_at")
   signupPhoneNumberEncrypted          String?      @map("signup_phone_number_encrypted")
-  signupPhoneCodeSentAt               DateTime?    @map("signup_phone_code_sent_at")
-  signupPhoneCodeSendAttemptId        String?      @map("signup_phone_code_send_attempt_id")
-  signupPhoneCodeSendAttemptStartedAt DateTime?    @map("signup_phone_code_send_attempt_started_at")
   createdAt                           DateTime     @default(now()) @map("created_at")
   updatedAt                           DateTime     @updatedAt @map("updated_at")
   member                              HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
@@ -1069,6 +1231,19 @@ model HostedMemberBillingRef {
   member                        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
 
   @@map("hosted_member_billing_ref")
+}
+
+// Historical acceptance is separate from created Checkout sessions. Ciphertext retains
+// the same member-bound billing subscription field context for future reindexing.
+model HostedMemberAcceptedSubscription {
+  memberId String @map("member_id")
+  stripeSubscriptionLookupKey String @map("stripe_subscription_lookup_key")
+  stripeSubscriptionIdEncrypted String @map("stripe_subscription_id_encrypted")
+  createdAt DateTime @default(now()) @map("created_at")
+  member HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, stripeSubscriptionLookupKey])
+  @@map("hosted_member_accepted_subscription")
 }
 
 model HostedMemberSubscriptionCheckout {
@@ -1295,10 +1470,9 @@ model HostedUserCryptoAudit {
 /// Runtime authority and exact cleanup target survive canonical member deletion.
 /// No expiry grants replacement authority; retirement requires adapter proof.
 model HostedRuntimeOwner {
+  appleClinicalEnrollmentId String? @map("apple_clinical_enrollment_id") @db.Uuid
+  // Sticky until trusted recap finalization or invocation turnover; no game FK.
   userId                    String   @id @map("user_id")
-  // Retired migration metadata; retained for a later contract migration.
-  migrationPhase            String   @default("legacy") @map("migration_phase")
-  migrationId               String?  @map("migration_id")
   generation                BigInt   @default(0)
   attemptId                 String?  @map("attempt_id")
   phase                     String   @default("idle")
@@ -1310,6 +1484,8 @@ model HostedRuntimeOwner {
   platformAiUsageAllowed    Boolean  @default(false) @map("platform_ai_usage_allowed")
   // Server-owned allowance attribution, frozen for this exact invocation.
   allowanceBeneficiaryMemberId String? @map("allowance_beneficiary_member_id")
+  // Fresh-attempt debt survives release and retirement.
+  startDebtUntil            DateTime? @map("start_debt_until")
   startedAt                 DateTime? @map("started_at")
   acceptedAt                DateTime? @map("accepted_at")
   completedAt               DateTime? @map("completed_at")
@@ -1317,45 +1493,7 @@ model HostedRuntimeOwner {
   lastErrorCode             String?  @map("last_error_code")
   updatedAt                 DateTime @updatedAt @map("updated_at")
 
-  @@index([migrationPhase, userId])
   @@map("hosted_runtime_owner")
-}
-
-/// Retired campaign record, retained only for schema compatibility and inert triggers.
-model HostedRuntimeCutover {
-  id              String    @id
-  phase           String    @default("legacy")
-  namespaceId     String?   @map("namespace_id")
-  workerVersion   String?   @map("worker_version")
-  inventoryAfter  String    @default("") @map("inventory_after")
-  inventoryHash   String?   @map("inventory_hash")
-  inventoryCount Int       @default(0) @map("inventory_count")
-  inventorySealedAt DateTime? @map("inventory_sealed_at")
-  selectedObjectId String? @map("selected_object_id")
-  namespaceProbeId String? @map("namespace_probe_id")
-  discoveryCompletedAt DateTime? @map("discovery_completed_at")
-  creationClosedAt DateTime? @map("creation_closed_at")
-  activatedAt     DateTime? @map("activated_at")
-  updatedAt       DateTime  @updatedAt @map("updated_at")
-
-  @@map("hosted_runtime_cutover")
-}
-
-/// Retired import inventory and page receipts; drop only in the contract cleanup.
-model HostedRuntimeLegacyImport {
-  objectId     String    @id @map("object_id")
-  inventoryClass String @default("baseline") @map("inventory_class")
-  admittedUserId String? @unique @map("admitted_user_id")
-  userId       String?   @unique @map("user_id")
-  generation   BigInt?
-  nextCursor   Json      @map("next_cursor")
-  lastCursor   Json?     @map("last_cursor")
-  lastHash     String?   @map("last_hash")
-  completedAt  DateTime? @map("completed_at")
-
-  @@index([completedAt, objectId])
-  @@index([inventoryClass, objectId])
-  @@map("hosted_runtime_legacy_import")
 }
 
 // Runtime resource obligations outlive member deletion until physical cleanup.
@@ -1419,6 +1557,23 @@ model HostedRuntimeOrphan {
   @@id([userId, kind, resourceId])
   @@index([purgedAt, cleanupAt, userId])
   @@map("hosted_runtime_orphan")
+}
+
+// FK-free recap receipts are swept by the existing runtime retention owner.
+model GameRecapAsset {
+  userId        String    @map("user_id")
+  resourceId    String    @map("resource_id")
+  objectKey     String    @map("object_key")
+  createdAt     DateTime  @map("created_at")
+  cleanupAt     DateTime  @map("cleanup_at")
+  recoveryUntil DateTime? @map("recovery_until")
+  retiredAt     DateTime? @map("retired_at")
+  purgedAt      DateTime? @map("purged_at")
+  revision      BigInt    @default(1)
+
+  @@id([userId, resourceId])
+  @@index([purgedAt, cleanupAt, userId])
+  @@map("game_recap_asset")
 }
 
 model HostedRuntimeMedia {
@@ -1730,6 +1885,16 @@ model HostedAccountExitReason {
   @@map("hosted_account_exit_reason")
 }
 
+/// Confirmed member requests that still need to finish local account deletion.
+model HostedAccountDeletionRequest {
+  memberId      String       @id @map("member_id")
+  nextAttemptAt DateTime     @map("next_attempt_at")
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([nextAttemptAt, memberId])
+  @@map("hosted_account_deletion_request")
+}
+
 /// FK-free retry ownership for external cleanup after canonical account rows
 /// are gone. The payload contains only KMS-encrypted provider/runtime ids.
 model HostedAccountDeletionCleanup {
@@ -1742,8 +1907,6 @@ model HostedAccountDeletionCleanup {
   runtimeLogsCompletedAt DateTime? @map("runtime_logs_completed_at")
   temporalCompletedAt   DateTime? @map("temporal_completed_at")
   temporalNextRuntimeIndex Int     @default(0) @map("temporal_next_runtime_index")
-  // Retired census cursor; retained for a later contract migration.
-  runtimeMigrationNextIndex Int?   @default(0) @map("runtime_migration_next_index")
   attemptCount          Int       @default(0) @map("attempt_count")
   nextAttemptAt         DateTime  @map("next_attempt_at")
   lastAttemptedAt       DateTime? @map("last_attempted_at")
@@ -1754,7 +1917,6 @@ model HostedAccountDeletionCleanup {
   updatedAt             DateTime  @updatedAt @map("updated_at")
 
   @@index([nextAttemptAt, leaseExpiresAt])
-  @@index([runtimeMigrationNextIndex, id], map: "hosted_cleanup_runtime_enrollment_idx")
   @@map("hosted_account_deletion_cleanup")
 }
 
@@ -2136,6 +2298,7 @@ model HostedThreadContainer {
   owner                      HostedMember        @relation("HostedThreadContainerOwner", fields: [ownerMemberId], references: [id], onDelete: Restrict)
   participants               HostedThreadContainerParticipant[]
   routes                     HostedThreadRoute[]
+  linqGroupLineMoves          HostedLinqGroupLineMove[]
   usageReferralTargets       HostedUsageReferral[]
 
   @@index([ownerMemberId])
@@ -2205,6 +2368,98 @@ model HostedThreadRoute {
   @@index([channel, threadLookupKey])
   @@index([containerMemberId])
   @@map("hosted_thread_route")
+}
+
+// Routing-control authority survives deletion of any former container.
+model HostedLinqGroupLeave {
+  threadIdentityLookupKey String   @id @map("thread_identity_lookup_key")
+  chatIdEncrypted         String   @map("chat_id_encrypted")
+  leftAt                  DateTime @default(now()) @map("left_at")
+  reason                  String   @db.VarChar(32)
+  providerLeaveAttempts Int @default(0) @map("provider_leave_attempts")
+  providerLeaveLastAttemptAt DateTime? @map("provider_leave_last_attempt_at")
+  providerRemovedAt DateTime? @map("provider_removed_at")
+  providerLeaveTerminalCode String? @map("provider_leave_terminal_code") @db.VarChar(32)
+  sightings HostedLinqGroupSighting[]
+
+  @@map("hosted_linq_group_leave")
+}
+
+// Global blinded evidence. Linkage is limited to one contact-key epoch.
+model HostedLinqGroupSighting {
+  chatLookupKey String @id @map("chat_lookup_key")
+  lineLookupKey String? @map("line_lookup_key")
+  firstObservedAt DateTime @map("first_observed_at")
+  lastObservedAt DateTime @map("last_observed_at")
+  providerChatCreatedAt DateTime? @map("provider_chat_created_at")
+  service String? @db.VarChar(16)
+  rosterHandleCount Int? @map("roster_handle_count")
+  rosterComplete Boolean @default(false) @map("roster_complete")
+  rosterObservedAt DateTime? @map("roster_observed_at")
+  leaveMarkerKey String? @map("leave_marker_key")
+  leaveMarker HostedLinqGroupLeave? @relation(fields: [leaveMarkerKey], references: [threadIdentityLookupKey], onDelete: SetNull, onUpdate: Cascade)
+  handles HostedLinqGroupHandle[]
+
+  @@index([leaveMarkerKey])
+  @@index([lastObservedAt])
+  @@map("hosted_linq_group_sighting")
+}
+
+model HostedLinqGroupHandle {
+  chatLookupKey String @map("chat_lookup_key")
+  handleLookupKey String @map("handle_lookup_key")
+  firstSeenAt DateTime @map("first_seen_at")
+  lastSeenAt DateTime @map("last_seen_at")
+  firstSeenVia String @map("first_seen_via") @db.VarChar(24)
+  firstSentAt DateTime? @map("first_sent_at")
+  sighting HostedLinqGroupSighting @relation(fields: [chatLookupKey], references: [chatLookupKey], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([chatLookupKey, handleLookupKey])
+  @@index([handleLookupKey, chatLookupKey])
+  @@index([lastSeenAt])
+  @@map("hosted_linq_group_handle")
+}
+
+model HostedLinqHandleBlock {
+  contactLookupKey String @id @map("contact_lookup_key")
+  contactKind String @map("contact_kind") @db.VarChar(8)
+  contactEncrypted String @map("contact_encrypted")
+  reason String @db.VarChar(16)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("hosted_linq_handle_block")
+}
+
+model HostedLinqGroupLineMove {
+  id                          String @id
+  containerMemberId           String @map("container_member_id")
+  fromAccountLookupKey        String @map("from_account_lookup_key")
+  toAccountLookupKey          String @map("to_account_lookup_key")
+  fromThreadIdentityLookupKey  String @map("from_thread_identity_lookup_key")
+  toThreadIdentityLookupKey    String? @map("to_thread_identity_lookup_key")
+  sourceCleanupEncrypted      String @map("source_cleanup_encrypted")
+  noticeTextHash              String? @map("notice_text_hash")
+  status                      String @default("reserved")
+  adoptionDeadlineAt          DateTime @map("adoption_deadline_at")
+  addStartedAt                DateTime? @map("add_started_at")
+  addConfirmedAt              DateTime? @map("add_confirmed_at")
+  removeStartedAt             DateTime? @map("remove_started_at")
+  removeAcceptedAt            DateTime? @map("remove_accepted_at")
+  noticeSentAt                DateTime? @map("notice_sent_at")
+  adoptedAt                   DateTime? @map("adopted_at")
+  leaveConfirmedAt            DateTime? @map("leave_confirmed_at")
+  lastErrorCode               String? @map("last_error_code")
+  createdAt                   DateTime @default(now()) @map("created_at")
+  updatedAt                   DateTime @updatedAt @map("updated_at")
+  container                   HostedThreadContainer @relation(fields: [containerMemberId], references: [memberId], onDelete: Cascade)
+
+  // Reserved uniqueness is enforced by partial indexes in the migration.
+  @@index([fromThreadIdentityLookupKey, status], map: "linq_group_move_source_idx")
+  @@index([toThreadIdentityLookupKey, status], map: "linq_group_move_destination_idx")
+  @@index([toAccountLookupKey, status], map: "linq_group_move_target_idx")
+  @@index([toAccountLookupKey, status, updatedAt], map: "linq_group_move_target_replay_idx")
+  @@index([containerMemberId, status], map: "linq_group_move_container_idx")
+  @@map("hosted_linq_group_line_move")
 }
 
 model HostedLinqLine {
@@ -2665,12 +2920,25 @@ model HostedAuthRecord {
   updatedAt          DateTime        @map("updated_at")
   member             HostedMember?   @relation(fields: [memberId], references: [id], onDelete: Cascade)
 
+  gameReminderRead GameReminderSessionRead?
+
   @@id([model, id])
   @@unique([model, lookupKey])
   @@unique([model, secondaryLookupKey])
   @@index([model, memberId, id])
   @@index([model, expiresAt, id])
   @@map("hosted_auth_record")
+}
+
+/// Last whole-settings projection delivered to this native session.
+model GameReminderSessionRead {
+  model     HostedAuthModel @default(session)
+  sessionId String          @map("session_id")
+  digest    String
+  session   HostedAuthRecord @relation(fields: [model, sessionId], references: [model, id], onDelete: Cascade)
+
+  @@id([model, sessionId])
+  @@map("game_reminder_session_read")
 }
 
 model HostedConversationPoll {
@@ -2713,9 +2981,21 @@ model HostedConversationPollVote {
 // ids, numbers and dates stay plain.
 
 model GameProfile {
+  reminderMinutes Int @default(1140) @map("reminder_minutes")
+  reminderPush Boolean @default(true) @map("reminder_push")
+  reminderText Boolean @default(false) @map("reminder_text")
+  /// Activities never to suggest in their games, by `GAME_ACTIVITIES` key.
+  notForMe String[] @default([]) @map("not_for_me")
   chatPhotoIntroducedAt DateTime? @map("chat_photo_introduced_at")
   chatPhotoOffer Json? @map("chat_photo_offer")
   photoKey           String?            @map("photo_key")
+  coverKind          String             @default("none") @map("cover_kind")
+  coverPhotoKey      String?            @map("cover_photo_key")
+  coverArt           String?            @map("cover_art")
+  /// Opt-in to the Everyone exercise board; leaving clears it, rejoining starts again.
+  everyoneJoinedAt   DateTime?          @map("everyone_joined_at") @db.Timestamptz(6)
+  /// Joined with name only: no photo on any Everyone board. Friends boards still show it.
+  everyonePhotoHidden Boolean           @default(false) @map("everyone_photo_hidden")
   memberId           String             @id @map("member_id")
   firstNameEncrypted String             @map("first_name_encrypted")
   timeZone           String             @map("time_zone")
@@ -2819,6 +3099,10 @@ model GameInvitee {
 }
 
 model GamePlayer {
+  reminderOff        Boolean     @default(false) @map("reminder_off")
+  reminderEveryDay   Boolean     @default(false) @map("reminder_every_day")
+  /// This game's own reminder time; null follows the profile time.
+  reminderMinutes    Int?        @map("reminder_minutes")
   gameId             String      @map("game_id")
   memberId           String?     @map("member_id")
   seat               Int
@@ -2981,4 +3265,492 @@ model GameEvent {
   @@index([gameId, id])
   @@index([actor, type])
   @@map("game_event")
+}
+
+model HostedMcpConnection {
+  id String @id
+  memberId String @map("member_id")
+  member HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  slug String
+  name String
+  serverUrl String @map("server_url")
+  status String @default("off")
+  auth String @default("none")
+  generation Int @default(1)
+  revision Int @default(0)
+  tools Json @default("[]")
+  catalog String
+  credentialsEncrypted String? @map("credentials_encrypted")
+  tokenVersion Int @default(0) @map("token_version")
+  refreshClaim String? @map("refresh_claim")
+  refreshExpiresAt DateTime? @map("refresh_expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  lastUsedAt DateTime? @map("last_used_at")
+  pending HostedMcpPendingAuthorization?
+  actionRequests HostedMcpActionRequest[]
+
+  @@unique([memberId, slug])
+  @@map("hosted_mcp_connection")
+}
+
+/// A change Murph asked to make with an approved tool. It runs only after the member confirms it on a
+/// signed-in Murph page, and at most once: confirming consumes it as unknown before anything is sent.
+model HostedMcpActionRequest {
+  id String @id
+  memberId String @map("member_id")
+  member HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  connectionId String @map("connection_id")
+  connection HostedMcpConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  generation Int
+  toolName String @map("tool_name")
+  /// The approved remote definition's digest when Murph asked.
+  digest String
+  /// Keyed identity of member, connection, generation, tool, digest and canonical arguments.
+  lookupKey String @map("lookup_key")
+  argumentsEncrypted String @map("arguments_encrypted")
+  /// waiting | declined | done | failed | unknown. Expiry is derived from expiresAt.
+  status String @default("waiting")
+  resultEncrypted String? @map("result_encrypted")
+  createdAt DateTime @default(now()) @map("created_at")
+  expiresAt DateTime @map("expires_at")
+  decidedAt DateTime? @map("decided_at")
+
+  @@index([memberId, lookupKey])
+  @@index([memberId, status, expiresAt])
+  @@index([connectionId])
+  @@index([createdAt])
+  @@map("hosted_mcp_action_request")
+}
+
+model HostedMcpPendingAuthorization {
+  connectionId String @id @map("connection_id")
+  connection HostedMcpConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  memberId String @map("member_id")
+  sessionBinding String @map("session_binding")
+  generation Int
+  stateHash String @unique @map("state_hash")
+  payloadEncrypted String @map("payload_encrypted")
+  expiresAt DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("hosted_mcp_pending_authorization")
+}
+
+// Progress content is sealed; lookup keys reveal neither a task nor a measure.
+model GameProgressAward {
+  memberId        String       @map("member_id")
+  lookup          String
+  subjectMemberId String?      @map("subject_member_id")
+  earnedOn        DateTime     @db.Date @map("earned_on")
+  createdAt       DateTime     @default(now()) @map("created_at")
+  dataEncrypted   String       @map("data_encrypted")
+  seenAt          DateTime?    @map("seen_at")
+  member          HostedMember @relation("ProgressAwardOwner", fields: [memberId], references: [id], onDelete: Cascade)
+  subject         HostedMember? @relation("ProgressAwardSubject", fields: [subjectMemberId], references: [id], onDelete: Cascade)
+  shares          GameProgressShare[]
+
+  @@id([memberId, lookup])
+  @@index([memberId, earnedOn(sort: Desc), createdAt(sort: Desc), lookup(sort: Desc)])
+  @@index([subjectMemberId])
+  @@map("game_progress_award")
+}
+
+model GameProgressMeasure {
+  memberId       String       @map("member_id")
+  lookup         String
+  stateEncrypted String       @map("state_encrypted")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+  member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, lookup])
+  @@map("game_progress_measure")
+}
+
+model GameProgressPic {
+  id            String       @id @db.Uuid
+  memberId      String       @map("member_id")
+  storageKey    String       @unique @map("storage_key")
+  takenAt       DateTime     @map("taken_at")
+  metaEncrypted String       @map("meta_encrypted")
+  stagingSince  DateTime?    @map("staging_since")
+  retiredAt     DateTime?    @map("retired_at")
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([memberId, retiredAt, takenAt])
+  @@map("game_progress_pic")
+}
+
+/// One row per picture attempt. Change photo adds an attempt; every row counts toward the quota and keeps its key for cleanup.
+model GameProgressShare {
+  storageKey  String       @id @map("storage_key")
+  imageKey    String?      @unique @map("image_key")
+  memberId    String       @map("member_id")
+  awardLookup String       @map("award_lookup")
+  status      String
+  createdAt   DateTime     @default(now()) @map("created_at")
+  failureCode String?      @map("failure_code")
+  member      HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  award       GameProgressAward @relation(fields: [memberId, awardLookup], references: [memberId, lookup], onDelete: Cascade)
+
+  @@index([memberId, createdAt])
+  @@index([memberId, awardLookup, createdAt])
+  @@map("game_progress_share")
+}
+
+/// The member's medal photo: a prepared copy in private Images (legacy copies are sealed in Progress storage). Ownership is written before the store write,
+/// and retired rows keep their keys so a failed purge replays on the next Turn off or on account deletion.
+model GameProgressSharePhoto {
+  storageKey String       @id @map("storage_key")
+  imageKey   String?      @unique @map("image_key")
+  memberId   String       @map("member_id")
+  status     String
+  createdAt  DateTime     @default(now()) @map("created_at")
+  member     HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([memberId, status])
+  @@map("game_progress_share_photo")
+}
+
+model HealthPost {
+  id                 String                @id @db.Uuid
+  authorMemberId     String                @map("author_member_id")
+  gameId             String?               @map("game_id")
+  createdAt          DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+  deletedAt          DateTime?             @map("deleted_at") @db.Timestamptz(3)
+  version            Int                   @default(1)
+  captionEncrypted   String?               @map("caption_encrypted")
+  cardsEncrypted     String[]              @default([]) @map("cards_encrypted")
+  postedCardKeys     String[]              @default([]) @map("posted_card_keys")
+  cheerPushClaimedAt DateTime?             @map("cheer_push_claimed_at") @db.Timestamptz(3)
+  /// Legacy inline painting. Migration clears it when publishing the painting attachment.
+  paintingEncrypted  String?               @map("painting_encrypted")
+  author             HostedMember          @relation(fields: [authorMemberId], references: [id], onDelete: Cascade)
+  cheers             HealthPostCheer[]
+  comments           HealthPostComment[]
+  attachments        HealthPostAttachment[]
+  activity           HealthActivity?
+
+  @@index([authorMemberId, deletedAt, createdAt(sort: Desc), id(sort: Desc), gameId])
+  @@map("health_post")
+}
+
+model HealthActivity {
+  id               String       @id @db.Uuid
+  memberId         String       @map("member_id")
+  day              String       @db.VarChar(10)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  postId           String?      @unique @map("post_id") @db.Uuid
+  deletedAt        DateTime?    @map("deleted_at") @db.Timestamptz(3)
+  summaryEncrypted String       @map("summary_encrypted")
+  member           HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  post             HealthPost?  @relation(fields: [postId], references: [id], onDelete: SetNull)
+
+  @@index([memberId, day, id])
+  @@map("health_activity")
+}
+
+/// Shared recorder decisions keyed by a versioned HMAC of the activity name.
+model HealthActivityKindDecision {
+  key       String   @id
+  kind      String
+  route     Boolean
+  timer     Boolean
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("health_activity_kind_decision")
+}
+
+/// Shared, text-free decisions. The lookup embeds the digest key version.
+model HealthTimeTaskDecision {
+  catalogVersion String @map("catalog_version")
+  lookup         String
+  class          String
+  dose           Float?
+  unit           String
+
+  @@id([catalogVersion, lookup])
+  @@map("health_time_task_decision")
+}
+
+model HealthProfilePin {
+  memberId      String @map("member_id")
+  position      Int
+  sourceKind    String @map("source_kind")
+  sourceKey     String @map("source_key")
+  specEncrypted String @map("spec_encrypted")
+  refreshedAt   DateTime @default(now()) @map("refreshed_at") @db.Timestamptz(3)
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, sourceKey])
+  @@unique([memberId, position])
+  @@map("health_profile_pin")
+}
+
+model HealthWorkingOn {
+  memberId String @map("member_id")
+  factor   String
+  since    String
+  position Int
+  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  cheers   HealthWorkingOnCheer[]
+
+  @@id([memberId, factor])
+  @@unique([memberId, position])
+  @@map("health_working_on")
+}
+
+model HealthWorkingOnCheer {
+  createdAt DateTime? @default(now()) @map("created_at") @db.Timestamptz(3)
+  memberId String @map("member_id")
+  ownerId  String @map("owner_id")
+  factor   String
+  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  item     HealthWorkingOn @relation(fields: [ownerId, factor], references: [memberId, factor], onDelete: Cascade)
+
+  @@id([memberId, ownerId, factor])
+  @@index([ownerId, createdAt])
+  @@index([ownerId, factor])
+  @@map("health_working_on_cheer")
+}
+
+model HealthPostCheer {
+  postId    String       @map("post_id") @db.Uuid
+  memberId  String       @map("member_id")
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  post      HealthPost   @relation(fields: [postId], references: [id], onDelete: Cascade)
+  member    HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([postId, memberId])
+  @@index([memberId])
+  @@index([postId, createdAt])
+  @@map("health_post_cheer")
+}
+
+model HealthPostComment {
+  id                String        @id @db.Uuid
+  postId            String        @map("post_id") @db.Uuid
+  parentCommentId   String?       @map("parent_comment_id") @db.Uuid
+  authorMemberId    String        @map("author_member_id")
+  recipientMemberId String?       @map("recipient_member_id")
+  visibility        String        @default("everyone")
+  bodyEncrypted     String?       @map("body_encrypted")
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  deletedAt         DateTime?     @map("deleted_at") @db.Timestamptz(3)
+  pushClaimedAt     DateTime?     @map("push_claimed_at") @db.Timestamptz(3)
+  author            HostedMember  @relation("HealthCommentAuthor", fields: [authorMemberId], references: [id], onDelete: Cascade)
+  recipient         HostedMember? @relation("HealthCommentRecipient", fields: [recipientMemberId], references: [id], onDelete: Cascade)
+  post              HealthPost    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  parent            HealthPostComment?  @relation("HealthCommentReplies", fields: [parentCommentId], references: [id], onDelete: SetNull)
+  replies           HealthPostComment[] @relation("HealthCommentReplies")
+
+  @@index([postId, parentCommentId])
+  @@index([postId, deletedAt, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([authorMemberId])
+  @@index([recipientMemberId])
+  @@map("health_post_comment")
+}
+
+model HealthFeedHide {
+  memberId       String       @map("member_id")
+  hiddenMemberId String       @map("hidden_member_id")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  member         HostedMember @relation("HealthHideOwner", fields: [memberId], references: [id], onDelete: Cascade)
+  hiddenMember   HostedMember @relation("HealthHideSubject", fields: [hiddenMemberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, hiddenMemberId])
+  @@index([hiddenMemberId, memberId])
+  @@map("health_feed_hide")
+}
+
+model HealthYouCache {
+  memberId       String       @id @map("member_id")
+  revision       String       @db.Uuid
+  dependency     String
+  viewsEncrypted String       @map("views_encrypted")
+  member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@map("health_you_cache")
+}
+
+/// A null due time retires the member's one-time age notice.
+/// A weekly goal the member started from a Health page idea. The idea, goal and
+/// priced weeks are sealed; the idea's keyed lookup holds one active row per idea.
+enum HealthTimeKind {
+  workout_alias
+  occurrence
+  week_pin
+  week_seal
+}
+
+model HealthTimeEntry {
+  memberId         String       @map("member_id")
+  lookup           String
+  kind             HealthTimeKind
+  sequence         Int
+  day              DateTime     @db.Date
+  createdAt        DateTime     @default(now()) @db.Timestamptz(3) @map("created_at")
+  receiptEncrypted String       @map("receipt_encrypted")
+  member           HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, lookup])
+  @@unique([memberId, sequence])
+  @@index([memberId, day])
+  @@map("health_time_entry")
+}
+
+model HealthCommitment {
+  id            String       @id @default(cuid())
+  memberId      String       @map("member_id")
+  ideaKey       String       @map("idea_key")
+  specEncrypted String       @map("spec_encrypted")
+  startedOn     DateTime     @map("started_on") @db.Date
+  endsOn        DateTime?    @map("ends_on") @db.Date
+  pausedUntil   DateTime?    @map("paused_until") @db.Date
+  stoppedAt     DateTime?    @map("stopped_at") @db.Timestamptz(3)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  days          HealthCommitmentDay[]
+
+  @@index([memberId, stoppedAt])
+  @@map("health_commitment")
+}
+
+/// A day the member marked a tap-counted commitment done.
+model HealthCommitmentDay {
+  commitmentId String           @map("commitment_id")
+  date         DateTime         @db.Date
+  commitment   HealthCommitment @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+
+  @@id([commitmentId, date])
+  @@map("health_commitment_day")
+}
+
+/// Not now on an idea: hidden until the date.
+model HealthIdeaSnooze {
+  memberId String       @map("member_id")
+  ideaKey  String       @map("idea_key")
+  until    DateTime     @db.Date
+  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, ideaKey])
+  @@map("health_idea_snooze")
+}
+
+/// The member's answer to Murph's reminder texts. A next_at means on.
+model HealthCommitmentReminder {
+  memberId String       @id @map("member_id")
+  nextAt   DateTime?    @map("next_at") @db.Timestamptz(3)
+  askedAt  DateTime     @default(now()) @map("asked_at") @db.Timestamptz(3)
+  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([nextAt, memberId])
+  @@map("health_commitment_reminder")
+}
+
+model HealthAgeNotice {
+  memberId    String       @id @map("member_id")
+  nextCheckAt DateTime?    @map("next_check_at") @db.Timestamptz(3)
+  enrolledAt  DateTime     @default(now()) @map("enrolled_at") @db.Timestamptz(3)
+  member      HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([nextCheckAt, memberId])
+  @@map("health_age_notice")
+}
+
+/// The age Murph showed in each local Monday week: the last ready estimate computed that week.
+model HealthAgeWeek {
+  memberId       String       @map("member_id")
+  weekStart      String       @map("week_start") @db.VarChar(10)
+  modelVersion   String       @map("model_version")
+  pointEncrypted String       @map("point_encrypted")
+  member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, weekStart])
+  @@map("health_age_week")
+}
+
+model HealthNotificationRead {
+  memberId String @id @map("member_id")
+  through DateTime @db.Timestamptz(3)
+  member HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@map("health_notification_read")
+}
+
+model HealthWinSet {
+  memberId            String       @map("member_id")
+  day                 String       @db.VarChar(10)
+  revision            String       @db.Uuid
+  sourceRevision      String       @map("source_revision")
+  candidatesEncrypted String       @map("candidates_encrypted")
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  checkedAt           DateTime     @default(now()) @map("checked_at") @db.Timestamptz(3)
+  member              HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, day])
+  @@map("health_win_set")
+}
+
+model HealthWinNudge {
+  memberId         String       @id @map("member_id")
+  seenVersion      String?      @map("seen_version")
+  seenKeys         String[]     @default([]) @map("seen_keys")
+  baselineAt       DateTime?    @map("baseline_at") @db.Timestamptz(3)
+  lastPresentedAt  DateTime     @map("last_presented_at") @db.Timestamptz(3)
+  lastEvaluatedDay String?      @map("last_evaluated_day") @db.VarChar(10)
+  member           HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@map("health_win_nudge")
+}
+
+model HealthPostAttachment {
+  id                  String       @id @db.Uuid
+  memberId            String       @map("member_id")
+  postId              String?      @map("post_id") @db.Uuid
+  kind                String       @default("photo")
+  imageKey            String?      @unique @map("image_key")
+  // Owns an interrupted legacy copy until signed delivery is verified.
+  migrationImageKey   String?      @map("migration_image_key")
+  storageKeyEncrypted String?      @map("storage_key_encrypted")
+  status              String
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  member              HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  post                HealthPost?  @relation(fields: [postId], references: [id], onDelete: SetNull)
+
+  @@index([memberId, status, createdAt])
+  @@map("health_post_attachment")
+}
+
+/// Shared, non-personal place art: one poster per public place, one painting per route map.
+model GamePlaceArt {
+  key         String    @id
+  kind        String
+  status      String
+  bytes       Bytes?
+  imageKey    String?   @unique @map("image_key")
+  storyJson   String?   @map("story_json")
+  attempts    Int       @default(1)
+  startedAt   DateTime  @default(now()) @map("started_at")
+  readyAt     DateTime? @map("ready_at")
+  failureCode String?   @map("failure_code")
+
+  @@map("game_place_art")
+}
+
+model GamePlaceArtBudget {
+  day      DateTime @id @db.Date
+  attempts Int
+
+  @@map("game_place_art_budget")
+}
+
+model GameProgressTaskMeasure {
+  memberId         String       @map("member_id")
+  lookup           String
+  measureEncrypted String       @map("measure_encrypted")
+  createdAt        DateTime     @default(now()) @map("created_at")
+  member           HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, lookup])
+  @@map("game_progress_task_measure")
 }

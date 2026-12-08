@@ -1,3 +1,8 @@
+import { writePrivateTextFileAtomically } from "./private-text-file.ts";
+import {
+  HOSTED_STRIPE_WEBHOOK_EVENT_TYPES,
+  HOSTED_STRIPE_WEBHOOK_PATH,
+} from "@murphai/hosted-execution/provider-webhook-events";
 import { buildHostedLocalWebAuthEnvironment, removeHostedLocalWebAuthorityEnvironment } from "../authority-env.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -167,7 +172,6 @@ export interface HostedLocalDevStack {
   workerBaseUrl: string;
 }
 
-const STRIPE_WEBHOOK_FORWARD_PATH = "/api/hosted-onboarding/stripe/webhook";
 const STRIPE_LISTENER_SECRET_CAPTURE_TIMEOUT_MS = 15_000;
 const HOSTED_LOCAL_E2E_PARSER_TOOLCHAIN_ENV = "HOSTED_LOCAL_E2E_PARSER_TOOLCHAIN";
 const HOSTED_LOCAL_PRESERVE_DOCKER_CONFIG_ENV = "MURPH_DEV_PRESERVE_DOCKER_CONFIG";
@@ -220,6 +224,7 @@ export async function startHostedLocalDevStack(input: {
   abortSignal?: AbortSignal;
   env: NodeJS.ProcessEnv;
   pipeOutput?: boolean;
+  reportReadinessTimings?: boolean;
   stderrTarget?: NodeJS.WritableStream;
   stdoutTarget?: NodeJS.WritableStream;
   webProcessEnvOverrides?: NodeJS.ProcessEnv;
@@ -888,6 +893,13 @@ export async function startHostedLocalDevStack(input: {
       cloudflareDevVars,
       runtimeEnv,
     });
+    const reportReadinessTiming = (phase: string, startedAt: number): void => {
+      if (input.reportReadinessTimings) {
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        (input.stderrTarget ?? process.stderr).write(`[setup] ${phase} after ${elapsedMs}ms.\n`);
+      }
+    };
+    const temporalStartedAt = performance.now();
     temporalRuntime = await startHostedLocalTemporalRuntime({
       abortSignal: abortController.signal,
       cloudflareHostedControlBaseUrl: workerBaseUrl,
@@ -903,6 +915,7 @@ export async function startHostedLocalDevStack(input: {
     }
     if (temporalRuntime?.workerProcess) {
       children.push(temporalRuntime.workerProcess);
+      reportReadinessTiming("Temporal worker launched", temporalStartedAt);
     }
     throwIfAbortSignalAborted(abortController.signal);
 
@@ -1006,6 +1019,7 @@ export async function startHostedLocalDevStack(input: {
 
     const ready = (async (): Promise<void> => {
       try {
+        const healthWaitStartedAt = performance.now();
         readinessChecks.push(
           waitForHealthyHttpEndpoint({
             host: resolveHostedLocalClientWorkerHost(config.workerHost),
@@ -1014,7 +1028,7 @@ export async function startHostedLocalDevStack(input: {
             path: "/health",
             port: config.workerPort,
             protocol: config.workerProtocol,
-          }),
+          }).then(() => reportReadinessTiming("Worker health check passed", healthWaitStartedAt)),
         );
         if (internalWebBaseUrl !== null) {
           readinessChecks.push(
@@ -1025,7 +1039,7 @@ export async function startHostedLocalDevStack(input: {
               path: HOSTED_WEB_HEALTH_PATH,
               port: config.webPort,
               protocol: "http",
-            }),
+            }).then(() => reportReadinessTiming("Web health check passed", healthWaitStartedAt)),
           );
         }
         await Promise.race([
@@ -1827,13 +1841,16 @@ async function prepareHostedLocalTemporalMailboxSignalFaultPreload(input: {
     "apps/web",
     "exec",
     "tsc",
+    "--ignoreConfig",
     HOSTED_LOCAL_TEMPORAL_MAILBOX_SIGNAL_FAULT_PRELOAD_SOURCE,
     "--target",
     "ES2022",
     "--module",
-    "CommonJS",
+    "Node16",
     "--moduleResolution",
-    "Node",
+    "Node16",
+    "--types",
+    "node",
     "--skipLibCheck",
     "--noEmitOnError",
     "--outDir",
@@ -1963,26 +1980,6 @@ function quoteSimpleEnvValue(value: string): string {
 function normalizeOptionalEnvValue(value: string | undefined): string | null {
   const normalized = value?.trim();
   return normalized && normalized.length > 0 ? normalized : null;
-}
-
-async function writePrivateTextFileAtomically(
-  filePath: string,
-  contents: string,
-): Promise<void> {
-  await mkdir(path.dirname(filePath), { mode: 0o700, recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tempPath, contents, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, filePath);
-    await chmod(filePath, 0o600);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw error;
-  }
 }
 
 function assertHostedLocalWorktreeRuntimePreconditions(env: NodeJS.ProcessEnv): void {
@@ -2576,11 +2573,13 @@ async function maybeStartStripeWebhookListener(input: {
     delete runtimeEnv.STRIPE_WEBHOOK_SECRET;
   }
 
-  const forwardUrl = `http://${config.webHost}:${config.webPort}${STRIPE_WEBHOOK_FORWARD_PATH}`;
+  const forwardUrl = `http://${config.webHost}:${config.webPort}${HOSTED_STRIPE_WEBHOOK_PATH}`;
 
   try {
     const result = await spawnStripeListenerWithSecretCapture({
-      args: ["listen", "--forward-to", forwardUrl],
+      // Forward only what the production endpoint subscribes to, so a handler
+      // whose event type production never receives fails here as well.
+      args: ["listen", "--events", HOSTED_STRIPE_WEBHOOK_EVENT_TYPES.join(","), "--forward-to", forwardUrl],
       command: "stripe",
       env: {
         ...runtimeEnv,

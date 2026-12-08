@@ -50,7 +50,7 @@ describe('assistant return contact kind', () => {
       session: createAssistantSession('hosted-openai'),
     })
     expect(hostedToolContext.currentAssistantTarget?.()).toEqual({
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'medium',
     })
   })
@@ -106,7 +106,7 @@ describe('assistant return contact kind', () => {
     }))
     const hostedToolContext = createAssistantHostedToolContext({
       executionContext: {
-        clinicalRecordsConnectLinkTool: { createConnectLink },
+        clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
         memberId: 'member-clinical-records-link',
         userEnvKeys: [],
       },
@@ -140,7 +140,7 @@ describe('assistant return contact kind', () => {
       .mockResolvedValueOnce(connectLink)
     const hostedToolContext = createAssistantHostedToolContext({
       executionContext: {
-        clinicalRecordsConnectLinkTool: { createConnectLink },
+        clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
         memberId: 'member-clinical-records-retry',
         userEnvKeys: [],
       },
@@ -241,7 +241,7 @@ function createAssistantSession(modelProvider: string | null = null): AssistantS
   const providerOptions = serializeAssistantProviderSessionOptions({
     approvalPolicy: 'never',
     codexHome: null,
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider,
     oss: false,
     profile: 'default',

@@ -153,11 +153,16 @@ test("browser vault projects all live lab history without widening the wearable 
   const oldestHba1c = client.labResults.list({ metricKey: "HbA1c" })[0];
   assert.ok(oldestHba1c);
   assert.equal(oldestHba1c.date, "2020-02-01");
+  assert.equal(oldestHba1c.collectedAt?.slice(0, 10), oldestHba1c.date);
+  assert.equal(oldestHba1c.reportedAt?.slice(0, 10), "2020-02-02");
   assert.equal(oldestHba1c.value, 5.4);
   assert.equal(oldestHba1c.unit, "%");
   assert.equal(oldestHba1c.normalizedValue, 5.4);
   assert.equal(oldestHba1c.normalizedUnit, "percent");
   assert.equal(oldestHba1c.specimenKind, "serum");
+  assert.equal(oldestHba1c.fastingStatus, "fasting");
+  assert.ok(oldestHba1c.drawId);
+  assert.equal(new Set(client.labResults.list({ metricKey: "hba1c" }).map((row) => row.drawId)).size, 4);
   assert.deepEqual(oldestHba1c.referenceRange, {
     high: 5.6,
     low: 4,
@@ -207,7 +212,7 @@ test("lab result projection exposes only an allowlisted fallback specimen kind",
             value: 102,
           },
         ],
-        "plasma",
+        " Plasma ",
       ),
       createLabTest(
         "evt_whole_blood",
@@ -269,6 +274,84 @@ test("lab result projection exposes only an allowlisted fallback specimen kind",
     parseBrowserVaultReplica(replica),
   );
   assert.equal(client.labResults.list({ metricKey: "white-blood-cell-count" })[0]?.specimenKind, "whole_blood");
+});
+
+test("publishes only comparable circulating WBC while preserving the source results", async () => {
+  const count = (unit: string, value: number) => ({ analyte: "White blood cells", unit, value });
+  const tests = [
+    createLabTest("evt_count_blood", "2030-01-01T09:00:00Z", [count("10*9/L", 6.2)], "venous blood"),
+    createLabTest("evt_count_none", "2030-02-01T09:00:00Z", [count("{cells}/µL", 6200)], null),
+    createLabTest("evt_count_cap", "2030-03-01T09:00:00Z", [count("/µL", 6200)], "capillary blood"),
+    createLabTest("evt_count_serum", "2030-04-01T09:00:00Z", [count("10^3/uL", 7)], "serum"),
+    createLabTest("evt_count_urine", "2030-05-01T09:00:00Z", [
+      count("cells/uL", 8400),
+      { analyte: "Urinary sediment white cells", unit: "/HPF", value: 12 },
+    ], "urine"),
+  ];
+  const vault = createVaultReadModel({ entities: tests, metadata: null, vaultRoot: "browser://vault" });
+  const replica = await createBrowserVaultReplica({
+    generatedAt: "2030-06-01T12:00:00Z", metricPoints: buildMetricProjection(vault).metricPoints,
+    sourceBundleHash: "5".repeat(64), vault,
+  });
+  const labs = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).labResults;
+  const counts = labs.list({ metricKey: "white-blood-cell-count" });
+  assert.deepEqual(counts.map(row => [row.specimenKind, row.normalizedValue, row.normalizedUnit]), [
+    ["whole_blood", 6.2, "10^3/uL"], [null, 6.2, "10^3/uL"], ["whole_blood", 6.2, "10^3/uL"],
+    ["serum", null, null], [null, null, null],
+  ]);
+  assert.deepEqual(counts.map(row => [row.value, row.unit]), [
+    [6.2, "10*9/L"], [6200, "{cells}/µL"], [6200, "/µL"], [7, "10^3/uL"], [8400, "cells/uL"],
+  ]);
+  const sediment = labs.list().find(row => row.analyte === "Urinary sediment white cells");
+  assert.equal(sediment?.value, 12);
+  assert.equal(sediment?.unit, "/HPF");
+  assert.equal(sediment?.normalizedValue, 12);
+  assert.doesNotMatch(JSON.stringify(counts), /venous blood|capillary blood|specimenType|urine/u);
+});
+
+test("counts a white cell count on a blood and urine report only in thousands per microlitre, and reads calculated units", async () => {
+  const count = { analyte: "White blood cells", unit: "Thousand/uL", value: 4.1 };
+  const tests = [
+    createLabTest("evt_mixed", "2030-01-01T09:00:00Z", [
+      count,
+      { analyte: "LDL cholesterol", unit: "mg/dL (calc)", value: 88 },
+      { analyte: "Non-HDL cholesterol", unit: "mg/dL (calc)", value: 124 },
+      { analyte: "Iron saturation", unit: "% (calc)", value: 30 },
+      { analyte: "Red blood cell count", unit: "Million/uL", value: 5.1 },
+      { analyte: "Iron", unit: "µg/dL", value: 92 },
+    ], "blood_and_urine"),
+    createLabTest("evt_listed", "2030-02-01T09:00:00Z", [count], "blood_urine"),
+    createLabTest("evt_cell_free", "2030-03-01T09:00:00Z", [count], "serum_and_urine"),
+    createLabTest("evt_non_hdl_si", "2030-04-01T09:00:00Z", [
+      { analyte: "Non-HDL cholesterol", unit: "mmol/L", value: 3 },
+    ]),
+    // A urinalysis counts white cells per microlitre or per microscope field.
+    createLabTest("evt_urinalysis_count", "2030-05-01T09:00:00Z", [
+      { analyte: "WBC", unit: "/uL", value: 2400 },
+      { analyte: "WBC", unit: "/HPF", value: 3 },
+    ], "blood_and_urine"),
+    createLabTest("evt_whole_blood", "2030-05-02T09:00:00Z", [{ analyte: "WBC", unit: "cells/uL", value: 6100 }], "whole_blood"),
+  ];
+  const vault = createVaultReadModel({ entities: tests, metadata: null, vaultRoot: "browser://vault" });
+  const replica = await createBrowserVaultReplica({
+    generatedAt: "2030-06-01T12:00:00Z", metricPoints: buildMetricProjection(vault).metricPoints,
+    sourceBundleHash: "6".repeat(64), vault,
+  });
+  const labs = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).labResults;
+  const read = (metricKey: string) =>
+    labs.list({ metricKey }).map(row => [row.date, row.specimenKind, row.normalizedValue, row.normalizedUnit]);
+  // Neither serum nor urine holds a circulating count.
+  assert.deepEqual(read("white-blood-cell-count"), [
+    ["2030-01-01", null, 4.1, "10^3/uL"], ["2030-02-01", null, 4.1, "10^3/uL"], ["2030-03-01", null, null, null],
+    ["2030-05-01", null, null, null], ["2030-05-01", null, null, null], ["2030-05-02", "whole_blood", 6.1, "10^3/uL"],
+  ]);
+  assert.deepEqual(read("ldl-c"), [["2030-01-01", null, 88, "mg/dL"]]);
+  assert.deepEqual(read("non-hdl-cholesterol"), [
+    ["2030-01-01", null, 124, "mg/dL"], ["2030-04-01", "serum", 116.01, "mg/dL"],
+  ]);
+  assert.deepEqual(read("iron-saturation"), [["2030-01-01", null, 30, "percent"]]);
+  assert.deepEqual(read("red-blood-cell-count"), [["2030-01-01", null, 5.1, "10^6/uL"]]);
+  assert.deepEqual(read("iron").map(([, , value, unit]) => [value, unit]), [[92, "mcg/dL"]]);
 });
 
 test("lab-only aliases preserve manual metric selection and goal authority", async () => {
@@ -513,6 +596,9 @@ test("lab projection keeps every analyte from one multi-result panel joined by r
     sourceBundleHash: "b".repeat(64),
     vault,
   });
+  const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).labResults.list();
+  assert.match(rows[0]?.drawId ?? "", /^draw:[0-9a-f]{16}$/u);
+  assert.equal(rows[1]?.drawId, rows[0]?.drawId);
 
   assert.deepEqual(
     replica.labResultRows
@@ -573,6 +659,11 @@ test("browser vault parser defaults a missing additive lab collection and reject
   );
   const row = replica.labResultRows[0];
   assert.ok(row);
+  const { drawId, fastingStatus, parentResultStatus, ...legacyRow } = row;
+  const parsed = parseBrowserVaultReplica({ ...replica, labResultRows: [legacyRow] });
+  assert.equal(parsed.labResultRows[0]?.drawId, null);
+  assert.equal(parsed.labResultRows[0]?.fastingStatus, "unknown");
+  assert.equal(parsed.labResultRows[0]?.parentResultStatus, "unknown");
   assert.throws(
     () =>
       parseBrowserVaultReplica({

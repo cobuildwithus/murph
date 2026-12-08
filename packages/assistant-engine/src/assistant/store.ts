@@ -538,6 +538,53 @@ export async function findAssistantSessionIdByCodexThreadId(
   )
 }
 
+/**
+ * Drops thread-in-context digest caches (room-model and game-rule digests) on
+ * any session bound to a Codex thread that was just compacted out of band so
+ * the next resumed turn re-injects fresh copies cleanly.
+ */
+export async function clearAssistantSessionCodexContextDigestsByThreadId(
+  vault: string,
+  codexThreadId: string,
+): Promise<boolean> {
+  const normalizedThreadId = normalizeNullableString(codexThreadId)
+  if (!normalizedThreadId) {
+    return false
+  }
+  return withAssistantRuntimeWriteLock(vault, async (paths) => {
+    await ensureAssistantState(paths)
+    const sessions = await readAssistantSessionsSorted(
+      paths,
+      await listAssistantSessionFileIds(paths),
+    )
+    let updated = false
+    for (const session of sessions) {
+      const resumeState = session.resumeState ?? session.codexResume ?? null
+      if (resumeState?.threadId !== normalizedThreadId) {
+        continue
+      }
+      if (
+        resumeState.groupRoomModelDigest === undefined &&
+        (resumeState.gameRuleDigests?.length ?? 0) === 0
+      ) {
+        continue
+      }
+      const {
+        gameRuleDigests: _clearedGameRuleDigests,
+        groupRoomModelDigest: _clearedGroupRoomModelDigest,
+        ...remainingResumeState
+      } = resumeState
+      await saveAssistantSessionAtPaths(paths, {
+        ...session,
+        codexResume: remainingResumeState,
+        resumeState: remainingResumeState,
+      })
+      updated = true
+    }
+    return updated
+  })
+}
+
 export async function listAssistantSessionsLocal(
   vault: string,
 ): Promise<AssistantSession[]> {
@@ -610,7 +657,10 @@ export async function saveAssistantSession(
   session: AssistantSession,
 ): Promise<AssistantSession> {
   return withAssistantRuntimeWriteLock(vault, async (paths) => {
-    await ensureAssistantState(paths)
+    await Promise.all([
+      ensureAssistantStateDirectory(paths.sessionsDirectory),
+      ensureAssistantStateDirectory(paths.stateDirectory),
+    ])
     return saveAssistantSessionAtPaths(paths, session)
   })
 }
@@ -659,17 +709,48 @@ export async function listAssistantTranscriptTailEntries(
   return readAssistantTranscriptTailEntries(paths, sessionId, options.maxBytes)
 }
 
+function parseAssistantTranscriptEntryInputs(
+  entries: readonly AssistantTranscriptEntryInput[],
+): AssistantTranscriptEntry[] {
+  return entries.map((entry) => {
+    const createdAt =
+      normalizeNullableString(entry.createdAt) ?? new Date().toISOString()
+    const contentReceivedAt =
+      normalizeNullableString(entry.contentReceivedAt)
+      ?? (entry.kind === 'user' ? createdAt : null)
+    return assistantTranscriptEntrySchema.parse({
+      schema: 'murph.assistant-transcript-entry.v1',
+      kind: entry.kind,
+      text: entry.text,
+      createdAt,
+      ...(normalizeNullableString(entry.sourceOutboxIntentId)
+        ? { sourceOutboxIntentId: entry.sourceOutboxIntentId }
+        : {}),
+      ...(entry.standaloneAssistantContext === true
+        ? { standaloneAssistantContext: true as const }
+        : {}),
+      ...(contentReceivedAt
+        ? { contentReceivedAt }
+        : {}),
+    })
+  })
+}
+
 export async function appendAssistantTranscriptEntries(
   vault: string,
   sessionId: string,
   entries: readonly AssistantTranscriptEntryInput[],
 ): Promise<AssistantTranscriptEntry[]> {
-  const result = await appendAssistantTranscriptEntriesWithRefs(
-    vault,
-    sessionId,
-    entries,
-  )
-  return result.entries
+  return withAssistantRuntimeWriteLock(vault, async (paths) => {
+    if (entries.length === 0) {
+      return []
+    }
+
+    await ensureAssistantStateDirectory(paths.transcriptsDirectory)
+    const parsed = parseAssistantTranscriptEntryInputs(entries)
+    await appendTranscriptEntries(paths, sessionId, parsed)
+    return parsed
+  })
 }
 
 export async function appendAssistantTranscriptEntriesWithRefs(
@@ -691,28 +772,7 @@ export async function appendAssistantTranscriptEntriesWithRefs(
     await ensureAssistantStateDirectory(paths.transcriptsDirectory)
     const existingEntries = await readAssistantTranscriptEntries(paths, sessionId)
     const firstEntryIndex = existingEntries.length
-    const parsed = entries.map((entry) => {
-      const createdAt =
-        normalizeNullableString(entry.createdAt) ?? new Date().toISOString()
-      const contentReceivedAt =
-        normalizeNullableString(entry.contentReceivedAt)
-        ?? (entry.kind === 'user' ? createdAt : null)
-      return assistantTranscriptEntrySchema.parse({
-        schema: 'murph.assistant-transcript-entry.v1',
-        kind: entry.kind,
-        text: entry.text,
-        createdAt,
-        ...(normalizeNullableString(entry.sourceOutboxIntentId)
-          ? { sourceOutboxIntentId: entry.sourceOutboxIntentId }
-          : {}),
-        ...(entry.standaloneAssistantContext === true
-          ? { standaloneAssistantContext: true as const }
-          : {}),
-        ...(contentReceivedAt
-          ? { contentReceivedAt }
-          : {}),
-      })
-    })
+    const parsed = parseAssistantTranscriptEntryInputs(entries)
     await appendTranscriptEntries(paths, sessionId, parsed)
 
     return {

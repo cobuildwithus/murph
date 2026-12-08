@@ -35,9 +35,10 @@ import { assistantOutboxIntentIdSchema } from '@murphai/operator-config/assistan
 import {
   experimentCreateResultSchema,
   isoTimestampSchema,
-  listEntitySchema,
   localDateSchema,
   pathSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
   showResultSchema,
   slugSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
@@ -45,17 +46,24 @@ import type { VaultServices } from '@murphai/vault-usecases'
 import {
   buildExperimentAssistantSupportFromOptions,
   buildExperimentOnboardingCaptureFromOptions,
+} from '@murphai/vault-usecases/experiment-onboarding-options'
+import {
   normalizeExperimentMeasurementAnchorFlagOption,
   normalizeExperimentPlannedMeasurementFlagOption,
   normalizeRepeatableFlagOption,
   normalizeRepeatableTextFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/option-utils'
 import { commonListLimitOptionSchema } from './command-factory-primitives.js'
 import {
-  renderAndSaveExperimentProgressCard,
-} from './experiment-progress-card-image.js'
+  experimentProgressResultSchema,
+  toPublicExperimentProgress,
+} from './experiment-progress-output.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { publicValidationIssue } from './public-validation-issue.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const experimentStatusSchema = z.enum(EXPERIMENT_STATUSES)
 const eventSourceOptionSchema = z.enum(EVENT_SOURCES)
@@ -944,7 +952,7 @@ const experimentListResultSchema = z.object({
     status: experimentStatusSchema.nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listEntitySchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -993,15 +1001,6 @@ const experimentContextLogResultSchema = z.object({
   ledgerFile: pathSchema,
   created: z.boolean(),
   kind: z.enum(['note', 'supplement_intake', 'experiment_context']),
-})
-
-const experimentProgressResultSchema = z.object({
-  vault: pathSchema,
-  experimentId: z.string().min(1),
-  lookupId: z.string().min(1),
-  slug: slugSchema,
-  asOf: localDateSchema,
-  progress: experimentProgressSnapshotSchema,
 })
 
 const experimentProgressCardResultSchema = z.object({
@@ -1364,13 +1363,13 @@ export function registerExperimentCommands(
     description: 'Show one experiment by canonical id or slug.',
     args: experimentLookupArgSchema,
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return services.query.showExperiment({
+      return projectRecordShowResult(await services.query.showExperiment({
         lookup: args.id,
         vault: options.vault,
         requestId: requestIdFromOptions(options),
-      })
+      }))
     },
   })
 
@@ -1383,12 +1382,12 @@ export function registerExperimentCommands(
     }),
     output: experimentListResultSchema,
     async run({ options }) {
-      return services.query.listExperiments({
+      return projectRecordListResult(await services.query.listExperiments({
         vault: options.vault,
         requestId: requestIdFromOptions(options),
         status: options.status,
         limit: options.limit,
-      })
+      }))
     },
   })
 
@@ -1759,12 +1758,12 @@ export function registerExperimentCommands(
     }),
     output: experimentProgressResultSchema,
     async run({ args, options }) {
-      return services.query.showExperimentProgress({
+      return toPublicExperimentProgress(await services.query.showExperimentProgress({
         vault: options.vault,
         requestId: requestIdFromOptions(options),
         lookup: args.id,
         asOf: options.asOf,
-      })
+      }))
     },
   })
 
@@ -1792,6 +1791,7 @@ export function registerExperimentCommands(
           options.confounder,
         ),
       })
+      const { renderAndSaveExperimentProgressCard } = await import('./experiment-progress-card-image.js')
       const media = await renderAndSaveExperimentProgressCard({
         card: result.card,
         experimentId: result.experimentId,

@@ -29,6 +29,26 @@ The app supports immediate upgrades and explicit renewal-bound changes:
 - `Manage subscription` opens Stripe Customer Portal for payment methods, invoices, and other Stripe-managed account work.
 - When scheduled cancellation blocks a period-end plan change, Settings offers `Manage billing` directly in the error dialog. The member can renew through the existing Stripe portal and then retry the plan change; Murph never clears cancellation automatically after a payment or plan-change attempt.
 
+Settings labels renewal-bound changes as “Switch to” and keeps the current
+plan active until the scheduled boundary. Max can switch to Edge or Pulse;
+Edge can switch to Pulse. No cancellation is required. A generic billing
+Portal is never labeled as a plan choice: it manages existing billing, cards,
+and invoices rather than starting a selected subscription.
+
+Terminally canceled direct members can select a new paid plan in Settings.
+Before replacement Checkout, Stripe must confirm the existing subscription
+belongs to the retained customer and is terminal. The existing checkout
+reservation and locked billing identity protect concurrent requests. A new
+subscription replaces the canceled binding only through the matching reserved
+Checkout completion; no browser return grants access. Early events for that exact
+replacement use the existing identity-pending retry path. On replacement, the
+old subscription's event watermark and pending schedule are cleared; repeated
+Checkout completion preserves the replacement's watermark. Pending cancellation,
+delinquency, Family ownership and unresolved billing effects retain their
+existing recovery/authority boundaries. Saved-card redisplay remains governed
+by Stripe's customer identity and card consent; the application does not delete
+or merge saved payment methods.
+
 The transition graph is explicit. Arbitrary plan-code routing, reversal, and
 merging with foreign schedules stay out of scope.
 
@@ -48,10 +68,11 @@ turn:
   controls](https://developers.openai.com/api/docs/guides/your-data#v1responses),
   and third-party tools remain subject to their own retention policies.
 - Personal runtimes default to GPT-6.1 Terra. Synthetic thread-container
-  runtimes default to GPT-6.1 Sol without a subscription requirement.
-  The shared product catalog also includes GPT-6.1 Sol, GPT-6 Sol and Luna,
-  GPT-5.6 Luna, and GPT-6 Astra. In personal chats, all Sol versions
-  require an active paid personal or Family subscription. Groups are exempt.
+  runtimes default to GPT-6.2 Sol without a subscription requirement.
+  The shared product catalog also includes GPT-6.2 Sol, GPT-6 Luna
+  and GPT-6.2 Astra. A saved GPT-5.6 Luna choice reads as GPT-6 Luna.
+  In personal chats, Sol
+  requires an active paid personal or Family subscription. Groups are exempt.
   Astra remains private-only and requires paid Edge or Max access.
 - Settings shows eligible choices and the existing upgrade action where the
   member can upgrade. An explicit accepted group request may choose a supported

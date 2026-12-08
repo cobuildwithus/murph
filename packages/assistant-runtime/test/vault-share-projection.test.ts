@@ -16,6 +16,7 @@ import {
   HOSTED_VAULT_SHARE_DATA_SOURCE_MAX_SOURCES,
   HOSTED_VAULT_SHARE_DEVICE_SYNC_STATUS_PROJECTION_KIND,
   HOSTED_VAULT_SHARE_KNOWN_PROJECTION_SCOPES,
+  HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS,
   HOSTED_VAULT_SHARE_FIRST_MATERIALIZATION_MODE,
   HOSTED_VAULT_SHARE_HEART_RATE_ZONE_LABEL_MAX_LENGTH,
   HOSTED_VAULT_SHARE_HEART_RATE_ZONES_MAX_PER_DAY,
@@ -34,6 +35,7 @@ import {
 import {
   HOSTED_RUNTIME_GROUP_MEMBERSHIPS_MAX,
 } from "@murphai/hosted-execution/runtime-control";
+import * as query from "@murphai/query";
 import {
   selectMetricSeries,
   type MealNutritionDayTotal,
@@ -43,6 +45,7 @@ import {
 import {
   executeScheduledLogOccurrence,
   initializeVault,
+  readMemoryDemographics,
   upsertScheduledLog,
 } from "@murphai/core";
 import { describe, expect, it, vi } from "vitest";
@@ -82,6 +85,7 @@ import {
   formatTimeZoneDateTimeParts,
   formatMemoryDisplayNameRecordText,
   renderMemoryDocument,
+  setMemoryDemographics,
   setMemoryDisplayName,
   upsertMemoryRecord,
 } from "@murphai/contracts";
@@ -4440,15 +4444,23 @@ describe("selectProjectableWorkoutsDays", () => {
     }
   });
 
-  it("fails closed rather than publishing a partial day when workout details are missing", () => {
-    expect(selectProjectableWorkoutsDays({
+  it("keeps an incomplete workout date unobserved and publishes the rest of the window", () => {
+    const selected = selectProjectableWorkoutsDays({
       nowMs,
       rows: [
         activitySessionRow({
           activityKind: "running",
-          date: ACTIVITY_DAY.date,
+          date: "2026-07-02",
           durationMinutes: 30,
           recordIds: ["evt_complete_workout"],
+          startedAt: "2026-07-02T18:00:00.000Z",
+          timeZone: "UTC",
+        }),
+        activitySessionRow({
+          activityKind: "running",
+          date: ACTIVITY_DAY.date,
+          durationMinutes: 25,
+          recordIds: ["evt_workout_on_incomplete_date"],
           startedAt: "2026-07-03T18:00:00.000Z",
           timeZone: "UTC",
         }),
@@ -4462,7 +4474,11 @@ describe("selectProjectableWorkoutsDays", () => {
         }),
       ],
       vaultTimeZone: "UTC",
-    })).toEqual([]);
+    });
+    expect(findWorkoutsRecord(selected, "2026-07-02")?.data).toMatchObject({
+      workouts: [{ kind: "running", minutes: 30 }],
+    });
+    expect(findWorkoutsRecord(selected, ACTIVITY_DAY.date)).toBeUndefined();
   });
 
   it("scores a settled empty array as observed zero but keeps a missing date unobserved", () => {
@@ -6214,8 +6230,12 @@ describe("selectProjectableHeartRateZoneDays", () => {
       expect(exactBound).toHaveLength(56);
       expect(new Set(exactBound.map((record) => record.source?.source)).size)
         .toBe(8);
-      await expect(readProjectableHeartRateZoneDays(overBoundVaultRoot))
-        .rejects.toThrow();
+      await expect(readProjectableHeartRateZoneDays(overBoundVaultRoot)).rejects.toThrow();
+      const active = activeProjectionResponse(SLEEP_SCOPE, hostedVaultShareProjectionKindToScope("heart-rate-zones-days.v0"));
+      await expect(captureHostedVaultShareProjectionBestEffort({
+        ...active, hasDeferredProjectionWork: false,
+        sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot: overBoundVaultRoot,
+      })).resolves.toEqual({ outcome: "error" });
     } finally {
       dateNow.mockRestore();
       await rm(exactBoundVaultRoot, { recursive: true, force: true });
@@ -6607,7 +6627,86 @@ describe("readProjectableProfileName", () => {
 });
 
 
+// The former per-scope query sequence is the oracle for capture bytes and digests.
+async function readUnbatchedPublicSourceWindow(vaultRoot: string, request: query.PublicSourceWindowRequest) {
+  const range = { from: request.from, to: request.to };
+  const health = await query.summarizeWearableSourceHealthRuntime(vaultRoot, range);
+  const providers = [...new Set(health.map(row => row.provider))].sort();
+  const wearable = await query.listMetricPointsByPublicSource(vaultRoot, { ...range, metricKeys: request.metricKeys, providers });
+  const stored = await query.listMetricPointsBatch(vaultRoot, request.metricKeys.map(metricKey => ({ ...range, metricKey, limit: null })));
+  const points = [...wearable.flatMap(group => group.points), ...stored.filter(point => request.includeStoredPoint?.(point) ?? true)];
+  const sleepTimesByProvider = new Map<string, query.ProjectedWearableSleepSummary[]>();
+  if (request.includeSleepTimes) {
+    for (const provider of health.filter(row => row.sleepNights > 0).map(row => row.provider).sort()) {
+      sleepTimesByProvider.set(provider, await query.summarizeWearableSleepRuntime(vaultRoot, { ...range, providers: [provider] }));
+    }
+  }
+  return { metricPoints: (keys: readonly string[]) => points.filter(point => keys.includes(point.metricKey)), sleepTimesByProvider };
+}
+
 describe("canonical history capture", () => {
+  it("carries resolved demographics through capture and offer only on ranking scopes", async () => {
+    const vaultRoot = await createActivitySessionVault([]);
+    const now = new Date("2030-06-01T00:00:00Z");
+    await mkdir(join(vaultRoot, "bank"), { recursive: true });
+    const document = setMemoryDemographics(createEmptyMemoryDocument(now), { birthYear: 2000, biologicalSex: "female", now });
+    await writeFile(join(vaultRoot, "bank", "memory.md"), renderMemoryDocument({ document }), "utf8");
+    const scopes = (["resting-heart-rate-days.v0", "vo2-max-days.v0", "steps-days.v0"] as const).map(hostedVaultShareProjectionKindToScope);
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now);
+    try {
+      const result = await captureHostedVaultShareProjectionBestEffort({
+        generationTokensByProjectionScopeKey: Object.fromEntries(scopes.map(scope => [buildHostedVaultShareProjectionScopeKey(scope), GENERATION_TOKEN])),
+        hasDeferredProjectionWork: false, projectionScopes: scopes,
+        sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot,
+      });
+      expect(result.outcome).toBe("captured");
+      if (result.outcome !== "captured") throw new Error("expected capture");
+      expect(result.capture.snapshots.map(snapshot => snapshot.memberAgeGroup)).toEqual([
+        { biologicalSex: "female", ageFrom: 30 }, { biologicalSex: "female", ageFrom: 30 }, undefined,
+      ]);
+      const deliver = vi.fn().mockResolvedValue({ status: "delivered" });
+      await offerCapturedHostedVaultShareProjectionBestEffort({ capture: result.capture,
+        vaultSharePort: { deliver, listActiveProjectionScopes: async () => activeProjectionResponse(scopes[0]!) } });
+      expect(deliver.mock.calls[0]?.[0]).toMatchObject({ memberAgeGroup: { biologicalSex: "female", ageFrom: 30 } });
+    } finally { vi.useRealTimers(); await rm(vaultRoot, { recursive: true, force: true }); }
+  });
+
+  it("omits missing and unreadable demographics without failing capture", async () => {
+    const vaultRoot = await createActivitySessionVault([]);
+    const scope = hostedVaultShareProjectionKindToScope("resting-heart-rate-days.v0");
+    const capture = () => captureHostedVaultShareProjectionBestEffort({
+      generationTokensByProjectionScopeKey: { [buildHostedVaultShareProjectionScopeKey(scope)]: GENERATION_TOKEN },
+      hasDeferredProjectionWork: false, projectionScopes: [scope], sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot,
+    });
+    try {
+      const missing = await capture();
+      expect(missing.outcome).toBe("captured");
+      if (missing.outcome === "captured") expect(missing.capture.snapshots[0]).not.toHaveProperty("memberAgeGroup");
+      await mkdir(join(vaultRoot, "bank"), { recursive: true });
+      await writeFile(join(vaultRoot, "bank", "memory.md"), "invalid memory", "utf8");
+      const unreadable = await capture();
+      expect(unreadable.outcome).toBe("captured");
+      if (unreadable.outcome === "captured") expect(unreadable.capture.snapshots[0]).not.toHaveProperty("memberAgeGroup");
+      let conflicting = setMemoryDemographics(createEmptyMemoryDocument(new Date("2026-07-01T00:00:00Z")),
+        { birthYear: 2000, biologicalSex: "female", now: new Date("2026-07-01T00:00:01Z") });
+      conflicting = upsertMemoryRecord(conflicting, { now: new Date("2026-07-01T00:00:02Z"), section: "Identity",
+        text: "Synthetic note" }).document;
+      conflicting = { ...conflicting, records: conflicting.records.map(record =>
+        record.text === "Synthetic note" ? { ...record, text: "Biological sex: male" } : record) };
+      await writeFile(join(vaultRoot, "bank", "memory.md"), renderMemoryDocument({ document: conflicting }), "utf8");
+      expect((await readMemoryDemographics(vaultRoot)).status).toBe("unresolved");
+      const unresolved = await capture();
+      expect(unresolved.outcome).toBe("captured");
+      if (unresolved.outcome === "captured") expect(unresolved.capture.snapshots[0]).not.toHaveProperty("memberAgeGroup");
+      const steps = hostedVaultShareProjectionKindToScope("steps-days.v0");
+      const nonRanking = await captureHostedVaultShareProjectionBestEffort({
+        generationTokensByProjectionScopeKey: { [buildHostedVaultShareProjectionScopeKey(steps)]: GENERATION_TOKEN },
+        hasDeferredProjectionWork: false, projectionScopes: [steps], sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot,
+      });
+      expect(nonRanking.outcome).toBe("captured");
+      if (nonRanking.outcome === "captured") expect(nonRanking.capture.snapshots[0]).not.toHaveProperty("memberAgeGroup");
+    } finally { await rm(vaultRoot, { recursive: true, force: true }); }
+  });
   const boardNowMs = Date.parse("2026-09-17T23:00:00.000Z");
   const boardDate = (age: number) => new Date(boardNowMs - age * 86_400_000).toISOString().slice(0, 10);
   const metricEvents = (metric: string, unit: string, providers: readonly string[], ages: number, junctionOnlyAge?: number) =>
@@ -6636,6 +6735,76 @@ describe("canonical history capture", () => {
     }
   }
   const dates = (records: readonly { occurredAt: string }[]) => new Set(records.map((record) => record.occurredAt.slice(0, 10)));
+
+  it("captures all public-source scopes in two window reads with byte-identical snapshots", async () => {
+    const ages = [0, 89, 90, 120, 179, 180];
+    const days = new Set(ages.map(boardDate));
+    const today = boardDate(0);
+    const providers = ["garmin", "oura"];
+    const events = [
+      ...metricEvents("steps", "count", providers, 181, 120).filter(event => days.has(event.dayKey)),
+      ...metricEvents("resting-heart-rate", "bpm", providers, 181).filter(event => days.has(event.dayKey)),
+      ...metricEvents("steps", "count", providers, 1).map(event => ({
+        ...event, id: event.id + "_tomorrow", dayKey: boardDate(-1), occurredAt: boardDate(-1) + "T12:00:00Z",
+      })),
+      ...sparseNinthSourceActivityRecords().slice(0, 1),
+      ...providers.map(provider => ({
+        schemaVersion: "murph.event.v1", id: `evt_window_night_${provider}`, kind: "sleep_session",
+        source: "device", dayKey: today, occurredAt: today + "T08:00:00Z", recordedAt: today + "T16:00:00Z",
+        startAt: today + "T08:00:00Z", endAt: today + "T16:00:00Z", durationMinutes: 480, sleepType: "main_sleep",
+        externalRef: { system: provider, resourceType: "sleep", resourceId: `night-${provider}` },
+      })),
+      ...[55, 78].map((value, index) => ({
+        schemaVersion: "murph.event.v1", id: `evt_window_correction_${index}`, kind: "observation",
+        source: "manual", dayKey: today, occurredAt: today + "T15:00:00Z", recordedAt: `${today}T1${6 + index}:00:00Z`,
+        metric: "deep-sleep-minutes", title: "Deep sleep", value, unit: "minutes",
+      })),
+    ];
+    const vaultRoot = await createActivitySessionVault(events, "America/Los_Angeles");
+    // The UTC calendar has already advanced to the next date.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse(boardDate(-1) + "T01:00:00Z"));
+    const read = vi.spyOn(query, "readPublicSourceWindow");
+    const scopes = [
+      ...HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS.filter(spec => spec.source.kind === "metric-series")
+        .map(spec => hostedVaultShareProjectionKindToScope(spec.projectionKind)),
+      WORKOUT_DAYS_SCOPE, hostedVaultShareProjectionKindToScope("heart-rate-zones-days.v0"), SLEEP_SCOPE,
+    ];
+    const capture = async (projectionScopes: HostedVaultShareProjectionScope[]) => {
+      const { generationTokensByProjectionScopeKey } = activeProjectionResponse(...projectionScopes);
+      const result = await captureHostedVaultShareProjectionBestEffort({
+        generationTokensByProjectionScopeKey, hasDeferredProjectionWork: false, projectionScopes,
+        sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot,
+      });
+      if (result.outcome !== "captured") throw new Error("Expected a complete capture.");
+      return result.capture.snapshots;
+    };
+    try {
+      const actual = await capture(scopes);
+      expect(read.mock.calls.map(([, input]) => [input.from, input.to])).toEqual([
+        [boardDate(89), today], [boardDate(179), today],
+      ]);
+      const records = (kind: string) => actual.find(snapshot => snapshot.projectionScope.projectionKind === kind)!.records;
+      expect(dates(records("steps-days.v0"))).toEqual(new Set([today, boardDate(89)]));
+      expect(dates(records("resting-heart-rate-days.v0"))).toContain(boardDate(179));
+      expect(records("deep-sleep-days.v0")).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ value: 78 }), source: MANUAL_SOURCE,
+      }));
+      expect(records("sleep-times.v0")).toHaveLength(2);
+      expect(records("workout-days.v0")).toHaveLength(1);
+      expect(records("heart-rate-zones-days.v0")).toHaveLength(1);
+      expect(records("floors-climbed-days.v0")).toEqual([]);
+
+      read.mockClear().mockImplementation(readUnbatchedPublicSourceWindow);
+      const expected = [];
+      for (const scope of scopes) expected.push(...await capture([scope]));
+      expect(read).toHaveBeenCalledTimes(scopes.length + 1); // One steps fallback.
+      expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+    } finally {
+      read.mockRestore();
+      now.mockRestore();
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
+  });
 
   it("publishes 180 dates for a board metric and stops there", async () => {
     const records = await captureMetric("steps-days.v0", metricEvents("steps", "count", ["garmin", "oura"], 182));

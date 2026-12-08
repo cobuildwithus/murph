@@ -9,7 +9,6 @@ import {
   HOSTED_RUNTIME_GROUP_DISCLOSURE_CURSOR_MAX_CODE_POINTS,
   HOSTED_RUNTIME_GROUP_MEMBERSHIPS_MAX,
   HOSTED_RUNTIME_GROUP_SENDER_HANDLE_MAX_CODE_POINTS,
-  HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES,
 } from "../src/runtime-control.ts";
 
 import {
@@ -2323,8 +2322,6 @@ describe("parseHostedRuntimeGroupTool", () => {
       ),
       projectionScopes,
     };
-    expect(new TextEncoder().encode(JSON.stringify(maximallyEscapedRequest)).byteLength)
-      .toBeLessThanOrEqual(HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES);
     expect(parseHostedRuntimeGroupToolRequest(maximallyEscapedRequest))
       .toEqual(maximallyEscapedRequest);
 
@@ -4563,5 +4560,74 @@ describe("game recap lore response policy", () => {
   });
   it("still rejects unknown recap keys", () => {
     expect(() => parseHostedExecutionEvent(event({ ...policy, lorePath: "arbitrary" }))).toThrow();
+    expect(() => parseHostedExecutionEvent(event({ ...policy, show: true, videos: true }))).toThrow();
+  });
+  it("reads a recap wake with and without the video request, and nothing between", () => {
+    // Every wake queued before the field existed: unchanged, and never given the field.
+    for (const queued of [policy, { ...policy, show: true }, { ...policy, loreAccess: "read" }]) {
+      const parsed = parseHostedExecutionEvent(event(queued));
+      expect(parsed).toMatchObject(event(queued));
+      expect(parsed).not.toHaveProperty("notification.responsePolicy.video");
+    }
+    const asked = { ...policy, show: true, video: true };
+    expect(parseHostedExecutionEvent(event(asked))).toHaveProperty("notification.responsePolicy", asked);
+    // What was read is what is written back to saved pending state.
+    expect(parseHostedExecutionEvent(JSON.parse(JSON.stringify(parseHostedExecutionEvent(event(asked)))))).toHaveProperty("notification.responsePolicy", asked);
+    for (const video of [false, null, "true", 1, {}]) expect(() => parseHostedExecutionEvent(event({ ...policy, show: true, video }))).toThrow(/video/u);
+    // Only a pair show can become a video.
+    expect(() => parseHostedExecutionEvent(event({ ...policy, video: true }))).toThrow(/video requires a show/u);
+    expect(() => parseHostedExecutionEvent(event({ ...policy, loreAccess: "read", video: true }))).toThrow(/video requires a show/u);
+  });
+  it.skipIf(process.env.MURPH_VERIFY_RECAP_SKEW !== "1")("is the runner's rollback floor: the previous release refuses a wake that asks for a video", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { randomUUID } = await import("node:crypto");
+    const { rm, writeFile } = await import("node:fs/promises");
+    const { fileURLToPath } = await import("node:url");
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const old = new URL(`../src/.recap-video-wake-skew-${randomUUID()}.ts`, import.meta.url);
+    await writeFile(old, execFileSync("git", ["show", "8e03afa98451f0b7ae0de30531dd8be715f12199:packages/hosted-execution/src/parsers.ts"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }), { flag: "wx" });
+    try {
+      const base = await import(old.href) as typeof import("../src/parsers.ts");
+      expect(base.parseHostedExecutionEvent(event({ ...policy, show: true }))).toEqual(parseHostedExecutionEvent(event({ ...policy, show: true })));
+      expect(() => base.parseHostedExecutionEvent(event({ ...policy, show: true, video: true }))).toThrow(/unsupported field "video"/u);
+    } finally { await rm(old, { force: true }); }
+  });
+
+  it("keeps zero-Zod customConnections parser aligned with hostedCustomConnectionsManifestSchema", async () => {
+    const { hostedCustomConnectionsManifestSchema } = await import("../src/custom-connections.ts");
+    const { parseHostedCustomConnectionManifestEntries } = await import("../src/parsers.ts");
+    const entryA = { id: "cc_alpha", slug: "alpha", generation: 1, catalog: "a".repeat(43) };
+    const entryB = { id: "cc_notes", slug: "notes", generation: 2, catalog: "b".repeat(43) };
+    const sparse: unknown[] = [];
+    sparse[1] = entryA;
+
+    const validCases = [
+      [],
+      [{ ...entryB, futureField: "ignored" }, entryA],
+    ];
+    for (const candidate of validCases) {
+      const zodParsed = hostedCustomConnectionsManifestSchema.parse({ connections: candidate });
+      expect(parseHostedCustomConnectionManifestEntries(candidate)).toEqual(zodParsed.connections);
+    }
+
+    const invalidCases: unknown[] = [
+      sparse,
+      Array.from({ length: 101 }, (_, i) => ({
+        id: `cc_${i}`,
+        slug: `s_${i}`,
+        generation: 1,
+        catalog: "a".repeat(43),
+      })),
+      [entryA, { ...entryB, id: entryA.id }],
+      [entryA, { ...entryB, slug: entryA.slug }],
+      [{ ...entryA, generation: 0 }],
+      [{ ...entryA, generation: 1.5 }],
+      [{ ...entryA, catalog: "too-short" }],
+      [{ ...entryA, slug: "BadSlug" }],
+    ];
+    for (const candidate of invalidCases) {
+      expect(hostedCustomConnectionsManifestSchema.safeParse({ connections: candidate }).success).toBe(false);
+      expect(() => parseHostedCustomConnectionManifestEntries(candidate)).toThrow();
+    }
   });
 });

@@ -15,21 +15,23 @@ import { authorizeLockedPreviewReads, authorizeMediaRead, authorizeMediaReads, m
 import { gameMediaKeyOf } from "../views";
 import { readRawBodyBuffer } from "../../http";
 import { gameHttpError, gameMediaUnavailable, invalidGameRequest } from "./errors";
+import type { GameRequestTiming } from "./timing";
 
 /**
  * Stores a photo under the member's prefix, keyed by its bytes: a retry
  * returns the same key. Entry photos and invite label photos share it.
  */
-export async function uploadGameMedia(input: { memberId: string; request: Request }): Promise<string> {
-  const { request } = input;
+export async function uploadGameMedia(input: { memberId: string; request: Request; timing: GameRequestTiming }): Promise<string> {
+  const { request, timing } = input;
   const contentType = parseGameMediaContentType(request.headers.get("content-type"));
   if (!contentType) throw invalidGameRequest("Content-Type must be image/jpeg or image/heic.");
   requireStorage();
-  const bytes = await readRawBodyBuffer(request, { limitBytes: GAME_MEDIA_MAX_BYTES });
+  const bytes = await timing.measure("body", () => readRawBodyBuffer(request, { limitBytes: GAME_MEDIA_MAX_BYTES }));
   if (bytes.byteLength === 0 || !matchesGameMediaContentType(bytes, contentType)) {
     throw invalidGameRequest("The upload doesn't match its Content-Type.");
   }
-  return withRetryableServerFailures(() => putGameMedia({ bytes, contentType, prefix: mediaKeyPrefixFor(input.memberId) }));
+  return timing.measure("store", () => withRetryableServerFailures(() =>
+    putGameMedia({ bytes, contentType, prefix: mediaKeyPrefixFor(input.memberId) })));
 }
 
 /**
@@ -37,7 +39,7 @@ export async function uploadGameMedia(input: { memberId: string; request: Reques
  * upload, or another player's entry once the game view would show it).
  * Locked and missing media look the same.
  */
-export async function serveGameMedia(input: { key: string; memberId: string; delivery?: boolean; variant?: "avatar" | "photo"; multiplayer?: boolean }): Promise<Response> {
+export async function serveGameMedia(input: { key: string; memberId: string; delivery?: boolean; variant?: "face" | "thumb" | "avatar" | "photo"; multiplayer?: boolean }): Promise<Response> {
   if (!(await isViewable(input.memberId, input.key, input.multiplayer))) throw mediaNotFound();
   requireStorage();
   if (input.delivery && servesSignedGameMedia()) {
@@ -70,12 +72,16 @@ export async function withUnlockedPhotoDeliveries(game: GameView, input: { entry
   if (!servesSignedGameMedia()) return game;
   const day = game.days.find((candidate) => candidate.mine?.entryId === input.entryId);
   if (!day) return game;
+  const keys = day.others.flatMap(other => {
+    const key = other.entry?.mediaUrls[0] && gameMediaKeyOf(other.entry.mediaUrls[0]);
+    return key && isGameMediaKey(key) ? [key] : [];
+  });
+  if (!keys.length) return game;
+  const allowed = await authorizeMediaReads(input.memberId, keys, game.maxPlayers !== undefined).catch(() => new Set<string>());
   const others = await Promise.all(day.others.map(async (other) => {
     const key = other.entry?.mediaUrls[0] ? gameMediaKeyOf(other.entry.mediaUrls[0]) : null;
     if (!other.entry || !key) return other;
-    const delivery = await isViewable(input.memberId, key, game.maxPlayers !== undefined)
-      .then((viewable) => (viewable ? gameMediaDelivery(key, "photo") : null))
-      .catch(() => null);
+    const delivery = allowed.has(key) ? await gameMediaDelivery(key, "photo").catch(() => null) : null;
     return delivery ? { ...other, entry: { ...other.entry, delivery } } : other;
   }));
   return { ...game, days: game.days.map((candidate) => (candidate === day ? { ...candidate, others } : candidate)) };
@@ -101,11 +107,23 @@ export async function withLockedPreviewDeliveries(home: GameHomeView, memberId: 
   const allowed = await authorizeLockedPreviewReads(memberId, keys, home.canStartGroups !== undefined).catch(() => new Set<string>());
   const deliveries = new Map<string, { url: string; expiresAt: string }>();
   const signable = keys.filter((key) => allowed.has(key));
-  for (let offset = 0; offset < signable.length; offset += 6) {
-    await Promise.all(signable.slice(offset, offset + 6).map(async (key) => {
-      const delivery = await gameMediaDelivery(key, "photo").catch(() => null);
-      if (delivery) deliveries.set(key, delivery);
-    }));
+  const deadline = performance.now() + 2_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, 2_000); });
+  let next = 0;
+  async function sign() {
+    while (next < signable.length) {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) return;
+      const key = signable[next++];
+      const delivery = await gameMediaDelivery(key, "photo", remaining).catch(() => null);
+      if (delivery && performance.now() < deadline) deliveries.set(key, delivery);
+    }
+  }
+  try {
+    await Promise.race([Promise.all(Array.from({ length: Math.min(6, signable.length) }, sign)), timeout]);
+  } finally {
+    clearTimeout(timer);
   }
   if (deliveries.size === 0) return home;
   return { ...home, games: home.games.map((game) => ({ ...game, days: game.days.map((day) => ({ ...day,
@@ -128,12 +146,14 @@ export async function withHistoryPhotoDeliveries(history: GameHistoryView, membe
     return key ? [key] : [];
   }))];
   const deliveries = new Map<string, { url: string; expiresAt: string }>();
-  for (let offset = 0; offset < keys.length; offset += 6) {
-    const batch = keys.slice(offset, offset + 6).filter(isGameMediaKey);
-    const allowed = await authorizeMediaReads(memberId, batch, history.groups !== undefined)
-      .catch(() => new Set(batch.filter((key) => key.startsWith(mediaKeyPrefixFor(memberId)))));
+  const valid = keys.filter(isGameMediaKey);
+  if (!valid.length) return history;
+  const allowed = await authorizeMediaReads(memberId, valid, history.groups !== undefined)
+    .catch(() => new Set(valid.filter(key => key.startsWith(mediaKeyPrefixFor(memberId)))));
+  for (let offset = 0; offset < valid.length; offset += 6) {
+    const batch = valid.slice(offset, offset + 6);
     await Promise.all(batch.map(async (key) => {
-      const delivery = allowed.has(key) ? await gameMediaDelivery(key, "avatar").catch(() => null) : null;
+      const delivery = allowed.has(key) ? await gameMediaDelivery(key, "thumb").catch(() => null) : null;
       if (delivery) deliveries.set(key, delivery);
     }));
   }

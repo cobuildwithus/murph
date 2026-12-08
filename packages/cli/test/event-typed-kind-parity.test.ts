@@ -157,8 +157,6 @@ test('additional typed event schemas expose concrete fields without JSON input',
   assertRequiredOptions(medicationSchema, [
     'vault',
     'medicationName',
-    'dose',
-    'unit',
   ])
 
   assertSchemaProperties(encounterSchema, ['encounterType', 'location', 'providerId'])
@@ -177,7 +175,7 @@ test('additional typed event schemas expose concrete fields without JSON input',
   assertRequiredOptions(importJsonSchema, ['vault', 'input'])
 })
 
-test.sequential('additional typed event commands persist canonical event records', async () => {
+test('additional typed event commands persist canonical event records', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-event-kind-parity-'))
 
   try {

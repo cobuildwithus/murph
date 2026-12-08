@@ -5,6 +5,7 @@ import { readHostedAppSessionHmacKey } from "../hosted-onboarding/app-session-co
 
 import {
   HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH,
+  HOSTED_ROLEPLAY_REVIEW_SUMMARY,
   HOSTED_USAGE_OPTIMIZATION_AUDIT_PREFIX,
   isHostedUsageOptimizationAuditFeedback,
   HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX,
@@ -14,7 +15,6 @@ import {
   type HostedRuntimeProductFeedbackRecordResponse,
 } from "@murphai/hosted-execution/runtime-control";
 
-import { resolveChangelogCardItems } from "@/src/lib/changelog";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { readHostedOperationalAlertEmailConfig } from "@/src/lib/hosted-onboarding/operational-alert-email-config";
 import { sendHostedResendPlainTextEmail } from "@/src/lib/hosted-onboarding/resend-plain-text-email";
@@ -53,6 +53,9 @@ export async function recordHostedProductFeedback(input: {
   const feedbackId = usageAudit
     ? await buildHostedAnonymousUsageFeedbackId(input)
     : buildHostedProductFeedbackId({ feedback: input.feedback });
+  if (feedback.kind === "moderation_review") {
+    return persistHostedModerationReview(feedback, feedbackId, input.memberId);
+  }
   // The reserved prefix is itself the support-path discriminator. Fail closed
   // below when the remainder is missing or the reserved kind/linkage contract
   // is invalid instead of persisting it as ordinary feedback.
@@ -122,7 +125,6 @@ export async function recordHostedProductFeedback(input: {
           id: feedbackId,
           kind: feedback.kind,
           memberId,
-          relatedChangelogItemIdsJson: [...feedback.relatedChangelogItemIds],
           summary: HOSTED_PRODUCT_SUPPORT_ESCALATION_RECORD_SUMMARY,
         },
         {
@@ -130,7 +132,6 @@ export async function recordHostedProductFeedback(input: {
           id: detailFeedbackId,
           kind: feedback.kind,
           memberId: null,
-          relatedChangelogItemIdsJson: [...feedback.relatedChangelogItemIds],
           summary: detailSummary,
         },
       ],
@@ -142,7 +143,6 @@ export async function recordHostedProductFeedback(input: {
         id: true,
         kind: true,
         memberId: true,
-        relatedChangelogItemIdsJson: true,
         summary: true,
       },
       where: {
@@ -160,12 +160,10 @@ export async function recordHostedProductFeedback(input: {
       || row.memberId !== memberId
       || row.kind !== feedback.kind
       || row.summary !== HOSTED_PRODUCT_SUPPORT_ESCALATION_RECORD_SUMMARY
-      || !isEmptyJsonArray(row.relatedChangelogItemIdsJson)
       || !detailRow
       || detailRow.memberId !== null
       || detailRow.kind !== feedback.kind
       || !isHostedProductSupportDetailSummary(detailRow.summary)
-      || !isEmptyJsonArray(detailRow.relatedChangelogItemIdsJson)
     ) {
       throw hostedOnboardingError({
         code: "HOSTED_PRODUCT_SUPPORT_IDEMPOTENCY_CONFLICT",
@@ -251,10 +249,10 @@ export function normalizeHostedProductFeedback(
 ): HostedRuntimeProductFeedbackRecord {
   const summary = sanitizeHostedProductFeedbackSummary(feedback.summary);
   if (
+    (feedback.kind === "moderation_review" &&
+      summary !== HOSTED_ROLEPLAY_REVIEW_SUMMARY) ||
     summary.length === 0 ||
-    summary.length > HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH ||
-    (feedback.relatedChangelogItemIds.length > 0 &&
-      !resolveChangelogCardItems(feedback.relatedChangelogItemIds))
+    summary.length > HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH
   ) {
     rejectHostedProductFeedback();
   }
@@ -262,7 +260,6 @@ export function normalizeHostedProductFeedback(
   return {
     idempotencyKey: feedback.idempotencyKey,
     kind: feedback.kind,
-    relatedChangelogItemIds: [...feedback.relatedChangelogItemIds],
     summary,
   };
 }
@@ -296,6 +293,18 @@ export function buildHostedProductFeedbackId(input: {
   return `product_feedback_${digest}`;
 }
 
+async function persistHostedModerationReview(
+  feedback: HostedRuntimeProductFeedbackRecord,
+  feedbackId: string,
+  callbackMemberId: string | null | undefined,
+): Promise<HostedRuntimeProductFeedbackRecordResponse> {
+  const memberId = callbackMemberId?.trim();
+  if (!memberId || await getPrisma().hostedThreadContainer.findUnique({
+    select: { memberId: true }, where: { memberId },
+  })) rejectHostedProductFeedback();
+  return persistHostedProductFeedback({ feedback, feedbackId, memberId });
+}
+
 async function persistHostedProductFeedback(input: {
   feedback: HostedRuntimeProductFeedbackRecord;
   feedbackId: string;
@@ -307,9 +316,6 @@ async function persistHostedProductFeedback(input: {
         id: input.feedbackId,
         kind: input.feedback.kind,
         memberId: input.memberId,
-        relatedChangelogItemIdsJson: [
-          ...input.feedback.relatedChangelogItemIds,
-        ],
         summary: input.feedback.summary,
       },
     ],
@@ -373,15 +379,11 @@ function resolveUtcDayWindow(value: Date): {
   };
 }
 
-function isEmptyJsonArray(value: unknown): boolean {
-  return Array.isArray(value) && value.length === 0;
-}
-
 function rejectHostedProductSupportEscalation(): never {
   throw hostedOnboardingError({
     code: "HOSTED_PRODUCT_SUPPORT_REJECTED",
     httpStatus: 400,
-    message: "Product support escalation must be a frustration without changelog references.",
+    message: "Product support escalation must be a frustration.",
   });
 }
 
@@ -389,6 +391,6 @@ function rejectHostedProductFeedback(): never {
   throw hostedOnboardingError({
     code: "HOSTED_PRODUCT_FEEDBACK_REJECTED",
     httpStatus: 400,
-    message: "Product feedback must include a bounded summary and reference published changelog items when changelog ids are present.",
+    message: "Product feedback must include a bounded summary.",
   });
 }

@@ -1,5 +1,63 @@
 # Container sizing investigation
 
+## November 30, 2026 runner downgrade benchmark and canary specification
+
+**Test two vCPUs and 4.5 GiB on Cloudflare.** Keep one standby and the 6 GB disk. Test a production downgrade only after the canary measures reply latency, memory pressure and actual cost on Cloudflare.
+
+### Local measurements
+
+Each observation used a fresh, network-isolated Linux AMD64 container running on an Apple M4 Max under Docker Desktop. All shapes used the same cached Murph runner image (`1648e98b538c`, bundle revision `eda3403dd773`), Node 24.22.1 and Codex 0.172.0. Docker enforced each CPU quota and RAM cap with swap disabled. The host had other workloads. Rotating order within blocks reduces host drift. Image pages and disk caches could remain warm across container launches.
+
+Hydration measures process start to the runner's ready watermark. The first turn starts a real Codex App Server process through Murph's packaged adapter. A deterministic loopback provider supplies a short response. The second turn resumes the same thread. The fixture initializes the model catalog before timing the first turn. The clock ends at the adapter's verified final text. Cloudflare allocation, remote image loading, R2 transfer, model inference, mailbox routing and final message delivery are outside this clock.
+
+The restore harness from revision `2abb58165e` uses the production workspace snapshot port with synthetic encrypted data. It fetches from loopback, authenticates, decompresses, extracts and replaces the workspace. The harness verifies the SHA-256 digest of each restored file after timing. The runner and native Codex process stay resident throughout. Memory peaks include fixture generation, the loopback server and filesystem cache.
+
+The main comparison used eight fresh containers per shape. Each restored a roughly 50 MiB encrypted / 125 MiB unpacked, 1,000-file workspace twice after one excluded warmup. Values below are medians across containers in milliseconds. For restore, each container contributes its median measured time.
+
+| vCPU / GiB | First healthy response | Hydrated | First turn | Warm follow-up | Restore |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 / 6 | 844 | 1,297 | 1,591 | 122 | 690 |
+| 2 / 4.5 | 828 | 1,280 | 1,584 | 118 | 696 |
+| 2 / 4 | 825 | 1,314 | 1,586 | 121 | 677 |
+| 1 / 3 | 1,105 | 1,548 | 2,511 | 135 | 1,106 |
+
+Eight paired first-turn comparisons at 4.5 GiB ranged from -4.7% to +18.4%. The small sample supports screening candidates. A production p95 needs a larger native sample.
+
+The large fixture used roughly 256 MiB encrypted / 640 MiB unpacked, 1,000 files and two fresh containers per shape, each with one measured restore after warmup. Peaks are maximum cgroup readings across the two containers.
+
+| vCPU / GiB | Large restore (ms) | Peak (GiB) |
+| --- | ---: | ---: |
+| 2 / 6 | 3,085 | 3.17 |
+| 2 / 4.5 | 3,174 | 3.17 |
+| 2 / 4 | 3,062 | 3.17 |
+| 1 / 3 | 3,952 | 3.00 |
+
+The contention case used 2,500 files, roughly 16 MiB encrypted and 125 MiB unpacked. Each of six balanced blocks tested all three shapes. As the restore process announced fixture readiness and entered its initial restore, the parent issued an additional turn on the resident thread. Below, the ordinary warm turn provides a within-container comparison. The restore column measures the subsequent restore, after the overlapping turn.
+
+| vCPU / GiB | First turn (ms) | Ordinary warm turn (ms) | Warm turn at restore start (ms) | Restore (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 2 / 6 | 1,560 | 116 | 111 | 403 |
+| 2 / 4.5 | 1,572 | 116 | 101 | 399 |
+| 1.5 / 4.5 | 1,752 | 117 | 130 | 424 |
+
+All 58 measured containers completed and verified their results. Kernel memory events under the three-GiB cap recorded reclaim at the limit during the large fixture. All two-vCPU profiles finished that fixture without hitting their caps. All measured shapes recorded zero OOM kills.
+
+The fractional-CPU candidate had a 12% longer median first turn than the two-vCPU control in the contention suite. At two vCPUs, the 4.5-GiB candidate left about 1.33 GiB above the largest observed stress-test peak. The 4-GiB candidate left about 0.83 GiB. Start with the larger margin and retain both vCPUs.
+
+### Cloudflare canary specification
+
+The first candidate reserves 4,608 MiB with two vCPUs and a 6,000 MB disk. A 4,096 MiB candidate would save a further 8.3% of the baseline memory charge. Keep the production standby target at one and match the image digest, model, CPU, warm lease and fixture across arms. Compare runs within the same observed region. At equal running time, these candidates reduce allocated GiB-seconds by 25% and 33.3%, respectively. Savings on the memory line also depend on included usage and which running instances take the new size. Compare CPU-seconds and allocated GiB-seconds per completed workload as well as duration. [Container pricing](https://developers.cloudflare.com/containers/platform/pricing/)
+
+The release builder currently specifies the `default` scheduling policy. Cloudflare's documented legacy floor of 3 GiB per vCPU excludes both two-vCPU candidates on that path. First confirm whether Cloudflare can permit the requested size on the existing application. The documented route uses the public-beta `durable_object` policy, which accepts independently specified CPU and memory. It requires a new application, a new Durable Object class and namespace, and a direct Container API implementation of startup, readiness, request forwarding, timeouts and shutdown. The application must enforce its capacity limit. [Legacy size table](https://github.com/cloudflare/cloudflare-docs/blob/4a3816d25087/src/content/docs/containers/platform/limits.mdx#custom-instance-types) · [Cloudflare's clarification](https://github.com/cloudflare/cloudflare-docs/pull/35101) · [Current limits](https://developers.cloudflare.com/containers/platform/limits/) · [Migration guide](https://developers.cloudflare.com/containers/guides/migrate-to-durable-object-scheduling-policy/)
+
+1. If a replacement is required, register the existing host-specific HTTP and HTTPS intercepts on every start. Verify provider authorization remains inside the Worker and direct R2 upload, standby claiming and write fencing still work. Match the release image and capacity controls. [Outbound interception](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+2. Route only synthetic allocations to the candidate during testing. Exercise startup, standby readiness and claim, idle retirement, recovery after a failed start, and restore/checkpoint integrity. Bind each logical allocation to one namespace for its lifetime. Let active leases finish in their original namespace. Restore fresh allocations from the canonical workspace checkpoint.
+3. With a legacy sizing exception, compare the two sizes on that policy using synthetic allocations. For a migration, measure three arms on the same image. Use synthetic runs on the existing six-GiB policy as control, six GiB on the replacement as the migration control, and 4.5 GiB on the replacement as the sizing candidate. Cover a cold start, a standby claim, a warm follow-up, and foreground input arriving during a large restore or device import. Pair fixture, image and region and interleave the runs. Measure inbound acceptance to first visible reply and completed delivery, plus runtime-ready time, verified restore time, peak memory and billing per completed unit of work.
+4. For promotion, collect at least 200 observations per arm and critical path, then continue if the p95 estimate is inconclusive. On both p50 and p95, require the one-sided 95% upper confidence bound on extra latency to fit within 5% of control, capped at 100 ms for cold paths and 10 ms for warm paths. Apply it to the sizing comparison and to the total change from the current fleet. The tolerances are a product decision. Exact equality cannot be inferred from finite samples.
+5. Require successful verified restores and healthy delivery, zero OOM kills or unexpected restarts, and at least 20% headroom above the measured non-reclaimable working set in representative overlapping workloads. Recheck Cloudflare resource metrics and application failures over a full daily sync cycle. Project the whole bill at the same workload mix, including standby hours, and require at least 10% savings before rollout. Proceed with new allocations only once the latency, reliability and cost gates pass. Preserve original-namespace routing through retirement of old slots. Live provisioning, traffic changes and rollback are separate operator actions.
+
+## September 2026 investigation
+
 Synthetic evidence collected September 9, 2026. Baseline source: `58acfe349f`.
 This record describes local measurements and their limits; it is not a production
 sizing approval or a message-latency guarantee.
@@ -561,7 +619,7 @@ docker run --rm --platform linux/amd64 --network none \
   --mount "type=bind,src=$PWD/.artifacts/container-efficiency,dst=/bench,readonly" \
   --mount "type=bind,src=$PWD/scripts/container-resource-probe.mjs,dst=/resource-probe.mjs,readonly" \
   --entrypoint node \
-  ghcr.io/cobuildwithus/murph-cloudflare-runner-base:node24.14.1-codex0.158.0-live1 \
+  ghcr.io/cobuildwithus/murph-cloudflare-runner-base:node24.14.1-codex0.158.0-runtime1 \
   --import /resource-probe.mjs --expose-gc /bench/context-refresh.mjs
 ```
 

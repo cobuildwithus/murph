@@ -1,5 +1,14 @@
+import { assertContract } from "@murphai/contracts";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { hostedLeaveGroupRequestSchema, hostedLeaveGroupResponseSchema } from "../leave-group.ts";
 import { hostedGameChatBootstrapRequestSchema, hostedGameChatBootstrapResponseSchema } from "../game-bootstrap-control.ts";
-import { hostedGameToolRequestSchema, hostedGameToolResponseSchema } from "../game-tools.ts";
+import { GAME_TOOL_ACTIONS, hostedGameToolRequestSchema, hostedGameToolResponseSchema } from "../game-tools.ts";
+import {
+  HOSTED_CUSTOM_CONNECTION_CATALOG_PATTERN,
+  HOSTED_CUSTOM_CONNECTION_ID_PATTERN,
+  HOSTED_CUSTOM_CONNECTION_MANIFEST_MAX_ENTRIES,
+  HOSTED_CUSTOM_CONNECTION_SLUG_PATTERN,
+} from "../runtime-control-values.ts";
 import { parseHostedMailboxLane, parseHostedMailboxKind } from "./mailbox.ts";
 export {
   parseHostedMailboxItem,
@@ -24,7 +33,7 @@ import { parseHostedExecutionGroupJournalFactPayload } from "../group-journal-fa
 import { parseHostedExecutionDeviceSyncExpectedConnectedAt } from "./device-sync.ts";
 import { parseAssistantUsageRecord } from "../assistant-usage.ts";
 import {
-  parseHostedAssistantModelOverride,
+  parseStoredHostedAssistantModelOverride,
   parseHostedAssistantReasoningEffortOverride,
 } from "../assistant-model.ts";
 import { parseAssistantRuntimeIssueRecord } from "@murphai/runtime-state/node/assistant-runtime-issues";
@@ -47,17 +56,10 @@ import {
   HOSTED_RUNTIME_ASSISTANT_MILESTONES,
   HOSTED_RUNTIME_ASSISTANT_ASK_REQUEST_ID_MAX_CODE_POINTS,
   HOSTED_RUNTIME_SIDE_INPUT_UNAVAILABLE_CODES,
-  HOSTED_STANDBY_ALLOCATION_OUTCOMES,
-  HOSTED_STANDBY_ALLOCATION_REASONS,
   HOSTED_RUNTIME_LATENCY_TRACE_ASSISTANT_INPUT_MAX_IDS,
   HOSTED_RUNTIME_LATENCY_TRACE_BATCH_MAX_EVENTS,
-  HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_KEYS,
-  HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS,
-  inspectHostedRuntimeAutomationLaneTimingSubdivision,
-  inspectHostedRuntimeMailboxToAssistantTimingSubdivision,
-  isHostedRuntimeDirectEnsureOrchestrationAttemptId,
-  isHostedRuntimeShellPrewarmOrchestrationAttemptId,
   HOSTED_RUNTIME_LATENCY_TRACE_MILESTONES,
+  readHostedRuntimeLatencyPhaseBreakdown,
   HOSTED_IDLE_CHECKPOINT_TRIGGERS,
   HOSTED_CANONICAL_WRITE_RECEIPT_REDACTED_STATUS_KEYS,
   HOSTED_PRODUCT_FEEDBACK_KINDS,
@@ -83,7 +85,6 @@ import {
   type HostedRuntimeIssueExportRequest,
   type HostedRuntimeIssueExportResponse,
   type HostedRuntimeLatencyPhaseBreakdown,
-  type HostedRuntimeLatencyPhaseBreakdownPhase,
   type HostedRuntimeAssistantMilestone,
   type HostedRuntimeAssistantAskControlRequest,
   type HostedRuntimeAssistantAskControlResponse,
@@ -97,8 +98,6 @@ import {
   type HostedRuntimeLatencyTraceBatchResponse,
   type HostedRuntimeLatencyTraceRequest,
   type HostedRuntimeLatencyTraceResponse,
-  type HostedStandbyAllocationOutcome,
-  type HostedStandbyAllocationReason,
   HOSTED_HEALTH_DATA_CONSENT_STATES,
   type HostedRuntimeHealthDataAdmissionResponse,
   type HostedRuntimeWebStatusResponse,
@@ -215,7 +214,6 @@ import {
   requirePositiveInteger,
   requireNumber,
   requireObject,
-  readOptionalStringArray,
   requireString,
   readNullableString,
   readOptionalNullableString,
@@ -270,29 +268,6 @@ const HOSTED_RUNTIME_LATENCY_TRACE_MILESTONE_KEYS = new Set([
   "source",
   "type",
 ]);
-const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_KEY_SET = new Set<string>(
-  HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_KEYS,
-);
-const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS: Record<
-  HostedRuntimeLatencyPhaseBreakdownPhase,
-  ReadonlySet<string>
-> = {
-  orchestration: new Set(
-    HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.orchestration,
-  ),
-  dispatch: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.dispatch),
-  restore: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.restore),
-  boot: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.boot),
-  wake: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.wake),
-  import: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.import),
-  preProvider: new Set(
-    HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.preProvider,
-  ),
-  assistant: new Set(
-    HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.assistant,
-  ),
-  provider: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.provider),
-};
 const HOSTED_WORKSPACE_INVOCATION_REMOVED_FIELDS = [
   "checkpointNextWakeAt",
   "committedSeq",
@@ -505,6 +480,22 @@ export function parseHostedRuntimeUsageRecordRequest(
     "Hosted runtime usage record request",
   );
 
+  const usage = parseAssistantUsageRecord(record.usage);
+  const raw = usage.rawUsageJson;
+  if (usage.provider === "elevenlabs" && usage.usageExtractionSourcePath === "elevenlabs.text_to_speech"
+    && !(typeof raw?.characterCount === "number" && raw.characterCount > 0)) {
+    throw new ContractValidationError("Text-to-speech usage requires a positive character count.");
+  }
+  if (usage.provider === "workers-ai" && usage.featureKey === "audio-transcription"
+    && usage.usageExtractionSourcePath === "workers-ai.transcribe"
+    && !(typeof raw?.audioBytes === "number" && raw.audioBytes > 0)) {
+    throw new ContractValidationError("Transcription usage requires a positive audio byte count.");
+  }
+  if (usage.provider === "elevenlabs" && usage.featureKey === "music-generation"
+    && usage.usageExtractionSourcePath === "elevenlabs.music.compose"
+    && typeof raw?.durationMs !== "number") {
+    throw new ContractValidationError("Music usage requires a duration.");
+  }
   return {
     ...(record.noticeDeliveryTarget === undefined
       ? {}
@@ -516,7 +507,7 @@ export function parseHostedRuntimeUsageRecordRequest(
                   record.noticeDeliveryTarget,
                 ),
         }),
-    usage: parseAssistantUsageRecord(record.usage),
+    usage,
   };
 }
 
@@ -564,7 +555,7 @@ function parseHostedRuntimeUsageNoticeDeliveryTarget(
     };
   }
 
-  throw new TypeError(`${label} channel is not supported.`);
+  throw new ContractValidationError(`${label} channel is not supported.`);
 }
 
 export function parseHostedRuntimeUsageRecordResponse(
@@ -606,7 +597,7 @@ export function parseHostedRuntimeProductFeedbackRecordRequest(
   );
   assertAllowedObjectKeys(
     feedback,
-    new Set(["idempotencyKey", "kind", "relatedChangelogItemIds", "summary"]),
+    new Set(["idempotencyKey", "kind", "summary"]),
     "Hosted runtime product feedback request feedback",
   );
   const idempotencyKey = requireString(
@@ -614,28 +605,16 @@ export function parseHostedRuntimeProductFeedbackRecordRequest(
     "Hosted runtime product feedback idempotencyKey",
   );
   if (!/^[a-f0-9]{64}$/u.test(idempotencyKey)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime product feedback idempotencyKey must be a SHA-256 hex digest.",
     );
   }
   const kind = parseHostedProductFeedbackKind(feedback.kind);
   const summary = parseHostedProductFeedbackSummary(feedback.summary);
-  const relatedChangelogItemIds = parseHostedProductFeedbackSlugArray(
-    readOptionalStringArray(
-      feedback.relatedChangelogItemIds,
-      "Hosted runtime product feedback relatedChangelogItemIds",
-    ) ?? [],
-    {
-      itemLabel: "Hosted runtime product feedback related changelog item id",
-      label: "Hosted runtime product feedback relatedChangelogItemIds",
-      maxLength: 120,
-    },
-  );
   return {
     feedback: {
       idempotencyKey,
       kind,
-      relatedChangelogItemIds,
       summary,
     },
   };
@@ -704,7 +683,7 @@ export function parseHostedRuntimeAssistantAskControlRequest(
       ),
     };
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime assistant ask control request action is invalid.",
   );
 }
@@ -747,7 +726,7 @@ export function parseHostedRuntimeAssistantAskControlResponse(
         label,
       );
       if (record.feedbackDiagnostic !== undefined && record.feedbackDiagnostic !== true) {
-        throw new TypeError("Feedback diagnostic marker must be true when present.");
+        throw new ContractValidationError("Feedback diagnostic marker must be true when present.");
       }
       return { action, question, status, targetLabel,
         ...(record.feedbackDiagnostic === true ? { feedbackDiagnostic: true } : {}),
@@ -798,7 +777,7 @@ export function parseHostedRuntimeAssistantAskControlResponse(
       terminalReason !== "expired" &&
       terminalReason !== "unavailable"
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime assistant ask terminalReason is invalid.",
       );
     }
@@ -823,7 +802,7 @@ export function parseHostedRuntimeAssistantAskControlResponse(
     );
     return { action, status };
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime assistant ask control response action/status is invalid.",
   );
 }
@@ -845,7 +824,7 @@ function parseHostedRuntimeGroupJournalRequest(
       `${label} origin`,
     );
     if (origin.kind !== "accepted_input") {
-      throw new TypeError(`${label} origin must be an accepted input.`);
+      throw new ContractValidationError(`${label} origin must be an accepted input.`);
     }
     return {
       action,
@@ -874,7 +853,7 @@ function parseHostedRuntimeGroupJournalRequest(
       `${label} origin`,
     );
     if (origin.kind !== "accepted_input") {
-      throw new TypeError(`${label} origin must be an accepted input.`);
+      throw new ContractValidationError(`${label} origin must be an accepted input.`);
     }
     return {
       action,
@@ -906,7 +885,7 @@ function parseHostedRuntimeGroupJournalRequest(
       `${label} origin`,
     );
     if (origin.kind !== "accepted_input") {
-      throw new TypeError(`${label} origin must be an accepted input.`);
+      throw new ContractValidationError(`${label} origin must be an accepted input.`);
     }
     return {
       action,
@@ -940,8 +919,9 @@ export function parseHostedRuntimeGroupToolRequest(
     record.action,
     "Hosted runtime group tool request action",
   );
-  if (action === "game_chat_bootstrap") return hostedGameChatBootstrapRequestSchema.parse(record);
-  if (["read_game", "update_game", "game_photo", "write_recap"].includes(action)) return hostedGameToolRequestSchema.parse(record);
+  if (action === "leave_group") return assertContract(hostedLeaveGroupRequestSchema, record, "Hosted runtime group tool request");
+  if (action === "game_chat_bootstrap") return assertContract(hostedGameChatBootstrapRequestSchema, record, "Hosted runtime group tool request");
+  if (GAME_TOOL_ACTIONS.some(value => value === action)) return assertContract(hostedGameToolRequestSchema, record, "Hosted runtime group tool request");
   const parsed =
     parseHostedRuntimeGroupConsultationRequest(record, action) ??
     parseHostedRuntimeGroupJournalRequest(record, action) ??
@@ -954,7 +934,7 @@ export function parseHostedRuntimeGroupToolRequest(
   if (parsed) {
     return parsed;
   }
-  throw new TypeError("Hosted runtime group tool action is not supported.");
+  throw new ContractValidationError("Hosted runtime group tool action is not supported.");
 }
 
 function parseHostedRuntimeGroupConsultationRequest(
@@ -1032,7 +1012,7 @@ function parseHostedRuntimeGroupConsultationRequest(
       (mode === "clarification" && audience !== undefined) ||
       (mode !== "clarification" && audience === undefined)
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} audience must be omitted only for clarification.`,
       );
     }
@@ -1041,7 +1021,7 @@ function parseHostedRuntimeGroupConsultationRequest(
       `${label} origin`,
     );
     if (origin.kind !== "accepted_input") {
-      throw new TypeError(`${label} origin must be an accepted input.`);
+      throw new ContractValidationError(`${label} origin must be an accepted input.`);
     }
     return {
       action,
@@ -1059,7 +1039,7 @@ function parseHostedRuntimeGroupConsultationRequest(
       `${label} origin`,
     );
     if (origin.kind !== "accepted_input") {
-      throw new TypeError(`${label} origin must be an accepted input.`);
+      throw new ContractValidationError(`${label} origin must be an accepted input.`);
     }
     return {
       action: "ask_current_sender",
@@ -1150,6 +1130,29 @@ function parseHostedRuntimeGroupSharedDataRequest(
   record: Record<string, unknown>,
   action: string,
 ): HostedRuntimeGroupToolRequest | null {
+  if (action === "revoke_health_sharing") {
+    const label = "Group health sharing revocation request";
+    assertAllowedObjectKeys(record, new Set(["action", "membershipId", "projectionScopes"]), label);
+    const projectionScopes = parseHostedRuntimeGroupProjectionScopeArray(
+      record.projectionScopes,
+      `${label} projectionScopes`,
+      HOSTED_VAULT_SHARE_SELECTABLE_PROJECTION_SCOPES.filter(({ projectionKind }) =>
+        isHostedVaultShareRecentDateProjectionKind(projectionKind) || projectionKind === "device-sync-status.v0"
+      ),
+    );
+    if (!projectionScopes?.length) {
+      throw new ContractValidationError("Select at least one health sharing permission to revoke.");
+    }
+    return {
+      action,
+      membershipId: parseHostedRuntimeGroupAskBoundedText({
+        label: `${label} membershipId`,
+        maxCodePoints: HOSTED_RUNTIME_ASSISTANT_ASK_REQUEST_ID_MAX_CODE_POINTS,
+        value: record.membershipId,
+      }),
+      projectionScopes,
+    };
+  }
   if (action === "read_participant_display_names") {
     assertAllowedObjectKeys(
       record,
@@ -1184,7 +1187,7 @@ function parseHostedRuntimeGroupSharedDataRequest(
       "Hosted runtime group tool read_shared request",
     );
     if (record.includeCompanionPresence !== undefined && record.includeCompanionPresence !== true) {
-      throw new TypeError("Invalid companion presence capability.");
+      throw new ContractValidationError("Invalid companion presence capability.");
     }
     const senderHandles = parseHostedRuntimeGroupSenderHandlesRequest(record);
     const projectionScopes = parseHostedRuntimeGroupSharedRequestedProjectionScopes(
@@ -1229,7 +1232,7 @@ function parseHostedRuntimeGroupSharedDataRequest(
       record.selfOptOut !== undefined &&
       record.selfOptOut !== null
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool revoke_own_email_share request has conflicting participant authorities.",
       );
     }
@@ -1342,7 +1345,7 @@ function parseHostedRuntimeGroupUsageReferralRequest(
       policyCodeValues.length < 1 ||
       policyCodeValues.length > HOSTED_USAGE_REFERRAL_POLICY_CODES.length
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `Hosted runtime group tool arm_usage_referral request policyCodes must contain between 1 and ${HOSTED_USAGE_REFERRAL_POLICY_CODES.length} entries.`,
       );
     }
@@ -1353,7 +1356,7 @@ function parseHostedRuntimeGroupUsageReferralRequest(
       ),
     );
     if (new Set(policyCodes).size !== policyCodes.length) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool arm_usage_referral request policyCodes must have unique entries.",
       );
     }
@@ -1461,7 +1464,7 @@ function parseHostedRuntimeGroupMembershipRequest(
       "Hosted runtime group tool leave_membership request membershipId",
     ).trim();
     if (!membershipId) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool leave_membership request membershipId must not be blank.",
       );
     }
@@ -1651,7 +1654,7 @@ function parseHostedRuntimeGroupContactCardRequest(
     }
 
     if (personalizedFieldCount !== 3 || hasLinqThread) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} must be either canonical with optional linqThread, or personalized with contactCardImageUrl, contactCardShareKey, and directLinqChatId only.`,
       );
     }
@@ -1699,12 +1702,12 @@ function parseHostedRuntimeGroupUpdateDisplayNameRequest(
     .trim()
     .replace(/\s+/gu, " ");
   if (displayName.length === 0) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool update_display_name displayName must not be blank.",
     );
   }
   if (displayName.length > HOSTED_RUNTIME_GROUP_DISPLAY_NAME_MAX_LENGTH) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool update_display_name displayName is too long.",
     );
   }
@@ -1721,16 +1724,16 @@ function parseHostedRuntimeGroupChatIconUrl(
     iconUrl.length === 0 ||
     iconUrl.length > HOSTED_RUNTIME_GROUP_CHAT_ICON_URL_MAX_LENGTH
   ) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   let parsed: URL;
   try {
     parsed = new URL(iconUrl);
   } catch {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-    throw new TypeError(`${label} must be HTTPS.`);
+    throw new ContractValidationError(`${label} must be HTTPS.`);
   }
   if (
     !isHostedRuntimePrivateImageDeliveryUrl(
@@ -1738,7 +1741,7 @@ function parseHostedRuntimeGroupChatIconUrl(
       privateMediaDeliveryOrigin ?? undefined,
     )
   ) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return parsed.toString();
 }
@@ -1813,7 +1816,7 @@ function parseHostedRuntimeGroupJoinOfferMessageTemplate(
     template.length >
       HOSTED_RUNTIME_GROUP_JOIN_OFFER_MESSAGE_TEMPLATE_MAX_LENGTH
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted runtime group tool post_join_offer messageTemplate must be between 1 and ${HOSTED_RUNTIME_GROUP_JOIN_OFFER_MESSAGE_TEMPLATE_MAX_LENGTH} characters.`,
     );
   }
@@ -1832,7 +1835,7 @@ function parseHostedRuntimeGroupToolParticipant(
   );
   const source = requireString(record.source, `${label} source`);
   if (source !== "linq" && source !== "telegram") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool participant source is not supported.",
     );
   }
@@ -1841,7 +1844,7 @@ function parseHostedRuntimeGroupToolParticipant(
     `${label} assistantInputId`,
   );
   if (!/^ain_[0-9a-f]{32}$/u.test(assistantInputId)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool participant assistantInputId is invalid.",
     );
   }
@@ -1850,7 +1853,7 @@ function parseHostedRuntimeGroupToolParticipant(
     `${label} senderHandle`,
   ).trim();
   if (senderHandle.length === 0 || senderHandle.length > 512) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool participant senderHandle is invalid.",
     );
   }
@@ -1869,7 +1872,7 @@ function parseHostedRuntimeGroupToolSelfOptOutContext(
   assertAllowedObjectKeys(record, new Set(["senderHandle", "source"]), label);
   const source = requireString(record.source, `${label} source`);
   if (source !== "email" && source !== "linq") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool self opt-out source is not supported.",
     );
   }
@@ -1899,7 +1902,7 @@ function parseHostedRuntimeUsageReferralSourceContext(
     "Hosted runtime usage referral source conversation channel",
   );
   if (channel !== "linq" && channel !== "telegram") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime usage referral source conversation channel is invalid.",
     );
   }
@@ -1917,7 +1920,7 @@ function parseHostedRuntimeUsageReferralSourceContext(
         linqService !== "rcs" &&
         linqService !== "sms"))
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime usage referral source conversation linqService is invalid.",
     );
   }
@@ -1943,7 +1946,7 @@ function parseHostedRuntimeUsageReferralBlindedIdentifier(
 ): string {
   const identifier = requireString(value, label);
   if (!/^hid_[a-f0-9]{32}$/u.test(identifier)) {
-    throw new TypeError(`${label} is invalid.`);
+    throw new ContractValidationError(`${label} is invalid.`);
   }
   return identifier;
 }
@@ -1958,7 +1961,7 @@ function parseHostedRuntimeUsageReferralPolicyCode(
       return policyCode;
     }
   }
-  throw new TypeError(`${label} is not supported.`);
+  throw new ContractValidationError(`${label} is not supported.`);
 }
 
 /**
@@ -1979,7 +1982,7 @@ function parseHostedRuntimeGroupSenderHandlesRequest(
     record.telegramSenderHandles !== undefined &&
     record.telegramSenderHandles !== null;
   if (linqPresent && telegramPresent) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool read_shared request must not supply sender handles for more than one channel.",
     );
   }
@@ -2030,7 +2033,7 @@ function parseHostedRuntimeGroupBoundedHandles(
     (!allowEmpty && entries.length === 0) ||
     entries.length > HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain between ${
         allowEmpty ? 0 : 1
       } and ${HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX} entries.`,
@@ -2044,7 +2047,7 @@ function parseHostedRuntimeGroupBoundedHandles(
     }),
   );
   if (new Set(handles).size !== handles.length) {
-    throw new TypeError(`${label} must contain unique entries.`);
+    throw new ContractValidationError(`${label} must contain unique entries.`);
   }
   return handles;
 }
@@ -2098,13 +2101,13 @@ function parseHostedRuntimeGroupDisplayName(
 ): string | null {
   const displayName = readNullableString(value, label);
   if (displayName !== null && displayName.trim().length === 0) {
-    throw new TypeError(`${label} must not be blank.`);
+    throw new ContractValidationError(`${label} must not be blank.`);
   }
   if (
     displayName !== null &&
     displayName.length > HOSTED_RUNTIME_GROUP_DISPLAY_NAME_MAX_LENGTH
   ) {
-    throw new TypeError(`${label} is too long.`);
+    throw new ContractValidationError(`${label} is too long.`);
   }
   return displayName;
 }
@@ -2134,7 +2137,7 @@ function parseHostedRuntimeGroupParticipantDisplayNamesResult(
     };
   }
   if (status !== "ok") {
-    throw new TypeError(`${label} status is invalid.`);
+    throw new ContractValidationError(`${label} status is invalid.`);
   }
   assertAllowedObjectKeys(
     result,
@@ -2143,7 +2146,7 @@ function parseHostedRuntimeGroupParticipantDisplayNamesResult(
   );
   const entries = requireArray(result.participants, `${label} participants`);
   if (entries.length > HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} participants must contain at most ${HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX} entries.`,
     );
   }
@@ -2161,7 +2164,7 @@ function parseHostedRuntimeGroupParticipantDisplayNamesResult(
       `${participantLabel} displayName`,
     );
     if (displayName === null) {
-      throw new TypeError(`${participantLabel} displayName must not be null.`);
+      throw new ContractValidationError(`${participantLabel} displayName must not be null.`);
     }
     const senderHandle = parseHostedRuntimeGroupAskBoundedText({
       label: `${participantLabel} senderHandle`,
@@ -2169,7 +2172,7 @@ function parseHostedRuntimeGroupParticipantDisplayNamesResult(
       value: participant.senderHandle,
     });
     if (senderHandles.has(senderHandle)) {
-      throw new TypeError(`${label} senderHandles must be unique.`);
+      throw new ContractValidationError(`${label} senderHandles must be unique.`);
     }
     senderHandles.add(senderHandle);
     const displayNameSource =
@@ -2193,7 +2196,7 @@ function parseHostedRuntimeGroupParticipantDisplayNamesResult(
       senderHandles.has(senderHandle),
     )
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} nameMissSenderHandles must not overlap participants.`,
     );
   }
@@ -2211,7 +2214,7 @@ function parseHostedRuntimeGroupParticipantDisplayNameSource(
   if (value === "profile-name" || value === "unverified-owner-contact") {
     return value;
   }
-  throw new TypeError(`${label} is invalid.`);
+  throw new ContractValidationError(`${label} is invalid.`);
 }
 
 function readHostedRuntimeGroupKind(
@@ -2221,7 +2224,7 @@ function readHostedRuntimeGroupKind(
   for (const kind of HOSTED_RUNTIME_GROUP_KINDS) {
     if (value === kind) return kind;
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime group tool create_join_link kind is not supported.",
   );
 }
@@ -2259,7 +2262,7 @@ function parseHostedRuntimeGroupSharedReadResult(
     };
   }
   if (status !== "ok" && status !== "none") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool read_shared response status is invalid.",
     );
   }
@@ -2279,10 +2282,10 @@ function parseHostedRuntimeGroupSharedReadResult(
   );
   if (status === "none") {
     if (result.freshness !== undefined || result.dateCoverage !== undefined) {
-      throw new TypeError("Shared freshness requires an authorized ok response.");
+      throw new ContractValidationError("Shared freshness requires an authorized ok response.");
     }
     if (rawMembers.length !== 0) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool read_shared none response members must be empty.",
       );
     }
@@ -2295,7 +2298,7 @@ function parseHostedRuntimeGroupSharedReadResult(
     };
   }
   if (rawMembers.length > HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_MEMBERS) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted runtime group tool read_shared response members must contain at most ${HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_MEMBERS} entries.`,
     );
   }
@@ -2310,20 +2313,20 @@ function parseHostedRuntimeGroupSharedReadResult(
       index,
     );
     if (seenMemberIds.has(member.memberId)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool read_shared response memberIds must be unique.",
       );
     }
     seenMemberIds.add(member.memberId);
     if (seenParticipantIds.has(member.participantId)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool read_shared response participantIds must be unique.",
       );
     }
     seenParticipantIds.add(member.participantId);
     for (const handle of member.currentTurnHandles) {
       if (seenCurrentTurnHandles.has(handle)) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_shared response currentTurnHandles must be unique across members.",
         );
       }
@@ -2331,7 +2334,7 @@ function parseHostedRuntimeGroupSharedReadResult(
       if (
         seenCurrentTurnHandles.size > HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `Hosted runtime group tool read_shared response currentTurnHandles must contain at most ${HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX} entries across all members.`,
         );
       }
@@ -2344,14 +2347,14 @@ function parseHostedRuntimeGroupSharedReadResult(
   if (dateCoverage && (requestedScopes.length !== 1 || members.length > 1
     || result.freshness !== undefined
     || !isHostedVaultShareRecentDateProjectionKind(requestedScopes[0]!.projectionScope.projectionKind))) {
-    throw new TypeError("Shared history coverage requires one health scope and at most one participant.");
+    throw new ContractValidationError("Shared history coverage requires one health scope and at most one participant.");
   }
   if (dateCoverage) {
     const dates = [...new Set(members.flatMap((member) => member.projections.flatMap((projection) =>
       projection.records.map((record) => record.occurredAt.slice(0, 10))
     )))].sort();
     if (JSON.stringify(dates) !== JSON.stringify(dateCoverage.availableDates)) {
-      throw new TypeError("Shared history coverage must describe exactly the returned observations.");
+      throw new ContractValidationError("Shared history coverage must describe exactly the returned observations.");
     }
   }
   return {
@@ -2377,7 +2380,7 @@ function parseHostedRuntimeGroupSharedRequestedProjectionScopeKeys(
     rawScopeKeys.length === 0 ||
     rawScopeKeys.length > HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_PROJECTION_SCOPES
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain between 1 and ${HOSTED_RUNTIME_GROUP_SHARED_READ_MAX_PROJECTION_SCOPES} entries.`,
     );
   }
@@ -2394,12 +2397,12 @@ function parseHostedRuntimeGroupSharedRequestedProjectionScopeKeys(
         projectionScopeKey,
       );
     if (!projectionScope) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} contains an unsupported projection scope key.`,
       );
     }
     if (seen.has(projectionScopeKey)) {
-      throw new TypeError(`${label} must not contain duplicates.`);
+      throw new ContractValidationError(`${label} must not contain duplicates.`);
     }
     seen.add(projectionScopeKey);
     return { projectionScope, projectionScopeKey };
@@ -2455,7 +2458,7 @@ function parseHostedRuntimeGroupSharedMember(
     `${label}.projections`,
   );
   if (rawProjections.length !== requestedScopes.length) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label}.projections must contain exactly the requested projection scopes.`,
     );
   }
@@ -2470,12 +2473,12 @@ function parseHostedRuntimeGroupSharedMember(
       `${label}.projections[${projectionIndex}]`,
     );
     if (!requestedScopeKeys.has(projection.projectionScopeKey)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label}.projections contains a projection that was not requested.`,
       );
     }
     if (projectionByKey.has(projection.projectionScopeKey)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label}.projections must not contain duplicate projection scopes.`,
       );
     }
@@ -2485,7 +2488,7 @@ function parseHostedRuntimeGroupSharedMember(
   const projections = requestedScopes.map(({ projectionScopeKey }) => {
     const projection = projectionByKey.get(projectionScopeKey);
     if (!projection) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label}.projections must contain exactly the requested projection scopes.`,
       );
     }
@@ -2536,7 +2539,7 @@ function parseHostedRuntimeGroupSharedProjection(
     value: projection.projectionScopeKey,
   });
   if (projectionScopeKey !== expectedProjectionScopeKey) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label}.projectionScopeKey must match projectionScope.`,
     );
   }
@@ -2546,7 +2549,7 @@ function parseHostedRuntimeGroupSharedProjection(
     `${label}.grantStatus`,
   );
   if (grantStatus !== "granted" && grantStatus !== "not_granted") {
-    throw new TypeError(`${label}.grantStatus is invalid.`);
+    throw new ContractValidationError(`${label}.grantStatus is invalid.`);
   }
   const dataStatus = requireString(
     projection.dataStatus,
@@ -2557,7 +2560,7 @@ function parseHostedRuntimeGroupSharedProjection(
     dataStatus !== "missing" &&
     dataStatus !== "pending"
   ) {
-    throw new TypeError(`${label}.dataStatus is invalid.`);
+    throw new ContractValidationError(`${label}.dataStatus is invalid.`);
   }
   const grantedAt =
     projection.grantedAt === undefined
@@ -2573,12 +2576,12 @@ function parseHostedRuntimeGroupSharedProjection(
     grantedAt !== undefined &&
     grantedAt !== null
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} not_granted projections cannot have grantedAt.`,
     );
   }
   if (grantStatus === "granted" && grantedAt === null) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} granted projections cannot have null grantedAt.`,
     );
   }
@@ -2586,22 +2589,22 @@ function parseHostedRuntimeGroupSharedProjection(
   const rawRecords = requireArray(projection.records, `${label}.records`);
   const maxRecords = getHostedVaultShareProjectionMaxRecords(projectionScope);
   if (rawRecords.length > maxRecords) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label}.records must contain at most ${maxRecords} entries.`,
     );
   }
   if (grantStatus === "not_granted" && dataStatus !== "missing") {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} not_granted projections must have missing data.`,
     );
   }
   if (dataStatus === "available" && rawRecords.length === 0) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} available projections must contain at least one record.`,
     );
   }
   if (dataStatus !== "available" && rawRecords.length !== 0) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} pending or missing projections must not contain records.`,
     );
   }
@@ -2621,7 +2624,7 @@ function parseHostedRuntimeGroupSharedProjection(
         projectionScope,
       );
       if (seenRecordKeys.has(parsed.recordKey)) {
-        throw new TypeError(`${label}.records must have unique recordKeys.`);
+        throw new ContractValidationError(`${label}.records must have unique recordKeys.`);
       }
       seenRecordKeys.add(parsed.recordKey);
       return {
@@ -2653,7 +2656,7 @@ function parseHostedRuntimeGroupCanonicalTimestamp(
     !Number.isFinite(parsed) ||
     new Date(parsed).toISOString() !== timestamp
   ) {
-    throw new TypeError(`${label} must be a canonical UTC timestamp.`);
+    throw new ContractValidationError(`${label} must be a canonical UTC timestamp.`);
   }
   return timestamp;
 }
@@ -2687,7 +2690,7 @@ function parseHostedRuntimeGroupCurrentSenderDirectResult(
       ),
     };
   }
-  throw new TypeError(`${label} status is invalid.`);
+  throw new ContractValidationError(`${label} status is invalid.`);
 }
 
 function parseHostedRuntimeGroupDailyMetricReportResult(
@@ -2714,7 +2717,7 @@ function parseHostedRuntimeGroupDailyMetricReportResult(
       ),
     };
   }
-  throw new TypeError(`${label} status is invalid.`);
+  throw new ContractValidationError(`${label} status is invalid.`);
 }
 
 function parseHostedRuntimeGroupJournalActionResult(
@@ -2743,7 +2746,7 @@ function parseHostedRuntimeGroupJournalActionResult(
       ),
     };
   }
-  throw new TypeError(`${label} status is invalid.`);
+  throw new ContractValidationError(`${label} status is invalid.`);
 }
 
 function parseHostedRuntimeGroupJournalResponse(
@@ -2811,7 +2814,7 @@ function parseHostedRuntimeGroupJournalResponse(
       },
     };
   }
-  throw new TypeError(`${label} result status is invalid.`);
+  throw new ContractValidationError(`${label} result status is invalid.`);
 }
 
 function parseHostedRuntimeGroupMemberAskResult(
@@ -2853,7 +2856,7 @@ function parseHostedRuntimeGroupMemberAskResult(
       ),
     };
   }
-  throw new TypeError(`${label} status is invalid.`);
+  throw new ContractValidationError(`${label} status is invalid.`);
 }
 
 export function parseHostedRuntimeGroupToolResponse(
@@ -2865,8 +2868,9 @@ export function parseHostedRuntimeGroupToolResponse(
     "Hosted runtime group tool response action",
   );
 
+  if (action === "leave_group") return hostedLeaveGroupResponseSchema.parse(record);
   if (action === "game_chat_bootstrap") return hostedGameChatBootstrapResponseSchema.parse(record);
-  if (["read_game", "update_game", "game_photo", "write_recap"].includes(action)) return hostedGameToolResponseSchema.parse(record);
+  if (GAME_TOOL_ACTIONS.some(value => value === action)) return hostedGameToolResponseSchema.parse(record);
   if (action === "ask_current_sender") {
     const label = "Hosted runtime group tool ask_current_sender response";
     assertAllowedObjectKeys(record, new Set(["action", "result"]), label);
@@ -2916,7 +2920,7 @@ export function parseHostedRuntimeGroupToolResponse(
   if (parsed) {
     return parsed;
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime group tool response action/status is not supported.",
   );
 }
@@ -2971,7 +2975,7 @@ function parseHostedRuntimeGroupConsultationResponse(
         groupLabels.length === 0 ||
         groupLabels.length > HOSTED_RUNTIME_GROUP_CLARIFICATION_LABELS_MAX
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `Hosted runtime group tool ask clarification groupLabels must contain between 1 and ${HOSTED_RUNTIME_GROUP_CLARIFICATION_LABELS_MAX} entries.`,
         );
       }
@@ -3058,20 +3062,21 @@ function parseHostedRuntimeGroupDisclosureResponse(
       };
     }
   }
-  if (action === "revoke_disclosure_grant") {
+  if (action === "revoke_disclosure_grant" || action === "revoke_health_sharing") {
+    const label = `Hosted runtime group tool ${action} response`;
     const result = requireObject(
       record.result,
-      "Hosted runtime group tool revoke_disclosure_grant response result",
+      `${label} result`,
     );
     const status = requireString(
       result.status,
-      "Hosted runtime group tool revoke_disclosure_grant response status",
+      `${label} status`,
     );
     if (status === "revoked" || status === "already_revoked") {
       assertAllowedObjectKeys(
         result,
         new Set(["status"]),
-        "Hosted runtime group tool revoke_disclosure_grant response result",
+        `${label} result`,
       );
       return { action, result: { status } };
     }
@@ -3079,7 +3084,7 @@ function parseHostedRuntimeGroupDisclosureResponse(
       assertAllowedObjectKeys(
         result,
         new Set(["status", "unavailableReason"]),
-        "Hosted runtime group tool revoke_disclosure_grant unavailable response result",
+        `${label} unavailable result`,
       );
       return {
         action,
@@ -3087,7 +3092,7 @@ function parseHostedRuntimeGroupDisclosureResponse(
           status,
           unavailableReason: parseHostedRuntimeGroupUnavailableReason(
             result,
-            "Hosted runtime group tool revoke_disclosure_grant unavailableReason",
+            `${label} unavailableReason`,
           ),
         },
       };
@@ -3220,12 +3225,12 @@ function parseHostedRuntimeGroupCurrentGroupResponse(
           offerState !== "existing" &&
           offerState !== "posted"
         ) {
-          throw new TypeError(
+          throw new ContractValidationError(
             "Hosted runtime group tool post_join_offer offerState is invalid.",
           );
         }
         if (offeredAt !== undefined && offerState === undefined) {
-          throw new TypeError(
+          throw new ContractValidationError(
             "Hosted runtime group tool post_join_offer offeredAt requires offerState.",
           );
         }
@@ -3297,7 +3302,7 @@ function parseHostedRuntimeGroupPendingGroupResponse(
         !Number.isFinite(expiresAtDate.getTime()) ||
         expiresAtDate.toISOString() !== expiresAt
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `${label} expiresAt must be a canonical timestamp.`,
         );
       }
@@ -3338,7 +3343,7 @@ function parseHostedRuntimeGroupPendingGroupResponse(
         },
       };
     }
-    throw new TypeError(`${label} status is invalid.`);
+    throw new ContractValidationError(`${label} status is invalid.`);
   }
   return null;
 }
@@ -3365,7 +3370,7 @@ function parseHostedRuntimeGroupChatNameResponse(
         "Hosted runtime group tool read_chat_name displayName",
       );
       if (displayName === null) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_chat_name ok displayName must be present.",
         );
       }
@@ -3378,7 +3383,7 @@ function parseHostedRuntimeGroupChatNameResponse(
         `${label} none`,
       );
       if (result.displayName !== null) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_chat_name none displayName must be null.",
         );
       }
@@ -3391,7 +3396,7 @@ function parseHostedRuntimeGroupChatNameResponse(
         `${label} unavailable`,
       );
       if (result.displayName !== null) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_chat_name unavailable displayName must be null.",
         );
       }
@@ -3407,7 +3412,7 @@ function parseHostedRuntimeGroupChatNameResponse(
         },
       };
     }
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool read_chat_name response status is invalid.",
     );
   }
@@ -3473,13 +3478,13 @@ function parseHostedRuntimeGroupUsageResponse(
           legacySponsorshipStatus !== "not_sponsored" &&
           legacySponsorshipStatus !== "sponsored"
         ) {
-          throw new TypeError(
+          throw new ContractValidationError(
             "Hosted runtime group tool read_usage sponsorshipStatus is invalid.",
           );
         }
       }
       if (typeof usage.fundingNeeded !== "boolean") {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_usage fundingNeeded must be boolean.",
         );
       }
@@ -3495,7 +3500,7 @@ function parseHostedRuntimeGroupUsageResponse(
         includedUsageUsedPercent !== undefined &&
         includedUsageUsedPercent > 100
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_usage includedUsageUsedPercent must be at most 100.",
         );
       }
@@ -3523,7 +3528,7 @@ function parseHostedRuntimeGroupUsageResponse(
         "Hosted runtime group tool read_usage unavailable response result",
       );
       if (result.usage !== null) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool read_usage unavailable usage must be null.",
         );
       }
@@ -3565,7 +3570,7 @@ function parseHostedRuntimeGroupLegacyUsageProjection(
     capacityState !== "low" &&
     capacityState !== "exhausted"
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool read_usage legacy capacityState is invalid.",
     );
   }
@@ -3578,7 +3583,7 @@ function parseHostedRuntimeGroupLegacyUsageProjection(
     !Number.isFinite(periodEndDate.getTime()) ||
     periodEndDate.toISOString() !== periodEnd
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool read_usage legacy periodEnd must be canonical.",
     );
   }
@@ -3590,7 +3595,7 @@ function parseHostedRuntimeGroupLegacyUsageProjection(
           "Hosted runtime group tool read_usage legacy remainingPercent",
         );
   if (remainingPercent !== undefined && remainingPercent > 100) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group tool read_usage legacy remainingPercent must be at most 100.",
     );
   }
@@ -3628,7 +3633,7 @@ function parseHostedRuntimeGroupSharedDataResponse(
       result: record.result,
     });
     if (parsed.action !== "prepare_email") {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group tool prepare_email response action is invalid.",
       );
     }
@@ -3656,7 +3661,7 @@ function parseHostedRuntimeGroupUsageReferralResponse(
         label,
       );
       if (result.referral !== null) {
-        throw new TypeError(`${label} referral must be null when unavailable.`);
+        throw new ContractValidationError(`${label} referral must be null when unavailable.`);
       }
       return {
         action,
@@ -3684,7 +3689,7 @@ function parseHostedRuntimeGroupUsageReferralResponse(
           ? "canceled"
           : "read";
       if (outcome !== expectedOutcome) {
-        throw new TypeError(`${label} outcome does not match its action.`);
+        throw new ContractValidationError(`${label} outcome does not match its action.`);
       }
       return {
         action,
@@ -3698,7 +3703,7 @@ function parseHostedRuntimeGroupUsageReferralResponse(
         },
       };
     }
-    throw new TypeError(`${label} status is not supported.`);
+    throw new ContractValidationError(`${label} status is not supported.`);
   }
   return null;
 }
@@ -3784,7 +3789,7 @@ function parseHostedRuntimeGroupMembershipResponse(
         "Hosted runtime group tool list_memberships unavailable response result",
       );
       if (result.memberships !== null) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool list_memberships unavailable memberships must be null.",
         );
       }
@@ -4017,7 +4022,7 @@ function parseHostedRuntimeGroupChatAvatarResponse(
           providerErrorCode < 1_000 ||
           providerErrorCode > 9_999)
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool set_chat_avatar providerErrorCode must be a four-digit integer.",
         );
       }
@@ -4027,7 +4032,7 @@ function parseHostedRuntimeGroupChatAvatarResponse(
         providerErrorCode !== undefined &&
         expectedProviderErrorMessage === null
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool set_chat_avatar providerErrorCode must be allowlisted.",
         );
       }
@@ -4039,7 +4044,7 @@ function parseHostedRuntimeGroupChatAvatarResponse(
         unavailableReason !== "provider_unavailable" &&
         providerErrorCode !== undefined
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group tool set_chat_avatar provider diagnostics require provider_unavailable.",
         );
       }
@@ -4178,7 +4183,7 @@ function parseHostedRuntimeUsageReferralSnapshot(
     `${label} activeMissions`,
   );
   if (activeMissionValues.length > HOSTED_USAGE_REFERRAL_POLICY_CODES.length) {
-    throw new TypeError(`${label} activeMissions has too many entries.`);
+    throw new ContractValidationError(`${label} activeMissions has too many entries.`);
   }
   const activePolicies = new Set<HostedUsageReferralPolicyCode>();
   const activeMissions = activeMissionValues.map((value, index) => {
@@ -4187,7 +4192,7 @@ function parseHostedRuntimeUsageReferralSnapshot(
       `${label} activeMissions[${index}]`,
     );
     if (activePolicies.has(mission.policyCode)) {
-      throw new TypeError(`${label} activeMissions must have unique policies.`);
+      throw new ContractValidationError(`${label} activeMissions must have unique policies.`);
     }
     activePolicies.add(mission.policyCode);
     return mission;
@@ -4200,7 +4205,7 @@ function parseHostedRuntimeUsageReferralSnapshot(
   if (
     availablePolicyValues.length > HOSTED_USAGE_REFERRAL_POLICY_CODES.length
   ) {
-    throw new TypeError(`${label} availablePolicies has too many entries.`);
+    throw new ContractValidationError(`${label} availablePolicies has too many entries.`);
   }
   const seenPolicies = new Set<HostedUsageReferralPolicyCode>();
   const availablePolicies = availablePolicyValues.map((value, index) => {
@@ -4216,10 +4221,10 @@ function parseHostedRuntimeUsageReferralSnapshot(
       `${policyLabel} code`,
     );
     if (seenPolicies.has(code)) {
-      throw new TypeError(`${label} availablePolicies must be unique.`);
+      throw new ContractValidationError(`${label} availablePolicies must be unique.`);
     }
     if (activePolicies.has(code)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} policy cannot be both active and available.`,
       );
     }
@@ -4268,11 +4273,11 @@ function parseHostedRuntimeUsageReferralMissionSnapshot(
     `${label} destinationKind`,
   );
   if (destinationKind !== "group" && destinationKind !== "personal") {
-    throw new TypeError(`${label} destinationKind is invalid.`);
+    throw new ContractValidationError(`${label} destinationKind is invalid.`);
   }
   const state = requireString(mission.state, `${label} state`);
   if (state !== "armed" && state !== "target_bound") {
-    throw new TypeError(`${label} state is invalid.`);
+    throw new ContractValidationError(`${label} state is invalid.`);
   }
   const expiresAt = requireString(mission.expiresAt, `${label} expiresAt`);
   const expiresAtDate = new Date(expiresAt);
@@ -4280,7 +4285,7 @@ function parseHostedRuntimeUsageReferralMissionSnapshot(
     !Number.isFinite(expiresAtDate.getTime()) ||
     expiresAtDate.toISOString() !== expiresAt
   ) {
-    throw new TypeError(`${label} expiresAt must be a canonical timestamp.`);
+    throw new ContractValidationError(`${label} expiresAt must be a canonical timestamp.`);
   }
 
   return {
@@ -4355,22 +4360,22 @@ export function parseHostedRuntimeGroupEmailEffectRequest(
         "Hosted runtime group email effect text",
       ) ?? null;
     if (subject.trim().length === 0) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group email effect subject must not be blank.",
       );
     }
     if (subject.length > HOSTED_RUNTIME_GROUP_EMAIL_SUBJECT_MAX_LENGTH) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group email effect subject is too long.",
       );
     }
     if (html.trim().length === 0) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group email effect html must not be blank.",
       );
     }
     if (html.length > HOSTED_RUNTIME_GROUP_EMAIL_HTML_MAX_LENGTH) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group email effect html is too long.",
       );
     }
@@ -4378,7 +4383,7 @@ export function parseHostedRuntimeGroupEmailEffectRequest(
       text !== null &&
       text.length > HOSTED_RUNTIME_GROUP_EMAIL_TEXT_MAX_LENGTH
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime group email effect text is too long.",
       );
     }
@@ -4390,7 +4395,7 @@ export function parseHostedRuntimeGroupEmailEffectRequest(
     };
   }
 
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime group email effect action is not supported.",
   );
 }
@@ -4498,7 +4503,7 @@ export function parseHostedRuntimeGroupEmailEffectResponse(
         "Hosted runtime group email effect participantCount",
       );
       if (!Number.isInteger(participantCount) || participantCount < 0) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group email effect participantCount must be a non-negative integer.",
         );
       }
@@ -4508,7 +4513,7 @@ export function parseHostedRuntimeGroupEmailEffectResponse(
       );
       if (status === "no_recipients") {
         if (participantCount !== 0) {
-          throw new TypeError(
+          throw new ContractValidationError(
             "Hosted runtime group email effect no_recipients participantCount must be 0.",
           );
         }
@@ -4547,7 +4552,7 @@ export function parseHostedRuntimeGroupEmailEffectResponse(
         "Hosted runtime group email effect participantCount",
       );
       if (!Number.isInteger(participantCount) || participantCount < 0) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group email effect participantCount must be a non-negative integer.",
         );
       }
@@ -4564,12 +4569,12 @@ export function parseHostedRuntimeGroupEmailEffectResponse(
         "Hosted runtime group email effect failedRecipientCount",
       );
       if (!Number.isInteger(sentRecipientCount) || sentRecipientCount < 0) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group email effect sentRecipientCount must be a non-negative integer.",
         );
       }
       if (!Number.isInteger(failedRecipientCount) || failedRecipientCount < 0) {
-        throw new TypeError(
+        throw new ContractValidationError(
           "Hosted runtime group email effect failedRecipientCount must be a non-negative integer.",
         );
       }
@@ -4603,7 +4608,7 @@ export function parseHostedRuntimeGroupEmailEffectResponse(
     }
   }
 
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime group email effect response action/status is not supported.",
   );
 }
@@ -4612,7 +4617,7 @@ function requireHostedRuntimeGroupEmailAuthorizationProof(
   value: unknown,
 ): string {
   if (!isHostedRuntimeGroupEmailAuthorizationProof(value)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group email effect authorizationProof must be a SHA-256 hex digest.",
     );
   }
@@ -4625,7 +4630,7 @@ function parseHostedRuntimeGroupEmailParticipants(
 ): HostedRuntimeGroupEmailParticipantSummary[] {
   const entries = requireArray(value, label);
   if (entries.length > HOSTED_RUNTIME_GROUP_EMAIL_PARTICIPANTS_MAX) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_RUNTIME_GROUP_EMAIL_PARTICIPANTS_MAX} entries.`,
     );
   }
@@ -4656,7 +4661,7 @@ function parseHostedRuntimeGroupEmailAuthorizedShares(
     entries.length >
     HOSTED_RUNTIME_GROUP_EMAIL_AUTHORIZED_SHARES_PER_PARTICIPANT_MAX
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_RUNTIME_GROUP_EMAIL_AUTHORIZED_SHARES_PER_PARTICIPANT_MAX} entries.`,
     );
   }
@@ -4691,7 +4696,7 @@ function parseHostedRuntimeGroupChatParticipants(
   const label = "Hosted runtime group tool read_chat_participants participants";
   const entries = requireArray(value, label);
   if (entries.length > HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX} entries.`,
     );
   }
@@ -4728,7 +4733,7 @@ function parseHostedRuntimeGroupMembershipSummaries(
   const label = "Hosted runtime group tool list_memberships memberships";
   const entries = requireArray(value, label);
   if (entries.length > HOSTED_RUNTIME_GROUP_MEMBERSHIPS_MAX) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_RUNTIME_GROUP_MEMBERSHIPS_MAX} entries.`,
     );
   }
@@ -4758,7 +4763,7 @@ function parseHostedRuntimeGroupMembershipSummaries(
         HOSTED_RUNTIME_GROUP_SUMMARY_PROJECTION_SCOPES,
       );
     if (!grantedVaultShareProjectionScopes) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} entry grantedVaultShareProjectionScopes must be an array.`,
       );
     }
@@ -4769,7 +4774,7 @@ function parseHostedRuntimeGroupMembershipSummaries(
         HOSTED_VAULT_SHARE_SELECTABLE_PROJECTION_SCOPES,
       );
     if (!requestedVaultShareProjectionScopes) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} entry requestedVaultShareProjectionScopes must be an array.`,
       );
     }
@@ -4778,7 +4783,7 @@ function parseHostedRuntimeGroupMembershipSummaries(
       `${label} entry memberCount`,
     );
     if (!Number.isInteger(memberCount) || memberCount < 0) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} entry memberCount must be a non-negative integer.`,
       );
     }
@@ -4787,7 +4792,7 @@ function parseHostedRuntimeGroupMembershipSummaries(
       `${label} entry membershipId`,
     ).trim();
     if (!membershipId) {
-      throw new TypeError(`${label} entry membershipId must not be blank.`);
+      throw new ContractValidationError(`${label} entry membershipId must not be blank.`);
     }
     return {
       ...(record.availability === undefined
@@ -4851,11 +4856,11 @@ function parseHostedRuntimeGroupMembershipAvailability(
       `${label} unavailableReason`,
     ).trim();
     if (!unavailableReason) {
-      throw new TypeError(`${label} unavailableReason must not be blank.`);
+      throw new ContractValidationError(`${label} unavailableReason must not be blank.`);
     }
     return { status, unavailableReason };
   }
-  throw new TypeError(`${label} status is invalid.`);
+  throw new ContractValidationError(`${label} status is invalid.`);
 }
 
 function parseHostedRuntimeGroupProjectionKindArray<
@@ -4864,14 +4869,14 @@ function parseHostedRuntimeGroupProjectionKindArray<
   if (value === undefined || value === null) return null;
   const requested = requireArray(value, label);
   if (requested.length > allowedKinds.length) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${allowedKinds.length} entries.`,
     );
   }
   const seen = new Set<K>();
   for (const entry of requested) {
     if (!isAllowedProjectionKind(allowedKinds, entry)) {
-      throw new TypeError(`${label} contains an unsupported projection kind.`);
+      throw new ContractValidationError(`${label} contains an unsupported projection kind.`);
     }
     seen.add(entry);
   }
@@ -4900,7 +4905,7 @@ function parseHostedRuntimeGroupSharedRequestedProjectionScopes(
 ): HostedVaultShareSelectableProjectionScope[] {
   const requested = requireArray(value, label);
   if (requested.length === 0 || requested.length > maxEntries) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain between 1 and ${maxEntries} entries.`,
     );
   }
@@ -4915,7 +4920,7 @@ function parseHostedRuntimeGroupSharedRequestedProjectionScopes(
     const projectionScopeKey =
       buildHostedVaultShareProjectionScopeKey(projectionScope);
     if (seen.has(projectionScopeKey)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} must not contain duplicate projection scopes.`,
       );
     }
@@ -4932,7 +4937,7 @@ function parseHostedRuntimeGroupSharedSelectableProjectionScope(
   try {
     parsed = parseHostedVaultShareProjectionScope(value, label);
   } catch (error) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must be a supported selectable projection scope.`,
       {
         cause: error,
@@ -4945,7 +4950,7 @@ function parseHostedRuntimeGroupSharedSelectableProjectionScope(
       projectionScopeKey,
     );
   if (!canonical) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must be a supported selectable projection scope.`,
     );
   }
@@ -4984,7 +4989,7 @@ function parseHostedRuntimeGroupProjectionScopeArray<
   if (value === undefined || value === null) return null;
   const requested = requireArray(value, label);
   if (requested.length > allowedScopes.length) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${allowedScopes.length} entries.`,
     );
   }
@@ -5000,14 +5005,14 @@ function parseHostedRuntimeGroupProjectionScopeArray<
     try {
       scope = parseHostedVaultShareProjectionScope(entry, `${label} entry`);
     } catch (error) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `${label} contains an unsupported projection scope.`,
         { cause: error },
       );
     }
     const scopeKey = buildHostedVaultShareProjectionScopeKey(scope);
     if (!allowedScopeByKey.has(scopeKey)) {
-      throw new TypeError(`${label} contains an unsupported projection scope.`);
+      throw new ContractValidationError(`${label} contains an unsupported projection scope.`);
     }
     seen.add(scopeKey);
   }
@@ -5058,7 +5063,7 @@ function parseHostedRuntimeGroupParticipantRoster(
     };
   }
   if (status !== "available") {
-    throw new TypeError(`${label} status is invalid.`);
+    throw new ContractValidationError(`${label} status is invalid.`);
   }
   assertAllowedObjectKeys(
     record,
@@ -5074,7 +5079,7 @@ function parseHostedRuntimeGroupParticipantRoster(
     participantCount < 1 ||
     participantCount > HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} participantCount must be an integer between 1 and ${HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX}.`,
     );
   }
@@ -5086,7 +5091,7 @@ function parseHostedRuntimeGroupParticipantRoster(
     participantValues.length > participantCount ||
     participantValues.length > HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} participantLabels cannot exceed participantCount or ${HOSTED_RUNTIME_GROUP_CHAT_PARTICIPANTS_MAX} entries.`,
     );
   }
@@ -5105,7 +5110,7 @@ function parseHostedRuntimeGroupParticipantRoster(
         "phoneHint",
       ].filter((key) => participantLabel[key] !== undefined);
       if (presentKeys.length !== 1) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `${entryLabel} must contain exactly one safe label.`,
         );
       }
@@ -5123,13 +5128,13 @@ function parseHostedRuntimeGroupParticipantRoster(
         (/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/u.test(displayName) ||
           /(?:^|\D)\+?\d[\d\s().-]{6,}\d(?:\D|$)/u.test(displayName))
       ) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `${entryLabel} displayName must not contain a full phone number or email address.`,
         );
       }
       const emailParticipant = participantLabel.emailParticipant;
       if (emailParticipant !== undefined && emailParticipant !== true) {
-        throw new TypeError(
+        throw new ContractValidationError(
           `${entryLabel} emailParticipant must be true when present.`,
         );
       }
@@ -5150,12 +5155,12 @@ function parseHostedRuntimeGroupParticipantRoster(
           areaCode !== undefined &&
           (typeof areaCode !== "string" || !/^\d{3}$/u.test(areaCode))
         ) {
-          throw new TypeError(
+          throw new ContractValidationError(
             `${entryLabel} phoneHint areaCode must contain three digits.`,
           );
         }
         if (typeof lastFour !== "string" || !/^\d{4}$/u.test(lastFour)) {
-          throw new TypeError(
+          throw new ContractValidationError(
             `${entryLabel} phoneHint lastFour must contain four digits.`,
           );
         }
@@ -5171,7 +5176,7 @@ function parseHostedRuntimeGroupParticipantRoster(
         return { emailParticipant };
       }
       if (!phoneHint) {
-        throw new TypeError(`${entryLabel} is invalid.`);
+        throw new ContractValidationError(`${entryLabel} is invalid.`);
       }
       return { phoneHint };
     },
@@ -5320,7 +5325,7 @@ function parseHostedRuntimeGroupDisclosureGrantEntries(
 ): unknown[] {
   const entries = requireArray(value, label);
   if (entries.length > HOSTED_RUNTIME_GROUP_DISCLOSURE_GRANTS_MAX) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must contain at most ${HOSTED_RUNTIME_GROUP_DISCLOSURE_GRANTS_MAX} entries.`,
     );
   }
@@ -5405,7 +5410,7 @@ function parseHostedRuntimeGroupMemberSummaries(
   }
   const entries = requireArray(value, "Hosted runtime group summary members");
   if (entries.length > HOSTED_RUNTIME_GROUP_MEMBER_SUMMARY_MAX_ENTRIES) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime group summary members has too many entries.",
     );
   }
@@ -5504,8 +5509,19 @@ export function parseHostedRuntimeFamilyPlanToolRequest(
           }),
     };
   }
+  if (action === "revoke_invite") {
+    assertAllowedObjectKeys(record, new Set(["action", "inviteId"]), "Hosted Family invite revocation request");
+    return {
+      action,
+      inviteId: parseHostedRuntimeGroupAskBoundedText({
+        label: "Hosted Family invite ID",
+        maxCodePoints: 191,
+        value: record.inviteId,
+      }),
+    };
+  }
   if (action !== "create_invite") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime family plan tool action is not supported.",
     );
   }
@@ -5543,7 +5559,7 @@ export function parseHostedRuntimeIMessageContactToolRequest(
     "Hosted runtime iMessage contact tool assistantInputId",
   );
   if (!/^ain_[0-9a-f]{32}$/u.test(assistantInputId)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime iMessage contact tool assistantInputId is invalid.",
     );
   }
@@ -5571,7 +5587,7 @@ export function parseHostedRuntimeIMessageContactToolResponse(
       record.phoneNumber !== null ||
       record.verifiedSenderPhoneHint !== null
     ) {
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime iMessage contact response without a number requires null phoneNumber and verifiedSenderPhoneHint.",
       );
     }
@@ -5582,7 +5598,7 @@ export function parseHostedRuntimeIMessageContactToolResponse(
     };
   }
   if (status !== "assigned" && status !== "existing") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime iMessage contact tool response status is invalid.",
     );
   }
@@ -5591,7 +5607,7 @@ export function parseHostedRuntimeIMessageContactToolResponse(
     "Hosted runtime iMessage contact tool response phoneNumber",
   );
   if (!/^\+[1-9][0-9]{7,14}$/u.test(phoneNumber)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime iMessage contact tool response phoneNumber is invalid.",
     );
   }
@@ -5600,7 +5616,7 @@ export function parseHostedRuntimeIMessageContactToolResponse(
     "Hosted runtime iMessage contact tool response verifiedSenderPhoneHint",
   );
   if (!/^\*{3} [0-9]{4}$/u.test(verifiedSenderPhoneHint)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime iMessage contact tool response verifiedSenderPhoneHint is invalid.",
     );
   }
@@ -5646,7 +5662,7 @@ function parseHostedRuntimeFamilyPlanInviteRequest(
     "Hosted runtime family plan invite targetTelegramUsername",
   );
   if (!targetPhoneNumber && !targetTelegramUsername && !targetEmail) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime family plan invite requires a phone number, Telegram username, or email.",
     );
   }
@@ -5683,6 +5699,15 @@ export function parseHostedRuntimeFamilyPlanToolResponse(
       action,
       result: parseHostedRuntimeFamilyPlanStatusResponse(record.result),
     };
+  }
+  if (action === "revoke_invite") {
+    assertAllowedObjectKeys(record, new Set(["action", "result"]), "Hosted Family invite revocation response");
+    const result = requireObject(record.result, "Hosted Family invite revocation result");
+    assertAllowedObjectKeys(result, new Set(["status"]), "Hosted Family invite revocation result");
+    if (result.status !== "revoked" && result.status !== "nothing_pending") {
+      throw new ContractValidationError("Hosted Family invite revocation status is not supported.");
+    }
+    return { action, result: { status: result.status } };
   }
   if (action === "create_invite") {
     assertAllowedObjectKeys(
@@ -5724,7 +5749,7 @@ export function parseHostedRuntimeFamilyPlanToolResponse(
       result: parseHostedRuntimeFamilyPlanStartCheckoutResponse(record.result),
     };
   }
-  throw new TypeError(
+  throw new ContractValidationError(
     "Hosted runtime family plan tool response action is not supported.",
   );
 }
@@ -5741,7 +5766,7 @@ function parseHostedRuntimeLinqExternalThreadRouteAuthority(
   );
   const channel = requireString(record.channel, `${label} channel`);
   if (channel !== "linq") {
-    throw new TypeError(`${label} channel must be linq.`);
+    throw new ContractValidationError(`${label} channel must be linq.`);
   }
 
   // Phase 1 deploy skew: readers tolerate missing accountLookupKey while
@@ -5771,7 +5796,7 @@ function parseHostedProductFeedbackKind(
   if (
     !HOSTED_PRODUCT_FEEDBACK_KINDS.includes(kind as HostedProductFeedbackKind)
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime product feedback kind is not supported.",
     );
   }
@@ -5786,37 +5811,11 @@ function parseHostedProductFeedbackSummary(value: unknown): string {
     summary.length === 0 ||
     summary.length > HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted runtime product feedback summary must be between 1 and ${HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH} characters.`,
     );
   }
   return summary;
-}
-
-function parseHostedProductFeedbackSlugArray(
-  value: readonly string[],
-  options: {
-    itemLabel: string;
-    label: string;
-    maxLength: number;
-  },
-): string[] {
-  const entries = value.map((entry, index) => {
-    const slug = requireString(entry, `${options.itemLabel}[${index}]`);
-    if (
-      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(slug) ||
-      slug.length > options.maxLength
-    ) {
-      throw new TypeError(`${options.itemLabel} must be a lowercase slug.`);
-    }
-    return slug;
-  });
-  if (entries.length > 7 || new Set(entries).size !== entries.length) {
-    throw new TypeError(
-      `${options.label} must contain at most seven unique items.`,
-    );
-  }
-  return entries;
 }
 
 function parseHostedRuntimeFamilyPlanStatusResponse(
@@ -5907,7 +5906,7 @@ function parseHostedRuntimeFamilyPlanActiveTrialConversion(
     monthlyAmountUsdCents !==
     includedPulseSeats * perSeatMonthlyAmountUsdCents
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime family plan active trial conversion monthly amount must match its included seats.",
     );
   }
@@ -5949,7 +5948,7 @@ function parseHostedRuntimeFamilyPlanStartCheckoutResponse(
   // inert null keys when checkout carries no invite; accept only that legacy
   // shape until the old build has drained.
   if (record.preparedInvite !== undefined && record.preparedInvite !== null) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime family plan start_checkout preparedInvite must be null.",
     );
   }
@@ -5957,7 +5956,7 @@ function parseHostedRuntimeFamilyPlanStartCheckoutResponse(
     record.preparedInviteReplyText !== undefined &&
     record.preparedInviteReplyText !== null
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime family plan start_checkout preparedInviteReplyText must be null.",
     );
   }
@@ -5966,7 +5965,7 @@ function parseHostedRuntimeFamilyPlanStartCheckoutResponse(
     "Hosted runtime family plan start_checkout unavailableReason",
   );
   if (unavailableReason !== null && unavailableReason !== "already_sponsored") {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime family plan start_checkout unavailableReason is not supported.",
     );
   }
@@ -6117,7 +6116,7 @@ function parseHostedRuntimeFamilyPlanCode(
     return planCode as HostedFamilyPlanCode;
   }
 
-  throw new TypeError("Hosted runtime Family plan code is not supported.");
+  throw new ContractValidationError("Hosted runtime Family plan code is not supported.");
 }
 
 function parseHostedRuntimeFamilyPlanMember(value: unknown) {
@@ -6156,6 +6155,7 @@ function parseHostedRuntimeFamilyPlanInvite(value: unknown) {
     new Set([
       "acceptUrl",
       "expiresAt",
+      "inviteId",
       "planCode",
       "status",
       "targetLabel",
@@ -6174,6 +6174,9 @@ function parseHostedRuntimeFamilyPlanInvite(value: unknown) {
       record.expiresAt,
       "Hosted runtime family plan invite expiresAt",
     ),
+    ...(record.inviteId === undefined ? {} : {
+      inviteId: requireString(record.inviteId, "Hosted runtime family plan invite ID"),
+    }),
     planCode:
       record.planCode === undefined
         ? ("pulse" as const)
@@ -6206,7 +6209,17 @@ export function parseHostedRuntimeIssueExportRequest(
     issues: requireArray(
       record.issues,
       "Hosted runtime issue export request issues",
-    ).map((entry) => parseAssistantRuntimeIssueRecord(entry)),
+    ).map((entry) => {
+      const issue = requireObject(entry, "Hosted runtime issue");
+      const pending: { value: unknown; depth: number }[] = [{ value: issue.details, depth: 0 }];
+      while (pending.length > 0) {
+        const item = pending.pop()!;
+        if (item.value === null || typeof item.value !== "object") continue;
+        if (item.depth > 128) throw new ContractValidationError("Runtime issue details exceed the maximum nesting depth.");
+        for (const child of Object.values(item.value)) pending.push({ value: child, depth: item.depth + 1 });
+      }
+      return parseAssistantRuntimeIssueRecord(issue);
+    }),
   };
 }
 
@@ -6248,7 +6261,7 @@ export function parseHostedRuntimeLatencyTraceEvent(
       const mailboxItemIds = requireArray(record.mailboxItemIds, "Hosted runtime delivery mailboxItemIds")
         .map((id) => requireString(id, "Hosted runtime delivery mailbox item id"));
       if (mailboxItemIds.length === 0 || mailboxItemIds.length > HOSTED_RUNTIME_LATENCY_TRACE_ASSISTANT_INPUT_MAX_IDS) {
-        throw new TypeError("Hosted runtime delivery mailbox item count is invalid.");
+        throw new ContractValidationError("Hosted runtime delivery mailbox item count is invalid.");
       }
       return {
         type, mailboxItemIds, source: parseHostedIngressLatencySource(record.source),
@@ -6266,7 +6279,7 @@ export function parseHostedRuntimeLatencyTraceEvent(
     case "runtime_milestone":
       return parseHostedRuntimeLatencyTraceMilestoneEvent(record);
     default:
-      throw new TypeError(
+      throw new ContractValidationError(
         "Hosted runtime latency trace event type is not supported.",
       );
   }
@@ -6294,12 +6307,12 @@ export function parseHostedRuntimeLatencyTraceBatchRequest(
   assertAllowedObjectKeys(record, new Set(["events"]), "Hosted runtime latency batch request");
   const events = requireArray(record.events, "Hosted runtime latency batch events");
   if (events.length === 0 || events.length > HOSTED_RUNTIME_LATENCY_TRACE_BATCH_MAX_EVENTS) {
-    throw new TypeError("Hosted runtime latency batch event count is invalid.");
+    throw new ContractValidationError("Hosted runtime latency batch event count is invalid.");
   }
   return { events: events.map((value) => {
     const event = parseHostedRuntimeLatencyTraceEvent(value);
     if (event.type !== "assistant_milestone" && event.type !== "runtime_milestone") {
-      throw new TypeError("Hosted runtime latency batches require milestone events.");
+      throw new ContractValidationError("Hosted runtime latency batches require milestone events.");
     }
     return event;
   }) };
@@ -6311,7 +6324,7 @@ export function parseHostedRuntimeLatencyTraceBatchResponse(
   const record = requireObject(value, "Hosted runtime latency batch response");
   const results = requireArray(record.results, "Hosted runtime latency batch results");
   if (results.length === 0 || results.length > HOSTED_RUNTIME_LATENCY_TRACE_BATCH_MAX_EVENTS) {
-    throw new TypeError("Hosted runtime latency batch result count is invalid.");
+    throw new ContractValidationError("Hosted runtime latency batch result count is invalid.");
   }
   return { results: results.map((result) => result === null
     ? null : parseHostedRuntimeLatencyTraceResponse(result)) };
@@ -6395,1251 +6408,15 @@ function parseHostedRuntimeLatencyTraceAssistantInputStagedEvent(
   };
 }
 
-function requireOptionalNonNegativeInteger(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): Record<string, number> {
-  if (record[key] === undefined) {
-    return {};
-  }
-
-  return { [key]: requireNonNegativeInteger(record[key], `${label}.${key}`) };
-}
-
-function requireOptionalBoolean(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): Record<string, boolean> {
-  if (record[key] === undefined) {
-    return {};
-  }
-
-  return { [key]: requireBoolean(record[key], `${label}.${key}`) };
-}
-
-function requireOptionalShellPrewarmOutcome(
-  record: Record<string, unknown>,
-  label: string,
-): {
-  shellPrewarmOutcome?:
-    | "cold_start_observed"
-    | "failed"
-    | "start_issued_warm"
-    | "superseded";
-} {
-  const value = record.shellPrewarmOutcome;
-  if (value === undefined) {
-    return {};
-  }
-  if (
-    value !== "cold_start_observed" &&
-    value !== "failed" &&
-    value !== "start_issued_warm" &&
-    value !== "superseded"
-  ) {
-    throw new TypeError(`${label}.shellPrewarmOutcome is invalid.`);
-  }
-  return { shellPrewarmOutcome: value };
-}
-
-function requireOptionalShellPrewarmSource(
-  record: Record<string, unknown>,
-  label: string,
-): {
-  shellPrewarmSource?:
-    | "linq-instant-start"
-    | "linq-message-routing"
-    | "linq-typing-started"
-    | "unknown";
-} {
-  const value = record.shellPrewarmSource;
-  if (value === undefined) {
-    return {};
-  }
-  if (
-    value !== "linq-instant-start" &&
-    value !== "linq-message-routing" &&
-    value !== "linq-typing-started" &&
-    value !== "unknown"
-  ) {
-    throw new TypeError(`${label}.shellPrewarmSource is invalid.`);
-  }
-  return { shellPrewarmSource: value };
-}
-
-// phaseBreakdown is best-effort diagnostic telemetry, not a core milestone. Parse
-// it leniently: if it is malformed (unknown key, non-number/boolean leaf, or an
-// older/newer shape during web/runtime deploy skew) drop only the breakdown rather
-// than rejecting the whole latency event and losing the essential milestone
-// timestamps. Dropping invalid input is also strictly safer for secret-safety than
-// salvaging it.
+// A malformed diagnostic breakdown must not discard the surrounding milestone.
 function readOptionalHostedRuntimeLatencyPhaseBreakdown(
   record: Record<string, unknown>,
 ): { phaseBreakdown?: HostedRuntimeLatencyPhaseBreakdown } {
-  if (record.phaseBreakdown === undefined || record.phaseBreakdown === null) {
-    return {};
-  }
   try {
-    return {
-      phaseBreakdown: parseHostedRuntimeLatencyPhaseBreakdown(
-        record.phaseBreakdown,
-      ),
-    };
+    const phaseBreakdown = readHostedRuntimeLatencyPhaseBreakdown(record.phaseBreakdown);
+    return phaseBreakdown ? { phaseBreakdown } : {};
   } catch {
     return {};
-  }
-}
-
-// Secret-safety trust boundary: this parser is the only path through which a
-// phaseBreakdown reaches storage. It rejects unknown keys and all strings except
-// exact UUID-shaped direct-wake correlation leaves, bounded enums/opaque
-// runtime attempt ids, and the bounded runtime lease generation, so
-// secrets/tokens/paths/URLs cannot ride this channel into the trace JSON.
-function parseHostedRuntimeLatencyPhaseBreakdown(
-  value: unknown,
-): HostedRuntimeLatencyPhaseBreakdown {
-  const label = "Hosted runtime latency phase breakdown";
-  const record = requireObject(value, label);
-  assertAllowedObjectKeys(
-    record,
-    HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_KEY_SET,
-    label,
-  );
-
-  const breakdown: HostedRuntimeLatencyPhaseBreakdown = {
-    schemaVersion: requireNonNegativeInteger(
-      record.schemaVersion,
-      `${label}.schemaVersion`,
-    ),
-  };
-
-  if (record.orchestration !== undefined) {
-    const orchestrationLabel = `${label}.orchestration`;
-    const orchestration = requireObject(
-      record.orchestration,
-      orchestrationLabel,
-    );
-    assertAllowedObjectKeys(
-      orchestration,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.orchestration,
-      orchestrationLabel,
-    );
-    breakdown.orchestration = {
-      ...requireOptionalBoolean(orchestration, "ingressConversationIsGroup", orchestrationLabel),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "temporalActivityStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "temporalActivityRequestStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "tokenAcquireStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "tokenAcquiredAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directEnsureRequestStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directEnsureResponseReceivedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directEnsureAuthDurationMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directEnsureHandlerDurationMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directWakeStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directWakeAttemptCount",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "directWakeRetryWaitMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalDirectEnsureOrchestrationAttemptId(
-        orchestration,
-        "directEnsureOrchestrationAttemptId",
-        orchestrationLabel,
-      ),
-      ...requireOptionalDirectEnsureOutcome(orchestration, orchestrationLabel),
-      ...requireOptionalShellPrewarmOrchestrationAttemptId(
-        orchestration,
-        "shellPrewarmExpectedOrchestrationAttemptId",
-        orchestrationLabel,
-      ),
-      ...requireOptionalShellPrewarmOrchestrationAttemptId(
-        orchestration,
-        "shellPrewarmOrchestrationAttemptId",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmRequestStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmRuntimeControlAuthStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmRuntimeControlAuthFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmCloudflareRouteReceivedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmUserRunnerConstructorStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmUserRunnerConstructorFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmUserRunnerRpcStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmConsentLockAcquiredAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmAdmissionReadStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmAdmissionReadFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeControlAuthStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeControlAuthFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "cloudflareRouteReceivedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalDirectEnsureOrchestrationAttemptId(
-        orchestration,
-        "runtimeInvocationOrchestrationAttemptId",
-        orchestrationLabel,
-      ),
-      ...requireOptionalBoolean(
-        orchestration,
-        "triggeredByWebDirect",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "userRunnerConstructorStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "userRunnerConstructorFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "userRunnerFirstEnsureRuntimeProcessingAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "userRunnerRpcStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeConsentLockAcquiredAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "healthDataAdmissionReadStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "healthDataAdmissionReadFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "userRunnerEnsureStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runnerStateBindStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runnerStateBindFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runnerStateReadStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runnerStateReadFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "activeFenceObservedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalBoolean(
-        orchestration,
-        "activeFenceTargetWasPriorVersion",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "activeWakeStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "activeWakeFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "activeWakeElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalBoolean(
-        orchestration,
-        "activeWakeAccepted",
-        orchestrationLabel,
-      ),
-      ...requireOptionalBoolean(
-        orchestration,
-        "activeWakeFoundNoActiveChild",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "replacementFenceClearStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "replacementFenceClearedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "replacementFenceClearElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalBoolean(
-        orchestration,
-        "replacedStaleFence",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartRequestedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(orchestration, "runnerTargetReconcileElapsedMs", orchestrationLabel),
-      ...requireOptionalNonNegativeInteger(orchestration, "standbyClaimElapsedMs", orchestrationLabel),
-      ...requireOptionalNonNegativeInteger(orchestration, "runnerTargetBindElapsedMs", orchestrationLabel),
-      ...requireOptionalStandbyAllocationDiagnostics(
-        orchestration,
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartFenceBoundAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerReadinessRequestedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerLifecycleLockAcquiredAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerStateReadFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerStartIssuedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerOnStartAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerPortsReadyAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerHealthStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerHealthFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerProcessStartedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerListeningAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerReadyObservedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartContainerReadyAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartInvocationPreparedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "freshStartInvocationAcceptedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmFirstHintAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmFinishedAtEpochMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmOperationElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "shellPrewarmHintCount",
-        orchestrationLabel,
-      ),
-      ...requireOptionalShellPrewarmOutcome(orchestration, orchestrationLabel),
-      ...requireOptionalShellPrewarmSource(orchestration, orchestrationLabel),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "workspaceReadElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeStoreEnsureElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeInvocationPreparationElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeInvocationInputsWaitElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeInvocationAdmissionElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeInvocationFenceBindElapsedMs",
-        orchestrationLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        orchestration,
-        "runtimeInvocationJobPrepareElapsedMs",
-        orchestrationLabel,
-      ),
-    };
-  }
-
-  if (record.dispatch !== undefined) {
-    const dispatchLabel = `${label}.dispatch`;
-    const dispatch = requireObject(record.dispatch, dispatchLabel);
-    assertAllowedObjectKeys(
-      dispatch,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.dispatch,
-      dispatchLabel,
-    );
-    breakdown.dispatch = {
-      ...requireOptionalNonNegativeInteger(
-        dispatch,
-        "invokeReceivedAtEpochMs",
-        dispatchLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        dispatch,
-        "containerEnsureReadyStartedAtEpochMs",
-        dispatchLabel,
-      ),
-    };
-  }
-
-  if (record.restore !== undefined) {
-    const restoreLabel = `${label}.restore`;
-    const restore = requireObject(record.restore, restoreLabel);
-    assertAllowedObjectKeys(
-      restore,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.restore,
-      restoreLabel,
-    );
-    breakdown.restore = {
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "sizeGuardMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "dataKeyUnwrapMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "scratchPrepareMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "presignGetMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "objectFetchMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "objectFetchResponseHeadersMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "objectFetchBodyReadMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(restore, "decryptMs", restoreLabel),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "archiveExtractMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "durableRootReplaceMs",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(restore, "cleanupMs", restoreLabel),
-      ...requireOptionalNonNegativeInteger(restore, "extractMs", restoreLabel),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "encryptedBytes",
-        restoreLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(restore, "plainBytes", restoreLabel),
-      ...requireOptionalNonNegativeInteger(
-        restore,
-        "replaySafeReadMaxAttempt",
-        restoreLabel,
-      ),
-    };
-  }
-
-  if (record.boot !== undefined) {
-    const bootLabel = `${label}.boot`;
-    const boot = requireObject(record.boot, bootLabel);
-    assertAllowedObjectKeys(
-      boot,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.boot,
-      bootLabel,
-    );
-    breakdown.boot = {
-      ...requireOptionalNonNegativeInteger(boot, "nodeStartupMs", bootLabel),
-      ...requireOptionalBoolean(boot, "restoreWasCold", bootLabel),
-    };
-  }
-
-  if (record.wake !== undefined) {
-    const wakeLabel = `${label}.wake`;
-    const wake = requireObject(record.wake, wakeLabel);
-    assertAllowedObjectKeys(
-      wake,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.wake,
-      wakeLabel,
-    );
-    breakdown.wake = {
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "runtimeWakeNotifiedAtEpochMs",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "foregroundWaitResolvedAtEpochMs",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "foregroundImportStartedAtEpochMs",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "foregroundPrefetchPrepareElapsedMs",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "foregroundPrefetchWaitElapsedMs",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "foregroundWakeOrdinal",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "activeRuntimePassOrdinal",
-        wakeLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        wake,
-        "activeRuntimePassStartedAtEpochMs",
-        wakeLabel,
-      ),
-      ...requireOptionalBoolean(wake, "activeRuntimePassForeground", wakeLabel),
-    };
-  }
-
-  if (record.import !== undefined) {
-    const importLabel = `${label}.import`;
-    const importBreakdown = requireObject(record.import, importLabel);
-    assertAllowedObjectKeys(
-      importBreakdown,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.import,
-      importLabel,
-    );
-    breakdown.import = {
-      ...requireOptionalNonNegativeInteger(
-        importBreakdown,
-        "decodeStartedAtEpochMs",
-        importLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        importBreakdown,
-        "decodeDoneAtEpochMs",
-        importLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        importBreakdown,
-        "autoReplyPreparedAtEpochMs",
-        importLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        importBreakdown,
-        "pendingIndexEnsuredAtEpochMs",
-        importLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        importBreakdown,
-        "stagedAtEpochMs",
-        importLabel,
-      ),
-    };
-  }
-
-  if (record.preProvider !== undefined) {
-    const preProviderLabel = `${label}.preProvider`;
-    const preProvider = requireObject(record.preProvider, preProviderLabel);
-    assertAllowedObjectKeys(
-      preProvider,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.preProvider,
-      preProviderLabel,
-    );
-    const parsedPreProvider = {
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "mailboxImportDoneToAssistantPhaseMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "mailboxImportDoneToForegroundPassMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "foregroundPassToWorkspaceForegroundPassMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "workspaceForegroundPassToAssistantPhaseCallbackMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "assistantPhaseCallbackToAssistantPhaseMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "workspaceAssistantPreAutomationMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationLaneToAssistantServiceMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationReadinessMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationInputSelectionMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationPassSetupMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationCandidateScanMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationGroupAndOperationScopeMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationTerminalEvidenceMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationSessionPreflightMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationCrossSessionContextMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationPromptPreparationMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationServiceHandoffMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "executionTargetHydrateMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "systemMailboxMaintenanceMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "memberPreferencesPrePlanningMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "automationBootstrapMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "outboxScanBytesRead",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "outboxScanElapsedMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "outboxScanFilesRead",
-        preProviderLabel,
-      ),
-      ...requireOptionalBoolean(
-        preProvider,
-        "outboxScanPerformed",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "receiptScanBytesRead",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "receiptScanElapsedMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "receiptScanFilesRead",
-        preProviderLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        preProvider,
-        "receiptScanLockWaitMs",
-        preProviderLabel,
-      ),
-      ...requireOptionalBoolean(
-        preProvider,
-        "receiptScanPerformed",
-        preProviderLabel,
-      ),
-    };
-    if (
-      inspectHostedRuntimeMailboxToAssistantTimingSubdivision(parsedPreProvider)
-        .kind === "invalid"
-    ) {
-      throw new TypeError(
-        `${preProviderLabel} mailbox-to-assistant timing subdivision must be absent or contain all four leaves summing to mailboxImportDoneToAssistantPhaseMs`,
-      );
-    }
-    if (
-      inspectHostedRuntimeAutomationLaneTimingSubdivision(parsedPreProvider)
-        .kind === "invalid"
-    ) {
-      throw new TypeError(
-        `${preProviderLabel} automation lane timing subdivision must be absent or contain all ten leaves summing to automationLaneToAssistantServiceMs`,
-      );
-    }
-    breakdown.preProvider = parsedPreProvider;
-  }
-
-  if (record.assistant !== undefined) {
-    const assistantLabel = `${label}.assistant`;
-    const assistant = requireObject(record.assistant, assistantLabel);
-    assertAllowedObjectKeys(
-      assistant,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.assistant,
-      assistantLabel,
-    );
-    breakdown.assistant = {
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "pendingReplyAdmittedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "foregroundInputSelectedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "assistantInputAcceptedForExecutionAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "linqTypingRequestStartedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "linqTypingAcceptedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "telegramTypingAcceptedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "firstCodexOutputObservedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "firstCodexTextObservedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "terminalReplyCommittedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "terminalNonReplyCommittedAtEpochMs",
-        assistantLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        assistant,
-        "checkpointPublicationExpectedByEpochMs",
-        assistantLabel,
-      ),
-      ...(assistant.runtimeLeaseGeneration === undefined
-        ? {}
-        : {
-            runtimeLeaseGeneration: requireCanonicalRuntimeLeaseGeneration(
-              assistant.runtimeLeaseGeneration,
-              `${assistantLabel}.runtimeLeaseGeneration`,
-            ),
-          }),
-    };
-  }
-
-  if (record.provider !== undefined) {
-    const providerLabel = `${label}.provider`;
-    const provider = requireObject(record.provider, providerLabel);
-    assertAllowedObjectKeys(
-      provider,
-      HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS.provider,
-      providerLabel,
-    );
-    breakdown.provider = {
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "assistantServicePreLockMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexAppServerInitializeMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexAppServerPreProviderMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexAppServerSpawnReadyMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexAppServerThreadResumeMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexAppServerThreadStartMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexAppServerWarmReuseMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "codexProcessPreparationMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "turnLockWaitMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "sessionResolveMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "promptBuildMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "admissionMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "preProviderSetupMs",
-        providerLabel,
-      ),
-      ...requireOptionalNonNegativeInteger(
-        provider,
-        "providerPlanAndGateMs",
-        providerLabel,
-      ),
-    };
-  }
-
-  return breakdown;
-}
-
-function requireOptionalDirectEnsureOrchestrationAttemptId<
-  Key extends
-    | "directEnsureOrchestrationAttemptId"
-    | "runtimeInvocationOrchestrationAttemptId",
->(
-  record: Record<string, unknown>,
-  key: Key,
-  label: string,
-): Partial<Record<Key, string>> {
-  const value = record[key];
-  if (value === undefined) {
-    return {};
-  }
-  if (!isHostedRuntimeDirectEnsureOrchestrationAttemptId(value)) {
-    throw new TypeError(
-      `${label}.${key} must be a direct-wake orchestration attempt id.`,
-    );
-  }
-  return { [key]: value } as Record<Key, string>;
-}
-
-function requireOptionalShellPrewarmOrchestrationAttemptId<
-  Key extends
-    | "shellPrewarmExpectedOrchestrationAttemptId"
-    | "shellPrewarmOrchestrationAttemptId",
->(
-  record: Record<string, unknown>,
-  key: Key,
-  label: string,
-): Partial<Record<Key, string>> {
-  const value = record[key];
-  if (value === undefined) {
-    return {};
-  }
-  if (!isHostedRuntimeShellPrewarmOrchestrationAttemptId(value)) {
-    throw new TypeError(
-      `${label}.${key} must be a shell-prewarm orchestration attempt id.`,
-    );
-  }
-  return { [key]: value } as Record<Key, string>;
-}
-
-function requireOptionalDirectEnsureOutcome(
-  record: Record<string, unknown>,
-  label: string,
-): {
-  directEnsureAction?: "started" | "replaced" | "woken" | "already_running";
-  directEnsureResultKind?:
-    | "legacy_accepted"
-    | "runtime_processing_accepted"
-    | "retry_later";
-  directEnsureRuntimeAttemptId?: string;
-} {
-  if (record.directEnsureResultKind === undefined) {
-    if (
-      record.directEnsureAction !== undefined ||
-      record.directEnsureRuntimeAttemptId !== undefined
-    ) {
-      throw new TypeError(
-        `${label} accepted direct ensure metadata requires directEnsureResultKind.`,
-      );
-    }
-    return {};
-  }
-
-  const directEnsureResultKind = parseAllowedString(
-    record.directEnsureResultKind,
-    `${label}.directEnsureResultKind`,
-    ["legacy_accepted", "runtime_processing_accepted", "retry_later"] as const,
-  );
-  if (directEnsureResultKind !== "runtime_processing_accepted") {
-    if (
-      record.directEnsureAction !== undefined ||
-      record.directEnsureRuntimeAttemptId !== undefined
-    ) {
-      throw new TypeError(
-        `${label} accepted direct ensure metadata is only allowed for runtime_processing_accepted.`,
-      );
-    }
-    return { directEnsureResultKind };
-  }
-
-  const directEnsureAction = parseAllowedString(
-    record.directEnsureAction,
-    `${label}.directEnsureAction`,
-    ["started", "replaced", "woken", "already_running"] as const,
-  );
-  const directEnsureRuntimeAttemptId = requireString(
-    record.directEnsureRuntimeAttemptId,
-    `${label}.directEnsureRuntimeAttemptId`,
-  );
-  if (
-    directEnsureRuntimeAttemptId.length > 192 ||
-    !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(directEnsureRuntimeAttemptId)
-  ) {
-    throw new TypeError(
-      `${label}.directEnsureRuntimeAttemptId must be a bounded opaque identifier.`,
-    );
-  }
-  return {
-    directEnsureAction,
-    directEnsureResultKind,
-    directEnsureRuntimeAttemptId,
-  };
-}
-
-function requireOptionalStandbyAllocationDiagnostics(
-  record: Record<string, unknown>,
-  label: string,
-): {
-  standbyAllocationElapsedMs?: number;
-  standbyAllocationOutcome?: HostedStandbyAllocationOutcome;
-  standbyAllocationReason?: HostedStandbyAllocationReason;
-} {
-  const standbyAllocationElapsedMs = requireOptionalNonNegativeInteger(
-    record,
-    "standbyAllocationElapsedMs",
-    label,
-  );
-  const outcome = record.standbyAllocationOutcome;
-  const reason = record.standbyAllocationReason;
-  const elapsedMs = record.standbyAllocationElapsedMs;
-  if (elapsedMs === undefined && outcome === undefined && reason === undefined) {
-    return {};
-  }
-  if (elapsedMs === undefined || outcome === undefined || reason === undefined) {
-    throw new TypeError(
-      `${label} standby allocation elapsed time, outcome, and reason must be recorded together.`,
-    );
-  }
-  const parsedOutcome = parseAllowedString(
-    outcome,
-    `${label}.standbyAllocationOutcome`,
-    HOSTED_STANDBY_ALLOCATION_OUTCOMES,
-  );
-  const parsedReason = parseAllowedString(
-    reason,
-    `${label}.standbyAllocationReason`,
-    HOSTED_STANDBY_ALLOCATION_REASONS,
-  );
-  if (!standbyAllocationReasonMatchesOutcome(parsedOutcome, parsedReason)) {
-    throw new TypeError(`${label} standby allocation outcome and reason are inconsistent.`);
-  }
-  return {
-    ...standbyAllocationElapsedMs,
-    standbyAllocationOutcome: parsedOutcome,
-    standbyAllocationReason: parsedReason,
-  };
-}
-
-function standbyAllocationReasonMatchesOutcome(
-  outcome: HostedStandbyAllocationOutcome,
-  reason: HostedStandbyAllocationReason,
-): boolean {
-  switch (outcome) {
-    case "claimed":
-      return reason === "bind_completed" || reason === "bind_recovered";
-    case "disabled":
-      return reason === "exact_user_pending"
-        || reason === "mode_not_allocate"
-        || reason === "not_trusted_web_direct"
-        || reason === "processing_mode_not_default";
-    case "fallback":
-      return reason === "bind_rejected"
-        || reason === "bindings_unavailable"
-        || reason.startsWith("claim_");
-    case "retained":
-      return reason === "retained";
   }
 }
 
@@ -7706,7 +6483,7 @@ function parseHostedRuntimeLatencyTraceAssistantMilestoneEvent(
     checkpointPublicationExpectedBy !== null &&
     milestone !== "terminal_non_reply_committed" && milestone !== "terminal_reply_committed"
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime latency trace checkpointPublicationExpectedBy requires a terminal completion milestone.",
     );
   }
@@ -7745,7 +6522,7 @@ function parseHostedRuntimeLatencyTraceAssistantInputIds(
   );
 
   if (assistantInputIds.length === 0) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime latency trace assistantInputIds must not be empty.",
     );
   }
@@ -7753,7 +6530,7 @@ function parseHostedRuntimeLatencyTraceAssistantInputIds(
     assistantInputIds.length >
     HOSTED_RUNTIME_LATENCY_TRACE_ASSISTANT_INPUT_MAX_IDS
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted runtime latency trace assistantInputIds must contain at most ${HOSTED_RUNTIME_LATENCY_TRACE_ASSISTANT_INPUT_MAX_IDS} ids.`,
     );
   }
@@ -7811,7 +6588,7 @@ export function parseHostedWorkspaceState(
     progressProjectionKeyCount !== 0 &&
     progressProjectionKeyCount !== progressProjectionKeys.length
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace state system progress projection must include generation, wake, and reason together.",
     );
   }
@@ -7820,7 +6597,7 @@ export function parseHostedWorkspaceState(
     (record.nextDefaultProcessingWakeAt !== null ||
       record.nextDefaultProcessingWakeReason !== null)
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace state disabled system progress projection must be entirely null.",
     );
   }
@@ -7922,11 +6699,61 @@ export function parseHostedWorkspaceState(
   };
 }
 
+/** Pure zero-Zod mirror of `hostedCustomConnectionsManifestSchema` for Worker startup graphs. */
+export function parseHostedCustomConnectionManifestEntries(
+  value: unknown,
+  label = "Hosted custom connections manifest",
+): NonNullable<HostedWorkspaceReadResponse["customConnections"]> {
+  if (!Array.isArray(value) || value.length > HOSTED_CUSTOM_CONNECTION_MANIFEST_MAX_ENTRIES) {
+    throw new ContractValidationError(
+      `${label} must be an array of at most ${HOSTED_CUSTOM_CONNECTION_MANIFEST_MAX_ENTRIES} entries.`,
+    );
+  }
+  const ids = new Set<string>();
+  const slugs = new Set<string>();
+  return Array.from(value, (entry, index) => {
+    const row = requireObject(entry, `${label}[${index}]`);
+    const id = requireString(row.id, `${label}[${index}].id`);
+    if (!HOSTED_CUSTOM_CONNECTION_ID_PATTERN.test(id)) {
+      throw new ContractValidationError(`${label}[${index}].id is invalid.`);
+    }
+    const slug = requireString(row.slug, `${label}[${index}].slug`);
+    if (!HOSTED_CUSTOM_CONNECTION_SLUG_PATTERN.test(slug)) {
+      throw new ContractValidationError(`${label}[${index}].slug is invalid.`);
+    }
+    const generation = row.generation;
+    if (
+      typeof generation !== "number"
+      || !Number.isSafeInteger(generation)
+      || generation < 1
+    ) {
+      throw new ContractValidationError(`${label}[${index}].generation must be a positive safe integer.`);
+    }
+    const catalog = requireString(row.catalog, `${label}[${index}].catalog`);
+    if (!HOSTED_CUSTOM_CONNECTION_CATALOG_PATTERN.test(catalog)) {
+      throw new ContractValidationError(`${label}[${index}].catalog is invalid.`);
+    }
+    if (ids.has(id) || slugs.has(slug)) {
+      throw new ContractValidationError(`${label} entries must have unique ids and slugs.`);
+    }
+    ids.add(id);
+    slugs.add(slug);
+    return { catalog, generation, id, slug };
+  });
+}
+
 export function parseHostedWorkspaceReadResponse(
   value: unknown,
 ): HostedWorkspaceReadResponse {
   const record = requireObject(value, "Hosted workspace read response");
-  const hostedAssistantModelOverride = parseHostedAssistantModelOverride(
+  const customConnections =
+    record.customConnections === undefined
+      ? undefined
+      : parseHostedCustomConnectionManifestEntries(
+          record.customConnections,
+          "Hosted workspace read response customConnections",
+        );
+  const hostedAssistantModelOverride = parseStoredHostedAssistantModelOverride(
     record.hostedAssistantModelOverride,
   );
   const hostedAssistantReasoningEffortOverride =
@@ -7952,6 +6779,7 @@ export function parseHostedWorkspaceReadResponse(
     : requireBoolean(record.hostedAssistantAstraAllowed, "Hosted workspace read response hostedAssistantAstraAllowed");
 
   return {
+    ...(customConnections === undefined ? {} : { customConnections }),
     fetchedAt: requireString(
       record.fetchedAt,
       "Hosted workspace read response fetchedAt",
@@ -7980,6 +6808,18 @@ export function parseHostedWorkspaceReadResponse(
   };
 }
 
+function parseClinicalReplyCheckpoint(value: unknown) {
+  if (!Array.isArray(value) || value.length > 256) throw new ContractValidationError("Invalid clinical reply checkpoint.");
+  return value.map(entry => {
+    const row = requireObject(entry, "Clinical reply checkpoint");
+    if (Object.keys(row).length !== 2 || typeof row.runId !== "string" || !/^crr_[A-Za-z0-9_-]{32}$/u.test(row.runId)
+      || typeof row.turnId !== "string" || !/^turn_[a-f0-9]{32}$/u.test(row.turnId)) {
+      throw new ContractValidationError("Invalid clinical reply checkpoint pointer.");
+    }
+    return { runId: row.runId, turnId: row.turnId };
+  });
+}
+
 export function parseHostedWorkspaceCheckpointRequest(
   value: unknown,
 ): HostedWorkspaceCheckpointRequest {
@@ -7996,12 +6836,13 @@ export function parseHostedWorkspaceCheckpointRequest(
     progressProjectionKeyCount !== 0 &&
     progressProjectionKeyCount !== progressProjectionKeys.length
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace checkpoint request system progress projection must include generation, wake, and reason together.",
     );
   }
 
   return {
+    ...(record.clinicalReplies === undefined ? {} : { clinicalReplies: parseClinicalReplyCheckpoint(record.clinicalReplies) }),
     attemptId: requireString(
       record.attemptId,
       "Hosted workspace checkpoint request attemptId",
@@ -8114,7 +6955,7 @@ function parseHostedWorkspaceCheckpointHandledConversationMailboxItemIds(
       `Hosted workspace checkpoint handledConversationMailboxItemIds[${index}]`,
     );
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,191}$/u.test(itemId)) {
-      throw new TypeError(
+      throw new ContractValidationError(
         `Hosted workspace checkpoint handledConversationMailboxItemIds[${index}] must be a mailbox item id.`,
       );
     }
@@ -8124,12 +6965,12 @@ function parseHostedWorkspaceCheckpointHandledConversationMailboxItemIds(
     itemIds.length >
     HOSTED_WORKSPACE_CHECKPOINT_HANDLED_CONVERSATION_ITEM_MAX_IDS
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted workspace checkpoint handledConversationMailboxItemIds must contain at most ${HOSTED_WORKSPACE_CHECKPOINT_HANDLED_CONVERSATION_ITEM_MAX_IDS} ids.`,
     );
   }
   if (new Set(itemIds).size !== itemIds.length) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace checkpoint handledConversationMailboxItemIds must not contain duplicates.",
     );
   }
@@ -8193,7 +7034,7 @@ export function parseHostedBrowserVaultReplicaPublishRequest(
   );
 
   if (!replicaRef) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted browser-vault replica publish request replicaRef must not be null.",
     );
   }
@@ -8228,7 +7069,7 @@ export function parseHostedRunnerNudgeResult(
 ): HostedRunnerNudgeResult {
   const record = requireObject(value, "Hosted runner nudge result");
   if ("leaseGeneration" in record) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runner nudge result leaseGeneration has been removed.",
     );
   }
@@ -8294,7 +7135,7 @@ function parseHostedRunnerNudgeResultKindValue(
   ) {
     return value;
   }
-  throw new TypeError("Hosted runner nudge result kind is invalid.");
+  throw new ContractValidationError("Hosted runner nudge result kind is invalid.");
 }
 
 export function parseHostedRunnerStatusResponse(
@@ -8312,12 +7153,12 @@ export function parseHostedRunnerStatusResponse(
     ),
   );
   if ("leaseGeneration" in record) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runner status response leaseGeneration has been removed.",
     );
   }
   if ("lastRunAt" in record) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runner status response lastRunAt has been renamed to lastInvocationAt.",
     );
   }
@@ -8410,12 +7251,12 @@ export function parseHostedRuntimeWebStatusResponse(
     ),
   );
   if ("leaseGeneration" in record) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime web status response leaseGeneration has been removed.",
     );
   }
   if ("lastRunAt" in record) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted runtime web status response lastRunAt has been renamed to lastInvocationAt.",
     );
   }
@@ -8489,7 +7330,7 @@ export function parseHostedWorkspaceInvocationRequest(
   if (record.voiceCallId !== undefined
     && ((record.processingMode != null && record.processingMode !== "default")
       || record.assistantExecutionBlocked === true)) {
-    throw new TypeError("Voice reservation requires default processing mode.");
+    throw new ContractValidationError("Voice reservation requires default processing mode.");
   }
 
   for (const field of HOSTED_WORKSPACE_INVOCATION_REMOVED_FIELDS) {
@@ -8618,7 +7459,7 @@ export function parseHostedWorkspaceInvocationResult(
     record.immediateRecheckRequested !== undefined &&
     record.immediateRecheckRequested !== true
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       "Hosted workspace invocation result immediateRecheckRequested must be true when present.",
     );
   }
@@ -8679,7 +7520,7 @@ function parseHostedWorkspaceInvocationBudget(
     typeof maxMailboxItems === "number" &&
     maxMailboxItems > HOSTED_WORKSPACE_INVOCATION_MAX_MAILBOX_ITEMS
   ) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label}.maxMailboxItems must not exceed ${HOSTED_WORKSPACE_INVOCATION_MAX_MAILBOX_ITEMS}.`,
     );
   }
@@ -8720,7 +7561,7 @@ function rejectHostedWorkspaceInvocationRemovedField(
   label: string,
 ): void {
   if (record[field] !== undefined) {
-    throw new TypeError(`${label}.${field} is no longer supported.`);
+    throw new ContractValidationError(`${label}.${field} is no longer supported.`);
   }
 }
 
@@ -8791,11 +7632,11 @@ function assertPayloadOrUnavailable(
   label: string,
 ): void {
   if (payload === null && unavailable === null) {
-    throw new TypeError(`${label} requires payload or unavailable.`);
+    throw new ContractValidationError(`${label} requires payload or unavailable.`);
   }
 
   if (payload !== null && unavailable !== null) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `${label} must not include both payload and unavailable.`,
     );
   }
@@ -8822,7 +7663,7 @@ function parseHostedRuntimeRecordExportResponse(
   );
 
   if (recorded !== ids.length) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `Hosted runtime record export response recorded must equal ${idsFieldName}.length.`,
     );
   }
@@ -8847,7 +7688,7 @@ function parseNullableAllowedString<T extends string>(
 
 function requireExactTrue(value: unknown, label: string): true {
   if (requireBoolean(value, label) !== true) {
-    throw new TypeError(`${label} must be true.`);
+    throw new ContractValidationError(`${label} must be true.`);
   }
   return true;
 }
@@ -8859,23 +7700,11 @@ function requireExactInteger(
 ): number {
   const parsed = requireNonNegativeInteger(value, label);
   if (parsed !== expected) {
-    throw new TypeError(`${label} must be ${expected}.`);
+    throw new ContractValidationError(`${label} must be ${expected}.`);
   }
   return parsed;
 }
 
-function requireCanonicalRuntimeLeaseGeneration(
-  value: unknown,
-  label: string,
-): string {
-  const text = requireString(value, label);
-  if (text.length > 20 || !/^(?:0|[1-9]\d*)$/u.test(text)) {
-    throw new TypeError(
-      `${label} must be a canonical runtime lease generation.`,
-    );
-  }
-  return text;
-}
 
 function readNullableNonNegativeBigIntString(
   value: unknown,
@@ -8893,7 +7722,7 @@ function parseHostedGroupSharedFreshnessResult(value: unknown): { checkedAt: str
   assertAllowedObjectKeys(record, new Set(["checkedAt", "refreshStatus"]), "Shared freshness response");
   const refreshStatus = record.refreshStatus;
   if (refreshStatus !== "requested" && refreshStatus !== "not_needed" && refreshStatus !== "unavailable") {
-    throw new TypeError("Shared freshness refreshStatus is invalid.");
+    throw new ContractValidationError("Shared freshness refreshStatus is invalid.");
   }
   return {
     checkedAt: parseHostedRuntimeGroupCanonicalTimestamp(record.checkedAt, "Shared freshness checkedAt"),

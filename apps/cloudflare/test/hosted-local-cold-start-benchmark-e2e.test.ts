@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
@@ -51,6 +51,7 @@ import {
   buildAssistantProviderShellCommandCall,
 } from "./helpers/hosted-local-e2e-support.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -81,7 +82,7 @@ const trialUserIds = Array.from(
 );
 const linqApiToken = "linq-local-cold-start-benchmark-token";
 const linqWebhookSecret = "linq-local-cold-start-benchmark-secret";
-const assistantModel = "gpt-6.1-sol";
+const assistantModel = "gpt-6.2-sol";
 const replyText = "Cold-start benchmark reply.";
 const setupReplyText = "Cold-start benchmark setup complete.";
 const productionMedianPayloadBytes = 14_000_000;
@@ -100,9 +101,6 @@ interface ColdStartSample {
   automationBootstrapMs?: number;
   archiveExtractMs?: number;
   cleanupMs?: number;
-  containerListeningToPortsReadyMs?: number;
-  containerProcessToListeningMs?: number;
-  containerStartToPortsReadyMs?: number;
   dataKeyUnwrapMs?: number;
   decryptMs?: number;
   durableRootReplaceMs?: number;
@@ -466,7 +464,6 @@ async function runColdStartTrial(
   const phaseBreakdown = requirePhaseBreakdown(trace.phaseBreakdown);
   const restore = requireRestoreBreakdown(phaseBreakdown);
   const importBreakdown = phaseBreakdown.import;
-  const orchestration = phaseBreakdown.orchestration;
   const preProviderBreakdown = phaseBreakdown.preProvider;
 
   return {
@@ -493,36 +490,6 @@ async function runColdStartTrial(
     ),
     archiveExtractMs: requireTiming(restore.archiveExtractMs, "archiveExtractMs"),
     cleanupMs: requireTiming(restore.cleanupMs, "cleanupMs"),
-    containerListeningToPortsReadyMs: elapsedEpochMs(
-      requireTiming(
-        orchestration?.freshStartContainerListeningAtEpochMs,
-        "freshStartContainerListeningAtEpochMs",
-      ),
-      requireTiming(
-        orchestration?.freshStartContainerPortsReadyAtEpochMs,
-        "freshStartContainerPortsReadyAtEpochMs",
-      ),
-    ),
-    containerProcessToListeningMs: elapsedEpochMs(
-      requireTiming(
-        orchestration?.freshStartContainerProcessStartedAtEpochMs,
-        "freshStartContainerProcessStartedAtEpochMs",
-      ),
-      requireTiming(
-        orchestration?.freshStartContainerListeningAtEpochMs,
-        "freshStartContainerListeningAtEpochMs",
-      ),
-    ),
-    containerStartToPortsReadyMs: elapsedEpochMs(
-      requireTiming(
-        orchestration?.freshStartContainerStartIssuedAtEpochMs,
-        "freshStartContainerStartIssuedAtEpochMs",
-      ),
-      requireTiming(
-        orchestration?.freshStartContainerPortsReadyAtEpochMs,
-        "freshStartContainerPortsReadyAtEpochMs",
-      ),
-    ),
     dataKeyUnwrapMs: requireTiming(restore.dataKeyUnwrapMs, "dataKeyUnwrapMs"),
     decryptMs: requireTiming(restore.decryptMs, "decryptMs"),
     durableRootReplaceMs: requireTiming(
@@ -932,25 +899,13 @@ function buildActivationWake(userId: string, ordinal: number) {
   });
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 function listResponsesApiRequests() {
@@ -1013,9 +968,6 @@ function buildSamplePercentileRecord(
     "automationBootstrapMs",
     "archiveExtractMs",
     "cleanupMs",
-    "containerListeningToPortsReadyMs",
-    "containerProcessToListeningMs",
-    "containerStartToPortsReadyMs",
     "dataKeyUnwrapMs",
     "decryptMs",
     "durableRootReplaceMs",
@@ -1252,6 +1204,9 @@ function buildBenchmarkRestartEnvironment(source: NodeJS.ProcessEnv): NodeJS.Pro
       restartEnvironment[key] = value;
     }
   }
+  if (!restartEnvironment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM) {
+    throw new Error("Hosted local restart requires a persisted authority signing key.");
+  }
   for (const key of HOSTED_LOCAL_REQUIRED_RESTART_ENV_KEYS) {
     if (!restartEnvironment[key]?.trim()) {
       throw new Error(`Hosted local restart environment is missing ${key}.`);
@@ -1265,7 +1220,6 @@ const HOSTED_LOCAL_REQUIRED_RESTART_ENV_KEYS = [
   "HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID",
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
   "HOSTED_R2_PRESIGN_ACCESS_KEY_ID",
   "HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY",
@@ -1282,13 +1236,12 @@ const HOSTED_LOCAL_RESTART_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
+  "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
+  "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
-  "HOSTED_R2_CUTOVER_PHASE",
   "HOSTED_R2_PRESIGN_ACCESS_KEY_ID",
   "HOSTED_R2_PRESIGN_ACCOUNT_ID",
   "HOSTED_R2_PRESIGN_BUCKET_NAME",
-  "HOSTED_R2_PRESIGN_ENAM_BUCKET_NAME",
   "HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY",
-  "HOSTED_R2_WRITE_ADMISSION",
 ] as const;

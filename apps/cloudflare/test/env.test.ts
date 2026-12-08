@@ -34,7 +34,8 @@ describe("readHostedExecutionEnvironment", () => {
     expect(environment.vercelOidcValidation.teamSlug).toBe("murph-team");
     expect(environment.hostedWebBaseUrl).toBe("https://web.example.test");
     expect(environment.webCallbackSigning.keyId).toBe("v1");
-    expect(environment.webCallbackSigning.privateKeyJwkJson).toContain("\"kty\":\"EC\"");
+    expect(environment.webCallbackSigning.privateKeyJwkJson).toContain("\"kty\":\"AKP\"");
+    expect(environment.webCallbackSigning.privateKeyJwkJson).toContain("\"alg\":\"ML-DSA-65\"");
   });
 
   it("normalizes a scheme-less hosted web base url in worker env", () => {
@@ -308,7 +309,7 @@ describe("hosted runner secrets policy", () => {
     expect(isHostedRunnerSecretKeyAllowed("HOSTED_AI_USAGE_REPORTING_SECRET")).toBe(false);
     expect(isHostedRunnerSecretKeyAllowed("HOSTED_LOG_FINGERPRINT_SECRET")).toBe(false);
     expect(
-      isHostedRunnerSecretKeyAllowed("HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET"),
+      isHostedRunnerSecretKeyAllowed("HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET"),
     ).toBe(false);
     expect(isHostedRunnerSecretKeyAllowed("TELEGRAM_BOT_TOKEN")).toBe(false);
     expect(isHostedRunnerSecretKeyAllowed("WHISPER_COMMAND")).toBe(false);
@@ -323,7 +324,7 @@ describe("hosted runner secrets policy", () => {
         "HOSTED_CONTAINER_DEBUG_SECRET",
         "HOSTED_AI_USAGE_REPORTING_SECRET",
         "HOSTED_LOG_FINGERPRINT_SECRET",
-        "HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET",
+        "HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET",
         "WHISPER_COMMAND",
         "NODE_OPTIONS",
       ].join(","),
@@ -335,7 +336,7 @@ describe("hosted runner secrets policy", () => {
     expect(isHostedRunnerSecretKeyAllowed("HOSTED_AI_USAGE_REPORTING_SECRET", source)).toBe(false);
     expect(isHostedRunnerSecretKeyAllowed("HOSTED_LOG_FINGERPRINT_SECRET", source)).toBe(false);
     expect(
-      isHostedRunnerSecretKeyAllowed("HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET", source),
+      isHostedRunnerSecretKeyAllowed("HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET", source),
     ).toBe(false);
     expect(isHostedRunnerSecretKeyAllowed("WHISPER_COMMAND", source)).toBe(false);
     expect(isHostedRunnerSecretKeyAllowed("NODE_OPTIONS", source)).toBe(false);
@@ -348,8 +349,8 @@ describe("hosted runner secrets policy", () => {
       HOSTED_CONTAINER_DEBUG_SECRET: "container-debug-secret",
       HOSTED_AI_USAGE_REPORTING_SECRET: "usage-reporting-secret",
       HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
-      HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-        "provider-egress-signing-secret",
+      HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET:
+        "private-media-capability-secret",
       NODE_OPTIONS: "--require /tmp/evil-loader.js",
       OPENAI_API_KEY: "sk-test",
       TELEGRAM_BOT_TOKEN: "telegram-token",

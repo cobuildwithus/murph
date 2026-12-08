@@ -51,9 +51,10 @@ const GENERIC_USAGE_RECOVERY_TEMPLATE_KEYS = [
   "linq.ai_usage.pulse_upgrade_edge",
 ] as const;
 const USAGE_RECOVERY_SETTINGS_URL =
-  "https://withmurph.ai/settings?usageRecovery=true#subscription";
+  "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 
 const TEST_CONTEXT_BY_KEY = {
+  "linq.health_win": { winUrl: "https://www.withmurph.ai/wins/" + "a".repeat(43) },
   "linq.device_connection_check": {
     companionAppName: "WHOOP",
     deviceDisplayName: "WHOOP",
@@ -81,25 +82,25 @@ const TEST_CONTEXT_BY_KEY = {
     providerDisplayName: "Apple Health",
   },
   "linq.ai_usage.starter_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.edge_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.family_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.group_upgrade_pulse": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.max_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.billing_inactive": {
     homeUrl: "https://withmurph.ai/home",
   },
   "linq.ai_usage.pulse_upgrade_edge": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.thread_limit_reached": {},
 } satisfies {
@@ -107,6 +108,15 @@ const TEST_CONTEXT_BY_KEY = {
 };
 
 describe("user-facing message variants", () => {
+  it("keeps the win question value-free and puts its first-party URL last", () => {
+    for (const text of collectRenderedTexts("linq.health_win")) {
+      const [question, ...tail] = text.split("\n");
+      expect(question).toMatch(/\?$/u);
+      expect(question!.length).toBeLessThanOrEqual(80);
+      expect(question).not.toMatch(/\d|—|\bSTOP\b|\p{Extended_Pictographic}/iu);
+      expect(tail).toEqual([TEST_CONTEXT_BY_KEY["linq.health_win"].winUrl]);
+    }
+  });
   it("offers WHOOP help without asserting a cause or requiring reconnect", () => {
     for (const text of collectRenderedTexts("linq.device_connection_check")) {
       expect(text).toContain("WHOOP");
@@ -120,6 +130,8 @@ describe("user-facing message variants", () => {
       expect(text).toContain("Murph");
       expect(text).toContain("Check for new data");
       expect(text).not.toMatch(/force.quit|closed|quit|battery|charged|revoked|reconnect|disconnected/iu);
+      // The check can arrive months into a silence, so it states no length.
+      expect(text).not.toMatch(/\b(?:few|couple of|several|\d+)\s+(?:days?|weeks?)\b/iu);
     }
   });
   it("keeps at least 20 variants for every rotating message class", () => {

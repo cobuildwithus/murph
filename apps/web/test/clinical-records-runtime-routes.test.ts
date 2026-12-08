@@ -1,3 +1,5 @@
+import { ORACLE_LIFETIME_PAGE_HEADER } from "@murphai/hosted-execution/clinical-records-boundary";
+import * as requestParsers from "@murphai/hosted-execution/clinical-records";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
@@ -8,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   fetchClinicalRetrievalDocument: vi.fn(),
   readClinicalRetrievalRun: vi.fn(),
   recordClinicalRetrievalOutcome: vi.fn(),
+  recordClinicalChangeProof: vi.fn(),
+  readClinicalNotificationDecision: vi.fn(),
   resolveHostedPublicBaseUrl: vi.fn(),
   requireHostedCloudflareCallbackRequest: vi.fn(),
   requireHostedRuntimeActiveAccess: vi.fn(),
@@ -18,6 +22,11 @@ vi.mock("@/src/lib/clinical-records/retrieval", () => ({
   fetchClinicalRetrievalDocument: mocks.fetchClinicalRetrievalDocument,
   readClinicalRetrievalRun: mocks.readClinicalRetrievalRun,
   recordClinicalRetrievalOutcome: mocks.recordClinicalRetrievalOutcome,
+  recordClinicalChangeProof: mocks.recordClinicalChangeProof,
+}));
+
+vi.mock("@/src/lib/clinical-records/notification", () => ({
+  readClinicalNotificationDecision: mocks.readClinicalNotificationDecision,
 }));
 
 vi.mock("@/src/lib/clinical-records/connect-intents", () => ({
@@ -48,6 +57,24 @@ let recordOutcomeRoute: RecordOutcomeRoute;
 let fetchDocumentRoute: typeof import("../app/api/internal/clinical-records/runtime/fetch-document/route");
 
 describe("Clinical Records internal runtime routes", () => {
+  it.each([" ", "bogus", "{}", JSON.stringify({
+    alg: "AES-256-GCM-HKDF-SHA256", schema: "murph.hosted-secure-box.v1",
+    domain: "device", lane: "clinical-records-page-cursor", rootKeyId: "root_synthetic",
+    scope: "cursor_synthetic", ciphertext: "AA==", iv: "AA==",
+  })]) ("rejects malformed caller cursors before retrieval: %s", async cursor => {
+    const response = await fetchPageRoute.POST(jsonRequest("/api/internal/clinical-records/runtime/fetch-page", {
+      cursor, generation: 1, requestId: "request_example", runId: "run_example",
+      resourceType: "Observation", queryFingerprint: "d66cc398ce9224292aee420a8b5268ea4f17adbe4b3c0d3378a26fc9fe707d91",
+      queryScopeId: "laboratory-observations", retrievalProtocol: "query-slices-v2", sliceId: "whole",
+    }, runtimeWriteFenceHeaders()));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: {
+      code: cursor === "bogus" ? "INVALID_JSON" : "INVALID_REQUEST",
+      message: cursor === "bogus" ? "Invalid JSON." : "Invalid request.",
+    } });
+    expect(mocks.fetchClinicalRetrievalPage).not.toHaveBeenCalled();
+  });
+
   beforeAll(async () => {
     fetchDocumentRoute = await import("../app/api/internal/clinical-records/runtime/fetch-document/route");
     [connectLinkRoute, readRunRoute, fetchPageRoute, recordOutcomeRoute] = await Promise.all([
@@ -81,6 +108,49 @@ describe("Clinical Records internal runtime routes", () => {
       status: "unavailable",
     });
     mocks.recordClinicalRetrievalOutcome.mockResolvedValue(undefined);
+  });
+
+  it.each(["stream", "limit"])("keeps outcome %s failures distinct from invalid input", async kind => {
+    const request = jsonRequest("/api/internal/clinical-records/runtime/record-outcome", {}, runtimeWriteFenceHeaders());
+    if (kind === "stream") {
+      vi.spyOn(request, "body", "get").mockReturnValue(new ReadableStream({
+        start(controller) { controller.error(new TypeError("Body stream failed.")); },
+      }));
+    } else {
+      request.headers.set("content-length", String(requestParsers.HOSTED_CLINICAL_RECORDS_RECORD_OUTCOME_REQUEST_MAX_BYTES + 1));
+    }
+    const response = await recordOutcomeRoute.POST(request);
+    expect(response.status).toBe(kind === "stream" ? 500 : 413);
+    expect(mocks.recordClinicalRetrievalOutcome).not.toHaveBeenCalled();
+  });
+
+  it("binds notification decisions and late proof to the signed member and opaque pointer", async () => {
+    const pointer = { runId: "synthetic-origin", generation: 2 };
+    const headers = runtimeWriteFenceHeaders();
+    const readPath = "/api/internal/clinical-records/runtime/read-run";
+    const proofPath = "/api/internal/clinical-records/runtime/record-outcome";
+    const policy = { purpose: "notification", ...pointer };
+    const proof = { kind: "change-receipt", ...pointer };
+    mocks.readClinicalNotificationDecision.mockResolvedValue({ mode: "off" });
+    expect((await readRunRoute.POST(jsonRequest(readPath, policy))).status).toBe(401);
+    expect((await recordOutcomeRoute.POST(jsonRequest(proofPath, { ...proof, text: "synthetic" }, headers))).status).toBe(400);
+    expect(mocks.recordClinicalChangeProof).not.toHaveBeenCalled();
+    expect(await (await readRunRoute.POST(jsonRequest(readPath, policy, headers))).json()).toEqual({ mode: "off" });
+    expect((await recordOutcomeRoute.POST(jsonRequest(proofPath, proof, headers))).status).toBe(200);
+    expect(mocks.recordClinicalChangeProof).toHaveBeenCalledWith({ memberId: "member_clinical_1", ...proof });
+    expect(mocks.readClinicalNotificationDecision).toHaveBeenCalledWith({ memberId: "member_clinical_1", ...policy });
+  });
+
+  it("reports unexpected parser faults as server failures", async () => {
+    const parser = vi.spyOn(requestParsers, "parseHostedClinicalCheckpointRequest")
+      .mockImplementationOnce(() => { throw new TypeError("Parser invariant failed."); });
+    try {
+      const response = await recordOutcomeRoute.POST(jsonRequest("/api/internal/clinical-records/runtime/record-outcome", {}, runtimeWriteFenceHeaders()));
+      expect(response.status).toBe(500);
+      expect(parser).toHaveBeenCalledOnce();
+    } finally {
+      parser.mockRestore();
+    }
   });
 
   it("requires a signed active runtime fence and permits only a bound document ticket", async () => {
@@ -202,7 +272,7 @@ describe("Clinical Records internal runtime routes", () => {
     });
     await expect(outcomeResponse.json()).resolves.toEqual({ ok: true });
     expect(mocks.requireHostedCloudflareCallbackRequest).toHaveBeenCalledTimes(4);
-    expect(mocks.requireHostedRuntimeActiveAccess).toHaveBeenCalledTimes(4);
+    expect(mocks.requireHostedRuntimeActiveAccess).toHaveBeenCalledTimes(3);
     expect(mocks.createClinicalRecordConnectIntent).not.toHaveBeenCalled();
   });
 
@@ -220,7 +290,7 @@ describe("Clinical Records internal runtime routes", () => {
     });
   });
 
-  it("accepts complete query-aware page and outcome identities and rejects partial identity", async () => {
+  it.each([false, true])("accepts complete query-aware identities with lifetime hint %s", async (oracleLifetimeSearch) => {
     const headers = runtimeWriteFenceHeaders();
     const page = {
       cursor: null,
@@ -249,7 +319,7 @@ describe("Clinical Records internal runtime routes", () => {
       fetchPageRoute.POST(jsonRequest(
         "/api/internal/clinical-records/runtime/fetch-page",
         page,
-        headers,
+        { ...headers, ...(oracleLifetimeSearch && { [ORACLE_LIFETIME_PAGE_HEADER]: "1" }) },
       )),
       recordOutcomeRoute.POST(jsonRequest(
         "/api/internal/clinical-records/runtime/record-outcome",
@@ -266,7 +336,9 @@ describe("Clinical Records internal runtime routes", () => {
     expect(pageResponse.status).toBe(200);
     expect(outcomeResponse.status).toBe(200);
     expect(invalidOutcomeResponse.status).toBe(400);
+    expect(await invalidOutcomeResponse.json()).toMatchObject({ error: { code: "CLINICAL_RECORD_RUNTIME_REQUEST_INVALID" } });
     expect(mocks.fetchClinicalRetrievalPage).toHaveBeenCalledWith({
+      oracleLifetimeSearch,
       memberId: "member_clinical_1",
       request: page,
     });
@@ -276,7 +348,7 @@ describe("Clinical Records internal runtime routes", () => {
     });
   });
 
-  it("rejects inactive members before any Clinical Records read, egress, or outcome mutation", async () => {
+  it("rejects inactive members before creating a link, provider egress or outcome recording", async () => {
     mocks.requireHostedRuntimeActiveAccess.mockRejectedValue(hostedOnboardingError({
       code: "CLINICAL_RECORD_RUNTIME_MEMBER_INACTIVE",
       httpStatus: 403,
@@ -289,10 +361,6 @@ describe("Clinical Records internal runtime routes", () => {
         {},
         headers,
       )),
-      readRunRoute.POST(jsonRequest("/api/internal/clinical-records/runtime/read-run", {
-        generation: 1,
-        runId: "run_1",
-      }, headers)),
       fetchPageRoute.POST(jsonRequest("/api/internal/clinical-records/runtime/fetch-page", {
         cursor: null,
         generation: 1,

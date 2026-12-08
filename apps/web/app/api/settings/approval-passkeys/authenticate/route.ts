@@ -1,4 +1,5 @@
 import { buildHostedActionApprovalBinding } from "@/src/lib/action-approvals";
+import { ACTION_CONFIRM_KIND, actionConfirmChallengeIsCurrent } from "@/src/lib/custom-connections/action-confirm";
 import { createHash } from "node:crypto";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
@@ -8,6 +9,7 @@ import { readApprovalPasskeyState } from "@/src/lib/sensitive-actions/passkey-st
 import { buildSensitiveActionMessage, buildSettingsSensitiveActionBinding } from "@/src/lib/sensitive-actions/server";
 import { isSensitiveActionKind, isSensitiveActionToken, isSettingsSensitiveActionKind } from "@/src/lib/sensitive-actions/shared";
 import { approvalPasskeyAuthenticationOptions } from "@/src/lib/sensitive-actions/webauthn";
+import { approvalPasskeyStatus } from "@/src/lib/sensitive-actions/secure-approval-status";
 import { hostedCredentialChangeBinding, parseHostedCredentialChange } from "@/src/lib/better-auth/credential-change";
 
 import { isInitialApprovalEnrollmentEligible } from "@/src/lib/sensitive-actions/initial-passkey-enrollment";
@@ -23,6 +25,9 @@ export const POST = withJsonError(async (request: Request) => {
     || !isSensitiveActionKind(challenge.kind) || !origin) throw unavailable();
   const bindingHash = challenge.kind === "account.credential.change"
     ? hostedCredentialChangeBinding({ change: parseHostedCredentialChange(body.credentialChange), memberId: session.member.id, sessionId: session.sessionId })
+    : challenge.kind === ACTION_CONFIRM_KIND
+    ? await actionConfirmChallengeIsCurrent({ bindingHash: challenge.bindingHash, memberId: session.member.id, sessionId: session.sessionId })
+      ? challenge.bindingHash : null
     : isSettingsSensitiveActionKind(challenge.kind)
     ? buildSettingsSensitiveActionBinding({ kind: challenge.kind, memberId: session.member.id, sessionId: session.sessionId })
     : challenge.approvalKey && challenge.actionId && challenge.actionHash && challenge.approvalStatus === "pending"
@@ -33,10 +38,11 @@ export const POST = withJsonError(async (request: Request) => {
       : null;
   if (bindingHash !== challenge.bindingHash) throw unavailable();
   const state = await readApprovalPasskeyState({ memberId: session.member.id, prisma });
-  if (state.credentials.length === 0) {
-    if (!await isInitialApprovalEnrollmentEligible(prisma, session)) throw hostedOnboardingError({
+  const status = approvalPasskeyStatus(state);
+  if (status.method !== "passkey") {
+    if (!await isInitialApprovalEnrollmentEligible(prisma, session, status)) throw hostedOnboardingError({
       code: "SENSITIVE_ACTION_AUTHORIZATION_REQUIRED", httpStatus: 403,
-      message: "Set up a passkey in account settings before approving this action.",
+      message: "Open account settings to recover your approval passkey.",
     });
     return jsonOk({ method: "initial" });
   }

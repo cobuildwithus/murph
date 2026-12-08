@@ -15,10 +15,10 @@ import {
   createHostedPhoneLookupKeyReadCandidates,
 } from "./contact-privacy";
 import { readHostedLinqFailedMessage, resendHostedLinqMessage } from "./linq-client";
-import { recordHostedLinqTerminalRetryAcceptedTx } from "./linq-delivery-store";
+import { CLINICAL_LINQ_DELIVERY_TEMPLATE, recordHostedLinqTerminalRetryAcceptedTx } from "./linq-delivery-store";
 import { evaluateHostedLinqEgressPolicy } from "./linq-egress-policy";
 import { readHostedRuntimeAiAccessDecision } from "./member-access";
-import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "./shared";
+import { HOSTED_LINQ_TERMINAL_RETRY_WINDOW_MS, HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "./shared";
 import {
   readHostedThreadRouteByThreadIdentity,
 } from "../hosted-routing/thread-route-store";
@@ -29,7 +29,6 @@ import { logHostedOnboardingDiagnostic, logHostedOnboardingWarning, toHostedOnbo
 import type { ParsedHostedLinqProviderEvent } from "./linq-provider-events";
 
 // Five total sends, including the original, within three minutes of acceptance.
-const RETRY_MAX_AGE_MS = 180_000;
 const RETRY_DELAYS_MS = [10_000, 20_000, 40_000, 80_000] as const;
 type RetryClient = PrismaClient | Prisma.TransactionClient;
 
@@ -124,6 +123,7 @@ async function readRetryCandidate(input: {
     select: {
       id: true,
       source: true,
+      template: true,
       acceptedAt: true,
       deliveredAt: true,
       messageLookupKey: true,
@@ -161,6 +161,7 @@ async function readRetryCandidate(input: {
     },
   });
   if (!delivery) return { candidate: null, reason: "delivery_missing" } as const;
+  if (delivery.template === CLINICAL_LINQ_DELIVERY_TEMPLATE) return { candidate: null, reason: "clinical_delivery" } as const;
   if (delivery.source !== "hosted_runtime_linq_delivery") {
     return { candidate: null, reason: "delivery_not_runtime_owned" } as const;
   }
@@ -174,7 +175,7 @@ async function readRetryCandidate(input: {
   if (!delivery.phoneNumberLookupKey || !delivery.acceptedAt || delivery.threadIsDirect === null) {
     return { candidate: null, reason: "delivery_authority_incomplete" } as const;
   }
-  if (delivery.acceptedAt.getTime() < input.now.getTime() - RETRY_MAX_AGE_MS) {
+  if (delivery.acceptedAt.getTime() < input.now.getTime() - HOSTED_LINQ_TERMINAL_RETRY_WINDOW_MS) {
     return { candidate: null, reason: "delivery_expired" } as const;
   }
   if (delivery.messages.length > 10) return { candidate: null, reason: "delivery_message_limit" } as const;
@@ -235,21 +236,26 @@ async function readRetryPolicyBlock(input: {
     memberId, prisma: input.prisma,
   });
   if (!access.allowed) return { reason: access.reason, memberId };
-  const line = await input.prisma.hostedLinqLine.findUnique({
-    where: { phoneNumberLookupKey: input.lineKey },
-    select: {
-      configuredAt: true, egressPolicy: true, healthStatus: true,
-      providerReputationStatus: true, providerServiceStatus: true,
-    },
-  });
+  const [line] = await input.prisma.$queryRaw<{
+    configuredAt: Date | null; healthStatus: string; egressPolicy: string;
+    providerReputationStatus: string | null; providerServiceStatus: string | null;
+    chatHealthStatus: string | null; chatLineKey: string | null;
+  }[]>(Prisma.sql`
+    SELECT line.configured_at AS "configuredAt", line.health_status AS "healthStatus",
+           line.egress_policy AS "egressPolicy", line.provider_reputation_status AS "providerReputationStatus",
+           line.provider_service_status AS "providerServiceStatus", chat.provider_status AS "chatHealthStatus",
+           chat.phone_number_lookup_key AS "chatLineKey"
+    FROM hosted_linq_line line
+    LEFT JOIN LATERAL (
+      SELECT provider_status, phone_number_lookup_key FROM hosted_linq_chat_health
+      WHERE linq_chat_lookup_key = ANY(ARRAY[${Prisma.join(input.chatKeys)}]::text[]) LIMIT 1
+    ) chat ON true
+    WHERE line.phone_number_lookup_key = ${input.lineKey}
+  `);
   if (!line?.configuredAt) return { reason: "line_not_configured", memberId };
-  const chat = await input.prisma.hostedLinqChatHealth.findFirst({
-    where: { linqChatLookupKey: { in: input.chatKeys } },
-    select: { providerStatus: true, phoneNumberLookupKey: true },
-  });
-  if (chat?.phoneNumberLookupKey && chat.phoneNumberLookupKey !== input.lineKey) return { reason: "chat_line_mismatch", memberId };
+  if (line.chatLineKey && line.chatLineKey !== input.lineKey) return { reason: "chat_line_mismatch", memberId };
   const policy = evaluateHostedLinqEgressPolicy({
-    chatHealthStatus: chat?.providerStatus,
+    chatHealthStatus: line.chatHealthStatus,
     lineDeliveryHealthStatus: line.healthStatus,
     lineEgressPolicy: line.egressPolicy,
     lineReputationStatus: line.providerReputationStatus,
@@ -395,7 +401,7 @@ async function runTerminalRetry(input: {
   const attempt = (result.candidate.message?.terminalRetryCount ?? 0) + 1;
   diagnostic.attempt = attempt;
   const expiresAt = result.candidate.message?.terminalRetryExpiresAt
-    ?? new Date(delivery.acceptedAt!.getTime() + RETRY_MAX_AGE_MS);
+    ?? new Date(delivery.acceptedAt!.getTime() + HOSTED_LINQ_TERMINAL_RETRY_WINDOW_MS);
   if (Date.now() + 8_000 >= expiresAt.getTime()) { diagnostic.reason = "delivery_expired"; return; }
   if (!input.execute || !result.candidate.message?.terminalRetryNextAt) {
     diagnostic.stage = "schedule";

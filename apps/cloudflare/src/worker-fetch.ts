@@ -8,3 +8,18 @@ export function normalizeCloudflareWorkerFetch(fetchImpl?: typeof fetch): typeof
     ? cloudflareWorkerFetch
     : fetchImpl;
 }
+
+export async function fetchCloudflareProvider(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  fetchImpl?: typeof fetch,
+): Promise<Response> {
+  const request = new Request(input, { ...init, redirect: "manual" });
+  const response = await normalizeCloudflareWorkerFetch(fetchImpl)(request);
+  // Returning Location would let the caller replay the member's request body.
+  if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+    void response.body?.cancel().catch(() => undefined);
+    return new Response("Provider redirect refused.", { status: 502 });
+  }
+  return response;
+}

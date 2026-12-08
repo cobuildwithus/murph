@@ -3,7 +3,7 @@ import "server-only";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { classifyHostedSystemMailboxExecutionClass } from "@murphai/hosted-execution/orchestration-control";
 
-import type { HostedRuntimeLogEntry } from "@murphai/hosted-execution/runtime-control";
+import { parseGameRecapEventId, type HostedRuntimeLogEntry } from "@murphai/hosted-execution/runtime-control";
 import { after } from "next/server";
 
 import { readHostedAiUsageGate } from "../hosted-execution/usage-allowance";
@@ -11,6 +11,9 @@ import { HOSTED_MAILBOX_RETENTION_MS } from "../hosted-mailbox/store";
 import {
   readHostedRuntimeAiAllowedMemberIds,
 } from "../hosted-onboarding/member-access";
+import {
+  HOSTED_ACCESS_RESTORATION_RUNTIME_EVENT_ID_PREFIX,
+} from "../hosted-onboarding/member-access-runtime-handoff";
 import {
   runHostedOperationalEmailIncident,
   type HostedOperationalAlertMonitorOutcome,
@@ -27,9 +30,22 @@ import { writeHostedRuntimeLogs } from "../hosted-runtime-log/write";
 import { getPrisma } from "../prisma";
 
 export const HOSTED_RUNTIME_PROGRESS_STALL_THRESHOLD_MS = 15 * 60_000;
+// Work queued while a member had no access drains over several wakes after
+// restore. Its clock starts at restore and allows this long before alerting.
+export const HOSTED_RUNTIME_PROGRESS_ACCESS_RESTORE_DRAIN_MS = 60 * 60_000;
+// Recap shows can spend twenty minutes retrying Flex before a standard-tier turn.
+const RECAP_PROGRESS_DEADLINE_MS = 30 * 60_000;
 export const HOSTED_RUNTIME_PROGRESS_REMINDER_INTERVAL_MS = 6 * 60 * 60_000;
 export const HOSTED_RUNTIME_PROGRESS_ALERT_SAMPLE_LIMIT = 20;
 const HOSTED_RUNTIME_PROGRESS_ALERT_OBSERVATION_BUDGET_MS = 10_000;
+const HOSTED_RUNTIME_FOREGROUND_CHECKPOINT_DEFERRED_SYSTEM_HEAD_KIND_SET: ReadonlySet<string> = new Set([
+  "member.activated",
+  "device-sync.wake",
+  "meal-photo.captured",
+  "clinical-records.sync-requested",
+  "clinical-records.apple-batch",
+  "clinical-records.enrichment-requested",
+]);
 
 const HOSTED_RUNTIME_PROGRESS_MONITOR_ID = "hosted-runtime-progress-monitor:v1";
 const HOSTED_RUNTIME_PROGRESS_MONITOR_KIND = "hosted_runtime_progress_monitor";
@@ -51,6 +67,7 @@ const MONITOR_STATUS = {
 type HostedRuntimeProgressPrismaClient = Prisma.TransactionClient;
 
 export interface HostedRuntimeProgressHealthRow {
+  accessRestoredAt?: Date | null;
   foregroundCheckpointEvidence: unknown;
   checkpointEvidence: unknown;
   deliveryAcceptedAt: Date | null;
@@ -71,6 +88,7 @@ export interface HostedRuntimeProgressHealthRow {
   runtimeKey: string;
   systemMailboxProgressGeneration: bigint | null;
   usageBlocked: boolean;
+  workspaceCanonicalReceiptLogPending?: boolean;
   workspaceCheckpointedAt: Date | null;
   workspaceSystemImportedSeq: bigint | null;
 }
@@ -340,6 +358,7 @@ async function readHostedRuntimeProgressObservation(input: {
     const allowedRuntimeKeys = visiblePage.length === 0
       ? new Set<string>()
       : await readHostedRuntimeAiAllowedMemberIds({
+          forRuntimeStart: true,
           memberIds: [...new Set(visiblePage.map((row) => row.runtimeKey))],
           now,
           prisma,
@@ -491,7 +510,8 @@ async function readHostedRuntimeProgressCandidatePage(input: {
         pending_head.kind AS head_kind,
         pending_head.dedupe_key AS head_dedupe_key,
         pending_head.pending_count,
-        pending_head.aged_high_water_seq
+        pending_head.aged_high_water_seq,
+        pending_head.access_restored_at
       FROM lane_boundary
       JOIN LATERAL (
         SELECT
@@ -504,7 +524,17 @@ async function readHostedRuntimeProgressCandidatePage(input: {
           COUNT(*) OVER () AS pending_count,
           MAX(mailbox_item.lane_seq) FILTER (
             WHERE mailbox_item.created_at <= ${input.stalledBefore}
-          ) OVER () AS aged_high_water_seq
+          ) OVER () AS aged_high_water_seq,
+          -- Rows ahead of a pending system-lane restore marker were queued
+          -- while the member had no access; their clock starts at restore.
+          MAX(mailbox_item.created_at) FILTER (
+            WHERE mailbox_item.lane = 'system'
+              AND mailbox_item.kind = 'runtime.maintenance-requested'
+              AND starts_with(
+                mailbox_item.dedupe_key,
+                ${HOSTED_ACCESS_RESTORATION_RUNTIME_EVENT_ID_PREFIX}
+              )
+          ) OVER () AS access_restored_at
         FROM hosted_mailbox_item AS mailbox_item
         WHERE mailbox_item.user_id = lane_boundary.user_id
           AND mailbox_item.lane = lane_boundary.lane
@@ -546,6 +576,11 @@ async function readHostedRuntimeProgressCandidatePage(input: {
           ELSE NULL
         END AS workspace_system_imported_seq,
         workspace.checkpointed_at AS workspace_checkpointed_at,
+        (
+          jsonb_typeof(
+            workspace.redacted_status_json -> 'hostedCanonicalWriteReceiptLogSha256'
+          ) = 'string'
+        ) AS workspace_canonical_receipt_log_pending,
         workspace.next_default_processing_wake_at
           AS workspace_next_default_processing_wake_at,
         workspace.next_default_processing_wake_reason
@@ -597,7 +632,14 @@ async function readHostedRuntimeProgressCandidatePage(input: {
           SELECT candidate.runtime_attempt_id, candidate.phase_breakdown_json
           FROM hosted_ingress_latency_trace AS candidate
           WHERE workspace_evidence.lane = 'system'
-            AND workspace_evidence.head_kind IN ('member.activated', 'device-sync.wake', 'meal-photo.captured')
+            AND workspace_evidence.head_kind IN (
+              'member.activated',
+              'device-sync.wake',
+              'meal-photo.captured',
+              'clinical-records.sync-requested',
+              'clinical-records.apple-batch',
+              'clinical-records.enrichment-requested'
+            )
             AND candidate.user_id = workspace_evidence.user_id
             AND candidate.accepted_at >= workspace_evidence.head_created_at
             AND candidate.accepted_at <= ${input.now}
@@ -642,6 +684,7 @@ async function readHostedRuntimeProgressCandidatePage(input: {
     progress_lane AS (
       SELECT
         progress_evidence.user_id,
+        progress_evidence.access_restored_at,
         progress_evidence.foreground_checkpoint_evidence,
         progress_evidence.delivery_accepted_at,
         progress_evidence.checkpoint_evidence,
@@ -654,6 +697,7 @@ async function readHostedRuntimeProgressCandidatePage(input: {
         progress_evidence.lane,
         progress_evidence.pending_count,
         progress_evidence.workspace_checkpointed_at,
+        progress_evidence.workspace_canonical_receipt_log_pending,
         progress_evidence.workspace_next_default_processing_wake_at,
         progress_evidence.workspace_next_default_processing_wake_reason,
         progress_evidence.workspace_next_wake_at,
@@ -669,6 +713,11 @@ async function readHostedRuntimeProgressCandidatePage(input: {
             AND NOT progress_evidence.has_pre_denial_evidence
             AND progress_evidence.first_post_denial_at IS NOT NULL
             THEN progress_evidence.first_post_denial_at
+          WHEN progress_evidence.access_restored_at IS NOT NULL
+            THEN GREATEST(
+              progress_evidence.head_created_at,
+              progress_evidence.access_restored_at
+            )
           ELSE progress_evidence.head_created_at
         END AS progress_origin_at,
         (
@@ -694,6 +743,7 @@ async function readHostedRuntimeProgressCandidatePage(input: {
       FROM progress_evidence
     )
     SELECT
+      progress_lane.access_restored_at AS "accessRestoredAt",
       progress_lane.foreground_checkpoint_evidence AS "foregroundCheckpointEvidence",
       progress_lane.checkpoint_evidence AS "checkpointEvidence",
       progress_lane.delivery_accepted_at AS "deliveryAcceptedAt",
@@ -717,6 +767,8 @@ async function readHostedRuntimeProgressCandidatePage(input: {
       progress_lane.workspace_system_mailbox_progress_generation
         AS "systemMailboxProgressGeneration",
       progress_lane.usage_blocked AS "usageBlocked",
+      progress_lane.workspace_canonical_receipt_log_pending
+        AS "workspaceCanonicalReceiptLogPending",
       progress_lane.workspace_checkpointed_at AS "workspaceCheckpointedAt",
       progress_lane.workspace_system_imported_seq
         AS "workspaceSystemImportedSeq"
@@ -955,13 +1007,39 @@ function classifyHostedRuntimeProgressRow(
   if (row.lane === "conversation" && isCompletionAwaitingCheckpoint(row, now)) {
     return "fresh";
   }
-  if (isSystemWorkAwaitingForegroundCheckpoint(row, now)) {
+  if (isSystemWorkAwaitingForegroundCheckpoint(row, now) || isRecapRetryInProgress(row, now)) {
     return "fresh";
   }
-  return now.getTime() - progressOriginAtMs
-      >= HOSTED_RUNTIME_PROGRESS_STALL_THRESHOLD_MS
+  const thresholdMs = row.accessRestoredAt != null
+    ? HOSTED_RUNTIME_PROGRESS_ACCESS_RESTORE_DRAIN_MS
+    : HOSTED_RUNTIME_PROGRESS_STALL_THRESHOLD_MS;
+  return now.getTime() - progressOriginAtMs >= thresholdMs
     ? "stalled"
     : "fresh";
+}
+
+function isRecapRetryInProgress(row: HostedRuntimeProgressHealthRow, now: Date): boolean {
+  // Only a lone, fully imported recap can use this grace. A workspace wake
+  // is shared across jobs, so by itself it cannot establish head progress.
+  if (row.lane !== "system" || row.headKind !== "assistant.notification.requested"
+    || row.pendingCount !== 1n || row.headLaneSeq !== row.durableHighWaterSeq
+    || row.workspaceSystemImportedSeq !== row.headLaneSeq
+    || !parseGameRecapEventId(row.headDedupeKey ?? "")
+    || row.systemMailboxProgressGeneration == null
+    || row.nextDefaultProcessingWakeReason !== "assistant"
+    || row.workspaceCheckpointedAt === null || row.nextDefaultProcessingWakeAt === null) {
+    return false;
+  }
+  const checkpoint = row.workspaceCheckpointedAt.getTime();
+  const origin = row.progressOriginAt.getTime();
+  const wake = row.nextDefaultProcessingWakeAt.getTime();
+  // The five-minute capacity delay starts before the checkpoint. Ordinary
+  // execution errors retry in one minute and keep the usual stall clock.
+  const remainingDelay = wake - checkpoint;
+  return origin < checkpoint && checkpoint <= now.getTime()
+    && remainingDelay > 60_000 && remainingDelay <= 5 * 60_000
+    && now.getTime() - checkpoint < HOSTED_RUNTIME_PROGRESS_STALL_THRESHOLD_MS
+    && now.getTime() - origin < RECAP_PROGRESS_DEADLINE_MS;
 }
 
 function isSystemWorkAwaitingForegroundCheckpoint(
@@ -970,9 +1048,7 @@ function isSystemWorkAwaitingForegroundCheckpoint(
 ): boolean {
   if (
     row.lane !== "system"
-    || (row.headKind !== "member.activated"
-      && row.headKind !== "device-sync.wake"
-      && row.headKind !== "meal-photo.captured")
+    || !HOSTED_RUNTIME_FOREGROUND_CHECKPOINT_DEFERRED_SYSTEM_HEAD_KIND_SET.has(row.headKind)
     || row.workspaceSystemImportedSeq === null
     || row.workspaceSystemImportedSeq < row.headLaneSeq
     || row.workspaceSystemImportedSeq > row.durableHighWaterSeq
@@ -980,12 +1056,15 @@ function isSystemWorkAwaitingForegroundCheckpoint(
   ) {
     return false;
   }
-  // Activation, device sync and meal photos publish handling through checkpoints.
-  // Only current-owner foreground evidence may defer their alerts.
+  // Activation, device sync, meal photos and clinical sync/enrichment publish
+  // clean handling through full snapshot checkpoints. Lightweight canonical
+  // receipt-log status commits update checkpointed_at without compacting that
+  // snapshot, so only current-owner foreground evidence may defer their alerts.
   const completedAt = readHostedRuntimeTerminalReplyCommittedAt(row.foregroundCheckpointEvidence)
     ?? readHostedRuntimeTerminalNonReplyCommittedAt(row.foregroundCheckpointEvidence);
   return completedAt !== null
-    && completedAt.getTime() > row.workspaceCheckpointedAt.getTime()
+    && (completedAt.getTime() > row.workspaceCheckpointedAt.getTime()
+      || row.workspaceCanonicalReceiptLogPending === true)
     && isCompletionAwaitingCheckpoint({
       progressOriginAt: row.progressOriginAt,
       checkpointEvidence: row.foregroundCheckpointEvidence,

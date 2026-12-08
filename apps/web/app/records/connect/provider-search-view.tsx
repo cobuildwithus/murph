@@ -1,5 +1,6 @@
 "use client";
 
+import { clinicalProviderPlaceLabels } from "@/src/lib/clinical-records/client-contracts";
 import { ChevronRightIcon, XIcon } from "lucide-react";
 import { useId, type RefCallback } from "react";
 
@@ -12,23 +13,28 @@ import {
 } from "@/src/components/link-page/link-page-shell";
 import { Avatar, AvatarFallback, AvatarImage } from "@/src/components/ui/avatar";
 import { Button } from "@/src/components/ui/button";
-import { Checkbox } from "@/src/components/ui/checkbox";
 import { Input } from "@/src/components/ui/input";
 import { Skeleton } from "@/src/components/ui/skeleton";
 import providerLogos from "@/src/lib/clinical-records/provider-logos.json";
 import { Spinner } from "@/src/components/ui/spinner";
-import type { ClinicalProviderSearchResultContract } from "@/src/lib/clinical-records/client-contracts";
+import type {
+  ClinicalDoctorSearchResultContract,
+  ClinicalProviderSearchResultContract,
+} from "@/src/lib/clinical-records/client-contracts";
 import { cn } from "@/src/lib/utils";
+import { DoctorResultList, WebLookupLoadingCard } from "./doctor-search-views";
 
 const PROVIDER_ROW_CLASS = "rounded-[18px] bg-[#2A2622] px-4 py-3.5";
 
 export interface ProviderSearchViewProps {
-  keepUpdated?: boolean;
-  onKeepUpdatedChange?: (checked: boolean) => void;
   query: string;
   providers: readonly ClinicalProviderSearchResultContract[];
+  doctors?: readonly ClinicalDoctorSearchResultContract[];
   hasSearched: boolean;
   searchPending: boolean;
+  webLookupPending?: boolean;
+  canSearchOnline?: boolean;
+  webLookupMessage?: string | null;
   searchError: string | null;
   startError: string | null;
   startingProviderId: string | null;
@@ -36,7 +42,10 @@ export interface ProviderSearchViewProps {
   inputRef?: RefCallback<HTMLInputElement>;
   onQueryChange: (value: string, composing?: boolean) => void;
   onSearch: () => void;
+  onSearchOnline?: () => void;
+  onUseLocation: () => void;
   onSelect: (provider: ClinicalProviderSearchResultContract) => void;
+  onSelectDoctor?: (doctor: ClinicalDoctorSearchResultContract) => void;
   onRestart: () => void;
 }
 
@@ -45,28 +54,23 @@ export function ProviderSearchView({ inputRef, ...props }: ProviderSearchViewPro
   const inputId = `${id}-search`;
   const resultsId = `${id}-results`;
   const statusId = `${id}-status`;
+  const doctors = props.doctors ?? [];
   const locked = Boolean(props.startingProviderId || props.selectedProviderId);
-  const noMatches = props.hasSearched && !props.searchPending && !props.searchError && props.providers.length === 0;
-  const atRest = !props.searchPending && !props.searchError && !props.hasSearched;
+  const totalMatches = props.providers.length + doctors.length;
+  const noMatches = props.hasSearched && !props.searchPending && !props.webLookupPending && !props.searchError && totalMatches === 0;
+  const atRest = !props.searchPending && !props.webLookupPending && !props.searchError && !props.hasSearched;
 
   return (
     <LinkPageScreen
-      actions={props.onKeepUpdatedChange && !noMatches ? (
-        <DailyCheck
-          checked={props.keepUpdated ?? false}
-          id={`${inputId}-daily`}
-          locked={locked}
-          onCheckedChange={props.onKeepUpdatedChange}
-        />
-      ) : undefined}
       announceDetail={false}
       below={
         <div className="flex flex-col pt-[18px]" style={LINK_PAGE_NIGHT_TOKENS}>
           <form
             role="search"
+            method="post"
             onSubmit={(event) => { event.preventDefault(); props.onSearch(); }}
           >
-            <label htmlFor={inputId} className="sr-only">Hospital or clinic</label>
+            <label htmlFor={inputId} className="sr-only">Doctor, hospital, or clinic</label>
             <div className="relative">
               <Input
                 id={inputId}
@@ -76,7 +80,7 @@ export function ProviderSearchView({ inputRef, ...props }: ProviderSearchViewPro
                 inputSize="lg"
                 maxLength={120}
                 required
-                placeholder="Name, city, or ZIP code"
+                placeholder="Doctor, hospital, city, or ZIP"
                 className="h-14 rounded-[18px] border-0 bg-[#2A2622] pr-12 pl-[18px] text-[17px] font-medium text-[#FFFCF6] placeholder:text-[#FFFCF6]/50"
                 aria-controls={resultsId}
                 aria-describedby={statusId}
@@ -111,6 +115,11 @@ export function ProviderSearchView({ inputRef, ...props }: ProviderSearchViewPro
               Search
             </button>
           </form>
+          {!props.query && !locked ? (
+            <Button type="button" variant="ghost" disabled={props.searchPending} onClick={props.onUseLocation}>
+              Use my location
+            </Button>
+          ) : null}
 
           {props.startError ? (
             <div className="flex flex-col items-center pt-3">
@@ -127,9 +136,11 @@ export function ProviderSearchView({ inputRef, ...props }: ProviderSearchViewPro
 
           <ProviderSearchResults
             atRest={atRest}
+            doctors={doctors}
             noMatches={noMatches}
             resultsId={resultsId}
             statusId={statusId}
+            totalMatches={totalMatches}
             view={props}
           />
         </div>
@@ -137,18 +148,34 @@ export function ProviderSearchView({ inputRef, ...props }: ProviderSearchViewPro
       detail={props.hasSearched
         ? undefined
         : "You’ll sign in on your provider’s website and choose what to share with Murph."}
-      title="Find your hospital or clinic."
+      title="Find your doctor or hospital."
     />
   );
 }
 
-function ProviderSearchResults({ atRest, noMatches, resultsId, statusId, view: props }: {
+function searchStatusLabel(
+  props: Omit<ProviderSearchViewProps, "inputRef">,
+  noMatches: boolean,
+  totalMatches: number,
+): string {
+  if (noMatches) return "No matching providers";
+  if (props.webLookupPending) return "Searching online";
+  if (props.searchPending) return "Finding your care provider";
+  if (props.searchError) return "Search unavailable";
+  if (props.hasSearched) return `${totalMatches} ${totalMatches === 1 ? "match" : "matches"}`;
+  return "Start typing to see matching providers";
+}
+
+function ProviderSearchResults({ atRest, doctors, noMatches, resultsId, statusId, totalMatches, view: props }: {
   atRest: boolean;
+  doctors: readonly ClinicalDoctorSearchResultContract[];
   noMatches: boolean;
   resultsId: string;
   statusId: string;
+  totalMatches: number;
   view: Omit<ProviderSearchViewProps, "inputRef">;
 }) {
+  const rowDisabled = props.searchPending || Boolean(props.webLookupPending) || Boolean(props.startingProviderId);
   return (
     <>
       <p
@@ -158,21 +185,25 @@ function ProviderSearchResults({ atRest, noMatches, resultsId, statusId, view: p
           ? "sr-only"
           : "px-0.5 pt-[18px] pb-2.5 text-sm font-semibold leading-5 tabular-nums text-[#FFFCF6]/60"}
       >
-        {noMatches
-          ? "No matching providers"
-          : props.searchPending
-            ? "Finding your care provider"
-            : props.searchError
-              ? "Search unavailable"
-              : props.hasSearched
-                ? `${props.providers.length} ${props.providers.length === 1 ? "match" : "matches"}`
-                : "Start typing to see matching providers"}
+        {searchStatusLabel(props, noMatches, totalMatches)}
       </p>
       {props.searchError ? (
         <div className="flex flex-col items-center">
           <LinkPageError>{props.searchError}</LinkPageError>
-          <LinkPageLink onClick={props.onSearch}>Try again</LinkPageLink>
+          {props.query && <LinkPageLink onClick={props.onSearch}>Try again</LinkPageLink>}
         </div>
+      ) : null}
+      {props.onSelectDoctor ? (
+        <DoctorResultList
+          doctors={doctors}
+          disabled={rowDisabled || Boolean(props.selectedProviderId)}
+          onSelectDoctor={props.onSelectDoctor}
+        />
+      ) : null}
+      {props.providers.length > 0 && doctors.length > 0 ? (
+        <p className="px-0.5 pb-2 text-sm font-semibold leading-5 text-[#FFFCF6]/60">
+          Hospitals &amp; clinics
+        </p>
       ) : null}
       <ul
         id={resultsId}
@@ -185,16 +216,34 @@ function ProviderSearchResults({ atRest, noMatches, resultsId, statusId, view: p
             key={provider.id}
             provider={provider}
             pending={props.startingProviderId === provider.id}
-            disabled={props.searchPending || Boolean(props.startingProviderId) || Boolean(props.selectedProviderId && props.selectedProviderId !== provider.id)}
+            disabled={rowDisabled || Boolean(props.selectedProviderId && props.selectedProviderId !== provider.id)}
             onSelect={() => props.onSelect(provider)}
           />
         ))}
       </ul>
-      {props.searchPending && props.providers.length === 0 ? (
+      {props.searchPending && totalMatches === 0 ? (
         <div aria-hidden="true" className="flex flex-col gap-2">
           {[0, 1, 2].map((index) => (
             <Skeleton className="h-[72px] rounded-[18px]" key={index} />
           ))}
+        </div>
+      ) : null}
+      {props.webLookupPending ? <WebLookupLoadingCard /> : null}
+      {props.webLookupMessage ? (
+        <p className="pt-3 text-sm font-medium leading-[20px] text-[#FFFCF6]/60">
+          {props.webLookupMessage}
+        </p>
+      ) : null}
+      {props.canSearchOnline && props.onSearchOnline && !props.webLookupPending ? (
+        <div className="pt-4">
+          <button
+            type="button"
+            disabled={rowDisabled}
+            onClick={props.onSearchOnline}
+            className="inline-flex h-11 items-center rounded-full bg-[#FFFCF6]/12 px-4 text-sm font-semibold text-[#FFFCF6] transition-colors hover:bg-[#FFFCF6]/18 disabled:opacity-50"
+          >
+            Search online for &ldquo;{props.query.trim()}&rdquo;
+          </button>
         </div>
       ) : null}
       {noMatches ? (
@@ -206,50 +255,21 @@ function ProviderSearchResults({ atRest, noMatches, resultsId, statusId, view: p
   );
 }
 
-function DailyCheck({ checked, id, locked, onCheckedChange }: {
-  checked: boolean;
-  id: string;
-  locked: boolean;
-  onCheckedChange: NonNullable<ProviderSearchViewProps["onKeepUpdatedChange"]>;
-}) {
-  return (
-        <label
-          className={cn(PROVIDER_ROW_CLASS, "flex w-full items-center gap-3")}
-          htmlFor={id}
-        >
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="text-[17px] font-semibold leading-[22px]">
-              Check for new records daily
-            </span>
-            <span className="text-sm font-medium leading-[19px] text-[#FFFCF6]/60">
-              Where your portal supports ongoing access. You choose the access period at your portal and can disconnect in Murph anytime. Otherwise, this is a one-time import.
-            </span>
-          </span>
-          <Checkbox
-            checked={checked}
-            className="size-[26px] rounded-full border-[1.5px] border-[#FFFCF6]/35 data-checked:border-[#FFFCF6] data-checked:bg-[#FFFCF6] data-checked:text-[#2D3436] [&_svg]:size-4"
-            disabled={locked}
-            id={id}
-            onCheckedChange={onCheckedChange}
-          />
-        </label>
-  );
-}
-
 function ProviderResult({ provider, disabled, pending, onSelect }: {
   provider: ClinicalProviderSearchResultContract;
   disabled: boolean;
   pending: boolean;
   onSelect: () => void;
 }) {
+  const descriptionId = useId();
   const logos: Readonly<Record<string, string>> = providerLogos;
-  const locations = [...new Set(provider.facilities.map((facility) => [facility.city, facility.state].filter(Boolean).join(", ")).filter(Boolean))];
-  const location = locations.slice(0, 2).join(" · ");
+  const labels = clinicalProviderPlaceLabels(provider);
   return (
     <li>
       <button
         type="button"
         aria-label={`Continue to ${provider.brandName} patient portal`}
+        aria-describedby={descriptionId}
         aria-busy={pending}
         disabled={disabled}
         onClick={onSelect}
@@ -275,8 +295,8 @@ function ProviderResult({ provider, disabled, pending, onSelect }: {
         </Avatar>
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="text-pretty text-[17px] font-semibold leading-[22px]">{provider.brandName}</span>
-          <span className="text-sm font-medium leading-[19px] text-[#FFFCF6]/60">
-            {location || "Patient portal"}{locations.length > 2 ? ` +${locations.length - 2} more` : ""}
+          <span id={descriptionId} className="flex flex-col gap-0.5 text-sm font-medium leading-[19px] text-[#FFFCF6]/60">
+            {labels.length ? labels.map((label, index) => <span key={index}>{label}</span>) : "Patient portal"}
           </span>
         </span>
         {pending ? (

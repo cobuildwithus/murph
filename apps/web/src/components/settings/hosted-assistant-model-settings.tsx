@@ -4,10 +4,8 @@ import {
   HOSTED_ASSISTANT_ASTRA_MODEL,
   HOSTED_ASSISTANT_TERRA_MODEL,
   HOSTED_ASSISTANT_DEFAULT_MODEL,
-  HOSTED_ASSISTANT_GPT_6_SOL_MODEL,
-  HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+  HOSTED_ASSISTANT_SOL_MODEL,
   HOSTED_ASSISTANT_GPT_6_LUNA_MODEL,
-  HOSTED_ASSISTANT_LUNA_MODEL,
   isHostedAssistantProductModel,
   type HostedAssistantProductModel,
 } from "@murphai/hosted-execution/assistant-model";
@@ -35,7 +33,7 @@ import {
   type AssistantModelArtworkVariant,
 } from "./assistant-model-artwork";
 import { SettingsStatusLine } from "./connected-account-card";
-import { UpgradeToEdgeButton } from "./hosted-plan-upgrade-button";
+import { HostedPlanChangeButton } from "./hosted-plan-change-button";
 
 const ASSISTANT_MODEL_SETTINGS_URL = "/api/settings/assistant-model";
 const SOL_REQUIRES_SUBSCRIPTION_ERROR_CODE = "ASSISTANT_MODEL_SOL_REQUIRES_SUBSCRIPTION";
@@ -58,7 +56,7 @@ const MODEL_OPTIONS = [
   {
     artwork: "sol",
     description: "Deep health intelligence",
-    model: HOSTED_ASSISTANT_GPT_61_SOL_MODEL,
+    model: HOSTED_ASSISTANT_SOL_MODEL,
     name: "Sol",
     usage: "Balanced usage",
   },
@@ -224,7 +222,7 @@ function HostedAssistantModelSettingsForm(
               const selected = draftModel === option.model;
               const unavailable = option.model === HOSTED_ASSISTANT_ASTRA_MODEL
                 ? !availableModels?.includes(HOSTED_ASSISTANT_ASTRA_MODEL)
-                : option.model === HOSTED_ASSISTANT_GPT_61_SOL_MODEL && !solAvailable;
+                : option.model === HOSTED_ASSISTANT_SOL_MODEL && !solAvailable;
               const current = option.model === currentModel;
               const badge = readModelOptionBadge({
                 current,
@@ -264,13 +262,15 @@ function HostedAssistantModelSettingsForm(
           && !availableModels?.includes(HOSTED_ASSISTANT_ASTRA_MODEL)
           && props.canUpgradeToEdge ? (
           <div className="flex w-full justify-end px-1">
-            <UpgradeToEdgeButton
+            <HostedPlanChangeButton
+              mode="upgrade"
+              targetPlanCode="launch_edge_monthly"
               expectedCurrentPlanCode={
                 props.expectedCurrentPlanCode ?? "launch_monthly"
               }
             >
               Upgrade to Edge
-            </UpgradeToEdgeButton>
+            </HostedPlanChangeButton>
           </div>
         ) : null}
 
@@ -344,8 +344,6 @@ function ModelOptionBadge({ children }: { children: React.ReactNode }) {
 function readProductModelName(model: HostedAssistantProductModel): string {
   if (model === HOSTED_ASSISTANT_ASTRA_MODEL) return "Astra";
   if (model === HOSTED_ASSISTANT_TERRA_MODEL) return "Terra";
-  if (model === HOSTED_ASSISTANT_LUNA_MODEL || model === HOSTED_ASSISTANT_GPT_6_LUNA_MODEL) {
-    return "Luna";
-  }
-  return model === HOSTED_ASSISTANT_GPT_6_SOL_MODEL || model === HOSTED_ASSISTANT_GPT_61_SOL_MODEL ? "Sol" : "Murph";
+  if (model === HOSTED_ASSISTANT_GPT_6_LUNA_MODEL) return "Luna";
+  return model === HOSTED_ASSISTANT_SOL_MODEL ? "Sol" : "Murph";
 }

@@ -1,8 +1,11 @@
+import { requireRunnerSlotUserId } from "../../runner-slot-binding.ts";
+import { parseJsonInput } from "../route-utils/json-body.ts";
+import { parseInput, RequestInputError } from "@murphai/hosted-execution/request-input";
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { buildRuntimeProcessingSummaryEntry, recordRuntimeProcessingSummary, type RuntimeProcessingDiagnostics } from "../../user-runner/diagnostics.ts";
-import { controlPostgresRuntimeVoice, readPostgresRunnerStatus, reconcilePostgresRuntimeConsent } from "../../runtime-user-control.ts";
+import { readPostgresRunnerStatus, reconcilePostgresRuntimeConsent } from "../../runtime-user-control.ts";
 import {
   emitHostedExecutionStructuredLog,
-  parseHostedVoiceControlRequest,
 } from "@murphai/hosted-execution";
 import type {
   HostedRuntimeEnsureProcessingRequest,
@@ -57,6 +60,7 @@ import {
   decodeRouteParam,
 } from "../route-utils/route-params.ts";
 import { ensurePostgresRuntimeProcessing } from "../../runtime-processing.ts";
+import { buildHostedRuntimeOrchestrationLatencyHeaders } from "../../orchestration-latency-diagnostics.ts";
 
 const runtimeEnsureProcessingRoute = {
   authorizeBeforeMethod: true,
@@ -73,25 +77,6 @@ const runtimeEnsureProcessingRoute = {
   methods: [CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS.runtimeEnsureProcessing.method],
   name: "runtime-ensure-processing",
   signatureBodyLimitBytes: INTERNAL_CONTROL_JSON_BODY_LIMIT_BYTES,
-  wrongMethodResponse: "method-not-allowed",
-} satisfies DeclarativeRoute<WorkerRouteContext>;
-
-const voiceControlRoute = {
-  authorizeBeforeMethod: true,
-  authorization: "vercel-oidc",
-  beforeMethod(context, params) {
-    return requireBoundInternalRouteUser(context, params, "voice-control");
-  },
-  async handle(context, params) {
-    const body = await readCachedRequestText(context, { limitBytes: 72 * 1024 });
-    let command;
-    try { command = parseHostedVoiceControlRequest(JSON.parse(body)); }
-    catch { return json({ error: "Invalid voice command." }, 400); }
-    return json(await controlPostgresRuntimeVoice(context.env, decodeRouteParam(params.userId), command));
-  },
-  match: (pathname) => matchCloudflareHostedControlUserRoutePath("voiceControl", pathname),
-  methods: [CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS.voiceControl.method],
-  name: "voice-control",
   wrongMethodResponse: "method-not-allowed",
 } satisfies DeclarativeRoute<WorkerRouteContext>;
 
@@ -137,7 +122,6 @@ const userStatusRoute = {
 } satisfies DeclarativeRoute<WorkerRouteContext>;
 
 export const runtimeProcessingRoutes = [
-  voiceControlRoute,
   runtimeEnsureProcessingRoute,
   runtimeHealthDataConsentRoute,
 ] as const;
@@ -190,16 +174,18 @@ export async function handleRuntimeEnsureProcessingRoute(
     cloudflareRouteReceivedAtEpochMs,
   };
   try {
+    parseInput(userId, requireRunnerSlotUserId);
     const payload = await readCachedRequestText(context, {
       limitBytes: INTERNAL_CONTROL_JSON_BODY_LIMIT_BYTES,
     });
-    ensureRequest = parseHostedRuntimeEnsureProcessingRequest(
-      requireJsonObject(payload.trim() ? JSON.parse(payload) : {}),
+    ensureRequest = parseInput(payload.trim() ? parseJsonInput(payload) : {}, value =>
+      parseHostedRuntimeEnsureProcessingRequest(requireJsonObject(value)),
     );
-    commandTimeoutMs = readRuntimeEnsureProcessingCommandTimeoutMs(context.request.headers);
+    commandTimeoutMs = parseInput(context.request.headers, () =>
+      readRuntimeEnsureProcessingCommandTimeoutMs(context.request.headers));
     const authorizationKind = readPresentedWorkerRouteAuthorization(context.request);
     if ((ensureRequest.admission || ensureRequest.voiceCallId) && authorizationKind !== "vercel-oidc") {
-      throw new TypeError("Runtime admission may only be supplied by authenticated Web requests.");
+      throw new RequestInputError("Runtime admission may only be supplied by authenticated Web requests.");
     }
     orchestration = readRuntimeEnsureProcessingOrchestrationDiagnostics(
       context.request.headers,
@@ -211,7 +197,7 @@ export async function handleRuntimeEnsureProcessingRoute(
     );
     if (authorizationKind === "vercel-oidc") {
       try {
-        const result = await runRuntimeEnsureProcessingForUser({
+        const { result, stepLatency } = await runRuntimeEnsureProcessingForUser({
           commandStartedAtEpochMs,
           commandTimeoutMs,
           context,
@@ -246,6 +232,10 @@ export async function handleRuntimeEnsureProcessingRoute(
           userId,
         });
         const response = json(result);
+        // Diagnostics only: Web records them with this direct ensure's timing.
+        for (const [name, value] of Object.entries(buildHostedRuntimeOrchestrationLatencyHeaders(stepLatency))) {
+          response.headers.set(name, value);
+        }
         const authTiming = context.runtimeControlAuthTiming;
         if (authTiming) {
           response.headers.set(
@@ -263,6 +253,7 @@ export async function handleRuntimeEnsureProcessingRoute(
         );
         return response;
       } catch (error) {
+        const classified = classifyPublicRouteError(error);
         emitHostedExecutionStructuredLog({
           component: "worker",
           details: {
@@ -273,12 +264,11 @@ export async function handleRuntimeEnsureProcessingRoute(
             orchestrationAttemptId: ensureRequest.orchestrationAttemptId,
           },
           error,
-          level: "error",
+          level: classified.status >= 500 ? "error" : "warn",
           message: "Hosted worker direct runtime ensure-processing failed.",
           phase: "failed",
           userId,
         });
-        const classified = classifyPublicRouteError(error);
         return json({
           code: "runtime_ensure_processing_failed",
           error: classified.error,
@@ -286,6 +276,7 @@ export async function handleRuntimeEnsureProcessingRoute(
       }
     }
   } catch (error) {
+    const classified = classifyPublicRouteError(error);
     emitHostedExecutionStructuredLog({
       component: "worker",
       details: buildWorkerRouteLogDetails({
@@ -293,26 +284,25 @@ export async function handleRuntimeEnsureProcessingRoute(
         routeName: "runtime-ensure-processing",
       }, context.request, userId),
       error,
-      level: "warn",
+      level: classified.status >= 500 ? "error" : "warn",
       message: "Hosted worker runtime ensure-processing route rejected an invalid request.",
       phase: "failed",
       userId,
     });
-    const classified = classifyPublicRouteError(error);
     return json({
       code: "invalid_request",
       error: classified.error,
     }, classified.status);
   }
 
-  return json(await runRuntimeEnsureProcessingForUser({
+  return json((await runRuntimeEnsureProcessingForUser({
     commandStartedAtEpochMs,
     commandTimeoutMs,
     context,
     ensureRequest,
     orchestration,
     userId,
-  }));
+  })).result);
 }
 
 export async function handleRuntimeHealthDataConsentRoute(
@@ -323,9 +313,9 @@ export async function handleRuntimeHealthDataConsentRoute(
   const payload = await readCachedRequestText(context, {
     limitBytes: INTERNAL_CONTROL_JSON_BODY_LIMIT_BYTES,
   });
-  const body = requireJsonObject(payload.trim() ? JSON.parse(payload) : {});
+  const body = parseInput(payload.trim() ? parseJsonInput(payload) : {}, requireJsonObject);
   if (Object.keys(body).length > 0) {
-    throw new TypeError(
+    throw new RequestInputError(
       "Hosted runtime health-data consent request must be empty.",
     );
   }
@@ -339,7 +329,10 @@ async function runRuntimeEnsureProcessingForUser(input: {
   ensureRequest: HostedRuntimeEnsureProcessingRequest;
   orchestration: NonNullable<HostedRuntimeLatencyPhaseBreakdown["orchestration"]>;
   userId: string;
-}): Promise<HostedRuntimeEnsureProcessingResponse> {
+}): Promise<{
+  result: HostedRuntimeEnsureProcessingResponse;
+  stepLatency: RuntimeProcessingDiagnostics["orchestration"];
+}> {
   const command = {
     ...input.ensureRequest,
     commandStartedAtEpochMs: input.commandStartedAtEpochMs,
@@ -372,7 +365,7 @@ async function runRuntimeEnsureProcessingForUser(input: {
       try { input.context.executionCtx?.waitUntil(telemetry); } catch { /* Rejection is already owned. */ }
     }
   }
-  return postgres;
+  return { result: postgres, stepLatency: diagnostics.orchestration };
 }
 
 export function readRuntimeEnsureProcessingCommandTimeoutMs(headers: Headers): number | null {
@@ -383,12 +376,12 @@ export function readRuntimeEnsureProcessingCommandTimeoutMs(headers: Headers): n
 
   const normalized = value.trim();
   if (!/^[0-9]+$/u.test(normalized)) {
-    throw new TypeError("Hosted runtime ensure-processing command timeout header must be a positive integer.");
+    throw new ContractValidationError("Hosted runtime ensure-processing command timeout header must be a positive integer.");
   }
 
   const parsed = Number(normalized);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new TypeError("Hosted runtime ensure-processing command timeout header must be a positive integer.");
+    throw new ContractValidationError("Hosted runtime ensure-processing command timeout header must be a positive integer.");
   }
   assertHostedRuntimeProcessingTimeoutMs(
     parsed,

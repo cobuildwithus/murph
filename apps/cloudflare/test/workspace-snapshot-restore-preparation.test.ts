@@ -1,3 +1,6 @@
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type {
   HostedWorkspaceState,
@@ -38,6 +41,10 @@ import {
   prepareHostedWorkspaceSnapshotRestore,
   type HostedWorkspaceSnapshotPreparedRestore,
 } from "../src/workspace-snapshot-restore-preparation.ts";
+import {
+  createEncryptedWorkspaceSnapshotFile,
+  type EncryptedWorkspaceSnapshotFile,
+} from "../src/workspace-snapshot-local.ts";
 
 const TEST_USER_ID = "member_snapshot_restore_prepare";
 const TEST_ROOT_KEY_ID = "root_key_snapshot_restore_prepare";
@@ -370,6 +377,231 @@ describe("workspace snapshot restore preparation", () => {
   });
 });
 
+describe("committed checkpoint archive reuse", () => {
+  it("restores the retained archive for the exact ref without unwrap, presign, or R2 reads", async () => {
+    const fixture = await createSnapshotFixture();
+    const root = await mkdtemp(path.join(tmpdir(), "snapshot-committed-archive-"));
+    const fetchMock = vi.fn(async () => new Response("unavailable", { status: 500 }));
+    try {
+      const { encrypted, ref } = await createCommittedArchive(fixture, root);
+      const port = createLocalArchivePort(fetchMock);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: encrypted.encryptedFilePath,
+        ref,
+        temporaryDirectoryPath: encrypted.temporaryDirectoryPath,
+      });
+      const vaultOnlyRoot = path.join(root, "vault-only", "durable");
+
+      const timing = await port.restoreWorkspaceSnapshot({
+        durableRoot: vaultOnlyRoot,
+        extractPaths: ["./vault"],
+        ref,
+        usePreparedRestore: false,
+      });
+
+      expect(timing?.localCheckpointArchive).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+      await expect(readdir(vaultOnlyRoot)).resolves.toEqual(["vault"]);
+      await expect(readFile(path.join(vaultOnlyRoot, "vault", "note.md"), "utf8"))
+        .resolves.toBe("committed vault note\n");
+      // The retained bytes stay valid for the next exact-ref reader.
+      await expect(access(encrypted.encryptedFilePath)).resolves.toBeUndefined();
+
+      // Startup restores keep the prepared/R2 path even for the same ref.
+      await expect(port.restoreWorkspaceSnapshot({
+        durableRoot: path.join(root, "startup", "durable"),
+        ref,
+      })).rejects.toThrow();
+      expect(fetchMock).toHaveBeenCalled();
+
+      await port.releaseCommittedSnapshotArchive?.();
+      await expect(access(encrypted.temporaryDirectoryPath)).rejects.toThrow();
+      fetchMock.mockClear();
+      await expect(port.restoreWorkspaceSnapshot({
+        durableRoot: path.join(root, "released", "durable"),
+        ref,
+        usePreparedRestore: false,
+      })).rejects.toThrow();
+      expect(fetchMock).toHaveBeenCalled();
+    } finally {
+      fixture.dataKey.fill(0);
+      fixture.rootKey.fill(0);
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("reads R2 for another ref and keeps the retained archive", async () => {
+    const fixture = await createSnapshotFixture();
+    const root = await mkdtemp(path.join(tmpdir(), "snapshot-committed-other-ref-"));
+    const fetchMock = vi.fn(async () => new Response("unavailable", { status: 500 }));
+    try {
+      const { encrypted, ref } = await createCommittedArchive(fixture, root);
+      const port = createLocalArchivePort(fetchMock);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: encrypted.encryptedFilePath,
+        ref,
+        temporaryDirectoryPath: encrypted.temporaryDirectoryPath,
+      });
+
+      await expect(port.restoreWorkspaceSnapshot({
+        durableRoot: path.join(root, "other", "durable"),
+        ref: { ...ref, createdAt: "2026-06-24T00:00:00.000Z" },
+        usePreparedRestore: false,
+      })).rejects.toThrow(/Hosted workspace snapshot/u);
+
+      expect(fetchMock).toHaveBeenCalled();
+      await expect(access(encrypted.encryptedFilePath)).resolves.toBeUndefined();
+    } finally {
+      fixture.dataKey.fill(0);
+      fixture.rootKey.fill(0);
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("falls back to R2 and drops a retained archive that fails verification", async () => {
+    const fixture = await createSnapshotFixture();
+    const root = await mkdtemp(path.join(tmpdir(), "snapshot-committed-tampered-"));
+    const fetchMock = vi.fn(async () => new Response("unavailable", { status: 500 }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { encrypted, ref } = await createCommittedArchive(fixture, root);
+      const bytes = await readFile(encrypted.encryptedFilePath);
+      bytes[bytes.length - 1] = (bytes[bytes.length - 1] ?? 0) ^ 0xff;
+      await writeFile(encrypted.encryptedFilePath, bytes);
+      const port = createLocalArchivePort(fetchMock);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: encrypted.encryptedFilePath,
+        ref,
+        temporaryDirectoryPath: encrypted.temporaryDirectoryPath,
+      });
+      const durableRoot = path.join(root, "tampered", "durable");
+      await mkdir(durableRoot, { recursive: true });
+      await writeFile(path.join(durableRoot, "existing.md"), "keep\n");
+
+      await expect(port.restoreWorkspaceSnapshot({
+        durableRoot,
+        extractPaths: ["./vault"],
+        ref,
+        usePreparedRestore: false,
+      })).rejects.toThrow(/Hosted workspace snapshot/u);
+
+      expect(fetchMock).toHaveBeenCalled();
+      await expect(access(encrypted.temporaryDirectoryPath)).rejects.toThrow();
+      await expect(readdir(durableRoot)).resolves.toEqual(["existing.md"]);
+    } finally {
+      warn.mockRestore();
+      fixture.dataKey.fill(0);
+      fixture.rootKey.fill(0);
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("deletes the replaced archive when a newer checkpoint is retained", async () => {
+    const fixture = await createSnapshotFixture();
+    const root = await mkdtemp(path.join(tmpdir(), "snapshot-committed-replaced-"));
+    const fetchMock = vi.fn(async () => new Response("unavailable", { status: 500 }));
+    try {
+      const first = await createCommittedArchive(fixture, root);
+      const second = await createCommittedArchive(fixture, root);
+      const port = createLocalArchivePort(fetchMock);
+      for (const { encrypted, ref } of [first, second]) {
+        await port.retainCommittedSnapshotArchive?.({
+          dataKey: fixture.dataKeyBase64,
+          encryptedFilePath: encrypted.encryptedFilePath,
+          ref,
+          temporaryDirectoryPath: encrypted.temporaryDirectoryPath,
+        });
+      }
+
+      await expect(access(first.encrypted.temporaryDirectoryPath)).rejects.toThrow();
+      await expect(access(second.encrypted.encryptedFilePath)).resolves.toBeUndefined();
+      await port.releaseCommittedSnapshotArchive?.();
+      await expect(access(second.encrypted.temporaryDirectoryPath)).rejects.toThrow();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      fixture.dataKey.fill(0);
+      fixture.rootKey.fill(0);
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("falls back cleanly to R2 without an uncaught stream error when a newer checkpoint replaces the retained archive mid-restore", async () => {
+    const fixture = await createSnapshotFixture();
+    const root = await mkdtemp(path.join(tmpdir(), "snapshot-committed-race-"));
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => {
+      uncaught.push(error);
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const first = await createCommittedArchive(fixture, root);
+      const second = await createCommittedArchive(fixture, root);
+      const firstEncryptedBytes = await readFile(first.encrypted.encryptedFilePath);
+      const fetchMock = vi.fn(async (...args: unknown[]) => {
+        const url = readRequestUrl(args);
+        if (url.endsWith(`/workspace-snapshots/${first.ref.snapshotId}/data-key/unwrap`)) {
+          return jsonResponse({ dataKey: fixture.dataKeyBase64 });
+        }
+        if (url.endsWith(`/workspace-snapshots/${first.ref.snapshotId}/presign-get`)) {
+          return jsonResponse({
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            getUrl: createPreparedGetUrl("first.snapshot.enc"),
+          });
+        }
+        if (url.startsWith("https://r2.example.test/first.snapshot.enc")) {
+          return new Response(new Uint8Array(firstEncryptedBytes), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      const port = createLocalArchivePort(fetchMock);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: first.encrypted.encryptedFilePath,
+        ref: first.ref,
+        temporaryDirectoryPath: first.encrypted.temporaryDirectoryPath,
+      });
+
+      const durableRoot = path.join(root, "raced", "durable");
+      const restorePromise = port.restoreWorkspaceSnapshot({
+        durableRoot,
+        extractPaths: ["./vault"],
+        ref: first.ref,
+        usePreparedRestore: false,
+      });
+      // Replace the retained archive immediately after restore starts so an
+      // intervening unlink races stat/mkdir before stream consumption.
+      await stat(first.encrypted.encryptedFilePath).catch(() => undefined);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: second.encrypted.encryptedFilePath,
+        ref: second.ref,
+        temporaryDirectoryPath: second.encrypted.temporaryDirectoryPath,
+      });
+
+      const timing = await restorePromise;
+      expect(uncaught).toEqual([]);
+      expect(await readFile(path.join(durableRoot, "vault", "note.md"), "utf8")).toBe(
+        "committed vault note\n",
+      );
+      await expect(access(second.encrypted.encryptedFilePath)).resolves.toBeUndefined();
+      // Either the local read won before replacement or it fell back cleanly to R2.
+      if (!timing || timing.localCheckpointArchive !== true) {
+        expect(fetchMock).toHaveBeenCalled();
+      }
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      warn.mockRestore();
+      fixture.dataKey.fill(0);
+      fixture.rootKey.fill(0);
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+});
+
 describe("runHostedWorkspaceSnapshotRestorePreparationWithinBudget", () => {
   it("runs the operation directly when no budget is configured", async () => {
     const onBudgetTimeout = vi.fn();
@@ -514,6 +746,59 @@ async function createSnapshotFixture(): Promise<SnapshotFixture> {
     rootKey,
     workspace,
   };
+}
+
+// Builds a real encrypted archive bound to the fixture's AAD and data key, as
+// an idle checkpoint would before Web commits it.
+async function createCommittedArchive(
+  fixture: SnapshotFixture,
+  root: string,
+): Promise<{ encrypted: EncryptedWorkspaceSnapshotFile; ref: HostedWorkspaceSnapshotV2Ref }> {
+  const source = path.join(root, "source", "durable");
+  const files = [
+    { archivePath: "vault/note.md", content: "committed vault note\n" },
+    { archivePath: "home/settings.toml", content: "synthetic = true\n" },
+  ];
+  const archiveEntries = [];
+  for (const file of files) {
+    const absolutePath = path.join(source, file.archivePath);
+    await mkdir(path.dirname(absolutePath), { recursive: true });
+    await writeFile(absolutePath, file.content);
+    const { mtimeMs, size } = await stat(absolutePath);
+    archiveEntries.push({ absolutePath, archivePath: file.archivePath, kind: "file" as const, mtimeMs, size });
+  }
+  const encrypted = await createEncryptedWorkspaceSnapshotFile({
+    aad: fixture.ref.encryption.aad,
+    archiveEntries,
+    dataKey: fixture.dataKeyBase64,
+    durableRoot: source,
+    ivBase64: fixture.ref.encryption.ivBase64,
+    maxEncryptedBytes: 1024 * 1024,
+    outputDir: path.join(root, "archives"),
+  });
+  return {
+    encrypted,
+    ref: {
+      ...fixture.ref,
+      archive: {
+        ...fixture.ref.archive,
+        encryptedByteSize: encrypted.encryptedByteSize,
+        encryptedObjectSha256: encrypted.encryptedObjectSha256,
+        fileCount: encrypted.fileCount,
+        plaintextArchiveSha256: encrypted.plaintextArchiveSha256,
+        totalPlainBytes: encrypted.totalPlainBytes,
+      },
+    },
+  };
+}
+
+function createLocalArchivePort(fetchMock: ReturnType<typeof vi.fn>) {
+  return createCloudflareWorkspaceSnapshotPort({
+    boundUserId: TEST_USER_ID,
+    fetchImpl: fetchMock as typeof fetch,
+    timeoutMs: 5_000,
+    workspaceCheckpointBridge: createWorkspaceCheckpointBridge(),
+  });
 }
 
 function createPresignConfig(): Record<string, string> {

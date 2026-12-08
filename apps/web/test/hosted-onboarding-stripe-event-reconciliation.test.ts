@@ -7,9 +7,6 @@ import type {
   HostedMemberBillingSnapshot,
 } from "@/src/lib/hosted-onboarding/hosted-member-store";
 import {
-  getHostedDomainRootUnwrapCache,
-} from "@/src/lib/hosted-crypto/domain-root-unwrap-cache";
-import {
   HostedStripeCheckoutLoserCleanupPendingError,
 } from "@/src/lib/hosted-onboarding/stripe-checkout-loser-cleanup";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
@@ -51,16 +48,16 @@ const mocks = vi.hoisted(() => ({
   readHostedMemberBillingSnapshot: vi.fn(),
   readHostedMemberPulseTrialBillingDecisionSnapshot: vi.fn(),
   reconcileHostedUsageCreditStripeEvent: vi.fn(),
-  readHostedMemberStripeBillingLookupState: vi.fn(),
   reconcileHostedAiUsageGateForBillingModeChangeTx: vi.fn(),
   refreshHostedBillingPlanSwitchToPulsePendingFieldsFromScheduleTx: vi.fn(),
   resolveStripeCustomerContext: vi.fn(),
   scheduleHostedSignupNotificationEmails: vi.fn(),
-  sendHostedSignupWelcomeEmailForMember: vi.fn(),
+  sendHostedSignupWelcomeEmailForMemberBestEffort: vi.fn(),
   sendHostedStripePaymentNotificationEmail: vi.fn(),
   sendHostedSubscriptionCancellationEmailForMember: vi.fn(),
   signalHostedMemberActivationRuntimeWakeBestEffortResult: vi.fn(),
-  signalHostedRuntimeRecheckRuntime: vi.fn(),
+  signalHostedAllowanceRuntimeRecheck: vi.fn(),
+  startStripeWorkflow: vi.fn(),
   stripe: {
     events: {
       retrieve: vi.fn(),
@@ -137,8 +134,6 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-billing-store", async () => {
     ...actual,
     clearHostedMemberStripeCheckoutAttemptForSessionTx:
       mocks.clearHostedMemberStripeCheckoutAttemptForSessionTx,
-    readHostedMemberStripeBillingLookupState:
-      mocks.readHostedMemberStripeBillingLookupState,
   };
 });
 
@@ -262,9 +257,8 @@ vi.mock("@/src/lib/hosted-onboarding/signup-welcome-email", async () => {
 
   return {
     ...actual,
-    sendHostedSignupWelcomeEmailForMember: mocks.sendHostedSignupWelcomeEmailForMember,
     sendHostedSignupWelcomeEmailForMemberBestEffort:
-      mocks.sendHostedSignupWelcomeEmailForMember,
+      mocks.sendHostedSignupWelcomeEmailForMemberBestEffort,
   };
 });
 
@@ -321,10 +315,15 @@ vi.mock(
 );
 
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({
-  signalHostedRuntimeRecheckRuntime: mocks.signalHostedRuntimeRecheckRuntime,
+  signalHostedAllowanceRuntimeRecheck: mocks.signalHostedAllowanceRuntimeRecheck,
+}));
+
+vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-workflow-start", () => ({
+  startHostedStripeWebhookReconciliationWorkflow: mocks.startStripeWorkflow,
 }));
 
 import {
+  dispatchDueHostedStripeEvents,
   HOSTED_STRIPE_EVENT_LEASE_BUDGET,
   HOSTED_USAGE_CREDIT_RUNTIME_RECHECK_TIMEOUT_MS,
   reconcileHostedStripeEventById as reconcileHostedStripeEventByIdImpl,
@@ -419,7 +418,7 @@ async function expectActivationTargetRetainedAcrossPaymentStageFailure(input: {
       newlyActivatedMemberIds: ["member_123"],
       welcomeEmailMemberId: "member_123",
     })
-    .mockResolvedValueOnce({
+    .mockResolvedValue({
       activatedMemberId: null,
       hostedExecutionEventId: null,
       newlyActivatedMemberIds: [],
@@ -480,22 +479,24 @@ async function expectActivationTargetRetainedAcrossPaymentStageFailure(input: {
     expect(prisma.rows[0]!.paymentNotificationEmailSentAt).toBeNull();
   }
 
+  if (input.failureStage === "completion") {
+    prisma.rows[0]!.nextAttemptAt = new Date(0);
+    await expect(reconcileHostedStripeEventById({ eventId: event.id, prisma: prisma.client }))
+      .resolves.toMatchObject({ status: "failed" });
+  }
   prisma.rows[0]!.nextAttemptAt = new Date(0);
   await expect(reconcileHostedStripeEventById({
     eventId: event.id,
     prisma: prisma.client,
   })).resolves.toMatchObject({
-    activatedMemberId: "member_123",
-    hostedExecutionEventId: "dispatch_123",
-    hostedExecutionMailboxItemId: "mailbox_dispatch_123",
     status: "completed",
   });
 
-  expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledTimes(2);
+  expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledTimes(input.failureStage === "completion" ? 3 : 2);
   expect(mocks.scheduleHostedSignupNotificationEmails).toHaveBeenCalledOnce();
   expect(
     mocks.signalHostedMemberActivationRuntimeWakeBestEffortResult,
-  ).toHaveBeenCalledTimes(2);
+  ).toHaveBeenCalledTimes(input.failureStage === "completion" ? 3 : 2);
   const activationTarget = {
     hostedExecutionEventId: "dispatch_123",
     mailboxItemId: "mailbox_dispatch_123",
@@ -562,6 +563,44 @@ function mockPartialLegacyFamilyRefundSupportCase(): void {
 }
 
 describe("hosted Stripe event reconciliation", () => {
+  it("keeps lost dispatch claimable and fences duplicate execution starts at the receipt", async () => {
+    const prisma = createStripeEventPrismaHarness();
+    const event = makeInvoicePaidEvent();
+    mocks.stripe.events.retrieve.mockResolvedValue(event);
+    await recordHostedStripeEvent({ event, prisma: prisma.client });
+    mocks.startStripeWorkflow.mockRejectedValueOnce(new Error("enqueue unavailable"));
+    await expect(dispatchDueHostedStripeEvents({ prisma: prisma.client })).rejects.toThrow("enqueue unavailable");
+    expect(prisma.rows[0]).toMatchObject({ status: "pending", attemptCount: 0 });
+    mocks.startStripeWorkflow.mockResolvedValue({ runId: "run_fixture" });
+    await expect(dispatchDueHostedStripeEvents({ prisma: prisma.client })).resolves.toEqual([event.id]);
+    await expect(dispatchDueHostedStripeEvents({ prisma: prisma.client })).resolves.toEqual([event.id]);
+    const attempts = await Promise.all([
+      reconcileHostedStripeEventById({ eventId: event.id, prisma: prisma.client }),
+      reconcileHostedStripeEventById({ eventId: event.id, prisma: prisma.client }),
+    ]);
+    expect(attempts).toEqual(expect.arrayContaining([null, { eventId: event.id, status: "completed" }]));
+    expect(prisma.rows[0]).toMatchObject({ status: "completed", attemptCount: 1 });
+    expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledOnce();
+  });
+
+  it("stops dispatching due receipts before the cron request budget expires", async () => {
+    const prisma = createStripeEventPrismaHarness();
+    for (let index = 0; index < 26; index += 1) {
+      await recordHostedStripeEvent({ event: { ...makeInvoicePaidEvent(), id: `evt_due_${index}` }, prisma: prisma.client });
+    }
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    mocks.startStripeWorkflow.mockImplementation(async () => {
+      now += 5_000;
+      return { runId: "run_fixture" };
+    });
+    const dispatched = await dispatchDueHostedStripeEvents({ prisma: prisma.client });
+    expect(dispatched).toHaveLength(24);
+    expect(prisma.client.hostedStripeEvent.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 25, select: { eventId: true } }));
+    expect(prisma.rows.every((row) => row.attemptCount === 0 && row.status === "pending")).toBe(true);
+    mocks.startStripeWorkflow.mockReset();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(console, "info").mockImplementation(() => {});
@@ -629,17 +668,14 @@ describe("hosted Stripe event reconciliation", () => {
     mocks.readHostedMemberPulseTrialBillingDecisionSnapshot.mockResolvedValue(
       null,
     );
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValue(null);
+
     mocks.reconcileHostedUsageCreditStripeEvent.mockResolvedValue({ handled: false });
     mocks.reconcileHostedAiUsageGateForBillingModeChangeTx.mockResolvedValue(undefined);
     mocks.refreshHostedBillingPlanSwitchToPulsePendingFieldsFromScheduleTx.mockResolvedValue(undefined);
     mocks.resolveStripeCustomerContext.mockResolvedValue({
       customerId: null,
     });
-    mocks.sendHostedSignupWelcomeEmailForMember.mockResolvedValue({
-      providerMessageId: "resend_email_123",
-      status: "sent",
-    });
+    mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mockResolvedValue(undefined);
     mocks.scheduleHostedSignupNotificationEmails.mockReturnValue(undefined);
     mocks.sendHostedStripePaymentNotificationEmail.mockResolvedValue(
       "sent",
@@ -655,7 +691,7 @@ describe("hosted Stripe event reconciliation", () => {
       signalAccepted: true,
       workflowIdPresent: true,
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockResolvedValue({
+    mocks.signalHostedAllowanceRuntimeRecheck.mockResolvedValue({
       signalAccepted: true,
       workflowId: "hosted-user-runtime:member_123",
     });
@@ -701,13 +737,14 @@ describe("hosted Stripe event reconciliation", () => {
 
   it("derives the receipt lease from every bounded top-up processing phase", () => {
     expect(HOSTED_STRIPE_EVENT_LEASE_BUDGET.totalMs).toBe(
-      HOSTED_STRIPE_EVENT_LEASE_BUDGET.eventRetrieveMs +
+      HOSTED_STRIPE_EVENT_LEASE_BUDGET.activationReplayMs +
+        HOSTED_STRIPE_EVENT_LEASE_BUDGET.eventRetrieveMs +
         HOSTED_STRIPE_EVENT_LEASE_BUDGET.usageCreditPreparationMs +
         HOSTED_STRIPE_EVENT_LEASE_BUDGET.memberMutationMs +
         HOSTED_STRIPE_EVENT_LEASE_BUDGET.postCommitMs +
         HOSTED_STRIPE_EVENT_LEASE_BUDGET.marginMs,
     );
-    expect(HOSTED_STRIPE_EVENT_LEASE_BUDGET.totalMs).toBe(27 * 60_000);
+    expect(HOSTED_STRIPE_EVENT_LEASE_BUDGET.activationReplayMs).toBe(30_000);
     expect(HOSTED_USAGE_CREDIT_RUNTIME_RECHECK_TIMEOUT_MS).toBeLessThan(
       HOSTED_STRIPE_EVENT_LEASE_BUDGET.postCommitMs,
     );
@@ -736,10 +773,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: "member_123",
       eventId: "evt_invoice_paid_123",
-      hostedExecutionEventId: "dispatch_123",
-      hostedExecutionMailboxItemId: "mailbox_dispatch_123",
       status: "completed",
     });
 
@@ -785,7 +819,7 @@ describe("hosted Stripe event reconciliation", () => {
       processedAt: expect.any(Date),
       status: HostedStripeEventStatus.completed,
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).toHaveBeenCalledWith({
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
       prisma: prisma.client,
     });
@@ -796,7 +830,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(
       mocks.scheduleHostedSignupNotificationEmails.mock.invocationCallOrder[0],
     ).toBeLessThan(
-      mocks.sendHostedSignupWelcomeEmailForMember.mock.invocationCallOrder[0],
+      mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mock.invocationCallOrder[0],
     );
     expect(
       mocks.scheduleHostedSignupNotificationEmails.mock.invocationCallOrder[0],
@@ -924,9 +958,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
     });
 
@@ -939,7 +971,7 @@ describe("hosted Stripe event reconciliation", () => {
       }),
       undefined,
     );
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
     expect(mocks.sendHostedSubscriptionCancellationEmailForMember).not.toHaveBeenCalled();
   });
@@ -1075,6 +1107,8 @@ describe("hosted Stripe event reconciliation", () => {
         stripeType: "StripeInvalidRequestError",
       }),
     );
+    // Poisoning ends retries, so it schedules its own final operator alert.
+    expect(nextServerMocks.after).toHaveBeenCalledOnce();
     errorSpy.mockRestore();
   });
 
@@ -1096,11 +1130,8 @@ describe("hosted Stripe event reconciliation", () => {
       eventId: event.id,
       prisma: prisma.client,
     })).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
-      usageCreditGrantedMemberId: "member_123",
     });
 
     expect(mocks.reconcileHostedUsageCreditStripeEvent).toHaveBeenCalledWith({
@@ -1110,7 +1141,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(mocks.findMemberForStripeCheckoutSession).not.toHaveBeenCalled();
     expect(mocks.prepareHostedLegacySyntheticFamilyCleanupTx).not.toHaveBeenCalled();
     expect(mocks.applyStripeCheckoutCompleted).not.toHaveBeenCalled();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
       abortSignal: expect.any(AbortSignal),
       prisma: prisma.client,
       userId: "member_123",
@@ -1231,7 +1262,7 @@ describe("hosted Stripe event reconciliation", () => {
       ).toHaveBeenCalledOnce();
     });
     try {
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     } finally {
       paymentNotification.resolve("sent");
       await expect(reconciliation).resolves.toMatchObject({
@@ -1255,7 +1286,7 @@ describe("hosted Stripe event reconciliation", () => {
       purchaseId: "hucp_purchase_123",
       wakeRequired: true,
     });
-    mocks.signalHostedRuntimeRecheckRuntime.mockReturnValueOnce(
+    mocks.signalHostedAllowanceRuntimeRecheck.mockReturnValueOnce(
       runtimeRecheck.promise,
     );
 
@@ -1266,7 +1297,7 @@ describe("hosted Stripe event reconciliation", () => {
     });
 
     await vi.waitFor(() => {
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     });
     try {
       expect(
@@ -1359,16 +1390,13 @@ describe("hosted Stripe event reconciliation", () => {
       eventId: event.id,
       prisma: prisma.client,
     })).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
-      usageCreditGrantedMemberId: "member_123",
     });
 
     expect(grantCount).toBe(1);
     expect(mocks.reconcileHostedUsageCreditStripeEvent).toHaveBeenCalledTimes(2);
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       attemptCount: 7,
       processedAt: expect.any(Date),
@@ -1604,12 +1632,8 @@ describe("hosted Stripe event reconciliation", () => {
         runtimeRecheckMemberIds: [],
         welcomeEmailMemberId: null,
       });
-    mocks.signalHostedRuntimeRecheckRuntime
-      .mockRejectedValueOnce(new Error("runtime unavailable"))
-      .mockResolvedValueOnce({
-        signalAccepted: true,
-        workflowId: "hosted-user-runtime:member_123",
-      });
+    mocks.signalHostedMemberActivationRuntimeWakeBestEffortResult
+      .mockResolvedValueOnce({ accepted: false, errorCode: "TEMPORAL_UNAVAILABLE" });
 
     await recordHostedStripeEvent({ event, prisma: prisma.client });
     prisma.rows[0]!.attemptCount = 5;
@@ -1637,12 +1661,9 @@ describe("hosted Stripe event reconciliation", () => {
       memberIds: ["member_123"],
       prisma: prisma.client,
     });
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
-    expect(
-      mocks.scheduleHostedSignupNotificationEmails.mock.invocationCallOrder[0],
-    ).toBeLessThan(
-      mocks.signalHostedRuntimeRecheckRuntime.mock.invocationCallOrder[0],
-    );
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
+    expect(mocks.signalHostedMemberActivationRuntimeWakeBestEffortResult)
+      .toHaveBeenCalledTimes(2);
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       activationResultJson: {
         activationMailboxItemIds: ["mailbox_dispatch_retry"],
@@ -1687,14 +1708,11 @@ describe("hosted Stripe event reconciliation", () => {
       eventId: event.id,
       prisma: prisma.client,
     })).resolves.toMatchObject({
-      activatedMemberId: "member_123",
-      hostedExecutionEventId: "runtime-control:access-restored:dispute",
-      hostedExecutionMailboxItemId: "mailbox_access_restored_dispute",
       status: "completed",
     });
 
     expect(mocks.applyStripeDisputeUpdated).toHaveBeenCalledTimes(1);
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       activationResultJson: {
         activationMailboxItemIds: ["mailbox_access_restored_dispute"],
@@ -1706,7 +1724,7 @@ describe("hosted Stripe event reconciliation", () => {
     }));
   });
 
-  it("reissues a paid direct-billing wake after an expired processing lease", async () => {
+  it.each([null, new Date(0)])("recovers a paid direct-billing wake from an inactive processing lease %s", async (claimExpiresAt) => {
     const prisma = createStripeEventPrismaHarness({
       currentBillingPhase: "paid",
     });
@@ -1723,7 +1741,7 @@ describe("hosted Stripe event reconciliation", () => {
     await recordHostedStripeEvent({ event, prisma: prisma.client });
     Object.assign(prisma.rows[0]!, {
       attemptCount: 1,
-      claimExpiresAt: new Date(0),
+      claimExpiresAt,
       status: HostedStripeEventStatus.processing,
     });
 
@@ -1733,8 +1751,8 @@ describe("hosted Stripe event reconciliation", () => {
     })).resolves.toMatchObject({ status: "completed" });
 
     expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledOnce();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
       abortSignal: expect.any(AbortSignal),
       prisma: prisma.client,
       userId: "member_123",
@@ -1814,7 +1832,7 @@ describe("hosted Stripe event reconciliation", () => {
           .mockRejectedValueOnce(new Error("payment notification unavailable"))
           .mockResolvedValueOnce("sent");
       }
-      mocks.signalHostedRuntimeRecheckRuntime
+      mocks.signalHostedAllowanceRuntimeRecheck
         .mockRejectedValueOnce(new Error("runtime unavailable"))
         .mockResolvedValueOnce({
           signalAccepted: true,
@@ -1842,7 +1860,7 @@ describe("hosted Stripe event reconciliation", () => {
 
       expect(mocks.reconcileHostedAiUsageGateForBillingModeChangeTx)
         .toHaveBeenCalledOnce();
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(2);
       expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
       expect(mocks.sendHostedStripePaymentNotificationEmail).toHaveBeenCalledTimes(
         eventKind === "invoice" ? 2 : 0,
@@ -1964,17 +1982,14 @@ describe("hosted Stripe event reconciliation", () => {
       eventId: event.id,
       prisma: prisma.client,
     })).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
-      usageCreditGrantedMemberId: "member_123",
     });
 
     expect(grantCount).toBe(1);
     expect(mocks.stripe.events.retrieve).toHaveBeenCalledTimes(2);
     expect(mocks.reconcileHostedUsageCreditStripeEvent).toHaveBeenCalledOnce();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledOnce();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledOnce();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       attemptCount: 7,
       processedAt: expect.any(Date),
@@ -2185,7 +2200,7 @@ describe("hosted Stripe event reconciliation", () => {
         purchaseId: "hucp_purchase_123",
         wakeRequired: true,
       });
-    mocks.signalHostedRuntimeRecheckRuntime
+    mocks.signalHostedAllowanceRuntimeRecheck
       .mockRejectedValueOnce(new Error("Temporal unavailable"))
       .mockResolvedValueOnce({
         signalAccepted: true,
@@ -2208,13 +2223,11 @@ describe("hosted Stripe event reconciliation", () => {
       eventId: event.id,
       prisma: prisma.client,
     })).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
     });
 
-    expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledTimes(2);
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledTimes(2);
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       processedAt: expect.any(Date),
       status: HostedStripeEventStatus.completed,
@@ -2236,7 +2249,7 @@ describe("hosted Stripe event reconciliation", () => {
         purchaseId: "hucp_purchase_123",
         wakeRequired: true,
       });
-      mocks.signalHostedRuntimeRecheckRuntime.mockImplementation(
+      mocks.signalHostedAllowanceRuntimeRecheck.mockImplementation(
         async () => await new Promise<never>(() => {}),
       );
 
@@ -2254,7 +2267,7 @@ describe("hosted Stripe event reconciliation", () => {
       );
       await result;
 
-      expect(mocks.signalHostedRuntimeRecheckRuntime).toHaveBeenCalledWith({
+      expect(mocks.signalHostedAllowanceRuntimeRecheck).toHaveBeenCalledWith({
         abortSignal: expect.objectContaining({ aborted: true }),
         prisma: prisma.client,
         userId: "member_123",
@@ -2687,14 +2700,12 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
     });
 
     expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledOnce();
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
     expect(mocks.sendHostedStripePaymentNotificationEmail).not.toHaveBeenCalled();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
@@ -2725,13 +2736,11 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
     });
 
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).toHaveBeenCalledWith({
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
       prisma: prisma.client,
     });
@@ -2932,7 +2941,7 @@ describe("hosted Stripe event reconciliation", () => {
     const prisma = createStripeEventPrismaHarness();
     const event = makeInvoicePaidEvent();
     mocks.stripe.events.retrieve.mockResolvedValue(event);
-    mocks.sendHostedSignupWelcomeEmailForMember.mockResolvedValueOnce(undefined);
+    mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mockResolvedValueOnce(undefined);
 
     await recordHostedStripeEvent({
       event,
@@ -2945,17 +2954,14 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: "member_123",
       eventId: "evt_invoice_paid_123",
-      hostedExecutionEventId: "dispatch_123",
-      hostedExecutionMailboxItemId: "mailbox_dispatch_123",
       status: "completed",
     });
 
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       status: HostedStripeEventStatus.completed,
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).toHaveBeenCalledWith({
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
       prisma: prisma.client,
     });
@@ -3021,22 +3027,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: "member_family_owner",
-      activatedMembers: [
-        {
-          activatedMemberId: "member_family_owner",
-          hostedExecutionEventId: "member.activated:family:owner",
-          hostedExecutionMailboxItemId: "mailbox_family_owner",
-        },
-        {
-          activatedMemberId: "member_family_child",
-          hostedExecutionEventId: "member.activated:family:child",
-          hostedExecutionMailboxItemId: "mailbox_family_child",
-        },
-      ],
       eventId: event.id,
-      hostedExecutionEventId: "member.activated:family:owner",
-      hostedExecutionMailboxItemId: "mailbox_family_owner",
       status: "completed",
     });
 
@@ -3071,7 +3062,7 @@ describe("hosted Stripe event reconciliation", () => {
       },
       status: HostedStripeEventStatus.completed,
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).toHaveBeenCalledOnce();
     expect(mocks.scheduleHostedSignupNotificationEmails).toHaveBeenCalledWith({
       memberIds: [
@@ -3302,6 +3293,36 @@ describe("hosted Stripe event reconciliation", () => {
     errorSpy.mockRestore();
   });
 
+  it.each([true, false])("keeps only exact replacement identity pending beyond the normal retry budget (matches=%s)", async (matches) => {
+    const prisma = createStripeEventPrismaHarness();
+    const event = makeSubscriptionUpdatedEvent();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.stripe.events.retrieve.mockResolvedValue(event);
+    mocks.stripe.subscriptions.retrieve.mockResolvedValue({
+      id: "sub_restarted", customer: "cus_existing", status: "active",
+      metadata: {
+        memberId: "member_123", replacesSubscriptionId: "sub_canceled",
+        checkoutAttemptId: "attempt_restart", checkoutIntentHash: "intent_restart",
+      },
+    });
+    mocks.findMemberForStripeSubscription.mockResolvedValue(null);
+    mocks.readHostedMemberBillingSnapshot.mockResolvedValue({
+      core: { id: "member_123", billingStatus: "canceled" },
+      billingRef: {
+        memberId: "member_123", stripeSubscriptionId: "sub_canceled",
+        stripeCustomerId: "cus_existing", checkoutAttemptId: "attempt_restart",
+        checkoutIntentHash: matches ? "intent_restart" : "other_intent",
+      },
+    });
+    await recordHostedStripeEvent({ event, prisma: prisma.client });
+    prisma.rows[0]!.attemptCount = 100;
+    await expect(reconcileHostedStripeEventById({ eventId: event.id, prisma: prisma.client }))
+      .resolves.toMatchObject({ status: "failed" });
+    expect(prisma.rows[0]?.status).toBe(matches ? HostedStripeEventStatus.failed : HostedStripeEventStatus.poisoned);
+    expect(mocks.applyStripeSubscriptionUpdated).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
   it("does not let an unowned subscription handler rediscover a member without its lock", async () => {
     const prisma = createStripeEventPrismaHarness();
     const event = makeSubscriptionUpdatedEvent();
@@ -3343,14 +3364,14 @@ describe("hosted Stripe event reconciliation", () => {
     await expect(reconcileHostedStripeEventById({
       eventId: event.id,
       prisma: prisma.client,
-    })).resolves.toMatchObject({ activatedMemberId: null, status: "completed" });
+    })).resolves.toMatchObject({ status: "completed" });
 
     expect(mocks.stripe.subscriptions.retrieve).toHaveBeenCalledWith("sub_123");
     expect(mocks.findMemberForStripeSubscription).toHaveBeenCalledTimes(2);
     expect(mocks.applyStripeSubscriptionUpdated).not.toHaveBeenCalled();
     expect(mocks.writeHostedMemberStripeBillingTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedSubscriptionCancellationEmailForMember).not.toHaveBeenCalled();
-    expect(mocks.signalHostedRuntimeRecheckRuntime).not.toHaveBeenCalled();
+    expect(mocks.signalHostedAllowanceRuntimeRecheck).not.toHaveBeenCalled();
     expect(mocks.stripe.subscriptions.cancel).not.toHaveBeenCalled();
     expect(prisma.rows[0]).toMatchObject({
       attemptCount: 1,
@@ -3621,9 +3642,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
     });
 
@@ -3860,7 +3879,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       subscriptionCancellationEmailSentAt: expect.any(Date),
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
   });
 
@@ -4066,9 +4085,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "failed",
     });
 
@@ -4182,9 +4199,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: event.id,
-      hostedExecutionEventId: null,
       status: "completed",
     });
 
@@ -4311,9 +4326,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: "evt_invoice_paid_123",
-      hostedExecutionEventId: null,
       status: "failed",
     });
 
@@ -4428,9 +4441,7 @@ describe("hosted Stripe event reconciliation", () => {
         prisma: prisma.client,
       }),
     ).resolves.toEqual({
-      activatedMemberId: null,
       eventId: "evt_invoice_paid_123",
-      hostedExecutionEventId: null,
       status: "failed",
     });
 
@@ -4599,114 +4610,6 @@ function makePulseTrialCheckoutCompletedEvent(): Stripe.Event {
     },
     type: "checkout.session.completed",
   });
-}
-
-function makeExactPulseTrialCheckoutCompletedEvent(): Stripe.Event {
-  return makeStripeEvent({
-    api_version: "2025-03-31.basil",
-    created: 1_774_708_801,
-    data: {
-      object: {
-        client_reference_id: "member_123",
-        customer: "cus_checkout",
-        id: "cs_exact_trial_123",
-        metadata: makeExactPulseTrialMetadata(),
-        mode: "subscription",
-        status: "complete",
-        subscription: "sub_checkout_123",
-      },
-    },
-    id: "evt_exact_trial_checkout_completed_123",
-    livemode: false,
-    object: "event",
-    pending_webhooks: 0,
-    request: {
-      id: null,
-      idempotency_key: null,
-    },
-    type: "checkout.session.completed",
-  });
-}
-
-function makeExactPulseTrialSubscriptionCreatedEvent(): Stripe.Event {
-  return makeStripeEvent({
-    api_version: "2025-03-31.basil",
-    created: 1_774_708_800,
-    data: {
-      object: {
-        customer: "cus_checkout",
-        id: "sub_checkout_123",
-        metadata: makeExactPulseTrialMetadata(),
-        status: "trialing",
-      },
-    },
-    id: "evt_exact_trial_subscription_created_123",
-    livemode: false,
-    object: "event",
-    pending_webhooks: 0,
-    request: {
-      id: null,
-      idempotency_key: null,
-    },
-    type: "customer.subscription.created",
-  });
-}
-
-function makeExactPulseTrialSubscription(
-  status: Stripe.Subscription.Status,
-): Stripe.Subscription {
-  return {
-    customer: "cus_checkout",
-    id: "sub_checkout_123",
-    items: {
-      data: [{
-        id: "si_pulse_123",
-        price: {
-          id: "price_pulse_monthly_123",
-          recurring: {
-            interval: "month",
-            usage_type: "licensed",
-          },
-        },
-        quantity: 1,
-      }],
-      has_more: false,
-    },
-    metadata: makeExactPulseTrialMetadata(),
-    status,
-    trial_end: 1_775_313_600,
-    trial_start: 1_774_708_000,
-  } as Stripe.Subscription;
-}
-
-function makeExactPulseTrialMetadata(): Record<string, string> {
-  return {
-    billingPlanCode: "launch_monthly",
-    checkoutOffer: "pulse_trial_7d",
-    memberId: "member_123",
-    trialDurationDays: "10",
-    trialPolicyVersion: "pulse-trial-2026-06-30-v2",
-    trialUsageLimitUsdMicros: "4500000",
-  };
-}
-
-function makeActiveNonTrialMemberWithoutSubscription() {
-  return {
-    billingRef: {
-      currentBillingPhase: null,
-      memberId: "member_123",
-      pulseTrialRedeemedAt: null,
-      stripeCustomerId: "cus_checkout",
-      stripeSubscriptionId: null,
-    },
-    core: {
-      billingStatus: HostedBillingStatus.active,
-      createdAt: new Date("2026-03-28T12:00:00.000Z"),
-      id: "member_123",
-      suspendedAt: null,
-      updatedAt: new Date("2026-03-28T12:00:00.000Z"),
-    },
-  };
 }
 
 function makeSubscriptionUpdatedEvent(): Stripe.Event {
@@ -5047,10 +4950,11 @@ function matchesStripeEventWhere(row: MutableStripeEventRow, where: StripeEventW
 
   return where.OR.some((condition) => {
     if ("claimExpiresAt" in condition) {
-      return row.status === HostedStripeEventStatus.processing
-        && row.claimExpiresAt !== null
-        && condition.claimExpiresAt?.lte instanceof Date
-        && row.claimExpiresAt.getTime() <= condition.claimExpiresAt.lte.getTime();
+      return row.status === HostedStripeEventStatus.processing && (
+        condition.claimExpiresAt === null ? row.claimExpiresAt === null
+          : row.claimExpiresAt !== null && condition.claimExpiresAt?.lte instanceof Date
+            && row.claimExpiresAt.getTime() <= condition.claimExpiresAt.lte.getTime()
+      );
     }
 
     const retryCondition = condition as {
@@ -5094,9 +4998,7 @@ type StripeEventWhere = {
   updatedAt?: Date;
   OR?: Array<
     | {
-        claimExpiresAt?: {
-          lte: Date;
-        };
+        claimExpiresAt?: { lte: Date } | null;
         status: "processing";
       }
     | {

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hostedVaultShareProjectionKindToScope, buildHostedVaultShareProjectionScopeKey, resolveHostedVaultShareDataSource, type HostedVaultShareFixedProjectionKind } from "@murphai/hosted-execution/vault-share";
 
-const mocks = vi.hoisted(() => ({ audience: vi.fn(), route: vi.fn(), wake: vi.fn(), afterDecrypt: vi.fn(), decrypt: vi.fn() }));
+const mocks = vi.hoisted(() => ({ afterResponse: vi.fn(), audience: vi.fn(), route: vi.fn(), wake: vi.fn(), afterDecrypt: vi.fn(), decrypt: vi.fn() }));
 vi.mock("@/src/lib/game/chat-membership", async original => ({
   ...await original<typeof import("@/src/lib/game/chat-membership")>(), readGameChatAudience: mocks.audience,
 }));
@@ -10,6 +10,7 @@ vi.mock("@/src/lib/hosted-routing/thread-route-store", async original => ({
   ...await original<typeof import("@/src/lib/hosted-routing/thread-route-store")>(), readHostedThreadRouteByThreadIdentity: mocks.route,
 }));
 vi.mock("@/src/lib/hosted-mailbox/runtime-access", () => ({ hasHostedRuntimeActiveAccess: vi.fn().mockResolvedValue(true) }));
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.afterResponse }));
 vi.mock("@/src/lib/hosted-orchestration/signal-runtime", () => ({ signalHostedMailboxAppendRuntime: mocks.wake }));
 vi.mock("@/src/lib/hosted-vault-share/projection-snapshot", async original => {
   const actual = await original<typeof import("@/src/lib/hosted-vault-share/projection-snapshot")>();
@@ -18,19 +19,29 @@ vi.mock("@/src/lib/hosted-vault-share/projection-snapshot", async original => {
     const result = await actual.decryptHostedVaultShareProjectionSnapshots(input);
     await mocks.afterDecrypt();
     return result;
+  }, decryptHostedVaultShareProjectionSnapshotsWithAgeGroups: async (input: Parameters<typeof actual.decryptHostedVaultShareProjectionSnapshotsWithAgeGroups>[0]) => {
+    mocks.decrypt(input.entries.length, input.requestedHistoryDays);
+    const result = await actual.decryptHostedVaultShareProjectionSnapshotsWithAgeGroups(input);
+    await mocks.afterDecrypt();
+    return result;
   } };
 });
 
 import { getPrisma } from "@/src/lib/prisma";
 import { hostedAuthAdapter } from "@/src/lib/better-auth/adapter";
 import { serializeHostedNativeSessionToken } from "@/src/lib/better-auth/transport";
-import { readPairBoard, savePairBoardSharing as saveSharing } from "@/src/lib/game/board";
-import { readHostedGroupBoardData, leaveHostedGroupMemberTx } from "@/src/lib/hosted-groups/group-store";
-import { recordHostedConsentGrant, buildCurrentHostedConsentDocumentVersions } from "@/src/lib/legal/consent";
+import { prepareExtendedProfile } from "@/src/lib/health-profile/profile";
+import { requireGameMemberAuth } from "@/src/lib/game/http/auth";
+import { profileFactorLookupKeys } from "@/src/lib/hosted-onboarding/contact-privacy-core";
+import { prepareProfilePairBoard, readPairBoard, savePairBoardSharing as saveSharing } from "@/src/lib/game/board";
+import { addHostedGroupPairBoardSharingTx, readHostedGroupBoardData, leaveHostedGroupMemberTx } from "@/src/lib/hosted-groups/group-store";
+import { hasHostedRuntimeActiveAccess } from "@/src/lib/hosted-mailbox/runtime-access";
+import { recordHostedConsentGrant, revokeHostedConsentScope, buildCurrentHostedConsentDocumentVersions } from "@/src/lib/legal/consent";
 import { createHostedEmailLookupKey } from "@/src/lib/hosted-onboarding/contact-privacy";
 import { createHostedLinqParticipantContact } from "@/src/lib/hosted-onboarding/linq-participant-contact";
 import { grantHostedVaultShareTx } from "@/src/lib/hosted-vault-share/share-grant-store";
 import { encryptHostedVaultShareProjectionSnapshot } from "@/src/lib/hosted-vault-share/projection-snapshot";
+import { readFriendRooms } from "@/src/lib/game/progress/friend-sharing";
 import { addDays } from "@/src/lib/game/time";
 import { GET } from "../app/api/game/v1/people/[memberId]/board/route";
 import { PUT } from "../app/api/game/v1/people/[memberId]/board/sharing/route";
@@ -79,7 +90,8 @@ async function fixture(joined = false) {
   mocks.route.mockResolvedValue({ containerMemberId: room });
   const read = () => readPairBoard(a, b);
   const raw = () => readHostedGroupBoardData({ groupId, runtimeMemberId: room, viewerId: a, otherId: b, now: new Date() });
-  const share = async (memberId: string, kind: HostedVaultShareFixedProjectionKind, published = false, legacy = false, sources = 1, days = 90) => {
+  const share = async (memberId: string, kind: HostedVaultShareFixedProjectionKind, published = false, legacy = false, sources = 1, days = 90,
+    memberAgeGroup?: { biologicalSex: "female" | "male"; ageFrom: 18 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 }) => {
     const projectionScope = hostedVaultShareProjectionKindToScope(kind);
     const grant = await db.$transaction(tx => grantHostedVaultShareTx({ tx, grantorMemberId: memberId, destinationMemberId: room, projectionScope, now: new Date() }));
     if (published) {
@@ -87,7 +99,8 @@ async function fixture(joined = false) {
       const values = { "resting-heart-rate-days.v0": ["resting-heart-rate", "bpm", 65], "sleep-duration-days.v0": ["total-sleep-minutes", "minutes", 430], "steps-days.v0": ["steps", "steps", 8000], "vo2-max-days.v0": ["estimated-vo2-max", "mL/kg/min", 42] } as const;
       if (!(kind in values)) throw new Error("Fixture snapshot kind not supported");
       const metric = values[kind as keyof typeof values];
-      const ciphertext = await encryptHostedVaultShareProjectionSnapshot({ share: authority, ...(legacy ? {} : { memberTimeZone: "UTC" }), records: Array.from({ length: days }, (_, i) => Array.from({ length: sources }, (_, sourceIndex) => {
+      const ciphertext = await encryptHostedVaultShareProjectionSnapshot({ share: authority, ...(legacy ? {} : { memberTimeZone: "UTC" }),
+        ...(memberAgeGroup ? { memberAgeGroup } : {}), records: Array.from({ length: days }, (_, i) => Array.from({ length: sources }, (_, sourceIndex) => {
         const date = addDays(today(), i - days + 1);
         return { data: { date, metricKey: metric[0], unit: metric[1], value: metric[2] }, source: resolveHostedVaultShareDataSource(`source-${sourceIndex}`)!, recordKey: `${date}.source-${sourceIndex}`, occurredAt: `${date}T00:00:00.000Z` };
       })).flat() });
@@ -104,7 +117,7 @@ beforeEach(() => {
   vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", Buffer.alloc(32, 9).toString("base64url"));
   vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://example.test");
   vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-05T12:00:00Z"));
-  vi.clearAllMocks(); mocks.afterDecrypt.mockResolvedValue(undefined); mocks.wake.mockResolvedValue(undefined); process.env.MURPH_GAME_ENABLED = "true"; delete process.env.MURPH_GAME_BOARD_ENABLED; delete process.env.MURPH_GAME_MEMBER_ALLOWLIST;
+  vi.clearAllMocks(); mocks.afterDecrypt.mockResolvedValue(undefined); mocks.wake.mockResolvedValue(undefined); process.env.MURPH_GAME_ENABLED = "true"; delete process.env.MURPH_GAME_BOARD_ENABLED;
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 afterAll(async () => {
@@ -116,6 +129,71 @@ afterAll(async () => {
 });
 
 describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
+  it("reads bedtime only through the exact sleep-times grant and rechecks it after decrypting", async () => {
+    const f = await fixture(true);
+    await f.share(f.b, "sleep-duration-days.v0", true);
+    const read = async () => (await (await prepareProfilePairBoard(f.a, f.b, true))?.read())?.sleepTimes;
+    expect(await read()).toMatchObject({ state: "not_granted", records: [] });
+    const id = await f.share(f.b, "sleep-times.v0");
+    expect(await read()).toMatchObject({ state: "pending", records: [] });
+    const projectionScope = hostedVaultShareProjectionKindToScope("sleep-times.v0");
+    const date = today();
+    const ciphertext = await encryptHostedVaultShareProjectionSnapshot({ memberTimeZone: "UTC", share: {
+      id, destinationMemberId: f.room, grantorMemberId: f.b, projectionScope, projectionKind: "sleep-times.v0",
+      projectionScopeKey: buildHostedVaultShareProjectionScopeKey(projectionScope),
+    }, records: [{ data: { date, sleepStartAt: addDays(date, -1) + "T22:17:00.000Z", sleepEndAt: date + "T06:39:00.000Z" },
+      recordKey: date, occurredAt: date + "T00:00:00.000Z" }] });
+    await db.hostedVaultShare.update({ where: { id }, data: { projectionSnapshotCiphertext: ciphertext } });
+    expect(await read()).toMatchObject({ state: "available", records: [{ data: { date } }] });
+    const before = await prepareProfilePairBoard(f.a, f.b, true);
+    await db.hostedVaultShare.update({ where: { id }, data: { status: "revoked" } });
+    expect(await db.$transaction(tx => before!.atDisclosure(tx))).toMatchObject({ sleepTimes: { state: "not_granted", records: [] } });
+    await db.hostedVaultShare.update({ where: { id }, data: { status: "granted" } });
+    mocks.afterDecrypt.mockImplementationOnce(() => db.hostedVaultShare.update({ where: { id }, data: { status: "revoked" } }));
+    expect(await read()).toMatchObject({ state: "not_granted", records: [] });
+    expect(await f.read()).not.toHaveProperty("sleepTimes");
+  });
+  it("removes a withdrawn steps grant from every field at final profile disclosure", async () => {
+    const f = await fixture(true);
+    await db.game.update({ where: { id: f.gameId }, data: { status: "settled", settledAt: new Date() } });
+    const auth = await requireGameMemberAuth(f.request());
+    await db.healthWorkingOn.create({ data: { memberId: f.b, position: 0, factor: profileFactorLookupKeys(f.b, "steps").current, since: addDays(today(), -18) } });
+    const grant = await f.share(f.b, "steps-days.v0", true);
+    await f.share(f.a, "steps-days.v0", true);
+    const finish = await prepareExtendedProfile(auth, f.b, new AbortController().signal);
+    expect((await db.$transaction(finish)).numbers?.steps.state).toBe("available");
+    await db.hostedVaultShare.update({ where: { id: grant }, data: { status: "revoked" } });
+    const after = await db.$transaction(finish);
+    expect(after.numbers?.steps.state).toBe("not_shared");
+    expect(after.extras.workingOn[0]).toMatchObject({ state: "notShared" });
+    expect(after.extras.workingOn[0]).not.toHaveProperty("series");
+    expect(after.extras.compare?.rows.some(r => r.label === "Steps")).toBe(false);
+  });
+  it.each([false, true])("shows age group only for the other person on an exact granted ranking scope (viewer joined: %s)", async joined => {
+    const f = await fixture(joined);
+    const group = { biologicalSex: "female", ageFrom: 30 } as const;
+    const rhr = await f.share(f.b, "resting-heart-rate-days.v0", true, false, 1, 90, group);
+    await f.share(f.a, "resting-heart-rate-days.v0", true, false, 1, 90, group);
+    expect((await f.read())?.people.map(person => person.demographics)).toEqual([undefined, group]);
+    const response = await GET(f.request(), { params: Promise.resolve({ memberId: f.b }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).board.people[1].demographics).toEqual(group);
+    expect((await f.raw())?.people[1].demographics).toEqual(group);
+    expect((await f.read())?.people[1].numbers.restingHeartRate).toMatchObject({ source: "source-0" });
+    const vo2 = await f.share(f.b, "vo2-max-days.v0", true, false, 1, 90, group);
+    await db.hostedVaultShare.update({ where: { id: rhr }, data: { status: "revoked", projectionSnapshotCiphertext: null } });
+    expect((await f.read())?.people[1].demographics).toEqual(group);
+    await db.hostedVaultShare.update({ where: { id: vo2 }, data: { status: "revoked", projectionSnapshotCiphertext: null } });
+    expect((await f.read())?.people[1]).not.toHaveProperty("demographics");
+  });
+  it("omits disagreeing age groups and a group from a revoked exact grant", async () => {
+    const f = await fixture(true);
+    const rhr = await f.share(f.b, "resting-heart-rate-days.v0", true, false, 1, 90, { biologicalSex: "female", ageFrom: 30 });
+    await f.share(f.b, "vo2-max-days.v0", true, false, 1, 90, { biologicalSex: "female", ageFrom: 40 });
+    expect((await f.read())?.people[1]).not.toHaveProperty("demographics");
+    await db.hostedVaultShare.update({ where: { id: rhr }, data: { status: "revoked", projectionSnapshotCiphertext: null } });
+    expect((await f.read())?.people[1].demographics).toEqual({ biologicalSex: "female", ageFrom: 40 });
+  });
   async function sharingSnapshot(f: Awaited<ReturnType<typeof fixture>>) {
     return {
       members: await db.hostedGroupMember.findMany({ where: { groupId: f.groupId }, orderBy: { id: "asc" } }),
@@ -124,6 +202,18 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
       counters: await db.hostedMailboxLaneCounter.findMany({ where: { userId: { in: [f.a, f.room] } }, orderBy: [{ userId: "asc" }, { lane: "asc" }] }),
     };
   }
+  it("refuses enrollment when a settled game's route has been removed", async () => {
+    const f = await fixture();
+    await db.game.update({ where: { id: f.gameId }, data: { status: "settled", settledAt: new Date() } });
+    const before = await sharingSnapshot(f);
+    const actual = await vi.importActual<typeof import("@/src/lib/game/chat-membership")>("@/src/lib/game/chat-membership");
+    mocks.audience.mockImplementationOnce(actual.readGameChatAudience);
+    const response = await PUT(f.request({ expectedMembershipId: null, numbers: ["steps"] }),
+      { params: Promise.resolve({ memberId: f.b }) });
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "GAME_NOT_FOUND" } });
+    expect(await sharingSnapshot(f)).toEqual(before);
+  });
   it("rejects board sharing revoked after admission without writing", async () => {
     const f = await fixture();
     const before = await sharingSnapshot(f);
@@ -189,17 +279,25 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     expect(board.people[0].numbers.vo2Max).toEqual({ state: "pending", reason: "no_readings" });
     expect(board.people[1].numbers.vo2Max).toEqual({ state: "pending" });
   });
-  it("shows an unjoined shell, admits a pair seat and publishes all four scopes through existing grants", async () => {
+  it("shows shared numbers before joining, admits a pair seat and publishes all four scopes through existing grants", async () => {
     const f = await fixture();
     await f.share(f.b, "steps-days.v0", true);
     expect(await f.read()).toMatchObject({ membershipId: null, myShares: [], people: [
-      { member: false, numbers: { steps: { state: "not_shared" } } }, { member: true, numbers: { steps: { state: "hidden" } } },
+      { member: false, numbers: { steps: { state: "not_shared" } } },
+      { member: true, numbers: { steps: { state: "available" }, sleep: { state: "not_shared" } } },
     ] });
+    const response = await GET(f.request(), { params: Promise.resolve({ memberId: f.b }) });
+    expect(response.status).toBe(200);
+    expect((await response.json()).board.people[1].numbers.steps).toMatchObject({ state: "available", latest: { value: 8000 } });
+    await db.game.update({ where: { id: f.gameId }, data: { status: "settled" } });
+    expect((await f.read())?.people[1].numbers.steps.state).toBe("available");
     const board = await savePairBoardSharing(f.a, f.b, { expectedMembershipId: null, numbers: ["restingHeartRate", "sleep", "steps", "vo2Max"] });
     expect(board?.membershipId).toBeTruthy();
     expect(board?.myShares).toEqual(["restingHeartRate", "sleep", "steps", "vo2Max"]);
     expect(board?.people[0].numbers.steps).toEqual({ state: "pending" });
     expect(board?.people[1].numbers.steps.state).toBe("available");
+    expect(mocks.afterResponse).toHaveBeenCalled();
+    await mocks.afterResponse.mock.calls.at(-1)![0]();
     expect(mocks.wake).toHaveBeenCalled();
     for (const kind of ["resting-heart-rate-days.v0", "sleep-duration-days.v0", "steps-days.v0", "vo2-max-days.v0"] as const) await f.share(f.a, kind, true);
     const read = await f.read();
@@ -226,6 +324,70 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     expect(numbers.steps.daily).toHaveLength(days);
     expect(numbers.steps.daily.every(point => point.date <= through)).toBe(true);
     expect(numbers.restingHeartRate).toMatchObject({ latest: { date: "2026-11-05", value: 65 } });
+  });
+  it("withdraws deselected Progress grants in earlier pair rooms and preserves unrelated grants", async () => {
+    const f = await fixture(true);
+    const room = randomUUID(), groupId = randomUUID(), gameId = randomUUID();
+    members.push(room); groups.push(groupId); games.push(gameId);
+    await db.hostedMember.create({ data: { id: room, billingStatus: "active" } });
+    await db.hostedGroup.create({ data: { id: groupId, ownerMemberId: f.b, runtimeMemberId: room,
+      members: { create: [f.a, f.b].map(memberId => ({ id: randomUUID(), memberId, role: "member", joinedAt: new Date() })) } } });
+    await db.hostedThreadContainer.create({ data: { memberId: room, ownerMemberId: f.b, participants: {
+      create: [f.a, f.b].map(id => ({ participantMemberId: id, handleLookupKey: id, firstSeenAt: new Date(), lastSeenAt: new Date() })) } } });
+    await db.game.create({ data: { id: gameId, createdBy: f.a, wordsOwnerMemberId: f.a, chatContainerMemberId: room,
+      createdAt: new Date("2025-02-01"), status: "settled", lengthDays: 10, terms: {}, termsWordsEncrypted: "synthetic",
+      players: { create: [f.a, f.b].map((memberId, seat) => ({ memberId, seat, joinedAt: new Date(), timeZone: "UTC" })) } } });
+    for (const [owner, kind] of [[f.a, "sleep-duration-days.v0"], [f.a, "steps-days.v0"],
+      [f.a, "vo2-max-days.v0"], [f.b, "sleep-duration-days.v0"]] as const) {
+      await db.$transaction(tx => grantHostedVaultShareTx({ tx, grantorMemberId: owner, destinationMemberId: room,
+        now: new Date(), projectionScope: hostedVaultShareProjectionKindToScope(kind) }));
+    }
+    await savePairBoardSharing(f.a, f.b, { expectedMembershipId: (await f.read())!.membershipId, numbers: ["steps"] });
+    const grants = await db.hostedVaultShare.findMany({ where: { destinationMemberId: room, status: "granted" },
+      select: { grantorMemberId: true, projectionKind: true } });
+    expect(grants).toHaveLength(3);
+    expect(grants).not.toContainEqual({ grantorMemberId: f.a, projectionKind: "sleep-duration-days.v0" });
+  });
+
+  it("requires a fresh board before restoring a revoked permission", async () => {
+    const f = await fixture(true);
+    await f.share(f.a, "sleep-duration-days.v0");
+    await f.share(f.a, "steps-days.v0");
+    const context = { params: Promise.resolve({ memberId: f.b }) };
+    const original = (await (await GET(f.request(), context)).json()).board;
+    const save = (numbers: string[], expectedSharingRevision?: string) => PUT(f.request({
+      numbers, expectedMembershipId: original.membershipId, expectedSharingRevision,
+    }), context);
+    expect((await save(["steps"], original.sharingRevision)).status).toBe(200);
+    for (const revision of [original.sharingRevision, undefined]) {
+      const response = await save(["sleep"], revision);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error: { code: "BOARD_SHARING_CHANGED", retryable: false } });
+      expect((await f.read())?.myShares).toEqual(["steps"]);
+    }
+    const current = (await (await GET(f.request(), context)).json()).board;
+    expect((await save(["sleep"], current.sharingRevision)).status).toBe(200);
+    expect((await f.read())?.myShares).toEqual(["sleep"]);
+  });
+  it("honors a revocation between the Friends preview and save, then accepts a new preview", async () => {
+    const f = await fixture(true);
+    await db.hostedThreadContainerParticipant.createMany({ data: [f.a, f.b].map(id => ({
+      containerMemberId: f.room, participantMemberId: id, handleLookupKey: id, firstSeenAt: new Date(), lastSeenAt: new Date(),
+    })) });
+    await f.share(f.a, "steps-days.v0");
+    const preview = async () => (await readFriendRooms(f.a, [f.b]))[0];
+    const original = await preview();
+    const grant = (expectedSharingRevision?: string) => db.$transaction(tx => addHostedGroupPairBoardSharingTx({
+      ...original, memberId: f.a, expectedMembershipId: original.membershipId, metrics: ["steps"], expectedSharingRevision,
+      now: new Date(), tx,
+    }));
+    await savePairBoardSharing(f.a, f.b, { expectedMembershipId: original.membershipId, numbers: [] });
+    for (const revision of [original.sharingRevision, undefined]) {
+      await expect(grant(revision)).rejects.toMatchObject({ code: "BOARD_SHARING_CHANGED" });
+    }
+    expect((await f.read())?.myShares).toEqual([]);
+    await grant((await preview()).sharingRevision);
+    expect((await f.read())?.myShares).toEqual(["steps"]);
   });
   it("preserves an unshown scope, deselects, repeats and keeps committed grants when waking fails", async () => {
     const f = await fixture(true);
@@ -255,10 +417,10 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
   });
   it("refuses outsiders, departed seats, unbound games, changed provider audiences and changed routes", async () => {
     const f = await fixture();
+    await f.share(f.b, "steps-days.v0", true);
+    await expect(readPairBoard(f.room, f.b)).rejects.toMatchObject({ httpStatus: 404 });
     await expect(savePairBoardSharing(f.room, f.b, { expectedMembershipId: null, numbers: [] })).rejects.toMatchObject({ httpStatus: 404 });
     mocks.route.mockResolvedValueOnce({ containerMemberId: "different-room" });
-    await expect(savePairBoardSharing(f.a, f.b, { expectedMembershipId: null, numbers: [] })).rejects.toMatchObject({ httpStatus: 404 });
-    mocks.audience.mockRejectedValueOnce(new Error("synthetic provider failure"));
     await expect(savePairBoardSharing(f.a, f.b, { expectedMembershipId: null, numbers: [] })).rejects.toMatchObject({ httpStatus: 404 });
     const evidence = await mocks.audience();
     mocks.audience.mockResolvedValueOnce({ ...evidence, memberIds: [f.a, f.room] });
@@ -270,24 +432,65 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     await db.gamePlayer.update({ where: { gameId_memberId: { gameId: f.gameId, memberId: f.a } }, data: { leftAt: new Date() } });
     await expect(f.read()).rejects.toMatchObject({ httpStatus: 404 });
   });
-  it("keeps legacy and missing snapshots pending and revalidates viewer membership after decryption", async () => {
-    const f = await fixture(true);
+  it.each([false, true])("enrolls health sharing in the bound room with a bystander (registered: %s)", async registered => {
+    const f = await fixture();
+    const evidence = await mocks.audience();
+    mocks.audience.mockResolvedValueOnce({ ...evidence,
+      contacts: [...evidence.contacts, createHostedLinqParticipantContact({ kind: "email", value: "bystander@example.test" })!],
+      memberIds: registered ? [...evidence.memberIds, f.room] : evidence.memberIds });
+    await expect(savePairBoardSharing(f.a, f.b, { expectedMembershipId: null, numbers: ["steps"] }))
+      .resolves.toMatchObject({ myShares: ["steps"] });
+    expect(await db.hostedVaultShare.count({ where: { grantorMemberId: f.a, destinationMemberId: f.room, status: "granted", projectionKind: "steps-days.v0" } })).toBe(1);
+  });
+  it.each(["join", "leave", "rejoin"])("keeps legacy snapshots pending and rejects a viewer %s during decryption", async change => {
+    const f = await fixture(change !== "join");
     await f.share(f.b, "steps-days.v0", true, true);
     expect((await f.read())?.people[1].numbers.steps).toEqual({ state: "pending" });
     await f.share(f.b, "steps-days.v0", true);
+    if (change !== "join") await f.share(f.a, "steps-days.v0", true);
     mocks.afterDecrypt.mockImplementationOnce(async () => {
-      await db.hostedGroupMember.delete({ where: { groupId_memberId: { groupId: f.groupId, memberId: f.a } } });
-      await db.hostedGroupMember.create({ data: { id: randomUUID(), groupId: f.groupId, memberId: f.a, role: "member", joinedAt: new Date() } });
+      if (change !== "join") await db.hostedGroupMember.delete({ where: { groupId_memberId: { groupId: f.groupId, memberId: f.a } } });
+      if (change !== "leave") await db.hostedGroupMember.create({ data: { id: randomUUID(), groupId: f.groupId, memberId: f.a, role: "member", joinedAt: new Date() } });
     });
-    expect((await f.read())?.people[1].numbers.steps).toEqual({ state: "hidden" });
+    const response = await GET(f.request(), { params: Promise.resolve({ memberId: f.b }) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ board: null });
+    expect((await f.read())?.people[1].numbers.steps.state).toBe("available");
   });
-  it("withholds a grant replaced during decryption, and masks a new game block before returning", async () => {
-    const f = await fixture(true);
+  it.each(["id", "grantedAt"])("withholds a grant whose %s changes during decryption, and masks a new game block before returning", async field => {
+    const f = await fixture();
     const shareId = await f.share(f.b, "steps-days.v0", true);
-    mocks.afterDecrypt.mockImplementationOnce(async () => { await db.hostedVaultShare.update({ where: { id: shareId }, data: { id: randomUUID(), projectionSnapshotCiphertext: null } }); });
+    mocks.afterDecrypt.mockImplementationOnce(async () => { await db.hostedVaultShare.update({ where: { id: shareId }, data:
+      field === "id" ? { id: randomUUID() } : { grantedAt: new Date(Date.now() + 1000) } }); });
     expect((await f.read())?.people[1].numbers.steps).toEqual({ state: "pending" });
     await f.share(f.b, "steps-days.v0", true);
     mocks.afterDecrypt.mockImplementationOnce(async () => { await db.gameBlock.create({ data: { blockerMemberId: f.b, blockedMemberId: f.a } }); });
+    await expect(f.read()).rejects.toMatchObject({ httpStatus: 404 });
+    await expect(f.read()).rejects.toMatchObject({ httpStatus: 404 });
+  });
+  it.each(["grant", "consent", "suspension", "membership"])("withholds numbers and demographics after grantor %s changes", async change => {
+    const f = await fixture();
+    const shareId = await f.share(f.b, "resting-heart-rate-days.v0", true, false, 1, 90, { biologicalSex: "female", ageFrom: 30 });
+    expect((await f.read())?.people[1].numbers.restingHeartRate.state).toBe("available");
+    mocks.afterDecrypt.mockImplementationOnce(async () => {
+      if (change === "grant") await db.hostedVaultShare.update({ where: { id: shareId }, data: { status: "revoked" } });
+      if (change === "consent") await revokeHostedConsentScope({ memberId: f.b, scope: "launch.health-data", prisma: db });
+      if (change === "suspension") await db.hostedMember.update({ where: { id: f.b }, data: { suspendedAt: new Date() } });
+      if (change === "membership") await db.hostedGroupMember.update({ where: { groupId_memberId: { groupId: f.groupId, memberId: f.b } }, data: { id: randomUUID() } });
+    });
+    const person = (await f.read())?.people[1];
+    expect(person?.numbers.restingHeartRate).toEqual({ state: change === "membership" ? "pending" : "not_shared" });
+    expect(person).not.toHaveProperty("demographics");
+    if (change !== "membership") expect((await f.read())?.people[1].numbers.restingHeartRate).toEqual({ state: "not_shared" });
+  });
+  it("withholds a non-member's read when runtime access or a pair seat is lost during decryption", async () => {
+    const f = await fixture();
+    await f.share(f.b, "steps-days.v0", true);
+    mocks.afterDecrypt.mockImplementationOnce(() => { vi.mocked(hasHostedRuntimeActiveAccess).mockResolvedValueOnce(false); });
+    expect((await f.read())?.people[1].numbers.steps).toEqual({ state: "pending" });
+    mocks.afterDecrypt.mockImplementationOnce(async () => {
+      await db.gamePlayer.update({ where: { gameId_memberId: { gameId: f.gameId, memberId: f.b } }, data: { leftAt: new Date() } });
+    });
     await expect(f.read()).rejects.toMatchObject({ httpStatus: 404 });
   });
   it("reads canonical Day 1 older than the health window and independently of the streak cap", async () => {
@@ -321,7 +524,7 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
       if (metric.state === "available") expect(metric.daily).toHaveLength(metric.unit === "steps" ? 89 : 90);
     }
   });
-  it("reads the pre-game baseline from a 180-day snapshot, keeps daily at 90, and serves a 90-day snapshot as today", async () => {
+  it("reads the pre-game baseline and six months of daily from a 180-day snapshot, and serves a 90-day snapshot as today", async () => {
     const f = await fixture(true);
     const dayOne = addDays(today(), -100);
     await db.gamePlayer.updateMany({ where: { gameId: f.gameId }, data: { dayOne: new Date(`${dayOne}T00:00:00Z`) } });
@@ -333,10 +536,11 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     expect(mine).toMatchObject({ comparison: { sinceFirstGame: true,
       baseline: { from: addDays(dayOne, -60), through: addDays(dayOne, -1), days: 60 } } });
     expect(theirs).toMatchObject({ comparison: { sinceFirstGame: false, baseline: { from: board?.window.from, days: 7 } } });
-    for (const number of [mine, theirs]) {
+    // Daily reaches back over whatever each share keeps: 180 days, or today's 90.
+    for (const [number, days] of [[mine, 180], [theirs, 90]] as const) {
       if (number?.state !== "available") throw new Error("Expected a number");
-      expect(number.daily).toHaveLength(90);
-      expect(number.daily[0]?.date).toBe(board?.window.from);
+      expect(number.daily).toHaveLength(days);
+      expect(number.daily[0]?.date).toBe(addDays(today(), 1 - days));
     }
   });
   it("uses the latest chat-bound pair game; an unbound newer game doesn't hide the board", async () => {

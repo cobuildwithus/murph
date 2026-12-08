@@ -34,6 +34,28 @@ export const HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_YIELD_THRESHOLD =
   HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_ENTRIES - 1;
 export const HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_BYTES = 64 * 1024;
 export const HOSTED_CANONICAL_WRITE_RECEIPT_COMPACTION_MAX_BYTES = 4 * 1024 * 1024;
+// Past the first compaction boundary, background owners keep headroom for
+// already-admitted writes under both the logical and the compaction budgets.
+const HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_HEADROOM_ENTRIES = 8;
+const HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_MAX_BYTES =
+  HOSTED_CANONICAL_WRITE_RECEIPT_COMPACTION_MAX_BYTES / 2;
+
+/**
+ * Whether background work must yield for a checkpoint. Payload bytes are
+ * separate artifacts; compaction budgets only receipt metadata, so the log
+ * admits background writes beyond its 64-reference boundary while those
+ * metadata bytes are known and small. An unknown size, as after restore, keeps
+ * the first boundary.
+ */
+export function hostedCanonicalWriteReceiptLogBlocksBackgroundWrites(input: {
+  entryCount: number;
+  pendingReceiptBytes: number | null;
+}): boolean {
+  if (input.entryCount < HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_YIELD_THRESHOLD) return false;
+  return input.pendingReceiptBytes === null
+    || input.entryCount >= HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_TOTAL_ENTRIES - HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_HEADROOM_ENTRIES
+    || input.pendingReceiptBytes >= HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_MAX_BYTES;
+}
 const LEGACY_LOG_COUNT_STATUS_KEY = "hostedCanonicalWriteReceiptLogEntryCount";
 
 interface HostedCanonicalWriteReceiptLogV1 {
@@ -52,6 +74,8 @@ export interface HostedCanonicalWriteReceiptLogReadResult {
 export interface HostedCanonicalWriteReceiptLogUpdate {
   entryCount: number;
   logRef: HostedCanonicalWriteReceiptContentRef;
+  /** Receipt metadata bytes the next compaction would read. */
+  pendingReceiptBytes: number;
 }
 
 export interface HostedCanonicalWriteReceiptLogStatusFingerprint {
@@ -66,6 +90,7 @@ export interface HostedCanonicalWriteReceiptRecoveryWake {
 
 export async function appendHostedCanonicalWriteReceiptToArtifactLog(input: {
   artifactStore: HostedRuntimeArtifactStore;
+  onArtifactUploadTiming?: (count: number, elapsedMs: number) => void;
   payloads: readonly HostedCanonicalWritePayload[];
   previousStatus: HostedRuntimeRedactedJson | null | undefined;
   receipt: HostedCanonicalWriteReceipt;
@@ -89,6 +114,7 @@ export async function appendHostedCanonicalWriteReceiptToArtifactLog(input: {
     return {
       entryCount: previousEntryCount,
       logRef: previousRef,
+      pendingReceiptBytes: sumHostedCanonicalWriteReceiptBytes(previousLog.entries),
     };
   }
   if (previousEntryCount >= HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_TOTAL_ENTRIES) {
@@ -150,11 +176,21 @@ export async function appendHostedCanonicalWriteReceiptToArtifactLog(input: {
       },
     ],
     artifactStore: input.artifactStore,
+    onArtifactUploadTiming: input.onArtifactUploadTiming,
+  });
+  lastUploadedReceiptLogs.set(input.artifactStore, {
+    bytes: logArtifact.bytes,
+    sha256: logArtifact.ref.sha256,
   });
   return {
     entryCount,
     logRef: logArtifact.ref,
+    pendingReceiptBytes: sumHostedCanonicalWriteReceiptBytes(entries),
   };
+}
+
+function sumHostedCanonicalWriteReceiptBytes(entries: readonly HostedCanonicalWriteReceiptContentRef[]): number {
+  return dedupeHostedCanonicalWriteReceiptRefs(entries).reduce((total, entry) => total + entry.byteSize, 0);
 }
 
 async function compactHostedCanonicalWriteReceiptLogEntries(input: {
@@ -278,17 +314,21 @@ async function uploadHostedCanonicalWriteArtifacts(input: {
     sha256: string;
   }[];
   artifactStore: HostedRuntimeArtifactStore;
+  onArtifactUploadTiming?: (count: number, elapsedMs: number) => void;
 }): Promise<void> {
   for (
     let offset = 0;
     offset < input.artifacts.length;
     offset += HOSTED_CANONICAL_WRITE_ARTIFACT_IO_CONCURRENCY
   ) {
+    const uploadStartedAt = input.onArtifactUploadTiming ? performance.now() : null;
+    const wave = input.artifacts.slice(offset, offset + HOSTED_CANONICAL_WRITE_ARTIFACT_IO_CONCURRENCY);
     const results = await Promise.allSettled(
-      input.artifacts
-        .slice(offset, offset + HOSTED_CANONICAL_WRITE_ARTIFACT_IO_CONCURRENCY)
-        .map((artifact) => input.artifactStore.put(artifact)),
+      wave.map((artifact) => input.artifactStore.put(artifact)),
     );
+    if (uploadStartedAt !== null) {
+      input.onArtifactUploadTiming?.(wave.length, performance.now() - uploadStartedAt);
+    }
     for (const result of results) {
       if (result.status === "rejected") {
         throw result.reason;
@@ -411,6 +451,13 @@ function createHostedCanonicalWriteJsonArtifact(value: unknown): {
   return { bytes, ref };
 }
 
+// Each append reads the log the previous append uploaded through the same
+// store. Logs are content-addressed, so reusing those bytes skips a round trip.
+const lastUploadedReceiptLogs = new WeakMap<HostedRuntimeArtifactStore, {
+  bytes: Uint8Array;
+  sha256: string;
+}>();
+
 async function readHostedCanonicalWriteReceiptLogArtifact(input: {
   artifactStore: HostedRuntimeArtifactStore;
   ref: HostedCanonicalWriteReceiptContentRef;
@@ -418,9 +465,12 @@ async function readHostedCanonicalWriteReceiptLogArtifact(input: {
   if (input.ref.byteSize > HOSTED_CANONICAL_WRITE_RECEIPT_LOG_MAX_BYTES) {
     throw new Error("Hosted canonical write receipt log ref exceeds its size limit.");
   }
-  const bytes = await input.artifactStore.get(input.ref.sha256, {
-    purpose: "canonical_write_receipt",
-  });
+  const uploaded = lastUploadedReceiptLogs.get(input.artifactStore);
+  const bytes = uploaded?.sha256 === input.ref.sha256 && uploaded.bytes.byteLength === input.ref.byteSize
+    ? uploaded.bytes
+    : await input.artifactStore.get(input.ref.sha256, {
+        purpose: "canonical_write_receipt",
+      });
   if (!bytes) {
     throw new Error("Hosted canonical write receipt log artifact is unavailable.");
   }

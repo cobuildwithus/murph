@@ -44,6 +44,17 @@ function createVoidDeferred(): {
   return { promise, resolve };
 }
 
+it("does not alert on parked runtime work but reports the same backlog after return", async () => {
+  const row = progressRow({ runtimeKey: "synthetic-parked", lane: "system",
+    headKind: "device-sync.wake", progressOriginAt: "2026-08-10T15:00:00Z" });
+  const parked = new Set([row.runtimeKey]);
+  const fixture = createProgressMonitorFixture([row], parked);
+  const read = () => readHostedRuntimeProgressHealth({ now, prisma: fixture.prisma });
+  expect(await read()).toMatchObject({ anomalous: false, excludedInactiveLaneCount: 1 });
+  parked.clear();
+  expect(await read()).toMatchObject({ anomalous: true, stalledSystemLaneCount: 1 });
+});
+
 describe("usage-paused default-owned system progress", () => {
   const notification = (runtimeKey = "runtime_paused", overrides: Partial<HostedRuntimeProgressHealthRow> = {}) => ({
     ...progressRow({ runtimeKey, lane: "system", headKind: "assistant.notification.requested",
@@ -303,7 +314,14 @@ describe("hosted runtime progress health", () => {
     }
   });
 
-  it.each(["member.activated", "device-sync.wake", "meal-photo.captured"])("defers imported %s behind a current foreground checkpoint only until its deadline", (headKind) => {
+  it.each([
+    "member.activated",
+    "device-sync.wake",
+    "meal-photo.captured",
+    "clinical-records.sync-requested",
+    "clinical-records.apple-batch",
+    "clinical-records.enrichment-requested",
+  ])("defers imported %s behind a current foreground checkpoint only until its deadline", (headKind) => {
     const row = progressRow({
       progressOriginAt: "2026-08-10T15:30:00Z", lane: "system", runtimeKey: "runtime_a",
       headKind, workspaceCheckpointedAt: instant("2026-08-10T15:40:00Z"),
@@ -339,6 +357,46 @@ describe("hosted runtime progress health", () => {
     ]) {
       expect(summarize({ ...row, ...override }).anomalous).toBe(true);
     }
+    // Lightweight canonical receipt-log status commits advance checkpointed_at
+    // without compacting the snapshot, so deferral holds until the deadline.
+    expect(summarize({
+      ...row,
+      workspaceCheckpointedAt: instant("2026-08-10T15:59:30Z"),
+      workspaceCanonicalReceiptLogPending: true,
+    }).anomalous).toBe(false);
+    expect(summarize({
+      ...row,
+      workspaceCheckpointedAt: instant("2026-08-10T15:59:30Z"),
+      workspaceCanonicalReceiptLogPending: true,
+    }, new Date(+now + 60_001)).anomalous).toBe(true);
+  });
+
+  it("allows a checkpointed recap capacity retry but bounds the time to finish", () => {
+    const origin = +now - 23 * 60_000;
+    const row = {
+      ...progressRow({ progressOriginAt: new Date(origin).toISOString(), lane: "system",
+        runtimeKey: "fixture", headKind: "assistant.notification.requested",
+        workspaceCheckpointedAt: new Date(+now - 7 * 60_000),
+        nextDefaultProcessingWakeAt: new Date(+now - 2 * 60_000),
+        nextDefaultProcessingWakeReason: "assistant", systemMailboxProgressGeneration: 4n }),
+      headDedupeKey: "game-recap:fixture_room",
+    };
+    const stalled = (override: Partial<HostedRuntimeProgressHealthRow>, at = now) =>
+      summarizeHostedRuntimeProgressRows({ activeRuntimeKeys: ["fixture"], rows: [{ ...row, ...override }], now: at }).anomalous;
+    expect(stalled({})).toBe(false);
+    expect(stalled({ headDedupeKey: "game-recap:fixture_room:remake_001" })).toBe(false);
+    expect(stalled({ workspaceCheckpointedAt: now, nextDefaultProcessingWakeAt: new Date(+now + 4 * 60_000) },
+      new Date(origin + 30 * 60_000))).toBe(true);
+    for (const override of [
+      { headDedupeKey: "game-check-in:fixture_room" }, { headDedupeKey: null },
+      { lane: "conversation" }, { headKind: "device-sync.wake" },
+      { pendingCount: 2n, durableHighWaterSeq: 2n }, { workspaceSystemImportedSeq: 0n },
+      { nextDefaultProcessingWakeReason: null }, { systemMailboxProgressGeneration: null },
+      { nextDefaultProcessingWakeAt: null }, { nextDefaultProcessingWakeAt: now },
+      { nextDefaultProcessingWakeAt: new Date(+now - 6 * 60_000) },
+      { workspaceCheckpointedAt: null }, { workspaceCheckpointedAt: new Date(origin) },
+      { workspaceCheckpointedAt: new Date(+now - 16 * 60_000), nextDefaultProcessingWakeAt: new Date(+now - 11 * 60_000) },
+    ]) expect(stalled(override)).toBe(true);
   });
 
   it("classifies every system import and wake-owner diagnostic without identifiers", () => {
@@ -1603,6 +1661,7 @@ function stalledDeviceSyncRow(
 
 function createProgressMonitorFixture(
   initialRows: readonly HostedRuntimeProgressHealthRow[],
+  parked: ReadonlySet<string> = new Set(),
 ) {
   let rows = [...initialRows];
   let state: HostedLinqAlert | null = null;
@@ -1610,8 +1669,9 @@ function createProgressMonitorFixture(
     void query;
     return rows;
   });
-  const hostedMemberFindMany = vi.fn(async () =>
-    [...new Set(rows.map((row) => row.runtimeKey))].map((id) => ({
+  const hostedMemberFindMany = vi.fn(async (args?: { where: { runtimeDormantAt?: null } }) =>
+    [...new Set(rows.map((row) => row.runtimeKey))]
+      .filter((id) => args?.where.runtimeDormantAt !== null || !parked.has(id)).map((id) => ({
       accountGroupMemberships: [],
       billingRef: null,
       billingStatus: "active",

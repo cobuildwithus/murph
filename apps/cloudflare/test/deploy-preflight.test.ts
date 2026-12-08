@@ -1,4 +1,10 @@
 import {
+  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
+  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
+} from "./hosted-execution-fixtures.ts";
+import { generateKeyPairSync } from "node:crypto";
+import {
   HOSTED_RUNTIME_PRIVATE_MEDIA_DELIVERY_ORIGIN,
 } from "@murphai/hosted-execution/runtime-control";
 import {
@@ -20,7 +26,7 @@ import {
 type EnvSource = Readonly<Record<string, string | undefined>>;
 
 const HOSTED_ASSISTANT_MODEL_PRICING_ERROR =
-  "HOSTED_ASSISTANT_MODEL must be one of gpt-6.1-terra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-6-astra, gpt-5.6-luna for hosted AI usage allowance pricing.";
+  "HOSTED_ASSISTANT_MODEL must be one of gpt-6.1-terra, gpt-6.2-sol, gpt-6-luna, gpt-6.2-astra for hosted AI usage allowance pricing.";
 const HOSTED_CONTAINER_ROLLOUT_ERROR =
   "HOSTED_EXECUTION_CONTAINER_ROLLOUT must be 'gradual', 'immediate', or 'worker-only'.";
 
@@ -34,9 +40,9 @@ function createRequiredWorkerDeployEnv(overrides: Record<string, string | undefi
     HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET:
       "private-media-capability-secret-fixture",
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
-    HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: "-----BEGIN PUBLIC KEY-----\\n...\\n-----END PUBLIC KEY-----",
+    HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "cloudflare-automation:v1",
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "{\"kty\":\"EC\",\"crv\":\"P-256\",\"d\":\"secret\",\"x\":\"public-x\",\"y\":\"public-y\"}",
+    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
     HOSTED_CRYPTO_ENV: "production",
     HOSTED_DATABASE_ALERT_ENABLED: "1",
     HOSTED_DATABASE_ALERT_LINQ_CHAT_ID: "chat-test",
@@ -57,15 +63,13 @@ function createRequiredWorkerDeployEnv(overrides: Record<string, string | undefi
     HOSTED_R2_PRESIGN_ACCOUNT_ID: "r2-account",
     HOSTED_R2_PRESIGN_BUCKET_NAME: "bundles",
     HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "r2-signing-fixture",
-    HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+    HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
     HOSTED_ASSISTANT_PROVIDER: "openai",
     HOSTED_ASSISTANT_REASONING_EFFORT: "low",
     HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
     LINQ_API_TOKEN: "linq-token-test",
-    HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-      "provider-egress-signing-secret",
     HOSTED_WEB_BASE_URL: "https://app.example.test",
-    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"public-x\",\"y\":\"public-y\",\"d\":\"private-d\"}",
+    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
     HOSTED_WEB_PRODUCTION_BASE_URL: "https://app.example.test",
     MURPH_DATA_API_KEY: "data-api-key",
     OPENAI_API_KEY: "openai-key",
@@ -129,7 +133,6 @@ describe("deploy preflight helpers", () => {
       "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
       "HOSTED_LOG_FINGERPRINT_SECRET",
       "HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET",
-      "HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET",
       "HOSTED_R2_PRESIGN_ACCESS_KEY_ID",
       "HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY",
       "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
@@ -165,7 +168,7 @@ describe("deploy preflight helpers", () => {
       HOSTED_EXECUTION_VERCEL_OIDC_TEAM_SLUG: "   ",
       HOSTED_WEB_BASE_URL: "   ",
     }, { deployWorker: true })).toThrowError(
-      "Missing required GitHub environment variables for deploy workflow: CF_BUNDLES_PREVIEW_BUCKET CF_PUBLIC_BASE_URL HOSTED_EXECUTION_DEPLOY_CONTEXT HOSTED_WEB_BASE_URL HOSTED_EXECUTION_VERCEL_OIDC_TEAM_SLUG HOSTED_EXECUTION_VERCEL_OIDC_PROJECT_NAME HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID HOSTED_CRYPTO_ENV HOSTED_R2_PRESIGN_ACCOUNT_ID HOSTED_R2_PRESIGN_BUCKET_NAME HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK HOSTED_LOG_FINGERPRINT_SECRET HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET HOSTED_R2_PRESIGN_ACCESS_KEY_ID HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK MURPH_DATA_API_KEY OPENAI_API_KEY",
+      "Missing required GitHub environment variables for deploy workflow: CF_BUNDLES_PREVIEW_BUCKET CF_PUBLIC_BASE_URL HOSTED_EXECUTION_DEPLOY_CONTEXT HOSTED_WEB_BASE_URL HOSTED_EXECUTION_VERCEL_OIDC_TEAM_SLUG HOSTED_EXECUTION_VERCEL_OIDC_PROJECT_NAME HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID HOSTED_CRYPTO_ENV HOSTED_R2_PRESIGN_ACCOUNT_ID HOSTED_R2_PRESIGN_BUCKET_NAME HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK HOSTED_LOG_FINGERPRINT_SECRET HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET HOSTED_R2_PRESIGN_ACCESS_KEY_ID HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK MURPH_DATA_API_KEY OPENAI_API_KEY",
     );
   });
 
@@ -200,7 +203,6 @@ describe("deploy preflight helpers", () => {
       "HOSTED_DATABASE_ALERT_PLANETSCALE_DATABASE_NAME",
       "HOSTED_DATABASE_ALERT_PLANETSCALE_ORGANIZATION",
       "HOSTED_DATABASE_ALERT_LINQ_CHAT_ID",
-      "HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID",
       "HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN",
       "HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN_ID",
       "LINQ_API_TOKEN",
@@ -319,26 +321,74 @@ describe("deploy preflight helpers", () => {
     ]));
   });
 
+  it("rejects classical active Worker keys before deployment", () => {
+    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    for (const [name, value] of [
+      ["HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM", ec.publicKey.export({ format: "pem", type: "spki" })],
+      ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK", JSON.stringify(ec.privateKey.export({ format: "jwk" }))],
+      ["HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK", JSON.stringify(ec.privateKey.export({ format: "jwk" }))],
+      ["HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", JSON.stringify({ v0: ec.publicKey.export({ format: "jwk" }) })],
+    ] as const) {
+      expect(() => assertHostedDeployEnvironment(
+        createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
+      )).toThrow(name);
+    }
+    const mismatchedCallbackPub = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" });
+    expect(() => assertHostedDeployEnvironment(
+      createRequiredWorkerDeployEnv({
+        HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "v2",
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ v2: mismatchedCallbackPub }),
+      }),
+      { deployWorker: true },
+    )).toThrow("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID v2 must match the active public JWK");
+  });
+
+  const authorityEntry = { publicKeyPem: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM, status: "verify_only" };
+  it.each([
+    ["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", authorityEntry],
+    ["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2", authorityEntry],
+    ["HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" })],
+  ] as const)(
+    "enforces the UTF-8 byte limit for %s", (name, entry) => {
+      const ring = JSON.stringify({ ["é".repeat(100)]: entry });
+      const atLimit = ring + " ".repeat(5120 - Buffer.byteLength(ring, "utf8"));
+      const preflight = (value: string) => assertHostedDeployEnvironment(
+        createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
+      );
+      expect(() => preflight(atLimit)).not.toThrow();
+      expect(() => preflight(atLimit + " ")).toThrow(`${name} exceeds the 5120-byte Worker variable limit`);
+    },
+  );
+
+  it.each([
+    "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
+    "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON",
+  ])("counts the full UTF-8 binding including whitespace for %s", name => {
+    const privateJwk = generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" });
+    const raw = name.endsWith("_JWK")
+      ? JSON.stringify({ ...privateJwk, kid: "clé" })
+      : JSON.stringify({ clé: { privateJwk, recipient: "cloudflare-automation-secret", status: "decrypt_only" } });
+    const atLimit = raw + " ".repeat(5120 - Buffer.byteLength(raw));
+    const check = (value: string) => assertHostedDeployEnvironment(
+      createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
+    );
+    expect(() => check(atLimit)).not.toThrow();
+    expect(() => check(atLimit + " ")).toThrow(`${name} exceeds the 5120-byte Worker variable limit`);
+  });
+
   it("accepts non-active hosted crypto standby keyrings", () => {
     expect(() => assertHostedDeployEnvironment(
       createRequiredWorkerDeployEnv({
         HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
           "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/2": {
-            publicKeyPem:
-              "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+            publicKeyPem: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
             status: "verify_only",
           },
         }),
         HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON:
           JSON.stringify({
             "cloudflare-automation:v2": {
-              privateJwk: {
-                crv: "P-256",
-                d: "standby-private-coordinate",
-                kty: "EC",
-                x: "standby-public-x",
-                y: "standby-public-y",
-              },
+              privateJwk: generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" }),
               recipient: "cloudflare-automation-secret",
               status: "decrypt_only",
             },
@@ -925,7 +975,7 @@ describe("deploy preflight helpers", () => {
     expect(
       listHostedDeployEnvironmentInvariantErrors(
         createRequiredWorkerDeployEnv({
-          HOSTED_ASSISTANT_MODEL: "openai/gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "openai/gpt-6.2-sol",
         }),
         { deployWorker: true },
       ),
@@ -938,7 +988,7 @@ describe("deploy preflight helpers", () => {
     expect(
       listHostedDeployEnvironmentInvariantErrors(
         createRequiredWorkerDeployEnv({
-          HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
         }),
         { deployWorker: true },
       ),
@@ -947,7 +997,7 @@ describe("deploy preflight helpers", () => {
     expect(
       listHostedDeployEnvironmentInvariantErrors(
         createRequiredWorkerDeployEnv({
-          HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
           HOSTED_EXECUTION_CONTAINER_ROLLOUT: "gradual",
         }),
         { deployWorker: true },
@@ -957,7 +1007,7 @@ describe("deploy preflight helpers", () => {
     expect(
       listHostedDeployEnvironmentInvariantErrors(
         createRequiredWorkerDeployEnv({
-          HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+          HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
           HOSTED_EXECUTION_CONTAINER_ROLLOUT: "immediate",
         }),
         { deployWorker: true },

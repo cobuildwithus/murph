@@ -8,7 +8,18 @@ vi.mock("@/src/lib/hosted-execution/runtime-owner", () => ({ requireHostedRuntim
 import { recordCompanionHeartbeat, readRuntimeCompanionPresence } from "@/src/lib/companion/presence";
 
 describe("companion contact evidence", () => {
-  beforeEach(() => vi.resetAllMocks());
+  it("rejects a sponsored thread target after runtime and access checks", async () => {
+    m.access.mockResolvedValue({ threadContainer: { memberId: "fixture-room" } });
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]) };
+    m.prisma.mockReturnValue({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) });
+    await expect(readRuntimeCompanionPresence("hbm_room_synthetic", { userId: "hbm_room_synthetic", attemptId: "run_synthetic", generation: "1" }))
+      .rejects.toMatchObject({ code: "INVALID_REQUEST", httpStatus: 400, message: "Companion access requires a private member conversation." });
+    expect(m.runtime).toHaveBeenCalled();
+    expect(m.access).toHaveBeenCalled();
+    expect(m.consent).not.toHaveBeenCalled();
+  });
+
+  beforeEach(() => { vi.resetAllMocks(); m.access.mockResolvedValue({ threadContainer: null }); });
   it("keeps missing, expired, future and background contact separate from foreground evidence", () => {
     const now = new Date("2026-10-01T12:00:00.000Z");
     expect(companionPresence(null, null, now).status).toBe("unknown");
@@ -19,18 +30,37 @@ describe("companion contact evidence", () => {
     expect(companionHeartbeatSchema.safeParse({ state: "foreground", observedAt: now.toISOString() }).success).toBe(false);
   });
   it("uses server receipt time under member authority and preserves foreground evidence on background contact", async () => {
-    const tx = { $queryRaw: vi.fn().mockResolvedValue([]), hostedThreadContainer: { findUnique: vi.fn().mockResolvedValue(null) },
-      hostedMember: { update: vi.fn(), findUniqueOrThrow: vi.fn().mockResolvedValue({ companionLastContactAt: null, companionLastForegroundAt: null }) } };
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedMember: { update: vi.fn().mockResolvedValue({ runtimeDormantAt: null }), findUniqueOrThrow: vi.fn().mockResolvedValue({ companionLastContactAt: null, companionLastForegroundAt: null }) } };
     m.prisma.mockReturnValue({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) });
     await recordCompanionHeartbeat("synthetic", "foreground");
-    expect(tx.hostedMember.update).toHaveBeenLastCalledWith({ where: { id: "synthetic" }, data: { companionLastContactAt: expect.any(Date), companionLastForegroundAt: expect.any(Date) } });
+    expect(tx.hostedMember.update).toHaveBeenLastCalledWith({ select: { runtimeDormantAt: true }, where: { id: "synthetic" }, data: { companionLastContactAt: expect.any(Date), companionLastForegroundAt: expect.any(Date) } });
     await recordCompanionHeartbeat("synthetic", "background");
-    expect(tx.hostedMember.update).toHaveBeenLastCalledWith({ where: { id: "synthetic" }, data: { companionLastContactAt: expect.any(Date) } });
+    expect(tx.hostedMember.update).toHaveBeenLastCalledWith({ select: { runtimeDormantAt: true }, where: { id: "synthetic" }, data: { companionLastContactAt: expect.any(Date) } });
     expect(await readRuntimeCompanionPresence("synthetic", null)).toEqual({ status: "unknown", lastContactAt: null, lastForegroundAt: null });
     expect(m.runtime).toHaveBeenCalledExactlyOnceWith(tx, "synthetic", null);
     tx.hostedMember.update.mockClear();
     m.consent.mockRejectedValue(new Error("consent withdrawn"));
     await expect(recordCompanionHeartbeat("synthetic", "background")).rejects.toThrow("consent withdrawn");
     expect(tx.hostedMember.update).not.toHaveBeenCalled();
+  });
+  it("writes client info in the contact update, preserves it for legacy heartbeats, and clears absent optional values", async () => {
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedMember: { update: vi.fn().mockResolvedValue({ runtimeDormantAt: null }) } };
+    m.prisma.mockReturnValue({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) });
+    const clientInfo = { platform: "ios" as const, version: "1.1.22", build: "109", osVersion: "18.1.0", deviceModel: "iPhone16,2" };
+    await recordCompanionHeartbeat("synthetic", "foreground", clientInfo);
+    expect(tx.hostedMember.update).toHaveBeenCalledExactlyOnceWith({ select: { runtimeDormantAt: true }, where: { id: "synthetic" }, data: {
+      companionLastContactAt: expect.any(Date), companionLastForegroundAt: expect.any(Date),
+      companionAppPlatform: "ios", companionAppVersion: "1.1.22", companionAppBuild: "109",
+      companionOsVersion: "18.1.0", companionDeviceModel: "iPhone16,2",
+    } });
+    await recordCompanionHeartbeat("synthetic", "background", null);
+    expect(tx.hostedMember.update).toHaveBeenLastCalledWith({ select: { runtimeDormantAt: true }, where: { id: "synthetic" }, data: { companionLastContactAt: expect.any(Date) } });
+    await recordCompanionHeartbeat("synthetic", "background", { ...clientInfo, osVersion: null, deviceModel: null });
+    expect(tx.hostedMember.update).toHaveBeenLastCalledWith({ select: { runtimeDormantAt: true }, where: { id: "synthetic" }, data: {
+      companionLastContactAt: expect.any(Date), companionAppPlatform: "ios", companionAppVersion: "1.1.22", companionAppBuild: "109",
+      companionOsVersion: null, companionDeviceModel: null,
+    } });
   });
 });

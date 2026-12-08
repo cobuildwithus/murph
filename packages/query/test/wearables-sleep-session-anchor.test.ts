@@ -5,6 +5,7 @@ import { test, vi } from "vitest";
 import type { CanonicalEntity } from "../src/canonical-entities.ts";
 import { createVaultReadModel } from "../src/model.ts";
 import { collectWearableDataset } from "../src/wearables/candidates.ts";
+import { resolveMetricTolerance } from "../src/wearables/provider-policy.ts";
 import * as sleepAssociation from "../src/wearables/sleep-association.ts";
 import { summarizeWearableDay, summarizeWearableMetricTrend, summarizeWearableSleep } from "../src/wearables.ts";
 
@@ -1110,9 +1111,46 @@ test("daily sleep summary derives stage totals from the selected sleep window in
   assert.deepEqual(night?.lightMinutes.selection.recordIds, ["sample_oura_stage_long_light"]);
 });
 
+test("pre-parsed times give the same sleep window association as the timestamps", () => {
+  const dataset = collectWearableDataset(createVaultReadModel({
+    entities: makeSleepRepairWorkFixture(0),
+    vaultRoot: "browser://synthetic-sleep-repair",
+  }), {});
+  const window = dataset.sleepWindows[0];
+  const metric = dataset.rawMetricCandidates[0];
+  assert.ok(window && metric);
+  const toleranceMs = resolveMetricTolerance("sessionMinutes") * 60000;
+  const startMs = Date.parse(window.startAt ?? "");
+  const endMs = Date.parse(window.endAt ?? "");
+  const at = (ms: number) => new Date(ms).toISOString();
+  const cases: [string | null, boolean][] = [
+    [at(startMs - toleranceMs - 1), false],
+    [at(startMs - toleranceMs), true],
+    [at(startMs + 60000), true],
+    [at(endMs + toleranceMs), true],
+    [at(endMs + toleranceMs + 1), false],
+    ["not a time", false],
+    [null, false],
+  ];
+  for (const candidateWindow of [window, { ...window, startAt: "not a time" }, { ...window, endAt: null }]) {
+    const insideWindow = sleepAssociation.sleepWindowTimeTest(candidateWindow);
+    for (const [occurredAt, inside] of cases) {
+      // No external reference, so only the time half can associate the pair.
+      const candidate = { ...metric, externalRef: null, occurredAt };
+      const expected = candidateWindow === window && inside;
+      assert.equal(sleepAssociation.sleepMetricBelongsToWindow(candidate, candidateWindow), expected, String(occurredAt));
+      assert.equal(
+        sleepAssociation.sleepMetricBelongsToWindow(candidate, candidateWindow, insideWindow, Date.parse(occurredAt ?? "")),
+        expected,
+        String(occurredAt),
+      );
+    }
+  }
+});
+
 test("sleep repair skips window association when no zero sleep total exists", () => {
   const entities = makeSleepRepairWorkFixture(400);
-  const associated = vi.spyOn(sleepAssociation, "sleepMetricAssociatedWithWindow");
+  const associated = vi.spyOn(sleepAssociation, "sleepMetricBelongsToWindow");
   try {
     const dataset = collectWearableDataset(createVaultReadModel({
       entities,
@@ -1142,7 +1180,7 @@ test("unrelated positive metrics do not multiply sleep repair association work",
     entities: input,
     vaultRoot: "browser://synthetic-sleep-repair",
   }), {});
-  const associated = vi.spyOn(sleepAssociation, "sleepMetricAssociatedWithWindow");
+  const associated = vi.spyOn(sleepAssociation, "sleepMetricBelongsToWindow");
   try {
     const sparse = collect(entities);
     const sparseWork = associated.mock.calls.length;
@@ -1205,7 +1243,7 @@ test("one invalid zero total does not scan awake history for unrelated sleep win
       sourceProviderSlug: "apple-health-kit", value: 20,
     }));
   }
-  const associated = vi.spyOn(sleepAssociation, "sleepMetricAssociatedWithWindow");
+  const associated = vi.spyOn(sleepAssociation, "sleepMetricBelongsToWindow");
   try {
     const dataset = collectWearableDataset(createVaultReadModel({
       entities, vaultRoot: "browser://synthetic-sparse-sleep-repair",
@@ -1233,7 +1271,7 @@ test("non-Apple zero totals do not activate Apple sleep repair", () => {
     occurredAt: "2026-02-10T07:00:00.000Z", recordedAt: "2026-02-10T08:00:00.000Z",
     resourceId: "repair-work-window", sourceProviderSlug: "whoop", value: 0,
   }));
-  const associated = vi.spyOn(sleepAssociation, "sleepMetricAssociatedWithWindow");
+  const associated = vi.spyOn(sleepAssociation, "sleepMetricBelongsToWindow");
   try {
     const dataset = collectWearableDataset(createVaultReadModel({
       entities, vaultRoot: "browser://synthetic-provider-sleep-repair",

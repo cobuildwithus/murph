@@ -47,6 +47,9 @@ const INTEGRATIONS_CONNECT_PATH_PATTERN =
   /^\/integrations\/connect\/cai_[A-Za-z0-9_-]{32}$/u;
 const SETTINGS_DATA_PRIVACY_PATH = "/settings/data-privacy";
 const SETTINGS_PATH = "/settings";
+// Signing in again only sets up or recovers a Murph passkey, which an email
+// code alone cannot do: the assistant may be able to read that inbox.
+const REAUTHENTICATION_METHODS = ["phone", "telegram"] as const;
 const HOSTED_USAGE_CREDIT_PURCHASE_ID_PATTERN = /^hucp_[A-Za-z0-9_-]{16}$/u;
 
 interface AuthContextValue {
@@ -180,15 +183,13 @@ export function AuthProvider({
       return;
     }
 
-    if (
-      (dashboardRoute && isHostedOnboardingAccessibleStage(payload.stage))
-      || shouldResumeCurrentAuthUrl(payload)
-    ) {
+    const accessible = isHostedOnboardingAccessibleStage(payload.stage);
+    if ((dashboardRoute && accessible) || shouldResumeCurrentAuthUrl(accessible)) {
       navigateHostedAuthRedirect(readCurrentBrowserPath());
       return;
     }
 
-    if (isHostedOnboardingAccessibleStage(payload.stage)) {
+    if (accessible) {
       navigateHostedAuthRedirect(HOSTED_APP_HOME_PATH);
       return;
     }
@@ -215,6 +216,7 @@ export function AuthProvider({
       {children}
       <AuthDialog
         open={open}
+        methods={authIntent === "reauthenticate" ? REAUTHENTICATION_METHODS : undefined}
         reauthenticate={authIntent === "reauthenticate"}
         onReauthenticated={handleReauthenticated}
         title={authIntent === "data-privacy"
@@ -225,7 +227,7 @@ export function AuthProvider({
         description={authIntent === "data-privacy"
           ? "Use the email address or phone number already linked to your Murph account."
           : authIntent === "reauthenticate"
-            ? "Use a sign-in method already linked to this account. Then add your Murph passkey and confirm the request."
+            ? "Use the phone number or Telegram already linked to this account. Then add your Murph passkey."
           : authenticated
             ? "Verify this device to manage secure approvals."
             : undefined}
@@ -239,195 +241,47 @@ export function AuthProvider({
   );
 }
 
-function shouldResumeCurrentAuthUrl(payload: HostedAuthenticationCompletionPayload): boolean {
-  return (
-    shouldResumeCurrentActionApprovalUrl(payload)
-    || shouldResumeCurrentConnectIndexUrl(payload)
-    || shouldResumeCurrentDeviceConnectIntentUrl(payload)
-    || shouldResumeCurrentClinicalRecordsIndexUrl(payload)
-    || shouldResumeCurrentClinicalRecordsConnectUrl(payload)
-    || shouldResumeCurrentComputerHandoffUrl(payload)
-    || shouldResumeCurrentIntegrationsConnectUrl(payload)
-    || shouldResumeCurrentSettingsDataPrivacyUrl()
-    // Native health-data links must also work before paid onboarding finishes.
-    || (typeof window !== "undefined" && window.location.pathname === SETTINGS_PATH && window.location.search === "")
-    || (typeof window !== "undefined" && window.location.pathname === "/settings/accounts")
-    || shouldResumeCurrentSettingsFamilyInviteReturnUrl(payload)
-    || shouldResumeCurrentSettingsFamilyRecoveryUrl(payload)
-    || shouldResumeCurrentSettingsGroupPaymentUrl(payload)
-    || shouldResumeCurrentSettingsPlanChangeUrl(payload)
-    || shouldResumeCurrentSettingsUsageCreditReturnUrl(payload)
-    || shouldResumeCurrentSettingsUsageRecoveryUrl(payload)
+function shouldResumeCurrentAuthUrl(accessible: boolean): boolean {
+  if (typeof window === "undefined") return false;
+
+  const { pathname, search, hash } = window.location;
+  // These native Settings entries must also work before paid onboarding finishes.
+  if (pathname === SETTINGS_DATA_PRIVACY_PATH || pathname === "/settings/accounts") return true;
+  if (pathname === SETTINGS_PATH) {
+    return search === "" || (accessible && shouldResumeSettingsReturn(new URLSearchParams(search), hash));
+  }
+  return accessible && (
+    pathname === "/connect"
+    || pathname === "/records"
+    || ACTION_APPROVAL_PATH_PATTERN.test(pathname)
+    || COMPUTER_HANDOFF_PATH_PATTERN.test(pathname)
+    || INTEGRATIONS_CONNECT_PATH_PATTERN.test(pathname)
+    || hasStagedClinicalRecordsConnectIntentForCurrentPath()
+    || isClinicalRecordsConnectLauncherForCurrentPath()
   );
 }
 
-function shouldResumeCurrentSettingsFamilyRecoveryUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-  if (typeof window === "undefined" || window.location.pathname !== SETTINGS_PATH) {
-    return false;
-  }
+function shouldResumeSettingsReturn(params: URLSearchParams, hash: string): boolean {
+  if (Array.from(params.keys()).length === 1 && (
+    (hash === "#family" && params.get("familyRecovery") === "true")
+    || (hash === "#subscription" && params.get("usageRecovery") === "true")
+  )) return true;
 
-  const params = new URLSearchParams(window.location.search);
-  return Array.from(params.keys()).length === 1
-    && params.getAll("familyRecovery").length === 1
-    && params.get("familyRecovery") === "true"
-    && window.location.hash === "#family";
+  const checkout = singleParam(params, "usageCheckout");
+  return parseHostedFamilyInviteReturnPath(singleParam(params, HOSTED_FAMILY_INVITE_RETURN_PARAM)) !== null
+    || singleParam(params, HOSTED_START_PAID_GROUP_RETURN_PARAM) === HOSTED_START_PAID_GROUP_RETURN_VALUE
+    || parseHostedBillingPlanChangeReturnValue(singleParam(params, HOSTED_BILLING_PLAN_CHANGE_RETURN_PARAM)) !== null
+    || ((checkout === "success" || checkout === "cancel")
+      && HOSTED_USAGE_CREDIT_PURCHASE_ID_PATTERN.test(singleParam(params, "usagePurchase") ?? ""));
 }
 
-function shouldResumeCurrentSettingsFamilyInviteReturnUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined" || window.location.pathname !== SETTINGS_PATH) {
-    return false;
-  }
-
-  const returnValues = new URLSearchParams(window.location.search).getAll(
-    HOSTED_FAMILY_INVITE_RETURN_PARAM,
-  );
-  return returnValues.length === 1
-    && parseHostedFamilyInviteReturnPath(returnValues[0]) !== null;
-}
-
-function shouldResumeCurrentSettingsUsageRecoveryUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-  if (typeof window === "undefined" || window.location.pathname !== SETTINGS_PATH) {
-    return false;
-  }
-
-  const params = new URLSearchParams(window.location.search);
-  return Array.from(params.keys()).length === 1
-    && params.getAll("usageRecovery").length === 1
-    && params.get("usageRecovery") === "true"
-    && window.location.hash === "#subscription";
-}
-
-function shouldResumeCurrentSettingsUsageCreditReturnUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined" || window.location.pathname !== SETTINGS_PATH) {
-    return false;
-  }
-
-  const params = new URLSearchParams(window.location.search);
-  const checkoutValues = params.getAll("usageCheckout");
-  const purchaseValues = params.getAll("usagePurchase");
-  return (
-    checkoutValues.length === 1
-    && (checkoutValues[0] === "success" || checkoutValues[0] === "cancel")
-    && purchaseValues.length === 1
-    && HOSTED_USAGE_CREDIT_PURCHASE_ID_PATTERN.test(purchaseValues[0] ?? "")
-  );
-}
-
-function shouldResumeCurrentConnectIndexUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  return (
-    isHostedOnboardingAccessibleStage(payload.stage)
-    && typeof window !== "undefined"
-    && window.location.pathname === "/connect"
-  );
-}
-
-function shouldResumeCurrentSettingsPlanChangeUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined" || window.location.pathname !== SETTINGS_PATH) {
-    return false;
-  }
-
-  const returnValues = new URLSearchParams(window.location.search).getAll(
-    HOSTED_BILLING_PLAN_CHANGE_RETURN_PARAM,
-  );
-  return returnValues.length === 1
-    && parseHostedBillingPlanChangeReturnValue(returnValues[0]) !== null;
-}
-
-// Someone returning from Stripe's payment-method page lands on /settings with
-// the payment-return params. Sending them to /home instead would strand the
-// plan choice they just added a card to complete.
-function shouldResumeCurrentSettingsGroupPaymentUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined" || window.location.pathname !== SETTINGS_PATH) {
-    return false;
-  }
-
-  const params = new URLSearchParams(window.location.search);
-  const returnValues = params.getAll(HOSTED_START_PAID_GROUP_RETURN_PARAM);
-  return returnValues.length === 1
-    && returnValues[0] === HOSTED_START_PAID_GROUP_RETURN_VALUE;
-}
-
-function shouldResumeCurrentClinicalRecordsIndexUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  return (
-    isHostedOnboardingAccessibleStage(payload.stage)
-    && typeof window !== "undefined"
-    && window.location.pathname === "/records"
-  );
-}
-
-function shouldResumeCurrentClinicalRecordsConnectUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  return (
-    isHostedOnboardingAccessibleStage(payload.stage)
-    && (
-      hasStagedClinicalRecordsConnectIntentForCurrentPath()
-      || isClinicalRecordsConnectLauncherForCurrentPath()
-    )
-  );
+function singleParam(params: URLSearchParams, name: string): string | null {
+  const values = params.getAll(name);
+  return values.length === 1 ? values[0] : null;
 }
 
 function readCurrentBrowserPath(): string {
   return `${window.location.pathname}${window.location.search}${window.location.hash}`;
-}
-
-function shouldResumeCurrentActionApprovalUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  return ACTION_APPROVAL_PATH_PATTERN.test(window.location.pathname);
-}
-
-function shouldResumeCurrentDeviceConnectIntentUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  return isHostedOnboardingAccessibleStage(payload.stage)
-    && isCurrentDeviceConnectIntentUrl();
 }
 
 function isCurrentDeviceConnectIntentUrl(): boolean {
@@ -441,42 +295,6 @@ function isCurrentDeviceConnectIntentUrl(): boolean {
     && DEVICE_CONNECT_INTENT_CLAIM_PATTERN.test(params.get("deviceConnectIntent") ?? "")
     && params.get("connectSource")?.trim(),
   );
-}
-
-function shouldResumeCurrentComputerHandoffUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  return COMPUTER_HANDOFF_PATH_PATTERN.test(window.location.pathname);
-}
-
-function shouldResumeCurrentIntegrationsConnectUrl(
-  payload: HostedAuthenticationCompletionPayload,
-): boolean {
-  if (!isHostedOnboardingAccessibleStage(payload.stage)) {
-    return false;
-  }
-
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  return INTEGRATIONS_CONNECT_PATH_PATTERN.test(window.location.pathname);
-}
-
-function shouldResumeCurrentSettingsDataPrivacyUrl(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  return window.location.pathname === SETTINGS_DATA_PRIVACY_PATH;
 }
 
 function readDeviceConnectIntentHashParams(hash: string | undefined): URLSearchParams | null {

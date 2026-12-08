@@ -1,3 +1,10 @@
+import { RequestInputError } from "@murphai/hosted-execution/request-input";
+import { observeHostedLinqGroupRiskWebhook, recordHostedLinqGroupRosterEvidenceAfterCommit } from "./linq-group-risk-webhook";
+import { hasHostedLinqBlockedHandle } from "../hosted-routing/linq-handle-block";
+import { readHostedLinqSenderBlockWebhookResponse } from "./linq-sender-block";
+import { readHostedLinqGroupLeftWebhookResponse, scheduleHostedLinqGroupLeaveAfterCommit } from "./linq-group-leave-webhook";
+import { readHostedLinqGroupLeave, type HostedLinqGroupRosterRejection } from "../hosted-routing/linq-group-leave";
+import { prepareHostedLinqGroupMoveIngress, type PreparedHostedLinqGroupMoveIngress } from "../hosted-routing/linq-group-line-move-ingress";
 import { prepareGameChatInvite } from "../game/chat-membership";
 import { queueHostedLinqHomeContactCardAfterDelivery } from "./linq-contact-card-delivery";
 import { maybeScheduleHostedLinqAckReaction } from "./linq-ack-reaction";
@@ -7,6 +14,12 @@ import type {
   PrismaClient,
 } from "@prisma/client";
 
+import {
+  createHostedExecutionVercelOidcBearerTokenProvider,
+} from "../hosted-execution/auth-adapter";
+import {
+  readHostedRuntimeTemporalSignalClientIfConfigured,
+} from "../hosted-orchestration/temporal-client";
 import { getPrisma } from "../prisma";
 import {
   requireHostedLinqMessageEditedEvent,
@@ -270,7 +283,15 @@ function isModelAllowedFirstContactAdmission(
   return decision?.kind === "allow" && decision.source === "model";
 }
 
-export async function handleHostedOnboardingLinqWebhook(input: {
+export async function handleHostedOnboardingLinqWebhook(input: Parameters<typeof handleHostedOnboardingLinqWebhookInternal>[0]): Promise<HostedOnboardingLinqWebhookResponse> {
+  try { return await handleHostedOnboardingLinqWebhookInternal(input); }
+  catch (error) {
+    if (isHostedOnboardingError(error) && error.code === "HOSTED_LINQ_GROUP_LEFT") return { ok: true, ignored: true, reason: "group-left" };
+    throw error;
+  }
+}
+
+async function handleHostedOnboardingLinqWebhookInternal(input: {
   rawBody: string;
   webhookReceivedAt?: Date;
   scheduleAfterResponse?: HostedWebhookPostResponseScheduler;
@@ -317,9 +338,12 @@ export async function handleHostedOnboardingLinqWebhook(input: {
       signature: input.signature,
       timestamp: input.timestamp,
     });
+    input.signal?.throwIfAborted();
     eventId = event.event_id;
     eventType = event.event_type;
     eventWebhookVersion = event.webhook_version ?? null;
+    await observeHostedLinqGroupRiskWebhook({ event, prisma: input.prisma, signal: input.signal, scheduleAfterResponse: input.scheduleAfterResponse });
+    const earlyResponse = await handleHostedLinqEarlyWebhook(event, input.prisma);
     messagePartsInspection = inspectHostedLinqMessageReceivedParts(event);
     let affirmativeReaction = false;
     finishHostedOnboardingTiming(verifyTiming, "completed", {
@@ -328,7 +352,6 @@ export async function handleHostedOnboardingLinqWebhook(input: {
       signalAbortedAfterVerify: input.signal?.aborted ?? false,
     });
 
-    const earlyResponse = await handleHostedLinqNonMessageWebhook(event);
     if (earlyResponse) {
       const response = earlyResponse;
       responseReason = response.reason ?? null;
@@ -401,7 +424,6 @@ export async function handleHostedOnboardingLinqWebhook(input: {
       return result.response;
     }
 
-    input.signal?.throwIfAborted();
     const prisma = input.prisma ?? getPrisma();
     if (event.event_type === "message.edited") {
       const { editPlan, wakeHandoffResult } = await handleHostedLinqMessageEditWebhook({
@@ -424,6 +446,10 @@ export async function handleHostedOnboardingLinqWebhook(input: {
       });
       return editPlan.response;
     }
+
+    // Prewarm cold-lambda Temporal client and OIDC bearer token concurrently
+    // with Postgres webhook planning before direct wake / Temporal signal.
+    prewarmHostedLinqWebhookWakeDependenciesBestEffort();
 
     const planningResolution = await resolveHostedLinqPlanningEvent({
       event,
@@ -572,6 +598,7 @@ export async function handleHostedOnboardingLinqWebhook(input: {
             const planPreparedWebhook = () =>
               planHostedOnboardingLinqWebhook({
                 affirmativeReaction,
+                preparedGroupLineMove: preparation.preparedGroupLineMove,
                 event: planningEvent,
                 firstContactAdmissionDecision,
                 ...(planningResolution.initialGroupDisplayName
@@ -582,8 +609,11 @@ export async function handleHostedOnboardingLinqWebhook(input: {
                   : {}),
                 instantStartAllowed,
                 preparedGameInvite: preparation.preparedGameInvite,
+                inactiveRoster: planningResolution.requestLocalGroupRoster?.observation ?? preparation.inactiveRoster,
                 pendingGroupParticipantMemberIds:
                   planningResolution.pendingGroupParticipantMemberIds ?? null,
+                pendingGroupRosterRejection:
+                  planningResolution.pendingGroupRosterRejection,
                 pendingGroupRosterUnavailable:
                   (planningResolution.pendingGroupRosterUnavailable ?? false)
                   || (planningResolution.requestLocalGroupRoster?.observation.handlesComplete === false
@@ -648,7 +678,7 @@ export async function handleHostedOnboardingLinqWebhook(input: {
               });
             }
           },
-          prepare: async ({ attempt }) => {
+          prepare: async ({ attempt, retryTarget }) => {
             const preparation = await prepareHostedLinqThreadRoutingCrypto({
               requirePrivateRouting: attempt > 0,
               ...(attempt === 0 && directPreparationMemberId
@@ -657,6 +687,8 @@ export async function handleHostedOnboardingLinqWebhook(input: {
               event: planningEvent,
               participantMemberIds:
                 planningResolution.pendingGroupParticipantMemberIds ?? [],
+              pendingGroupRosterRejection:
+                planningResolution.pendingGroupRosterRejection,
               pendingGroupRosterUnavailable:
                 planningResolution.pendingGroupRosterUnavailable ?? false,
               prisma,
@@ -672,6 +704,14 @@ export async function handleHostedOnboardingLinqWebhook(input: {
             });
             if (planningEvent.event_type === "message.received") {
               const gameContext = resolveHostedOnboardingLinqMessageContext(planningEvent);
+              if (retryTarget === "inactive_linq_roster") {
+                preparation.inactiveRoster = await getHostedLinqChatSummary({
+                  chatId: gameContext.summary.chatId, timeoutMs: 1_500, signal: input.signal,
+                }).catch((error: unknown) => {
+                  if (input.signal?.aborted) throw error;
+                  return null;
+                });
+              }
               if (!gameContext.summary.isFromMe && gameContext.messageEvent.data.chat?.is_group) preparation.preparedGameInvite =
                 await prepareGameChatInvite(gameContext.summary.text ?? "", gameContext.summary.chatId);
             }
@@ -931,10 +971,15 @@ export async function handleHostedOnboardingLinqWebhook(input: {
       wakeUserPresent: Boolean(plan.wakeHandoffs?.some((handoff) => handoff.userId)),
     });
 
+    scheduleHostedLinqGroupLeaveAfterCommit({ target: plan.postCommitLinqGroupLeave, scheduleAfterResponse: input.scheduleAfterResponse });
+    finishHostedLinqGroupMoveAdoption({ plan, prisma, scheduleAfterResponse: input.scheduleAfterResponse });
     await reconcileHostedLinqGroupRostersAfterCommitBestEffort({
       reconciles: plan.postCommitGroupRosterReconciles ?? [],
       requestLocalRoster: planningResolution.requestLocalGroupRoster,
       scheduleAfterResponse: input.scheduleAfterResponse,
+    });
+    await recordHostedLinqGroupRosterEvidenceAfterCommit({
+      event, requestLocalRoster: planningResolution.requestLocalGroupRoster, scheduleAfterResponse: input.scheduleAfterResponse,
     });
     await reconcileHostedUsageReferralRewardsAfterCommitBestEffort({
       prisma,
@@ -1003,6 +1048,7 @@ export async function handleHostedOnboardingLinqWebhook(input: {
     const wakeHandoffResult = await (async () => {
       try {
         return await maybeHandoffHostedExecutionWebhookWake({
+          prisma,
           webhookReceivedAt: input.webhookReceivedAt,
           ingressTypingAcceptedAt: instantStartTypingHint?.started,
           response: plan.response,
@@ -1297,6 +1343,7 @@ async function handleHostedLinqMessageEditWebhook(input: {
   });
   const wakeHandoff = editPlan.wakeHandoffs?.[0];
   const wakeHandoffResult = await maybeHandoffHostedExecutionWebhookWake({
+    prisma,
     webhookReceivedAt: input.webhookReceivedAt,
     response: editPlan.response,
     scheduleAfterResponse: input.scheduleAfterResponse,
@@ -1444,10 +1491,11 @@ interface HostedLinqPlanningEventResolution {
   event: Parameters<typeof requireHostedLinqMessageReceivedEvent>[0];
   initialGroupDisplayName?: string;
   pendingGroupParticipantMemberIds?: readonly string[];
+  pendingGroupRosterRejection?: HostedLinqGroupRosterRejection;
   pendingGroupRosterUnavailable?: boolean;
   requestLocalGroupRoster?: {
     chatId: string;
-    observation: HostedLinqChatRosterObservation;
+    observation: HostedLinqChatSummary;
   };
   /** The route the resolver already read, reused so warming costs no query. */
   threadRoute: HostedThreadRouteSnapshot | null;
@@ -1563,9 +1611,7 @@ async function resolveHostedLinqPlanningEvent(input: {
           pendingGroupParticipantMemberIds:
             pendingGroupRoster.participantMemberIds,
         }),
-    ...(pendingGroupRoster?.unavailable === true
-      ? { pendingGroupRosterUnavailable: true }
-      : {}),
+    ...readHostedLinqPendingGroupRosterFlags(pendingGroupRoster),
     ...(pendingGroupRoster?.observation == null
       ? {}
       : {
@@ -1578,14 +1624,27 @@ async function resolveHostedLinqPlanningEvent(input: {
   };
 }
 
+function readHostedLinqPendingGroupRosterFlags(
+  roster: { rejection: HostedLinqGroupRosterRejection | null; unavailable: boolean } | null,
+): Pick<
+  HostedLinqPlanningEventResolution,
+  "pendingGroupRosterRejection" | "pendingGroupRosterUnavailable"
+> {
+  return {
+    ...(roster?.rejection ? { pendingGroupRosterRejection: roster.rejection } : {}),
+    ...(roster?.unavailable === true ? { pendingGroupRosterUnavailable: true } : {}),
+  };
+}
+
 async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
   chatId: string;
   summary?: HostedLinqChatSummary | null;
   prisma: PrismaClient;
   signal?: AbortSignal;
 }): Promise<{
-  observation: HostedLinqChatRosterObservation | null;
+  observation: HostedLinqChatSummary | null;
   initialGroupDisplayName: string | null;
+  rejection: HostedLinqGroupRosterRejection | null;
   participantMemberIds: string[] | null;
   unavailable: boolean;
 }> {
@@ -1601,6 +1660,7 @@ async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
       return {
         observation: null,
         initialGroupDisplayName: null,
+        rejection: null,
         participantMemberIds: null,
         unavailable: false,
       };
@@ -1613,6 +1673,7 @@ async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
       return {
         observation: summary,
         initialGroupDisplayName,
+        rejection: null,
         participantMemberIds: null,
         unavailable: true,
       };
@@ -1634,6 +1695,17 @@ async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
       return {
         observation: summary,
         initialGroupDisplayName,
+        rejection: "oversized",
+        participantMemberIds: null,
+        unavailable: false,
+      };
+    }
+    if (await hasHostedLinqBlockedHandle(participantHandles, input.prisma)) {
+      logHostedLinqPendingGroupRoster("blocked_roster");
+      return {
+        observation: summary,
+        initialGroupDisplayName,
+        rejection: "blocked_participant",
         participantMemberIds: null,
         unavailable: false,
       };
@@ -1650,6 +1722,7 @@ async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
     return {
       observation: summary,
       initialGroupDisplayName,
+      rejection: null,
       participantMemberIds: memberIds,
       unavailable: false,
     };
@@ -1661,6 +1734,7 @@ async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
     return {
       observation: null,
       initialGroupDisplayName: null,
+      rejection: null,
       participantMemberIds: null,
       unavailable: true,
     };
@@ -1669,6 +1743,7 @@ async function resolveHostedLinqPendingGroupParticipantMemberIds(input: {
 
 function logHostedLinqPendingGroupRoster(
   outcome:
+    | "blocked_roster"
     | "empty_roster"
     | "oversized_roster"
     | "provider_not_group"
@@ -2032,7 +2107,7 @@ async function ingestHostedLinqParticipantEventDirect(input: {
         return providerResult;
       }
 
-      if (!chatId) {
+      if (!chatId || await readHostedLinqGroupLeave({ chatId, prisma: transaction })) {
         return providerResult;
       }
 
@@ -2248,6 +2323,7 @@ export async function handleHostedOnboardingTelegramWebhook(input: {
   const confirmationDeadlineMs = createHostedPostCommitDeadline(undefined);
   try {
     await maybeHandoffHostedExecutionWebhookWake({
+      prisma,
       webhookReceivedAt: input.webhookReceivedAt,
       response: plan.response,
       scheduleAfterResponse: input.scheduleAfterResponse,
@@ -2361,6 +2437,8 @@ type HostedDirectTelegramRoutingCryptoPreparation =
   | HostedDirectTelegramMemberRoutingCryptoPreparation;
 
 interface HostedThreadRoutingCryptoPreparation {
+  inactiveRoster?: HostedLinqChatRosterObservation | null;
+  preparedGroupLineMove?: PreparedHostedLinqGroupMoveIngress;
   preparedGameInvite?: Awaited<ReturnType<typeof prepareGameChatInvite>>;
   directMailboxPreparationFailure?: unknown;
   pendingGroupSetupPreparationFailure?: unknown;
@@ -2428,11 +2506,52 @@ async function prepareHostedThreadDeliveryRouteAndWarmMailbox(input: {
   return deliveryRouteResult.value;
 }
 
+function finishHostedLinqGroupMoveAdoption(input: {
+  plan: Awaited<ReturnType<typeof planHostedOnboardingLinqWebhook>>;
+  prisma: PrismaClient;
+  scheduleAfterResponse?: HostedWebhookPostResponseScheduler;
+}) {
+  const { plan, prisma } = input;
+  if (plan.postCommitGroupLineMoveId && input.scheduleAfterResponse) {
+    const moveId = plan.postCommitGroupLineMoveId;
+    input.scheduleAfterResponse(async () => {
+      try {
+        const { operateHostedLinqGroupLineMove } = await import("../hosted-ops/linq-group-line-move");
+        await operateHostedLinqGroupLineMove({ operation: "retry_leave", moveId, prisma });
+      } catch {
+        console.warn("Hosted group line move leave remains pending.", { code: "leave_unconfirmed" });
+      }
+    });
+  }
+  // Adoption is committed. Leave is scheduled, but a person's event is not
+  // acknowledged: provider redelivery now finds the ordinary bound route.
+  if (plan.retryAfterGroupLineMoveAdoption) throw hostedOnboardingError({
+    code: "HOSTED_LINQ_GROUP_LINE_MOVE_PENDING", httpStatus: 503, retryable: true,
+    message: "The group route moved. Retry this message on its new route.",
+  });
+}
+
+async function prepareLinqGroupMoveForContext(input: {
+  context: ReturnType<typeof resolveHostedOnboardingLinqMessageContext>;
+  route: HostedThreadRouteSnapshot | null;
+  prisma: PrismaClient;
+}) {
+  const { context } = input;
+  if (!input.route && context.messageEvent.data.chat?.is_group !== true) return undefined;
+  return prepareHostedLinqGroupMoveIngress({
+    service: context.messageEvent.data.service, threadId: context.summary.chatId,
+    eventCreatedAt: context.messageEvent.created_at,
+    recipientPhone: context.recipientPhoneNumber, sender: context.participantContact?.value ?? null,
+    isFromMe: context.summary.isFromMe, route: input.route, prisma: input.prisma,
+  });
+}
+
 async function prepareHostedLinqThreadRoutingCrypto(input: {
   requirePrivateRouting?: boolean;
   directPreparationMemberId?: string;
   event: Parameters<typeof requireHostedLinqMessageReceivedEvent>[0];
   participantMemberIds: readonly string[];
+  pendingGroupRosterRejection?: HostedLinqGroupRosterRejection;
   pendingGroupRosterUnavailable: boolean;
   prisma: PrismaClient;
   reusableDirectCryptoDomainRoots?: {
@@ -2456,9 +2575,13 @@ async function prepareHostedLinqThreadRoutingCrypto(input: {
         threadId: context.summary.chatId,
       })
     : input.threadRoute;
+  const preparedGroupLineMove = await prepareLinqGroupMoveForContext({
+    context, route: threadRoute, prisma: input.prisma,
+  });
+  if (preparedGroupLineMove && preparedGroupLineMove.action !== "continue") return { preparedGroupLineMove };
   if (threadRoute) {
     if (!accountLookupKey) {
-      throw new TypeError(
+      throw new RequestInputError(
         "Hosted Linq thread crypto preparation requires a recipient account lookup key.",
       );
     }
@@ -2480,13 +2603,14 @@ async function prepareHostedLinqThreadRoutingCrypto(input: {
           threadRoute,
         }),
       });
-    return { preparedThreadDeliveryRoute };
+    return { preparedThreadDeliveryRoute, preparedGroupLineMove };
   }
 
   if (context.messageEvent.data.chat?.is_group === true) {
     const admission = await prepareHostedLinqThreadContainerAdmission({
       event: input.event,
       participantMemberIds: input.participantMemberIds,
+      pendingGroupRosterRejection: input.pendingGroupRosterRejection,
       pendingGroupRosterUnavailable: input.pendingGroupRosterUnavailable,
       prisma: input.prisma,
     });
@@ -2504,11 +2628,12 @@ async function prepareHostedLinqThreadRoutingCrypto(input: {
           }
         : {};
     if (!admission.shouldPrepareThreadContainer || !accountLookupKey) {
-      return pendingGroupPreparation;
+      return { ...pendingGroupPreparation, preparedGroupLineMove };
     }
     try {
       return {
         ...pendingGroupPreparation,
+        preparedGroupLineMove,
         preparedThreadContainerCreation:
           await prepareHostedThreadContainerCreation({
             accountLookupKey,
@@ -2521,6 +2646,7 @@ async function prepareHostedLinqThreadRoutingCrypto(input: {
       if (admission.preparedPendingGroupSetup) {
         return {
           ...pendingGroupPreparation,
+          preparedGroupLineMove,
           threadContainerPreparationFailure: error,
         };
       }
@@ -2912,6 +3038,10 @@ export async function runHostedLinqMessageEditPreparedTransaction(input: {
   );
 }
 
+function readHostedPreparationRetryTarget(error: { details?: Record<string, unknown> }): unknown {
+  return error.details?.preparationTarget;
+}
+
 async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
   plan: (input: {
     preparation: HostedThreadRoutingCryptoPreparation;
@@ -2919,9 +3049,11 @@ async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
   }) => Promise<TResult>;
   prepare: (input: {
     attempt: number;
+    retryTarget?: unknown;
   }) => Promise<HostedThreadRoutingCryptoPreparation>;
   prisma: PrismaClient;
 }): Promise<TResult> {
+  let retryTarget: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let preparation: HostedThreadRoutingCryptoPreparation = {};
     const preparationFailures: unknown[] = [];
@@ -2933,7 +3065,7 @@ async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
         (transaction) => input.plan({ preparation, transaction }),
         async () => {
           try {
-            preparation = await input.prepare({ attempt });
+            preparation = await input.prepare({ attempt, retryTarget });
             if (preparation.pendingGroupSetupPreparationFailure !== undefined) {
               pendingGroupSetupPreparationFailure =
                 preparation.pendingGroupSetupPreparationFailure;
@@ -2996,6 +3128,7 @@ async function runHostedThreadRoutingPreparedTransaction<TResult>(input: {
         && isHostedOnboardingError(error)
         && HOSTED_THREAD_ROUTING_PREPARATION_RETRY_CODES.has(error.code)
       ) {
+        retryTarget = readHostedPreparationRetryTarget(error);
         logHostedOnboardingDiagnostic(
           "hosted-onboarding.webhook.thread-routing-preparation-retry",
           {
@@ -3105,27 +3238,23 @@ async function prepareHostedLinqDirectMailboxPayloadRoot(input: {
   }
 
   const context = resolveHostedOnboardingLinqMessageContext(input.event);
-  const activeMemberAccess = readActiveHostedMemberAccess({
+  const accessAllowed = await readActiveHostedMemberAccess({
     memberId,
     prisma: input.prisma,
   });
-  const [routingRecord, accessAllowed, preparedFamilyInvite] =
-    await Promise.all([
-      readHostedMemberRoutingRecord({
-        memberId,
+  const routingRecord = await readHostedMemberRoutingRecord({
+    memberId,
+    prisma: input.prisma,
+  });
+  const preparedFamilyInvite = context.participantContact?.kind === "phone"
+    ? await resolveHostedFamilyPhoneInvitePreparation({
+        acceptedMemberId: memberId,
+        now: new Date(context.occurredAt),
+        phoneNumber: context.participantContact.value,
         prisma: input.prisma,
-      }),
-      activeMemberAccess,
-      context.participantContact?.kind === "phone"
-        ? resolveHostedFamilyPhoneInvitePreparation({
-            acceptedMemberId: memberId,
-            now: new Date(context.occurredAt),
-            phoneNumber: context.participantContact.value,
-            prisma: input.prisma,
-            text: context.summary.text,
-          })
-        : null,
-    ]);
+        text: context.summary.text,
+      })
+    : null;
   // Only Family acceptance consumes the private identity snapshot. Ordinary
   // messages use blind identity/home lookups, revalidated under the locks.
   const identityRecord = preparedFamilyInvite
@@ -3364,9 +3493,27 @@ export async function runHostedOnboardingWebhookTransaction<TResult>(
   }
 }
 
+async function handleHostedLinqEarlyWebhook(event: HostedLinqWebhookEvent, prisma?: PrismaClient): Promise<HostedOnboardingLinqWebhookResponse | null> {
+  return await readHostedLinqSenderBlockWebhookResponse(event, prisma) ?? await readHostedLinqGroupLeftWebhookResponse(event, prisma) ?? await handleHostedLinqNonMessageWebhook(event);
+}
+
 async function handleHostedLinqNonMessageWebhook(event: HostedLinqWebhookEvent): Promise<HostedOnboardingLinqWebhookResponse | null> {
   if (await handleHostedLinqPollWebhook(event)) return { ok: true, ignored: true };
   if (event.event_type !== "chat.typing_indicator.started") return null;
   requireHostedLinqTypingIndicatorStartedEvent(event);
   return { ok: true, ignored: true, reason: "typing-ignored" };
+}
+
+function prewarmHostedLinqWebhookWakeDependenciesBestEffort(): void {
+  try {
+    void readHostedRuntimeTemporalSignalClientIfConfigured().catch(() => undefined);
+  } catch {
+    // Best-effort prewarm only.
+  }
+  try {
+    const tokenProvider = createHostedExecutionVercelOidcBearerTokenProvider();
+    void tokenProvider().catch(() => undefined);
+  } catch {
+    // Best-effort prewarm only.
+  }
 }

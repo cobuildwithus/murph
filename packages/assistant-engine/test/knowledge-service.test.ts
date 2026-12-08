@@ -1,10 +1,11 @@
 import { mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import * as knowledgeQuery from '@murphai/query'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { brotliCompressSync, gzipSync } from 'node:zlib'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   DERIVED_KNOWLEDGE_LOG_PATH,
@@ -40,6 +41,12 @@ afterEach(async () => {
 })
 
 describe('knowledge service helpers', () => {
+  it('rejects blank knowledge search queries', async () => {
+    const vaultRoot = await createKnowledgeVaultRoot('murph-knowledge-empty-search-')
+    await expect(searchKnowledgePages({ query: '   ', vault: vaultRoot }))
+      .rejects.toMatchObject({ code: 'knowledge_search_query_required' })
+  })
+
   it('rejects duplicate slugs with action-specific guidance and page-path context', () => {
     const graph = createKnowledgeGraph([
       createKnowledgeNode({
@@ -136,6 +143,17 @@ describe('knowledge service helpers', () => {
       vault: vaultRoot,
     })
 
+    await expect(tailKnowledgeLog(
+      { limit: Number.NaN, vault: vaultRoot },
+      { readTextFile: async () => 'this markdown has no structured log headings' },
+    )).resolves.toEqual({
+      count: 0,
+      entries: [],
+      limit: 20,
+      logPath: DERIVED_KNOWLEDGE_LOG_PATH,
+      vault: vaultRoot,
+    })
+
     const missingLog = await tailKnowledgeLog(
       { vault: vaultRoot, limit: 5 },
       {
@@ -187,6 +205,8 @@ describe('knowledge service helpers', () => {
       }),
     )
 
+    const validationReads = vi.spyOn(knowledgeQuery, 'readDerivedKnowledgeGraphWithIssues')
+    const rebuildReads = vi.spyOn(knowledgeQuery, 'readDerivedKnowledgeGraph')
     const result = await upsertKnowledgePage(
       {
         body: 'Hydration supports recovery and references [[sleep]].',
@@ -203,6 +223,10 @@ describe('knowledge service helpers', () => {
       },
     )
 
+    expect(validationReads).toHaveBeenCalledTimes(2)
+    expect(rebuildReads).toHaveBeenCalledTimes(1)
+    validationReads.mockRestore()
+    rebuildReads.mockRestore()
     expect(result).toMatchObject({
       bodyLength: 'Hydration supports recovery and references [[sleep]].'.length,
       indexPath: 'derived/knowledge/index.md',

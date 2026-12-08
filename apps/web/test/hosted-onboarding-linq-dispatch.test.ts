@@ -1,3 +1,6 @@
+// This lane exercises unblocked planning; real risk ingress has separate PostgreSQL proof.
+vi.mock("@/src/lib/hosted-onboarding/linq-sender-block", () => ({ readHostedLinqSenderBlockWebhookResponse: vi.fn(async () => null) }));
+vi.mock("@/src/lib/hosted-onboarding/linq-group-risk-webhook", () => ({ observeHostedLinqGroupRiskWebhook: vi.fn(async () => undefined), recordHostedLinqGroupRosterEvidenceAfterCommit: vi.fn(async () => undefined) }));
 import type { HostedLinqChatSummary } from "@/src/lib/hosted-onboarding/linq-client";
 import { linqRoster } from "./support/linq-roster";
 import {
@@ -5,7 +8,7 @@ import {
   type HostedCryptoDomain,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
-import { HostedBillingStatus, type HostedLinqDailyState, type Prisma } from "@prisma/client";
+import { HostedBillingStatus, type HostedLinqDailyState, Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -61,7 +64,7 @@ function buildPreparedDomainRootCandidate(input: {
   const now = "2026-08-13T00:00:00.000Z";
   return {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: "GCP-KMS-ML-DSA-65",
       keyVersionName: "test-authority-key-version",
       signature: "test-authority-signature",
       signedAt: now,
@@ -78,7 +81,7 @@ function buildPreparedDomainRootCandidate(input: {
 }
 
 const mocks = vi.hoisted(() => {
-  const state = {
+  return {
     recordHostedIngressTemporalSignalAccepted: vi.fn(async () => undefined),
     after: vi.fn(),
     getPrisma: vi.fn(),
@@ -96,8 +99,6 @@ const mocks = vi.hoisted(() => {
     runHostedLinqInstantStartDeferredActivationWakeBestEffort: vi.fn(),
     releaseHostedLinqOnboardingLinkNoticeClaim: vi.fn(),
     releaseHostedLinqQuotaReplyNoticeClaim: vi.fn(),
-    drainHostedExecutionOutboxBestEffort: vi.fn(),
-    enqueueHostedExecutionOutbox: vi.fn(),
     finishHostedOnboardingTiming: vi.fn(),
     enforceDirectMailboxPreparation: false,
     hostedOnboardingEnvironment: {
@@ -181,25 +182,12 @@ const mocks = vi.hoisted(() => {
     readHostedMailboxItemByDedupeKey: vi.fn(
       async (): Promise<{ id: string } | null> => null,
     ),
-    readHostedMailboxItemOwnerById: vi.fn(async (input: { mailboxItemId: string }) => ({
-      id: input.mailboxItemId,
-      userId: "member_123",
-    })),
     planHostedLinqMessageEditedWebhook: vi.fn(),
     appendHostedMailboxEnvelopeTx: vi.fn(async (input: {
-      dispatch?: { eventId: string };
-      envelope?: { eventId: string };
-      eventId?: string;
+      envelope: { eventId: string; message?: unknown };
       tx?: unknown;
-      wake?: { eventId: string };
     }) => {
-      await state.enqueueHostedExecutionOutbox(input);
-      const eventId = typeof input.eventId === "string"
-        ? input.eventId
-        : input.dispatch?.eventId ?? input.envelope?.eventId ?? input.wake?.eventId;
-      if (!eventId) {
-        throw new Error("Expected a hosted mailbox append eventId.");
-      }
+      const eventId = input.envelope.eventId;
       return {
         item: {
           dedupeKey: eventId,
@@ -240,8 +228,6 @@ const mocks = vi.hoisted(() => {
     unwrapHostedDomainRootForWebByRootKeyId: vi.fn(),
     unwrapHostedDomainRootsForWebByRootKeyIds: vi.fn(),
   };
-
-  return state;
 });
 
 const HOME_REDIRECT_EXPLICIT_RESEND_PATTERN =
@@ -287,7 +273,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", async () => {
     appendHostedMailboxEnvelopeWithPreparedCryptoTx:
       mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx,
     readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-    readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
   };
 });
 
@@ -817,6 +802,8 @@ type HostedAccountGroupMembershipFixture = {
 };
 
 type PrismaFixtureBase = {
+  hostedLinqGroupSighting?: { updateMany: MockedFunction };
+  hostedLinqGroupLeave?: { findFirst: MockedFunction; createMany: MockedFunction };
   $executeRaw?: MockedFunction;
   $queryRaw?: MockedFunction;
   $transaction?: MockedFunction;
@@ -832,6 +819,10 @@ type PrismaFixtureBase = {
   hostedLinqDelivery?: HostedLinqDeliveryFixture;
   hostedLinqFirstContactAdmissionBudget?: HostedLinqFirstContactAdmissionBudgetFixture;
   hostedLinqFirstContactAdmissionDecision?: HostedLinqFirstContactAdmissionDecisionFixture;
+  hostedLinqGroupLineMove?: {
+    findMany: MockedFunction;
+    findFirst: MockedFunction;
+  };
   hostedLinqLine?: HostedLinqLineFixture;
   hostedLinqProviderEvent?: HostedLinqProviderEventFixture;
   hostedMember?: HostedMemberFixture;
@@ -905,25 +896,7 @@ async function createDirectRootPreparationFailureFixture(input: {
     }
     return defaultUnwrapRoot(...args);
   });
-  const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-    linqChatIdEncrypted: await encryptHostedWebNullableString({
-      field: "hosted-member-routing.home-linq-chat-id",
-      memberId: "member_123",
-      value: "chat_123",
-    }),
-    linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-    linqParticipantContactKind: "phone",
-    linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-      "+15551234567",
-    ),
-    linqRecipientPhoneEncrypted: null,
-    linqRecipientPhoneLookupKey: null,
-    memberId: "member_123",
-    pendingLinqChatIdEncrypted: null,
-    pendingLinqRecipientPhoneEncrypted: null,
-    telegramUserIdEncrypted: null,
-    telegramUserLookupKey: null,
-  });
+  const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
   const prisma = asPrismaTransactionClient({
     hostedGroupMember: {
       findUnique: vi.fn().mockResolvedValue(null),
@@ -987,42 +960,10 @@ async function createDirectPreparationTransitionFixture(input: {
   existingPhone?: boolean;
 } = {}) {
   mocks.enforceDirectMailboxPreparation = true;
-  const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-    linqChatIdEncrypted: await encryptHostedWebNullableString({
-      field: "hosted-member-routing.home-linq-chat-id",
-      memberId: "member_123",
-      value: "chat_123",
-    }),
-    linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-    linqParticipantContactKind: "phone",
-    linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-      "+15551234567",
-    ),
-    linqRecipientPhoneEncrypted: null,
-    linqRecipientPhoneLookupKey: null,
-    memberId: "member_123",
-    pendingLinqChatIdEncrypted: null,
-    pendingLinqRecipientPhoneEncrypted: null,
-    telegramUserIdEncrypted: null,
-    telegramUserLookupKey: null,
-  });
-  const hostedLinqDeliveryFindMany = vi.fn().mockResolvedValue([{
-    groupJoinOutreach: {
-      id: "hgrpjoa_activation_transition",
-      offer: {
-        group: {
-          id: "hgrp_activation_transition",
-          joinCode: "join_activation_transition",
-          runtimeMember: { suspendedAt: null },
-          runtimeMemberId: "member_group_runtime",
-        },
-        revokedAt: null,
-      },
-    },
-    groupJoinOutreachId: "hgrpjoa_activation_transition",
-    id: "hld_group_opener_activation_transition",
-    linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-    phoneNumberLookupKey: createHostedPhoneLookupKey("+15550000000"),
+  const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
+  const readGroupJoinOutreachQuery = vi.fn().mockResolvedValue([{
+    joinCode: "join_activation_transition",
+    outreachId: "hgrpjoa_activation_transition",
   }]);
   const hostedInviteCreate = vi.fn().mockImplementation(async ({ data }) => data);
   const groupOffer = {
@@ -1052,7 +993,7 @@ async function createDirectPreparationTransitionFixture(input: {
     hostedLinqDelivery: {
       create: vi.fn().mockResolvedValue({ id: "delivery_created" }),
       findFirst: vi.fn().mockResolvedValue(null),
-      findMany: hostedLinqDeliveryFindMany,
+      findMany: vi.fn().mockResolvedValue([]),
       findUnique: vi.fn().mockResolvedValue(null),
       update: vi.fn().mockResolvedValue({}),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -1078,6 +1019,16 @@ async function createDirectPreparationTransitionFixture(input: {
     },
     hostedMemberRouting,
     hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
+  });
+  const defaultQueryRaw = prisma.$queryRaw.getMockImplementation() as
+    | ((...args: unknown[]) => unknown)
+    | undefined;
+  prisma.$queryRaw.mockImplementation(async (query: readonly string[], ...values: unknown[]) => {
+    const sql = Array.isArray(query) ? query.join(" ").toLowerCase() : "";
+    if (sql.includes("hosted_group_join_outreach")) {
+      return readGroupJoinOutreachQuery(query, ...values);
+    }
+    return defaultQueryRaw ? defaultQueryRaw(query, ...values) : [];
   });
   if (input.existingPhone) {
     const findUnique = vi.mocked(prisma.hostedMemberIdentity!.findUnique!);
@@ -1120,7 +1071,7 @@ async function createDirectPreparationTransitionFixture(input: {
 
   return {
     hostedInviteCreate,
-    hostedLinqDeliveryFindMany,
+    readGroupJoinOutreachQuery,
     hostedMemberRouting,
     prisma,
     providerDomainsAfterTransactionStart,
@@ -1205,8 +1156,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       .mockResolvedValue(undefined);
     mocks.releaseHostedLinqOnboardingLinkNoticeClaim.mockResolvedValue(undefined);
     mocks.releaseHostedLinqQuotaReplyNoticeClaim.mockResolvedValue(undefined);
-    mocks.drainHostedExecutionOutboxBestEffort.mockResolvedValue(undefined);
-    mocks.enqueueHostedExecutionOutbox.mockResolvedValue(undefined);
     mocks.incrementHostedLinqInboundDailyState.mockResolvedValue(makeHostedLinqDailyState());
     mocks.incrementHostedLinqOutboundDailyState.mockResolvedValue(makeHostedLinqDailyState({
       outboundCount: 1,
@@ -1445,6 +1394,32 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
+
+  it.each(["message.sent", "message.delivered", "message.failed"] as const)(
+    "redacts an echoed outbound text at the %s webhook before storage or diagnostics",
+    async eventType => {
+      const prisma = createHostedLinqDeliveryReceiptWebhookPrisma({ sourceRef: "synthetic-delivery", template: null });
+      const event = buildHostedLinqProviderReceiptEvent({
+        eventId: "synthetic-receipt", eventType, messageId: "synthetic-message",
+      });
+      if (!event.data || typeof event.data !== "object") throw new Error("Expected synthetic receipt data.");
+      const text = "Synthetic receipt body sentinel";
+      const rawBody = JSON.stringify({ ...event, data: {
+        ...event.data, parts: [{ type: "text", value: text }], reason: text, error: { message: text },
+      } });
+      const response = await handleHostedOnboardingLinqWebhook({ prisma, rawBody, signature: null, timestamp: null });
+      expect(response).toMatchObject({ ok: true, ignored: true });
+      expect(prisma.hostedLinqProviderEvent?.createMany).toHaveBeenCalled();
+      const writes = [prisma.hostedLinqProviderEvent?.createMany, prisma.hostedLinqDelivery?.updateMany,
+        prisma.hostedLinqAlert?.createMany, mocks.startHostedOnboardingTiming, mocks.finishHostedOnboardingTiming,
+        mocks.logHostedOnboardingDiagnostic, mocks.logHostedOnboardingWarning];
+      for (const write of writes) {
+        if (!vi.isMockFunction(write)) throw new Error("Expected webhook sink spy.");
+        expect(JSON.stringify(write.mock.calls)).not.toContain(text);
+      }
+      expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { template: "instant_first_turn_v1" as const, path: "instant iMessage signup" },
@@ -1965,26 +1940,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         isGroup: false,
       }));
       const prisma = asPrismaTransactionClient({
-        hostedWebhookReceipt: {
-          create: vi.fn().mockResolvedValue({}),
-          findUnique: vi.fn().mockResolvedValue({
-            payloadJson: {
-              eventType: "message.received",
-              receiptAttemptCount: 1,
-              receiptStatus: "processing",
-            },
-          }),
-          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-        },
+        hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
         hostedMember: {
-          findUnique: vi.fn().mockResolvedValue({
-            accountGroupMemberships: [],
-            billingStatus: HostedBillingStatus.active,
-            id: "member_123",
-            invites: [],
-            linqChatId: "chat_123",
-            phoneLookupKey: "+15551234567",
-          }),
+          findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
         },
       });
 
@@ -2007,7 +1965,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         ok: true,
         reason: "wake-appended-active-member",
       });
-      expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+      expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
         expect.objectContaining({
           envelope: expect.objectContaining({
             eventId: "evt_123",
@@ -2082,13 +2040,13 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
       mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockResolvedValueOnce("member_123");
       mocks.claimHostedLinqInstantFirstTurn.mockImplementationOnce(async () => {
-        expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+        expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
         return { attemptedAt: new Date("2026-08-22T21:00:00.000Z"), kind: "generate", opening: { tone: "formal", question: "identity" } };
       });
       mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
         kind: "reply",
         message: "What should I call you, and how old are you?",
-        usage: { requestedModel: "gpt-5.6-luna", response: {} },
+        usage: { requestedModel: "gpt-6-luna", response: {} },
       });
       mocks.completeHostedLinqInstantFirstTurn.mockImplementationOnce(async (input) => ({
         kind: "accepted",
@@ -2103,26 +2061,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       new Error("Chat HTTP must not be an ordinary direct-message dependency"),
     );
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -2148,7 +2089,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       "hosted-onboarding.webhook.linq.chat-classification",
       { outcome: "webhook-direct" },
     );
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
       expect.objectContaining({
         envelope: expect.objectContaining({
           message: expect.objectContaining({
@@ -2162,9 +2103,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       }),
     );
-    const outboxCall = mocks.enqueueHostedExecutionOutbox.mock.calls[0]?.[0];
-    expect(outboxCall?.envelope.message).not.toHaveProperty("accountLookupKey");
-    expect(outboxCall?.envelope.message).not.toHaveProperty("routeAuthority");
+    const appendCall = mocks.appendHostedMailboxEnvelopeTx.mock.calls[0]?.[0];
+    expect(appendCall?.envelope.message).not.toHaveProperty("accountLookupKey");
+    expect(appendCall?.envelope.message).not.toHaveProperty("routeAuthority");
     if (continuation) {
       expect(mocks.claimHostedLinqInstantFirstTurn).toHaveBeenCalledExactlyOnceWith({
         continuationMemberId: "member_123",
@@ -2236,7 +2177,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     );
     expect(prisma.hostedWebhookReceipt?.create).not.toHaveBeenCalled();
     expect(prisma.hostedMember?.findUnique).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
   });
 
@@ -2281,7 +2222,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(prisma.hostedMember?.findUnique).not.toHaveBeenCalled();
       expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
       expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-      expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
       expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
       expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     },
@@ -2303,32 +2243,15 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     })).rejects.toBe(abortReason);
 
     expect(mocks.getHostedLinqChatSummary).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
   });
 
   it("marks Linq reaction eligibility from raw parts before mailbox text compaction", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -2358,7 +2281,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ok: true,
       reason: "wake-appended-active-member",
     });
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
       expect.objectContaining({
         envelope: expect.objectContaining({
           eventId: "evt_text_link_reaction_eligible",
@@ -2422,26 +2345,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       isGroup: false,
     }));
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -2494,17 +2400,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn(),
         upsert: vi.fn(),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -2526,7 +2422,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prisma.hostedMemberRouting.findFirst).not.toHaveBeenCalled();
     expect(prisma.hostedMemberRouting.findUnique).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
@@ -2546,17 +2442,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn(),
         upsert: vi.fn(),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -2584,7 +2470,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prisma.hostedMemberRouting.upsert).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqOutboundDailyState).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
@@ -2610,7 +2496,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("keeps an unknown direct app card without fallback contentless when admission is off", async () => {
     mocks.hostedOnboardingEnvironment.linqFirstContactAdmissionMode = "off";
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -2621,17 +2507,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn().mockResolvedValue(null),
         update: vi.fn(),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -2660,7 +2536,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
     expect(unwrapHostedDomainRootForWeb).not.toHaveBeenCalled();
@@ -2793,17 +2668,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn(),
         upsert: vi.fn(),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -2864,7 +2729,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prisma.hostedMember.create).not.toHaveBeenCalled();
     expect(prisma.hostedInvite.create).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
@@ -2929,7 +2794,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
@@ -2995,27 +2859,10 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("preserves all active-member Linq text parts when the inbound part count exceeds the old cap", async () => {
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3061,27 +2908,10 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("routes an active Linq member's unknown token-shaped text as a normal message", async () => {
     mocks.resolveHostedFamilyInviteTokenForInbound.mockResolvedValueOnce(null);
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3133,27 +2963,10 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("prioritizes active-member Linq text when attachment descriptors arrive first", async () => {
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3210,97 +3023,11 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expectHostedLinqPointerSignalAccepted("evt_attachments_before_text");
   });
 
-  it("compacts active-member Linq messages with oversized content and still appends a wake", async () => {
-    const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
-      hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
-      },
-    });
-
-    await expect(handleHostedOnboardingLinqWebhook({
-      prisma,
-      rawBody: buildHostedLinqWebhookBody({
-        data: {
-          parts: [
-            {
-              type: "text",
-              value: "x".repeat((128 * 1024) + 1),
-            },
-          ],
-        },
-        eventId: "evt_oversized_parts",
-      }),
-      signature: null,
-      timestamp: null,
-    })).resolves.toMatchObject({
-      ok: true,
-      reason: "wake-appended-active-member",
-    });
-
-    const envelope = mocks.appendHostedMailboxEnvelopeTx.mock.calls[0]?.[0]?.envelope;
-    expect(JSON.stringify(envelope).length).toBeLessThan(128 * 1024);
-    expect(envelope).toEqual(expect.objectContaining({
-      message: expect.objectContaining({
-        linqMessage: expect.objectContaining({
-          parts: expect.arrayContaining([
-            expect.objectContaining({
-              type: "text",
-              value: expect.stringContaining("[truncated]"),
-            }),
-            expect.objectContaining({
-              type: "text",
-              value: expect.stringContaining("some content truncated"),
-            }),
-          ]),
-        }),
-      }),
-    }));
-    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalled();
-    expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalled();
-    expectHostedLinqReadReceiptSent();
-    expectHostedLinqPointerSignalAccepted("evt_oversized_parts");
-  });
-
   it("preserves active-member Linq link content when truncation is required", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3350,7 +3077,10 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       }),
     }));
+    expect(serializedEnvelope.length).toBeLessThan(128 * 1024);
+    expect(serializedEnvelope).toContain("[truncated]");
     expect(serializedEnvelope).toContain("some content truncated");
+    expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalled();
     expect(serializedEnvelope).not.toContain("cdn.example.test");
     expectHostedLinqReadReceiptSent();
     expectHostedLinqPointerSignalAccepted("evt_link_compaction");
@@ -3358,26 +3088,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("omits signed Linq attachment URLs from active-member mailbox wakes", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3426,26 +3139,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("sends active-member Linq read receipts without durable thread-route authority", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3483,26 +3179,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("can schedule active-member Linq read receipt checks after the webhook response", async () => {
     const scheduledTasks: Array<() => Promise<void>> = [];
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3548,17 +3227,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const scheduledTasks: Array<() => Promise<void>> = [];
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -3697,17 +3366,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findFirst: vi.fn().mockResolvedValue(null),
         updateMany: vi.fn().mockResolvedValue({ count: 0 }),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     await expect(handleHostedOnboardingLinqWebhook({
@@ -3778,26 +3437,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("fails the Linq webhook before read receipt when Temporal signaling fails", async () => {
     mocks.signalHostedMailboxAppendRuntime.mockRejectedValueOnce(new Error("Temporal unavailable"));
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -3831,14 +3473,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("opens a Prisma transaction when dispatching an active-member Linq message from a root client", async () => {
     const transactionReceiptUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
-    const transactionHostedMemberFindUnique = vi.fn().mockResolvedValue({
-      accountGroupMemberships: [],
-      billingStatus: HostedBillingStatus.active,
-      id: "member_123",
-      invites: [],
-      linqChatId: "chat_123",
-      phoneLookupKey: "+15551234567",
-    });
+    const transactionHostedMemberFindUnique = vi.fn().mockResolvedValue(buildActivePhoneMemberFixture());
     const transactionClient = {
       hostedWebhookReceipt: {
         updateMany: transactionReceiptUpdateMany,
@@ -3849,26 +3484,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedMemberRouting,
     };
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
       hostedMemberRouting,
     }, transactionClient);
@@ -3885,7 +3503,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       reason: "wake-appended-active-member",
     });
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
       expect.objectContaining({
         tx: transactionClient,
         envelope: expect.objectContaining({
@@ -3944,7 +3562,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(hostedWebhookReceiptCreate).not.toHaveBeenCalled();
     expect(hostedWebhookReceiptUpdateMany).not.toHaveBeenCalled();
     expect(hostedMemberFindUnique).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
@@ -3978,7 +3596,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(hostedWebhookReceiptCreate).not.toHaveBeenCalled();
     expect(hostedWebhookReceiptUpdateMany).not.toHaveBeenCalled();
     expect(hostedMemberFindUnique).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
@@ -3990,37 +3608,13 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         updateMany: transactionReceiptUpdateMany,
       },
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     };
     const prisma = withPrismaTransaction({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     }, transactionClient);
 
@@ -4036,7 +3630,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       timestamp: null,
     });
 
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
       expect.objectContaining({
         envelope: expect.objectContaining({
           eventId: "evt_456",
@@ -4055,17 +3649,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("ignores suspended Linq members before dispatching or inviting", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -4106,34 +3690,17 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ok: true,
       reason: "suspended-member",
     });
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
   it("does not send a Linq read receipt when active-member mailbox persistence fails", async () => {
-    mocks.enqueueHostedExecutionOutbox.mockRejectedValueOnce(new Error("mailbox append failed"));
+    mocks.appendHostedMailboxEnvelopeTx.mockRejectedValueOnce(new Error("mailbox append failed"));
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          linqChatId: "chat_123",
-          phoneLookupKey: "+15551234567",
-        }),
+        findUnique: vi.fn().mockResolvedValue(buildActivePhoneMemberFixture()),
       },
     });
 
@@ -4165,17 +3732,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -4203,7 +3760,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(hostedMemberRouting.upsert).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
 
@@ -4226,17 +3782,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -4257,7 +3803,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(hostedMemberRouting.upsert).toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledOnce();
     expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledOnce();
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledOnce();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
 
@@ -4298,17 +3843,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -4389,17 +3924,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -4439,17 +3964,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -4485,7 +4000,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const { resolveHostedLinqDirectPreparationMemberId } = await vi.importActual<
       typeof import("@/src/lib/hosted-onboarding/webhook-provider-linq")
     >("@/src/lib/hosted-onboarding/webhook-provider-linq");
-    const { prisma, hostedMemberRouting, hostedLinqDeliveryFindMany, providerDomainsAfterTransactionStart, restoreRootMock } =
+    const { prisma, hostedMemberRouting, readGroupJoinOutreachQuery, providerDomainsAfterTransactionStart, restoreRootMock } =
       await createDirectPreparationTransitionFixture();
     const record = await hostedMemberRouting.findUnique({ where: { memberId: "member_123" } });
     if (!record) throw new Error("Expected the existing routing fixture.");
@@ -4508,7 +4023,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     } });
     hostedMemberRouting.findUnique.mockClear();
     hostedMemberRouting.upsert.mockClear();
-    hostedLinqDeliveryFindMany.mockResolvedValue([]);
+    readGroupJoinOutreachQuery.mockResolvedValue([]);
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockImplementation(
       resolveHostedLinqDirectPreparationMemberId,
     );
@@ -4523,7 +4038,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId).toHaveBeenCalledOnce();
       expect(prisma.hostedMemberIdentity!.findMany).toHaveBeenCalledTimes(2);
       expect(hostedMemberRouting.findMany).toHaveBeenCalledTimes(2);
-      expect(hostedMemberRouting.findUnique).toHaveBeenCalledTimes(2);
+      expect(hostedMemberRouting.findUnique).toHaveBeenCalledOnce();
+      expect(hostedMemberRouting.findFirst).not.toHaveBeenCalled();
       expect(prisma.$transaction).toHaveBeenCalledOnce();
       expect(providerDomainsAfterTransactionStart).toEqual([]);
       if (continuationCandidate) {
@@ -4552,9 +4068,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("does not reuse a missing continuation member when direct preparation can discover it", async () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
-    const { prisma, hostedLinqDeliveryFindMany, providerDomainsAfterTransactionStart, restoreRootMock } =
+    const { prisma, readGroupJoinOutreachQuery, providerDomainsAfterTransactionStart, restoreRootMock } =
       await createDirectPreparationTransitionFixture();
-    hostedLinqDeliveryFindMany.mockResolvedValue([]);
+    readGroupJoinOutreachQuery.mockResolvedValue([]);
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce("member_123");
@@ -4609,25 +4125,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         return rootKeyId;
       },
     );
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      linqChatIdEncrypted: await encryptHostedWebNullableString({
-        field: "hosted-member-routing.home-linq-chat-id",
-        memberId: "member_123",
-        value: "chat_123",
-      }),
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      linqParticipantContactKind: "phone",
-      linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-        "+15551234567",
-      ),
-      linqRecipientPhoneEncrypted: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId: "member_123",
-      pendingLinqChatIdEncrypted: null,
-      pendingLinqRecipientPhoneEncrypted: null,
-      telegramUserIdEncrypted: null,
-      telegramUserLookupKey: null,
-    });
+    const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const prisma = asPrismaTransactionClient({
       hostedLinqLine: buildUnassignableHostedLinqLineFixture(),
       hostedMember: {
@@ -4717,7 +4215,10 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     }
     expect(hostedMemberRouting.findUnique.mock.calls.filter(([query]) =>
       isFullHostedMemberRoutingRecordQuery(query)
-    )).toHaveLength(4);
+    )).toHaveLength(2);
+    expect(hostedMemberRouting.findMany.mock.calls.filter(([query]) =>
+      isFullHostedMemberRoutingRecordQuery(query)
+    )).toHaveLength(2);
     expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledTimes(1);
   });
 
@@ -4771,25 +4272,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       mocks.lockAndReadActiveHostedDomainRootKeyIdTx
         .mockResolvedValueOnce(activeRootKeyIds[2]);
     }
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      linqChatIdEncrypted: await encryptHostedWebNullableString({
-        field: "hosted-member-routing.home-linq-chat-id",
-        memberId: "member_123",
-        value: "chat_123",
-      }),
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      linqParticipantContactKind: "phone",
-      linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-        "+15551234567",
-      ),
-      linqRecipientPhoneEncrypted: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId: "member_123",
-      pendingLinqChatIdEncrypted: null,
-      pendingLinqRecipientPhoneEncrypted: null,
-      telegramUserIdEncrypted: null,
-      telegramUserLookupKey: null,
-    });
+    const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const prisma = asPrismaTransactionClient({
       hostedLinqLine: buildUnassignableHostedLinqLineFixture(),
       hostedMember: {
@@ -4921,25 +4404,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockResolvedValue(
       "member_123",
     );
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      linqChatIdEncrypted: await encryptHostedWebNullableString({
-        field: "hosted-member-routing.home-linq-chat-id",
-        memberId: "member_123",
-        value: "chat_123",
-      }),
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      linqParticipantContactKind: "phone",
-      linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-        "+15551234567",
-      ),
-      linqRecipientPhoneEncrypted: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId: "member_123",
-      pendingLinqChatIdEncrypted: null,
-      pendingLinqRecipientPhoneEncrypted: null,
-      telegramUserIdEncrypted: null,
-      telegramUserLookupKey: null,
-    });
+    const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const prisma = asPrismaTransactionClient({
       hostedLinqLine: buildUnassignableHostedLinqLineFixture(),
       hostedMember: {
@@ -5045,14 +4510,16 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     };
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock(routingRecord);
     if (scenario === "pending-conflict") {
-      const findFirst = hostedMemberRouting.findFirst.getMockImplementation()!;
+      const findMany = hostedMemberRouting.findMany.getMockImplementation()!;
       let conflictObserved = false;
-      hostedMemberRouting.findFirst.mockImplementation(async (query) => {
-        if (!conflictObserved && query?.where?.NOT && query.where.pendingLinqChatLookupKey) {
+      hostedMemberRouting.findMany.mockImplementation(async (query) => {
+        const records = await findMany(query);
+        if (!conflictObserved && isFullHostedMemberRoutingRecordQuery(query)) {
           conflictObserved = true;
-          return withHostedMemberRoutingMember({ memberId: "synthetic-pending-owner" });
+          return [...records, { memberId: "synthetic-pending-owner", linqChatLookupKey: null,
+            pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123") }];
         }
-        return findFirst(query);
+        return records;
       });
     }
     const prisma = asPrismaTransactionClient({
@@ -5097,30 +4564,37 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     }
   });
 
+  it("keeps the canonical duplicate ahead of changed prepared routing", async () => {
+    const { prisma, hostedMemberRouting, restoreRootMock } = await createDirectPreparationTransitionFixture();
+    mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockResolvedValue("member_123");
+    const findMany = hostedMemberRouting.findMany.getMockImplementation()!;
+    hostedMemberRouting.findMany.mockImplementation(async query => {
+      const records = await findMany(query);
+      return isFullHostedMemberRoutingRecordQuery(query)
+        ? records.map(record => ({ ...record, pendingLinqChatIdEncrypted: "changed-under-lock" }))
+        : records;
+    });
+    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({ id: "synthetic-committed-mailbox-item" });
+    try {
+      await expect(handleHostedOnboardingLinqWebhook({
+        prisma, rawBody: buildHostedLinqWebhookBody({ chatIsGroup: false, eventId: "evt_duplicate_routing_drift" }),
+        signature: null, timestamp: null,
+      })).resolves.toMatchObject({ duplicate: true, reason: "duplicate-webhook-event" });
+      expect(prisma.$transaction).toHaveBeenCalledOnce();
+      expect(hostedMemberRouting.findMany.mock.calls.some(([query]) => isFullHostedMemberRoutingRecordQuery(query))).toBe(true);
+      expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
+      expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
+    } finally {
+      restoreRootMock();
+    }
+  });
+
   it("re-prepares once when the direct routing ciphertext changes under its lock", async () => {
     mocks.enforceDirectMailboxPreparation = true;
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockResolvedValue(
       "member_123",
     );
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      linqChatIdEncrypted: await encryptHostedWebNullableString({
-        field: "hosted-member-routing.home-linq-chat-id",
-        memberId: "member_123",
-        value: "chat_123",
-      }),
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      linqParticipantContactKind: "phone",
-      linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-        "+15551234567",
-      ),
-      linqRecipientPhoneEncrypted: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId: "member_123",
-      pendingLinqChatIdEncrypted: null,
-      pendingLinqRecipientPhoneEncrypted: null,
-      telegramUserIdEncrypted: null,
-      telegramUserLookupKey: null,
-    });
+    const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const defaultFindUnique = hostedMemberRouting.findUnique.getMockImplementation();
     if (!defaultFindUnique) {
       throw new Error("Expected a stateful hosted member routing lookup.");
@@ -5130,14 +4604,16 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       const record = await defaultFindUnique(query);
       if (isFullHostedMemberRoutingRecordQuery(query)) {
         fullRoutingRecordReadCount += 1;
-        if (fullRoutingRecordReadCount === 2 && record) {
-          return {
-            ...record,
-            pendingLinqChatIdEncrypted: "changed-under-lock",
-          };
-        }
       }
       return record;
+    });
+    const defaultFindMany = hostedMemberRouting.findMany.getMockImplementation()!;
+    hostedMemberRouting.findMany.mockImplementation(async query => {
+      const records = await defaultFindMany(query);
+      if (isFullHostedMemberRoutingRecordQuery(query) && ++fullRoutingRecordReadCount === 2) {
+        return records.map(record => ({ ...record, pendingLinqChatIdEncrypted: "changed-under-lock" }));
+      }
+      return records;
     });
     const prisma = asPrismaTransactionClient({
       hostedLinqLine: buildUnassignableHostedLinqLineFixture(),
@@ -5192,48 +4668,23 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.signalHostedMailboxAppendRuntime.mockRejectedValueOnce(
       new Error("Temporal unavailable"),
     );
-    const eligibleGroupDeliveries = [{
-      groupJoinOutreach: {
-        id: "hgrpjoa_later_eligible",
-        offer: {
-          group: {
-            id: "hgrp_later_eligible",
-            joinCode: "join_later_eligible",
-            runtimeMember: { suspendedAt: null },
-            runtimeMemberId: "member_group_runtime",
-          },
-          revokedAt: null,
-        },
-      },
-      groupJoinOutreachId: "hgrpjoa_later_eligible",
-      id: "hld_group_opener_later_eligible",
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      phoneNumberLookupKey: createHostedPhoneLookupKey("+15550000000"),
-    }];
-    const hostedLinqDeliveryFindMany = vi.fn()
+    const readGroupJoinOutreachQuery = vi.fn()
       .mockResolvedValueOnce([])
-      .mockResolvedValue(eligibleGroupDeliveries);
+      .mockResolvedValue([{
+        joinCode: "join_later_eligible",
+        outreachId: "hgrpjoa_later_eligible",
+      }]);
     const hostedInviteCreate = vi.fn().mockImplementation(async ({ data }) => data);
-    const groupOffer = eligibleGroupDeliveries[0]!.groupJoinOutreach.offer;
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      linqChatIdEncrypted: await encryptHostedWebNullableString({
-        field: "hosted-member-routing.home-linq-chat-id",
-        memberId: "member_123",
-        value: "chat_123",
-      }),
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      linqParticipantContactKind: "phone",
-      linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-        "+15551234567",
-      ),
-      linqRecipientPhoneEncrypted: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId: "member_123",
-      pendingLinqChatIdEncrypted: null,
-      pendingLinqRecipientPhoneEncrypted: null,
-      telegramUserIdEncrypted: null,
-      telegramUserLookupKey: null,
-    });
+    const groupOffer = {
+      group: {
+        id: "hgrp_later_eligible",
+        joinCode: "join_later_eligible",
+        runtimeMember: { suspendedAt: null },
+        runtimeMemberId: "member_group_runtime",
+      },
+      revokedAt: null,
+    };
+    const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const prisma = asPrismaTransactionClient({
       hostedGroupMember: {
         findUnique: vi.fn().mockResolvedValue(null),
@@ -5252,7 +4703,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedLinqDelivery: {
         create: vi.fn().mockResolvedValue({ id: "delivery_created" }),
         findFirst: vi.fn().mockResolvedValue(null),
-        findMany: hostedLinqDeliveryFindMany,
+        findMany: vi.fn().mockResolvedValue([]),
         findUnique: vi.fn().mockResolvedValue(null),
         update: vi.fn().mockResolvedValue({}),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -5279,6 +4730,16 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedMemberRouting,
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
+    const defaultQueryRaw = prisma.$queryRaw.getMockImplementation() as
+      | ((...args: unknown[]) => unknown)
+      | undefined;
+    prisma.$queryRaw.mockImplementation(async (query: readonly string[], ...values: unknown[]) => {
+      const sql = Array.isArray(query) ? query.join(" ").toLowerCase() : "";
+      if (sql.includes("hosted_group_join_outreach")) {
+        return readGroupJoinOutreachQuery(query, ...values);
+      }
+      return defaultQueryRaw ? defaultQueryRaw(query, ...values) : [];
+    });
     prisma.$transaction = vi.fn(async (
       callback: (transaction: typeof prisma) => Promise<unknown>,
     ) => callback(prisma));
@@ -5298,7 +4759,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       signature: null,
       timestamp: null,
     })).rejects.toThrow("Temporal unavailable");
-    expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(1);
+    expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(1);
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledTimes(1);
     expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledTimes(1);
@@ -5317,7 +4778,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       reason: "duplicate-webhook-event",
     });
     expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(2);
-    expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(1);
+    expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(1);
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledTimes(1);
     expect(hostedMemberRouting.upsert).toHaveBeenCalledTimes(1);
@@ -5348,7 +4809,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ok: true,
       reason: "sent-signup-link",
     });
-    expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(3);
+    expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(2);
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(2);
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledTimes(1);
     expect(hostedInviteCreate).toHaveBeenCalledTimes(1);
@@ -5360,7 +4821,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("re-prepares an explicit-null direct preflight before active group routing", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -5389,7 +4850,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(mocks.resolveHostedFamilyPhoneInvitePreparation)
         .toHaveBeenCalledOnce();
       expect(mocks.resolveHostedFamilyInviteTokenForInbound).toHaveBeenCalledOnce();
-      expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(2);
+      expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
       expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(1);
       expect(hostedInviteCreate).toHaveBeenCalledTimes(1);
       expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledTimes(1);
@@ -5406,7 +4867,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("prepares stable inactive group-reply routing before the webhook transaction", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -5440,9 +4901,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         });
       expect(hostedMemberRouting.findUnique.mock.calls.filter(([query]) =>
         isFullHostedMemberRoutingRecordQuery(query)
-      )).toHaveLength(2);
+      )).toHaveLength(1);
       expect(providerDomainsAfterTransactionStart).toEqual([]);
-      expect(hostedLinqDeliveryFindMany).toHaveBeenCalledTimes(2);
+      expect(readGroupJoinOutreachQuery).toHaveBeenCalledTimes(1);
       expect(hostedInviteCreate).toHaveBeenCalledTimes(1);
       expect(mocks.appendHostedMailboxEnvelopeWithSourceMessageTx)
         .not.toHaveBeenCalled();
@@ -5617,7 +5078,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(providerDomainsAfterTransactionStart).toEqual([]);
       expect(hostedMemberRouting.findUnique.mock.calls.filter(([query]) =>
         isFullHostedMemberRoutingRecordQuery(query)
-      )).toHaveLength(2);
+      )).toHaveLength(1);
       expect(mocks.appendHostedMailboxEnvelopeWithSourceMessageTx)
         .not.toHaveBeenCalled();
     } finally {
@@ -5703,9 +5164,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   });
 
   it("admits ordinary conversation without unused identity preparation", async () => {
-    const { prisma, hostedLinqDeliveryFindMany, restoreRootMock } =
+    const { prisma, readGroupJoinOutreachQuery, restoreRootMock } =
       await createDirectPreparationTransitionFixture({ existingPhone: true });
-    hostedLinqDeliveryFindMany.mockResolvedValue([]);
+    readGroupJoinOutreachQuery.mockResolvedValue([]);
     mocks.resolveHostedLinqMailboxPayloadRootPrewarmMemberId.mockResolvedValue("member_123");
     const projection = vi.spyOn(memberIdentityStore, "projectHostedMemberIdentityState");
     const identityRoots = vi.spyOn(memberIdentityStore, "readHostedMemberIdentityControlRootKeyIds");
@@ -5833,7 +5294,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("preserves a Family candidate-signing failure before transactional owners", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -5869,7 +5330,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
       expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(1);
       expect(mocks.acceptHostedFamilyInviteFromPhoneTx).not.toHaveBeenCalled();
-      expect(hostedLinqDeliveryFindMany).not.toHaveBeenCalled();
+      expect(readGroupJoinOutreachQuery).not.toHaveBeenCalled();
       expect(hostedInviteCreate).not.toHaveBeenCalled();
       expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
       expect(hostedMemberRouting.upsert).not.toHaveBeenCalled();
@@ -5885,7 +5346,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("fails closed when an active direct member repeatedly receives explicit-null preparation", async () => {
     const {
       hostedInviteCreate,
-      hostedLinqDeliveryFindMany,
+      readGroupJoinOutreachQuery,
       hostedMemberRouting,
       prisma,
       providerDomainsAfterTransactionStart,
@@ -5915,7 +5376,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         .toHaveBeenCalledTimes(2);
       expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(2);
       expect(mocks.resolveHostedFamilyInviteTokenForInbound).not.toHaveBeenCalled();
-      expect(hostedLinqDeliveryFindMany).not.toHaveBeenCalled();
+      expect(readGroupJoinOutreachQuery).not.toHaveBeenCalled();
       expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
       expect(hostedInviteCreate).not.toHaveBeenCalled();
       expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
@@ -5934,7 +5395,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     async (authority) => {
       const {
         hostedInviteCreate,
-        hostedLinqDeliveryFindMany,
+        readGroupJoinOutreachQuery,
         hostedMemberRouting,
         prisma,
         restoreRootMock,
@@ -5981,7 +5442,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
           .toHaveBeenCalledTimes(1);
         expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledTimes(1);
         expect(mocks.resolveHostedFamilyInviteTokenForInbound).not.toHaveBeenCalled();
-        expect(hostedLinqDeliveryFindMany).not.toHaveBeenCalled();
+        expect(readGroupJoinOutreachQuery).not.toHaveBeenCalled();
         expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
         expect(hostedInviteCreate).not.toHaveBeenCalled();
         expect(mocks.appendHostedMailboxEnvelopeWithSourceMessageTx)
@@ -6077,25 +5538,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       throw new Error("Expected the default hosted root unwrap mock.");
     }
     unwrapRoot.mockRejectedValueOnce(preparationError);
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      linqChatIdEncrypted: await encryptHostedWebNullableString({
-        field: "hosted-member-routing.home-linq-chat-id",
-        memberId: "member_123",
-        value: "chat_123",
-      }),
-      linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      linqParticipantContactKind: "phone",
-      linqParticipantContactLookupKey: createHostedPhoneLookupKey(
-        "+15551234567",
-      ),
-      linqRecipientPhoneEncrypted: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId: "member_123",
-      pendingLinqChatIdEncrypted: null,
-      pendingLinqRecipientPhoneEncrypted: null,
-      telegramUserIdEncrypted: null,
-      telegramUserLookupKey: null,
-    });
+    const hostedMemberRouting = createStatefulHostedMemberRoutingMock(await buildPhoneHomeRoutingRow());
     const prisma = asPrismaTransactionClient({
       hostedLinqLine: buildUnassignableHostedLinqLineFixture(),
       hostedMember: {
@@ -6252,7 +5695,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         expect(providerDomainsAfterTransactionStart).toEqual([]);
         expect(prisma.$transaction).toHaveBeenCalledTimes(1);
         expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
-        expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
+        expect(prisma.$executeRaw).toHaveBeenCalledOnce();
         expect(prisma.$executeRaw.mock.calls[0]?.[1]).toBe(
           "phone:+15551234567",
         );
@@ -6312,17 +5755,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -6383,17 +5816,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -6577,17 +6000,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn().mockResolvedValue(null),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -6645,17 +6058,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -6691,7 +6094,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(hostedLinqLine.updateMany).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalled();
     expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
 
@@ -6735,7 +6137,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       }],
     });
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -6743,17 +6145,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -6927,17 +6319,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -7036,17 +6418,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     await expect(handleHostedOnboardingLinqWebhook({
@@ -7101,7 +6473,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     });
     const hostedLinqLine = buildUnassignableHostedLinqLineFixture();
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -7109,17 +6481,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -7178,7 +6540,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       return null;
     });
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -7186,17 +6548,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         create: vi.fn(),
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -7260,7 +6612,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
           : []
     );
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -7273,17 +6625,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn().mockResolvedValue(null),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -7326,7 +6668,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("does not send a generic signup link for unaccepted Family invite tokens", async () => {
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -7334,17 +6676,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         create: vi.fn(),
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -7405,24 +6737,14 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.sendHostedLinqChatMessage.mockRejectedValueOnce(new Error("linq send failed"));
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
     const rawBody = buildHostedLinqWebhookBody({
@@ -7479,7 +6801,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     }));
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -7487,17 +6809,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         create: vi.fn(),
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -7548,23 +6860,13 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     );
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: { create: vi.fn() },
       hostedMember: {
         create: vi.fn(),
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -7601,7 +6903,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
     const memberId = "member_family_draft_recovery";
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
       },
@@ -7616,17 +6918,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
           updatedAt: new Date("2026-03-01T12:00:00.000Z"),
         }),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     };
     const prisma = asPrismaTransactionClient(prismaMocks);
 
@@ -7676,18 +6968,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -7757,8 +7039,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         pendingLinqRecipientPhoneLookupKey: createHostedPhoneLookupKey("+15550000000"),
       }),
     }));
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         chatId: "chat_123",
@@ -7804,7 +7085,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       retryAt: new Date("2026-03-26T12:15:00.000Z"),
     });
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -7858,7 +7139,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       outcome: "incompatible",
     });
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -7910,7 +7191,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     };
     const hostedMemberCreate = vi.fn();
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -7942,17 +7223,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId: "evt_existing_inactive",
@@ -7985,40 +7257,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const eventId = "evt_instant_start_retry";
     const activationEventId = "member.activated:instant-start";
     const durableMailboxDedupeKeys = new Set<string>();
-    const participantContact = createHostedLinqParticipantContact({
-      kind: "phone",
-      value: "+15551234567",
-    });
-    if (!participantContact) {
-      throw new Error("Expected a valid participant contact.");
-    }
-    const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
-      linqChatId: null,
-      linqRecipientPhone: null,
-      memberId,
-      pendingLinqChatId: "chat_123",
-      pendingLinqParticipantContact: participantContact.value,
-      pendingLinqRecipientPhone: "+15550000000",
-      telegramThreadId: null,
-      telegramUserId: null,
-    });
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      ...pendingRoutingPrivate,
-      linqChatLookupKey: null,
-      linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
-      linqParticipantContactKind: null,
-      linqParticipantContactLookupKey: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId,
-      pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      pendingLinqParticipantContactKind: participantContact.kind,
-      pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
-      pendingLinqParticipantContactObservedAt:
-        new Date("2026-03-26T12:00:00.000Z"),
-      pendingLinqRecipientPhoneLookupKey:
-        createHostedPhoneLookupKey("+15550000000"),
-      telegramUserLookupKey: null,
-    });
+    const { hostedMemberRouting } = await createPendingPhoneRoutingFixture(memberId);
     const invite = {
       channel: "linq",
       createdAt: new Date("2026-03-26T12:00:00.000Z"),
@@ -8045,7 +7284,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       updatedAt: new Date("2026-03-26T12:00:00.000Z"),
     }));
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn(async () =>
@@ -8069,10 +7308,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         update: vi.fn(),
       },
       hostedMemberRouting,
-    });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValueOnce({
-      id: "mailbox_item_123",
-      userId: memberId,
     });
     mocks.appendHostedMailboxEnvelopeWithSourceMessageTx.mockImplementation(
       async (input: { envelope: { eventId: string }; tx: unknown }) => {
@@ -8183,40 +7418,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
     const memberId = "member_instant_start_prewarm";
     const eventId = "evt_instant_start_prewarm";
-    const participantContact = createHostedLinqParticipantContact({
-      kind: "phone",
-      value: "+15551234567",
-    });
-    if (!participantContact) {
-      throw new Error("Expected a valid participant contact.");
-    }
-    const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
-      linqChatId: null,
-      linqRecipientPhone: null,
-      memberId,
-      pendingLinqChatId: "chat_123",
-      pendingLinqParticipantContact: participantContact.value,
-      pendingLinqRecipientPhone: "+15550000000",
-      telegramThreadId: null,
-      telegramUserId: null,
-    });
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      ...pendingRoutingPrivate,
-      linqChatLookupKey: null,
-      linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
-      linqParticipantContactKind: null,
-      linqParticipantContactLookupKey: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId,
-      pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      pendingLinqParticipantContactKind: participantContact.kind,
-      pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
-      pendingLinqParticipantContactObservedAt:
-        new Date("2026-03-26T12:00:00.000Z"),
-      pendingLinqRecipientPhoneLookupKey:
-        createHostedPhoneLookupKey("+15550000000"),
-      telegramUserLookupKey: null,
-    });
+    const { hostedMemberRouting } = await createPendingPhoneRoutingFixture(memberId);
     const invite = {
       channel: "linq",
       createdAt: new Date("2026-03-26T12:00:00.000Z"),
@@ -8231,7 +7433,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const callOrder: string[] = [];
     let trialActive = false;
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -8273,10 +7475,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         update: vi.fn(),
       },
       hostedMemberRouting,
-    });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValueOnce({
-      id: "mailbox_item_123",
-      userId: memberId,
     });
     const typingResult = createDeferred<{ ok: boolean; status: number }>();
     mocks.getPrisma.mockReturnValue(prisma);
@@ -8323,7 +7521,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
       kind: "reply",
       message: "Hey! What would you like help with?",
-      usage: { requestedModel: "gpt-5.6-luna", response: {} },
+      usage: { requestedModel: "gpt-6-luna", response: {} },
     });
     mocks.completeHostedLinqInstantFirstTurn.mockResolvedValueOnce({
       kind: "accepted",
@@ -8343,17 +7541,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const response = await handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId,
@@ -8453,40 +7642,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
     const memberId = "member_instant_start_prewarm_fail";
     const eventId = "evt_instant_start_prewarm_fail";
-    const participantContact = createHostedLinqParticipantContact({
-      kind: "phone",
-      value: "+15551234567",
-    });
-    if (!participantContact) {
-      throw new Error("Expected a valid participant contact.");
-    }
-    const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
-      linqChatId: null,
-      linqRecipientPhone: null,
-      memberId,
-      pendingLinqChatId: "chat_123",
-      pendingLinqParticipantContact: participantContact.value,
-      pendingLinqRecipientPhone: "+15550000000",
-      telegramThreadId: null,
-      telegramUserId: null,
-    });
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      ...pendingRoutingPrivate,
-      linqChatLookupKey: null,
-      linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
-      linqParticipantContactKind: null,
-      linqParticipantContactLookupKey: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId,
-      pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      pendingLinqParticipantContactKind: participantContact.kind,
-      pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
-      pendingLinqParticipantContactObservedAt:
-        new Date("2026-03-26T12:00:00.000Z"),
-      pendingLinqRecipientPhoneLookupKey:
-        createHostedPhoneLookupKey("+15550000000"),
-      telegramUserLookupKey: null,
-    });
+    const { hostedMemberRouting } = await createPendingPhoneRoutingFixture(memberId);
     const invite = {
       channel: "linq",
       createdAt: new Date("2026-03-26T12:00:00.000Z"),
@@ -8499,7 +7655,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -8554,17 +7710,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId,
@@ -8593,40 +7740,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
     const memberId = "member_instant_start_typing_stop";
     const eventId = "evt_instant_start_typing_stop";
-    const participantContact = createHostedLinqParticipantContact({
-      kind: "phone",
-      value: "+15551234567",
-    });
-    if (!participantContact) {
-      throw new Error("Expected a valid participant contact.");
-    }
-    const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
-      linqChatId: null,
-      linqRecipientPhone: null,
-      memberId,
-      pendingLinqChatId: "chat_123",
-      pendingLinqParticipantContact: participantContact.value,
-      pendingLinqRecipientPhone: "+15550000000",
-      telegramThreadId: null,
-      telegramUserId: null,
-    });
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      ...pendingRoutingPrivate,
-      linqChatLookupKey: null,
-      linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
-      linqParticipantContactKind: null,
-      linqParticipantContactLookupKey: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId,
-      pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      pendingLinqParticipantContactKind: participantContact.kind,
-      pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
-      pendingLinqParticipantContactObservedAt:
-        new Date("2026-03-26T12:00:00.000Z"),
-      pendingLinqRecipientPhoneLookupKey:
-        createHostedPhoneLookupKey("+15550000000"),
-      telegramUserLookupKey: null,
-    });
+    const { hostedMemberRouting } = await createPendingPhoneRoutingFixture(memberId);
     const invite = {
       channel: "linq",
       createdAt: new Date("2026-03-26T12:00:00.000Z"),
@@ -8639,7 +7753,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -8692,17 +7806,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId,
@@ -8736,40 +7841,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
     const memberId = "member_instant_start_handoff_fail";
     const eventId = "evt_instant_start_handoff_fail";
-    const participantContact = createHostedLinqParticipantContact({
-      kind: "phone",
-      value: "+15551234567",
-    });
-    if (!participantContact) {
-      throw new Error("Expected a valid participant contact.");
-    }
-    const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
-      linqChatId: null,
-      linqRecipientPhone: null,
-      memberId,
-      pendingLinqChatId: "chat_123",
-      pendingLinqParticipantContact: participantContact.value,
-      pendingLinqRecipientPhone: "+15550000000",
-      telegramThreadId: null,
-      telegramUserId: null,
-    });
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      ...pendingRoutingPrivate,
-      linqChatLookupKey: null,
-      linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
-      linqParticipantContactKind: null,
-      linqParticipantContactLookupKey: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId,
-      pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      pendingLinqParticipantContactKind: participantContact.kind,
-      pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
-      pendingLinqParticipantContactObservedAt:
-        new Date("2026-03-26T12:00:00.000Z"),
-      pendingLinqRecipientPhoneLookupKey:
-        createHostedPhoneLookupKey("+15550000000"),
-      telegramUserLookupKey: null,
-    });
+    const { hostedMemberRouting } = await createPendingPhoneRoutingFixture(memberId);
     const invite = {
       channel: "linq",
       createdAt: new Date("2026-03-26T12:00:00.000Z"),
@@ -8783,7 +7855,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     };
     let trialActive = false;
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -8821,10 +7893,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       },
       hostedMemberRouting,
     });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValueOnce({
-      id: "mailbox_item_123",
-      userId: memberId,
-    });
     mocks.ensureHostedLinqInstantStartStarterUsageEnrollment.mockImplementationOnce(
       async () => {
         trialActive = true;
@@ -8845,7 +7913,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
       kind: "reply",
       message: "Hey! What would you like help with?",
-      usage: { requestedModel: "gpt-5.6-luna", response: {} },
+      usage: { requestedModel: "gpt-6-luna", response: {} },
     });
     mocks.completeHostedLinqInstantFirstTurn.mockRejectedValueOnce(
       hostedOnboardingError({
@@ -8860,17 +7928,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId,
@@ -8903,40 +7962,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const memberId = "member_instant_start_follow_up";
     const admissionEventId = "evt_instant_start_original";
     const followUpEventId = "evt_instant_start_follow_up";
-    const participantContact = createHostedLinqParticipantContact({
-      kind: "phone",
-      value: "+15551234567",
-    });
-    if (!participantContact) {
-      throw new Error("Expected a valid participant contact.");
-    }
-    const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
-      linqChatId: null,
-      linqRecipientPhone: null,
-      memberId,
-      pendingLinqChatId: "chat_123",
-      pendingLinqParticipantContact: participantContact.value,
-      pendingLinqRecipientPhone: "+15550000000",
-      telegramThreadId: null,
-      telegramUserId: null,
-    });
-    const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
-      ...pendingRoutingPrivate,
-      linqChatLookupKey: null,
-      linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
-      linqParticipantContactKind: null,
-      linqParticipantContactLookupKey: null,
-      linqRecipientPhoneLookupKey: null,
-      memberId,
-      pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
-      pendingLinqParticipantContactKind: participantContact.kind,
-      pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
-      pendingLinqParticipantContactObservedAt:
-        new Date("2026-03-26T12:00:00.000Z"),
-      pendingLinqRecipientPhoneLookupKey:
-        createHostedPhoneLookupKey("+15550000000"),
-      telegramUserLookupKey: null,
-    });
+    const { hostedMemberRouting, participantContact } = await createPendingPhoneRoutingFixture(memberId);
     const invite = {
       channel: "linq",
       createdAt: new Date("2026-03-26T12:00:00.000Z"),
@@ -8967,7 +7993,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ...data,
     }));
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
@@ -8999,17 +8025,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "One more question" }],
         },
         eventId: followUpEventId,
@@ -9134,77 +8151,33 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     ) {
       throw new Error("Expected group-outreach lookup keys.");
     }
-    const hostedLinqDeliveryFindMany = vi.fn(async ({ where }: {
-      where?: {
-        AND?: Array<{
-          OR?: Array<{
-            linqChatLookupKey?: { in?: string[] };
-          }>;
-        }>;
-        groupJoinOutreach?: {
-          is?: {
-            participantPhoneLookupKey?: { in?: string[] };
-          };
-        };
-        messageLookupKey?: { in?: string[] };
-        source?: string;
-        template?: string;
-      };
-    }) => {
-      const participantPhoneLookupKeys =
-        where?.groupJoinOutreach?.is?.participantPhoneLookupKey?.in ?? [];
-      const linqChatLookupKeys = where?.AND
-        ?.flatMap((condition) => condition.OR ?? [])
-        .flatMap((condition) => condition.linqChatLookupKey?.in ?? [])
-        ?? [];
-      const messageLookupKeys = where?.messageLookupKey?.in ?? [];
-      return where?.source === "hosted_group_join_outreach"
-        && where?.template === "group_join_outreach"
-        && participantPhoneLookupKeys.includes(participantPhoneLookupKey)
-        && linqChatLookupKeys.includes(linqChatLookupKey)
-          ? [{
-              groupJoinOutreach: {
-                id: newerGroupJoinOutreachId,
-                offer: {
-                  group: {
-                    id: newerGroupId,
-                    joinCode: newerGroupJoinCode,
-                    runtimeMember: { suspendedAt: null },
-                    runtimeMemberId: "member_group_runtime_newer",
-                  },
-                  revokedAt: null,
-                },
-              },
-              groupJoinOutreachId: newerGroupJoinOutreachId,
-              id: "hld_group_opener_newer",
-              linqChatLookupKey,
-              messageLookupKey: providerNewerGroupOutreachLookupKey,
-              phoneNumberLookupKey: participantPhoneLookupKey,
-            }, {
-              groupJoinOutreach: {
-                id: groupJoinOutreachId,
-                offer: {
-                  group: {
-                    id: groupId,
-                    joinCode: groupJoinCode,
-                    runtimeMember: { suspendedAt: null },
-                    runtimeMemberId: "member_group_runtime",
-                  },
-                  revokedAt: null,
-                },
-              },
-              groupJoinOutreachId,
-              id: "hld_group_opener",
-              linqChatLookupKey,
-              messageLookupKey: providerGroupOutreachLookupKey,
-              phoneNumberLookupKey: participantPhoneLookupKey,
-            }].filter((delivery) =>
-              messageLookupKeys.includes(delivery.messageLookupKey)
-            )
-          : [];
+    const readGroupJoinOutreachQuery = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const compiled = Prisma.sql(strings, ...values);
+      if (!compiled.sql.toLowerCase().includes("hosted_group_join_outreach")) {
+        return [];
+      }
+      if (
+        !compiled.values.includes("hosted_group_join_outreach")
+        || !compiled.values.includes("group_join_outreach")
+        || !compiled.values.includes(participantPhoneLookupKey)
+        || !compiled.values.includes(linqChatLookupKey)
+      ) {
+        return [];
+      }
+      return [{
+        joinCode: newerGroupJoinCode,
+        messageLookupKey: providerNewerGroupOutreachLookupKey,
+        outreachId: newerGroupJoinOutreachId,
+      }, {
+        joinCode: groupJoinCode,
+        messageLookupKey: providerGroupOutreachLookupKey,
+        outreachId: groupJoinOutreachId,
+      }]
+        .filter((entry) => compiled.values.includes(entry.messageLookupKey))
+        .map(({ joinCode, outreachId }) => ({ joinCode, outreachId }));
     });
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: readGroupJoinOutreachQuery,
       hostedGroupJoinOutreach: {
         findFirst: vi.fn().mockResolvedValue({
           offer: {
@@ -9233,7 +8206,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedLinqDelivery: {
         create: vi.fn().mockResolvedValue({ id: "hld_signup" }),
         findFirst: vi.fn().mockResolvedValue(null),
-        findMany: hostedLinqDeliveryFindMany,
+        findMany: vi.fn().mockResolvedValue([]),
         findUnique: vi.fn().mockResolvedValue(null),
         update: vi.fn().mockResolvedValue(undefined),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -9261,12 +8234,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         transactionOpen = false;
       }
     });
-    mocks.readHostedMailboxItemOwnerById.mockImplementationOnce(
-      async ({ mailboxItemId }: { mailboxItemId: string }) => ({
-        id: mailboxItemId,
-        userId: createdMemberId ?? "member_123",
-      }),
-    );
     mocks.ensureHostedLinqInstantStartStarterUsageEnrollment.mockImplementationOnce(
       async ({ inviteCode, memberId, prisma: enrollmentPrisma }) => {
         expect(transactionOpen).toBe(false);
@@ -9284,17 +8251,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const response = await handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph, what can you do?" }],
           reply_to: {
             message_id: providerGroupOutreachMessageId,
@@ -9401,7 +8359,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
       kind: "reply",
       message: "What would you like help with?",
-      usage: { requestedModel: "gpt-5.6-luna", response: {} },
+      usage: { requestedModel: "gpt-6-luna", response: {} },
     });
     const incomingLinePhone = "+15550000000";
     const fallbackLinePhone = "+15550100001";
@@ -9455,7 +8413,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       return createdInvite;
     });
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: hostedInviteCreate,
@@ -9600,7 +8558,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
       kind: "reply",
       message: "What would you like help with?",
-      usage: { requestedModel: "gpt-5.6-luna", response: {} },
+      usage: { requestedModel: "gpt-6-luna", response: {} },
     });
     const invite = {
       channel: "linq",
@@ -9612,7 +8570,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     };
     let memberCreated = false;
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -9659,17 +8617,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const request = handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId: "evt_instant_start_fallback",
@@ -9788,7 +8737,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -9815,17 +8764,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           parts: [{ type: "text", value: "Hey Murph" }],
         },
         eventId: "evt_model_block_fallback",
@@ -9867,7 +8807,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
       kind: "reply",
       message: "What would you like help with?",
-      usage: { requestedModel: "gpt-5.6-luna", response: {} },
+      usage: { requestedModel: "gpt-6-luna", response: {} },
     });
     mocks.abandonHostedLinqInstantFirstTurn
       .mockRejectedValueOnce(new Error("Synthetic settlement rollback."))
@@ -9896,7 +8836,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       updatedAt: now,
     };
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockImplementation(async () => {
@@ -9923,17 +8863,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       },
     });
     const rawBody = buildHostedLinqWebhookBody({
+      chatIsGroup: false,
       data: {
-        chat: {
-          id: "chat_123",
-          is_group: false,
-          owner_handle: {
-            handle: "+15550000000",
-            id: "handle_owner_123",
-            is_me: true,
-            service: "iMessage",
-          },
-        },
         parts: [{ type: "text", value: "Hey Murph" }],
       },
       eventId: "evt_model_block_replay",
@@ -9976,18 +8907,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("does not create a pending signup route when the inbound Linq line is not assignable", async () => {
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -10052,7 +8973,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqInstantStartPhonePrefixes = ["+1"];
     let createdMemberId: string | null = null;
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(async ({ data }: { data: { memberId: string } }) => ({
           channel: "linq",
@@ -10195,18 +9116,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -10339,18 +9250,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       ...createHostedLinqAdmissionTables({
         onAttemptCreated: () => firstContactAdmissionOrder.push("claim"),
       }),
@@ -10435,14 +9336,13 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         replyToMessageId: "msg_123",
       }),
     );
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
   it("ignores non-phone SMS first contact before invite side effects", async () => {
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedMember: {
         create: vi.fn(),
         findUnique: vi.fn().mockResolvedValue(null),
@@ -10454,17 +9354,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findMany: vi.fn().mockResolvedValue([]),
         upsert: vi.fn(),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -10501,8 +9391,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedMemberRouting.upsert).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -10520,18 +9409,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const boundedRejectedMessageText = rejectedMessageText.slice(0, 2_000);
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -10607,8 +9486,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     });
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -10661,17 +9539,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       return { count: 1 };
     });
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedLinqFirstContactAdmissionDecision: {
         createMany: rootDecisionCreateMany,
         findMany: vi.fn().mockResolvedValue([]),
@@ -10771,18 +9639,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqFirstContactAdmissionMode = "enforce";
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -10849,8 +9707,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedInvite.create).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -10858,18 +9715,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqFirstContactAdmissionMode = "enforce";
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -10947,8 +9794,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedInvite.create).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -10988,17 +9834,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         findUnique: vi.fn(),
         upsert: vi.fn(),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     // Four messages on one day plus one the next: more events than the
@@ -11208,18 +10044,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     await expect(handleHostedOnboardingLinqWebhook({
       prisma,
       rawBody: buildHostedLinqWebhookBody({
+        chatIsGroup: false,
         createdAt: "2026-03-30T13:00:00.000Z",
         data: {
-          chat: {
-            id: "chat_123",
-            is_group: false,
-            owner_handle: {
-              handle: "+15550000000",
-              id: "handle_owner_123",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
           sender_handle: {
             handle: "+15551112222",
             id: "handle_direct_stranger",
@@ -11305,18 +10132,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedLinqFirstContactAdmissionBudget: {
         // Four group offers already used the contact-global lifetime cap.
         count: vi.fn().mockResolvedValue(4),
@@ -11431,7 +10248,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     });
     const inviteCreate = vi.fn().mockResolvedValue(invite);
     const buildDirectAttemptPrisma = () => asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedLinqFirstContactAdmissionBudget: {
         count: vi.fn(async () => budgetRows.length),
@@ -11479,17 +10296,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       handleHostedOnboardingLinqWebhook({
         prisma,
         rawBody: buildHostedLinqWebhookBody({
+          chatIsGroup: false,
           data: {
-            chat: {
-              id: "chat_123",
-              is_group: false,
-              owner_handle: {
-                handle: "+15550000000",
-                id: "handle_owner_123",
-                is_me: true,
-                service: "iMessage",
-              },
-            },
             parts: [{ type: "text", value: "Limited spots left on our program." }],
           },
           eventId: "evt_direct_after_group_allow",
@@ -11544,7 +10352,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqFirstContactAdmissionMode = "enforce";
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: {
         create: vi.fn().mockResolvedValue({}),
         findUnique: vi.fn().mockResolvedValue({
@@ -11615,7 +10423,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.hostedOnboardingEnvironment.linqFirstContactAdmissionMode = "enforce";
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: {
         create: vi.fn().mockResolvedValue({}),
         findUnique: vi.fn().mockResolvedValue({
@@ -11679,7 +10487,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedInvite.create).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -11692,18 +10499,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     });
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedLinqFirstContactAdmissionDecision: {
         createMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn()
@@ -11755,7 +10552,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     mocks.startHostedLinqInstantFirstTurnGeneration.mockResolvedValueOnce({
       kind: "reply",
       message: "What would you like help with?",
-      usage: { requestedModel: "gpt-5.6-luna", response: {} },
+      usage: { requestedModel: "gpt-6-luna", response: {} },
     });
     mocks.classifyHostedLinqFirstContactAdmission.mockRejectedValueOnce(hostedOnboardingError({
       code: "LINQ_FIRST_CONTACT_ADMISSION_CLASSIFIER_UNAVAILABLE",
@@ -11777,18 +10574,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       ...createHostedLinqAdmissionTables(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
@@ -11857,8 +10644,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         replyToMessageId: "msg_123",
       }),
     );
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
     expect(mocks.ensureHostedLinqInstantStartStarterUsageEnrollment)
       .not.toHaveBeenCalled();
@@ -11883,18 +10669,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     });
 
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       ...createHostedLinqAdmissionTables(),
       hostedInvite: {
         create: vi.fn(),
@@ -11931,8 +10707,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedInvite.findFirst).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -11959,7 +10734,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedWebhookReceipt: {
         create: vi.fn().mockResolvedValue({}),
         findUnique: vi.fn().mockResolvedValue({
@@ -12049,26 +10824,15 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         replyToMessageId: "msg_123",
       }),
     );
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
   it("bypasses first-contact admission for known active Linq members", async () => {
     mocks.hostedOnboardingEnvironment.linqFirstContactAdmissionMode = "enforce";
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -12118,18 +10882,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         status: "pending",
       };
       const prismaMocks = {
-        $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-        hostedWebhookReceipt: {
-          create: vi.fn().mockResolvedValue({}),
-          findUnique: vi.fn().mockResolvedValue({
-            payloadJson: {
-              eventType: "message.received",
-              receiptAttemptCount: 1,
-              receiptStatus: "processing",
-            },
-          }),
-          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-        },
+        $queryRaw: vi.fn().mockResolvedValue([]),
+        hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
         hostedInvite: {
           create: vi.fn().mockResolvedValue(invite),
           findFirst: vi.fn().mockResolvedValue(null),
@@ -12193,8 +10947,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
           replyToMessageId: "msg_123",
         }),
       );
-      expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-      expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+      expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     },
   );
 
@@ -12407,18 +11160,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     },
   ])("ignores first-contact phone message with $label before invite side effects", async ({ parts, service }) => {
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -12455,8 +11198,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedInvite.findFirst).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqReadReceipt).not.toHaveBeenCalled();
   });
 
@@ -12518,18 +11260,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -12603,18 +11335,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         : []
     );
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -12709,18 +11431,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     };
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -12843,7 +11555,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       suspendedAt: null,
     };
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -12857,17 +11569,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         update: vi.fn(),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     await expect(handleHostedOnboardingLinqWebhook({
@@ -12982,17 +11684,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     }, transactionClient);
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -13055,18 +11747,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     };
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -13202,7 +11884,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
     const effectId = "linq-invite-signup:member_123:2026-03-26T00:00:00.000Z";
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -13254,17 +11936,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         update: vi.fn(),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     await handleHostedOnboardingLinqWebhook({
@@ -13342,18 +12014,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
   it("keeps all-unassignable first-contact line routing ignored", async () => {
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -13404,18 +12066,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const fallbackLinePhone = "+15550100001";
     const hostedMemberRouting = createStatefulHostedMemberRoutingMock();
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue({
           id: "invite_email",
@@ -13507,18 +12159,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -13579,18 +12221,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     };
     const prismaMocks = {
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn().mockResolvedValue(invite),
         findFirst: vi.fn().mockResolvedValue(null),
@@ -13642,8 +12274,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(prismaMocks.hostedInvite.findFirst).toHaveBeenCalledTimes(1);
     expect(prismaMocks.hostedInvite.create).toHaveBeenCalledTimes(1);
     expect(prismaMocks.hostedMember.create).toHaveBeenCalledTimes(1);
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         chatId: "chat_123",
@@ -13653,252 +12284,18 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     );
   });
 
-  it("redirects active users who text a non-home Murph line without rebinding the home chat", async () => {
-    const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
-      hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          invites: [],
-          phoneLookupKey: "+15551234567",
-          routing: {
-            linqChatIdEncrypted: await encryptHostedWebNullableString({
-              field: "hosted-member-routing.home-linq-chat-id",
-              memberId: "member_123",
-              value: "chat_home",
-            }),
-            linqRecipientPhoneEncrypted: await encryptHostedWebNullableString({
-              field: "hosted-member-routing.home-linq-recipient-phone",
-              memberId: "member_123",
-              value: "+15550100001",
-            }),
-            memberId: "member_123",
-            pendingLinqChatIdEncrypted: null,
-            pendingLinqRecipientPhoneEncrypted: null,
-            telegramUserIdEncrypted: null,
-            telegramUserLookupKey: null,
-          },
-        }),
-      },
-      hostedMemberRouting: {
-        findUnique: vi.fn().mockResolvedValue({
-          linqChatIdEncrypted: await encryptHostedWebNullableString({
-            field: "hosted-member-routing.home-linq-chat-id",
-            memberId: "member_123",
-            value: "chat_home",
-          }),
-          linqRecipientPhoneEncrypted: await encryptHostedWebNullableString({
-            field: "hosted-member-routing.home-linq-recipient-phone",
-            memberId: "member_123",
-            value: "+15550100001",
-          }),
-          memberId: "member_123",
-          pendingLinqChatIdEncrypted: null,
-          pendingLinqRecipientPhoneEncrypted: null,
-          telegramUserIdEncrypted: null,
-          telegramUserLookupKey: null,
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
-        upsert: vi.fn(),
-      },
-    });
-
-    const response = await handleHostedOnboardingLinqWebhook({
-      prisma,
-      rawBody: buildHostedLinqWebhookBody({
-        data: {
-          chat: {
-            id: "chat_other",
-            owner_handle: {
-              handle: "+15550100002",
-              id: "handle_owner_other",
-              is_me: true,
-              service: "sms",
-            },
-          },
-        },
-        eventId: "evt_redirect",
-      }),
-      signature: null,
-      timestamp: null,
-    });
-
-    expect(response).toMatchObject({
-      ok: true,
-      reason: "redirected-to-home-line",
-    });
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        chatId: "chat_other",
-        message: expect.stringContaining("+15550100001"),
-        replyToMessageId: "msg_123",
-      }),
-    );
-    expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: expect.stringMatching(HOME_REDIRECT_EXPLICIT_RESEND_PATTERN),
-      }),
-    );
-    expect(readHostedWebhookSideEffectUpsertCalls(prisma)).toEqual([]);
-    expect(readHostedWebhookReceiptCreateMock(prisma)).not.toHaveBeenCalled();
-    expect(readHostedWebhookReceiptUpdateManyMock(prisma)).not.toHaveBeenCalled();
-    expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
-  });
-
-  it("replies with the billing-inactive notice when a paused legacy member texts their bound home chat", async () => {
-    const fixture = await buildPausedHostedMemberHomeRouteFixture();
-    const scheduledTasks: Array<() => Promise<void>> = [];
-    const prisma = asPrismaTransactionClient({
-      hostedLinqProviderEvent: {
-        createMany: vi.fn().mockResolvedValue({ count: 1 }),
-        findMany: vi.fn().mockResolvedValue([]),
-      },
-      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
-      hostedMember: {
-        findUnique: vi.fn().mockResolvedValue(fixture.member),
-      },
-      hostedMemberRouting: createSingleHostedMemberRoutingMock(fixture.routing),
-    });
-
-    const response = await handleHostedOnboardingLinqWebhook({
-      prisma,
-      rawBody: buildHostedLinqWebhookBody({
-        createdAt: "2026-07-23T12:00:00.000Z",
-        data: {
-          chat: {
-            id: fixture.homeChatId,
-            owner_handle: {
-              handle: fixture.homeLinePhone,
-              id: "handle_owner_home",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
-          sent_at: "2026-07-23T12:00:00.000Z",
-        },
-        eventId: "evt_paused_home_notice",
-        service: "iMessage",
-      }),
-      scheduleAfterResponse: (task) => {
-        scheduledTasks.push(task);
-      },
-      signature: null,
-      timestamp: null,
-    });
-
-    for (const task of scheduledTasks) {
-      await task();
-    }
-
-    expect(response).toMatchObject({
-      ok: true,
-      reason: "sent-billing-inactive-notice",
-    });
-    expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        chatId: fixture.homeChatId,
-        message: expect.stringContaining("https://withmurph.ai/settings#subscription"),
-        replyToMessageId: "msg_123",
-      }),
-    );
-    expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
-    expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
-    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-  });
-
-  it("replies with the billing-inactive notice when a past_due member texts their bound home chat", async () => {
-    const fixture = await buildPausedHostedMemberHomeRouteFixture({
-      billingStatus: HostedBillingStatus.past_due,
-    });
-    const scheduledTasks: Array<() => Promise<void>> = [];
-    const prisma = asPrismaTransactionClient({
-      hostedLinqProviderEvent: {
-        createMany: vi.fn().mockResolvedValue({ count: 1 }),
-        findMany: vi.fn().mockResolvedValue([]),
-      },
-      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
-      hostedMember: {
-        findUnique: vi.fn().mockResolvedValue(fixture.member),
-      },
-      hostedMemberRouting: createSingleHostedMemberRoutingMock(fixture.routing),
-    });
-
-    const response = await handleHostedOnboardingLinqWebhook({
-      prisma,
-      rawBody: buildHostedLinqWebhookBody({
-        createdAt: "2026-07-23T12:00:00.000Z",
-        data: {
-          chat: {
-            id: fixture.homeChatId,
-            owner_handle: {
-              handle: fixture.homeLinePhone,
-              id: "handle_owner_home",
-              is_me: true,
-              service: "iMessage",
-            },
-          },
-          sent_at: "2026-07-23T12:00:00.000Z",
-        },
-        eventId: "evt_past_due_home_notice",
-        service: "iMessage",
-      }),
-      scheduleAfterResponse: (task) => {
-        scheduledTasks.push(task);
-      },
-      signature: null,
-      timestamp: null,
-    });
-
-    for (const task of scheduledTasks) {
-      await task();
-    }
-
-    // A lapsed paying member must never reach the first-contact pending bind,
-    // which would raise HOSTED_LINQ_HOME_ROUTE_CHANGED on every provider retry.
-    expect(response).toMatchObject({
-      ok: true,
-      reason: "sent-billing-inactive-notice",
-    });
-    expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        chatId: fixture.homeChatId,
-        message: expect.stringContaining("https://withmurph.ai/settings#subscription"),
-        replyToMessageId: "msg_123",
-      }),
-    );
-    expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
-    expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
-    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-  });
-
-  // Inactive conversations must be answered now, never held for future funding.
-  it.each(([
-    [HostedBillingStatus.paused, "sent-billing-inactive-notice"],
-    [HostedBillingStatus.past_due, "sent-billing-inactive-notice"],
-    [HostedBillingStatus.canceled, "sent-billing-inactive-notice"],
-    [HostedBillingStatus.unpaid, "sent-billing-inactive-notice"],
+  it.each([
+    HostedBillingStatus.paused,
+    HostedBillingStatus.past_due,
+    HostedBillingStatus.canceled,
+    HostedBillingStatus.unpaid,
     // `incomplete` reaches here only because the fixture owns a subscription;
     // a first-time `incomplete` member has none and stays on the signup path.
-    [HostedBillingStatus.incomplete, "sent-billing-inactive-notice"],
-  ] as const).flatMap(([billingStatus, expectedReason]) =>
-    ["home", "new"].map(chat => ({ billingStatus, expectedReason, chat }))))(
+    HostedBillingStatus.incomplete,
+  ].flatMap((billingStatus) =>
+    ["home", "new"].map(chat => ({ billingStatus, chat }))))(
     "answers a $billingStatus member on a $chat direct chat without holding the text",
-    async ({ billingStatus, expectedReason, chat }) => {
+    async ({ billingStatus, chat }) => {
       const fixture = await buildPausedHostedMemberHomeRouteFixture({ billingStatus });
       const chatId = chat === "home" ? fixture.homeChatId : "synthetic-new-direct-chat";
       const scheduledTasks: Array<() => Promise<void>> = [];
@@ -13943,16 +12340,18 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         await task();
       }
 
-      expect(response).toMatchObject({ ok: true, reason: expectedReason });
+      expect(response).toMatchObject({ ok: true, reason: "sent-billing-inactive-notice" });
       expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
         expect.objectContaining({
           chatId,
-          message: expect.stringContaining("https://withmurph.ai/settings#subscription"),
+          message: expect.stringContaining("https://www.withmurph.ai/settings#subscription"),
+          replyToMessageId: "msg_123",
         }),
       );
       expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
       expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
       expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
+      expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
       expect(mocks.ensureHostedLinqInstantStartStarterUsageEnrollment).not.toHaveBeenCalled();
     },
   );
@@ -14009,7 +12408,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         chatId: "chat_other_paused",
-        message: expect.stringContaining("https://withmurph.ai/settings#subscription"),
+        message: expect.stringContaining("https://www.withmurph.ai/settings#subscription"),
         replyToMessageId: "msg_123",
       }),
     );
@@ -14175,18 +12574,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       new Error("webhook usage gate should not run"),
     );
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14214,7 +12603,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     });
     expect(mocks.checkHostedAiUsageGate).not.toHaveBeenCalled();
     expect(mocks.claimHostedLinqQuotaReplyNotice).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
       expect.objectContaining({
         envelope: expect.objectContaining({
           eventId: "evt_ai_usage_limit",
@@ -14272,18 +12661,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       telegramUserLookupKey: null,
     };
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14348,12 +12727,12 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.checkHostedAiUsageGate).not.toHaveBeenCalled();
     if (overQuota) {
       expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
-      expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+      expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
       expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     } else {
       expect(readHostedMemberRoutingUpsertMock(prisma))
         .toHaveBeenCalledTimes(1);
-      expect(mocks.enqueueHostedExecutionOutbox).toHaveBeenCalledWith(
+      expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith(
         expect.objectContaining({
           envelope: expect.objectContaining({
             eventId: "evt_ai_usage_limit_current_chat",
@@ -14377,17 +12756,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("sends non-home-line redirects even when inbound Linq parts exceed mailbox limits", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14471,10 +12840,17 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         replyToMessageId: "msg_123",
       }),
     );
+    expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringMatching(HOME_REDIRECT_EXPLICIT_RESEND_PATTERN),
+      }),
+    );
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.incrementHostedLinqInboundDailyState).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
-    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(readHostedWebhookSideEffectUpsertCalls(prisma)).toEqual([]);
+    expect(readHostedWebhookReceiptCreateMock(prisma)).not.toHaveBeenCalled();
+    expect(readHostedWebhookReceiptUpdateManyMock(prisma)).not.toHaveBeenCalled();
     expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
   });
 
@@ -14538,17 +12914,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       telegramUserLookupKey: null,
     });
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14655,17 +13021,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       "member_123",
     );
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14729,7 +13085,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ok: true,
       reason: "unknown-home-line",
     });
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
     expect(readHostedMemberRoutingUpsertMock(prisma)).not.toHaveBeenCalled();
     expect(mocks.lockAndReadActiveHostedDomainRootKeyIdTx.mock.calls.map(
@@ -14741,17 +13097,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     const classificationError = new Error("Linq chat read unavailable");
     mocks.getHostedLinqChatSummary.mockRejectedValueOnce(classificationError);
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14828,7 +13174,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
   });
 
   it("does not change a current home route when canonical chat classification is unavailable", async () => {
@@ -14859,17 +13204,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       hostedLinqLine: buildHostedLinqLineFixture({
         phoneNumber: homeLinePhone,
       }),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -14947,17 +13282,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         maxNewConversationsPerDay: 1,
         phoneNumber: homeLinePhone,
       }),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -15021,17 +13346,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       mocks.incrementHostedLinqInboundDailyState.mockResolvedValueOnce(dailyState);
     }
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: vi.fn(),
         findFirst: vi.fn(),
@@ -15064,7 +13379,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       reason: "signup-link-already-sent",
     });
     expect(mocks.incrementHostedLinqInboundDailyState).toHaveBeenCalledTimes(stage === "before-bind" ? 0 : 1);
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
 
@@ -15093,7 +13407,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     });
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: hostedInviteCreate,
         findFirst: vi.fn()
@@ -15137,17 +13451,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
           suspendedAt: null,
         }),
       },
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     await ingestHostedLinqProviderEventTx({
@@ -15200,18 +13504,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     });
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedInvite: {
         create: hostedInviteCreate,
         findFirst: vi.fn()
@@ -15262,8 +13556,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.sendHostedLinqChatMessage.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.markHostedLinqOnboardingLinkNoticeSent.mock.invocationCallOrder[0],
     );
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
   });
 
   it("reuses an existing pending home-line reservation when retrying an unsent signup link", async () => {
@@ -15308,7 +13601,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       status: "pending",
     });
     const prisma = asPrismaTransactionClient({
-      $queryRaw: vi.fn(readLegacyCampaignOrEmptyRows),
+      $queryRaw: vi.fn().mockResolvedValue([]),
       hostedInvite: {
         create: hostedInviteCreate,
         findFirst: vi.fn()
@@ -15333,17 +13626,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         }),
       },
       hostedMemberRouting,
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -15384,17 +13667,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       inboundCount: HOSTED_LINQ_DAILY_TEXT_LIMIT + 1,
     }));
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -15427,8 +13700,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.claimHostedLinqQuotaReplyNotice.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.sendHostedLinqChatMessage.mock.invocationCallOrder[0],
     );
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         chatId: "chat_123",
@@ -15447,17 +13719,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       quotaReplySentAt: new Date("2026-03-26T12:01:00.000Z"),
     }));
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -15483,59 +13745,10 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       ok: true,
       reason: "daily-quota-reached",
     });
-    expect(mocks.claimHostedLinqQuotaReplyNotice).not.toHaveBeenCalled();
-    expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
-  });
-
-  it("keeps daily quota suppression ahead of mailbox append", async () => {
-    mocks.incrementHostedLinqInboundDailyState.mockResolvedValueOnce(makeHostedLinqDailyState({
-      inboundCount: HOSTED_LINQ_DAILY_TEXT_LIMIT + 1,
-      quotaReplySentAt: new Date("2026-03-26T12:01:00.000Z"),
-    }));
-    const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
-      hostedMember: {
-        findUnique: vi.fn().mockResolvedValue({
-          accountGroupMemberships: [],
-          billingStatus: HostedBillingStatus.active,
-          id: "member_123",
-          phoneLookupKey: "+15551234567",
-          suspendedAt: null,
-        }),
-      },
-    });
-
-    const response = await handleHostedOnboardingLinqWebhook({
-      prisma,
-      rawBody: buildHostedLinqWebhookBody({
-        eventId: "evt_trial_conversion_after_daily_quota",
-      }),
-      signature: null,
-      timestamp: null,
-    });
-
-    expect(response).toMatchObject({
-      ignored: true,
-      ok: true,
-      reason: "daily-quota-reached",
-    });
     expect(mocks.checkHostedAiUsageGate).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.claimHostedLinqQuotaReplyNotice).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
   });
 
   it("releases the daily quota notice claim when inline active-member quota delivery fails", async () => {
@@ -15544,17 +13757,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     }));
     mocks.sendHostedLinqChatMessage.mockRejectedValueOnce(new Error("linq send failed"));
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -15592,17 +13795,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
 
   it("tracks echoed outbound Linq messages without dispatching hosted execution", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue({
           accountGroupMemberships: [],
@@ -15642,24 +13835,13 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       occurredAt: "2026-03-26T12:00:00.000Z",
       prisma,
     });
-    expect(mocks.enqueueHostedExecutionOutbox).not.toHaveBeenCalled();
-    expect(mocks.drainHostedExecutionOutboxBestEffort).not.toHaveBeenCalled();
+    expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
   });
 
   it("rejects malformed Linq message payloads with the hosted payload error surface", async () => {
     const prisma = asPrismaTransactionClient({
-      hostedWebhookReceipt: {
-        create: vi.fn().mockResolvedValue({}),
-        findUnique: vi.fn().mockResolvedValue({
-          payloadJson: {
-            eventType: "message.received",
-            receiptAttemptCount: 1,
-            receiptStatus: "processing",
-          },
-        }),
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-      },
+      hostedWebhookReceipt: buildHostedWebhookReceiptFixture(),
       hostedMember: {
         findUnique: vi.fn(),
       },
@@ -15849,13 +14031,6 @@ function startOfUtcDayForTest(value: Date): Date {
   ));
 }
 
-// These onboarding fixtures model the pre-campaign deployment. Real Postgres
-// migration tests own rolling-phase creation and lock behavior.
-async function readLegacyCampaignOrEmptyRows(query: TemplateStringsArray | Prisma.Sql) {
-  const strings = "strings" in query ? query.strings : query;
-  return strings.join("").includes("hosted_runtime_cutover") ? [{ phase: "legacy" }] : [];
-}
-
 function asPrismaTransactionClient<T extends PrismaFixtureBase>(
   prisma: T,
 ): T & HostedOnboardingLinqWebhookPrismaFixture {
@@ -15872,6 +14047,12 @@ function asPrismaTransactionClient<T extends PrismaFixtureBase>(
   const hostedMember = prisma.hostedMember;
   const hostedMemberEmailAuthorization = prisma.hostedMemberEmailAuthorization;
 
+  prisma.hostedLinqGroupSighting ??= { updateMany: vi.fn().mockResolvedValue({ count: 0 }) };
+  prisma.hostedLinqGroupLeave ??= { findFirst: vi.fn().mockResolvedValue(null), createMany: vi.fn().mockResolvedValue({ count: 1 }) };
+  prisma.hostedLinqGroupLineMove ??= {
+    findMany: vi.fn().mockResolvedValue([]),
+    findFirst: vi.fn().mockResolvedValue(null),
+  };
   prisma.$executeRaw ??= vi.fn(async () => 0);
   prisma.$queryRaw ??= vi.fn(async (
     query: readonly string[] | {
@@ -15888,7 +14069,6 @@ function asPrismaTransactionClient<T extends PrismaFixtureBase>(
       ? taggedValues
       : (query as { values?: readonly unknown[] }).values ?? [];
     const sql = strings.join(" ").toLowerCase();
-    if (sql.includes("hosted_runtime_cutover")) return [{ phase: "legacy" }];
     return /select "id"\s+from "hosted_member"[\s\S]*for no key update/.test(sql)
       ? [{ id: values[0] }]
       : [];
@@ -16425,7 +14605,7 @@ function createStatefulHostedMemberRoutingMock(initialRecord: Record<string, unk
       }
       return record;
     }),
-    findMany: vi.fn(async () => {
+    findMany: vi.fn(async (_query?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
       const record = withHostedMemberRoutingMember(hostedMemberRoutingRecord);
       return record ? [record] : [];
     }),
@@ -16503,9 +14683,9 @@ function withPrismaTransaction<
     callback(transactionClient)
   );
   prismaWithTransaction.$executeRaw = vi.fn(async () => 0);
-  prismaWithTransaction.$queryRaw = vi.fn(readLegacyCampaignOrEmptyRows);
+  prismaWithTransaction.$queryRaw = vi.fn().mockResolvedValue([]);
   transactionClient.$executeRaw ??= vi.fn(async () => 0);
-  transactionClient.$queryRaw ??= vi.fn(readLegacyCampaignOrEmptyRows);
+  transactionClient.$queryRaw ??= vi.fn().mockResolvedValue([]);
   prismaWithTransaction.$transaction = transaction;
   return prismaWithTransaction as T & HostedOnboardingLinqWebhookPrismaFixture & {
     $executeRaw: MockedFunction;
@@ -16694,6 +14874,77 @@ async function buildPausedHostedMemberHomeRouteFixture(input: {
       updatedAt,
     },
     routing,
+  };
+}
+
+async function createPendingPhoneRoutingFixture(memberId: string) {
+  const participantContact = createHostedLinqParticipantContact({
+    kind: "phone",
+    value: "+15551234567",
+  });
+  if (!participantContact) {
+    throw new Error("Expected a valid participant contact.");
+  }
+  const pendingRoutingPrivate = await buildHostedMemberRoutingPrivateColumns({
+    linqChatId: null,
+    linqRecipientPhone: null,
+    memberId,
+    pendingLinqChatId: "chat_123",
+    pendingLinqParticipantContact: participantContact.value,
+    pendingLinqRecipientPhone: "+15550000000",
+    telegramThreadId: null,
+    telegramUserId: null,
+  });
+  const hostedMemberRouting = createStatefulHostedMemberRoutingMock({
+    ...pendingRoutingPrivate,
+    linqChatLookupKey: null,
+    linqHomeLineAssignedAt: new Date("2026-03-26T12:00:00.000Z"),
+    linqParticipantContactKind: null,
+    linqParticipantContactLookupKey: null,
+    linqRecipientPhoneLookupKey: null,
+    memberId,
+    pendingLinqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
+    pendingLinqParticipantContactKind: participantContact.kind,
+    pendingLinqParticipantContactLookupKey: participantContact.lookupKey,
+    pendingLinqParticipantContactObservedAt:
+      new Date("2026-03-26T12:00:00.000Z"),
+    pendingLinqRecipientPhoneLookupKey:
+      createHostedPhoneLookupKey("+15550000000"),
+    telegramUserLookupKey: null,
+  });
+  return { hostedMemberRouting, participantContact };
+}
+
+async function buildPhoneHomeRoutingRow() {
+  return {
+    linqChatIdEncrypted: await encryptHostedWebNullableString({
+      field: "hosted-member-routing.home-linq-chat-id",
+      memberId: "member_123",
+      value: "chat_123",
+    }),
+    linqChatLookupKey: createHostedLinqChatLookupKey("chat_123"),
+    linqParticipantContactKind: "phone",
+    linqParticipantContactLookupKey: createHostedPhoneLookupKey(
+      "+15551234567",
+    ),
+    linqRecipientPhoneEncrypted: null,
+    linqRecipientPhoneLookupKey: null,
+    memberId: "member_123",
+    pendingLinqChatIdEncrypted: null,
+    pendingLinqRecipientPhoneEncrypted: null,
+    telegramUserIdEncrypted: null,
+    telegramUserLookupKey: null,
+  };
+}
+
+function buildActivePhoneMemberFixture() {
+  return {
+    accountGroupMemberships: [],
+    billingStatus: HostedBillingStatus.active,
+    id: "member_123",
+    invites: [],
+    linqChatId: "chat_123",
+    phoneLookupKey: "+15551234567",
   };
 }
 

@@ -4,17 +4,14 @@
 export { createIntegratedInboxServices } from './inbox-app/service.js'
 
 export type {
-  CanonicalAttachmentPromotionResult,
   CanonicalPromotionLookupSpec,
   CanonicalPromotionLookupTarget,
   CanonicalPromotionManifest,
   CanonicalPromotionMatch,
   CoreRuntimeModule,
-  InboxConnectorConfig,
   InboxServices,
   InboxPaths,
   InboxPipeline,
-  InboxRuntimeConfig,
   InboxRuntimeModule,
   ParsersRuntimeModule,
   PersistedCapture,

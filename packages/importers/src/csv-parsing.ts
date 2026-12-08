@@ -1,9 +1,9 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   formatTimeZoneDateTimeParts,
+  isStrictIsoDate,
   normalizeStrictIsoTimestamp,
 } from "@murphai/contracts";
-
-import { normalizeRequiredString } from "./shared.ts";
 
 const MONTH_NUMBERS = Object.freeze({
   apr: 4,
@@ -78,6 +78,9 @@ export function normalizeFlexibleTimestamp(value: unknown, timeZone: string): st
   if (naiveParts) {
     return naiveTimestampPartsToIso(naiveParts, timeZone);
   }
+
+  const datePrefix = /^(\d{4}-\d{2}-\d{2})(?=[T ])/iu.exec(trimmed)?.[1];
+  if (datePrefix && !isStrictIsoDate(datePrefix)) return undefined;
 
   if (/(?:z|gmt|utc|[+-]\d{2}:?\d{2})$/iu.test(trimmed)) {
     const parsedMilliseconds = Date.parse(trimmed);
@@ -174,7 +177,7 @@ function finalizeNaiveTimestampParts(parts: NaiveTimestampParts): NaiveTimestamp
   return parts;
 }
 
-function naiveTimestampPartsToIso(parts: NaiveTimestampParts, timeZone: string): string {
+function naiveTimestampPartsToIso(parts: NaiveTimestampParts, timeZone: string): string | undefined {
   let guessMs = Date.UTC(
     parts.year,
     parts.month - 1,
@@ -214,14 +217,12 @@ function naiveTimestampPartsToIso(parts: NaiveTimestampParts, timeZone: string):
     guessMs += delta;
   }
 
-  return new Date(guessMs).toISOString();
+  return undefined;
 }
 
 export function parseDelimitedRows(text: string, delimiter = ","): string[][] {
-  const normalizedDelimiter = normalizeRequiredString(delimiter, "delimiter");
-
-  if (normalizedDelimiter.length !== 1) {
-    throw new TypeError("delimiter must be a single character");
+  if (typeof delimiter !== "string" || delimiter.length !== 1) {
+    throw new ContractValidationError("delimiter must be a single character");
   }
 
   const rows: string[][] = [];
@@ -253,7 +254,7 @@ export function parseDelimitedRows(text: string, delimiter = ","): string[][] {
       continue;
     }
 
-    if (character === normalizedDelimiter) {
+    if (character === delimiter) {
       row.push(field);
       field = "";
       continue;

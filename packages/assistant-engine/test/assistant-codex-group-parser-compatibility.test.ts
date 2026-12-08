@@ -84,6 +84,11 @@ const GROUP_ACTION_FIXTURES = {
     action: "revoke_disclosure_grant",
     grantId: "grant-test",
   },
+  revoke_health_sharing: {
+    action: "revoke_health_sharing",
+    membershipId: "membership_walkers",
+    projectionScopes: [{ projectionKind: "steps-days.v0" }],
+  },
   read_shared: {
     action: "read_shared",
     projectionScopes: [{ projectionKind: "steps-days.v0" }],
@@ -174,10 +179,9 @@ function schemaAdvertisesGroupConsultObjectShape(
 }
 
 describe("murph.group parser-first family compatibility", () => {
-  it("partitions all 34 advertised actions exactly once", () => {
+  it("partitions all advertised actions exactly once", () => {
     const familyActions = Object.values(GROUP_FAMILY_ACTIONS).flat();
 
-    expect(familyActions).toHaveLength(34);
     expect(new Set(familyActions).size).toBe(familyActions.length);
     expect([...familyActions].sort())
       .toEqual(Object.keys(GROUP_ACTION_FIXTURES).sort());
@@ -212,7 +216,7 @@ describe("murph.group parser-first family compatibility", () => {
         expect(
           readMurphDynamicToolRequest(groupToolCall(familyName, argumentsValue)),
           `${familyName}:${action}`,
-        ).toMatchObject({ kind: "invalid-group-arguments" });
+        ).toMatchObject({ kind: "invalid-tool-arguments", errorCode: "invalid_group_arguments" });
       }
     }
   });
@@ -240,7 +244,7 @@ describe("murph.group parser-first family compatibility", () => {
           message_ref: MESSAGE_REF,
           [field]: fieldValue,
         })), `${action}:${field}`).toMatchObject({
-          kind: "invalid-group-arguments",
+          kind: "invalid-tool-arguments", errorCode: "invalid_group_arguments",
         });
       }
     }
@@ -276,7 +280,7 @@ describe("murph.group parser-first family compatibility", () => {
     expect(readMurphDynamicToolRequest(
       groupToolCall("group_consult", crossActionArguments),
     )).toMatchObject({
-      kind: "invalid-group-arguments",
+      kind: "invalid-tool-arguments", errorCode: "invalid_group_arguments",
       validationDigest: { issueCodes: ["unrecognized_key"] },
     });
 
@@ -287,13 +291,13 @@ describe("murph.group parser-first family compatibility", () => {
     expect(schemaAdvertisesGroupConsultObjectShape(legacyArguments)).toBe(false);
     expect(readMurphDynamicToolRequest(
       groupToolCall("group_consult", legacyArguments),
-    )).toMatchObject({ kind: "invalid-group-arguments" });
+    )).toMatchObject({ kind: "invalid-tool-arguments", errorCode: "invalid_group_arguments" });
   });
 
   it("does not treat unknown or legacy-only actions as read_current", () => {
     expect(readMurphDynamicToolRequest(groupToolCall("group_membership", {
       action: "future_group_action",
-    }))).toMatchObject({ kind: "invalid-group-arguments" });
+    }))).toMatchObject({ kind: "invalid-tool-arguments", errorCode: "invalid_group_arguments" });
 
     expect(readMurphDynamicToolRequest(groupToolCall("group_membership", {
       action: "read_current",
@@ -308,7 +312,7 @@ describe("murph.group parser-first family compatibility", () => {
       action: "set_chat_avatar",
       avatarSource: "image_ref",
     }))).toMatchObject({
-      kind: "invalid-group-arguments",
+      kind: "invalid-tool-arguments", errorCode: "invalid_group_arguments",
       validationDigest: {
         schemaName: "murph.group_chat.input",
         toolName: "murph.group_chat",

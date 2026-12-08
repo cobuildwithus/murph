@@ -32,6 +32,7 @@ import {
   resolveAdherenceObservationActivityKind,
   resolveExperimentAdherenceRollupTarget,
   resolveExperimentAdherenceTargets,
+  resolveExperimentSessionStatus,
   resolveEffectiveExperimentLinkedEventMissingPolicy,
   resolveInterventionSessionLocalDate,
   type AdherenceSessionCounts,
@@ -1006,7 +1007,7 @@ function buildAdherenceObservations(
                       ? toLocalDayKey(new Date(event.occurredAt), target.calendar?.timeZone ?? "UTC")
                       : event.date ?? extractDate(event.occurredAt) ?? context.asOf),
             source: readStringAttribute(event, "source"),
-            status: readExperimentSessionStatus(event),
+            status: resolveExperimentSessionStatus(event.attributes.sessionStatus),
             targetId: target.targetId,
           })));
         break;
@@ -2284,6 +2285,8 @@ function collectAnchoredMetricWindow(
   );
   const points = selectExperimentOutcomeSeries({
     ...(aggregation !== undefined ? { aggregation } : {}),
+    // Explicit anchors select their source; canonical unit checks still apply.
+    duplicatePolicy: "latest-observed",
     outcome,
     points: anchoredPoints,
   }).flatMap((point) =>
@@ -2302,11 +2305,13 @@ function collectAnchoredMetricWindow(
 
 function selectExperimentOutcomeSeries(input: {
   aggregation?: ExperimentOutcomeStatistic;
+  duplicatePolicy?: "latest-observed";
   outcome: ResolvedExperimentMetricOutcome;
   points: readonly MetricPoint[];
 }): MetricSeriesPoint[] {
   const rows = selectMetricSeries({
     ...(input.aggregation !== undefined ? { aggregation: input.aggregation } : {}),
+    duplicatePolicy: input.duplicatePolicy,
     metricKey: input.outcome.metricKey,
     points: input.points,
   }).rows;
@@ -2406,22 +2411,6 @@ function metricWindowSelectionFromValues(
 function readStringAttribute(entity: CanonicalEntity, key: string): string | null {
   const value = (entity.attributes as Record<string, unknown>)[key];
   return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
-function readExperimentSessionStatus(
-  entity: CanonicalEntity,
-): ExperimentAdherenceObservation["status"] {
-  const status = readStringAttribute(entity, "sessionStatus");
-  switch (status) {
-    case "partial":
-      return "partial";
-    case "missed":
-      return "missed";
-    case "skipped":
-      return "skipped";
-    default:
-      return "completed";
-  }
 }
 
 function resolveProgressPhase(

@@ -24,7 +24,7 @@ function person(id: string, number: BoardNumber, inARow = 0): BoardPerson {
 
 describe("pair board numbers", () => {
   it.each(BOARD_METRICS)("preserves unavailable states for %s", metric => {
-    for (const [state, expected] of [["not_granted", "not_shared"], ["pending", "pending"], ["hidden", "hidden"]] as const) {
+    for (const [state, expected] of [["not_granted", "not_shared"], ["pending", "pending"]] as const) {
       expect(boardNumber(metric, { state, records: [] }, window, window.from)).toEqual({ state: expected });
     }
     expect(boardNumber(metric, { state: "missing", records: [] }, window, window.from))
@@ -37,7 +37,7 @@ describe("pair board numbers", () => {
     const points = [...rows(), ...rows("restingHeartRate", "oura", "2030-03-25", 4, 60),
       ...rows("restingHeartRate", "garmin", "2030-01-01", 3, 100), ...rows("restingHeartRate", "garmin", "2030-03-25", 7, 20)];
     const number = available(points);
-    expect(number).toMatchObject({ state: "available", latest: { date: "2030-03-28", value: 60 }, stale: false,
+    expect(number).toMatchObject({ state: "available", source: "oura", latest: { date: "2030-03-28", value: 60 }, stale: false,
       comparison: { baseline: { days: 7, value: 70 }, current: { days: 4, value: 60 }, delta: -10, improvement: 10, sinceFirstGame: true } });
     if (number.state === "available") expect(number.daily).toHaveLength(11);
     expect(available([...points].reverse())).toEqual(number);
@@ -49,11 +49,43 @@ describe("pair board numbers", () => {
     const sameDates = [...rows("restingHeartRate", "a"), ...rows("restingHeartRate", "a", "2030-03-21", 7, 61)];
     expect(available([...b, ...sameDates])).toMatchObject({ latest: { value: 61 } });
   });
+  it("keeps overlapping Fitbit and Google Health steps on one board source", () => {
+    const records = [
+      ...rows("steps", "fitbit", window.from, 14, 6000, "count"),
+      ...rows("steps", "google_health", window.from, 14, 4100, "count"),
+    ];
+    const number = available(records, "steps");
+    expect(number).toMatchObject({ state: "available" });
+    if (number.state !== "available") throw new Error("Expected board steps");
+    expect(number.daily).toHaveLength(14);
+    expect(number.daily.every((point) => point.value === 6000 || point.value === 4100)).toBe(true);
+    expect(number.daily.some((point) => point.value === 10100)).toBe(false);
+  });
+  it("shows current Google Health steps after a formerly comparable Fitbit source stops reporting", () => {
+    const records = [
+      ...rows("steps", "fitbit", "2029-11-02", 60, 6000, "count"),
+      ...rows("steps", "fitbit", "2030-03-14", 10, 8000, "count"),
+      ...rows("steps", "google-health", "2030-03-28", 4, 4100, "count"),
+    ];
+    expect(available(records.filter((record) => record.source?.source === "fitbit"), "steps", "2030-01-01"))
+      .toMatchObject({ source: "fitbit", stale: true, comparison: expect.any(Object) });
+    const number = available(records, "steps", "2030-01-01");
+    expect(number).toMatchObject({
+      state: "available",
+      source: "google-health",
+      latest: { date: "2030-03-31", value: 4100 },
+      stale: false,
+      comparison: null,
+    });
+    if (number.state !== "available") throw new Error("Expected board steps");
+    expect(number.daily).toHaveLength(4);
+  });
   it("counts distinct days, rejects overlapping windows and keeps unknown sources display-only", () => {
     const sparse = [...rows(), ...rows("restingHeartRate", "oura", "2030-03-25", 3, 60)];
     expect(available([...sparse, ...sparse])).toMatchObject({ comparison: null });
     expect(available(rows("restingHeartRate", "oura", "2030-01-01", 10))).toMatchObject({ comparison: null });
     expect(available([...rows("restingHeartRate", ""), ...rows("restingHeartRate", "", "2030-03-25")])).toMatchObject({ state: "available", comparison: null });
+    expect(available([...rows("restingHeartRate", ""), ...rows("restingHeartRate", "", "2030-03-25")])).not.toHaveProperty("source");
   });
   it("reports stale endpoints and a rolling baseline separately from the true first game", () => {
     expect(available([...rows(), ...rows("restingHeartRate", "oura", "2030-02-20")], "restingHeartRate", "2029-10-01"))
@@ -111,7 +143,7 @@ describe("pair board numbers", () => {
   it.each([0, 10, 45, 46])("shows one member-reported VO2 reading from %s days ago without a comparison", age => {
     const date = addDays(window.through, -age);
     expect(available(rows("vo2Max", "manual", date, 1, 52, "mL/kg/min"), "vo2Max")).toEqual({
-      state: "available", unit: "ml/kg/min", latest: { date, value: 52 },
+      state: "available", unit: "ml/kg/min", source: "manual", latest: { date, value: 52 },
       daily: [{ date, value: 52 }], stale: age > 45, comparison: null,
     });
   });
@@ -122,6 +154,11 @@ describe("pair board numbers", () => {
     expect(Object.values(boardCrowns([person("a", positive, 4), person("b", positive, 4)]))).toEqual([null, null, null, null, null]);
     expect(boardCrowns([person("a", negative), person("b", negative)])).toMatchObject({ restingHeartRate: null, inARow: null });
   });
+  it.each([[69.6, null], [69.4, "a"]] as const)("crowns only a change big enough to show: a week at %s bpm after 70", (value, holder) => {
+    const number = available([...rows(), ...rows("restingHeartRate", "oura", "2030-03-25", 7, value)]);
+    const flat = available([...rows(), ...rows("restingHeartRate", "oura", "2030-03-25", 7, 70)]);
+    expect(boardCrowns([person("a", number), person("b", flat)]).restingHeartRate).toBe(holder);
+  });
 });
 
 describe("pair board baseline", () => {
@@ -129,15 +166,17 @@ describe("pair board baseline", () => {
   const preGameFrom = addDays(first, -60);
   const preGame = (value = 70) => rows("restingHeartRate", "oura", preGameFrom, 60, value);
   const readings = (from: string, count: number, value = 60) => rows("restingHeartRate", "oura", from, count, value);
-  it("compares with the mean of the full 60 days before Day 1 and keeps daily inside the window", () => {
-    const number = available([...rows("restingHeartRate", "oura", "2029-11-01", 3, 200), ...preGame(), ...readings(first, 60)], "restingHeartRate", first);
+  it("compares with the mean of the full 60 days before Day 1 and keeps the share's six months of daily", () => {
+    const number = available([...rows("restingHeartRate", "oura", "2029-09-01", 3, 200), ...rows("restingHeartRate", "oura", "2029-11-01", 3, 200),
+      ...preGame(), ...readings(first, 60)], "restingHeartRate", first);
     expect(number).toMatchObject({ state: "available", latest: { date: "2030-03-21", value: 60 }, comparison: {
       baseline: { from: preGameFrom, through: addDays(first, -1), value: 70, days: 60 },
       current: { from: "2030-03-15", through: "2030-03-21", value: 60, days: 7 },
       delta: -10, improvement: 10, sinceFirstGame: true } });
     if (number.state !== "available") throw new Error("Expected a number");
-    expect(number.daily).toHaveLength(80);
-    expect(number.daily[0]?.date).toBe(window.from);
+    // Past the retained 180 days (from 2029-10-03) nothing comes; inside them, every day does.
+    expect(number.daily).toHaveLength(123);
+    expect(number.daily[0]?.date).toBe("2029-11-01");
   });
   it("keeps the current week on or after Day 1, so the chip can appear on the fourth reading", () => {
     expect(available([...preGame(), ...readings(first, 3)], "restingHeartRate", first)).toMatchObject({ comparison: null });
@@ -211,7 +250,7 @@ describe("pair board steps", () => {
       ...steps("garmin", first, 19, 9000), ...steps("garmin", addDays(first, 19), 1, 0)];
     const number = at(addDays(first, 19), records);
     expect(number).toMatchObject({ latest: { date: addDays(first, 18), value: 9000 }, comparison: {
-      baseline: { value: 8000, days: 55 }, current: { through: addDays(first, 18), value: 9000, days: 7 }, improvement: 1000 } });
+      baseline: { value: 8000, days: 55 }, current: { through: addDays(first, 19), value: 9000, days: 6 }, improvement: 1000 } });
     if (number.state !== "available") throw new Error("Expected steps");
     expect(number.daily.every(point => point.value > 0)).toBe(true);
     expect(at(addDays(first, 19), steps("garmin", first, 20, 0))).toEqual({ state: "pending", reason: "no_readings" });
@@ -221,7 +260,7 @@ describe("pair board steps", () => {
     const real = addDays(first, 10);
     const records = [...steps("whoop", addDays(first, -60), 70, 0), ...steps("whoop", real, 7, 8000), ...steps("whoop", addDays(real, 7), 30, 9000),
       ...steps("apple-health-kit", addDays(first, -60), 110, 15000)];
-    const rival = available([], "steps");
+    const rival = at(addDays(real, 13), steps("garmin", first, 31, 8000));
     const crown = (number: BoardNumber) => boardCrowns([person("a", number), person("b", rival)]).steps;
     const onWorn = (number: BoardNumber) => {
       if (number.state !== "available") throw new Error("Expected steps");
@@ -303,4 +342,33 @@ describe("pair board current run", () => {
     game.players[0].timeZone = "America/New_York";
     expect(pairBoardStreak([{ state: game, now: new Date("2030-01-09T03:00:00Z") }], "a")).toBe(3);
   });
+});
+
+
+describe("settled any-days board obligations", () => {
+  it.each([false, true])("stops any-3-of-7 at settlement with rematch=%s", rematch => {
+    const game = state("2030-01-01", 7, [0, 1, 2]);
+    game.game.status = "settled";
+    game.game.terms.versions[0].schedule = { count: 3 };
+    const now = new Date("2030-01-07T12:00:00Z");
+    const settledAt = new Date("2030-01-03T18:00:00Z");
+    const next = state("2030-01-03", 7, [0, 1, 2, 3, 4]);
+    expect(pairBoardStreak([{ state: game, now, settledAt }, ...(rematch ? [{ state: next, now }] : [])], "a")).toBe(rematch ? 7 : 3);
+    game.game.status = "live";
+    expect(pairBoardStreak([{ state: game, now, settledAt }], "a")).toBe(0);
+  });
+  it("preserves natural endings", () => {
+    const game = state("2030-01-01", 7, [4, 5, 6]);
+    game.game.status = "settled";
+    game.game.terms.versions[0].schedule = { count: 3 };
+    expect(pairBoardStreak([{ state: game, now: new Date("2030-01-20"), settledAt: new Date("2030-01-08T04:00:00Z") }], "a")).toBe(3);
+  });
+});
+
+it("withholds the pair crown when a shared comparison is from an older week", () => {
+  const old = available([...rows(), ...rows("restingHeartRate", "oura", "2030-02-05", 7, 56)]);
+  const fresh = available([...rows(), ...rows("restingHeartRate", "oura", "2030-03-25", 7, 64)]);
+  expect(old).toMatchObject({ latest: { date: "2030-02-11" }, stale: true,
+    comparison: { current: { through: "2030-02-11" } } });
+  expect(boardCrowns([person("a", old), person("b", fresh)]).restingHeartRate).toBeNull();
 });

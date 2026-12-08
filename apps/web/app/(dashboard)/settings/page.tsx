@@ -1,3 +1,4 @@
+import { renderConnectionCompletion } from "@/src/components/device-sync/connection-completion";
 import { isApprovalPasskeyEnrollmentEnabled } from "@/src/lib/sensitive-actions/passkey-rollout";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
@@ -20,7 +21,7 @@ import { SettingsAuthRequired } from "./settings-auth-required";
 import { HostedFamilySettings } from "@/src/components/settings/hosted-family-settings";
 import { HostedPasskeySettings } from "@/src/components/settings/hosted-passkey-settings";
 import { HostedPlanUpdateReturn } from "@/src/components/settings/hosted-plan-update-return";
-import { Watch } from "lucide-react";
+import { Plug, Watch } from "lucide-react";
 import Link from "next/link";
 import { PageHeader } from "@/src/components/ui/page-header";
 import {
@@ -113,7 +114,7 @@ type SettingsSearchParams = {
   usagePurchase?: string | string[] | undefined;
   usageRecovery?: string | string[] | undefined;
   voice?: string | string[] | undefined;
-};
+} & Record<string, string | string[] | undefined>;
 
 const HOSTED_USAGE_CREDIT_PURCHASE_ID_PATTERN = /^hucp_[A-Za-z0-9_-]{16}$/u;
 
@@ -126,17 +127,24 @@ export default async function SettingsPage({
   const request = resolveSettingsPageRequest(resolvedSearchParams);
   const { authenticated, authenticatedMember, session } =
     await getHostedPageAuthSnapshot();
+  const connectionCompletion = await renderConnectionCompletion({
+    member: authenticatedMember,
+    searchParams: resolvedSearchParams,
+  });
   if (!authenticated) {
     return (
-      <SettingsAuthRequired
-        addUsage={request.openPersonalUsageTopUp || request.requestedFamilyOwnerUsageTopUp}
-        billingReturn={request.familyInviteReturnPath !== null
-          || request.groupPaymentMethodSaved
-          || request.planChangeReturn !== null
-          || request.usageTopUpPurchaseReturn !== null}
-        familyRecovery={request.familyRecoveryRequested}
-        usageRecovery={request.usageRecoveryInitialOpen}
-      />
+      <>
+        {connectionCompletion}
+        <SettingsAuthRequired
+          addUsage={request.openPersonalUsageTopUp || request.requestedFamilyOwnerUsageTopUp}
+          billingReturn={request.familyInviteReturnPath !== null
+            || request.groupPaymentMethodSaved
+            || request.planChangeReturn !== null
+            || request.usageTopUpPurchaseReturn !== null}
+          familyRecovery={request.familyRecoveryRequested}
+          usageRecovery={request.usageRecoveryInitialOpen}
+        />
+      </>
     );
   }
 
@@ -156,13 +164,18 @@ export default async function SettingsPage({
           request.usageTopUpPurchaseReturn?.purchaseId ?? null,
       })
     : null;
-  return renderAuthenticatedSettingsPage({
-    authenticated,
-    authenticatedMember,
-    request,
-    session,
-    settingsData,
-  });
+  return (
+    <>
+      {connectionCompletion}
+      {renderAuthenticatedSettingsPage({
+        authenticated,
+        authenticatedMember,
+        request,
+        session,
+        settingsData,
+      })}
+    </>
+  );
 }
 
 type HostedDashboardPageAuthSnapshot = Awaited<
@@ -344,8 +357,8 @@ function renderAuthenticatedSettingsPage(input: {
           currentBillingPlanCode={billingRef?.currentBillingPlanCode}
           currentPeriodEnd={billingRef?.currentPeriodEnd}
           payerMemberId={authenticatedMember?.id}
-          scheduledBillingEffectiveAt={billingRef?.scheduledBillingEffectiveAt}
-          scheduledBillingPlanCode={billingRef?.scheduledBillingPlanCode}
+          scheduledBillingEffectiveAt={hasScheduledPlanChange ? billingRef?.scheduledBillingEffectiveAt : null}
+          scheduledBillingPlanCode={hasScheduledPlanChange ? billingRef?.scheduledBillingPlanCode : null}
           usageAddedContactOption={usageAddedContactOption}
           usageRecoveryInitialOpen={usageRecoveryPresentationOpen}
           usageStatus={usageStatus}
@@ -466,6 +479,19 @@ function renderAuthenticatedSettingsPage(input: {
         >
           <Watch className="size-[18px] shrink-0 text-muted-foreground" strokeWidth={1.6} aria-hidden="true" />
           Manage wearables
+        </Link>
+      </section>
+
+      <section className="flex flex-col gap-4">
+        <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
+          MCP servers
+        </div>
+        <Link
+          href="/settings/connections"
+          className="relative inline-flex items-center gap-2.5 self-start text-sm font-medium text-primary underline-offset-4 hover:underline before:absolute before:-inset-x-2 before:-inset-y-2.5 before:content-['']"
+        >
+          <Plug className="size-[18px] shrink-0 text-muted-foreground" strokeWidth={1.6} aria-hidden="true" />
+          Connect an MCP server
         </Link>
       </section>
 
@@ -625,7 +651,8 @@ function resolveSettingsBillingPresentation(input: {
   const scheduledPlanCode = parseHostedBillingPlanCode(
     billingRef?.scheduledBillingPlanCode,
   );
-  const hasScheduledPlanChange = scheduledPlanCode !== null;
+  const hasScheduledPlanChange = scheduledPlanCode !== null
+    && authenticatedMember?.billingStatus !== "canceled";
   const groupPlanConfigured = settingsData?.groupPlanAvailable === true;
   const maxPlanConfigured = settingsData?.maxPlanAvailable === true;
   const visiblePlanCodes = resolveVisibleHostedBillingPlanCodes({
@@ -654,14 +681,10 @@ function resolveSettingsBillingPresentation(input: {
       billingStatus: authenticatedMember.billingStatus,
       hasExistingSubscription: Boolean(billingRef?.stripeSubscriptionId),
     });
-  const canStartDirectPlan =
-    !hasScheduledPlanChange
-    && authenticatedMember !== null
-    && !activeFamilyOwner
-    && !sponsoredMember
-    && !authenticatedMember.suspendedAt
-    && !ownPaidBillingActive
-    && !hasRecoverableBilling;
+  const canStartDirectPlan = canStartSettingsDirectPlan({
+    activeFamilyOwner, authenticatedMember, hasRecoverableBilling,
+    hasScheduledPlanChange, ownPaidBillingActive, sponsoredMember,
+  });
   const canManageBilling =
     activeFamilyOwner
     || (
@@ -685,6 +708,27 @@ function resolveSettingsBillingPresentation(input: {
     showGroupPlan: visiblePlanCodes.includes("launch_group_monthly"),
     showMaxPlan: visiblePlanCodes.includes("launch_max_monthly"),
   };
+}
+
+function canStartSettingsDirectPlan({
+  activeFamilyOwner, authenticatedMember, hasRecoverableBilling,
+  hasScheduledPlanChange, ownPaidBillingActive, sponsoredMember,
+}: {
+  activeFamilyOwner: boolean;
+  authenticatedMember: HostedDashboardPageAuthSnapshot["authenticatedMember"];
+  hasRecoverableBilling: boolean;
+  hasScheduledPlanChange: boolean;
+  ownPaidBillingActive: boolean;
+  sponsoredMember: boolean;
+}): boolean {
+  return !hasScheduledPlanChange
+    && authenticatedMember !== null
+    && !activeFamilyOwner
+    && !sponsoredMember
+    && !authenticatedMember.suspendedAt
+    && !ownPaidBillingActive
+    && (!hasRecoverableBilling
+      || authenticatedMember.billingStatus === "canceled");
 }
 
 function resolveSettingsBillingActions(input: {

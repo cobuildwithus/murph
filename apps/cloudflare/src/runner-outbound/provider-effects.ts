@@ -1,3 +1,4 @@
+import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import {
   downloadHostedProviderTelegramFile,
   getHostedProviderTelegramFile,
@@ -25,7 +26,7 @@ import {
 import type {
   RunnerOutboundEnvironmentSource,
 } from "./shared.ts";
-import { normalizeCloudflareWorkerFetch } from "../worker-fetch.ts";
+import { fetchCloudflareProvider } from "../worker-fetch.ts";
 
 const PROVIDER_EFFECT_BODY_LIMIT_BYTES = 1024 * 1024;
 const TELEGRAM_FILE_DOWNLOAD_MAX_BYTES = 20 * 1024 * 1024;
@@ -60,9 +61,7 @@ export async function handleRunnerProviderEffectsRequest(input: {
     });
   } catch (error) {
     if (
-      error instanceof SyntaxError
-      || error instanceof TypeError
-      || error instanceof RangeError
+      error instanceof RequestInputError || error instanceof RequestBodyTooLargeError
     ) {
       emitProviderEffectRequestRejectedLog({
         bodyKeys: null,
@@ -77,12 +76,10 @@ export async function handleRunnerProviderEffectsRequest(input: {
 
   let execute: ProviderEffectExecution | null;
   try {
-    execute = planProviderEffectExecution(input.pathname, body);
+    execute = parseInput(body, () => planProviderEffectExecution(input.pathname, body));
   } catch (error) {
     if (
-      error instanceof SyntaxError
-      || error instanceof TypeError
-      || error instanceof RangeError
+      error instanceof RequestInputError
     ) {
       emitProviderEffectRequestRejectedLog({
         bodyKeys: readSafeProviderEffectBodyKeys(body),
@@ -138,17 +135,9 @@ function planProviderEffectExecution(
   }
 }
 
-const PROVIDER_EFFECT_BODY_KEY_LIMIT = 16;
-const PROVIDER_EFFECT_BODY_KEY_LENGTH_LIMIT = 48;
-
 function readSafeProviderEffectBodyKeys(body: Record<string, unknown>): string {
-  // Key names only — never values — so a contract mismatch is diagnosable
-  // without exposing payload contents.
-  return Object.keys(body)
-    .sort()
-    .slice(0, PROVIDER_EFFECT_BODY_KEY_LIMIT)
-    .map((key) => key.slice(0, PROVIDER_EFFECT_BODY_KEY_LENGTH_LIMIT))
-    .join(",");
+  // Preserve the client/provider field mismatch diagnostic using only known names.
+  return ["fileId", "filePath", "file_id", "file_path"].filter(key => Object.hasOwn(body, key)).join(",");
 }
 
 function emitProviderEffectRequestRejectedLog(input: {
@@ -157,12 +146,13 @@ function emitProviderEffectRequestRejectedLog(input: {
   pathname: string;
   stage: "body_read" | "contract_parse" | "effect";
 }): void {
+  const diagnosticError = input.error instanceof RequestInputError ? input.error.cause ?? input.error : input.error;
   emitHostedExecutionStructuredLog({
     component: "runner",
     details: {
       ...(input.bodyKeys === null ? {} : { bodyKeys: input.bodyKeys }),
-      errorCode: deriveHostedExecutionErrorCode(input.error),
-      errorName: readHostedExecutionSafeErrorName(input.error) ?? "unknown",
+      errorCode: deriveHostedExecutionErrorCode(diagnosticError),
+      errorName: readHostedExecutionSafeErrorName(diagnosticError) ?? "unknown",
       path: input.pathname,
       stage: input.stage,
     },
@@ -178,7 +168,7 @@ function createProviderEffectDependencies(input: {
 }): HostedProviderEffectDependencies {
   return {
     env: asWorkerStringEnvironment(input.env) as NodeJS.ProcessEnv,
-    fetchImplementation: normalizeCloudflareWorkerFetch(),
+    fetchImplementation: fetchCloudflareProvider,
     signal: input.requestSignal,
   };
 }
@@ -229,26 +219,6 @@ function readHostedProviderEffectErrorResponse(
     ? record.context as Record<string, unknown>
     : null;
   const code = typeof record?.code === "string" ? record.code : null;
-  const providerMessageIds =
-    readStringArray(record?.providerMessageIds)
-    ?? readStringArray(context?.providerMessageIds)
-    ?? null;
-  const cleanupMessages =
-    readCleanupMessages(record?.cleanupMessages)
-    ?? readCleanupMessages(context?.cleanupMessages)
-    ?? null;
-  const cleanupTargetAliases =
-    readStringArray(record?.cleanupTargetAliases)
-    ?? readStringArray(context?.cleanupTargetAliases)
-    ?? null;
-  const providerMessageId =
-    readOptionalString(record?.providerMessageId)
-    ?? providerMessageIds?.at(-1)
-    ?? null;
-  const target =
-    readOptionalString(record?.target)
-    ?? readOptionalString(context?.target)
-    ?? null;
   const upstreamStatus =
     readProviderEffectStatus(record?.status)
     ?? readProviderEffectStatus(record?.statusCode);
@@ -258,16 +228,9 @@ function readHostedProviderEffectErrorResponse(
   });
 
   return {
-    error: code === "ASSISTANT_TELEGRAM_DELIVERY_AMBIGUOUS"
-      ? "Telegram delivery outcome is ambiguous."
-      : "Provider effect failed.",
+    error: "Provider effect failed.",
     ...(code ? { code } : {}),
     ...(responseContext ? { context: responseContext } : {}),
-    ...(providerMessageId ? { providerMessageId } : {}),
-    ...(providerMessageIds ? { providerMessageIds } : {}),
-    ...(cleanupMessages ? { cleanupMessages } : {}),
-    ...(cleanupTargetAliases ? { cleanupTargetAliases } : {}),
-    ...(target ? { target } : {}),
   };
 }
 
@@ -291,39 +254,6 @@ function sanitizeProviderEffectContext(
   context: Record<string, unknown>,
 ): Record<string, unknown> {
   const sanitized: Record<string, unknown> = {};
-  const cleanupMessages = readCleanupMessages(context.cleanupMessages);
-  const cleanupTargetAliases = readStringArray(context.cleanupTargetAliases);
-  const providerMessageIds = readStringArray(context.providerMessageIds);
-  const originalFailure = readOptionalString(context.originalFailure);
-  const operation = readOptionalString(context.operation);
-  const provider = readOptionalString(context.provider);
-  const rollbackFailure = readOptionalString(context.rollbackFailure);
-  const target = readOptionalString(context.target);
-
-  if (cleanupMessages) {
-    sanitized.cleanupMessages = cleanupMessages;
-  }
-  if (cleanupTargetAliases) {
-    sanitized.cleanupTargetAliases = cleanupTargetAliases;
-  }
-  if (originalFailure) {
-    sanitized.originalFailure = originalFailure;
-  }
-  if (providerMessageIds) {
-    sanitized.providerMessageIds = providerMessageIds;
-  }
-  if (provider) {
-    sanitized.provider = provider;
-  }
-  if (operation) {
-    sanitized.operation = operation;
-  }
-  if (rollbackFailure) {
-    sanitized.rollbackFailure = rollbackFailure;
-  }
-  if (target) {
-    sanitized.target = target;
-  }
   copySafeProviderEffectContextScalar(sanitized, context, "errorCode");
   copySafeProviderEffectContextScalar(sanitized, context, "errorSubcode");
   copySafeProviderEffectContextScalar(sanitized, context, "errorType");
@@ -348,39 +278,6 @@ function copySafeProviderEffectContextScalar(
   ) {
     target[key] = value;
   }
-}
-
-function readCleanupMessages(value: unknown) {
-  if (!Array.isArray(value)) {
-    return null;
-  }
-  const cleanupMessages = value.flatMap((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      return [];
-    }
-    const messageId = readOptionalString((entry as Record<string, unknown>).messageId);
-    const target = readOptionalString((entry as Record<string, unknown>).target);
-    return messageId && target ? [{ messageId, target }] : [];
-  });
-  return cleanupMessages.length > 0 ? cleanupMessages : null;
-}
-
-function readStringArray(value: unknown): string[] | null {
-  if (!Array.isArray(value)) {
-    return null;
-  }
-  const values = value
-    .map(readOptionalString)
-    .filter((entry): entry is string => entry !== null);
-  return values.length > 0 ? [...new Set(values)] : null;
-}
-
-function readOptionalString(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const normalized = value.trim();
-  return normalized.length > 0 ? normalized : null;
 }
 
 function readProviderEffectStatus(value: unknown): number | null {

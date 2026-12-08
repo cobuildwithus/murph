@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -23,25 +23,12 @@ afterEach(async () => {
 })
 
 describe('member-memory maintenance boundary', () => {
-  it('states the exact-once read and guarded mutation receipt contract', () => {
-    expect(MURPH_MEMBER_MEMORY_TOOL.description).toContain(
-      'Call show exactly once per maintenance turn and use that one result for deduplication, faithful wording-only compaction, and mutation targeting.',
-    )
-    expect(MURPH_MEMBER_MEMORY_TOOL.description).toContain(
-      "pass that record's exact updatedAt as expectedUpdatedAt",
-    )
-    expect(MURPH_MEMBER_MEMORY_TOOL.description).toContain(
-      'If a record changed after show, leave the newer value unchanged and end the write attempt',
-    )
-  })
-
   it('reads, adds, updates, and forgets canonical memory through the authorized host', async () => {
     const vaultRoot = await makeVaultRoot()
 
     const shown = await execute(vaultRoot, { action: 'show' })
     expect(readResult(shown)).toEqual({
       document: { exists: false, records: [] },
-      memory: null,
     })
 
     const added = readResult(await execute(vaultRoot, {
@@ -51,12 +38,11 @@ describe('member-memory maintenance boundary', () => {
     }))
     const memoryId = readMemoryId(added)
     const addedUpdatedAt = readMemoryUpdatedAt(added)
+    // A write echoes only the stored id and version when it stored what was sent.
     expect(added).toEqual({
       created: true,
       memory: {
         id: memoryId,
-        section: 'Preferences',
-        text: 'Prefers concise weekly summaries.',
         updatedAt: addedUpdatedAt,
       },
     })
@@ -70,11 +56,8 @@ describe('member-memory maintenance boundary', () => {
     }))
     const updatedUpdatedAt = readMemoryUpdatedAt(updated)
     expect(updated).toEqual({
-      created: false,
       memory: {
         id: memoryId,
-        section: 'Instructions',
-        text: 'Keep weekly summaries concise.',
         updatedAt: updatedUpdatedAt,
       },
     })
@@ -92,10 +75,77 @@ describe('member-memory maintenance boundary', () => {
       memoryId,
     }))).toEqual({
       forgotten: true,
-      memory: null,
     })
     await expect(readMemoryDocument(vaultRoot)).resolves.toMatchObject({
       records: [],
+    })
+  })
+
+  it('pages large maintenance reads in whole versioned records', async () => {
+    const { createEmptyMemoryDocument, createMemoryRecordId, renderMemoryDocument } = await import('@murphai/contracts')
+    const vaultRoot = await makeVaultRoot()
+    const document = createEmptyMemoryDocument()
+    const at = '2026-03-14T14:00:00.000Z'
+    for (let index = 0; index < 400; index++) {
+      const fields = { section: 'Context' as const, text: `Entry ${index} ${'🌱'.repeat(80)}` }
+      document.records.push({ ...fields, id: createMemoryRecordId(fields), createdAt: at, updatedAt: at,
+        sourcePath: 'bank/memory.md', sourceLine: index + 1 })
+    }
+    await mkdir(path.join(vaultRoot, 'bank'), { recursive: true })
+    await writeFile(path.join(vaultRoot, 'bank/memory.md'), renderMemoryDocument({ document }))
+    const records = []
+    let cursor: string | undefined
+    do {
+      const text = readResultText(await execute(vaultRoot, { action: 'show', cursor }))
+      expect(Buffer.byteLength(text)).toBeLessThan(48_000)
+      const page = JSON.parse(text)
+      expect(page.document.records.length).toBeGreaterThan(0)
+      records.push(...page.document.records)
+      expect(records.length).toBeLessThanOrEqual(document.records.length)
+      cursor = page.nextCursor
+    } while (cursor)
+    expect(records).toEqual(document.records.map(({ id, section, text, updatedAt }) => ({ id, section, text, updatedAt }))
+      .sort((a, b) => a.id.localeCompare(b.id)))
+  })
+
+  it('continues past a single record too large to show in full', async () => {
+    const vaultRoot = await makeVaultRoot()
+    for (const text of ['Prefers pottery.', 'Collects glaze samples.']) {
+      await execute(vaultRoot, { action: 'upsert', section: 'Context', text })
+    }
+    const [first, later] = (await readMemoryDocument(vaultRoot)).records.sort((a, b) => a.id.localeCompare(b.id))
+    const oversizedId = first!.id
+    await execute(vaultRoot, { action: 'update', memoryId: oversizedId, expectedUpdatedAt: first!.updatedAt, text: 'x'.repeat(51_000) })
+    expect(readResult(await execute(vaultRoot, { action: 'show' }))).toEqual({
+      document: { exists: true, records: [] }, oversizedRecordId: oversizedId, nextCursor: oversizedId,
+    })
+    expect(readResult(await execute(vaultRoot, { action: 'show', cursor: oversizedId }))).toEqual({
+      document: { exists: true, records: [{
+        id: later!.id, section: later!.section, text: later!.text, updatedAt: later!.updatedAt,
+      }] },
+    })
+  })
+
+  it('echoes stored text only when it differs from what the write sent', async () => {
+    const vaultRoot = await makeVaultRoot()
+    const first = readResult(await execute(vaultRoot, {
+      action: 'upsert',
+      section: 'Preferences',
+      text: 'Prefers   morning\nruns.',
+    }))
+    expect(first).toEqual({
+      created: true,
+      memory: { id: readMemoryId(first), text: 'Prefers morning runs.', updatedAt: readMemoryUpdatedAt(first) },
+    })
+    const repeat = readResult(await execute(vaultRoot, {
+      action: 'upsert',
+      section: 'Preferences',
+      text: 'Prefers morning runs.',
+    }))
+    // The same section and text resolve to the existing record.
+    expect(repeat).toEqual({
+      created: false,
+      memory: { id: readMemoryId(first), updatedAt: readMemoryUpdatedAt(repeat) },
     })
   })
 
@@ -131,14 +181,13 @@ describe('member-memory maintenance boundary', () => {
     expect(JSON.parse(showText)).toEqual({
       document: {
         exists: true,
-        records: canonicalShow.records.map(({ id, section, text, updatedAt }) => ({
+        records: canonicalShow.records.sort((a, b) => a.id.localeCompare(b.id)).map(({ id, section, text, updatedAt }) => ({
           id,
           section,
           text,
           updatedAt,
         })),
       },
-      memory: null,
     })
     expect(canonicalShow.records).toHaveLength(24)
     expect(canonicalShow.records.map((record) => record.id)).toEqual(
@@ -165,8 +214,6 @@ describe('member-memory maintenance boundary', () => {
       created: true,
       memory: {
         id: addedMemoryId,
-        section: 'Preferences',
-        text: addedText,
         updatedAt: addedUpdatedAt,
       },
     })
@@ -221,11 +268,8 @@ describe('member-memory maintenance boundary', () => {
       JSON.parse(updatedTextResult) as unknown,
     )
     expect(JSON.parse(updatedTextResult)).toEqual({
-      created: false,
       memory: {
         id: updatedMemoryId,
-        section: 'Identity',
-        text: updatedText,
         updatedAt: updatedUpdatedAt,
       },
     })

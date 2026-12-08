@@ -683,6 +683,8 @@ export const workoutSessionSchema = z
   .object({
     sourceApp: patternedString(SLUG_PATTERN).optional(),
     sourceWorkoutId: boundedString(1, 200).optional(),
+    deviceWorkoutRevoked: z.literal(true).optional(),
+    workoutAccountKey: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
     sport: patternedString(SLUG_PATTERN, 1, 80).optional(),
     sportName: boundedString(1, 160).optional(),
     startedAt: isoDateTimeString().optional(),
@@ -1196,7 +1198,7 @@ function eventImportJsonlRowSchema<
 
 const symptomEventFieldsShape = {
   symptom: boundedString(1, 120),
-  intensity: integerSchema(0, 10),
+  intensity: integerSchema(0, 10).optional(),
   bodySite: boundedString(1, 120).optional(),
 } satisfies z.ZodRawShape;
 
@@ -1288,16 +1290,28 @@ const testEventFieldsShape = {
   results: z.array(bloodTestResultSchema).min(1).max(500).optional(),
 } satisfies z.ZodRawShape;
 
+const optionalIntakeDoseShape = {
+  dose: numberSchema(0).optional(),
+  unit: patternedString(UNIT_PATTERN).optional(),
+} satisfies z.ZodRawShape;
+
+function withOptionalIntakeDose<T extends z.ZodType<{ dose?: number; unit?: string }>>(schema: T) {
+  return schema.refine(({ dose, unit }) => (dose === undefined) === (unit === undefined), {
+    message: "Dose and unit must be provided together.",
+    path: ["dose"],
+  }).meta({
+    dependentRequired: { dose: ["unit"], unit: ["dose"] },
+  });
+}
+
 const medicationIntakeEventFieldsShape = {
   medicationName: boundedString(1, 160),
-  dose: numberSchema(0),
-  unit: patternedString(UNIT_PATTERN),
+  ...optionalIntakeDoseShape,
 } satisfies z.ZodRawShape;
 
 const supplementIntakeEventFieldsShape = {
   supplementName: boundedString(1, 160),
-  dose: numberSchema(0),
-  unit: patternedString(UNIT_PATTERN),
+  ...optionalIntakeDoseShape,
   ...experimentLinkShape,
 } satisfies z.ZodRawShape;
 
@@ -1375,22 +1389,13 @@ const testEventImportJsonlRowPayloadSchema = eventImportJsonlRowSchema(
   "test",
   testEventFieldsShape,
 );
-const medicationIntakeEventImportJsonlRowPayloadSchema = eventImportJsonlRowSchema(
-  "medication_intake",
-  medicationIntakeEventFieldsShape,
+const medicationIntakeEventImportJsonlRowPayloadSchema = withOptionalIntakeDose(
+  eventImportJsonlRowSchema("medication_intake", medicationIntakeEventFieldsShape),
 );
-const supplementIntakeEventImportJsonlRowPayloadSchema = eventImportJsonlRowSchema(
-  "supplement_intake",
-  supplementIntakeEventFieldsShape,
+const supplementIntakeEventImportJsonlRowPayloadSchema = withOptionalIntakeDose(
+  eventImportJsonlRowSchema("supplement_intake", supplementIntakeEventFieldsShape),
 );
 const activitySessionEventImportJsonlRowPayloadSchema = eventImportJsonlRowSchema(
-  "activity_session",
-  {
-    ...activitySessionEventFieldsShape,
-    durationMinutes: integerSchema(1),
-  },
-);
-const activitySessionEventImportDecisionPayloadSchema = eventImportJsonlRowSchema(
   "activity_session",
   activitySessionEventFieldsShape,
 );
@@ -1449,23 +1454,6 @@ export const versionedExternalRefSchema = externalRefSchema.extend({
   version: writableIsoDateTimeString(200),
 });
 
-const eventImportDecisionPayloadSchema = z.discriminatedUnion("kind", [
-  symptomEventImportJsonlRowPayloadSchema,
-  noteEventImportJsonlRowPayloadSchema,
-  observationEventImportJsonlRowPayloadSchema,
-  clinicalAssertionEventImportJsonlRowPayloadSchema,
-  exposureEventImportJsonlRowPayloadSchema,
-  measurementEventImportJsonlRowPayloadSchema,
-  testEventImportJsonlRowPayloadSchema,
-  medicationIntakeEventImportJsonlRowPayloadSchema,
-  supplementIntakeEventImportJsonlRowPayloadSchema,
-  activitySessionEventImportDecisionPayloadSchema,
-  bodyMeasurementEventImportJsonlRowPayloadSchema,
-  sleepSessionEventImportJsonlRowPayloadSchema,
-  interventionSessionEventImportJsonlRowPayloadSchema,
-  experimentContextEventImportJsonlRowPayloadSchema,
-]);
-
 export const expectedLatestEventSchema = z
   .object({
     eventId: idSchema(ID_PREFIXES.event),
@@ -1476,10 +1464,14 @@ export const expectedLatestEventSchema = z
 export const eventImportUpsertDecisionSchema = z
   .object({
     action: z.literal("upsert"),
-    payload: eventImportDecisionPayloadSchema,
+    payload: publicEventImportJsonlRowPayloadSchema,
     expectedLatest: expectedLatestEventSchema.optional(),
     sourceParent: versionedExternalRefSchema.optional(),
     invalidateFacetPrefixes: z.array(patternedString(SLUG_PATTERN)).min(1).max(8).optional(),
+    // The version is when the source was read, not when it changed. Set it only
+    // when the source equals the active record's source: a later read whose
+    // clinical content also matches writes nothing.
+    retrievalRevision: z.literal(true).optional(),
   })
   .strict();
 
@@ -1490,6 +1482,7 @@ export const eventImportRetractionDecisionSchema = z
     reason: boundedString(1, 240),
     evidence: z.array(clinicalEvidenceRefSchema).max(50).optional(),
     retractFacetPrefixes: z.array(patternedString(SLUG_PATTERN)).min(1).max(8).optional(),
+    retrievalRevision: z.literal(true).optional(),
   })
   .strict();
 
@@ -1597,12 +1590,12 @@ export const eventRecordSchema = withContractMetadata(
       series: boundedString(1, 120).optional(),
       targetDiseases: uniqueArray(boundedString(1, 120), { maxItems: 25, uniqueItems: true }).optional(),
     }),
-    eventSchema("medication_intake", medicationIntakeEventFieldsShape),
+    withOptionalIntakeDose(eventSchema("medication_intake", medicationIntakeEventFieldsShape)),
     eventSchema("procedure", {
       procedure: boundedString(1, 160),
       status: boundedString(1, 64),
     }),
-    eventSchema("supplement_intake", supplementIntakeEventFieldsShape),
+    withOptionalIntakeDose(eventSchema("supplement_intake", supplementIntakeEventFieldsShape)),
     eventSchema("test", testEventFieldsShape),
     eventSchema("activity_session", activitySessionEventFieldsShape),
     eventSchema("body_measurement", bodyMeasurementEventFieldsShape),

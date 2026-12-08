@@ -12,11 +12,6 @@ import {
 } from '@murphai/contracts'
 
 import {
-  gatewayDeliveryTargetKindValues,
-  gatewayReplyRouteKindValues,
-} from '@murphai/gateway-core'
-
-import {
   ASSISTANT_ANSWERED_MAILBOX_ITEM_ID_LIMIT,
   assistantAskResultSchema,
   assistantCronAtScheduleSchema,
@@ -30,13 +25,10 @@ import {
   assistantCronScheduleSchema,
   assistantCronTargetSchema,
   assistantCronRunRecordSchema,
-  assistantBindingDeliveryKindValues,
   assistantChannelNameSchema,
   assistantChannelNameValues,
-  assistantChannelDeliveryTargetKindValues,
   assistantOutboxIntentSchema,
   assistantResponseMediaSchema,
-  assistantSessionSecretsSchema,
   assistantSessionIdSchema,
   assistantSelfDeliveryTargetSchema,
   assistantTurnReceiptSchema,
@@ -86,6 +78,36 @@ const TELEGRAM_RICH_CONTENT_RESPONSE_CARD = {
   version: 1,
 } as const
 
+const LEGACY_OUTBOX_INTENT = {
+  schema: 'murph.assistant-outbox-intent.v1',
+  intentId: 'outbox_123',
+  sessionId: 'session_123',
+  turnId: 'turn_123',
+  createdAt: '2026-04-12T00:00:00.000Z',
+  updatedAt: '2026-04-12T00:00:00.000Z',
+  lastAttemptAt: null,
+  nextAttemptAt: null,
+  sentAt: null,
+  attemptCount: 0,
+  status: 'pending',
+  message: 'hello',
+  dedupeKey: 'dedupe',
+  targetFingerprint: 'target',
+  channel: null,
+  identityId: null,
+  actorId: null,
+  threadId: null,
+  threadIsDirect: null,
+  replyToMessageId: null,
+  bindingDelivery: null,
+  explicitTarget: null,
+  delivery: null,
+  deliveryConfirmationPending: false,
+  deliveryIdempotencyKey: null,
+  deliveryTransportIdempotent: false,
+  lastError: null,
+}
+
 describe('assistant CLI delivery contracts', () => {
   it('accepts hash-bound private vault images without a public URL', () => {
     const media = {
@@ -119,14 +141,6 @@ describe('assistant CLI delivery contracts', () => {
     expect(() => assistantChannelNameSchema.parse('whatsapp')).toThrow()
   })
 
-  it('reuses gateway-owned delivery target kinds', () => {
-    expect(assistantChannelDeliveryTargetKindValues).toEqual(gatewayDeliveryTargetKindValues)
-  })
-
-  it('reuses gateway-owned reply route kinds for bindings', () => {
-    expect(assistantBindingDeliveryKindValues).toEqual(gatewayReplyRouteKindValues)
-  })
-
   it('trims assistant session ids before returning them', () => {
     expect(assistantSessionIdSchema.parse('  session_123  ')).toBe('session_123')
   })
@@ -155,33 +169,10 @@ describe('assistant CLI delivery contracts', () => {
     expect(receipt.sessionId).toBe('session_123')
 
     const intent = assistantOutboxIntentSchema.parse({
-      schema: 'murph.assistant-outbox-intent.v1',
+      ...LEGACY_OUTBOX_INTENT,
       intentId: '  outbox_123  ',
       sessionId: '  session_123  ',
       turnId: '  turn_123  ',
-      createdAt: '2026-04-12T00:00:00.000Z',
-      updatedAt: '2026-04-12T00:00:00.000Z',
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      sentAt: null,
-      attemptCount: 0,
-      status: 'pending',
-      message: 'hello',
-      dedupeKey: 'dedupe',
-      targetFingerprint: 'target',
-      channel: null,
-      identityId: null,
-      actorId: null,
-      threadId: null,
-      threadIsDirect: null,
-      replyToMessageId: null,
-      bindingDelivery: null,
-      explicitTarget: null,
-      delivery: null,
-      deliveryConfirmationPending: false,
-      deliveryIdempotencyKey: null,
-      deliveryTransportIdempotent: false,
-      lastError: null,
     })
 
     expect(intent.intentId).toBe('outbox_123')
@@ -216,42 +207,24 @@ describe('assistant CLI delivery contracts', () => {
 
   it('defaults legacy outbox cards to null and enforces card boundaries', () => {
     const baseIntent = {
-      schema: 'murph.assistant-outbox-intent.v1',
-      intentId: 'outbox_card_contract',
-      sessionId: 'session_card_contract',
-      turnId: 'turn_card_contract',
+      ...LEGACY_OUTBOX_INTENT,
       createdAt: '2026-07-28T00:00:00.000Z',
       updatedAt: '2026-07-28T00:00:00.000Z',
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      sentAt: null,
-      attemptCount: 0,
-      status: 'pending',
       message: 'nutrition summary',
       media: [],
       operation: null,
       subject: null,
-      dedupeKey: 'dedupe-card-contract',
-      targetFingerprint: 'target-card-contract',
       channel: 'linq',
-      identityId: null,
       actorId: '+15550001',
       answeredMailboxItemIds: [],
       threadId: 'linq-thread-card-contract',
       threadIsDirect: true,
-      replyToMessageId: null,
       bindingDelivery: {
         kind: 'thread',
         target: 'linq-thread-card-contract',
       },
       deliverySource: null,
-      explicitTarget: null,
-      delivery: null,
-      deliveryConfirmationPending: false,
-      deliveryIdempotencyKey: null,
-      deliveryTransportIdempotent: false,
       preparedDispatchToken: null,
-      lastError: null,
     }
 
     expect(assistantOutboxIntentSchema.parse(baseIntent).card).toBeNull()
@@ -305,23 +278,8 @@ describe('assistant CLI delivery contracts', () => {
 
   it('accepts only valid true-only native reply message intents', () => {
     const legacyIntent = assistantOutboxIntentSchema.parse({
-      schema: 'murph.assistant-outbox-intent.v1',
-      intentId: 'outbox_native_reply',
-      sessionId: 'session_native_reply',
-      turnId: 'turn_native_reply',
-      createdAt: '2026-04-12T00:00:00.000Z',
-      updatedAt: '2026-04-12T00:00:00.000Z',
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      sentAt: null,
-      attemptCount: 0,
-      status: 'pending',
-      message: 'hello',
-      dedupeKey: 'dedupe-native-reply',
-      targetFingerprint: 'target-native-reply',
+      ...LEGACY_OUTBOX_INTENT,
       channel: 'linq',
-      identityId: null,
-      actorId: null,
       threadId: 'linq-thread',
       threadIsDirect: true,
       replyToMessageId: 'linq-message',
@@ -329,12 +287,6 @@ describe('assistant CLI delivery contracts', () => {
         kind: 'thread',
         target: 'linq-thread',
       },
-      explicitTarget: null,
-      delivery: null,
-      deliveryConfirmationPending: false,
-      deliveryIdempotencyKey: null,
-      deliveryTransportIdempotent: false,
-      lastError: null,
     })
 
     expect(legacyIntent).not.toHaveProperty('nativeReplyRequested')
@@ -403,47 +355,18 @@ describe('assistant CLI delivery contracts', () => {
   })
 
   it('bounds assistant outbox answered mailbox item ids above the hosted import default', () => {
-    const baseIntent = {
-      schema: 'murph.assistant-outbox-intent.v1',
-      intentId: 'outbox_123',
-      sessionId: 'session_123',
-      turnId: 'turn_123',
-      createdAt: '2026-04-12T00:00:00.000Z',
-      updatedAt: '2026-04-12T00:00:00.000Z',
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      sentAt: null,
-      attemptCount: 0,
-      status: 'pending',
-      message: 'hello',
-      dedupeKey: 'dedupe',
-      targetFingerprint: 'target',
-      channel: null,
-      identityId: null,
-      actorId: null,
-      threadId: null,
-      threadIsDirect: null,
-      replyToMessageId: null,
-      bindingDelivery: null,
-      explicitTarget: null,
-      delivery: null,
-      deliveryConfirmationPending: false,
-      deliveryIdempotencyKey: null,
-      deliveryTransportIdempotent: false,
-      lastError: null,
-    }
     const maxIds = Array.from(
       { length: ASSISTANT_ANSWERED_MAILBOX_ITEM_ID_LIMIT },
       (_, index) => `mailbox_item_${index}`,
     )
 
     expect(assistantOutboxIntentSchema.parse({
-      ...baseIntent,
+      ...LEGACY_OUTBOX_INTENT,
       answeredMailboxItemIds: maxIds,
     }).answeredMailboxItemIds).toEqual(maxIds)
     expect(() =>
       assistantOutboxIntentSchema.parse({
-        ...baseIntent,
+        ...LEGACY_OUTBOX_INTENT,
         answeredMailboxItemIds: [
           ...maxIds,
           'mailbox_item_over_limit',
@@ -509,6 +432,17 @@ describe('assistant CLI delivery contracts', () => {
     expect(run.sessionId).toBe('session_123')
     expect(run.notificationDecision).toBeUndefined()
     expect(run.scheduledOccurrenceAt).toBeUndefined()
+
+    expect(assistantCronRunRecordSchema.parse({
+      ...run, outcome: 'no_op', status: undefined,
+      reason: '  background_maintenance_non_replayable_work  ',
+    })).toMatchObject({
+      outcome: 'no_op', status: 'skipped',
+      reason: 'background_maintenance_non_replayable_work',
+    })
+    expect(assistantCronRunRecordSchema.safeParse({
+      ...run, status: null,
+    }).success).toBe(false)
 
     expect(assistantCronRunRecordSchema.parse({
       ...run,
@@ -745,6 +679,22 @@ describe('assistant CLI delivery contracts', () => {
     ).toThrow()
   })
 
+  it.each(['music_v2', 'music_v2_5'])('preserves %s in a saved music descriptor', modelId => {
+    const descriptor = {
+      kind: 'voice_memo', filename: 'song.mp3', transcript: null,
+      transport: { kind: 'telegram_generation', generation: {
+        kind: 'elevenlabs_music', durationMs: 30_000, forceInstrumental: true,
+        modelId, outputFormat: 'mp3_48000_192', prompt: 'Synthetic piano motif',
+      } },
+    }
+    expect(assistantResponseMediaSchema.parse(descriptor)).toEqual(descriptor)
+    for (const unsupported of ['music_v1', 'unknown-model']) {
+      expect(assistantResponseMediaSchema.safeParse({ ...descriptor, transport: {
+        ...descriptor.transport, generation: { ...descriptor.transport.generation, modelId: unsupported },
+      } }).success).toBe(false)
+    }
+  })
+
   it('keeps assistant ask results backward compatible when response disposition is absent', () => {
     const session = {
       schema: 'murph.assistant-conversation.v2',
@@ -831,22 +781,6 @@ describe('assistant CLI delivery contracts', () => {
     expect(() => assistantSessionIdSchema.parse('../session_123')).toThrow(
       /opaque runtime ids/i,
     )
-  })
-
-  it('rejects the obsolete provider binding header bucket', () => {
-    expect(() =>
-      assistantSessionSecretsSchema.parse({
-        schema: 'murph.assistant-session-secrets.v1',
-        sessionId: 'sess_headers_roundtrip',
-        updatedAt: '2026-04-13T00:00:00.000Z',
-        providerHeaders: {
-          'X-Upstream-Auth': 'Bearer firstsecret123',
-        },
-        providerBindingHeaders: {
-          'X-Old-Binding-Auth': 'Bearer oldsecret456',
-        },
-      }),
-    ).toThrow()
   })
 })
 

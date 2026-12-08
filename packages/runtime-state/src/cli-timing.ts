@@ -11,7 +11,7 @@ export const CLI_TIMING_MAX_REPORT_BYTES = 8_192;
 export const CLI_TIMING_BUCKET_UPPER_US = [
   250_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000,
 ] as const;
-export const CLI_TIMING_PHASES = [
+export const CLI_TIMING_PRODUCER_PHASES = [
   "total", "setup", "dispatch", "post-dispatch", "teardown", "unattributed",
   "query-freshness", "query-manifest", "query-status", "query-rebuild", "query-wait",
   "query-source-read", "query-wearable-dataset", "query-metric-projection",
@@ -34,6 +34,17 @@ export const CLI_TIMING_PHASES = [
   "event-owner-candidates-decode", "event-owner-candidates-parse", "event-owner-candidates-select",
   "event-owner-revisions-source", "event-owner-revisions-path", "event-owner-revisions-read",
   "event-owner-revisions-decode", "event-owner-revisions-parse", "event-owner-revisions-select",
+] as const;
+export type CliTimingProducerPhase = typeof CLI_TIMING_PRODUCER_PHASES[number];
+export function isCliTimingProducerPhase(value: unknown): value is CliTimingProducerPhase {
+  return CLI_TIMING_PRODUCER_PHASES.some((name) => name === value);
+}
+export const CLI_TIMING_PHASES = [
+  ...CLI_TIMING_PRODUCER_PHASES,
+  // Append-only, reader admission first. Move these to the producer catalog
+  // only after every reader can accept them. One unknown phase drops the report.
+  "cli-command-register", "cli-full-manifest-load", "query-entity-read-sql",
+  "query-meal-read", "query-sample-read", "query-experiment-read", "external-http",
 ] as const;
 export type CliTimingPhase = typeof CLI_TIMING_PHASES[number];
 /** These existing phases enclose synchronous metric work, not awaited I/O. */
@@ -273,14 +284,14 @@ const commandGroups: Readonly<Record<string, string>> = {
   "commons": "goal list|goal show|knowledge search|protocol explore|protocol list|protocol show",
   "condition": "import-json|list|payload-schema|save|scaffold|show",
   "device": "account disconnect|account list|account reconcile|account show|connect|daemon start|daemon status|daemon stop|provider list",
-  "diagnostic-test": "import-json|payload-schema|save|scaffold",
+  "diagnostic-test": "import-json|list|payload-schema|save|scaffold|show",
   "doctor": "",
   "document": "delete|edit|import|list|manifest|show|workout-import-status",
   "encounter": "import-json|payload-schema|scaffold",
   "event": "adverse-effect add|dedupe-device-imports|delete|edit|encounter add|exposure add|import-json|import-jsonl|list|medication-intake add|note add|observation add|payload-schema|procedure add|scaffold|show|supplement-intake add|symptom add",
   "exercise": "facets|list|show",
   "experiment": "checkpoint|context log|edit|followup due|list|outcome analyze|outcome write|progress|progress-card|session attach|session detach|session log|show|start|stop",
-  "export": "pack create|pack list|pack materialize|pack prune|pack show",
+  "export": "medical-summary|pack create|pack list|pack materialize|pack prune|pack show",
   "family": "import-json|list|save|scaffold|show",
   "food": "delete|edit|import-json|list|rename|save|scaffold|schedule|search-labels|search-labels-batch|show|unschedule",
   "genetics": "import-json|list|save|scaffold|show",
@@ -303,7 +314,7 @@ const commandGroups: Readonly<Record<string, string>> = {
   "provider": "delete|edit|import-json|list|save|scaffold|show",
   "query": "projection rebuild|projection status",
   "recipe": "delete|edit|import-json|list|save|scaffold|show",
-  "regimen": "import-json|list|save|scaffold|show|stop",
+  "regimen": "delete|import-json|list|save|scaffold|show|stop",
   "research": "payload-schema|scout|scout-batch|scout-batch-payload-schema",
   "route": "estimate|resolve-address",
   "run": "",
@@ -524,7 +535,7 @@ function bucketIndex(us: number): number {
 export function addCliPhaseSample(
   phases: CliPhaseTiming[], phase: CliTimingPhase, us: number, cpuUs?: number,
 ): boolean {
-  if (!phaseName(phase) || !integer(us)) return false;
+  if (!CLI_TIMING_PHASES.includes(phase) || !integer(us)) return false;
   let target = phases.find((entry) => entry.phase === phase);
   if (!target) {
     if (phases.length >= CLI_TIMING_PHASES.length) return false;

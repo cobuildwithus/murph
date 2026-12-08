@@ -27,8 +27,11 @@ import {
   type AssistantCronCanonicalRuntimeStore,
 } from './runtime-state.js'
 import {
+  MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+  MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
   MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID,
   MURPH_MONTHLY_IMPROVEMENT_COACH_AUTOMATION_ID,
+  MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
   MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
   MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID,
 } from '../managed-automation-ids.js'
@@ -64,6 +67,36 @@ export const ASSISTANT_CRON_EXTENDED_RETRY_AUTOMATION_IDS: ReadonlySet<string> =
 // Provider shortages can last hours. Standard-tier retries remain bounded
 // by this window and the next occurrence.
 export const ASSISTANT_CRON_EXTENDED_RETRY_EXPIRES_AFTER_MS = 6 * 60 * 60 * 1000
+// Recurring managed automations whose eligibility is 100% vault-local so idle
+// wake suppression can omit their wakes for days without missing work.
+export const ASSISTANT_CRON_IDLE_WAKE_SUPPRESSIBLE_AUTOMATION_IDS: ReadonlySet<string> = new Set([
+  MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+  MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
+  MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
+])
+
+export function isIdleWakeSuppressibleRecurringManagedAutomation(
+  source: CanonicalAssistantCronJobRecord,
+): source is CanonicalAutomationAssistantCronJobRecord {
+  return (
+    source.kind === 'automation' &&
+    source.activeUntil === null &&
+    (source.schedule.kind === 'dailyLocal' || source.schedule.kind === 'cron') &&
+    ASSISTANT_CRON_IDLE_WAKE_SUPPRESSIBLE_AUTOMATION_IDS.has(source.automationId)
+  )
+}
+
+// Expiring idle-suppressed recurring jobs have no lifecycle cleanup on expired
+// slots, so unclaimed occurrences advance past already-expired slots cleanly.
+// Background maintenance jobs never expire and preserve late occurrences.
+function isExpiringIdleWakeSuppressibleRecurringAutomation(
+  source: CanonicalAssistantCronJobRecord,
+): source is CanonicalAutomationAssistantCronJobRecord {
+  return (
+    isIdleWakeSuppressibleRecurringManagedAutomation(source) &&
+    source.automationId === MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID
+  )
+}
 
 export interface CanonicalAutomationAssistantCronJobRecord {
   kind: 'automation'
@@ -229,6 +262,7 @@ export function automationContinuityUsesSessionPin(
 }
 
 export function projectCanonicalAssistantCronJob(input: {
+  now?: Date
   source: CanonicalAssistantCronJobRecord
   runtimeState: AssistantCronCanonicalRuntimeRecord
 }): AssistantCronJob {
@@ -267,6 +301,7 @@ export function projectCanonicalAssistantCronJob(input: {
     deliveryTarget: targetRoute.deliveryTarget,
   })
   const projectedState = projectCanonicalAssistantCronJobState({
+    now: input.now,
     source: input.source,
     runtimeState: input.runtimeState,
   })
@@ -332,10 +367,11 @@ export async function archiveCanonicalAssistantCronSourceIfOccurrenceCurrent(inp
 export function resolveCanonicalAssistantCronOccurrenceAt(
   source: CanonicalAssistantCronJobRecord,
   runtimeState: AssistantCronCanonicalRuntimeRecord,
+  now?: Date,
 ): string | null {
   return boundCanonicalAssistantCronOccurrenceByActiveUntil(
     source,
-    resolveCanonicalAssistantCronUnboundedOccurrenceAt(source, runtimeState),
+    resolveCanonicalAssistantCronUnboundedOccurrenceAt(source, runtimeState, now),
   )
 }
 
@@ -520,6 +556,7 @@ export function hasAssistantCronExtendedRetryWindow(input: {
 function resolveCanonicalAssistantCronUnboundedOccurrenceAt(
   source: CanonicalAssistantCronJobRecord,
   runtimeState: AssistantCronCanonicalRuntimeRecord,
+  now?: Date,
 ): string | null {
   if (!isCanonicalAssistantCronSourceEnabled(source)) {
     return null
@@ -539,6 +576,7 @@ function resolveCanonicalAssistantCronUnboundedOccurrenceAt(
   }
 
   const anchorAt = resolveCanonicalAssistantCronScheduleAnchorAt({
+    now,
     pendingOccurrenceIgnored:
       runtimeState.state.pendingOccurrenceAt !== null &&
       pendingOccurrenceAt === null,
@@ -783,10 +821,12 @@ function resolveCanonicalAssistantCronUpdatedAt(input: {
 }
 
 function projectCanonicalAssistantCronJobState(input: {
+  now?: Date
   source: CanonicalAssistantCronJobRecord
   runtimeState: AssistantCronCanonicalRuntimeRecord
 }): AssistantCronJob['state'] {
   const nextRunAt = resolveCanonicalAssistantCronNextRunAt({
+    now: input.now,
     runtimeUpdatedAt: input.runtimeState.updatedAt,
     source: input.source,
     state: input.runtimeState.state,
@@ -830,6 +870,7 @@ function normalizeAssistantCronPublicSchedule(
 }
 
 function resolveCanonicalAssistantCronNextRunAt(input: {
+  now?: Date
   runtimeUpdatedAt: string
   source: CanonicalAssistantCronJobRecord
   state: AssistantCronCanonicalRuntimeState
@@ -855,6 +896,7 @@ function resolveCanonicalAssistantCronNextRunAt(input: {
   }
 
   const anchorAt = resolveCanonicalAssistantCronScheduleAnchorAt({
+    now: input.now,
     pendingOccurrenceIgnored:
       input.state.pendingOccurrenceAt !== null &&
       pendingOccurrenceAt === null,
@@ -1013,6 +1055,7 @@ function isCanonicalPendingOccurrenceForCurrentSchedule(input: {
 }
 
 function resolveCanonicalAssistantCronScheduleAnchorAt(input: {
+  now?: Date
   pendingOccurrenceIgnored?: boolean
   source: CanonicalAssistantCronJobRecord
   state: AssistantCronCanonicalRuntimeState
@@ -1024,9 +1067,27 @@ function resolveCanonicalAssistantCronScheduleAnchorAt(input: {
     return input.source.updatedAt
   }
 
-  return latestAssistantCronTimestamp([
+  const baseAnchorAt = latestAssistantCronTimestamp([
     resolveCanonicalAssistantCronConsumedAnchorAt(input.state),
     resolveCanonicalAssistantCronSourceScheduleAnchorAt(input.source),
+  ])
+  if (
+    !input.now ||
+    input.state.runningAt !== null ||
+    !isExpiringIdleWakeSuppressibleRecurringAutomation(input.source)
+  ) {
+    return baseAnchorAt
+  }
+
+  const freshnessFloorMs =
+    input.now.getTime() - ASSISTANT_CRON_NOTIFICATION_EXPIRES_AFTER_MS - 1
+  if (!Number.isFinite(freshnessFloorMs)) {
+    return baseAnchorAt
+  }
+
+  return latestAssistantCronTimestamp([
+    baseAnchorAt,
+    new Date(freshnessFloorMs).toISOString(),
   ])
 }
 

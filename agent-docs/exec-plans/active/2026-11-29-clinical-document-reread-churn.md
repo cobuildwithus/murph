@@ -1,0 +1,559 @@
+# Clinical document reread churn and member messages during a rebuild
+
+## Problem
+
+A production reimport on 2026-11-29 changed nothing at the provider, yet the
+runtime spent about 75 minutes rewriting facts.
+
+- Evidence from the member's own vault export:
+  - The raw FHIR pages from the 11-25 and 11-29 retrievals are identical for all 976 resources once `meta` is excluded.
+  - That provider sends no `meta` at all, so every revision is the retrieval's `fetchedAt`.
+- The import still superseded 118 parent records:
+  - 57 `fhir_document_reference` notes
+  - 43 `fhir_diagnostic_report` notes
+  - 18 `clinical-document-receipt` notes
+- The only fields that differ from each prior revision are `externalRef.version` and `evidence[].rawRef`.
+- Superseding those parents invalidated 1,121 derived facets.
+- Enrichment then reapplied the same cached proposals, one canonical write each, at about 12 writes a minute. That filled the clinical receipt budget twice.
+- Earlier imports show the same pattern:
+  - 11-25: 660 superseded
+  - 11-28: 105 superseded and 573 retracted
+- With daily syncs, this churn repeats every day.
+
+Cause in code:
+- `retrievalRevision()` in `packages/importers/src/clinical-records/index.ts` never claims a retrieval revision for a resource with a downloaded attachment.
+- So `confirmUnchangedClinicalSources` (vault-usecases) never gets the chance to prove those parents unchanged. Core then always supersedes them, and `invalidateOlderEventImportFacets` tombstones their facets.
+
+A second, separate defect made it member-visible:
+- A member message waited 17 minutes behind the rebuild.
+- `settleClinicalPlanning()` waits `while (planning) await planning`.
+- A cached backlog plans again after every apply, so planning is almost never idle. The main loop sat in that wait, which ignores the runtime wake signal, until the receipt budget filled and applies stopped.
+- The scheduler woke the runner three times. Each wake was accepted, but none was serviced until then.
+
+## Part 1: do not let planning hold off member messages
+
+The wait has two jobs:
+- It keeps a quiet start from releasing while planning is about to start a unit, which marks the runtime dirty first.
+- It lets cached applies share one checkpoint.
+
+The fix:
+- `settlePlanning(settled?)` stops waiting once `settled()` is true.
+- `hosted-runtime.ts` passes `runtimeStateDirty && (wake || member work)`.
+  - `wake` means a wake that may bring input is waiting, or one arrived since the wait began.
+  - `member work` means the latest foreground pass left work a member is waiting on (`hostedPassHasMemberAwaitedWork`). An import can consume the member's wake before the wait starts, and the answer comes only after the next checkpoint.
+- A dirty runtime cannot release, so ending the wait then is safe. The loop goes on to take or answer the message.
+- Otherwise the wait keeps batching as before.
+- The runtime's own progress does not count. The clinical controller's state mutations and workspace system-work completions (device sync, clinical sync, clinical apply) notify with `internal: true`. That wakes the loop as before, but `wokenSince` and `onWake` ignore it. A consumed notification carries `internal` when every wake it coalesced was internal, and the idle-maintenance and workspace-runner re-notify paths keep it.
+
+How the wake is read:
+- `RuntimeWakeSignal.wokenSince(mark?)` is a new optional, non-consuming read.
+- It also sees a wake that another waiter, such as the browser-vault refresh, has already taken.
+- `RuntimeWakeSignal.onWake(listener)` is a new optional, non-consuming subscription.
+  - One planning round can read a long source list: the extraction planner attests every structured source of every pending job.
+  - So once the runtime is dirty, the wait ends mid-round on work that cannot wait: a wake that may bring member input, member work a foreground pass left, or a due durable effect such as a delivery.
+  - Planning only reads, so the round carries on and starts its units as usual.
+  - The wait checks again on each wake and on each piece of background progress, so a wake that came while the runtime was clean still ends the wait once progress dirties it.
+  - Member work is tracked across passes. A pass that ran no assistant phase settles nothing, so earlier work carries through it. A checkpoint publishes what was answered, so only work still owed stays: a scheduled answer, a failed reply, or a retryable blocked message.
+
+The first version of this fix ended the wait as soon as the runtime was dirty. That split checkpoint batching: two `hosted-runtime-workspace-entrypoint-clinical-checkpoint` tests took more snapshots.
+
+The wake-gated version passed those tests at low load, but not under CPU load. A backlog's own applies and system-work completions notify the wake signal, so under load a self-wake arrived mid-round and ended the wait.
+- Under a 6-process stress of that test file, it failed 6 of 6 runs.
+- The merge base passed 4 of 4 at load 340 to 650.
+- With only the wait reverted, it passed 3 of 3.
+- Calls were traced by instrumenting `notify`: the clinical controller, system-work completion and an idle-maintenance re-notify.
+- After the internal-wake fix, it passed 12 of 12 under the same stress.
+
+Tests:
+- `test/hosted-runtime-clinical-apply-foreground.test.ts` runs a busy planner with 400 cached units and a message that arrives after 32.
+  - The test counts an answer only after the runtime imports the message.
+  - Without the fix, the message is imported and answered after all 400. With the fix, it is answered within a few units.
+- `test/hosted-runtime-clinical-enrichment-controller.test.ts` ends a planning wait mid-round: a first check finds nothing to yield to, and a later one does, while the round is still planning. With a one-shot check, as in the first version, it fails.
+- `test/hosted-runtime-wake-woken-since.test.ts` covers the non-consuming read. It also covers an internal wake: it wakes the loop, is not reported, keeps `internal` through a re-notify, and counts as input once coalesced with input. With internal wakes counted as input, that test fails.
+- `test/hosted-runtime-workspace-entrypoint-progress-generation.test.ts` recognized a system-work completion by a `notify()` with no argument. Completions now notify with `internal: true`, so its hook matches that instead. The runtime's behavior there is unchanged.
+- An earlier foreground test held one planning round open with a message. Once it had to hand the member's own staged input to the assistant, it also passed on origin/main and with the guard always false, so it was dropped.
+- A foreground test with only internal wakes during a long round did not detect counting them as input: the next checkpoint does not fall inside the round. So it was dropped. The stress result above is the evidence for the wiring, and the checkpoint tests keep guarding it under load.
+
+## Part 2: keep unchanged documents and their facts
+
+The importer now claims the retrieval-revision mark for downloaded-attachment parents too. The claim is only a claim: stripping it reproduces the old decision exactly, and the only production caller runs the proof first.
+
+`confirmUnchangedClinicalSources` keeps a later read of a document parent only when all of these hold:
+- **The resource is unchanged.** The existing digest excludes `meta`.
+- **Each downloaded attachment has the same original bytes,** or is a clinical document summary whose copy differs only in what its renderer restamps (see below). The comparison is against the attachment the active record's retrieval downloaded at the same position, on the same cited page. Matching uses `parentPageSha256`, so two revisions of one resource in one earlier retrieval stay apart.
+- **The active record is a live record of the same kind and note type, and this read is an upsert.**
+
+Anything unproven strips the mark: supersede, invalidate, re-derive, as before.
+
+The import result lists each record core actually kept: a proven later read whose record id is in neither `eventIds` nor `retractedEventIds`. Its attachments become `keptDocumentAttachments`, each with its manifest position and the kept revision.
+- A replayed import rebuilds this list from its saved receipt.
+  - The committed run wrote every later read it could not prove, so a later read it left unwritten kept the earlier record.
+  - The replay binds to that record's revision even if a member has since deleted it. Core then refuses the facts (`EVENT_SOURCE_PARENT_WITHDRAWN`) instead of admitting them at a revision that was never imported.
+- The runtime stores the list on the enrichment job as `keptAttachments`.
+
+In enrichment:
+- A kept attachment's parent binds to the kept revision, so its facets have the same identities the earlier read produced. Core later invalidates them when that parent changes.
+- Equal bytes mean the ordinary extraction cache already holds the earlier proposals, so there is no separate kept-cache path. A restamped summary keeps the earlier download's hash on its kept attachment (`sha256`), and the extraction cache key and facet identity use that hash, so the same lookup finds them.
+
+### Why not equal text
+
+The first version also accepted equal extracted text. That covered the 13 XML summaries whose bytes change at every download, through generated attributes only. Review showed it is unsafe:
+- A single-window text extraction gets the original file path with shell access (`clinical-document-extraction.ts`), so attribute values can reach the model.
+- The embedded-media coverage warning reads raw bytes (`clinical-enrichment-document.ts`).
+
+### Regenerated clinical document summaries
+
+The 13 summaries were compared pairwise across two downloads, using element paths and counts only. Structure, narrative text and every entry, including entry ids, were identical. Only these attributes differed:
+- the document's own `id`, `versionNumber`, `effectiveTime`, `author/time` and `legalAuthenticator/time`, and `relatedDocument/parentDocument/versionNumber` (all 13)
+- `documentationOf/serviceEvent/effectiveTime/high` (1 of 13)
+- section `id` and one entry `act/id` (47 in all)
+
+The rule applies only when both downloads came from Epic's generated-summary query (`document-references-summaries`, category `summary-document`). That query's documents are generated again on each download. A stored document from any other query changes its bytes only when edited, so it compares by bytes even when its stamps alone moved.
+
+`clinicalDocumentContentDigest` (`clinical-document-content.ts`) hashes an HL7 v3 `ClinicalDocument` with only those stamps blanked, and each one only with evidence that it is a stamp:
+- **Ids:** the document's `id@root` and each top-level section's `id@root`, when shaped as an OID or UUID, without `extension`, and occurring nowhere else in the document, so not a reference target. The reference check decodes numeric character references and ignores case. A document with more than 32 such ids compares by bytes, which bounds that check. Entry ids, device ids and references are compared.
+- **Versions:** `versionNumber@value` and the parent document's, as digits.
+- **Times:** the document's `effectiveTime@value`, as a timestamp, and `author/time` and `legalAuthenticator/time` only when equal to it. In all 26 real copies they were equal. `serviceEvent/effectiveTime/high` is compared: it never equalled the copy's time, and in a procedure note it is the procedure's end.
+
+Everything else is compared: narrative, every other attribute, comments, CDATA, processing instructions and embedded media. Blanking is by position, so no retained value is rewritten. A removed stamp hashes as `<`, which no attribute value can contain, so it never equals a literal value such as an empty time. Anything outside a strict shape has no digest and compares by bytes:
+- not UTF-8, or a charset other than UTF-8
+- another root, or no HL7 namespace
+- a default-namespace change below the root
+- unbalanced or mismatched qualified tags
+- a stray `<`, or `<` or `>` in an attribute value (so a tag-stripping text extraction sees the same text from equal digests)
+- any DOCTYPE
+- a duplicate attribute
+
+This is narrower than the rejected text rule. An extraction that reads the raw file can still see the blanked values. They are only the copy's ids, version and generation time, and an author time a model might take from them is the time this copy was generated. Every blanked value is digits, dots, hex or dashes, so it cannot change the stripped text or the media coverage check.
+
+On the member's 13 pairs, 11 compare as unchanged. The other two re-derive: one moved its covered period's end, and one changed an entry id.
+
+Chains stay anchored: a kept record keeps its first retrieval's evidence, so every later copy is compared with that first download and keyed by its hash.
+- A replay proves the keep again with the same proof as the import, against the record as it now stands. A record corrected in between is not kept, and neither is one whose earlier download is unreadable.
+- Without a keep, the document re-derives as a changed one would. Raw retrievals are never deleted, so an unreadable download needs corruption.
+
+## Part 3: finish cached pages whose facts are already live
+
+Proving parents unchanged leaves enrichment work behind:
+- A replay of the stored 11-25 retrieval still re-applied all 478 structured sources (FHIR resources whose narrative enrichment reads) and the kept documents' cached pages.
+- Each apply commits the accepted job and an empty change receipt: two canonical writes after the ledger reads.
+- That took 11 minutes locally, and about 40 minutes at the production rate observed on 11-29.
+
+When the cursor finds a cached proposal, it now runs the apply's own planner (`planClinicalEnrichmentPage`) as a dry run against current canonical facts.
+- **It finishes the page without an apply** when it would write no fact. Its facts may be live under the parent revision, only match another source's fact, or be held.
+  - It counts existing and held facts, records the holds on the job as the apply would, clears retry state and yields `advance`.
+  - An apply of such a page would write only an empty receipt.
+- **Otherwise it takes the ordinary apply.**
+- The first version still applied held and overlap-only pages. On the replay that left 128 empty receipts per unchanged sync, about 10 minutes of background writes at the 11-29 rate.
+
+Because the check reads current facts, these cases still apply:
+- A page whose facts were removed since the earlier apply.
+- A page the job itself just extracted.
+- A page whose overlapping source was withdrawn, since overlap is checked against current facts.
+
+Facet identity includes the parent revision, so a page whose parent changed never finishes early.
+
+A parent bound to an earlier read (a kept document, or a structured source bound to its earlier active revision) may have facts a member changed:
+- The planner looks for each fact on its own day first.
+- For such a parent, facts not found there get one batched ledger lookup by identity, deleted records included, before the overlap check.
+- A fact a member moved to another day, or deleted, counts as existing and stays as they left it.
+- Without this, a moved fact conflicts at the same revision and stalls the job, and a deleted one commits an empty receipt and then fails readback.
+- A new revision has no earlier facts, so it skips the lookup.
+
+The job schema change is only `keptAttachments: { attachmentIndex, revision }[]`. It is written only when non-empty.
+
+## Review
+
+ReviewGPT was waived by the owner on 2026-11-29. A read-only Codex bug hunt (c7, gpt-6.2-astra) reviewed commits 8b8387adb4, ad54089e2d and 14838f8cd2. Each finding and its outcome:
+
+1. **Blocker: a kept page could skip its own first apply.** A cache entry written by this job's own extraction was taken as proof the facts existed. *Accepted.* The kept-cache skip was removed, and the dry run now requires the facts to be live. Tested through the production planner path (`planClinicalExtractionUnits`, then `saveClinicalExtraction`, then the cursor).
+2. **Blocker: equal stripped text can hide a changed value.** *Accepted.* Byte equality only, as described above.
+3. **Blocker: facts could publish under a replaced or withdrawn parent.**
+   - *Accepted.* Keeps are limited to live same-kind upserts, and kept facets bind to the kept revision.
+   - A withdrawn document's reread is now retracted again at the later revision, and its job holds. Tested.
+   - Out-of-order delivery of an older retrieval was not chased further: batches import in order per run.
+4. **Major: a kind replacement reported the old parent as kept.** *Accepted.* Same kind and note type are required.
+5. **Major: attachment comparison could pick the wrong earlier page.** *Accepted.* Matching is scoped to the cited page's `parentPageSha256`.
+6. **Major: regenerated XML could re-extract under new hashes, and replay loses the kept list.**
+   - *Accepted.* Byte equality removes the new-hash keep.
+   - A replayed import reconstructs the kept list.
+7. **Major: one cursor call could drain a whole cached PDF.** *Accepted.* A finished page now yields `advance`.
+8. **Minor: one slow planning round still delays a wake while the runtime is clean.** *Partly accepted.* The wake check runs between rounds. A clean start can wait at most one planning round. Making a round itself interruptible would change the release decision, so it is left as is.
+9. **Minor: rollback stalls jobs that carry `keptAttachments`.** *Accepted as the rollback floor.* Old strict readers fail closed on those jobs without changing them, and retry until a current reader returns.
+10. **Minor: two tests passed for the wrong reason.** *Accepted.*
+    - The changed-text tests now assert the corrected stored value.
+    - The foreground tests require the message to be imported.
+
+### Re-check of the rework
+
+A second read-only Codex pass reviewed commit 0568f3adfb. Each finding and its outcome:
+
+1. **Blocker: a replayed import could publish facts under a deleted parent.** The import commits, the process stops before enqueueing enrichment, and the member deletes the kept parent. The replay then saw no live record, bound to the unimported later revision, and core admitted it beside the tombstone. *Accepted and fixed* as described in Part 2. Tested.
+2. **Blocker: a later SUBSETTED document with inline bytes can publish facts beside an earlier tombstone.** Attachment admission checks only the document's own status. *Pre-existing, not fixed here.* This PR does not touch the importer's review-only path for SUBSETTED resources or attachment admission, and main behaves the same. Recorded as a follow-up.
+3. **Major: a fact a member corrected to another day or deleted breaks an unchanged reread.** *Accepted and fixed* by the identity lookup in Part 3. For structured sources this was already reachable on main. Tested for a deleted document fact, a moved document fact and a deleted structured fact.
+4. **Major: one planning round can still delay a wake for a whole cached backlog.** *Accepted and fixed* by the wake interruption in Part 1. Tested.
+
+The pass also confirmed four things:
+- The no-meta DocumentReference, DiagnosticReport and receipt cases all pass the live-record rule.
+- The dry run isolates job changes on its clone.
+- A no-op finish saves the verified ids and cursor.
+- Nothing downstream depends on an empty page receipt.
+
+### Hunt on the summary rule
+
+A read-only Codex pass reviewed the first version of the summary rule, which blanked every `id` and the three header times outright. Each finding and its outcome:
+
+1. **Blocker: blanking every `id` hides clinical identifiers and reference targets** (device ids in `participantRole/id@extension`, entry ids that entry references point at). *Accepted:* only document and top-level section roots, with the shape, no-extension and unreferenced checks. Tested for an entry id, a device id and a referenced section id.
+2. **Blocker: blanking documented times hides clinical corrections.** `serviceEvent` high is a procedure's end, and author and signature times can reach note facts. *Accepted:* the period end is compared, and author and signature times are blanked only when equal to the copy's own generation time. Tested.
+3. **Major: a replay with an unreadable earlier manifest loses the summary's identity.** *Partly accepted.* Codex suggested holding, but there is no hold to reach for: without a kept entry the job binds to the later revision, and core publishes there (a test showed it). Byte-proven documents now use their own hash, and an unreadable earlier manifest does not affect them. Tested. A summary re-derives as a changed document would, since raw retrievals are never deleted.
+4. **Major: a pre-PR worker resuming between import and enqueue.** *Documented* in the PR's deployment concerns. That worker's job binds to the later revision: a fact matching the kept record's counts as existing, and any other is added beside them. Only a crash between import and enqueue during a rollback reaches this.
+5. **Major: the tokenizer accepted foreign and malformed XML.** *Accepted:* the strict shape above. Tested for each case Codex reproduced.
+6. **Major: `String.replace` replacement patterns let `$` and `$$` collide.** *Accepted:* blanking by position. Tested.
+7. **Major: an ignored value containing `>` or `\pict` changed the stripped text or the media check.** *Accepted:* blanked values are digits, dots, hex or dashes.
+8. **Minor: `application/xml; charset=UTF-8` missed the rule.** *Accepted.* Tested.
+9. **Minor: quadratic path building, and repeated reads.** *Accepted:* paths are built to depth 6, and digests are cached per import.
+10. **Minor: two tests could pass for the wrong reason.** *Accepted:* the date case keeps its value, a member-deleted fact under a restamped copy catches a wrong fact identity, and the worker's unit is checked. With fact identity on the raw hash, the deleted-fact test fails.
+
+### Re-check of the summary rule and the wake fix
+
+A second read-only Codex pass reviewed those responses and the internal-wake fix. Each finding and its outcome:
+
+1. **Blocker: the rule also applied to stored notes.** A stored C-CDA corrected with its document, author and signature dates together kept the old extraction. *Accepted:* only downloads from the generated-summary query take the rule, on both sides. Tested: a stamped note from another query re-derives, and it fails without the gate.
+2. **Major: member work in the wait's guard could be cleared or go stale.** An empty mailbox probe cleared it while a delivery was still queued, and an answered message kept it set for later clinical-only rounds. *Accepted:* passes without an assistant phase carry it, a checkpoint keeps only work still owed, and a due durable effect also ends the wait.
+3. **Major: a retryably blocked member message was invisible to the guard.** *Accepted:* it counts as work still owed.
+4. **Major: a wake that came while the runtime was clean got only one check.** *Accepted:* the wait checks again on each wake and on background progress. Tested at the controller, and it fails with a one-shot check. Background progress still never counts as member input.
+5. **Major: the reference check compared literal spellings.** *Accepted:* it decodes numeric character references and ignores case. Tested for both.
+6. **Major: a replay took its hash from the record as it now stands, without proving equality.** A correction imported in between would have lent its hash. *Accepted:* replay runs the import's proof against the current record. This replaces the byte-proven replay shortcut from hunt finding 3: a replay whose earlier download is unreadable now re-derives. Tested for both.
+7. **Minor: an empty attribute equalled a removed stamp.** *Accepted:* a removed stamp hashes as `<`. Tested.
+8. **Minor: a `>` in an attribute could change the extractor's text under equal digests.** *Accepted:* such a document compares by bytes. Tested. The 11 real matches are unaffected.
+9. **Minor: the reference check scans the document once per id.** *Accepted:* more than 32 ids compare by bytes. The member's summaries have at most 13 sections.
+10. **Minor: two tests overstated what they proved.** *Accepted.* The date case now supplies the corrected date and checks the rebuilt fact's day. The long-round foreground test was dropped, as above.
+
+## Failure modes considered
+
+- **Bytes changed but the resource did not** (the Binary changed behind the same URL): the record supersedes and the facts re-derive. Tested for HTML, and for a regenerated summary with changed narrative, a changed entry value or a changed entry date.
+- **A regenerated summary with only its stamps changed:** kept, with nothing planned and no apply, across a third copy too. When the first extraction never finished, the kept job extracts the current file once under the first copy's hash, and both jobs then find it. A fact the member deleted stays deleted. Tested.
+- **A stamp that is not a stamp:** an id referenced elsewhere, an author time unlike the copy's own, a moved period end. These are compared, so the summary re-derives. Tested.
+- **A stored note edited only in its dates:** it came from another query, so it compares by bytes and re-derives. Tested.
+- **A correction imported between a later read and its replay:** the replay's proof fails against the corrected record, so nothing is kept. Tested.
+- **The active record's evidence manifest is missing or fails attestation:** the proof throws, so the record supersedes.
+- **Previously unavailable, now downloaded:** there is no earlier download to compare, so the record supersedes. Tested.
+- **Earlier extraction never finished, or its facts are gone:** the dry run finds them missing and the page applies, bound to the kept revision. Tested for documents and structured sources.
+- **Held or overlap-only pages:** these finish without an apply, with the same counts and hold reasons the apply records. No consumer reads an empty enrichment receipt. Tested for a held structured reread and an overlapping second parent.
+- **Mixed deploys:**
+  - New readers accept old jobs. `keptAttachments` and its `sha256` arrive together in this PR, so no deployed reader knows one without the other.
+  - Old readers fail closed on a job that carries `keptAttachments`, without changing it.
+  - Raw evidence and canonical shapes are unchanged.
+
+## Expected effect
+
+Measured by replaying the member's stored 11-25 retrieval as a later read on a local copy of their vault. See the PR for the counts.
+- The 105 documents with byte-identical files are kept, along with their facts.
+- 11 of the 13 regenerated XML summaries are kept too, with no extraction and no new facts. The other two re-derive.
+- A second later read of the same content keeps everything: no extraction, no apply and no new facts.
+- Structured sources and kept documents whose facts are live finish without an apply.
+
+## Verification
+
+`packages/vault-usecases/test/clinical-document-reread.test.ts`, through the real `importClinicalFhirSnapshot`:
+- **Same bytes:** kept with its revision, nothing planned, and the job finishes without an apply. Facts are unchanged.
+- **Kept, extraction finished only after the reread (worker path):** the page applies and binds to the kept revision.
+- **Changed text, and a regenerated summary with changed narrative, entry value or entry date:** superseded and rebuilt with the new value, and on the new day for the date case.
+- **A stamped note from another query:** superseded and rebuilt.
+- **Regenerated summary, stamps only:** kept for a second and a third copy, keyed by the first copy's hash, with nothing planned and no apply.
+  - If the first extraction never finished, the current file is extracted once and both jobs reuse it.
+  - A fact the member deleted stays deleted.
+  - A replayed import keeps the first copy's hash.
+- **Replay:** keeps nothing once a correction is the record's revision, or when the kept record's download can no longer be read.
+
+`packages/vault-usecases/test/clinical-document-content.test.ts` covers the digest:
+- **Equal** across stamps, including with a `charset=UTF-8` media type.
+- **Different** for an entry value, entry date, narrative, entry id, device id, the period's end, an author time that is not the copy's own or is empty, a retained attribute containing `$` or `$$`, and an added entry. Also different for a document id that is referenced elsewhere (in any spelling or case), has an extension or is not an OID or UUID.
+- **No digest** for:
+  - another media type or charset
+  - another root, or no HL7 namespace
+  - a namespace change below the root
+  - unbalanced or mismatched qualified tags
+  - a stray `<`, or `<` or `>` in an attribute
+  - more ids than it checks
+  - a DOCTYPE
+  - a duplicate attribute
+  - two roots
+  - invalid UTF-8
+
+On the 13 real pairs, 11 digests are equal and none is null.
+- **Withdrawn document reread:** not kept, the job holds, and no live facts remain.
+- **Newly downloaded:** superseded.
+- **Structured source:** kept and live finishes without an apply; kept with a held fact finishes without an apply and keeps the hold; changed reads again; extraction finished only after the reread applies.
+- **Replayed import:** binds a kept document to the kept revision; when the member deleted the parent before the replay, no facts are published.
+- **Member changes:** a deleted document fact stays deleted, a moved one stays on its new day, and a deleted structured fact stays deleted. Each reread finishes without an apply.
+
+Each new rule was disabled in turn, and its tests failed:
+- the no-op finish
+- the live-facts requirement
+- the held-page finish
+- kept-revision binding
+- the live-record rule
+- the replay rule
+- the identity lookup, for documents and for structured sources
+- the wake interruption
+- the restamp comparison, and keying by the earlier hash (both summary tests failed)
+- the replay's earlier hash (the replay summary test failed)
+- fact identity under the earlier hash (the member-deleted summary test failed)
+- the unreferenced-id check, and the author time equal to the copy's own
+- reference decoding, case folding, the removed-stamp marker, the id cap and the `>` rule (one digest test each)
+- the generated-summary gate (the stored-note test failed)
+- the replay proof (both new replay tests and the replay summary test failed)
+- internal wakes (the wake test failed), and the repeated check (the controller test failed)
+
+Updated tests:
+- `clinical-enrichment.test.ts` and `clinical-structured-enrichment-flow.test.ts` now expect identical rereads to finish without an apply.
+- The overlap test (same bytes under a second parent) and the structured hold tests now expect a page that writes no fact to finish at the cursor, with the same counts.
+
+Suites:
+- vault-usecases: the clinical suites pass. The one other failure, `experiment-progress-metric-projection`, also fails on origin/main.
+- importers: all tests pass.
+- assistant-runtime: the clinical, checkpoint, workspace-runner, system-recording, system-mailbox, entrypoint and wake suites pass.
+
+## Part 4: fast unchanged-source checks, and text windows cached by their text
+
+### What the first live sync showed
+
+A sync of the member's connection on 2026-11-30, after Parts 1 to 3 shipped (counts only):
+
+| | Previous sync | First sync after the fix |
+|---|---|---|
+| Records superseded | 118 | 2 |
+| Facts retracted | 1,121 | 60 |
+| Extraction calls | 39 | 13 |
+
+Two problems remained:
+- **Extraction started 43 minutes after retrieval.** Every job checks each kept document page and structured source against canonical facts: about 150 pages and 480 sources per sync, at roughly 0.46 s each. A check writes nothing, so it does not count as enrichment work. The idle checkpoint therefore ended each invocation about a minute in, and the next wake came 7 to 13 minutes later. The planner crossed the same sources before it reached the two changed summaries.
+- **13 calls for two summaries.** The two summaries the provider changes at every read are long: one is read in 3 windows and the other in 10. A compared field changes in each, so they re-derive, and every window was read again. Their extracted text did not change: the member's 11-25 and 11-29 copies of all 13 summaries, these two included, have identical extracted text.
+
+### Where the time went
+
+Measured on a local copy of the member's vault, with an 11-29 job reset to its start:
+- A cached document page: 20 ms.
+- A structured source: 560 ms. All of that is attestation. Its parent lookup, `findEventsByExternalRefs`, makes two full passes over the event ledger. Each pass decompresses every archived month and parses every row: 57 shards, 28 MB.
+
+### Changes
+
+- **External-ref lookups read only what changed.**
+  - Core keeps one small index per ledger shard: its event ids, and the version and facet of each revision under each external identity.
+  - Each index is keyed by the shard file's device, inode, size, and modification and change times. Only a regular file's index is kept, and the indexes hold at most 250,000 entries in all.
+  - A lookup takes its candidates from the indexes, chosen exactly as the full scan chose them: events with a revision matching the request. A matching row with no event id is validated, and throws, as before.
+  - It then lists and stamps the shards again and reads only those holding a candidate, so a shard written in between is read. An archive is parsed only for candidate rows.
+  - On the vault copy, attestation fell from 560 ms to 34 ms per source, and a 100-source job from 57 s to 3.2 s, with the same counts.
+- **Text windows are cached by their text.**
+  - A text document read in more than one window gives the model only the window's text, with no shell, so the model cannot read the file. Equal window text is therefore an equal extraction.
+  - Such a window has two keys: its download's bytes, as before, then a key it shares with other copies. The shared key hashes the window's text, and whether it is the last window of a file with embedded media, since that window carries the media warning.
+  - The lookup reads the bytes key first, so a page's own reading always wins. For a kept summary, that key is still the earlier copy's hash.
+  - A window found under the shared key is saved under this copy's bytes too, and takes this copy's page count. The shared key keeps the first reading saved under it.
+  - Single-window text documents, PDFs and images can let the model read the file, so they stay keyed by bytes. So does text over the 600,000-byte limit, which the extractor holds.
+  - One shared function cuts the windows for both the extractor and the cache, and one shared check finds embedded media. The window text comes from the integrity-checked bytes the stored-document read returned.
+
+### Rejected: skipping kept sources
+
+Leaving kept documents and structured sources out of later jobs would remove the walk entirely, but it drops two guarantees from Part 3:
+- A kept page whose fact matched another source's fact writes nothing. If that other source later drops the fact, for example a summary that lists only recent results, only a re-check of the kept page brings it back.
+- A page held after three provider failures has no other retry.
+
+Because the check itself is now cheap, it stays.
+
+### Rejected: content-aligned windows
+
+Content-defined boundaries would stop an insertion from shifting every later window. They were measured on the 12 summaries whose text changed between the member's 09-17 and 11-25 copies:
+- Fixed windows reuse 9 of 36 windows, so 27 calls.
+- The best content-aligned setting of a similar size needs 25 calls. A second setting needs 28.
+- Smaller aligned windows reuse more windows but need more calls: 28 and 51. Each call also carries a fixed prompt of about 7k tokens.
+
+The real edits were spread through each summary. Saving 2 calls over a two-month gap does not justify moving every window boundary, and that move would also orphan every cached window.
+
+### Not changed
+
+- A cursor step still does not count as enrichment work for the idle checkpoint, and a successor wake can come minutes later. With each step now about 30 ms, a sync's walk takes about 20 s and fits in one invocation.
+- Windows read before this deploy are cached under their download's bytes. A provider's next copy has new bytes, so the first sync after the deploy reads such a summary's windows once more, under their text. After that, its unchanged windows are free. Avoiding that one read would mean handing the superseded download to the job and comparing its windows. A single read does not justify that code.
+
+### Review of Part 4
+
+A Codex bug hunt on the diff returned nine findings:
+
+| Finding | Outcome |
+|---|---|
+| The shared key was read before the bytes key, so another copy's reading could replace a page's own | Accepted. The bytes key is read first, and a shared reading is saved under the copy's bytes. A new copy with no reading of its own is read afresh at HEAD, so reusing a reading of the same text is no worse. |
+| A reused last window could lose the embedded-media warning | Accepted. The media warning is part of the shared key. |
+| A cache hit skipped the 600,000-byte text limit | Accepted. Over-limit text has only its bytes key. |
+| The second phase used indexes from the first, so a shard written in between could be skipped | Accepted. The second phase lists and stamps the shards again. Across both phases this matches HEAD, whose two full passes were also unlocked. |
+| A row with no event id became a miss, and a malformed row of another facet could throw | Accepted. Candidates match version and facet as the full scan did, and an id-less matching row is validated. A test pins both cases, and it passes against HEAD too. |
+| The shared key omits the vault's timezone | Rejected. The cache is per vault, and the bytes key omits the timezone too. A timezone change affects both keys the same way. |
+| Only the shared key was written, so a rollback would read every window again | Accepted. Every save writes the bytes key too. |
+| The index had no memory bound | Accepted. It holds at most 250,000 entries. |
+| A warm cache skipped the on-disk path guard | Rejected. Attestation reads the stored document through `resolveVaultPathOnDisk` and checks its hash before any cache read. The window text now comes from those same bytes, not a second read of the path. |
+
+### Verification (Part 4)
+
+`packages/core/test/event-external-ref-lookup.test.ts`:
+- An event first written after an earlier lookup is found.
+- A malformed matching row fails only the lookups it matches.
+- A batch matches identity, version and facet against the latest revision only.
+- A month archived after a lookup read it plain is still found.
+- A repeated lookup reads one shard, and a lookup with no candidate reads none.
+
+`clinical-document-reread.test.ts`:
+- A long summary whose copy changed only an entry value re-reads no window, its facts re-derive from the cache, and the copy keeps the windows under its own bytes.
+- A same-length edit re-reads only its window.
+- Windows cached only under the download's bytes are still found.
+- A copy's own reading wins over another copy's reading of the same text.
+- A copy that adds embedded media re-reads only its last window.
+- Text over the limit shares no window.
+
+The new core tests pass against HEAD except the read-count test. Each change was disabled in turn, and its tests failed:
+- an index that never re-reads a changed shard: 1 test
+- the original full scans: the read-count test
+- text keys: 3 tests
+- the shared key read before the bytes key: 3 tests
+- no media state in the shared key: 1 test
+- no text limit on the shared key: 1 test
+- no copy of a shared reading under the copy's bytes: 1 test
+- saves under the shared key only: 1 test
+
+Suites: core (71 files, 1,186 tests), clinical-records (96), the vault-usecases clinical suites (199) and the assistant-runtime clinical suites (175) all pass. The complexity guard passes.
+
+## Part 5: planning passes cached sources before attesting them
+
+### What the second live sync showed
+
+A test sync on 2026-11-30, after Part 4 shipped (counts only):
+
+| | First sync after Part 3 | After Part 4 |
+|---|---|---|
+| Retrieval end to first extraction | 42.7 min | 13.6 min |
+| Extraction calls | 13 | 4 |
+
+The calls are now what changed. The wait is not.
+
+### Where the time went
+
+- The live runner attests about 14 times slower than the vault copy. One 100-source job took 54 s live against 4.0 s locally, with the same counts.
+- Each planning round attests every unit ahead of every cursor before it checks the cache.
+  - On the vault copy a round takes 7.5 s.
+  - Most of that is the canonical source-note lookup. It decompresses an archived month for each source, and each source also parses its page again.
+  - Live, that is about 2 minutes a round.
+  - A checkpoint or a pause throws the round away.
+- So the one changed document was reached only after the cursors had walked the earlier jobs.
+
+### Change
+
+The planner checks the cache from what a source's manifest-bound bytes fix, before it attests anything.
+
+- **A structured source.**
+  - Its page is read, hashed and parsed once per job in a planning pass.
+  - The resource hash, patient binding, revision and clinical date are checked and computed as attestation does.
+  - Then its cache entry is checked.
+  - A cached source needs no unit whatever its parent's state, so the canonical lookup is skipped.
+- **An attachment ahead of the cursor.**
+  - Its parent record gives the clinical date. Each parent page is parsed once per pass. An ineligible parent plans nothing, as before, so the check stops there.
+  - The runner's per-invocation page count gives the pages, and each page's bytes key is checked.
+  - A count names the SHA-256 of the stored bytes and refuses other bytes. That is the storage receipt's digest when the download's images were omitted. The runner's count memo is keyed by it too, and keeps a failed count only for the rest of its planning pass.
+  - When every page is cached, the download is not read, hashed or text-extracted. That read takes the canonical write lock.
+  - Any missing page falls back to attesting the attachment, which also finds windows under a shared text key.
+  - The cursor's own attachment is always attested, since its page count and first page come from the job.
+
+Attestation itself splits into the file part and the canonical lookup, so the planner, the cursor and saves keep one implementation of each check.
+
+### Expected effect
+
+- On the vault copy, a planning round fell from 7.5 s to 0.37 s, finding the same 3 pages.
+  - With 80 of the 527 cache entries removed, both versions plan the same 81 units. Their JSON is byte-identical.
+  - That round fell from 7.2 s to 1.7 s, since every uncached unit is still attested.
+- Live, a round should take seconds, so extraction should start within the first wake after retrieval.
+
+### Not changed
+
+- **The cursor walk.**
+  - It still attests each source and checks each cached page against canonical facts, which Part 3 needs.
+  - That is about 37 ms a step on the vault copy and about 0.5 s live, so a sync's walk takes several minutes live, not the 20 s Part 4 estimated.
+  - Profiled on the vault copy:
+    - Decompressing archived months is about 10% of the walk.
+    - Parsing the plain current month in full is about 8%.
+  - Caching decompressed months would trade container memory for that 10%.
+  - Searching the plain month by id would let a malformed current-month row go unseen.
+  - Neither is done here.
+- **The controller.**
+  - It still discards a round on a pause.
+  - It still stops continuing after two checkpoints without progress.
+  - With a round of seconds, neither should hold off the first extraction.
+
+### Review of Part 5
+
+A Codex bug hunt confirmed that the cache identity matches HEAD:
+- clinical date, media type and kept-attachment hash;
+- shared text keys, the prepared cursor and the saved page count.
+
+It also confirmed that the cursor and saves still attest fully. It returned three findings:
+
+| Finding | Outcome |
+|---|---|
+| The planner counted pages from bytes it had not checked. The runner keeps a count for the whole invocation, so a wrong file at that path could hide uncached pages even after the file was fixed. | Accepted. A count names the download's SHA-256 and refuses other bytes, and the runner's memo is keyed by it. This also closes the old path's gap between attestation and the count. |
+| An attachment whose parent is ineligible had its pages counted, for example by `pdfinfo` | Accepted. The check returns as soon as it sees an ineligible parent, which plans nothing, as before. |
+| A failed page read was kept for the rest of the pass, so one transient error suppressed the page's other sources | Accepted. A failed read is dropped, so the page's next source reads it again. |
+
+### Re-check of Part 5
+
+A second Codex hunt on the committed fixes confirmed:
+- the ineligible-parent stop;
+- the per-pass page reads, which drop a failed read without an unhandled rejection;
+- structured selection, cache keys, patient binding and save-time attestation.
+
+It returned two findings:
+
+| Finding | Outcome |
+|---|---|
+| The count named the download's digest. A download whose images were omitted keeps other bytes under a storage receipt, so a valid long HTML document lost every window after its first. | Accepted. The attested path counts by the digest attestation checked. The check ahead of the cursor reads the receipt for the retained digest, through the same function the stored-document read uses. |
+| The runner kept a failed count for the whole invocation, so a repaired file stayed unplanned | Accepted. A failed count is dropped, so the next attempt counts again. |
+
+A third hunt confirmed all five fixes. It found no unit-selection difference across 128 synthetic structured-source cases and eight attachment-cache configurations. It returned one finding:
+
+| Finding | Outcome |
+|---|---|
+| Dropping every failed count made an unreadable PDF be counted again at each reference in a pass, and once more by each fallback. One case made 14 `pdfinfo` calls where HEAD made 1. Each call can take its 15-second timeout before ready units are dispatched. | Accepted. A failed count is kept for the rest of its planning pass, so the next pass still counts again. |
+
+### Verification (Part 5)
+
+- `clinical-document-reread.test.ts`:
+  - A kept structured source with a cached reading plans nothing and makes no source-note lookup.
+  - A changed source is attested and planned.
+- `clinical-enrichment.test.ts`:
+  - A cached attachment ahead of the cursor is passed without its download being read.
+  - One missing page gets it attested and planned.
+  - Both page counts name the manifest's hash.
+  - For a download whose images were omitted, every window is planned at and ahead of the cursor, and the cached attachment ahead is passed by its receipt's digest.
+  - An ineligible attachment ahead is not counted.
+  - An uncountable attachment still leaves the cursor's page planned.
+- `clinical-page-reads.test.ts`: a page is read once per pass, and read again after a failed read.
+- `clinical-enrichment-document.test.ts`: bytes with another hash are refused, before any PDF tool runs.
+- `hosted-runtime-clinical-enrichment.test.ts`: a failed count is reused within its pass and retried in the next, and a successful one is kept.
+- Each change was disabled in turn, and a test failed every time:
+  - no structured check;
+  - no document check;
+  - missing pages ignored;
+  - cache existence ignored;
+  - wrong clinical date;
+  - the check run on the cursor's attachment;
+  - no fallback on a failed check;
+  - a count without the hash;
+  - ineligible parents counted;
+  - failed reads kept;
+  - no memo;
+  - no hash check in the count;
+  - either count naming the download's digest;
+  - the runner keeping failed counts;
+  - the runner keeping no counts;
+  - no failed-count memo within a pass;
+  - one counter shared by every pass.
+- Full plans of the vault copy, with 80 cache entries removed, are byte-identical before and after.
+- Suites:
+  - The vault-usecases clinical suites (205 tests) and the assistant-runtime clinical suites (177) pass.
+  - The test typecheck passes for both packages.
+  - The complexity guard and the docs drift check pass.

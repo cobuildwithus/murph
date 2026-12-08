@@ -195,19 +195,6 @@ normal keyboard navigation retains the visible focus ring.
 - **Ghost / text:** slate text, no background, underline on hover. For low-priority links.
 - **Hover / Focus:** primary shifts from sage-dark to sage. Focus ring uses `--ring` (`#7a8c6e`) at 2px offset 2px.
 
-### Experiment Start Channel Picker
-
-When more than one connected channel can continue a public experiment start,
-use one compact dialog rather than a stack of large destination cards. Lead
-with a mono `START EXPERIMENT · {N}-DAY PROTOCOL` line, then show the full
-Fraunces protocol title without truncation and one sentence explaining that
-Murph prepares a reviewable message. Channel links are flat 64–72px rows with
-one muted icon tile, channel name, plain-language destination description, and
-a right chevron. Do not repeat the protocol inside a nested card, add
-availability counts, or show redundant channel badges. End with the quiet
-review-before-send reminder. On phones the dialog sits above the safe-area edge;
-on larger screens it centers at no more than 540px wide.
-
 ### Cards
 
 - **Corner Style:** rounded-lg (10–12px).
@@ -216,10 +203,6 @@ on larger screens it centers at no more than 540px wide.
 - **Shadow Strategy:** none (see Elevation).
 - **Internal Padding:** 24px default (`spacing.md`). 36px on larger feature cards.
 - **Nesting:** prohibited. Nested cards are always wrong.
-
-### Signal Cards
-
-Large Fraunces stat number (the value) + DM Mono unit label + delta in sage green + expected range from protocol underneath. In finished state, show "was X" baseline value under the stat. One card per tracked signal; never grid five-abreast — prefer two or three across with room to breathe.
 
 ### iMessage Nutrition Card Image
 
@@ -370,33 +353,6 @@ activation is visible. Historical rows without event-time provenance stay
 Unknown. Label raw member creation metrics as member records, never as proof of
 an acquisition channel.
 
-### Home Experiment History Cards
-
-Completed experiment cards on `/home` are compact index entries, not miniature
-results pages. Use three columns at wide desktop widths, two at small desktop
-and mobile-landscape widths, and one where the open desktop sidebar constrains
-the content column.
-Inside each card, keep the category and title, then show every comparable result
-as a small primary-first grid of mono labels and Fraunces deltas. Positive
-evidence uses sage, unfavorable movement uses Tailwind amber-700 rather than the
-lighter decorative amber grain token, and neutral movement stays slate so mixed
-results remain distinguishable. Keep the date, but omit the
-redundant Completed badge, circled privacy lock, Baseline-to-Latest block, and
-visible View arrow. The entire card remains the link to the detailed result.
-Active and paused cards keep the larger progress-first treatment, and stopped
-runs keep the standard history-card treatment. Keep privacy legible with a small
-unbordered lock beside the date rather than a separate header control.
-
-### Library List Pattern (Hero / Standard / Table)
-
-For long lists of recommendations (e.g. experiments-that-may-move-this-biomarker, recipes, protocols), break the rhythm into three tiers instead of an identical-card grid:
-
-1. **Hero rows (top 1–2)** — full-width row, image on the left (320px on desktop, 16:9 above on mobile), content on the right. Category eyebrow + serif h3 title + qualitative fit label top-right + mechanism prose + 4-stat band (`Exp. change` · `Duration` · `Burden` · `Evidence`). Optional small mono pill over the image (`RECOMMENDED FOR YOU`). The whole card is the link — no diagonal up-right arrow (it reads as "external" and is misleading); no "Open the experiment" CTA strip — the card surface itself is the affordance.
-2. **Standard cards (next 3)** — `lg:grid-cols-3` grid. Image-on-top (16:9), content stacked below. Category eyebrow + serif title + qualitative fit label on a row, mechanism `line-clamp-3`, divided 3-stat footer with smaller `text-sm` values so longer ranges (`↓ −3 to −5%`) fit on one line. Fit tone is semantic: `Strong` / `Good` use primary, `Context` uses foreground, and `Exploratory` uses muted text.
-3. **Dense table (the rest)** — single rounded card surface with a mono uppercase header row (`EXPERIMENT · EXP. CHANGE · DURATION · BURDEN · EVIDENCE · FIT`). Each row: 40px square thumbnail (rounded-md, `object-cover`, fallback to a 3-letter category chip) + serif title + category subline + tabular columns + chevron. Hover = `bg-muted/30`.
-
-The shape compresses gracefully: before `md:` only title + fit label stay; at `md:` the full grid expands. This is the standard answer to "we have 14+ items to show on one page" — an identical card grid is the lazy alternative and is banned.
-
 ### Progress Bar (Experiment Phases)
 
 Three phases: **Baseline · 14d ✓ → Active · Day X of Y → Analysis**. DM Mono labels, sage-green fill over sand track, active phase bold. One row, full width of the surface.
@@ -405,53 +361,13 @@ Three phases: **Baseline · 14d ✓ → Active · Day X of Y → Analysis**. DM 
 
 Sage-green 3px left accent bar + session title (Headline) + when/context (Body) + "Next session: Friday" right-aligned (DM Mono). Only visible while experiment is active.
 
-### Timeline
-
-Vertical dot timeline. Upcoming events at top with faded opacity; history below at full opacity. Event types and their dots:
-
-- **Session** — sage green filled dot
-- **Milestone** — sage green filled dot
-- **Skipped** — sand filled dot
-- **Checkpoint** — sage green ring (unfilled)
-- **Start** — dark-green filled dot
-- **End** — sage green filled dot
-
 ### Trend Charts
 
-Two distinct chart types live in the system:
-
 **Experiment trend (dual-phase).** SVG sparklines. **Baseline phase:** dashed line in sand (`#d4c4a8`) with a shaded baseline region underneath. **Active phase:** solid line in sage (`#7a8c6e`). Two phases on one chart. No filled-area gradients, no axes busy work, no tooltips that explain what HRV means.
-
-**Saved outcome comparison.** A completed outcome can retain trustworthy baseline and intervention window averages without retaining raw daily points. Keep the ordinary experiment trend-chart frame instead of introducing a bespoke comparison graphic: render only the flat baseline and intervention window averages, label the card `WINDOW AVERAGES`, show `Baseline average` and `Experiment average`, and disclose measured-day coverage for both windows. Use a stable padded Y-domain so a small delta cannot fill the chart height. Never imply that the aggregate points are daily measurements.
-
-**Biomarker trend + tile pair (single-phase).** Used on the biomarker overview tab. Recharts AreaChart paired with two stacked stat tiles in a `md:grid-cols-[minmax(0,1fr)_300px] md:items-stretch` grid (chart fills, tiles each `flex-1`, heights match). Anchor the visible Y-domain on the typical band, not the data — `extraPad = bandSpan × 0.5` above and below, so the user sees headroom. Hide the Y-axis (`<YAxis hide />`) — the dashed `Typical {min}` / `Typical {max}` reference lines (sage at 50% opacity, 4-4 dash, mono labels via `insideBottomLeft` / `insideTopLeft`) carry the context. Range band is an Area at `fillOpacity={0.14}`. Series fill gradient runs `0.32 → 0.04` opacity; stroke is solid sage `2.5px`. First/last date footer in `text-[10px] text-muted-foreground` below the chart. Timeframe selector (30D / 90D / 1Y) sits top-right as a rounded pill group, active = primary fill. The two tiles: **Average tile** (mono uppercase label that adapts to timeframe — `30-DAY AVERAGE` / `90-DAY AVERAGE` / `1-YEAR AVERAGE` — Fraunces value, sans unit, sentence sub-line that reads as a finding: `"Down 4 bpm from where you started the past month."`, primary color when direction matches `goodDirection`) and **Range tile** (`55–75 bpm` Fraunces + `healthy adults` sub + right-aligned `In range` / `Out of range` pill with bg-primary/15 or bg-destructive/15 — never with an explanatory tooltip).
-
-### Conclusions Block (Finished State Only)
-
-Four stacked cards, vertical:
-
-1. **What Worked** — sage-green 3px left accent.
-2. **What Didn't Change** — neutral card, no accent.
-3. **Key Insights** — bullet points, Body text.
-4. **Recommendations** — sage-green 3px left accent, each item prefixed with `→`.
-
-On sparse saved outcomes, use one flat report hierarchy instead of repeating the same conclusion across cards: saved headline and plain-language read, confidence chip, measured-change charts, one limitations list, then the experiment log. Keep the report centered at a readable desktop width and let warm dividers establish sections.
 
 ### Research / Evidence Section
 
 Summary stats row (studies count · participants · years · evidence level rendered as "5/5"). Below: study cards, each with a round badge — `OBS` / `RCT` / `MA` — using DM Mono in a sand-filled circle.
-
-### Compact Evidence Band
-
-A tighter form of the evidence section, used as a header on the biomarker research tab and anywhere a single strong claim should anchor a page section. Two stacked rows: (1) a mono uppercase metadata strip — `{N} STUDIES · {N} PARTICIPANTS · {STUDY TYPE} · 5-dot rating` (foreground for the numerals, muted for the unit words, sage filled dots for the rating, border dots for the empty); (2) a serif italic blockquote up to ~3 lines, smart-quoted, with a mono `— ATTRIBUTION, YEAR` footer below. No card surface, no shadow — the blockquote sits directly on cream paper. One quote per band; if you have multiple claims, pick the strongest and link the rest.
-
-### Expert Cards
-
-Avatar circle filled sand (`#d4c4a8`) with initials in slate + name (Body 500) + field (Body muted) + quote (Body italic). No photos.
-
-### Safety Section
-
-Caution-rating dots (1–5 filled sand dots) + "Who should avoid" list + "Precautions" list. Sienna (`#8b5d3f`) used only on genuine warnings here; never decoratively.
 
 ### Sidebar (App Shell)
 
@@ -676,29 +592,9 @@ keep selections visible and offer retry; a stale surface closes quietly rather
 than showing a duplicate welcome. The companion may adapt dialog/drawer layout
 to a full-height native screen, but it must not reorder or invent options.
 
-### About Intro Grid
-
-A 3-column intro band that sits **above** the route tabs on biomarker (and similar concept) pages. Each column: small Quiver-style icon on the left at `size-8 text-primary/85` (icon style follows "Concept Icon Sets" below), mono uppercase eyebrow above a sans body paragraph on the right. Three slots that map to "Why it matters / How it's measured / What moves it" for biomarkers; the same pattern works for any concept-introduction surface. Body text is `text-muted-foreground`, not foreground — it should match the page summary band's tone, not compete with the H1.
-
-### Tab Bar with Sticky Title
-
-For long pages with route-driven tabs (Overview / Research / etc.), use a sticky bar that pins to `top-0` once the user scrolls past the page header. Track this with an `IntersectionObserver` on a 1px sentinel placed above the bar; when the sentinel exits the viewport, fade in the page title on the right side of the bar so users keep their orientation when they're 2,000px down the page. The tabs themselves use the shared `RouteTabs` component (sliding olive primary indicator under the active tab, view-transition-name for the indicator). The sticky bar background is `bg-background/95 backdrop-blur-md` with a single `border-b border-border` baseline — never a dropshadow.
-
-### Changelog Archive Pagination
-
-The public changelog shows seven dated editions per server-rendered archive window. Page one keeps the clean `/changelog` URL and opens on the latest seven days; older windows use a stable `?edition=YYYY-MM-DD` cursor, and every item permalink includes the edition that owns its anchor. Navigation sits below the window on a plain warm hairline divider: Newer and Older text links at the edges, a compact current-page window with first and last page on larger screens, and `PAGE N OF N` in mono on phones. The current page uses the slate affirmative block; inactive pages stay flat and warm with no enclosing card. Major feature cards may include one compact explanatory mock from the changelog visual primitives when it makes the shipped behavior easier to understand.
-
 ### Icons
 
 Lucide React (`lucide-react`) is the default. Lucide Animated (`https://lucide-animated.com`) is reserved for icons that specifically need motion — loaders, hover affordances. Install animated icons via `pnpm dlx shadcn@latest add https://lucide-animated.com/r/{icon-name}.json`. Icons serve comprehension; they never decorate.
-
-### Concept Icon Sets
-
-Bespoke iconography lives on its own track from Lucide.
-
-- **Single-stroke line-art glyphs** (e.g. `apps/web/src/components/experiments/experiment-detail/biomarker-icon.tsx`). The standard for concept identifier sets where every entry needs a distinct glyph (one per biomarker, one per protocol family, etc.). Spec, applied uniformly across the set: viewBox `0 0 100 100`, `stroke="currentColor" strokeWidth={2.5}`, `fill="none"` (committed across the whole set — don't mix in filled-shape members like a solid moon, the inconsistency reads as a bug), `strokeLinecap="round" strokeLinejoin="round"`, sized at `size-10` (40px) when used as a card anchor. Ship them as inline JSX paths/circles, keyed by the entity routeId, returning `null` for unknown ids so cards degrade gracefully.
-
-When in doubt, prefer authoring a bespoke glyph over a generic Lucide pick. The "lucide-heart for resting heart rate, lucide-droplet for glucose" reflex is the SaaS-cliché tell — Murph's whole point is that the metaphor is hand-drawn.
 
 ### Transitions
 

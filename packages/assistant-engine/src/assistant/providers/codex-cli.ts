@@ -1,10 +1,11 @@
+import { withHostedFlexCatalog } from '../../assistant-codex/config.js'
+import { resolveHostedFlexModel } from '@murphai/hosted-execution/assistant-model'
 import {
   prepareAssistantDirectCliEnv,
 } from '../../assistant-cli-access.js'
 import {
   executeCodexAppServerTurn,
   preinitializeCodexAppServer,
-  startCodexAppServerRealtime,
   readCodexAppServerTurnFailureContext,
 } from '../../assistant-codex.js'
 import {
@@ -19,7 +20,6 @@ import {
 import {
   resolveStrictAssistantCodexModelProvider,
 } from '@murphai/operator-config/assistant/target-runtime'
-import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   HOSTED_GEMINI_VIDEO_ANALYSIS_API_KEY_ENV,
 } from '@murphai/hosted-execution/assistant-capabilities'
@@ -30,11 +30,8 @@ import {
   extractCodexAssistantProviderUsage,
   resolveAssistantProviderFlatPromptConversationHistorySection,
   resolveAssistantProviderPrompt,
-  resolveCodexModelProviderConfigOverrides,
 } from './helpers.js'
 import {
-  supportsAnyAssistantRichUserMessageContent,
-  type AssistantProviderCapabilities,
   type AssistantProviderTurnAttemptResult,
   type AssistantProviderTurnExecutionInput,
   type AssistantProviderUsage,
@@ -43,118 +40,20 @@ import {
   MURPH_CODEX_BASE_INSTRUCTIONS,
 } from '../codex-base-instructions.js'
 import { normalizeNullableString } from '../shared.js'
-import {
-  isSensitiveAssistantFieldName,
-  redactAssistantStateString,
-  sanitizeAssistantPortableStateString,
-} from '../redaction.js'
-import type { AssistantProviderTraceEvent } from '../provider-traces.js'
+import { redactAssistantStateString } from '../redaction.js'
 import type {
   CodexAppServerPreinitialization,
   CodexAppServerTurnInput,
   CodexAppServerTurnFailureContext,
   CodexAppServerLiveTurn,
-  CodexRealtimeOptions,
-  CodexRealtimeSession,
 } from '../../assistant-codex.js'
 import { extractCodexAppServerUserMessageImages } from '../../assistant-codex/images.js'
+import { isAssistantProviderCapacityError } from '../automation/auto-reply-retry.js'
 
-const CODEX_INVALID_OUTPUT_TRACE_SCHEMA =
-  'murph.assistant-codex-invalid-output-diagnostics.v1'
-const CODEX_INVALID_OUTPUT_FAILURE_TRACE_TYPE =
-  'assistant.codex.invalid_output_resume_failure'
-const CODEX_RESUME_FAILURE_TRACE_SCHEMA =
-  'murph.assistant-codex-resume-failure-diagnostics.v1'
-const CODEX_RESUME_FAILURE_TRACE_TYPE =
-  'assistant.codex.resume_failure'
 const ASSISTANT_PROVIDER_PROMPT_SIZE_TRACE_SCHEMA =
   'murph.assistant-provider-prompt-size-diagnostics.v1'
 const ASSISTANT_PROVIDER_PROMPT_SIZE_TRACE_TYPE =
   'assistant.provider.prompt_size'
-const CODEX_INVALID_OUTPUT_RECENT_EVENT_LIMIT = 12
-const CODEX_INVALID_OUTPUT_DETAIL_ARRAY_LIMIT = 12
-const CODEX_DIAGNOSTIC_ERROR_MESSAGE_MAX_LENGTH = 2048
-const SAFE_CODEX_DIAGNOSTIC_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{1,80}$/u
-const SAFE_CODEX_DIAGNOSTIC_METHODS = new Set([
-  'initialize',
-  'rpc.error',
-  'rpc.response',
-  'thread/resume',
-  'thread/start',
-  'turn/completed',
-  'turn/interrupt',
-  'turn/start',
-  'turn/started',
-  'turn/steer',
-])
-const SAFE_CODEX_RESUME_FAILURE_ERROR_PHRASES = new Set([
-  'codex-turn-failed',
-  'connection-lost',
-  'credits-exhausted',
-  'input-output-field',
-  'invalid-input',
-  'quota-exceeded',
-  'rate-limit',
-  'resume-stale',
-  'status-failed',
-  'timeout',
-  'usage-limit',
-])
-const SAFE_CODEX_DIAGNOSTIC_STRUCTURAL_TOKENS = new Set([
-  'array',
-  'boolean',
-  'cancelled',
-  'canceled',
-  'command.execution',
-  'completed',
-  'connection_lost',
-  'dynamic.tool.call',
-  'error',
-  'failed',
-  'file.change',
-  'function_call',
-  'function_call_output',
-  'image',
-  'in_progress',
-  'input_image',
-  'input_text',
-  'interrupted',
-  'message',
-  'null',
-  'number',
-  'object',
-  'other',
-  'process_exit',
-  'reasoning',
-  'running',
-  'string',
-  'succeeded',
-  'turn_failed',
-  'undefined',
-  'unknown',
-])
-const SAFE_CODEX_DIAGNOSTIC_STRUCTURAL_KEYS = new Set([
-  'content',
-  'id',
-  'image_url',
-  'kind',
-  'method',
-  'output',
-  'params',
-  'status',
-  'text',
-  'type',
-])
-
-export const CODEX_ASSISTANT_CAPABILITIES: AssistantProviderCapabilities = {
-  supportedUserMessageContentTypes: ['text', 'image'],
-  supportsNativeResume: true,
-  supportsReasoningEffort: true,
-  supportsRichUserMessageContent: supportsAnyAssistantRichUserMessageContent([
-    'text',
-    'image',
-  ]),
-}
 
 type CodexAssistantProcessPreparationInput = Pick<
   AssistantProviderTurnExecutionInput,
@@ -185,29 +84,21 @@ export async function preinitializeCodexAssistantProcess(
   })
 }
 
-export async function startCodexAssistantVoice(
-  input: CodexAssistantProcessPreparationInput & CodexRealtimeOptions & {
-    mediaModel: string
-    mediaModelProvider: string
-  },
-): Promise<CodexRealtimeSession> {
-  return await startCodexAppServerRealtime({
-    ...resolveCodexAssistantProcessLaunchInput(input),
-    model: input.mediaModel,
-    modelProvider: input.mediaModelProvider,
-    sessionId: input.sessionId,
-    sdp: input.sdp,
-    prompt: input.prompt,
-    voice: input.voice,
-    signal: input.signal,
-    onInput: input.onInput,
-    onUsage: input.onUsage,
-  })
+function resolveCodexExecutionTarget(input: AssistantProviderTurnExecutionInput): AssistantProviderTurnExecutionInput {
+  if (input.serviceTier !== 'flex') return input
+  const model = resolveHostedFlexModel(input.providerConfig.target.model)
+  if (!model) return input
+  return {
+    ...input,
+    env: withHostedFlexCatalog(input.env ?? process.env),
+    providerConfig: { ...input.providerConfig, target: { ...input.providerConfig.target, model } },
+  }
 }
 
 export async function executeCodexAssistantTurnAttempt(
-  input: AssistantProviderTurnExecutionInput,
+  requestedInput: AssistantProviderTurnExecutionInput,
 ): Promise<AssistantProviderTurnAttemptResult> {
+  const input = resolveCodexExecutionTarget(requestedInput)
   const providerConfig = input.providerConfig
   const codexProcessLaunchInput =
     resolveCodexAssistantProcessLaunchInput(input)
@@ -215,7 +106,6 @@ export async function executeCodexAssistantTurnAttempt(
     providerConfig.target.modelProvider,
   )
   const modelProviderConfig = modelProviderResolution.config
-  const providerFailureHint = modelProviderConfig?.failureHint ?? null
   const providerSecretValue =
     modelProviderConfig?.envKey
       ? normalizeNullableString(
@@ -249,6 +139,7 @@ export async function executeCodexAssistantTurnAttempt(
     ...codexProcessLaunchInput,
     abortSignal: input.abortSignal,
     allowFinishWithoutReply: input.allowFinishWithoutReply ?? true,
+    askGrokTurnState: input.askGrokTurnState,
     analyzeVideoTurnState: input.analyzeVideoTurnState ?? null,
     automationRelativeDateReferenceWindow:
       input.automationRelativeDateReferenceWindow ?? null,
@@ -257,14 +148,17 @@ export async function executeCodexAssistantTurnAttempt(
     approvalPolicy: providerConfig.policy.approvalPolicy,
     baseInstructions: MURPH_CODEX_BASE_INSTRUCTIONS,
     developerInstructions,
+    currentStatePrompt: input.currentStatePrompt,
     dynamicTools: input.dynamicTools,
     environments: input.environments ?? undefined,
     ephemeral: input.providerThreadEphemeral ?? undefined,
     fetchImpl: input.providerFetch ?? undefined,
     followUpAttachmentAllowed: input.followUpAttachmentAllowed === true,
     groupConversation: input.groupConversation === true,
+    ...buildCodexTurnContextInputFields(input),
     groupRoomModelMaintenanceAuthorized:
       input.groupRoomModelMaintenanceAuthorized === true,
+    groupRoomModelInjectedDigest: input.groupRoomModelInjectedDigest,
     memberMemoryMaintenanceAuthorized:
       input.memberMemoryMaintenanceAuthorized === true,
     hostedToolContext: input.hostedToolContext ?? null,
@@ -279,6 +173,7 @@ export async function executeCodexAssistantTurnAttempt(
     publicInternetFetch: input.publicInternetFetch ?? null,
     threadConfig: resolveCodexAssistantThreadConfig(input),
     trustedContextReferences: input.trustedContextReferences ?? null,
+    onFinalAnswerStarted: () => input.activeTurnSteering?.onFinalAnswerStarted?.(),
     onFirstAssistantResponseCompleted:
       input.activeTurnSteering
         ? () => input.activeTurnSteering?.onFirstAssistantResponseCompleted()
@@ -333,6 +228,8 @@ export async function executeCodexAssistantTurnAttempt(
       ? undefined
       : providerConfig.policy.sandbox ?? undefined,
     serviceTier: input.serviceTier ?? null,
+    promptCacheRetention: input.promptCacheRetention,
+    turnTrigger: input.turnTrigger,
     vaultRoot: input.vaultRoot ?? null,
     voiceMemoRuntime,
     analyzeVideoRuntime,
@@ -347,16 +244,17 @@ export async function executeCodexAssistantTurnAttempt(
     const failureContext = knownFailureContext ??
       readCodexAppServerTurnFailureContext(failureError)
     const rawEvents = failureContext?.jsonEvents ?? []
-    const usage = rawEvents.length > 0
+    const recapCapacityRefusal = isRecapCapacityRefusal(input, failureError)
+    const usage = hasCodexFailureUsageEvidence(rawEvents, failureContext, recapCapacityRefusal)
       ? extractCodexAssistantProviderUsage({
           providerConfig,
           rawEvents,
+          responseUsages: failureContext?.responseUsages,
           serviceTier: input.serviceTier ?? null,
         })
       : null
-    const surfacedError = addCodexModelProviderFailureHint({
+    const surfacedError = redactCodexProviderFailureError({
       error: failureError,
-      failureHint: providerFailureHint,
       providerSecretValue,
     })
     return {
@@ -364,9 +262,7 @@ export async function executeCodexAssistantTurnAttempt(
       error: surfacedError,
       metadata: {
         activityLabels: [],
-        executedToolCount: 0,
         providerActionCount: failureContext?.providerActionCount ?? 0,
-        rawToolEvents: [],
         runtimeIssueInputs: failureContext?.runtimeIssueInputs ?? [],
       },
       ok: false,
@@ -381,20 +277,13 @@ export async function executeCodexAssistantTurnAttempt(
             rawEvents,
           }
         : {}),
-      ...(hasCodexAssistantProviderUsageData(usage) ? { usage } : {}),
+      ...(hasCodexAssistantProviderUsageData(usage) || recapCapacityRefusal ? { usage } : {}),
     }
   }
   try {
-    const primaryInput =
-      input.resume
-        ? {
-            ...input,
-            conversationHistoryMessages: undefined,
-          }
-        : input
-    const prompt = resolveAssistantProviderPrompt(primaryInput)
+    const prompt = resolveAssistantProviderPrompt(input)
     emitAssistantProviderPromptSizeTraceEvent({
-      input: primaryInput,
+      input,
       prompt,
     })
     result = await executeCodexAppServerTurn({
@@ -404,44 +293,13 @@ export async function executeCodexAssistantTurnAttempt(
     })
   } catch (error) {
     const failureContext = readCodexAppServerTurnFailureContext(error)
-    const invalidOutputResumeFailure =
-      error instanceof VaultCliError && isCodexInvalidOutputResumeFailure(error)
-    if (
-      input.resume &&
-      isCodexDiagnosticTraceError(error) &&
-      !invalidOutputResumeFailure
-    ) {
-      emitCodexResumeFailureTraceEvent({
-        onTraceEvent: input.onTraceEvent,
-        rawEvent: buildCodexResumeFailureTraceEvent({
-          error,
-          failureContext,
-          resumeCodexThreadId: input.resume.codexThreadId,
-        }),
-      })
-    }
-
-    if (
-      input.resume &&
-      error instanceof VaultCliError &&
-      invalidOutputResumeFailure
-    ) {
-      emitCodexInvalidOutputTraceEvent({
-        onTraceEvent: input.onTraceEvent,
-        rawEvent: buildCodexInvalidOutputResumeFailureTraceEvent({
-          error,
-          failureContext,
-          resumeCodexThreadId: input.resume.codexThreadId,
-        }),
-      })
-
-    }
     return buildFailedProviderAttempt(error, failureContext)
   }
 
   const usage = extractCodexAssistantProviderUsage({
     providerConfig,
     rawEvents: result.jsonEvents,
+    responseUsages: result.responseUsages,
     serviceTier: input.serviceTier ?? null,
   })
   const productFeedbackCandidate =
@@ -449,9 +307,7 @@ export async function executeCodexAssistantTurnAttempt(
   const attemptResult: AssistantProviderTurnAttemptResult = {
     metadata: {
       activityLabels: [],
-      executedToolCount: 0,
       providerActionCount: result.providerActionCount,
-      rawToolEvents: [],
       runtimeIssueInputs: result.runtimeIssueInputs ?? [],
     },
     ok: true,
@@ -510,12 +366,12 @@ export async function executeCodexAssistantTurnAttempt(
           }
         : {}),
       followUpRequest: result.followUpRequest,
+      ...buildCodexTurnContextResultFields(result),
       responseMedia: result.responseMedia,
       ...(result.responseCard === undefined
         ? {}
         : { responseCard: result.responseCard }),
       stderr: result.stderr,
-      stdout: result.stdout,
       rawEvents: result.jsonEvents,
       codexRolloutRelativePath: result.rolloutRelativePath,
       usage,
@@ -593,18 +449,43 @@ function emitAssistantProviderPromptSizeTraceEvent(input: {
   }
 }
 
+function buildCodexTurnContextInputFields(input: AssistantProviderTurnExecutionInput) {
+  return {
+    ...(input.idleCompactEligible === undefined
+      ? {}
+      : { idleCompactEligible: input.idleCompactEligible }),
+    resumedGameRuleDigests: input.resumedGameRuleDigests ?? null,
+  }
+}
+
+function hasCodexFailureUsageEvidence(
+  rawEvents: readonly unknown[],
+  failureContext: CodexAppServerTurnFailureContext | null,
+  recapCapacityRefusal: boolean,
+): boolean {
+  return rawEvents.length > 0
+    || (failureContext?.responseUsages?.length ?? 0) > 0
+    || recapCapacityRefusal
+}
+
+function buildCodexTurnContextResultFields(result: Awaited<ReturnType<typeof executeCodexAppServerTurn>>) {
+  return {
+    ...(result.gameRuleDigestsInContext !== undefined
+      ? { gameRuleDigestsInContext: result.gameRuleDigestsInContext }
+      : {}),
+    ...(result.groupRoomModelDigestInContext !== undefined
+      ? { groupRoomModelDigestInContext: result.groupRoomModelDigestInContext }
+      : {}),
+  }
+}
+
 function resolveCodexAssistantProcessLaunchInput(
   input: CodexAssistantProcessPreparationInput,
 ): CodexAssistantProcessLaunchInput {
   const providerConfig = input.providerConfig
-  const configOverrides = resolveCodexModelProviderConfigOverrides(
-    providerConfig.target.modelProvider,
-  )
-
   return {
     codexCommand: providerConfig.target.codexCommand ?? undefined,
     codexHome: providerConfig.target.codexHome ?? undefined,
-    configOverrides,
     env: prepareCodexProcessEnv(input.env ?? process.env),
     oss: providerConfig.target.oss,
     profile: providerConfig.target.profile ?? undefined,
@@ -643,53 +524,6 @@ function byteLength(value: string | null): number {
   return value ? Buffer.byteLength(value, 'utf8') : 0
 }
 
-function addCodexModelProviderFailureHint(input: {
-  error: unknown
-  failureHint?: string | null
-  providerSecretValue?: string | null
-}): unknown {
-  const failureHint = normalizeNullableString(input.failureHint)
-  if (!failureHint) {
-    return redactCodexProviderFailureError({
-      error: input.error,
-      providerSecretValue: input.providerSecretValue,
-    })
-  }
-
-  const redactedError = redactCodexProviderFailureError({
-    error: input.error,
-    providerSecretValue: input.providerSecretValue,
-  })
-
-  if (
-    redactedError instanceof Error &&
-    redactedError.message.includes(failureHint)
-  ) {
-    return redactedError
-  }
-
-  if (redactedError instanceof VaultCliError) {
-    return new VaultCliError(
-      redactedError.code,
-      `${redactedError.message} ${failureHint}`,
-      redactedError.context,
-    )
-  }
-
-  if (redactedError instanceof Error) {
-    setCodexProviderFailureErrorMessage(
-      redactedError,
-      `${redactedError.message} ${failureHint}`,
-    )
-    return redactedError
-  }
-
-  return new VaultCliError(
-    'ASSISTANT_CODEX_FAILED',
-    failureHint,
-  )
-}
-
 function redactCodexProviderFailureError(input: {
   error: unknown
   providerSecretValue?: string | null
@@ -708,13 +542,6 @@ function redactCodexProviderFailureError(input: {
   return input.error
 }
 
-function setCodexProviderFailureErrorMessage(error: Error, message: string): void {
-  Object.defineProperty(error, 'message', {
-    configurable: true,
-    value: message,
-  })
-}
-
 function redactCodexProviderFailureText(input: {
   providerSecretValue?: string | null
   text: string
@@ -726,6 +553,13 @@ function redactCodexProviderFailureText(input: {
   }
 
   return redacted
+}
+
+function isRecapCapacityRefusal(input: AssistantProviderTurnExecutionInput, error: unknown): boolean {
+  // Keep tier evidence even for a refusal with no billable token counters.
+  // If earlier requests produced usage, extraction above still preserves it.
+  return input.hostedToolContext?.currentGameRecapScope?.()?.show === true
+    && isAssistantProviderCapacityError(error)
 }
 
 function hasCodexAssistantProviderUsageData(
@@ -743,659 +577,4 @@ function hasCodexAssistantProviderUsageData(
     usage.reasoningTokens !== null ||
     usage.totalTokens !== null
   )
-}
-
-function isCodexInvalidOutputResumeFailure(error: unknown): boolean {
-  return (
-    readCodexDiagnosticErrorCode(error) === 'ASSISTANT_CODEX_FAILED' &&
-    /\binput\.\d+\.output:\s*Invalid input\b/iu.test(
-      readCodexDiagnosticErrorMessage(error) ?? '',
-    )
-  )
-}
-
-type CodexInvalidOutputTraceScalar = boolean | number | string | null
-type CodexInvalidOutputTraceValue =
-  | CodexInvalidOutputTraceScalar
-  | readonly (number | string)[]
-type CodexInvalidOutputTraceRawEvent = Record<string, CodexInvalidOutputTraceValue>
-
-interface CodexInvalidOutputEventShapeSummary {
-  eventKinds: string[]
-  eventMethods: string[]
-  eventStatuses: string[]
-  outputArrayLengths: number[]
-  outputKinds: string[]
-  outputObjectKeys: string[]
-  outputPartTypes: string[]
-  outputStringLengths: number[]
-  paramKeys: string[]
-}
-
-function buildCodexResumeFailureTraceEvent(input: {
-  error: unknown
-  failureContext: CodexAppServerTurnFailureContext | null
-  resumeCodexThreadId: string
-}): CodexInvalidOutputTraceRawEvent {
-  const failureContext = input.failureContext
-  const errorContext = readCodexDiagnosticErrorContext(input.error)
-  const summary = summarizeCodexInvalidOutputEventShapes(
-    failureContext?.jsonEvents ?? [],
-  )
-  const resumeSessionId = normalizeNullableString(input.resumeCodexThreadId)
-  const failureSessionId = normalizeNullableString(failureContext?.codexThreadId)
-  const errorMessage = readCodexDiagnosticErrorMessage(input.error)
-  const errorMessageLength = readCodexDiagnosticErrorMessageLength(input.error)
-
-  return {
-    codexResumeFailureCodexFailureStage:
-      normalizeSafeCodexDiagnosticStructuralToken(
-        readDiagnosticString(errorContext, 'codexFailureStage'),
-      ),
-    codexResumeFailureCodexTurnStatus:
-      normalizeSafeCodexDiagnosticStructuralToken(
-        readDiagnosticString(errorContext, 'codexTurnStatus'),
-      ),
-    codexResumeFailureCodexAbortRequested:
-      readDiagnosticBoolean(errorContext, 'codexAbortRequested'),
-    codexResumeFailureCodexExitSignal:
-      normalizeSafeCodexDiagnosticToken(
-        readDiagnosticString(errorContext, 'codexExitSignal'),
-      ),
-    codexResumeFailureCodexJsonEventCount:
-      readDiagnosticNonnegativeNumber(errorContext, 'codexJsonEventCount'),
-    codexResumeFailureCodexLifecycleStage:
-      normalizeSafeCodexDiagnosticToken(
-        readDiagnosticString(errorContext, 'codexLifecycleStage'),
-      ),
-    codexResumeFailureCodexLiveTurnOpen:
-      readDiagnosticBoolean(errorContext, 'codexLiveTurnOpen'),
-    codexResumeFailureCodexPendingRpcCount:
-      readDiagnosticNonnegativeNumber(errorContext, 'codexPendingRpcCount'),
-    codexResumeFailureCodexPendingRpcMethod:
-      normalizeSafeCodexDiagnosticMethod(
-        readDiagnosticString(errorContext, 'codexPendingRpcMethod'),
-      ),
-    codexResumeFailureCodexProcessGroupPresent:
-      readDiagnosticBoolean(errorContext, 'codexProcessGroupPresent'),
-    codexResumeFailureCodexProcessLifetimeMs:
-      readDiagnosticNonnegativeNumber(errorContext, 'codexProcessLifetimeMs'),
-    codexResumeFailureCodexProviderRequestStarted:
-      readDiagnosticBoolean(errorContext, 'codexProviderRequestStarted'),
-    codexResumeFailureCodexShutdownRequested:
-      readDiagnosticBoolean(errorContext, 'codexShutdownRequested'),
-    codexResumeFailureCodexStderrBytes:
-      readDiagnosticNonnegativeNumber(errorContext, 'codexStderrBytes'),
-    codexResumeFailureCodexTerminationSignalSent:
-      normalizeSafeCodexDiagnosticToken(
-        readDiagnosticString(errorContext, 'codexTerminationSignalSent'),
-      ),
-    codexResumeFailureErrorCode: readCodexDiagnosticErrorCode(input.error),
-    codexResumeFailureErrorKind: classifyCodexResumeFailureErrorKind(input.error),
-    codexResumeFailureErrorMessage:
-      sanitizeCodexDiagnosticErrorMessage(errorMessage),
-    codexResumeFailureErrorMessageLength: errorMessageLength,
-    codexResumeFailureErrorMessagePresent: errorMessageLength !== null,
-    codexResumeFailureErrorPhrases:
-      collectCodexResumeFailureErrorPhrases(
-        errorMessage ?? '',
-      ),
-    codexResumeFailureEventCount: failureContext?.jsonEvents.length ?? null,
-    codexResumeFailureEventKinds: summary.eventKinds,
-    codexResumeFailureEventMethods: summary.eventMethods,
-    codexResumeFailureEventStatuses: summary.eventStatuses,
-    codexResumeFailureOutputArrayLengths: summary.outputArrayLengths,
-    codexResumeFailureOutputKinds: summary.outputKinds,
-    codexResumeFailureOutputObjectKeys: summary.outputObjectKeys,
-    codexResumeFailureOutputPartTypes: summary.outputPartTypes,
-    codexResumeFailureOutputStringLengths: summary.outputStringLengths,
-    codexResumeFailureParamKeys: summary.paramKeys,
-    codexResumeFailurePhase: 'resume-failed',
-    codexResumeFailureProviderActionCount:
-      failureContext?.providerActionCount ?? null,
-    codexResumeFailureRetryable: readDiagnosticBoolean(errorContext, 'retryable'),
-    codexResumeFailureResumeMatchesFailureSession:
-      resumeSessionId && failureSessionId ? resumeSessionId === failureSessionId : null,
-    codexResumeFailureResumeSessionPresent: resumeSessionId !== null,
-    codexResumeFailureSessionPresent: failureSessionId !== null,
-    codexResumeFailureTraceType: 'failure',
-    codexResumeFailureTurnPresent:
-      normalizeNullableString(failureContext?.providerTurnId) !== null,
-    providerTraceKind: 'codex.resume_failure',
-    schema: CODEX_RESUME_FAILURE_TRACE_SCHEMA,
-    type: CODEX_RESUME_FAILURE_TRACE_TYPE,
-  }
-}
-
-function sanitizeCodexDiagnosticErrorMessage(value: string | null): string | null {
-  if (!value) {
-    return null
-  }
-
-  const redacted = sanitizeAssistantPortableStateString(
-    value
-      .replace(/\r\n?/gu, '\n')
-      .replace(/\+\d[\d().\s-]{7,}\d/gu, '[phone]')
-      .replace(/(^|[\s(])\/[^\s)]+/gu, '$1[path]'),
-    CODEX_DIAGNOSTIC_ERROR_MESSAGE_MAX_LENGTH,
-  )
-
-  return normalizeNullableString(redacted)
-}
-
-function buildCodexInvalidOutputResumeFailureTraceEvent(input: {
-  error: VaultCliError
-  failureContext: CodexAppServerTurnFailureContext | null
-  resumeCodexThreadId: string
-}): CodexInvalidOutputTraceRawEvent {
-  return {
-    ...buildCodexInvalidOutputBaseTraceEvent(input),
-    codexInvalidOutputPhase: 'resume-failed',
-    codexInvalidOutputTraceType: 'failure',
-    providerTraceKind: 'codex.invalid_output_resume_failure',
-    schema: CODEX_INVALID_OUTPUT_TRACE_SCHEMA,
-    type: CODEX_INVALID_OUTPUT_FAILURE_TRACE_TYPE,
-  }
-}
-
-function buildCodexInvalidOutputBaseTraceEvent(input: {
-  error: VaultCliError
-  failureContext: CodexAppServerTurnFailureContext | null
-  resumeCodexThreadId: string
-}): CodexInvalidOutputTraceRawEvent {
-  const failureContext = input.failureContext
-  const errorInputIndex = readCodexInvalidOutputInputIndex(input.error.message)
-  const summary = summarizeCodexInvalidOutputEventShapes(
-    failureContext?.jsonEvents ?? [],
-  )
-  const resumeSessionId = normalizeNullableString(input.resumeCodexThreadId)
-  const failureSessionId = normalizeNullableString(failureContext?.codexThreadId)
-
-  return {
-    codexInvalidOutputErrorCode: readCodexDiagnosticErrorCode(input.error),
-    codexInvalidOutputErrorField:
-      errorInputIndex !== null ? `input.${errorInputIndex}.output` : null,
-    codexInvalidOutputErrorKind:
-      errorInputIndex !== null ? 'invalid-input-output' : 'invalid-output',
-    codexInvalidOutputErrorMessageLength:
-      readCodexDiagnosticErrorMessageLength(input.error),
-    codexInvalidOutputFailureEventCount: failureContext?.jsonEvents.length ?? null,
-    codexInvalidOutputFailureEventKinds: summary.eventKinds,
-    codexInvalidOutputFailureEventMethods: summary.eventMethods,
-    codexInvalidOutputFailureEventStatuses: summary.eventStatuses,
-    codexInvalidOutputFailureOutputArrayLengths: summary.outputArrayLengths,
-    codexInvalidOutputFailureOutputKinds: summary.outputKinds,
-    codexInvalidOutputFailureOutputObjectKeys: summary.outputObjectKeys,
-    codexInvalidOutputFailureOutputPartTypes: summary.outputPartTypes,
-    codexInvalidOutputFailureOutputStringLengths: summary.outputStringLengths,
-    codexInvalidOutputFailureParamKeys: summary.paramKeys,
-    codexInvalidOutputFailureProviderActionCount:
-      failureContext?.providerActionCount ?? null,
-    codexInvalidOutputFailureSessionPresent: failureSessionId !== null,
-    codexInvalidOutputFailureTurnPresent:
-      normalizeNullableString(failureContext?.providerTurnId) !== null,
-    codexInvalidOutputInputIndex: errorInputIndex,
-    codexInvalidOutputResumeMatchesFailureSession:
-      resumeSessionId && failureSessionId ? resumeSessionId === failureSessionId : null,
-    codexInvalidOutputResumeSessionPresent: resumeSessionId !== null,
-  }
-}
-
-function emitCodexInvalidOutputTraceEvent(input: {
-  onTraceEvent?: ((event: AssistantProviderTraceEvent) => void) | null
-  rawEvent: CodexInvalidOutputTraceRawEvent
-}): void {
-  if (!input.onTraceEvent) {
-    return
-  }
-
-  try {
-    input.onTraceEvent({
-      codexThreadId: null,
-      rawEvent: input.rawEvent,
-      updates: [],
-    })
-  } catch {
-    // Diagnostic traces are best-effort and must not affect assistant turns.
-  }
-}
-
-function emitCodexResumeFailureTraceEvent(input: {
-  onTraceEvent?: ((event: AssistantProviderTraceEvent) => void) | null
-  rawEvent: CodexInvalidOutputTraceRawEvent
-}): void {
-  emitCodexInvalidOutputTraceEvent(input)
-}
-
-function readCodexInvalidOutputInputIndex(message: string): number | null {
-  const match = /\binput\.(\d+)\.output:\s*Invalid input\b/iu.exec(message)
-  if (!match?.[1]) {
-    return null
-  }
-
-  const value = Number.parseInt(match[1], 10)
-  return Number.isSafeInteger(value) && value >= 0 ? value : null
-}
-
-function classifyCodexResumeFailureErrorKind(error: unknown): string {
-  if (isCodexInvalidOutputResumeFailure(error)) {
-    return 'invalid-input-output'
-  }
-  if (readCodexDiagnosticErrorCode(error) === 'ASSISTANT_CODEX_RESUME_STALE') {
-    return 'resume-stale'
-  }
-
-  const context = readCodexDiagnosticErrorContext(error)
-  const stage = readDiagnosticString(context, 'codexFailureStage')
-  if (stage === 'turn_failed') {
-    return 'turn-failed'
-  }
-  if (stage === 'connection_lost') {
-    return 'connection-lost'
-  }
-
-  const errorCode = readCodexDiagnosticErrorCode(error)
-  if (errorCode === 'ASSISTANT_CODEX_APP_SERVER_TIMEOUT') {
-    return 'timeout'
-  }
-  if (errorCode === 'ASSISTANT_CODEX_APP_SERVER_RPC_FAILED') {
-    return 'rpc-failed'
-  }
-  if (errorCode === 'ASSISTANT_CODEX_USAGE_LIMIT') {
-    return 'usage-limit'
-  }
-  if (errorCode === 'ASSISTANT_CODEX_FAILED') {
-    return 'codex-failed'
-  }
-  if (errorCode === 'ASSISTANT_PROVIDER_UNSUPPORTED') {
-    return 'provider-unsupported'
-  }
-
-  return 'unknown'
-}
-
-function collectCodexResumeFailureErrorPhrases(message: string): string[] {
-  const phrases: string[] = []
-  const normalized = message.toLowerCase()
-  const add = (phrase: string, present: boolean) => {
-    if (present && SAFE_CODEX_RESUME_FAILURE_ERROR_PHRASES.has(phrase)) {
-      appendUniqueDiagnosticString(phrases, phrase)
-    }
-  }
-
-  add('codex-turn-failed', normalized.includes('codex app-server turn failed'))
-  add('status-failed', /\bstatus\s+failed\b/u.test(normalized))
-  add('input-output-field', /\binput\.\d+\.output\b/u.test(normalized))
-  add('invalid-input', normalized.includes('invalid input'))
-  add('resume-stale', normalized.includes('resume') && normalized.includes('stale'))
-  add('usage-limit', normalized.includes('usage limit'))
-  add('quota-exceeded', normalized.includes('quota exceeded') || normalized.includes('current quota'))
-  add('credits-exhausted', normalized.includes('purchase more credits') || normalized.includes('out of credits') || normalized.includes('credit balance'))
-  add('rate-limit', normalized.includes('rate limit') || normalized.includes('429'))
-  add('timeout', normalized.includes('timeout') || normalized.includes('timed out'))
-  add('connection-lost', normalized.includes('connection lost'))
-
-  return phrases
-}
-
-function isCodexDiagnosticTraceError(error: unknown): boolean {
-  const code = readCodexDiagnosticErrorCode(error)
-  return (
-    code === 'ASSISTANT_CODEX_FAILED' ||
-    code === 'ASSISTANT_CODEX_USAGE_LIMIT' ||
-    code === 'ASSISTANT_CODEX_RESUME_STALE' ||
-    code === 'ASSISTANT_CODEX_APP_SERVER_TIMEOUT' ||
-    code === 'ASSISTANT_CODEX_APP_SERVER_RPC_FAILED' ||
-    code === 'ASSISTANT_PROVIDER_UNSUPPORTED'
-  )
-}
-
-function readCodexDiagnosticErrorCode(error: unknown): string | null {
-  if (error instanceof VaultCliError) {
-    return normalizeSafeCodexDiagnosticToken(error.code)
-  }
-
-  const record = asDiagnosticRecord(error)
-  return normalizeSafeCodexDiagnosticToken(readDiagnosticString(record, 'code'))
-}
-
-function readCodexDiagnosticErrorContext(
-  error: unknown,
-): Record<string, unknown> | null {
-  if (error instanceof VaultCliError) {
-    return asDiagnosticRecord(error.context)
-  }
-
-  return asDiagnosticRecord(asDiagnosticRecord(error)?.context)
-}
-
-function readCodexDiagnosticErrorMessage(error: unknown): string | null {
-  if (error instanceof Error) {
-    return error.message
-  }
-
-  if (typeof error === 'string') {
-    return error
-  }
-
-  return readDiagnosticString(asDiagnosticRecord(error), 'message')
-}
-
-function readCodexDiagnosticErrorMessageLength(error: unknown): number | null {
-  return readCodexDiagnosticErrorMessage(error)?.length ?? null
-}
-
-function summarizeCodexInvalidOutputEventShapes(
-  events: readonly unknown[],
-): CodexInvalidOutputEventShapeSummary {
-  const summary: CodexInvalidOutputEventShapeSummary = {
-    eventKinds: [],
-    eventMethods: [],
-    eventStatuses: [],
-    outputArrayLengths: [],
-    outputKinds: [],
-    outputObjectKeys: [],
-    outputPartTypes: [],
-    outputStringLengths: [],
-    paramKeys: [],
-  }
-
-  for (const event of events.slice(-CODEX_INVALID_OUTPUT_RECENT_EVENT_LIMIT)) {
-    summarizeCodexInvalidOutputEventShape(event, summary)
-  }
-
-  return summary
-}
-
-function summarizeCodexInvalidOutputEventShape(
-  event: unknown,
-  summary: CodexInvalidOutputEventShapeSummary,
-): void {
-  const record = asDiagnosticRecord(event)
-  appendUniqueDiagnosticString(
-    summary.eventMethods,
-    describeCodexDiagnosticEventMethod(record),
-  )
-  collectCodexDiagnosticStructuralTokens(record, summary)
-  collectCodexDiagnosticOutputShapes(event, summary, 0)
-
-  const params = asDiagnosticRecord(record?.params)
-  if (!params) {
-    return
-  }
-
-  appendUniqueDiagnosticString(
-    summary.paramKeys,
-    summarizeDiagnosticKeySet(Object.keys(params)),
-  )
-
-  const turn = asDiagnosticRecord(params.turn)
-  appendUniqueDiagnosticString(
-    summary.eventStatuses,
-    normalizeSafeCodexDiagnosticStructuralToken(
-      readDiagnosticString(turn, 'status') ?? readDiagnosticString(params, 'status'),
-    ),
-  )
-}
-
-function describeCodexDiagnosticEventMethod(
-  record: Record<string, unknown> | null,
-): string | null {
-  const method = normalizeSafeCodexDiagnosticMethod(readDiagnosticString(record, 'method'))
-  if (method) {
-    return method
-  }
-
-  if (!record) {
-    return 'unknown'
-  }
-
-  if ('error' in record) {
-    return 'rpc.error'
-  }
-
-  if ('result' in record) {
-    return 'rpc.response'
-  }
-
-  return 'unknown'
-}
-
-function collectCodexDiagnosticStructuralTokens(
-  record: Record<string, unknown> | null,
-  summary: CodexInvalidOutputEventShapeSummary,
-): void {
-  if (!record) {
-    return
-  }
-
-  for (const source of [
-    record,
-    asDiagnosticRecord(record.params),
-    asDiagnosticRecord(asDiagnosticRecord(record.params)?.event),
-    asDiagnosticRecord(asDiagnosticRecord(record.params)?.item),
-    asDiagnosticRecord(asDiagnosticRecord(record.params)?.turn),
-  ]) {
-    if (!source) {
-      continue
-    }
-    for (const key of ['kind', 'status', 'type'] as const) {
-      appendUniqueDiagnosticString(
-        summary.eventKinds,
-        normalizeSafeCodexDiagnosticStructuralToken(readDiagnosticString(source, key)),
-      )
-    }
-  }
-}
-
-function collectCodexDiagnosticOutputShapes(
-  value: unknown,
-  summary: CodexInvalidOutputEventShapeSummary,
-  depth: number,
-): void {
-  if (depth > 4) {
-    return
-  }
-
-  if (Array.isArray(value)) {
-    for (const entry of value.slice(0, CODEX_INVALID_OUTPUT_DETAIL_ARRAY_LIMIT)) {
-      collectCodexDiagnosticOutputShapes(entry, summary, depth + 1)
-    }
-    return
-  }
-
-  const record = asDiagnosticRecord(value)
-  if (!record) {
-    return
-  }
-
-  for (const [key, entry] of Object.entries(record)) {
-    if (key === 'output') {
-      summarizeCodexDiagnosticOutputValue(entry, summary)
-      continue
-    }
-    collectCodexDiagnosticOutputShapes(entry, summary, depth + 1)
-  }
-}
-
-function summarizeCodexDiagnosticOutputValue(
-  value: unknown,
-  summary: CodexInvalidOutputEventShapeSummary,
-): void {
-  const kind = resolveCodexDiagnosticValueKind(value)
-  appendUniqueDiagnosticString(summary.outputKinds, kind)
-
-  if (typeof value === 'string') {
-    appendUniqueDiagnosticNumber(summary.outputStringLengths, value.length)
-    return
-  }
-
-  if (Array.isArray(value)) {
-    appendUniqueDiagnosticNumber(summary.outputArrayLengths, value.length)
-    for (const entry of value.slice(0, CODEX_INVALID_OUTPUT_DETAIL_ARRAY_LIMIT)) {
-      const partType = normalizeSafeCodexDiagnosticStructuralToken(
-        readDiagnosticString(asDiagnosticRecord(entry), 'type'),
-      )
-      appendUniqueDiagnosticString(
-        summary.outputPartTypes,
-        partType ?? resolveCodexDiagnosticValueKind(entry),
-      )
-    }
-    return
-  }
-
-  const record = asDiagnosticRecord(value)
-  if (record) {
-    appendUniqueDiagnosticString(
-      summary.outputObjectKeys,
-      summarizeDiagnosticKeySet(Object.keys(record)),
-    )
-  }
-}
-
-function resolveCodexDiagnosticValueKind(value: unknown): string {
-  if (Array.isArray(value)) {
-    return 'array'
-  }
-
-  if (value === null) {
-    return 'null'
-  }
-
-  const valueType = typeof value
-  switch (valueType) {
-    case 'boolean':
-    case 'number':
-    case 'string':
-    case 'undefined':
-      return valueType
-    case 'object':
-      return 'object'
-    case 'bigint':
-    case 'function':
-    case 'symbol':
-      return 'other'
-  }
-}
-
-function summarizeDiagnosticKeySet(keys: readonly string[]): string | null {
-  const normalizedKeys = keys
-    .map((key) => classifyCodexDiagnosticKey(key))
-    .slice(0, 8)
-  if (normalizedKeys.length === 0) {
-    return null
-  }
-
-  return normalizedKeys.join(',')
-}
-
-function appendUniqueDiagnosticString(
-  output: string[],
-  value: string | null,
-): void {
-  if (
-    !value ||
-    output.includes(value) ||
-    output.length >= CODEX_INVALID_OUTPUT_DETAIL_ARRAY_LIMIT
-  ) {
-    return
-  }
-
-  output.push(value)
-}
-
-function appendUniqueDiagnosticNumber(output: number[], value: number): void {
-  if (
-    !Number.isFinite(value) ||
-    output.includes(value) ||
-    output.length >= CODEX_INVALID_OUTPUT_DETAIL_ARRAY_LIMIT
-  ) {
-    return
-  }
-
-  output.push(value)
-}
-
-function normalizeSafeCodexDiagnosticToken(value: string | null | undefined): string | null {
-  const normalized = value?.trim()
-  if (!normalized || !SAFE_CODEX_DIAGNOSTIC_TOKEN_PATTERN.test(normalized)) {
-    return null
-  }
-
-  return normalized
-}
-
-function normalizeSafeCodexDiagnosticMethod(
-  value: string | null | undefined,
-): string | null {
-  const normalized = value?.trim()
-  if (!normalized) {
-    return null
-  }
-
-  return SAFE_CODEX_DIAGNOSTIC_METHODS.has(normalized) ? normalized : 'other'
-}
-
-function normalizeSafeCodexDiagnosticStructuralToken(
-  value: string | null | undefined,
-): string | null {
-  const normalized = normalizeSafeCodexDiagnosticToken(value)
-  if (!normalized) {
-    return null
-  }
-
-  return SAFE_CODEX_DIAGNOSTIC_STRUCTURAL_TOKENS.has(normalized)
-    ? normalized
-    : 'other'
-}
-
-function classifyCodexDiagnosticKey(key: string): string {
-  if (isSensitiveAssistantFieldName(key)) {
-    return '[sensitive-key]'
-  }
-
-  const normalized = normalizeSafeCodexDiagnosticToken(key)
-  if (!normalized) {
-    return '[key]'
-  }
-
-  return SAFE_CODEX_DIAGNOSTIC_STRUCTURAL_KEYS.has(normalized) ? normalized : '[key]'
-}
-
-function readDiagnosticString(
-  record: Record<string, unknown> | null | undefined,
-  key: string,
-): string | null {
-  const value = record?.[key]
-  return typeof value === 'string' ? value : null
-}
-
-function readDiagnosticBoolean(
-  record: Record<string, unknown> | null | undefined,
-  key: string,
-): boolean | null {
-  const value = record?.[key]
-  return typeof value === 'boolean' ? value : null
-}
-
-function readDiagnosticNonnegativeNumber(
-  record: Record<string, unknown> | null | undefined,
-  key: string,
-): number | null {
-  const value = record?.[key]
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? value
-    : null
-}
-
-function asDiagnosticRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null
-}
-
-export function resolveCodexAssistantLabel(
-  _config: AssistantProviderTurnExecutionInput['providerConfig'],
-): string {
-  return 'Codex app-server'
 }

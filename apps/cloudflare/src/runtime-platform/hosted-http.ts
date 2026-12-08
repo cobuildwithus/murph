@@ -54,7 +54,9 @@ export async function fetchHostedResponse(input: {
         responseOrigin: input.redactedResponseOrigin ?? input.url.origin,
         ...buildHostedRuntimeSafeErrorMetadata(wrappedError),
       },
-      level: "warn",
+      level: callerSignal?.aborted && error === callerSignal.reason
+        ? "info"
+        : "warn",
       message: "Hosted runtime upstream request failed.",
       phase: "outbox",
       userId: null,
@@ -72,6 +74,8 @@ export async function fetchHostedJson(input: {
   exposeResponseBodyInError?: boolean;
   fetchImpl: typeof fetch;
   headers?: Headers;
+  /** Already-serialized JSON body, sent as-is instead of stringifying `body`. */
+  jsonBody?: Blob;
   redactedLogPath?: string;
   method: "DELETE" | "GET" | "POST" | "PUT";
   signal?: AbortSignal | null;
@@ -82,15 +86,7 @@ export async function fetchHostedJson(input: {
     description: input.description,
     fetchImpl: input.fetchImpl,
     init: {
-      ...(input.body === undefined
-        ? {}
-        : {
-            body: JSON.stringify(input.body),
-            headers: mergeHostedRuntimeJsonHeaders(input.headers),
-          }),
-      ...(input.body === undefined && input.headers
-        ? { headers: input.headers }
-        : {}),
+      ...createHostedJsonRequestBody(input),
       method: input.method,
     },
     signal: input.signal ?? null,
@@ -177,6 +173,19 @@ export async function fetchHostedJson(input: {
   }
 }
 
+function createHostedJsonRequestBody(input: {
+  body?: unknown;
+  headers?: Headers;
+  jsonBody?: Blob;
+}): Pick<RequestInit, "body" | "headers"> {
+  const body = input.jsonBody
+    ?? (input.body === undefined ? undefined : JSON.stringify(input.body));
+  if (body === undefined) {
+    return input.headers ? { headers: input.headers } : {};
+  }
+  return { body, headers: mergeHostedRuntimeJsonHeaders(input.headers) };
+}
+
 async function readHostedResponseText(input: {
   description: string;
   response: Response;
@@ -224,21 +233,28 @@ export async function fetchHostedProviderEffectJson(input: {
     url: input.url,
   });
 
-  const text = input.boundedResponseBody === true
-    ? await readHostedResponseText({
+  const readText = () => input.boundedResponseBody === true
+    ? readHostedResponseText({
         description: input.description,
         response,
         signal: input.signal ?? null,
         timeoutMs: input.timeoutMs,
       })
-    : await response.text();
+    : response.text();
   if (!response.ok) {
+    // The status is the answer; losing its optional error body must not turn a
+    // known refusal into a transport failure or invent no-effect evidence.
+    const text = await readText().catch((error: unknown) => {
+      if (input.signal?.aborted) throw input.signal.reason ?? error;
+      return "";
+    });
     throw createHostedProviderEffectError({
       description: input.description,
       payload: parseJsonObjectOrNull(text),
       status: response.status,
     });
   }
+  const text = await readText();
 
   if (!text.trim()) {
     return null;
@@ -262,17 +278,12 @@ function createHostedProviderEffectError(input: {
       ? `${input.description} failed with HTTP ${input.status}. ${providerError.error}`
       : `${input.description} failed with HTTP ${input.status}.`,
   ) as Error & {
-    cleanupMessages?: unknown;
-    cleanupTargetAliases?: unknown;
     code?: string;
     context?: unknown;
     deliveryMayHaveSucceeded?: boolean;
-    providerMessageId?: string | null;
-    providerMessageIds?: unknown;
     retryable?: boolean;
     status: number;
     statusCode: number;
-    target?: string;
   };
   error.status = input.status;
   error.statusCode = input.status;
@@ -285,25 +296,8 @@ function createHostedProviderEffectError(input: {
   if (providerError?.deliveryMayHaveSucceeded !== undefined) {
     error.deliveryMayHaveSucceeded = providerError.deliveryMayHaveSucceeded;
   }
-  if (providerError?.providerMessageIds) {
-    error.providerMessageIds = providerError.providerMessageIds;
-  }
-  if (providerError?.providerMessageId !== undefined) {
-    error.providerMessageId = providerError.providerMessageId;
-  } else if (providerError?.providerMessageIds) {
-    error.providerMessageId = providerError.providerMessageIds.at(-1) ?? null;
-  }
-  if (providerError?.cleanupMessages) {
-    error.cleanupMessages = providerError.cleanupMessages;
-  }
-  if (providerError?.cleanupTargetAliases) {
-    error.cleanupTargetAliases = providerError.cleanupTargetAliases;
-  }
   if (providerError?.retryable !== undefined) {
     error.retryable = providerError.retryable;
-  }
-  if (providerError?.target) {
-    error.target = providerError.target;
   }
   return error;
 }

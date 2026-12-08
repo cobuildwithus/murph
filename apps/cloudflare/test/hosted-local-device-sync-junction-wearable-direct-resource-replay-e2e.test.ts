@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -25,7 +25,7 @@ import type {
 import {
   buildHostedStorageAad,
   decryptHostedStoragePayload,
-  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
   parseHostedBrowserSessionKeyEnvelope,
   parseHostedCipherEnvelope,
   unwrapHostedBrowserSessionKey,
@@ -52,6 +52,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -81,7 +82,7 @@ const experimentActivityNudgeInstructions = [
   "Skip silently when the activity is already covered or no progress moment is useful.",
 ].join(" ");
 const experimentActivityNudgeReplyText = "Nice run — that's 1 of 6 for your running block.";
-const productionLikeAssistantModel = "gpt-6.1-sol";
+const productionLikeAssistantModel = "gpt-6.2-sol";
 const deviceSyncPublicBaseUrl = "https://device-sync.example.test/api/device-sync";
 const junctionWebhookSecret = "whsec_d2ViaG9vay10ZXN0LXNlY3JldA==";
 const linqApiToken = "linq-local-test-token";
@@ -114,6 +115,19 @@ describe("hosted system mailbox frontier proof", () => {
       "42",
       "pre-trigger hosted system mailbox imported sequence",
     )).toBe("42");
+  });
+
+  it("links the historical sleep_cycle replay fixture to its sleep session id", () => {
+    const resources = buildJunctionHistoricalCoverageDirtyResources("2026-06-10T12:00:00.000Z");
+    const sleep = resources.find((entry) => entry.resource === "sleep");
+    const sleepCycle = resources.find((entry) => entry.resource === "sleep_cycle");
+    expect(sleep?.payload.webhookDataJson).toBeTypeOf("string");
+    expect(sleepCycle?.payload.webhookDataJson).toBeTypeOf("string");
+
+    const sleepRecord = readJsonRecord(JSON.parse(String(sleep?.payload.webhookDataJson)));
+    const sleepCycleRecord = readJsonRecord(JSON.parse(String(sleepCycle?.payload.webhookDataJson)));
+    expect(sleepRecord.id).toBeTypeOf("string");
+    expect(sleepCycleRecord.sleep_id).toBe(sleepRecord.id);
   });
 });
 
@@ -246,8 +260,15 @@ describe("hosted local Junction wearable direct-resource replay e2e", () => {
     expect(new Set(retried.eventIds).size).toBe(retried.eventIds.length);
     expect(new Set(retried.metricRowIds).size).toBe(retried.metricRowIds.length);
     expect(retried.eventIds.length).toBeGreaterThan(0);
-    expect(retried.summary.metrics.rowCount).toBeGreaterThan(0);
-    expect(retried.summary.metrics.metricRowsByKey.steps ?? 0).toBeGreaterThan(0);
+    expect(retried.summary.metrics.rowCount).toBe(6);
+    expect(retried.summary.metrics.metricRowsByKey).toEqual({
+      "deep-sleep-minutes": 1,
+      "rem-sleep-minutes": 1,
+      "sleep-awake-minutes": 1,
+      "sleep-light-minutes": 1,
+      steps: 1,
+      "total-sleep-minutes": 1,
+    });
     expect(requireSourceHealthFromSummary(retried.summary, "garmin").sleepNights).toBeGreaterThan(0);
   }, 720_000);
 
@@ -992,6 +1013,7 @@ function buildJunctionHistoricalCoverageDirtyResources(
         date,
         end: sleepEndedAt,
         id: sleepCycleId,
+        sleep_id: sleepId,
         sourceProviderSlug: "garmin",
         stages: [
           {
@@ -1105,25 +1127,13 @@ async function postSignedJunctionWebhook(input: {
   });
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 async function postSignedJunctionWebhookWithLostAcknowledgementRetry(input: {
@@ -1193,7 +1203,7 @@ async function readBrowserVaultReplica(input: {
   scenario: HostedLocalFullStackScenario;
   userId: string;
 }): Promise<unknown> {
-  const { privateKeyJwk, publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+  const { privateKeyJwk, publicKeyJwk } = await generateHostedUserRecipientMlKem768KeyPair();
   const session = await input.scenario.harness.requestJson<{
     encryptedReplica: unknown;
     replicaKeyEnvelope: unknown;

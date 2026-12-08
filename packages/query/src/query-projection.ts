@@ -1,25 +1,30 @@
-import { withCanonicalWriteLock } from "@murphai/core";
-import { startCliPhase, timeCliPhase, timeCliPhaseSync } from "@murphai/runtime-state/node/cli-timing";
+import { statSync } from "node:fs";
+import path from "node:path";
+
+import { CANONICAL_WRITE_LOCK_DIRECTORY, normalizeVaultRoot, withCanonicalWriteLock } from "@murphai/core";
+import { startCliPhase, timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 import {
   extractIsoDatePrefix,
   isValidIanaTimeZone,
 } from "@murphai/contracts";
 import {
+  resolveMetricInputKey,
   selectMetricGoalProgress,
-  selectMetricValue,
   type MetricGoalProgress,
   type MetricPoint,
-  type MetricSelection,
 } from "@murphai/health-metrics";
 
 import type {
+  AutomaticMealPhotoCloseoutEventFilters,
+  PublicSourceSleepTimes,
+  PublicSourceWindow,
+  PublicSourceWindowRequest,
   QueryCanonicalEntityFilters,
   QueryMetricPointFilters,
   QueryMetricTargetRow,
   QueryProjectionStatus,
   RebuildQueryProjectionResult,
 } from "./query-projection-types.ts";
-import { isDefaultProjectedQueryEntity } from "./query-visibility.ts";
 import {
   explainWearableDriftFromBundle,
   summarizeWearableActivityFromBundle,
@@ -42,6 +47,7 @@ import {
   type ProjectedWearableRecoverySummary,
   type ProjectedWearableSleepSummary,
   type ProjectedWearableSourceHealthSummary,
+  type ProjectedWearableSummaryBundle,
   type WearableMetricSummaryFilters,
   type WearableSleepPatternFilters,
   type WearableSleepPatternSummary,
@@ -50,9 +56,6 @@ import {
 import {
   listCanonicalSourceManifest,
   readCanonicalEntityFamilySource,
-  readVaultMetadataSource,
-  readVaultSourceStrict,
-  readVaultSourceTolerant,
   type VaultSourceSnapshot,
 } from "./vault-source.ts";
 import type {
@@ -61,12 +64,13 @@ import type {
 } from "./search-shared.ts";
 import {
   listStoredCanonicalEntities,
-  readStoredVaultMetadata,
+  parseAutomaticMealPhotoCloseoutOccurrenceTime,
   readStoredVaultSource,
+  selectAutomaticMealPhotoCloseoutEntities,
 } from "./projection/entity-store.ts";
 import {
-  emptyQueryProjectionStatus,
   readProjectionStatus,
+  readProjectionStatusWithTentative,
 } from "./projection/freshness.ts";
 import {
   composePublicWearableSummaryBundleFromStoredRows,
@@ -77,6 +81,7 @@ import {
   listStoredMetricTargets,
   metricPointFiltersForGoalTarget,
   normalizeMetricPointFilters,
+  readStoredMetricPointsForWindow,
 } from "./projection/metric-store.ts";
 import {
   buildWearableMetricEvidenceFromBundle,
@@ -85,21 +90,25 @@ import {
   extractMetricPointsFromMetricRows,
 } from "./metrics/index.ts";
 import {
-  rebuildQueryProjectionFromCanonicalSource,
+  publishQueryProjectionSections,
+  readFreshQueryProjectionSection,
+  tryReadFreshSection,
   readFreshWearableSummaryRows,
 } from "./projection/rebuild.ts";
 import {
   searchQueryProjection,
 } from "./projection/search-store.ts";
 import {
+  QUERY_PROJECTION_SECTION_NAMES,
   currentQueryProjectionLocation,
-  type QueryProjectionLocation,
+  readMeta,
 } from "./projection/schema.ts";
 import {
+  groupWearableSummaryRowsByProvider,
   readWearableSummaryRows,
+  type QueryWearableSummaryRowSet,
 } from "./projection/wearable-summary-store.ts";
 import { resolveWearableSleepPatternReadFilters } from "./wearables/sleep-pattern.ts";
-import { createVaultReadModel } from "./read-model.ts";
 
 export type {
   QueryCanonicalEntityFilters,
@@ -109,82 +118,88 @@ export type {
   QueryMetricTargetRow,
 } from "./query-projection-types.ts";
 
-function readStoredPublicWearableSummaryBundle(
-  location: QueryProjectionLocation,
-  filters: WearableSummaryFilters | WearableMetricSummaryFilters,
-) {
-  return composePublicWearableSummaryBundleFromStoredRows(
-    readWearableSummaryRows(location, { providers: filters.providers }),
-    filters,
-  );
+function normalizeWearableReadDate(value: string | undefined): string | undefined {
+  return value ? extractIsoDatePrefix(value) ?? value : undefined;
 }
 
-/** Preserve ordinary readers' existing unlocked, fully fresh global path.
- * Otherwise the focused owner validates, publishes and captures under the lock. */
 async function readFreshPublicWearableSummaryBundle(
   vaultRoot: string,
   filters: WearableSummaryFilters | WearableMetricSummaryFilters,
 ) {
-  const location = currentQueryProjectionLocation(vaultRoot);
-  const status = await timeCliPhase("query-freshness", async () => {
-    const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-    return timeCliPhase("query-status", () => readProjectionStatus(location, manifest));
+  // Prune only rows composition would discard by date; keep every summary kind,
+  // because multi-provider composition reads shared recovery/activity/sleep keys.
+  const rows = await readFreshWearableSummaryRows(vaultRoot, {
+    from: normalizeWearableReadDate(filters.date || filters.from),
+    providers: filters.providers,
+    to: normalizeWearableReadDate(filters.date || filters.to),
   });
-  if (status?.fresh) return readStoredPublicWearableSummaryBundle(location, filters);
-
-  // This preflight and the focused owner's locked recheck are separate spans.
-  const rows = await readFreshWearableSummaryRows(vaultRoot, { providers: filters.providers });
   return composePublicWearableSummaryBundleFromStoredRows(rows, filters);
 }
 
 export async function getQueryProjectionStatus(
   vaultRoot: string,
 ): Promise<QueryProjectionStatus> {
+  const location = currentQueryProjectionLocation(vaultRoot);
   const currentManifest = await listCanonicalSourceManifest(vaultRoot);
-  return (
-    await readProjectionStatus(currentQueryProjectionLocation(vaultRoot), currentManifest)
-  ) ?? emptyQueryProjectionStatus();
+  const { status, tentativeEntities } = readProjectionStatusWithTentative(location, currentManifest);
+  if (!tentativeEntities) return status;
+  const lockPath = path.join(normalizeVaultRoot(vaultRoot), CANONICAL_WRITE_LOCK_DIRECTORY);
+  if (statSync(lockPath, { throwIfNoEntry: false })) return status;
+  return await withCanonicalWriteLock(vaultRoot, async () => {
+    const lockedManifest = await listCanonicalSourceManifest(vaultRoot);
+    return readProjectionStatus(location, lockedManifest, true, { allowTentativeFresh: false });
+  });
 }
 
 export async function rebuildQueryProjection(
   vaultRoot: string,
 ): Promise<RebuildQueryProjectionResult> {
-  return rebuildQueryProjectionFromCanonicalSource(vaultRoot);
+  return await publishQueryProjectionSections(
+    vaultRoot,
+    QUERY_PROJECTION_SECTION_NAMES,
+    (location, manifest) => ({
+      ...readProjectionStatus(location, manifest, true),
+      rebuilt: true,
+    }),
+    { force: true },
+  );
 }
 
 export async function loadProjectedVaultSource(
   vaultRoot: string,
 ): Promise<VaultSourceSnapshot> {
-  const location = await ensureFreshQueryProjection(vaultRoot);
-  return readStoredVaultSource(location);
+  return readFreshQueryProjectionSection(vaultRoot, "entities", readStoredVaultSource);
 }
 
 export async function listCanonicalEntitiesRuntime(
   vaultRoot: string,
   filters: QueryCanonicalEntityFilters = {},
 ): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
-  const location = await ensureFreshQueryProjection(vaultRoot);
-  return listStoredCanonicalEntities(location, filters);
+  return readFreshQueryProjectionSection(vaultRoot, "entities", database => listStoredCanonicalEntities(database, filters));
 }
 
-/** No global publication for an event list; limits follow tag/experiment filters
- * in the usecase. Other collection readers keep their existing projection policy.
+/** Read-only unlocked fast path for callers that can fall back to direct family reads without taking the canonical write lock. */
+export async function tryListFreshCanonicalEventEntitiesRuntime(
+  vaultRoot: string,
+  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
+  locked = false,
+): Promise<import("./canonical-entities.ts").CanonicalEntity[] | null> {
+  const hit = await timeCliPhase("query-freshness", () =>
+    tryReadFreshSection(vaultRoot, "entities", database =>
+      listStoredCanonicalEntities(database, { ...filters, family: "event", limit: null }), locked));
+  return hit ? hit.value : null;
+}
+
+/** An event list never publishes: it uses the entities section when that is
+ * fresh and otherwise reads only the event sources, so a malformed record of
+ * another family cannot fail it. Limits follow tag/experiment filters in the
+ * usecase.
  */
 export async function listCanonicalEventEntitiesRuntime(
   vaultRoot: string,
-  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to"> = {},
+  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
 ): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
-  const location = currentQueryProjectionLocation(vaultRoot);
-  const readFreshEntities = async () => {
-    const status = await timeCliPhase("query-freshness", async () => {
-      const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-      return timeCliPhase("query-status", () => readProjectionStatus(location, manifest));
-    });
-    return status?.fresh
-      ? listStoredCanonicalEntities(location, { ...filters, family: "event", limit: null })
-      : null;
-  };
-  const indexed = await readFreshEntities();
+  const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, filters);
   if (indexed !== null) return indexed;
 
   // Do not join a pending reader: it may be waiting for our reentrant lock.
@@ -192,13 +207,21 @@ export async function listCanonicalEventEntitiesRuntime(
   try {
     return await withCanonicalWriteLock(vaultRoot, async () => {
       endWait();
-      // A global reader may have published while this reader waited.
-      const indexed = await readFreshEntities();
+      // An entity reader may have published while this reader waited.
+      const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, filters, true);
       if (indexed !== null) return indexed;
+      // A kind filter scopes the source read itself; the filter below still
+      // applies, so both paths return the same entities.
       const entities = await timeCliPhase("query-source-read", () =>
-        readCanonicalEntityFamilySource(vaultRoot, "event"));
+        readCanonicalEntityFamilySource(
+          vaultRoot,
+          "event",
+          filters.kinds?.length ? { eventKinds: filters.kinds } : {},
+        ));
       return entities.filter((entity) => {
         if (filters.kinds?.length && (entity.kind === null || !filters.kinds.includes(entity.kind))) return false;
+        if (filters.includeDeviceMealRevisions && (entity.date === null ||
+          (typeof entity.attributes.source === "string" && entity.attributes.source.trim() === "device"))) return true;
         // Match the indexed COALESCE(date, substr(occurred_at, 1, 10)) predicate,
         // without changing source-owner ordering, lifecycle or visibility.
         const date = entity.date ?? entity.occurredAt?.slice(0, 10) ?? null;
@@ -212,14 +235,62 @@ export async function listCanonicalEventEntitiesRuntime(
   }
 }
 
-export async function loadProjectedVaultSourceTolerant(
+/** Event-only automatic meal photo closeout queue: reuses a fresh entities
+ * section when available and otherwise reads only meal event sources without
+ * rebuilding the shared SQLite query projection.
+ */
+export async function listAutomaticMealPhotoCloseoutEventEntitiesRuntime(
   vaultRoot: string,
-): Promise<VaultSourceSnapshot> {
-  const snapshot = await readVaultSourceTolerant(vaultRoot);
-  return {
-    metadata: snapshot.metadata,
-    entities: snapshot.entities.filter(isDefaultProjectedQueryEntity),
+  filters: AutomaticMealPhotoCloseoutEventFilters,
+): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
+  const occurrenceAt = new Date(
+    parseAutomaticMealPhotoCloseoutOccurrenceTime(filters.occurrenceAt),
+  ).toISOString();
+  const indexedFilters: QueryCanonicalEntityFilters = {
+    automaticMealPhotoCloseoutAt: occurrenceAt,
+    family: "event",
+    kinds: ["meal"],
+    limit: filters.limit ?? null,
+    to: filters.to,
   };
+  const tryFresh = (locked: boolean) =>
+    timeCliPhase("query-freshness", () =>
+      tryReadFreshSection(
+        vaultRoot,
+        "entities",
+        (database) => listStoredCanonicalEntities(database, indexedFilters),
+        locked,
+      ));
+
+  const indexed = await tryFresh(false);
+  if (indexed !== null) return indexed.value;
+
+  const endWait = startCliPhase("query-wait");
+  const lockOptions = filters.lockTimeoutMs !== undefined
+    ? { timeoutMs: filters.lockTimeoutMs }
+    : undefined;
+  try {
+    return await withCanonicalWriteLock(vaultRoot, async () => {
+      endWait();
+      const lockedIndexed = await tryFresh(true);
+      if (lockedIndexed !== null) return lockedIndexed.value;
+      const entities = await timeCliPhase("query-source-read", () =>
+        readCanonicalEntityFamilySource(vaultRoot, "event", { eventKinds: ["meal"] }));
+      const dateBounded = filters.to
+        ? entities.filter((entity) => {
+            const date = entity.date ?? entity.occurredAt?.slice(0, 10) ?? null;
+            return date !== null && date <= filters.to!;
+          })
+        : entities;
+      return selectAutomaticMealPhotoCloseoutEntities(
+        dateBounded,
+        occurrenceAt,
+        filters.limit,
+      );
+    }, lockOptions);
+  } finally {
+    endWait();
+  }
 }
 
 export async function searchVaultRuntime(
@@ -227,16 +298,14 @@ export async function searchVaultRuntime(
   query: string,
   filters: SearchFilters = {},
 ): Promise<SearchResult> {
-  const location = await ensureFreshQueryProjection(vaultRoot);
-  return searchQueryProjection(location, query, filters);
+  return readFreshQueryProjectionSection(vaultRoot, "entities", database => searchQueryProjection(database, query, filters));
 }
 
 export async function listMetricPointsRuntime(
   vaultRoot: string,
   filters: QueryMetricPointFilters = {},
 ): Promise<MetricPoint[]> {
-  const location = await ensureFreshQueryProjection(vaultRoot);
-  return listStoredMetricPoints(location, normalizeMetricPointFilters(filters));
+  return readFreshQueryProjectionSection(vaultRoot, "metrics", database => listStoredMetricPoints(database, normalizeMetricPointFilters(filters)));
 }
 
 export async function listMetricPointsBatchRuntime(
@@ -247,11 +316,8 @@ export async function listMetricPointsBatchRuntime(
     return [];
   }
 
-  const location = await ensureFreshQueryProjection(vaultRoot);
-  return listStoredMetricPointsBatch(
-    location,
-    filtersList.map(normalizeMetricPointFilters),
-  );
+  return readFreshQueryProjectionSection(vaultRoot, "metrics", database =>
+    listStoredMetricPointsBatch(database, filtersList.map(normalizeMetricPointFilters)));
 }
 
 export async function listMetricPointsByPublicSourceRuntime(
@@ -263,23 +329,93 @@ export async function listMetricPointsByPublicSourceRuntime(
     to?: string;
   },
 ): Promise<Array<{ points: MetricPoint[]; provider: string }>> {
-  const location = await ensureFreshQueryProjection(vaultRoot);
+  // These points are derived from the stored wearable rows, not from the
+  // metric tables, so this reader needs the wearables section.
   const metricKeys = new Set(input.metricKeys);
-  return input.providers.map((provider) => {
-    const bundle = readStoredPublicWearableSummaryBundle(location, {
+  const from = normalizeWearableReadDate(input.from);
+  const to = normalizeWearableReadDate(input.to);
+  const rowSets = await readFreshQueryProjectionSection(vaultRoot, "wearables", database =>
+    input.providers.map(provider => readWearableSummaryRows(database, { from, providers: [provider], to })));
+  return input.providers.map((provider, index) => {
+    const bundle = composePublicWearableSummaryBundleFromStoredRows(rowSets[index]!, {
       ...(input.from ? { from: input.from } : {}),
       providers: [provider],
       ...(input.to ? { to: input.to } : {}),
     });
-    const points = extractMetricPointsFromMetricRows(
-      buildWearableMetricEvidenceFromBundle(bundle),
-    ).filter((point) =>
-      metricKeys.has(point.metricKey)
-      && (input.from === undefined || point.effectiveDate >= input.from)
-      && (input.to === undefined || point.effectiveDate <= input.to)
-    );
-    return { points, provider };
+    return { points: publicSourceMetricPoints(bundle, metricKeys, input), provider };
   });
+}
+
+function publicSourceMetricPoints(
+  bundle: ProjectedWearableSummaryBundle,
+  metricKeys: ReadonlySet<string>,
+  { from, to }: { from?: string; to?: string },
+) {
+  // Derive the complete provider evidence so malformed summaries still fail.
+  // Only requested points need to survive extraction, deduplication and sorting.
+  return extractMetricPointsFromMetricRows(buildWearableMetricEvidenceFromBundle(bundle), metricKeys)
+    .filter(point => (from === undefined || point.effectiveDate >= from)
+      && (to === undefined || point.effectiveDate <= to));
+}
+
+function collectPublicSourceWindow(
+  stored: QueryWearableSummaryRowSet,
+  input: PublicSourceWindowRequest,
+) {
+  // Health needs every summary kind for cross-provider conflict reconciliation.
+  // Reuse the same ordered, decoded rows for each provider's individual results.
+  const { sourceHealth } = composePublicWearableSummaryBundleFromStoredRows(stored, input, { sourceHealthOnly: true });
+  const sleepProviders = new Set(sourceHealth.filter(row => row.sleepNights > 0).map(row => row.provider));
+  const providers = [...new Set(sourceHealth.map(row => row.provider))].sort();
+  const providerRows = groupWearableSummaryRowsByProvider(stored.rows);
+  const metricKeys = new Set(input.metricKeys);
+  const points: MetricPoint[] = [];
+  const sleepTimesByProvider = new Map<string, PublicSourceSleepTimes[]>();
+  for (const provider of providers) {
+    const includeSleep = input.includeSleepTimes && sleepProviders.has(provider);
+    if (!metricKeys.size && !includeSleep) continue;
+    const bundle = composePublicWearableSummaryBundleFromStoredRows(providerRows(provider), input);
+    if (metricKeys.size) {
+      for (const point of publicSourceMetricPoints(bundle, metricKeys, input)) points.push(point);
+    }
+    if (includeSleep) {
+      sleepTimesByProvider.set(provider, summarizeWearableSleepFromBundle(bundle, input).map(
+        ({ date, sleepStartAt, sleepEndAt, sleepType, sleepState }) =>
+          ({ date, sleepStartAt, sleepEndAt, sleepType, sleepState }),
+      ));
+    }
+  }
+  return { points, sleepTimesByProvider };
+}
+
+export async function readPublicSourceWindowRuntime(
+  vaultRoot: string,
+  input: PublicSourceWindowRequest,
+): Promise<PublicSourceWindow> {
+  const metricKeys = new Set(input.metricKeys.map(resolveMetricInputKey));
+  const request = { ...input, metricKeys: [...metricKeys] };
+  const wearable = collectPublicSourceWindow(
+    await readFreshWearableSummaryRows(vaultRoot, {
+      from: normalizeWearableReadDate(input.from),
+      to: normalizeWearableReadDate(input.to),
+    }),
+    request,
+  );
+  const storedPoints = metricKeys.size
+    ? await readFreshQueryProjectionSection(vaultRoot, "metrics", db => readStoredMetricPointsForWindow(db, request))
+    : () => [];
+  return {
+    sleepTimesByProvider: wearable.sleepTimesByProvider,
+    metricPoints(keys: readonly string[]): MetricPoint[] {
+      // Keep provider order, followed by fallbacks in the selector's key order.
+      const selected = new Set(keys.map(resolveMetricInputKey));
+      for (const key of selected) {
+        if (!metricKeys.has(key)) throw new RangeError("Metric was not requested for this public-source window.");
+      }
+      return wearable.points.filter(point => selected.has(point.metricKey))
+        .concat([...selected].flatMap(storedPoints));
+    },
+  };
 }
 
 export async function summarizeWearableDayRuntime(
@@ -332,15 +468,7 @@ export async function summarizeWearableSleepRuntime(
   vaultRoot: string,
   filters: WearableSummaryFilters = {},
 ): Promise<ProjectedWearableSleepSummary[]> {
-  // Prune only rows composition would discard by date; keep every summary kind,
-  // because multi-provider sleep composition reads shared recovery/activity keys.
-  const day = (value: string | undefined) => value ? extractIsoDatePrefix(value) ?? value : undefined;
-  const rows = await readFreshWearableSummaryRows(vaultRoot, {
-    from: day(filters.date || filters.from),
-    providers: filters.providers,
-    to: day(filters.date || filters.to),
-  });
-  const bundle = composePublicWearableSummaryBundleFromStoredRows(rows, filters);
+  const bundle = await readFreshPublicWearableSummaryBundle(vaultRoot, filters);
   return summarizeWearableSleepFromBundle(bundle, filters);
 }
 
@@ -348,47 +476,16 @@ export async function summarizeWearableSleepPatternRuntime(
   vaultRoot: string,
   filters: WearableSleepPatternFilters = {},
 ): Promise<WearableSleepPatternSummary> {
-  const location = currentQueryProjectionLocation(vaultRoot);
-  const status = await timeCliPhase("query-freshness", async () => {
-    const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-    return timeCliPhase("query-status", () => readProjectionStatus(location, manifest));
-  });
-  const captureSleepPatternInput = async () => {
-    const metadata = filters.timeZone === undefined
-      ? status?.fresh
-        ? readStoredVaultMetadata(location)
-        : await readVaultMetadataSource(vaultRoot)
-      : null;
-    const vaultTimeZone = typeof metadata?.timezone === "string"
-      && isValidIanaTimeZone(metadata.timezone)
-      ? metadata.timezone
-      : undefined;
-    const resolvedFilters = filters.timeZone === undefined && vaultTimeZone
-      ? { ...filters, timeZone: vaultTimeZone }
-      : filters;
-    const readFilters = resolveWearableSleepPatternReadFilters(resolvedFilters);
-    const rowFilters = { ...readFilters, summaryKinds: ["sleep", "source_health"] as const };
-    const rows = status?.fresh
-      ? readWearableSummaryRows(location, rowFilters)
-      : await readFreshWearableSummaryRows(vaultRoot, rowFilters);
-    return { rows, readFilters, resolvedFilters, vaultTimeZone };
-  };
-
-  // Keep the fresh-global path unlocked. Otherwise metadata and row capture
-  // share the focused owner's reentrant boundary, without global query work.
-  const endWait = status?.fresh ? null : startCliPhase("query-wait");
-  let captured: Awaited<ReturnType<typeof captureSleepPatternInput>>;
-  try {
-    captured = status?.fresh
-      ? await captureSleepPatternInput()
-      : await withCanonicalWriteLock(vaultRoot, () => {
-        endWait?.();
-        return captureSleepPatternInput();
-      });
-  } finally {
-    endWait?.();
-  }
-  const { rows, readFilters, resolvedFilters, vaultTimeZone } = captured;
+  const { rows, readFilters, resolvedFilters, vaultTimeZone } = await readFreshQueryProjectionSection(
+    vaultRoot, "wearables", database => {
+      const zone = filters.timeZone === undefined ? readMeta(database, "timezone") : null;
+      const vaultTimeZone = zone && isValidIanaTimeZone(zone) ? zone : undefined;
+      const resolvedFilters = vaultTimeZone ? { ...filters, timeZone: vaultTimeZone } : filters;
+      const readFilters = resolveWearableSleepPatternReadFilters(resolvedFilters);
+      const rows = readWearableSummaryRows(database, { ...readFilters, summaryKinds: ["sleep", "source_health"] });
+      return { rows, readFilters, resolvedFilters, vaultTimeZone };
+    },
+  );
   const bundle = composePublicWearableSummaryBundleFromStoredRows(
     rows,
     readFilters,
@@ -431,35 +528,19 @@ export async function summarizeWearableSourceHealthRuntime(
   vaultRoot: string,
   filters: WearableSummaryFilters = {},
 ): Promise<ProjectedWearableSourceHealthSummary[]> {
-  const rows = await readFreshWearableSummaryRows(vaultRoot, { providers: filters.providers });
+  const rows = await readFreshWearableSummaryRows(vaultRoot, {
+    from: normalizeWearableReadDate(filters.date || filters.from),
+    providers: filters.providers,
+    to: normalizeWearableReadDate(filters.date || filters.to),
+  });
   const bundle = composePublicWearableSummaryBundleFromStoredRows(rows, filters, {
     sourceHealthOnly: true,
   });
   return summarizeWearableSourceHealthFromBundle(bundle, filters);
 }
 
-export async function selectMetricRuntime(input: {
-  biomarkerKey?: string;
-  metricKey?: string;
-  now?: string;
-  vaultRoot: string;
-}): Promise<MetricSelection> {
-  const filters = normalizeMetricPointFilters({
-    biomarkerKey: input.biomarkerKey,
-    metricKey: input.metricKey,
-  });
-  const points = await listMetricPointsRuntime(input.vaultRoot, filters);
-  return selectMetricValue({
-    biomarkerKey: filters.biomarkerKey,
-    metricKey: filters.metricKey,
-    now: input.now,
-    points,
-  });
-}
-
 export async function listMetricTargetsRuntime(vaultRoot: string): Promise<QueryMetricTargetRow[]> {
-  const location = await ensureFreshQueryProjection(vaultRoot);
-  return listStoredMetricTargets(location);
+  return readFreshQueryProjectionSection(vaultRoot, "metrics", listStoredMetricTargets);
 }
 
 export async function selectMetricGoalProgressRuntime(input: {
@@ -479,67 +560,4 @@ export async function selectMetricGoalProgressRuntime(input: {
     metricPointFiltersForGoalTarget(target.target, input.now),
   );
   return selectMetricGoalProgress({ goalId: target.goalId, now: input.now, points, target: target.target });
-}
-
-async function ensureFreshQueryProjection(
-  vaultRoot: string,
-  readSource: (vaultRoot: string) => Promise<VaultSourceSnapshot> = readVaultSourceStrict,
-): Promise<QueryProjectionLocation> {
-  const endFreshness = startCliPhase("query-freshness");
-  try {
-    const location = currentQueryProjectionLocation(vaultRoot);
-    const currentManifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-    const status = await timeCliPhase("query-status", () => readProjectionStatus(location, currentManifest));
-
-    if (!status?.fresh) {
-      await rebuildStaleQueryProjection({
-        location,
-        readSource,
-        vaultRoot,
-      });
-      const rebuiltStatus = await timeCliPhase("query-status", () => readProjectionStatus(location, currentManifest));
-
-      if (!rebuiltStatus?.fresh) {
-        const refreshedManifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-        const refreshedStatus = await timeCliPhase("query-status", () => readProjectionStatus(location, refreshedManifest));
-
-        if (!refreshedStatus?.fresh) {
-          await rebuildStaleQueryProjection({
-            location,
-            readSource,
-            vaultRoot,
-          });
-        }
-      }
-    }
-
-    return location;
-  } finally {
-    endFreshness();
-  }
-}
-
-async function rebuildStaleQueryProjection(input: {
-  location: QueryProjectionLocation;
-  readSource: (vaultRoot: string) => Promise<VaultSourceSnapshot>;
-  vaultRoot: string;
-}): Promise<void> {
-  // Acquire the existing reentrant boundary before deciding whether to rebuild.
-  // A shared pending promise can belong to a reader waiting for our own lock.
-  const endWait = startCliPhase("query-wait");
-  try {
-    await withCanonicalWriteLock(input.vaultRoot, async () => {
-      endWait();
-      const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(input.vaultRoot));
-      const status = await timeCliPhase("query-status", () => readProjectionStatus(input.location, manifest));
-      if (status?.fresh) return;
-      await timeCliPhase("query-rebuild", () => rebuildQueryProjectionFromCanonicalSource(
-        input.vaultRoot,
-        input.location,
-        input.readSource,
-      ));
-    });
-  } finally {
-    endWait();
-  }
 }

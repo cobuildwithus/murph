@@ -29,7 +29,7 @@ vi.mock("../scripts/deploy-artifacts.js", async () => ({
 const imageMocks = vi.hoisted(() => ({ prepareHostedContainerDeployImage: vi.fn() }));
 vi.mock("../scripts/prepare-container-deploy-image.ts", () => imageMocks);
 const releaseMocks = vi.hoisted(() => ({
-  stageHostedRunnerRelease: vi.fn(), readWorkerVersion: vi.fn(), readRecentWorkerVersionIds: vi.fn(), removeRetiredInferenceSecrets: vi.fn(), assertDrained: vi.fn(), retireApplication: vi.fn(), assertCapacity: vi.fn(), runSmokeHostedDeploy: vi.fn(), admitApplication: vi.fn(), assertApplicationReady: vi.fn(),
+  stageHostedRunnerRelease: vi.fn(), assertRollbackHistory: vi.fn(), readWorkerVersion: vi.fn(), readRecentWorkerVersionIds: vi.fn(), removeRetiredInferenceSecrets: vi.fn(), assertDrained: vi.fn(), retireApplication: vi.fn(), assertCapacity: vi.fn(), runSmokeHostedDeploy: vi.fn(), admitApplication: vi.fn(), assertApplicationReady: vi.fn(),
 }));
 vi.mock("../scripts/stage-runner-release.ts", async () => ({
   ...await vi.importActual<typeof import("../scripts/stage-runner-release.ts")>("../scripts/stage-runner-release.ts"),
@@ -200,19 +200,20 @@ describe("runDeployWorkerVersionCli", () => {
     expect(releaseMocks.assertApplicationReady).toHaveBeenLastCalledWith({ ...serving, listApplications: expect.any(Function) });
   });
 
-  it("leaves the serving image untouched when isolated behavioral smoke fails", async () => {
+  it.each([true, false])("clears only a fresh candidate after artifact rejection (fresh=%s)", async fresh => {
     const serving = { name: renderedContainers[0]!.applicationName, className: "RunnerContainer", applicationId: "serving-app", namespaceId: "serving-namespace", specification: {} };
-    releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({ configPath, promotionConfigPath: `${configPath}.promote`, activeApplicationName: serving.name, workerOnly: false, applications: [serving], retirements: [] }));
+    releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({ configPath, rejectedConfigPath: fresh ? `${configPath}.rejected` : null, promotionConfigPath: `${configPath}.promote`, activeApplicationName: serving.name, workerOnly: false, applications: [serving], retirements: [] }));
     releaseMocks.runSmokeHostedDeploy.mockRejectedValue(new Error("candidate shell failed"));
     await expect(syntheticDeployment("gradual")).rejects.toThrow("candidate shell failed");
     expect(releaseMocks.admitApplication).not.toHaveBeenCalled();
     expect(releaseMocks.runSmokeHostedDeploy).toHaveBeenCalledWith(expect.objectContaining({ phase: "artifact" }));
-    expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(1);
+    expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(fresh ? 2 : 1);
+    if (fresh) expect(wranglerMocks.runWranglerLoggedCaptured.mock.lastCall?.[0]).toContain("/tmp/config.jsonc.rejected");
   });
 
   it("retains the compatible Worker and pending pair after serving rollout failure", async () => {
     const serving = { name: renderedContainers[0]!.applicationName, className: "RunnerContainer", applicationId: "serving-app", namespaceId: "serving-namespace", specification: {} };
-    releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({ configPath, promotionConfigPath: `${configPath}.promote`, activeApplicationName: serving.name, workerOnly: false, applications: [serving], retirements: [] }));
+    releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({ configPath, rejectedConfigPath: `${configPath}.rejected`, promotionConfigPath: `${configPath}.promote`, activeApplicationName: serving.name, workerOnly: false, applications: [serving], retirements: [] }));
     releaseMocks.admitApplication.mockRejectedValue(new Error("lost rollout response"));
     await expect(syntheticDeployment()).rejects.toThrow("lost rollout response");
     expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(1);
@@ -326,8 +327,36 @@ describe("runDeployWorkerVersionCli", () => {
     expect(releaseMocks.retireApplication).not.toHaveBeenCalled();
   });
 
+  it("waits for an unchanged pre-upload history to show the new version without repeating the upload", async () => {
+    releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({
+      configPath, promotionConfigPath: configPath, activeApplicationName: "serving-app", workerOnly: true, applications: [], retirements: [],
+    }));
+    releaseMocks.readRecentWorkerVersionIds
+      .mockResolvedValueOnce(["version-direct", "older"])
+      .mockResolvedValueOnce(["version-direct", "older"]);
+    await syntheticDeployment("worker-only");
+    expect(wranglerMocks.runWranglerLoggedCaptured).toHaveBeenCalledOnce();
+    expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(1);
+  });
+
+  it("stops before activation if the acknowledged upload never appears", async () => {
+    vi.useFakeTimers();
+    try {
+      releaseMocks.readRecentWorkerVersionIds.mockResolvedValue(["version-direct", "older"]);
+      const failure = expect(syntheticDeployment("worker-only")).rejects.toThrow("did not appear in version history");
+      await vi.advanceTimersByTimeAsync(11_000);
+      await failure;
+      expect(wranglerMocks.runWranglerLoggedCaptured).toHaveBeenCalledOnce();
+      expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { HOSTED_EXECUTION_RECOVERY_VERSION_ID: recoveryVersionId },
+    { ...recoveryEnv, HOSTED_EXECUTION_RECOVERY_VERSION_ID: [recoveryVersionId, recoveryVersionId].join(","), HOSTED_EXECUTION_RECOVERY_VERSION_TAG: "one,two" },
+    { ...recoveryEnv, HOSTED_EXECUTION_RECOVERY_VERSION_ID: [recoveryVersionId, "22222222-2222-4222-8222-222222222222"].join(",") },
     { HOSTED_EXECUTION_RECOVERY_VERSION_TAG: "trusted-upload" },
     { ...recoveryEnv, HOSTED_EXECUTION_RECOVERY_VERSION_ID: "11111111" },
     { ...recoveryEnv, HOSTED_EXECUTION_RECOVERY_VERSION_ID: ` ${recoveryVersionId}` },
@@ -358,6 +387,43 @@ describe("runDeployWorkerVersionCli", () => {
       .toEqual(["version-direct", "uploaded-version-1", "uploaded-version-2"]);
   });
 
+  it.each(["verified", "history differs", "active differs", "pending differs", "binding patch failed"])(
+    "requires exact staged rollback history and rebinds opaque live secrets: %s", async scenario => {
+      configureRecoveryUpload();
+      const active = { bank: "primary", id: "stable", releaseSha: "1".repeat(40), bundleFingerprint: "a".repeat(64),
+        sourceFingerprint: "b".repeat(64), executionIdentity: "c".repeat(64), image: `registry.example/a@sha256:${"d".repeat(64)}` };
+      const candidate = { ...active, releaseSha: "2".repeat(40), image: `registry.example/b@sha256:${"e".repeat(64)}` };
+      const readVersion = releaseMocks.readWorkerVersion.getMockImplementation()!;
+      releaseMocks.readWorkerVersion.mockImplementation(async (worker, id) => {
+        const value = await readVersion(worker, id);
+        if (id !== "version-direct" && id !== recoveryVersionId) return value;
+        const rejected = id === recoveryVersionId;
+        const record = {
+          active: rejected && scenario === "active differs" ? { ...active, executionIdentity: "8".repeat(64) } : active,
+          candidate: rejected && scenario !== "pending differs" ? candidate : null, previous: null,
+        };
+        return { ...value, metadata: { created_on: "2025-12-31T12:00:00Z" }, resources: {
+          bindings: [...value.resources.bindings, { type: "plain_text", name: "HOSTED_EXECUTION_RUNNER_DEPLOYMENT", text: JSON.stringify(record) }],
+        } };
+      });
+      releaseMocks.assertRollbackHistory.mockReset();
+      if (scenario === "history differs") releaseMocks.assertRollbackHistory.mockRejectedValue(new Error("rollback history changed"));
+      if (scenario === "binding patch failed") releaseMocks.removeRetiredInferenceSecrets.mockRejectedValue(new Error("cannot inherit from live"));
+      const run = syntheticDeployment("worker-only", recoveryEnv, true);
+      if (scenario !== "verified") {
+        await expect(run).rejects.toThrow(/rollback history|matching rejected stages|inherit from live/);
+        expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(0);
+        return;
+      }
+      await run;
+      expect(releaseMocks.assertRollbackHistory).toHaveBeenCalledExactlyOnceWith("hosted-worker", "version-direct", [recoveryVersionId]);
+      expect(releaseMocks.removeRetiredInferenceSecrets).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        retainedSecrets: { CRYPTO_KEY: { type: "inherit", version_id: "version-direct" }, OPTIONAL_SECRET: { type: "inherit", version_id: "version-direct" } },
+      }));
+      expect(releaseMocks.stageHostedRunnerRelease).toHaveBeenCalledWith(expect.objectContaining({ requireStableServingImage: true }));
+      expect(syntheticLiveVersion()).toBe("patched-version-1");
+    });
+
   it("refuses recovery without a sole authoritative live version at 100%", async () => {
     configureRecoveryUpload();
     wranglerMocks.runWranglerJson.mockResolvedValueOnce(JSON.stringify({ versions: [
@@ -367,6 +433,47 @@ describe("runDeployWorkerVersionCli", () => {
     expect(releaseMocks.readWorkerVersion).not.toHaveBeenCalled();
     expect(imageMocks.prepareHostedContainerDeployImage).not.toHaveBeenCalled();
   });
+
+  it.each(["complete", "wrong predecessor", "reordered before upload", "unknown after upload", "untrusted tag", "inventory mismatch", "previously live"])(
+    "checks every named inactive upload and the original serving predecessor: %s", async scenario => {
+      configureRecoveryUpload();
+      const older = "22222222-2222-4222-8222-222222222222";
+      const originalRead = releaseMocks.readWorkerVersion.getMockImplementation()!;
+      releaseMocks.readWorkerVersion.mockImplementation(async (worker, id) => {
+        if (id !== older) return originalRead(worker, id);
+        const reference = await originalRead(worker, recoveryVersionId);
+        return { ...reference, id, annotations: { "workers/tag": "older-upload" },
+          metadata: { created_on: scenario === "previously live" ? "2025-12-30T03:00:00Z" : "2026-01-01T12:00:00Z" },
+          ...(scenario === "inventory mismatch" ? { resources: { bindings: [] } } : {}),
+        };
+      });
+      const prior = [recoveryVersionId, older, "version-direct"];
+      const read = releaseMocks.readRecentWorkerVersionIds.getMockImplementation()!;
+      releaseMocks.readRecentWorkerVersionIds
+        .mockResolvedValueOnce(scenario === "wrong predecessor" ? [recoveryVersionId, older, "unknown"] : prior)
+        .mockResolvedValueOnce(scenario === "reordered before upload" ? [older, recoveryVersionId, "version-direct"] : prior);
+      releaseMocks.readRecentWorkerVersionIds.mockImplementation(async () => {
+        const history = await read();
+        if (releaseMocks.readRecentWorkerVersionIds.mock.calls.length === 3) {
+          return [...history, scenario === "unknown after upload" ? "unknown" : older];
+        }
+        return history;
+      });
+      const deployment = syntheticDeployment("worker-only", {
+        HOSTED_EXECUTION_RECOVERY_VERSION_ID: [recoveryVersionId, older].join(","),
+        HOSTED_EXECUTION_RECOVERY_VERSION_TAG: scenario === "untrusted tag" ? "trusted-upload,other" : "trusted-upload,older-upload",
+      }, true);
+      if (scenario === "complete") {
+        await deployment;
+        expect(releaseMocks.readRecentWorkerVersionIds.mock.calls.slice(0, 3).map(call => call[1])).toEqual([3, 3, 3]);
+        expect(wranglerMocks.runWranglerLoggedCaptured).toHaveBeenCalledOnce();
+      } else {
+        await expect(deployment).rejects.toThrow(/source changed|history changed|identity or tag|secret inventory|never-activated/);
+        expect(wranglerMocks.runWranglerLoggedCaptured).toHaveBeenCalledTimes(scenario === "unknown after upload" ? 1 : 0);
+        expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(0);
+      }
+    },
+  );
 
   it("rejects an untrusted recovery tag before image or lifecycle work", async () => {
     configureRecoveryUpload();
@@ -1150,7 +1257,8 @@ function configureRecoveryUpload() {
 
 async function useRealWebAdmission(shape: string | ((check: number) => string), onCheck?: () => void) {
   const { assertHostedWebProtocolAdmission } = await vi.importActual<typeof import("../scripts/deploy-web-protocol.ts")>("../scripts/deploy-web-protocol.ts");
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
   const signingKey = JSON.stringify(await crypto.subtle.exportKey("jwk", keys.privateKey));
   let checks = 0;
   webProtocolMocks.admit.mockImplementation(env => {

@@ -53,13 +53,6 @@ import { serializeAssistantProviderSessionOptions } from '@murphai/operator-conf
 import {
   serializeAssistantConversationForPersistence,
 } from '../conversation-persistence.js'
-import {
-  extractAssistantSessionSecretsForPersistence,
-  mergeAssistantSessionSecrets,
-  readAssistantSessionSecrets,
-  resolveAssistantSessionSecretsPath,
-  stageAssistantSessionSecretsForPersistence,
-} from '../state-secrets.js'
 import { quarantineAssistantStateFile } from '../quarantine.js'
 import { appendAssistantRuntimeEventAtPaths } from '../runtime-events.js'
 import { resolveAssistantOpaqueStateFilePath } from '../state-ids.js'
@@ -77,7 +70,7 @@ export const ASSISTANT_TRANSCRIPT_AUDIT_RETENTION_LIMIT = 100
  * copy of what the member wrote and a count cap alone leaves it indefinitely.
  * This matches the capture-ledger window so one deadline covers both paths.
  */
-export const ASSISTANT_TRANSCRIPT_CONTENT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
+export const ASSISTANT_TRANSCRIPT_CONTENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 const ASSISTANT_RECENT_SESSIONS_INDEX_LIMIT = 50
 const ASSISTANT_SESSION_ROUTING_DATABASE_VERSION = 1
 const ASSISTANT_SESSION_ROUTING_DATABASE_NAME = 'session-routing.sqlite'
@@ -162,7 +155,7 @@ export async function readAssistantSession(input: {
     })
   }
 
-  return mergeAssistantSessionSecrets(persistedSession, null)
+  return persistedSession
 }
 
 export async function writeAssistantSession(
@@ -171,34 +164,11 @@ export async function writeAssistantSession(
 ): Promise<void> {
   const sessionPath = resolveAssistantSessionPath(paths, session.sessionId)
   const normalized = normalizeAssistantConversationSnapshot(session)
-  const {
-    persisted: redactedSession,
-    secrets,
-  } = extractAssistantSessionSecretsForPersistence(normalized)
-  const persisted = assistantPersistedSessionSchema.parse(
-    normalizeAssistantSessionForWrite(redactedSession),
-  )
-  const stagedSecrets = await stageAssistantSessionSecretsForPersistence({
-    paths,
-    secrets,
-    sessionId: normalized.sessionId,
-  })
-  try {
-    await writeJsonFileAtomic(sessionPath, persisted)
-    await stagedSecrets.commit()
-  } catch (error) {
-    await stagedSecrets.abort().catch(() => undefined)
-    throw error
-  }
-  await appendAssistantRuntimeEventAtPaths(paths, {
-    at: normalized.updatedAt,
-    component: 'state',
-    entityId: normalized.sessionId,
-    entityType: 'session',
-    kind: 'session.upserted',
-    level: 'info',
-    message: `Assistant session ${normalized.sessionId} was persisted.`,
-  }).catch(() => undefined)
+  const persisted = serializeAssistantConversationForPersistence(normalized)
+  const secretsPath = resolveAssistantSessionSecretsPath(paths, normalized.sessionId)
+  await ensureAssistantStateDirectory(path.dirname(secretsPath))
+  await writeJsonFileAtomic(sessionPath, persisted)
+  await rm(secretsPath, { force: true })
 }
 
 export async function readAssistantTranscriptEntries(
@@ -258,7 +228,8 @@ export async function readAssistantTranscriptTailEntries(
       return []
     }
     const buffer = Buffer.alloc(readBytes)
-    await handle.read(buffer, 0, readBytes, size - readBytes)
+    const { bytesRead } = await handle.read(buffer, 0, readBytes, size - readBytes)
+    if (bytesRead !== readBytes) throw new Error('Incomplete assistant transcript tail read.')
     let raw = buffer.toString('utf8')
     if (readBytes < size) {
       const firstNewlineIndex = raw.indexOf('\n')
@@ -288,6 +259,18 @@ export function resolveAssistantSessionPath(
 ): string {
   return resolveAssistantOpaqueStateFilePath({
     directory: paths.sessionsDirectory,
+    extension: '.json',
+    kind: 'session',
+    value: sessionId,
+  })
+}
+
+export function resolveAssistantSessionSecretsPath(
+  paths: AssistantStatePaths,
+  sessionId: string,
+): string {
+  return resolveAssistantOpaqueStateFilePath({
+    directory: paths.sessionSecretsDirectory,
     extension: '.json',
     kind: 'session',
     value: sessionId,

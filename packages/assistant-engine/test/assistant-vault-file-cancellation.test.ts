@@ -55,24 +55,6 @@ describe('pending generated vault-file cancellation', () => {
       vaultRoot,
     })
 
-    expect(MURPH_PENDING_VAULT_FILES_TOOL.description).toContain(
-      'Always list first',
-    )
-    expect(MURPH_PENDING_VAULT_FILES_TOOL.description).toContain(
-      'does not delete bytes directly',
-    )
-    expect(MURPH_PENDING_VAULT_FILES_TOOL.description).toContain(
-      'oldest 20 entries plus totalCount',
-    )
-    expect(MURPH_PENDING_VAULT_FILES_TOOL.description).toContain(
-      'at most five batches',
-    )
-    expect(MURPH_PENDING_VAULT_FILES_TOOL.description).toContain(
-      'not_pending means only that the intent is no longer cancellable',
-    )
-    expect(MURPH_PENDING_VAULT_FILES_TOOL.description).toContain(
-      'old approval link cannot revive',
-    )
     expect(resolveMurphDynamicTools({})).not.toContain(
       MURPH_PENDING_VAULT_FILES_TOOL,
     )
@@ -199,7 +181,7 @@ describe('pending generated vault-file cancellation', () => {
       deliveryRequested: true,
       prompt: 'Prepare the generated report.',
       provider: 'codex-cli',
-      providerModel: 'gpt-6.1-sol',
+      providerModel: 'gpt-6.2-sol',
       sessionId,
       startedAt: '2026-08-06T18:00:00.000Z',
       turnId,

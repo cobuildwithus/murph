@@ -144,6 +144,7 @@ type MutableUsageCreditPurchase = ReturnType<typeof makeUsageCreditPurchase>;
 type UsageCreditStripeLookupFilter = string | { in: string[] };
 
 type UsageCreditStripePrismaHarnessClient = {
+  hostedThreadContainer: { findUnique: () => Promise<{ memberId: string } | null> };
   $queryRaw: () => Promise<unknown[]>;
   $transaction: <T>(
     callback: (tx: UsageCreditStripePrismaHarnessClient) => Promise<T>,
@@ -718,7 +719,7 @@ describe("hosted usage-credit Stripe reconciliation", () => {
     expect(mocks.grantUsageCredit).toHaveBeenCalledOnce();
   });
 
-  it("closes an asynchronously failed payment without granting credit", async () => {
+  it("frees the slot of an asynchronously failed payment and keeps it on replay", async () => {
     const harness = createUsageCreditStripePrismaHarness({
       status: HostedUsageCreditPurchaseStatus.payment_pending,
     });
@@ -739,10 +740,101 @@ describe("hosted usage-credit Stripe reconciliation", () => {
 
     expect(mocks.grantUsageCredit).not.toHaveBeenCalled();
     expect(harness.purchase).toEqual(expect.objectContaining({
-      grantSlotReleasedAt: null,
+      grantSlotReleasedAt: expect.any(Date),
       status: HostedUsageCreditPurchaseStatus.payment_failed,
       terminalAt: new Date("2026-07-16T03:20:00.000Z"),
     }));
+    expect(mocks.lockPurchaseReservationOwners).toHaveBeenLastCalledWith({
+      beneficiaryMemberId: "member_beneficiary",
+      memberLockOrder: "beneficiary_first",
+      payerMemberId: "member_payer",
+      tx: harness.client,
+    });
+
+    const releasedAt = harness.purchase.grantSlotReleasedAt;
+    await expect(reconcileHostedUsageCreditStripeEvent({
+      event: makeCheckoutEvent("checkout.session.async_payment_failed"),
+      prisma: harness.client,
+    })).resolves.toMatchObject({
+      granted: false,
+      handled: true,
+    });
+
+    expect(harness.purchase.grantSlotReleasedAt).toEqual(releasedAt);
+    expect(mocks.lockPurchaseReservationOwners).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(harness.client.hostedUsageCreditPurchase.updateMany),
+    ).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a failure recorded before release existed terminal and reserved on an unpaid completion", async () => {
+    // Stripe dedupes a redelivered event by id, so nothing releases such a row;
+    // a later unpaid completion must not move it back to pending either.
+    const harness = createUsageCreditStripePrismaHarness({
+      status: HostedUsageCreditPurchaseStatus.payment_failed,
+      terminalAt: new Date("2026-07-16T03:20:00.000Z"),
+    });
+    mocks.stripe.checkout.sessions.retrieve.mockResolvedValue(
+      makeCheckoutSession({ paymentStatus: "unpaid" }),
+    );
+    mocks.stripe.paymentIntents.retrieve.mockResolvedValue(
+      makePaymentIntent({ status: "requires_payment_method" }),
+    );
+
+    await expect(reconcileHostedUsageCreditStripeEvent({
+      event: makeCheckoutEvent("checkout.session.completed"),
+      prisma: harness.client,
+    })).resolves.toMatchObject({ granted: false, handled: true });
+
+    expect(harness.purchase).toEqual(expect.objectContaining({
+      grantSlotReleasedAt: null,
+      status: HostedUsageCreditPurchaseStatus.payment_failed,
+    }));
+    expect(mocks.grantUsageCredit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the slot when Stripe's failure event meets a PaymentIntent that is not failed", async () => {
+    const harness = createUsageCreditStripePrismaHarness({
+      status: HostedUsageCreditPurchaseStatus.payment_pending,
+    });
+    mocks.stripe.checkout.sessions.retrieve.mockResolvedValue(
+      makeCheckoutSession({ paymentStatus: "unpaid" }),
+    );
+    mocks.stripe.paymentIntents.retrieve.mockResolvedValue(
+      makePaymentIntent({ status: "processing" }),
+    );
+
+    await expect(reconcileHostedUsageCreditStripeEvent({
+      event: makeCheckoutEvent("checkout.session.async_payment_failed"),
+      prisma: harness.client,
+    })).rejects.toThrow(
+      "Stripe reported a final Checkout outcome without provider-final unpaid state.",
+    );
+
+    expect(harness.purchase).toEqual(expect.objectContaining({
+      grantSlotReleasedAt: null,
+      status: HostedUsageCreditPurchaseStatus.payment_pending,
+    }));
+    expect(mocks.lockPurchaseReservationOwners).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when live paid Checkout contradicts a payment-failure release", async () => {
+    const releasedAt = new Date("2026-07-16T04:55:00.000Z");
+    const harness = createUsageCreditStripePrismaHarness({
+      grantSlotReleasedAt: releasedAt,
+      status: HostedUsageCreditPurchaseStatus.payment_failed,
+      terminalAt: new Date("2026-07-16T03:20:00.000Z"),
+    });
+
+    await expect(reconcileHostedUsageCreditStripeEvent({
+      event: makeCheckoutEvent("checkout.session.async_payment_succeeded"),
+      prisma: harness.client,
+    })).rejects.toThrow(
+      "Provider-final usage-credit Checkout release contradicted live Stripe state.",
+    );
+
+    expect(harness.purchase.grantSlotReleasedAt).toEqual(releasedAt);
+    expect(mocks.grantUsageCredit).not.toHaveBeenCalled();
   });
 
   it("does not move a terminal payment failure backward on an older unpaid completion", async () => {
@@ -770,6 +862,7 @@ describe("hosted usage-credit Stripe reconciliation", () => {
     });
 
     expect(harness.purchase).toEqual(expect.objectContaining({
+      grantSlotReleasedAt: expect.any(Date),
       status: HostedUsageCreditPurchaseStatus.payment_failed,
     }));
     expect(mocks.grantUsageCredit).not.toHaveBeenCalled();
@@ -820,24 +913,28 @@ describe("hosted usage-credit Stripe reconciliation", () => {
     expect(mocks.grantUsageCredit).not.toHaveBeenCalled();
   });
 
-  it("retries when Family payer detachment changes the prepared lock owner", async () => {
+  it.each([
+    ["checkout.session.expired", "expired"],
+    ["checkout.session.async_payment_failed", "complete"],
+  ] as const)("retries %s when Family payer detachment changes the prepared lock owner", async (eventType, sessionStatus) => {
     const successUrl = "https://murph.example/settings?usageFamily=return&usageMember=member_beneficiary";
     const harness = createUsageCreditStripePrismaHarness({
       checkoutSuccessUrl: successUrl,
     }, {
+      beneficiaryIsContainer: false,
       beforeTransaction: () => {
         harness.purchase.payerMemberId = null;
       },
     });
     mocks.stripe.checkout.sessions.retrieve.mockResolvedValue({
       ...makeCheckoutSession({
-        paymentIntentId: null, paymentStatus: "unpaid", status: "expired",
+        paymentIntentId: null, paymentStatus: "unpaid", status: sessionStatus,
       }),
       success_url: successUrl,
     });
 
     await expect(reconcileHostedUsageCreditStripeEvent({
-      event: makeCheckoutEvent("checkout.session.expired"),
+      event: makeCheckoutEvent(eventType),
       prisma: harness.client,
     })).rejects.toSatisfy(isHostedUsageCreditStripeRetryableError);
     expect(harness.client.hostedUsageCreditPurchase.updateMany).not.toHaveBeenCalled();
@@ -1921,6 +2018,7 @@ function createUsageCreditStripePrismaHarness(
   options?: {
     beforeTransaction?: (call: number) => Promise<void> | void;
     purchaseExists?: boolean;
+    beneficiaryIsContainer?: boolean;
   },
 ): {
   client: UsageCreditStripePrismaHarnessClient;
@@ -1930,6 +2028,7 @@ function createUsageCreditStripePrismaHarness(
   const purchaseExists = options?.purchaseExists ?? true;
   let transactionCall = 0;
   const client: UsageCreditStripePrismaHarnessClient = {
+    hostedThreadContainer: { findUnique: vi.fn(async () => options?.beneficiaryIsContainer === false ? null : { memberId: purchase.beneficiaryMemberId }) },
     $queryRaw: vi.fn(async () => []),
     $transaction: vi.fn(async (callback) => {
       transactionCall += 1;

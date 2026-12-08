@@ -86,7 +86,7 @@ describe("scheduled assistant tool authority", () => {
       action: "update" as const,
       result: {
         mainPersona: "classic" as const,
-        model: "gpt-6-sol" as const,
+        model: "gpt-6.2-sol" as const,
         modelChangeAppliesNextRun: false as const,
         modelUpdated: false as const,
         solAvailable: true,
@@ -97,7 +97,7 @@ describe("scheduled assistant tool authority", () => {
       },
     }));
     const context = hostedToolContext(scope, {
-      clinicalRecordsConnectLinkTool: { createConnectLink },
+      clinicalRecordsConnectLinkTool: { createConnectLink, searchDirectory: vi.fn() },
       personalizationTool: { request: personalizationRequest },
     });
 
@@ -189,7 +189,7 @@ describe("scheduled assistant tool authority", () => {
     expect(result.rpcResult).toEqual({
       success: false,
       contentItems: [{
-        text: "OPENAI_API_KEY is required for image generation",
+        text: "image generation is not set up on this deployment, so no image was made",
         type: "inputText",
       }],
     });

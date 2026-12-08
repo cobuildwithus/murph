@@ -48,7 +48,6 @@ const brief: HostedPhoneCallBrief = {
 describe.skipIf(!enabled)("game room phone-call allowance PostgreSQL", () => {
   it.each(["webhook", "reconciliation"] as const)("denies game-only calls and keeps paid calls self-funded through %s replay", async terminal => {
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_GAME_MEMBER_ALLOWLIST", "");
     const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
     edges.db = db;
     const suffix = randomUUID();
@@ -129,10 +128,19 @@ describe.skipIf(!enabled)("game room phone-call allowance PostgreSQL", () => {
       expect(await db.hostedAiUsage.count({ where: { memberId: { in: ids } } })).toBe(0);
       expect(await db.hostedAiUsagePeriod.count({ where: { memberId: { in: ids } } })).toBe(0);
 
-      // Ordinary owner access independently admits phone capability. That same
-      // owner access makes the room use its own allowance, not the game's.
+      // A Starter owner with active status alone cannot fund group phone calls.
       await db.hostedMember.update({ where: { id: first }, data: { billingStatus: "active" } });
       expect(await readGameChatAllowanceBeneficiary({ memberId: alternate, now, prisma: db })).toBeNull();
+      edges.accepted.mockClear();
+      await expect(create()).rejects.toMatchObject({ code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED" });
+      expect(runtime.start).not.toHaveBeenCalled();
+      expect(await db.hostedPhoneCall.count({ where: { memberId: alternate } })).toBe(0);
+
+      // Paid owner billing independently admits phone capability and keeps the
+      // room on its own allowance, not the game's.
+      await db.hostedMemberBillingRef.create({
+        data: { memberId: first, currentBillingPhase: "paid", currentBillingPlanCode: "launch_monthly" },
+      });
       edges.accepted.mockClear();
       const created = await create();
       const call = await db.hostedPhoneCall.findUniqueOrThrow({ where: { id: created.phoneCallId } });

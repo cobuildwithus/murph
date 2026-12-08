@@ -1,10 +1,12 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { parseInput } from "@murphai/hosted-execution/request-input";
 import {
   parseHostedExecutionPrivateAssistantAskCompletionDeliveryAuthority,
   parseHostedExecutionExternalThreadRouteAuthority,
 } from "@murphai/hosted-execution/parsers";
 
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import { buildHostedThreadRouteAuthorityResponse } from "@/src/lib/hosted-execution/runtime-protocol";
 import {
@@ -23,17 +25,17 @@ import {
 import {
   assertHostedAssistantNotificationRouteAuthority,
 } from "@/src/lib/hosted-routing/assistant-notification-destination";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 import { handoffHostedMailboxWake } from "@/src/lib/hosted-orchestration/mailbox-wake";
 import { getPrisma } from "@/src/lib/prisma";
 
 const HOSTED_THREAD_ROUTE_AUTHORITY_BODY_LIMIT_BYTES = 8 * 1024;
 
 export const POST = withJsonError(async (request: Request) => {
-  const memberId = await requireHostedCloudflareCallbackRequest(request, {
+  const { payload, userId: memberId } = await requireHostedCloudflareCallbackJsonRequest(request, {
     maxBodyBytes: HOSTED_THREAD_ROUTE_AUTHORITY_BODY_LIMIT_BYTES,
   });
-  const body = await readOptionalJsonObject(request);
+  const body = requireJsonObject(payload);
   const assistantAskCompletion = parseAssistantAskCompletionAuthority(
     body.assistantAskCompletion,
   );
@@ -74,8 +76,9 @@ export const POST = withJsonError(async (request: Request) => {
     }
     return jsonOk({ authorized: true });
   }
-  const authority = parseHostedExecutionExternalThreadRouteAuthority(
+  const authority = parseInput(
     assistantAskCompletion ? body.authority : body,
+    parseHostedExecutionExternalThreadRouteAuthority,
   );
   if (authority.containerMemberId !== memberId) {
     throw hostedOnboardingError({
@@ -141,7 +144,8 @@ function parsePrivateAssistantAskCompletionAuthority(
       responseTextDigest: input.responseTextDigest,
       route,
     });
-  } catch {
+  } catch (error) {
+    if (!(error instanceof ContractValidationError)) throw error;
     throwInvalidAssistantAskCompletionAuthority();
   }
 }

@@ -12,7 +12,7 @@ import { assertHostedAssistantNotificationRouteAuthority, bindHostedAssistantNot
 import { getPrisma } from "../prisma";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { readPendingGameChange } from "./change-words";
-import { isGameOn } from "./access";
+import { isGameEnabled } from "./access";
 import type { GamePendingChange } from "./contract";
 import { buildGameProposalInstructions } from "@murphai/hosted-execution/runtime-control";
 export { buildGameProposalInstructions } from "@murphai/hosted-execution/runtime-control";
@@ -21,11 +21,12 @@ import { isGameInviteExpired } from "./rules";
 import { pendingGameChangeView } from "./changes";
 import { assertGameProposalDeliveryCurrentTx } from "./chat-delivery-authority";
 
-import { bindPairGameChat, findExistingGameChat, readGroupGameChatAuthority, readGroupGameNoticeAuthority, type GameChatAudience, requireExactChat, requireExactGameChat } from "./chat-membership";
+import { bindPairGameChat, findExistingGameChat, readGameChatAuthority, readGroupGameNoticeAuthority, type GameChatAudience } from "./chat-membership";
 export { isExactGameChat, requireExactGameChat } from "./chat-membership";
 import { prepareGameChatBootstrap } from "./chat-bootstrap";
 import { markGameChatGenerationQueuedTx } from "./chat-lifecycle-receipt";
 import { readGroupMissedDayDeliveryAuthority } from "./group-missed-day";
+import { readGameEveningDeliveryAuthority } from "./evening-check-in";
 
 /** Called after the game transaction. All provider and crypto work stays outside game locks. */
 export async function deliverGameChangeProposal(gameId: string, proposalId: string, now = new Date()): Promise<boolean> {
@@ -35,7 +36,7 @@ export async function deliverGameChangeProposal(gameId: string, proposalId: stri
   const proposal = game ? await readPendingGameChange(game) : null;
   if (!game || !["live", "negotiating"].includes(game.status) || isGameInviteExpired(game, now)
     || !proposal || proposal.id !== proposalId || !isPairRoster(game.players)) return false;
-  if (!isGameOn(game)) return false;
+  if (!isGameEnabled()) return false;
   if (proposal.origin === "chat") return false;
   const { phones, message } = await prepareGameChatPlayers(game, proposal);
   const players = gameMemberIds(game.players);
@@ -43,20 +44,21 @@ export async function deliverGameChangeProposal(gameId: string, proposalId: stri
     ?? await bindPairGameChat(gameId, players, await findExistingGameChat(players, phones));
   const destination = containerMemberId ? await resolveHostedAssistantNotificationDestination({ memberId: containerMemberId, prisma }) : null;
   if (!containerMemberId || !destination) return (await prepareGameChatBootstrap(gameId, `game-change:${gameId}:${proposal.id}`, message)) !== null;
-  await requireExactChat(containerMemberId, phones);
-  return enqueueProposal(gameId, proposal, containerMemberId, message);
+  const audience = await readGameChatAuthority({ ...game, chatContainerMemberId: containerMemberId }, containerMemberId);
+  if (!audience) return false;
+  return enqueueProposal(gameId, proposal, containerMemberId, message, audience);
 }
 
 async function deliverGroupChangeProposal(gameId: string, proposalId: string, now: Date): Promise<boolean> {
   const prisma = getPrisma();
   const { readCurrentGameChange, readGameChatProfiles, readGameNoticeRoom } = await import("./service");
   const current = await readCurrentGameChange(prisma, gameId, proposalId, now);
-  if (!current || !isGameOn(current.row)) return false;
+  if (!current || !isGameEnabled()) return false;
   const game = current.row;
   const proposal = await readPendingGameChange(game);
   if (!proposal || proposal.origin === "chat") return false;
   if (!game.chatContainerMemberId) return false;
-  const audience = await readGroupGameChatAuthority(game, game.chatContainerMemberId);
+  const audience = await readGameChatAuthority(game, game.chatContainerMemberId);
   if (!audience) return false;
   const players = current.state.players.filter(player => !player.leftAt);
   const [profiles, room] = await Promise.all([
@@ -76,9 +78,9 @@ async function prepareGameChatPlayers(game: Game & { players: GamePlayer[] }, pr
   const players = game.players.filter(hasGameIdentity);
   const allowedPlayers = await prisma.hostedMember.count({ where: { id: { in: players.map((player) => player.memberId) }, suspendedAt: null } });
   if (allowedPlayers !== 2) throw new Error("Game chat players are unavailable.");
-  const identities = await Promise.all(players.map((player) => readHostedMemberIdentity({ memberId: player.memberId, prisma })));
+  const identities = game.chatContainerMemberId ? [] : await Promise.all(players.map((player) => readHostedMemberIdentity({ memberId: player.memberId, prisma })));
   const phones = identities.flatMap((identity) => identity?.phoneNumberVerifiedAt && identity.phoneNumber ? [identity.phoneNumber] : []);
-  if (!isPairRoster(phones) || new Set(phones).size !== phones.length) throw new Error("Game chat requires both players' verified phone numbers.");
+  if (!game.chatContainerMemberId && (!isPairRoster(phones) || new Set(phones).size !== phones.length)) throw new Error("Game chat requires both players' verified phone numbers.");
   const profiles = await prisma.gameProfile.findMany({ where: { memberId: { in: players.map((player) => player.memberId) } }, select: { memberId: true, firstNameEncrypted: true }, take: 2 });
   const names = await openGameTexts(profiles.map((profile) => ({ table: "game_profile" as const, field: "first_name", rowId: profile.memberId, memberId: profile.memberId, value: profile.firstNameEncrypted })));
   const nameFor = (memberId: string) => names[profiles.findIndex((profile) => profile.memberId === memberId)] ?? "Your opponent";
@@ -90,28 +92,32 @@ async function prepareGameChatPlayers(game: Game & { players: GamePlayer[] }, pr
 }
 
 /** Revalidate the audience outside the existing provider dispatch transaction. */
-export async function readGameProposalDeliveryPlayers(key: string | null, containerMemberId: string, target?: string | null): Promise<readonly string[] | GameNoticeAudience | NonNullable<Awaited<ReturnType<typeof readGroupMissedDayDeliveryAuthority>>> | undefined> {
+export async function readGameProposalDeliveryPlayers(key: string | null, containerMemberId: string, target?: string | null): Promise<GameNoticeAudience | NonNullable<Awaited<ReturnType<typeof readGroupMissedDayDeliveryAuthority>>> | NonNullable<Awaited<ReturnType<typeof readGameEveningDeliveryAuthority>>> | undefined> {
+  if (key?.startsWith("game-evening:")) {
+    const authority = await readGameEveningDeliveryAuthority(key, containerMemberId, target);
+    if (!authority) throw new Error("Game evening authority is unavailable.");
+    return authority;
+  }
   if (/^game-missed:[^:]+:group:/u.test(key ?? "")) {
     const authority = await readGroupMissedDayDeliveryAuthority(key!, containerMemberId, target);
     if (!authority) throw new Error("Game missed-day authority is unavailable.");
     return authority;
   }
-  const match = /^(game-talk|game-change|game-started|game-rematch|game-change-cancelled|game-change-expired|game-change-resolved|game-cancelled|game-recap|game-missed|game-challenge):([^:]+)/.exec(key ?? "");
+  const match = /^(game-both-win|game-talk|game-change|game-started|game-rematch|game-change-cancelled|game-change-expired|game-change-resolved|game-cancelled|game-recap|game-missed|game-challenge):([^:]+)/.exec(key ?? "");
   if (!match) return undefined;
   const game = await getPrisma().game.findUnique({ where: { id: match[2] }, include: { invitees: { select: { memberId: true, recipientLookupKey: true } }, players: { take: 11 } } });
-  if (game?.maxPlayers !== 10) return requireExactGameChat(containerMemberId);
-  const audience = await readGroupGameNoticeAuthority(game, containerMemberId);
-  if (!audience || game.chatContainerMemberId !== containerMemberId || target != null && audience.threadId !== target) {
+  const audience = game ? await readGroupGameNoticeAuthority(game, containerMemberId) : null;
+  if (!game || !audience || game.chatContainerMemberId !== containerMemberId || target != null && audience.threadId !== target) {
     if (match[1] === "game-talk" || match[1] === "game-challenge") throw hostedOnboardingError({ code: "GAME_CHANGE_SUPERSEDED",
       httpStatus: 409, message: "This game notice is no longer current.", retryable: false });
     throw new Error("Game delivery audience changed.");
   }
   const talk = /^game-talk:([^:]+):([^:]+)$/u.exec(key ?? "");
-  return talk ? prepareGameTalkAudience(getPrisma(), talk[1], talk[2], audience) : audience;
+  return talk && game.maxPlayers === 10 ? prepareGameTalkAudience(getPrisma(), talk[1], talk[2], audience) : audience;
 }
 
 
-async function enqueueProposal(gameId: string, proposal: GamePendingChange, containerMemberId: string, message: string, audience?: GameChatAudience): Promise<boolean> {
+async function enqueueProposal(gameId: string, proposal: GamePendingChange, containerMemberId: string, message: string, audience: GameChatAudience): Promise<boolean> {
   const prisma = getPrisma();
   const key = `game-change:${gameId}:${proposal.id}`;
   const existing = await readHostedMailboxItemByDedupeKey({ dedupeKey: key, userId: containerMemberId, prisma });
@@ -129,7 +135,7 @@ async function enqueueProposal(gameId: string, proposal: GamePendingChange, cont
   }) });
   const appended = await prisma.$transaction(async (tx) => {
     if (bound.externalThreadRouteAuthority) await assertHostedAssistantNotificationRouteAuthority({ authority: bound.externalThreadRouteAuthority, prisma: tx });
-    if (audience) await assertGameProposalDeliveryCurrentTx({ deliveryIdempotencyKey: key, containerMemberId, audience, tx });
+    await assertGameProposalDeliveryCurrentTx({ deliveryIdempotencyKey: key, containerMemberId, audience, tx });
     // Only update delivery metadata. A hydrated proposal can contain task and
     // stake words; rewriting it would replace their sealed canonical storage.
     const changed = await tx.$executeRaw`UPDATE game

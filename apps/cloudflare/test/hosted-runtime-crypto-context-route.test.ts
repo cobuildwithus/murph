@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 
@@ -12,7 +13,7 @@ import {
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
   HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -25,8 +26,8 @@ import {
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures.ts";
 
 test("runtime user crypto context fetches signed ingress/runtime crypto context from web", async () => {
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const keyVersionName =
     "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
   const ingressRoot = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
@@ -80,8 +81,8 @@ test("runtime user crypto context fetches signed ingress/runtime crypto context 
 });
 
 test("runtime user crypto context resolves each root key id once through the exact root fetch path", async () => {
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const keyVersionName =
     "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
   const ingressRoot = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
@@ -179,7 +180,7 @@ async function createSignedWorkerEnvelope(input: {
 }): Promise<HostedDomainRootKeyEnvelopeV1> {
   const rootKeyId = input.rootKeyId ?? `udrk:${input.domain}:test-root`;
   const now = "2026-05-01T00:00:00.000Z";
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: input.domain,
       env: "test",
@@ -203,11 +204,12 @@ async function createSignedWorkerEnvelope(input: {
     wraps: [wrap],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: input.keyVersionName,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -215,30 +217,28 @@ async function createSignedWorkerEnvelope(input: {
   });
 }
 
-async function generateP256EcdhKeyPair(): Promise<{
+async function generateKemKeyPair(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keyPair.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
   };
 }
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateAuthoritySigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
     privateKey: keyPair.privateKey,
     publicKeyPem: toSpkiPem(await crypto.subtle.exportKey("spki", keyPair.publicKey)),

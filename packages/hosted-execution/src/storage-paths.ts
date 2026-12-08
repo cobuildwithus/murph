@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { HOSTED_BROWSER_VAULT_REPLICA_SHARD_KINDS, HOSTED_BROWSER_VAULT_REPLICA_METRIC_BUCKET_IDS, type HostedBrowserVaultReplicaShardKind, type HostedBrowserVaultReplicaMetricBucketId } from "./contracts.ts";
 import { createHash } from "node:crypto";
 
@@ -135,6 +136,15 @@ export async function hostedEmailRawMessageUserPrefix(input: {
   return `hosted-email/messages/${resolveHostedStorageNamespaceId(input)}/`;
 }
 
+export function hostedAppleClinicalUserPrefix(input: { userId: string; storageNamespaceId?: string | null }): string {
+  return `hosted-clinical/batches/${resolveHostedStorageNamespaceId(input)}/`;
+}
+
+export function hostedAppleClinicalObjectKey(userId: string, stageId: string): string {
+  if (!/^[a-f0-9]{32}$/u.test(stageId)) throw new ContractValidationError("Invalid clinical staging key.");
+  return `${hostedAppleClinicalUserPrefix({ userId })}${stageId}.enc`;
+}
+
 export async function hostedMealPhotoObjectKey(input: {
   mealPhotoKey: string;
   storageNamespaceId?: string | null;
@@ -189,9 +199,38 @@ export async function hostedGameMediaUserPrefix(input: {
 export function requireHostedGameMediaId(value: string): string {
   const normalized = requireStoragePathString(value, "Hosted game media id");
   if (!HOSTED_GAME_MEDIA_ID_PATTERN.test(normalized)) {
-    throw new TypeError("Hosted game media id is invalid.");
+    throw new ContractValidationError("Hosted game media id is invalid.");
   }
   return normalized;
+}
+
+/** Immutable generation and content identities, including historical slot keys. An `.mp4` is one part of a recap video. */
+export function requireHostedRecapMediaId(value: string): string {
+  if (!/^recap\/[a-f0-9]{32}\/(?:scene-[0-6]\.jpg|song\.mp3|[a-f0-9]{64}\.(?:jpg|mp3|mp4))$/u.test(value)) throw new ContractValidationError("Recap media identity is invalid.");
+  return value;
+}
+
+export function hostedRecapMediaUserPrefix(input: { userId: string }): string {
+  // Deliberately outside account-prefix removal: permanent tombstones must survive it.
+  return `hosted-recap-media/${resolveHostedStorageNamespaceId(input)}/`;
+}
+
+export function hostedRecapMediaObjectKey(input: { userId: string; mediaId: string }): string {
+  return `${hostedRecapMediaUserPrefix(input)}${requireHostedRecapMediaId(input.mediaId)}.json.enc`;
+}
+
+/** Progress keys are random and never share the game-photo or recap namespace. */
+export function requireHostedProgressPicId(value: string): string {
+  if (!/^progress\/[a-f0-9]{32}\.jpg$/u.test(value)) throw new ContractValidationError("Progress picture identity is invalid.");
+  return value;
+}
+
+export function hostedProgressPicUserPrefix(input: { userId: string }): string {
+  return `hosted-progress-pics/${resolveHostedStorageNamespaceId(input)}/`;
+}
+
+export function hostedProgressPicObjectKey(input: { userId: string; mediaId: string }): string {
+  return `${hostedProgressPicUserPrefix(input)}${requireHostedProgressPicId(input.mediaId)}.json.enc`;
 }
 
 // Retired capture cleanup only. Remove with its R2 lifecycle rule after both
@@ -275,7 +314,7 @@ function resolveHostedStorageNamespaceId(input: { storageNamespaceId?: string | 
   if (typeof input.storageNamespaceId === "string" && input.storageNamespaceId.trim().length > 0) {
     const normalized = input.storageNamespaceId.trim();
     if (!HOSTED_STORAGE_NAMESPACE_PATTERN.test(normalized)) {
-      throw new TypeError("Hosted storage namespace id is invalid.");
+      throw new ContractValidationError("Hosted storage namespace id is invalid.");
     }
     return normalized;
   }
@@ -303,15 +342,15 @@ function digestHex(...parts: string[]): string {
 function requireStoragePathString(value: string, label: string): string {
   const normalized = value.trim();
   if (!normalized) {
-    throw new TypeError(`${label} must be a non-empty string.`);
+    throw new ContractValidationError(`${label} must be a non-empty string.`);
   }
   return normalized;
 }
 
-function requireHostedWorkspaceSnapshotId(value: string): string {
+export function requireHostedWorkspaceSnapshotId(value: string): string {
   const normalized = requireStoragePathString(value, "Hosted workspace snapshot id");
   if (!HOSTED_WORKSPACE_SNAPSHOT_ID_PATTERN.test(normalized)) {
-    throw new TypeError("Hosted workspace snapshot id is invalid.");
+    throw new ContractValidationError("Hosted workspace snapshot id is invalid.");
   }
   return normalized;
 }
@@ -319,7 +358,7 @@ function requireHostedWorkspaceSnapshotId(value: string): string {
 function requireHostedMealPhotoKey(value: string): string {
   const normalized = requireStoragePathString(value, "Hosted meal photo key");
   if (!HOSTED_MEAL_PHOTO_KEY_PATTERN.test(normalized)) {
-    throw new TypeError("Hosted meal photo key is invalid.");
+    throw new ContractValidationError("Hosted meal photo key is invalid.");
   }
   return normalized;
 }
@@ -327,7 +366,7 @@ function requireHostedMealPhotoKey(value: string): string {
 function requireHostedMediaId(value: string): string {
   const normalized = requireStoragePathString(value, "Hosted media id");
   if (!HOSTED_MEDIA_ID_PATTERN.test(normalized)) {
-    throw new TypeError("Hosted media id is invalid.");
+    throw new ContractValidationError("Hosted media id is invalid.");
   }
   return normalized;
 }
@@ -338,7 +377,7 @@ function requireHostedPrivateMediaSha256(value: string): string {
     "Hosted private media sha256",
   );
   if (!/^[a-f0-9]{64}$/u.test(normalized)) {
-    throw new TypeError("Hosted private media sha256 is invalid.");
+    throw new ContractValidationError("Hosted private media sha256 is invalid.");
   }
   return normalized;
 }
@@ -359,7 +398,7 @@ export function browserVaultReplicaShardObjectKey(
   shard: HostedBrowserVaultReplicaShardKind,
 ): string {
   if (!objectKey.endsWith(".json")) {
-    throw new TypeError("Hosted browser vault replica object key must end in .json.");
+    throw new ContractValidationError("Hosted browser vault replica object key must end in .json.");
   }
   const suffix = shard === "metricsIndex" ? "metrics-index" : shard;
   return `${objectKey.slice(0, -".json".length)}.${suffix}.json`;
@@ -370,7 +409,7 @@ export function browserVaultReplicaMetricBucketObjectKey(
   bucketId: HostedBrowserVaultReplicaMetricBucketId,
 ): string {
   if (!objectKey.endsWith(".json")) {
-    throw new TypeError("Hosted browser vault replica object key must end in .json.");
+    throw new ContractValidationError("Hosted browser vault replica object key must end in .json.");
   }
   return `${objectKey.slice(0, -".json".length)}.metric-bucket-${bucketId}.json`;
 }

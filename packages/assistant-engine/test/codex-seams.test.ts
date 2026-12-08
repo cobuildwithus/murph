@@ -15,14 +15,12 @@ import {
   type AssistantProviderProgressEvent,
   createAssistantProviderToolProgressEvent,
   mergeAssistantProviderActivityLabels,
-  summarizeAssistantProviderActivityLabels,
 } from '../src/assistant/provider-progress.ts'
 import {
-  annotateRecoveredCodexThreadIdForDiagnostics,
-  extractRecoveredCodexThreadId,
   isAssistantProviderConnectionLostError,
   isAssistantProviderInterruptedError,
   isAssistantProviderStalledError,
+  sanitizePublicCodexThreadDiagnostics,
 } from '../src/assistant/provider-failure-diagnostics.ts'
 import {
   resolveAssistantResumeStateFromProviderTurn,
@@ -30,7 +28,6 @@ import {
 import {
   bindAssistantResumeStateToThreadCompatibility,
   doesAssistantResumeBindingMatchRoute,
-  resolveAssistantCodexResumeThreadId,
   resolveAssistantRouteResumeBinding,
 } from '../src/assistant/codex-resume-binding.ts'
 import {
@@ -79,8 +76,8 @@ describe('assistant Codex seam helpers', () => {
       }),
     )
 
-    expect(secondHostedRoute.routeId).toBe(firstHostedRoute.routeId)
-    expect(secondLocalRoute.routeId).not.toBe(firstLocalRoute.routeId)
+    expect(secondHostedRoute.routeFingerprint).toBe(firstHostedRoute.routeFingerprint)
+    expect(secondLocalRoute.routeFingerprint).not.toBe(firstLocalRoute.routeFingerprint)
   })
 
   it('keeps equivalent local Codex home spellings on the same route', () => {
@@ -113,8 +110,8 @@ describe('assistant Codex seam helpers', () => {
       }),
     )
 
-    expect(resolvedRoute.routeId).toBe(relativeRoute.routeId)
-    expect(homeRoute.routeId).toBe(tildeRoute.routeId)
+    expect(resolvedRoute.routeFingerprint).toBe(relativeRoute.routeFingerprint)
+    expect(homeRoute.routeFingerprint).toBe(tildeRoute.routeFingerprint)
   })
 
   it('keeps omitted and explicit default Codex commands on the same route', () => {
@@ -139,8 +136,8 @@ describe('assistant Codex seam helpers', () => {
       }),
     )
 
-    expect(explicitDefaultCommandRoute.routeId).toBe(defaultCommandRoute.routeId)
-    expect(customCommandRoute.routeId).not.toBe(defaultCommandRoute.routeId)
+    expect(explicitDefaultCommandRoute.routeFingerprint).toBe(defaultCommandRoute.routeFingerprint)
+    expect(customCommandRoute.routeFingerprint).not.toBe(defaultCommandRoute.routeFingerprint)
   })
 
   it('matches resume bindings only when the stored route id matches exactly', () => {
@@ -193,14 +190,14 @@ describe('assistant Codex seam helpers', () => {
   it('migrates an exact legacy binding so model changes keep the same thread', () => {
     const initialRoute = buildCodexThreadIdentity(
       normalizeAssistantProviderConfig({
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'openai',
         reasoningEffort: 'low',
       }),
     )
     const switchedRoute = buildCodexThreadIdentity(
       normalizeAssistantProviderConfig({
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'openai',
         reasoningEffort: 'high',
       }),
@@ -237,13 +234,13 @@ describe('assistant Codex seam helpers', () => {
   it('keeps OpenAI model switches continuous', () => {
     const managedFirst = buildCodexThreadIdentity(
       normalizeAssistantProviderConfig({
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'hosted-openai',
       }),
     )
     const managedSecond = buildCodexThreadIdentity(
       normalizeAssistantProviderConfig({
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'hosted-openai',
       }),
     )
@@ -259,7 +256,7 @@ describe('assistant Codex seam helpers', () => {
         approvalPolicy: 'never',
         codexCommand: 'codex',
         codexHome: '/tmp/codex-home-primary',
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         modelProvider: 'openai',
         oss: false,
         profile: 'primary',
@@ -285,7 +282,7 @@ describe('assistant Codex seam helpers', () => {
           approvalPolicy: 'never',
           codexCommand: 'codex',
           codexHome: '/tmp/codex-home-primary',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
           profile: 'primary',
@@ -319,7 +316,7 @@ describe('assistant Codex seam helpers', () => {
           approvalPolicy: 'never',
           codexCommand: 'codex-next',
           codexHome: '/tmp/codex-home-primary',
-          model: 'gpt-6.1-sol',
+          model: 'gpt-6.2-sol',
           modelProvider: 'openai',
           oss: false,
           profile: 'primary',
@@ -341,7 +338,7 @@ describe('assistant Codex seam helpers', () => {
         codexThreadId: 'provider_session_current',
       },
     }
-    annotateRecoveredCodexThreadIdForDiagnostics(skipped)
+    sanitizePublicCodexThreadDiagnostics(skipped)
 
     expect(skipped.context).toMatchObject({
       codexThreadIdPresent: true,
@@ -350,20 +347,27 @@ describe('assistant Codex seam helpers', () => {
     expect(skipped.context).not.toHaveProperty('recoveredCodexThreadId')
     expect(skipped.context).not.toHaveProperty('recoveredCodexThreadIdPresent')
 
+    const current = { context: { codexThreadIdPresent: true, recoverableConnectionLoss: true } }
+    sanitizePublicCodexThreadDiagnostics(current)
+    expect(current.context).toEqual({
+      codexThreadIdPresent: true,
+      recoverableConnectionLoss: true,
+    })
+
     const error = {
       context: {
         connectionLost: true,
         codexThreadId: 'provider_session_recovered',
+        recoveredCodexThreadId: 'provider_session_legacy',
         requestId: 'req_123',
       },
     }
 
-    annotateRecoveredCodexThreadIdForDiagnostics(error)
+    sanitizePublicCodexThreadDiagnostics(error)
 
     expect(error.context.requestId).toBe('req_123')
     expect(error.context).toMatchObject({
       codexThreadIdPresent: true,
-      recoveredCodexThreadIdPresent: true,
     })
     expect(error.context).not.toHaveProperty('codexThreadId')
     expect(error.context).not.toHaveProperty('recoveredCodexThreadId')
@@ -374,11 +378,10 @@ describe('assistant Codex seam helpers', () => {
         codexThreadId: ' provider_session_interrupted ',
       },
     }
-    annotateRecoveredCodexThreadIdForDiagnostics(interrupted)
+    sanitizePublicCodexThreadDiagnostics(interrupted)
 
     expect(interrupted.context).toMatchObject({
       codexThreadIdPresent: true,
-      recoveredCodexThreadIdPresent: true,
     })
     expect(interrupted.context).not.toHaveProperty('codexThreadId')
     expect(interrupted.context).not.toHaveProperty('recoveredCodexThreadId')
@@ -444,7 +447,7 @@ describe('assistant Codex seam helpers', () => {
     })
 
     expect(merged).toEqual(['Existing Label', 'Search Web', 'Read File'])
-    expect(summarizeAssistantProviderActivityLabels([], 0)).toEqual([])
+    expect(mergeAssistantProviderActivityLabels({ labels: ['Lookup'], maxLabels: 0 })).toEqual([])
   })
 
   it('reads Codex resume state and serializes assistant conversations', () => {
@@ -550,11 +553,9 @@ describe('assistant Codex seam helpers', () => {
       },
     }
 
-    expect(extractRecoveredCodexThreadId(error)).toBe('provider_session_recovered')
     expect(isAssistantProviderConnectionLostError(error)).toBe(true)
     expect(isAssistantProviderInterruptedError(error)).toBe(true)
     expect(isAssistantProviderStalledError(error)).toBe(true)
-    expect(extractRecoveredCodexThreadId({ context: { codexThreadId: '   ' } })).toBeNull()
   })
 
   it('rejects route drift even when unrelated provider options stay compatible', () => {
@@ -562,12 +563,6 @@ describe('assistant Codex seam helpers', () => {
       threadId: 'provider_session_alpha',
       resumeRouteId: 'route-primary',
     }
-
-    expect(
-      resolveAssistantCodexResumeThreadId({
-        resumeState,
-      }),
-    ).toBe('provider_session_alpha')
 
     expect(
       doesAssistantResumeBindingMatchRoute({
@@ -599,12 +594,6 @@ describe('assistant Codex seam helpers', () => {
   })
 
   it('rejects missing resume state and blank stored route ids', () => {
-    expect(
-      resolveAssistantCodexResumeThreadId({
-        resumeState: null,
-      }),
-    ).toBeNull()
-
     expect(
       doesAssistantResumeBindingMatchRoute({
         resumeState: null,
@@ -645,7 +634,6 @@ function createRoute(input?: {
     provider: 'codex-cli',
     providerOptions: createProviderOptions(input?.providerOptions),
     routeFingerprint,
-    routeId: routeFingerprint,
   }
 }
 
@@ -656,7 +644,7 @@ function createProviderOptions(
     provider: 'codex-cli',
     continuityFingerprint: 'fingerprint-default',
     executionDriver: 'codex-app-server',
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     reasoningEffort: 'medium',
     sandbox: 'danger-full-access',
     approvalPolicy: 'never',
@@ -684,7 +672,7 @@ function createAssistantSession(input?: {
     approvalPolicy: 'never' as const,
     codexCommand: null,
     codexHome: null,
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     modelProvider: null,
     oss: false,
     profile: null,

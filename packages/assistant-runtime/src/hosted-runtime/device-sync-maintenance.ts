@@ -25,7 +25,6 @@ import {
   JUNCTION_ECG_BINDING_REASONS,
   JUNCTION_ECG_DIAGNOSTIC_COUNT_LIMIT,
   readSafeJunctionNormalizationDiagnostics,
-  resolveDeviceSyncStoreNextJobWakeAt,
   type DeviceSyncService,
 } from "@murphai/device-syncd/service";
 import { createDeviceSyncRegistry } from "@murphai/device-syncd/registry";
@@ -104,9 +103,16 @@ import {
 } from "./background-maintenance-cancellation.ts";
 import {
   HOSTED_DEVICE_SYNC_DENSE_RAW_RETENTION_TIMEOUT_MS,
+  resolveHostedDeviceSyncYieldRetryAt,
 } from "./device-sync-maintenance-limits.ts";
+import {
+  createDeviceSyncPassTimings,
+  flattenDeviceSyncPassTimings,
+  recordDeviceSyncPassTiming,
+  withDeviceSyncPassTimings,
+  type DeviceSyncPassTimings,
+} from "./device-sync-pass-timing.ts";
 
-const HOSTED_DEVICE_SYNC_YIELDED_RETRY_DELAY_MS = 30_000;
 const HOSTED_DEVICE_SYNC_JOB_FAILURE_DIAGNOSTIC_FALLBACK = "Hosted device-sync job failed.";
 const HOSTED_DEVICE_SYNC_DENSE_RAW_RETENTION_MAX_FILES = 25;
 const HOSTED_DEVICE_SYNC_DENSE_RAW_RETENTION_MAX_BYTES = 512 * 1024 * 1024;
@@ -288,13 +294,38 @@ export async function runHostedDeviceSyncPass(
     snapshot: null,
   };
   let processedJobs = 0;
-  const yieldPass = () => buildHostedDeviceSyncYieldedPassResult({
-    processedJobs,
-    retainFollowUpWakeUntilCheckpoint: options.retainFollowUpWakeUntilCheckpoint ?? false,
-    service,
-    syncState,
-    wake,
-  });
+  let migrationRetryAt: string | null = null;
+  let denseRawRetentionHasMore = false;
+  const yieldPass = async (override?: {
+    processedJobs?: number;
+    stagedDirtyAcks?: readonly HostedDeviceSyncDirtyProcessedPostCheckpointRecord[] | null;
+    syncState?: HostedDeviceSyncRuntimeSyncState | null;
+  }) => {
+    const result = buildHostedDeviceSyncYieldedPassResult({
+      processedJobs: override?.processedJobs ?? processedJobs,
+      retainFollowUpWakeUntilCheckpoint: options.retainFollowUpWakeUntilCheckpoint ?? false,
+      service,
+      ...(override && "stagedDirtyAcks" in override
+        ? { stagedDirtyAcks: override.stagedDirtyAcks }
+        : {}),
+      syncState: override && "syncState" in override ? override.syncState : syncState,
+      wake,
+    });
+    // The prearmed retry fence guards crashes mid-pass, but leaving its stale
+    // pass-start wake behind after a clean yield lets it fire before the
+    // retained connection continuation and spawn a zero-progress pass.
+    await setHostedDeviceSyncMaintenanceMailboxWakeAt({
+      nextWakeAt: resolveHostedDeviceSyncYieldMaintenanceWakeAt({
+        denseRawRetentionHasMore,
+        migrationRetryAt,
+        result,
+        wake,
+      }),
+      userId: wake.userId,
+      vaultRoot,
+    });
+    return result;
+  };
 
   try {
     options.onStage?.("retry_fence");
@@ -306,13 +337,10 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return buildHostedDeviceSyncYieldedPassResult({
+      return await yieldPass({
         processedJobs: 0,
-        retainFollowUpWakeUntilCheckpoint:
-          options.retainFollowUpWakeUntilCheckpoint ?? false,
-        service,
         stagedDirtyAcks: options.stagedDirtyAcks ?? null,
-        wake,
+        syncState: null,
       });
     }
 
@@ -332,6 +360,11 @@ export async function runHostedDeviceSyncPass(
 
     if (syncState.wakeSuperseded === true) {
       options.onStage?.("superseded");
+      await setHostedDeviceSyncMaintenanceMailboxWakeAt({
+        nextWakeAt: null,
+        userId: wake.userId,
+        vaultRoot,
+      });
       const stagedDirtyAcks = options.stagedDirtyAcks ?? [];
       return {
         nextWakeAt: service.getNextJobWakeAt(),
@@ -345,13 +378,8 @@ export async function runHostedDeviceSyncPass(
     }
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return buildHostedDeviceSyncYieldedPassResult({
+      return await yieldPass({
         processedJobs: 0,
-        retainFollowUpWakeUntilCheckpoint:
-          options.retainFollowUpWakeUntilCheckpoint ?? false,
-        service,
-        syncState,
-        wake,
       });
     }
 
@@ -387,13 +415,8 @@ export async function runHostedDeviceSyncPass(
     await coalesceHostedWebhookReconcile({ wakeLocalAccountId, syncState, service, shouldYield });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return buildHostedDeviceSyncYieldedPassResult({
+      return await yieldPass({
         processedJobs: 0,
-        retainFollowUpWakeUntilCheckpoint:
-          options.retainFollowUpWakeUntilCheckpoint ?? false,
-        service,
-        syncState,
-        wake,
       });
     }
 
@@ -451,7 +474,7 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     options.onStage?.("source_staleness");
@@ -461,7 +484,7 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     syncState = await reconcileHostedDeviceSyncPassControlPlane({
@@ -473,7 +496,7 @@ export async function runHostedDeviceSyncPass(
       state: syncState,
       wake,
     });
-    const migrationRetryAt = await completeHostedDeviceSyncFitbitMigrations({
+    migrationRetryAt = await completeHostedDeviceSyncFitbitMigrations({
       deviceSyncPort,
       platform: options.runtimeLogPlatform ?? null,
       service,
@@ -487,7 +510,7 @@ export async function runHostedDeviceSyncPass(
     });
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     options.onStage?.("dense_raw_retention");
@@ -501,9 +524,10 @@ export async function runHostedDeviceSyncPass(
       shouldYield,
       vaultRoot,
     });
+    denseRawRetentionHasMore = denseRawRetention.hasMore;
 
     if (shouldYieldHostedDeviceSync(shouldYield)) {
-      return yieldPass();
+      return await yieldPass();
     }
 
     const nextJobWakeAt = service.getNextJobWakeAt();
@@ -551,7 +575,7 @@ export async function runHostedDeviceSyncPass(
     };
   } catch (error) {
     if (isHostedDeviceSyncAbortError(error, signal)) {
-      return yieldPass();
+      return await yieldPass();
     }
     throw error;
   } finally {
@@ -836,39 +860,6 @@ function nonnegativeDurationMs(
   return endMs - startMs;
 }
 
-export function resolveHostedDeviceSyncNextWakeAt(input: {
-  deviceSyncConfig: HostedAssistantRuntimeDeviceSyncConfig | null;
-  platform?: Pick<HostedRuntimePlatform, "logPort"> | null;
-  vaultRoot: string;
-}): string | null {
-  if (!input.deviceSyncConfig) {
-    return null;
-  }
-
-  try {
-    // Web's scheduled reconciler owns provider cadence; only unfinished jobs
-    // need a runtime wake. Including cadence creates a connectionless pass.
-    return resolveDeviceSyncStoreNextJobWakeAt({ vaultRoot: input.vaultRoot });
-  } catch (error) {
-    if (input.platform?.logPort) {
-      void writeHostedRuntimeLogBestEffort({
-        entry: {
-          component: "device-sync",
-          eventCode: "device-sync.wake_projection_failed",
-          level: "warn",
-          phase: "invoke",
-          redactedJson: {
-            errorSummary: sanitizeHostedRuntimeDiagnosticText(errorToString(error))
-              ?? "device sync wake projection failed",
-          },
-        },
-        platform: input.platform,
-      });
-    }
-    return resolveHostedDeviceSyncYieldRetryAt();
-  }
-}
-
 function createHostedDeviceSyncYieldPredicate(
   shouldYield: (() => boolean) | null,
   signal: AbortSignal | null,
@@ -925,6 +916,29 @@ function buildHostedDeviceSyncPreServiceYieldedPassResult(
       ? { stagedDirtyAcks: [...stagedDirtyAcks] }
       : {}),
   };
+}
+
+function resolveHostedDeviceSyncYieldMaintenanceWakeAt(input: {
+  denseRawRetentionHasMore: boolean;
+  migrationRetryAt: string | null;
+  result: Pick<
+    ReturnType<typeof buildHostedDeviceSyncYieldedPassResult>,
+    "nextWakeAt" | "postCheckpointRecord"
+  >;
+  wake: HostedRuntimeEvent;
+}): string | null {
+  const maintenanceWakeAt = earliestHostedMaintenanceWakeAt(
+    input.denseRawRetentionHasMore ? input.result.nextWakeAt : null,
+    input.migrationRetryAt,
+  );
+  const postCheckpointRecord = input.result.postCheckpointRecord ?? null;
+  const hasMailboxOwnedRetry = input.wake.kind === "device-sync.wake"
+    && (postCheckpointRecord === null
+      || (postCheckpointRecord.kind === "device-sync.dirty-processed-batch"
+        && postCheckpointRecord.retainMailboxItemUntil != null));
+  return hasMailboxOwnedRetry
+    ? maintenanceWakeAt
+    : earliestHostedMaintenanceWakeAt(input.result.nextWakeAt, maintenanceWakeAt);
 }
 
 function buildHostedDeviceSyncYieldedPassResult(input: {
@@ -1021,10 +1035,6 @@ function buildHostedDeviceSyncDirtyAckKey(
   processedRevision: string,
 ): string {
   return `${connectionId}\0${processedRevision}`;
-}
-
-function resolveHostedDeviceSyncYieldRetryAt(now = new Date()): string {
-  return new Date(now.getTime() + HOSTED_DEVICE_SYNC_YIELDED_RETRY_DELAY_MS).toISOString();
 }
 
 function remainingHostedDeviceSyncDenseRawRetentionDeadlineMs(
@@ -1370,6 +1380,15 @@ export async function runHostedDeviceSyncWakeLane(input: {
   timeoutMs: number | null;
   vaultRoot: string;
 }): Promise<HostedMaintenanceMetrics> {
+  const passTimings = createDeviceSyncPassTimings();
+  return withDeviceSyncPassTimings(passTimings, () =>
+    runHostedDeviceSyncWakeLaneTimed(input, passTimings));
+}
+
+async function runHostedDeviceSyncWakeLaneTimed(
+  input: Parameters<typeof runHostedDeviceSyncWakeLane>[0],
+  passTimings: DeviceSyncPassTimings,
+): Promise<HostedMaintenanceMetrics> {
   const startedAtMs = Date.now();
   let passStage: HostedDeviceSyncPassStage = "starting";
   let processedJobs = 0;
@@ -1400,6 +1419,7 @@ export async function runHostedDeviceSyncWakeLane(input: {
       processedJobs: 0,
       hostedConnectionIds,
       jobTimingDiagnostics,
+      passTimings,
       queueSnapshots,
       result: null,
       startedAtMs,
@@ -1412,7 +1432,7 @@ export async function runHostedDeviceSyncWakeLane(input: {
         input.wake,
         input.vaultRoot,
         input.resolvedConfig.deviceSync,
-        input.deviceSyncPort,
+        input.deviceSyncPort ? measureHostedDeviceSyncRuntimeSnapshot(input.deviceSyncPort) : input.deviceSyncPort,
         input.timeoutMs,
         {
           onProcessedJobs: (observedProcessedJobs) => {
@@ -1456,6 +1476,7 @@ export async function runHostedDeviceSyncWakeLane(input: {
         processedJobs,
         hostedConnectionIds,
         jobTimingDiagnostics,
+        passTimings,
         queueSnapshots,
         result: null,
         startedAtMs,
@@ -1511,6 +1532,7 @@ export async function runHostedDeviceSyncWakeLane(input: {
       processedJobs: deviceSyncResult.processedJobs,
       hostedConnectionIds,
       jobTimingDiagnostics,
+      passTimings,
       queueSnapshots,
       result: metrics,
       startedAtMs,
@@ -1520,6 +1542,20 @@ export async function runHostedDeviceSyncWakeLane(input: {
   } finally {
     cancellation.dispose();
   }
+}
+
+function measureHostedDeviceSyncRuntimeSnapshot(
+  port: HostedRuntimeDeviceSyncPort,
+): HostedRuntimeDeviceSyncPort {
+  return {
+    ...port,
+    fetchSnapshot(request) {
+      const startedAt = performance.now();
+      return Promise.resolve(port.fetchSnapshot(request)).finally(() => {
+        recordDeviceSyncPassTiming("runtimeSnapshot", performance.now() - startedAt);
+      });
+    },
+  };
 }
 
 function resolveHostedDeviceSyncYieldReason(input: {
@@ -1561,6 +1597,64 @@ function resolveHostedDeviceSyncPassOutcome(input: {
   return "completed";
 }
 
+function recordHostedDeviceSyncJobStageTimings(
+  diagnostics: readonly DeviceSyncJobTimingDiagnostic[],
+): Record<string, number> {
+  let appliedRows = 0;
+  let noopRows = 0;
+  let failedRows = 0;
+  let otherRows = 0;
+  let noopRowTotalMs = 0;
+  let noopImportTotalMs = 0;
+  for (const diagnostic of diagnostics) {
+    noopImportTotalMs += diagnostic.snapshotNoopImportElapsedMs ?? 0;
+    const providerRequestCount = diagnostic.providerInventoryRequestCount
+      + diagnostic.providerResourceRequestCount;
+    recordDeviceSyncPassTiming(
+      "providerFetch",
+      diagnostic.providerInventoryRequestElapsedMs + diagnostic.providerResourceRequestElapsedMs,
+      providerRequestCount,
+    );
+    recordDeviceSyncPassTiming(
+      "identityIndex",
+      diagnostic.snapshotEventIdentityIndexElapsedMs,
+      diagnostic.snapshotImportCount,
+    );
+    recordDeviceSyncPassTiming(
+      "normalization",
+      diagnostic.snapshotNormalizationElapsedMs,
+      diagnostic.snapshotImportCount,
+    );
+    if (diagnostic.localProgressCommitElapsedMs) {
+      recordDeviceSyncPassTiming("localProgressCommit", diagnostic.localProgressCommitElapsedMs);
+    }
+    if (diagnostic.snapshotImportDeferralElapsedMs) {
+      recordDeviceSyncPassTiming("idleYieldWait", diagnostic.snapshotImportDeferralElapsedMs);
+    }
+    const rows = diagnostic.jobCount;
+    if (diagnostic.outcome === "failed") {
+      failedRows += rows;
+    } else if (diagnostic.snapshotImportOutcomes.applied > 0) {
+      appliedRows += rows;
+    } else if (diagnostic.outcome === "completed"
+      && diagnostic.snapshotImportOutcomes.noop > 0
+      && diagnostic.snapshotImportOutcomes.failed === 0) {
+      noopRows += rows;
+      noopRowTotalMs += diagnostic.elapsedMs;
+    } else {
+      otherRows += rows;
+    }
+  }
+  return {
+    deviceSyncAppliedJobRowCount: appliedRows,
+    deviceSyncNoopJobRowCount: noopRows,
+    deviceSyncNoopJobRowTotalMs: noopRowTotalMs,
+    deviceSyncNoopImportTotalMs: noopImportTotalMs,
+    deviceSyncFailedJobRowCount: failedRows,
+    deviceSyncOtherJobRowCount: otherRows,
+  };
+}
+
 function writeHostedDeviceSyncPassLifecycleLog(input: {
   input: Parameters<typeof runHostedDeviceSyncWakeLane>[0];
   lifecycle: "finished" | "started";
@@ -1569,6 +1663,7 @@ function writeHostedDeviceSyncPassLifecycleLog(input: {
   processedJobs: number;
   hostedConnectionIds: ReadonlyMap<string, string>;
   jobTimingDiagnostics: readonly DeviceSyncJobTimingDiagnostic[];
+  passTimings: DeviceSyncPassTimings;
   queueSnapshots: HostedDeviceSyncPassQueueSnapshots | null;
   result: HostedMaintenanceMetrics | null;
   startedAtMs: number;
@@ -1588,6 +1683,7 @@ function writeHostedDeviceSyncPassLifecycleLog(input: {
   const jobTimingSummary = summarizeHostedDeviceSyncJobTimings(
     input.jobTimingDiagnostics,
   );
+  const jobRowOutcomes = recordHostedDeviceSyncJobStageTimings(input.jobTimingDiagnostics);
   void writeHostedRuntimeLogBestEffort({
     entry: {
       ...buildHostedRuntimeLogContextFields(input.input.runtimeLogContext),
@@ -1608,6 +1704,8 @@ function writeHostedDeviceSyncPassLifecycleLog(input: {
         processedJobs: input.processedJobs,
         ...(input.lifecycle === "finished"
           ? {
+              ...flattenDeviceSyncPassTimings(input.passTimings),
+              ...jobRowOutcomes,
               ...summarizeJunctionMeasurementResourceOutcomes(input.jobTimingDiagnostics),
               ...buildHostedDeviceSyncPassProgressDiagnostics(input.input.wake, input.result, queueSnapshotAfter),
               pendingJobCountAfter: queueSnapshotAfter?.jobCount ?? null,
@@ -2017,6 +2115,8 @@ function summarizeHostedDeviceSyncJobTimings(
       snapshotEventIdentityIndexCacheHitCount:
         diagnostic.snapshotEventIdentityIndexCacheHitCount,
       snapshotEventIdentityIndexElapsedMs: diagnostic.snapshotEventIdentityIndexElapsedMs,
+      snapshotIngestInspectionElapsedMs: diagnostic.snapshotIngestInspectionElapsedMs,
+      snapshotIngestInventoryCacheHitCount: diagnostic.snapshotIngestInventoryCacheHitCount,
       snapshotNormalizationElapsedMs: diagnostic.snapshotNormalizationElapsedMs,
     })),
     truncated: diagnostics.length > HOSTED_DEVICE_SYNC_JOB_TIMING_SAMPLE_LIMIT,
@@ -2332,24 +2432,12 @@ const DEVICE_SYNC_FAILURE_DIAGNOSTIC_CODE_FIELDS = [
   "providerRequestQueryParameterNames",
   "providerResponseErrorCode",
   "providerResponseShapeKind",
-  "providerOAuthErrorCode",
-  "providerOAuthGrantType",
-  "providerOAuthRequestBodyBuilderKind",
-  "providerOAuthRequestClientAuthPlacement",
-  "providerOAuthRequestContentType",
-  "providerOAuthRequestEncodingKind",
-  "providerOAuthRequestMethod",
-  "providerOAuthRequestParameterNames",
-  "providerOAuthRequestScopeValue",
-  "providerOAuthRequestTokenEndpointKind",
-  "providerOAuthResponseShapeKind",
 ] as const satisfies readonly DeviceSyncFailureDiagnosticStringField[];
 
 const DEVICE_SYNC_FAILURE_DIAGNOSTIC_REASON_FIELDS = [
   "failureErrorCause",
   "providerHttpStatusText",
   "providerResponseErrorDescription",
-  "providerOAuthErrorDescription",
 ] as const satisfies readonly DeviceSyncFailureDiagnosticStringField[];
 
 const DEVICE_SYNC_FAILURE_DIAGNOSTIC_NUMBER_FIELDS = [
@@ -2361,23 +2449,12 @@ const DEVICE_SYNC_FAILURE_DIAGNOSTIC_NUMBER_FIELDS = [
   "providerRequestCandidateCount",
   "providerRequestCandidateOrdinal",
   "providerRequestQueryParameterCount",
-  "providerOAuthRequestDuplicateParameterCount",
-  "providerOAuthRequestParameterCount",
-  "providerOAuthRequestScopeCount",
 ] as const satisfies readonly DeviceSyncFailureDiagnosticNumberField[];
 
 const DEVICE_SYNC_FAILURE_DIAGNOSTIC_BOOLEAN_FIELDS = [
   "providerRequestCredentialPresent",
   "providerResponseErrorDescriptionFieldPresent",
   "providerResponseErrorFieldPresent",
-  "providerOAuthRequestClientCredentialPresent",
-  "providerOAuthRequestClientIdPresent",
-  "providerOAuthRequestHasDuplicateParameters",
-  "providerOAuthRequestOfflineScopePresent",
-  "providerOAuthRequestRefreshCredentialPresent",
-  "providerOAuthRequestScopePresent",
-  "providerOAuthResponseErrorDescriptionFieldPresent",
-  "providerOAuthResponseErrorFieldPresent",
 ] as const satisfies readonly DeviceSyncFailureDiagnosticBooleanField[];
 
 const JUNCTION_ECG_DIAGNOSTIC_COUNT_FIELDS = [
@@ -2421,6 +2498,10 @@ function buildHostedDeviceSyncFailureDiagnosticRedactedJson(
       normalizationValueKind: diagnostic.details.normalizationValueKind,
       normalizationValueRange: diagnostic.details.normalizationValueRange,
       normalizationUnitKind: diagnostic.details.normalizationUnitKind,
+      normalizationRecordExpanded: diagnostic.details.normalizationRecordExpanded,
+      normalizationDayBasis: diagnostic.details.normalizationDayBasis,
+      normalizationUtcDayRelation: diagnostic.details.normalizationUtcDayRelation,
+      normalizationResolvedDayRelation: diagnostic.details.normalizationResolvedDayRelation,
     }));
   }
   if (diagnostic.provider === "junction"
@@ -2546,7 +2627,6 @@ function createHostedDeviceSyncRuntime(input: {
     deviceSyncPort: input.deviceSyncPort,
     secret: input.deviceSyncConfig.secret,
     config: {
-      publicBaseUrl: input.deviceSyncConfig.publicBaseUrl,
       shouldYieldImportPreparation: input.shouldYieldImportPreparation,
       shouldYieldJobExecution: input.shouldYield ?? null,
       vaultRoot: input.vaultRoot,

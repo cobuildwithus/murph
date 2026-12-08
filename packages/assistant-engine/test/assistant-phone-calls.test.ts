@@ -74,53 +74,8 @@ describe("assistant phone calls", () => {
     expect(resolveMurphDynamicTools({
       phoneCallStopAvailable: true,
     })).toContain(MURPH_STOP_PHONE_CALL_TOOL);
-    expect(MURPH_GET_PHONE_CALL_STATUS_TOOL.description).toContain(
-      "final analysis is still pending",
-    );
     expect(MURPH_GET_PHONE_CALL_STATUS_TOOL.description).toContain("followUp");
     expect(MURPH_GET_PHONE_CALL_STATUS_TOOL.description).not.toContain("follow_up");
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "$MURPH_ASSISTANT_SKILLS_ROOT/phone-calls/SKILL.md",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "Use the same explicit-consent or ready-to-act flow in private and hosted group conversations",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "does not require a special structured preview or a later confirmation solely because it is a group",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "one participant cannot approve another participant's private facts",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "Before a real health care appointment booking",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "$MURPH_ASSISTANT_SKILLS_ROOT/appointment-scheduling/SKILL.md",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "satisfy its ready-to-act gate",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "completed, user-approved readiness brief",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).not.toContain(
-      "appointment type, acceptable dates and times, timezone, clinician",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "information-only or connectivity-test call must stay non-mutating",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "Murph resolves eligible verified transfer numbers server-side for private calls",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "Group-chat calls never transfer to one participant",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "message_ref is required",
-    );
-    expect(MURPH_CREATE_PHONE_CALL_TOOL.description).toContain(
-      "never supply a canonical member id",
-    );
     expect(MURPH_CREATE_PHONE_CALL_TOOL.description).not.toContain(
       ["GROUP", "CALL", "PREVIEW"].join(" "),
     );
@@ -239,7 +194,7 @@ describe("assistant phone calls", () => {
     })).toBe(expected);
   });
 
-  it("keys calls by accepted input and the exact bounded brief", () => {
+  it("keys calls by accepted input and number, so a reworded replay finds the first call", () => {
     const first = createPhoneCallRequestKey({
       brief: BASE_BRIEF,
       scope: BASE_SCOPE,
@@ -312,9 +267,13 @@ describe("assistant phone calls", () => {
     };
 
     expect(first).toMatch(/^phone_call_[a-f0-9]{64}$/u);
-    expect(reworded).not.toBe(first);
-    expect(differentDisclosure).not.toBe(first);
-    expect(differentCallerName).not.toBe(first);
+    expect(reworded).toBe(first);
+    expect(differentDisclosure).toBe(first);
+    expect(differentCallerName).toBe(first);
+    expect(createPhoneCallRequestKey({
+      brief: { ...BASE_BRIEF, to: { phoneNumber: "+15555550188" } },
+      scope: BASE_SCOPE,
+    })).not.toBe(first);
     expect(differentInput).not.toBe(first);
     expect(liveSteeredInput).toBe(replayedInput);
     expect(createPhoneCallRequestKey({
@@ -463,7 +422,7 @@ describe("assistant phone calls", () => {
       success: false,
     });
     expect(result.rpcResult.contentItems[0]?.text).toContain(
-      "user-sourced input or direct scheduled automation authority",
+      "A call needs a request in the current message or a scheduled occurrence",
     );
   });
 
@@ -921,6 +880,189 @@ describe("assistant phone calls", () => {
     );
   });
 
+  it.each([false, true] as const)(
+    "reports HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED with upgrade guidance (scheduled=%s)",
+    async (scheduled) => {
+      const request = readMurphDynamicToolRequest(dynamicToolCall({
+        argumentsValue: BASE_BRIEF,
+        tool: MURPH_CREATE_PHONE_CALL_TOOL.name,
+      }));
+      if (!request || request.kind !== "create-phone-call") {
+        throw new Error("Expected create phone call request.");
+      }
+      const scheduledScope: AssistantHostedScheduledPhoneCallScope = {
+        automationId: "automation-scheduled-call",
+        occurrenceAt: "2026-08-05T18:00:00.000Z",
+        originSessionId: "session-scheduled-call-sub-required",
+        resultNotificationChannel: "linq",
+      };
+      const result = await executeMurphDynamicToolRequest({
+        env: {},
+        fetchImpl: fetch,
+        hostedToolContext: createHostedToolContext({
+          ...(scheduled
+            ? {
+                currentScheduledPhoneCallScope: () => scheduledScope,
+                currentUserActionScope: () => null,
+              }
+            : {
+                currentUserActionScope: () => ({
+                  acceptedInputIds: ["input_phone_sub_required"],
+                  conversationId: "conversation-phone-sub-required",
+                  conversationScope: "direct",
+                  inboundMailboxItemIds: ["mailbox_phone_sub_required"],
+                  originSessionId: "session-phone-sub-required",
+                  recipientKey: "recipient-phone-sub-required",
+                  resultNotificationChannel: "linq",
+                }),
+              }),
+          phoneCalls: {
+            start: vi.fn(async () => {
+              throw Object.assign(
+                new Error("Phone calls require a subscription."),
+                {
+                  code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED",
+                  retryable: false,
+                  status: 403,
+                },
+              );
+            }),
+          },
+        }),
+        nextUsageOrdinal: () => 1,
+        progressDelivery: null,
+        request,
+      });
+
+      expect(result.rpcResult.success).toBe(false);
+      expect(result.failureDiagnostic?.failureReason).toBe("authority_rejected");
+      expect(result.rpcResult.contentItems[0]?.text).toContain(
+        "https://www.withmurph.ai/settings#subscription",
+      );
+      expect(result.rpcResult.contentItems[0]?.text).toContain(
+        "require a subscription",
+      );
+    },
+  );
+
+  it.each([false, true] as const)(
+    "reports HOSTED_PHONE_CALL_USAGE_REQUIRED as definitive limit_reached (scheduled=%s)",
+    async (scheduled) => {
+      const request = readMurphDynamicToolRequest(dynamicToolCall({
+        argumentsValue: BASE_BRIEF,
+        tool: MURPH_CREATE_PHONE_CALL_TOOL.name,
+      }));
+      if (!request || request.kind !== "create-phone-call") {
+        throw new Error("Expected create phone call request.");
+      }
+      const scheduledScope: AssistantHostedScheduledPhoneCallScope = {
+        automationId: "automation-scheduled-call",
+        occurrenceAt: "2026-08-05T18:00:00.000Z",
+        originSessionId: "session-scheduled-call-usage-required",
+        resultNotificationChannel: "linq",
+      };
+      const result = await executeMurphDynamicToolRequest({
+        env: {},
+        fetchImpl: fetch,
+        hostedToolContext: createHostedToolContext({
+          ...(scheduled
+            ? {
+                currentScheduledPhoneCallScope: () => scheduledScope,
+                currentUserActionScope: () => null,
+              }
+            : {
+                currentUserActionScope: () => ({
+                  acceptedInputIds: ["input_phone_usage_required"],
+                  conversationId: "conversation-phone-usage-required",
+                  conversationScope: "direct",
+                  inboundMailboxItemIds: ["mailbox_phone_usage_required"],
+                  originSessionId: "session-phone-usage-required",
+                  recipientKey: "recipient-phone-usage-required",
+                  resultNotificationChannel: "linq",
+                }),
+              }),
+          phoneCalls: {
+            start: vi.fn(async () => {
+              throw Object.assign(
+                new Error("AI usage is unavailable for a new phone call."),
+                {
+                  code: "HOSTED_PHONE_CALL_USAGE_REQUIRED",
+                  retryable: false,
+                  status: 403,
+                },
+              );
+            }),
+          },
+        }),
+        nextUsageOrdinal: () => 1,
+        progressDelivery: null,
+        request,
+      });
+
+      expect(result.rpcResult.success).toBe(false);
+      expect(result.failureDiagnostic?.failureReason).toBe("limit_reached");
+      expect(result.rpcResult.contentItems[0]?.text).toContain("No phone call was started");
+      expect(result.rpcResult.contentItems[0]?.text).not.toContain("later result may arrive");
+    },
+  );
+
+  it("reports group HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED with group funding guidance", async () => {
+    const request = readMurphDynamicToolRequest(dynamicToolCall({
+      argumentsValue: {
+        ...BASE_BRIEF,
+        message_ref: GROUP_REQUEST_REF,
+      },
+      tool: MURPH_CREATE_PHONE_CALL_TOOL.name,
+    }));
+    if (!request || request.kind !== "create-phone-call") {
+      throw new Error("Expected create phone call request.");
+    }
+    const result = await executeMurphDynamicToolRequest({
+      authorizeAcceptedMessageTarget: vi.fn(async () => ({
+        participant: {
+          assistantInputId: GROUP_REQUEST_REF,
+          senderHandle: "+14155550199",
+          source: "linq" as const,
+        },
+        targetInputId: GROUP_REQUEST_REF,
+      })),
+      deliveryContextOrdinal: 0,
+      env: {},
+      fetchImpl: fetch,
+      hostedToolContext: createHostedToolContext({
+        currentUserActionScope: () => ({
+          acceptedInputIds: [GROUP_REQUEST_REF],
+          conversationId: "conversation-group-phone-sub-required",
+          conversationScope: "group",
+          inboundMailboxItemIds: ["mailbox_group_phone_sub_required"],
+          originSessionId: "session-group-phone-sub-required",
+          recipientKey: "recipient-group-phone-sub-required",
+          resultNotificationChannel: "linq",
+        }),
+        phoneCalls: {
+          start: vi.fn(async () => {
+            throw Object.assign(
+              new Error("Phone calls require a subscription."),
+              {
+                code: "HOSTED_PHONE_CALL_SUBSCRIPTION_REQUIRED",
+                retryable: false,
+                status: 403,
+              },
+            );
+          }),
+        },
+      }),
+      nextUsageOrdinal: () => 1,
+      progressDelivery: null,
+      request,
+    });
+
+    expect(result.rpcResult.success).toBe(false);
+    expect(result.failureDiagnostic?.failureReason).toBe("authority_rejected");
+    expect(result.rpcResult.contentItems[0]?.text).toContain("paid group funding");
+    expect(result.rpcResult.contentItems[0]?.text).not.toContain("Starter text chat");
+  });
+
   it("reports scheduled result-route loss as a definitive no-call failure", async () => {
     const scheduledScope: AssistantHostedScheduledPhoneCallScope = {
       automationId: "automation-scheduled-call",
@@ -965,13 +1107,13 @@ describe("assistant phone calls", () => {
       "no phone call was started",
     );
     expect(result.rpcResult.contentItems[0]?.text).toContain(
-      "Restore that messaging route",
+      "Nothing retries on its own",
     );
     expect(result.rpcResult.contentItems[0]?.text).toContain(
-      "ask the requester to reschedule",
+      "ask them to reschedule it",
     );
     expect(result.rpcResult.contentItems[0]?.text).toContain(
-      "do not retry automatically",
+      "did not happen",
     );
     expect(result.rpcResult.contentItems[0]?.text).not.toContain(
       "a later result",

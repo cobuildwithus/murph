@@ -1,21 +1,10 @@
 import {
-  decodeHostedBundleBase64,
   HOSTED_BUNDLE_SCHEMA,
   listHostedBundleArtifacts as listHostedBundleArtifactsNode,
   type HostedBundleArtifactLocation,
   type HostedExecutionBundleKind,
 } from "@murphai/runtime-state/node/hosted-bundle-codec";
-import type {
-  HostedExecutionBundleRef,
-} from "@murphai/hosted-execution/contracts";
 
-import {
-  readHostedBundleArchiveValidationCause,
-  type HostedBundleArchiveValidationCause,
-} from "./hosted-bundle-validation-cause.js";
-
-export const HOSTED_BUNDLE_ARCHIVE_VALIDATION_ERROR_CODE =
-  "bundle_archive_validation_error";
 const MAX_HOSTED_BUNDLE_ARCHIVE_COMPRESSED_BYTES = 128 * 1024 * 1024;
 const MAX_HOSTED_BUNDLE_ARCHIVE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024;
 const MAX_HOSTED_BUNDLE_ARCHIVE_FILE_COUNT = 50_000;
@@ -24,186 +13,13 @@ const MAX_HOSTED_BUNDLE_ROOT_LENGTH = 256;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/u;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 const hostedBundleTextDecoder = new TextDecoder();
-
-export type HostedBundleArchiveValidationOperation =
-  | "cleanup-authoritative-next"
-  | "runner-input"
-  | "runner-output";
-export type { HostedBundleArchiveValidationCause };
-
-export class HostedBundleArchiveValidationError extends Error {
-  readonly code = HOSTED_BUNDLE_ARCHIVE_VALIDATION_ERROR_CODE;
-  readonly details: {
-    bundleArchiveOperation: HostedBundleArchiveValidationOperation;
-    bundleArchiveValidationCause: HostedBundleArchiveValidationCause;
-    bundleArchiveValidationMessage: string;
-    bundleRefHash: string | null;
-    bundleRefKeyPresent: boolean;
-    bundleRefPresent: boolean;
-    bundleRefSize: number | null;
-  };
-  readonly operation: HostedBundleArchiveValidationOperation;
-  readonly refHash: string | null;
-  readonly refKeyPresent: boolean;
-  readonly refSize: number | null;
-  readonly validationCause: HostedBundleArchiveValidationCause;
-  readonly validationMessage: string;
-
-  constructor(input: {
-    cause: unknown;
-    operation: HostedBundleArchiveValidationOperation;
-    ref?: HostedExecutionBundleRef | null;
-  }) {
-    const validation = readHostedBundleValidationClassification(input.cause);
-    const validationCause = validation.cause;
-    const validationMessage = validation.message;
-    super(validationMessage, {
-      cause: input.cause,
-    });
-    this.name = "HostedBundleArchiveValidationError";
-    this.operation = input.operation;
-    this.refHash = input.ref?.hash ?? null;
-    this.refKeyPresent =
-      typeof input.ref?.key === "string" && input.ref.key.length > 0;
-    this.refSize = input.ref?.size ?? null;
-    this.validationCause = validationCause;
-    this.validationMessage = validationMessage;
-    this.details = {
-      bundleArchiveOperation: input.operation,
-      bundleArchiveValidationCause: validationCause,
-      bundleArchiveValidationMessage: validationMessage,
-      bundleRefHash: this.refHash,
-      bundleRefKeyPresent: this.refKeyPresent,
-      bundleRefPresent: input.ref !== null && input.ref !== undefined,
-      bundleRefSize: this.refSize,
-    };
-  }
-}
-
-export interface HostedBundleArchiveValidationErrorDetails {
-  operation: HostedBundleArchiveValidationOperation;
-  refHash: string | null;
-  refKeyPresent: boolean;
-  refSize: number | null;
-  validationCause: HostedBundleArchiveValidationCause | null;
-  validationMessage: string | null;
-}
-
-export function assertHostedBundleArchiveValid(input: {
-  bytes: Uint8Array | ArrayBuffer | null;
-  expectedKind: HostedExecutionBundleKind;
-  operation: HostedBundleArchiveValidationOperation;
-  ref?: HostedExecutionBundleRef | null;
-}): void {
-  if (!input.bytes) {
-    return;
-  }
-
-  try {
-    listHostedBundleArtifactsNode({
-      bytes: input.bytes,
-      expectedKind: input.expectedKind,
-    });
-  } catch (error) {
-    if (isHostedBundleArchiveValidationFailure(error)) {
-      throw new HostedBundleArchiveValidationError({
-        cause: error,
-        operation: input.operation,
-        ref: input.ref ?? null,
-      });
-    }
-
-    throw error;
-  }
-}
-
-export function assertHostedBundlePayloadArchiveValid(input: {
-  bundle: string | null;
-  expectedKind: HostedExecutionBundleKind;
-  operation: HostedBundleArchiveValidationOperation;
-  ref?: HostedExecutionBundleRef | null;
-}): void {
-  let bytes: Uint8Array | null;
-
-  try {
-    bytes = decodeHostedBundleBase64(input.bundle);
-  } catch (error) {
-    if (isHostedBundleArchiveValidationFailure(error)) {
-      throw new HostedBundleArchiveValidationError({
-        cause: error,
-        operation: input.operation,
-        ref: input.ref ?? null,
-      });
-    }
-
-    throw error;
-  }
-
-  assertHostedBundleArchiveValid({
-    bytes,
-    expectedKind: input.expectedKind,
-    operation: input.operation,
-    ref: input.ref ?? null,
-  });
-}
-
-export async function assertHostedBundleArchiveValidAsync(input: {
-  bytes: Uint8Array | ArrayBuffer | null;
-  expectedKind: HostedExecutionBundleKind;
-  operation: HostedBundleArchiveValidationOperation;
-  ref?: HostedExecutionBundleRef | null;
-}): Promise<void> {
-  if (!input.bytes) {
-    return;
-  }
-
-  try {
-    await listHostedBundleArtifactsAsync({
-      bytes: input.bytes,
-      expectedKind: input.expectedKind,
-    });
-  } catch (error) {
-    if (isHostedBundleArchiveValidationFailure(error)) {
-      throw new HostedBundleArchiveValidationError({
-        cause: error,
-        operation: input.operation,
-        ref: input.ref ?? null,
-      });
-    }
-
-    throw error;
-  }
-}
-
-export async function assertHostedBundlePayloadArchiveValidAsync(input: {
-  bundle: string | null;
-  expectedKind: HostedExecutionBundleKind;
-  operation: HostedBundleArchiveValidationOperation;
-  ref?: HostedExecutionBundleRef | null;
-}): Promise<void> {
-  let bytes: Uint8Array | null;
-
-  try {
-    bytes = decodeHostedBundleBase64(input.bundle);
-  } catch (error) {
-    if (isHostedBundleArchiveValidationFailure(error)) {
-      throw new HostedBundleArchiveValidationError({
-        cause: error,
-        operation: input.operation,
-        ref: input.ref ?? null,
-      });
-    }
-
-    throw error;
-  }
-
-  await assertHostedBundleArchiveValidAsync({
-    bytes,
-    expectedKind: input.expectedKind,
-    operation: input.operation,
-    ref: input.ref ?? null,
-  });
-}
+const INVALID_BUNDLE_MESSAGES = new Set([
+  "Hosted bundle payload must be valid base64.",
+  "Hosted bundle archive is invalid.",
+  "Hosted bundle archive kind is invalid.",
+  "Hosted bundle path is invalid.",
+  "Hosted bundle root is invalid.",
+]);
 
 export async function listHostedBundleArtifactsAsync(input: {
   bytes: Uint8Array | ArrayBuffer | null;
@@ -216,242 +32,33 @@ export async function listHostedBundleArtifactsAsync(input: {
   return parseHostedBundleArchiveForValidation(input.bytes, input.expectedKind);
 }
 
-export function isHostedBundleArchiveValidationError(
-  error: unknown,
-): error is HostedBundleArchiveValidationError {
-  return error instanceof HostedBundleArchiveValidationError;
-}
-
-export function readHostedBundleArchiveValidationErrorDetails(
-  error: unknown,
-): HostedBundleArchiveValidationErrorDetails | null {
-  if (error instanceof HostedBundleArchiveValidationError) {
-    return {
-      operation: error.operation,
-      refHash: error.refHash,
-      refKeyPresent: error.refKeyPresent,
-      refSize: error.refSize,
-      validationCause: error.validationCause,
-      validationMessage: error.validationMessage,
-    };
-  }
-
-  if (readHostedBundleValidationErrorCode(error) !== HOSTED_BUNDLE_ARCHIVE_VALIDATION_ERROR_CODE) {
-    return null;
-  }
-
-  const details = readHostedBundleValidationRecord(error, "details")
-    ?? readHostedBundleValidationRecord(error, "context");
-  const operation = readHostedBundleValidationOperation(
-    details?.bundleArchiveOperation ?? details?.operation,
-  );
-
-  if (!operation) {
-    return null;
-  }
-
-  return {
-    operation,
-    refHash: readHostedBundleValidationString(
-      details?.bundleRefHash ?? details?.refHash,
-    ),
-    refKeyPresent: readHostedBundleValidationRefKeyPresent(details),
-    refSize: readHostedBundleValidationNumber(
-      details?.bundleRefSize ?? details?.refSize,
-    ),
-    validationCause: readHostedBundleArchiveValidationCause(
-      details?.bundleArchiveValidationCause ?? details?.validationCause,
-    ),
-    validationMessage: readHostedBundleValidationString(
-      details?.bundleArchiveValidationMessage ?? details?.validationMessage,
-    ),
-  };
-}
-
 export function isHostedBundleArchiveValidationFailure(error: unknown): boolean {
-  if (error instanceof HostedBundleArchiveValidationError) {
-    return true;
-  }
-
-  if (readHostedBundleArchiveValidationErrorDetails(error)) {
-    return true;
+  if (error && typeof error === "object") {
+    const tagged = error as { code?: unknown; context?: unknown; details?: unknown; errorCode?: unknown };
+    if ((tagged.code ?? tagged.errorCode) === "bundle_archive_validation_error") {
+      const details = readHostedBundleValidationRecord(tagged.details)
+        ?? readHostedBundleValidationRecord(tagged.context);
+      const operation = details?.bundleArchiveOperation ?? details?.operation;
+      if (operation === "cleanup-authoritative-next" || operation === "runner-input" || operation === "runner-output") {
+        return true;
+      }
+    }
   }
 
   const message = error instanceof Error ? error.message : "";
 
-  return message === "Hosted bundle payload must be valid base64."
-    || message === "Hosted bundle archive is invalid."
-    || message === "Hosted bundle archive kind is invalid."
+  return INVALID_BUNDLE_MESSAGES.has(message)
     || message.startsWith("Hosted bundle archive contains ")
     || message.startsWith("Hosted bundle archive exceeds ")
-    || message === "Hosted bundle path is invalid."
-    || message === "Hosted bundle root is invalid."
     || message.startsWith("Hosted bundle artifact ")
     || message.startsWith("Hosted bundle kind mismatch:")
     || /^Hosted bundle .+ (?:hash|size) mismatch:/u.test(message);
 }
 
-function readHostedBundleValidationErrorCode(error: unknown): string | null {
-  if (!error || typeof error !== "object") {
-    return null;
-  }
-
-  return readHostedBundleValidationString(
-    (error as { code?: unknown; errorCode?: unknown }).code
-      ?? (error as { code?: unknown; errorCode?: unknown }).errorCode,
-  );
-}
-
-function readHostedBundleValidationRecord(
-  error: unknown,
-  key: "context" | "details",
-): Record<string, unknown> | null {
-  if (!error || typeof error !== "object") {
-    return null;
-  }
-
-  const value = (error as { context?: unknown; details?: unknown })[key];
+function readHostedBundleValidationRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
-}
-
-function readHostedBundleValidationOperation(
-  value: unknown,
-): HostedBundleArchiveValidationOperation | null {
-  return value === "cleanup-authoritative-next"
-      || value === "runner-input"
-      || value === "runner-output"
-    ? value
-    : null;
-}
-
-function readHostedBundleValidationString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function readHostedBundleValidationNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function readHostedBundleValidationRefKeyPresent(
-  details: Record<string, unknown> | null | undefined,
-): boolean {
-  if (!details) {
-    return false;
-  }
-
-  if (
-    details.bundleRefKeyPresent === true ||
-    details.refKeyPresent === true
-  ) {
-    return true;
-  }
-
-  return readHostedBundleValidationString(details.bundleRefKey ?? details.refKey) !== null;
-}
-
-function readHostedBundleValidationMessage(cause: unknown): string {
-  return readHostedBundleValidationClassification(cause).message;
-}
-
-function readHostedBundleValidationClassification(cause: unknown): {
-  cause: HostedBundleArchiveValidationCause;
-  message: string;
-} {
-  const message = cause instanceof Error ? cause.message : "";
-
-  if (message.length === 0) {
-    return {
-      cause: "archive_invalid",
-      message: "Hosted bundle archive is invalid.",
-    };
-  }
-
-  if (message === "Hosted bundle payload must be valid base64.") {
-    return {
-      cause: "payload_invalid",
-      message: "Hosted bundle archive payload is invalid.",
-    };
-  }
-
-  if (message === "Hosted bundle archive is invalid.") {
-    return {
-      cause: "archive_invalid",
-      message,
-    };
-  }
-
-  if (
-    message === "Hosted bundle archive kind is invalid."
-    || message.startsWith("Hosted bundle kind mismatch:")
-  ) {
-    return {
-      cause: "kind_invalid",
-      message: "Hosted bundle archive kind is invalid.",
-    };
-  }
-
-  if (message.startsWith("Hosted bundle archive exceeds ")) {
-    return {
-      cause: "size_limit",
-      message,
-    };
-  }
-
-  if (message === "Hosted bundle path is invalid.") {
-    return {
-      cause: "invalid_file_path",
-      message: "Hosted bundle archive contains an invalid file path.",
-    };
-  }
-
-  if (message === "Hosted bundle root is invalid.") {
-    return {
-      cause: "invalid_root",
-      message: "Hosted bundle archive contains an invalid root.",
-    };
-  }
-
-  if (message.startsWith("Hosted bundle archive contains duplicate file")) {
-    return {
-      cause: "duplicate_file_entries",
-      message: "Hosted bundle archive contains duplicate file entries.",
-    };
-  }
-
-  if (message === "Hosted bundle archive contains invalid artifact metadata.") {
-    return {
-      cause: "invalid_artifact_metadata",
-      message,
-    };
-  }
-
-  if (message === "Hosted bundle archive contains invalid inline file contents.") {
-    return {
-      cause: "invalid_inline_file_contents",
-      message,
-    };
-  }
-
-  if (message === "Hosted bundle archive contains an invalid file entry.") {
-    return {
-      cause: "invalid_file_entry",
-      message,
-    };
-  }
-
-  if (message.startsWith("Hosted bundle artifact ")) {
-    return {
-      cause: "artifact_integrity",
-      message: "Hosted bundle artifact integrity validation failed.",
-    };
-  }
-
-  return {
-    cause: "archive_invalid",
-    message: "Hosted bundle archive is invalid.",
-  };
 }
 
 async function parseHostedBundleArchiveForValidation(

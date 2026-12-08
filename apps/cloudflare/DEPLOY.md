@@ -84,6 +84,20 @@ forwards whatever it finds, which Web also ignores. Remove them only after older
 controllers and rollback readers have drained and Web's parser and live admission
 no longer require the boolean.
 
+### Codex 0.169.0 and GPT-6.2 model rollout
+
+First serve a Web revision that accepts and prices both GPT-6.2 models at
+standard and Flex rates while continuing to serve the previous model IDs.
+The signed Web protocol probe runs synthetic usage through the allowance
+calculator. The candidate Worker requires positive pricing evidence for
+both models before it can activate. Existing Sol and Astra preferences start
+using 6.2 as soon as the new runtime reads them.
+
+Publish the exact native image and compiler cache, then deploy and converge
+the 0.169.0 runner and Worker against that compatible Web revision. Enable
+the new Web model choices after convergence. Keep the pricing reader in
+service while any runner can submit 6.2 usage, including during rollback.
+
 ### Live Web protocol admission
 
 `deploy-worker-version.cli.ts` admits the **served** `HOSTED_WEB_BASE_URL` before
@@ -115,6 +129,10 @@ reply echoes that nonce and contains executable evidence from existing owners:
   still accepts legacy authorized responses for callers that do not need an
   audience; the runtime's scheduled-delivery boolean requirement and independent
   callback reauthorization are unchanged.
+- The group tool's request and result schemas parse synthetic recap video
+  witnesses: one part upload, a write that brings a candidate, a recovery that
+  asks for the accepted identity, and a result that names it. A Web that
+  predates the recap video fails closed with `recap_video`.
 
 Worker-only releases run both checks too: retaining an image does not prove that
 it lacks the audience requirement. Without an attested contract for that retained
@@ -160,16 +178,17 @@ selector, custom sizing, bootstrap and dedicated rollout are removed. The
 `runner-small--v-...` targets. Fresh preparation and binding are rejected;
 existing exact bindings still use the ordinary checkpoint and retirement owner.
 
-Migration history ends at `v9`. Normal releases use `wrangler versions upload`
+Wrangler migration `v9` added `SmallRunnerContainer`. Migration `v10` deleted
+`UserRunnerDurableObject`. Normal releases use `wrangler versions upload`
 without a namespace migration. Release staging retains the existing small
 application's exact image, resources and capacity; its zero-capacity scaffold
 entry neither provisions an absent application nor changes a live one. It is
 excluded from image admission and native rollout. The regular member budget
 and isolated smoke capacity are unchanged.
 
-Physical deletion is deferred. It is unnecessary for ordinary releases and
-permanently destroys namespace data. Before proposing a later deletion, prove
-no persisted active or pending UserRunner target references the namespace,
+Ordinary releases retain the small-runner namespace. Deleting it permanently
+destroys its data. Before proposing deletion, prove that no persisted runtime
+owner references a target in the namespace,
 no invocation or instance remains, and the last workspace checkpoint committed.
 Zero native instances alone is insufficient. A later reviewed retirement must
 use protected `wrangler deploy --containers-rollout=none`, retain regular native
@@ -496,22 +515,17 @@ empty `mailbox.imported` attempts with `runtime.invocation_finished` attempts
 and confirm the Web ingest-rejection aggregate remains zero. Keep the proof
 deidentified: report only aggregate counts, not attempt IDs or row payloads.
 
-## Container Readiness Telemetry Rollout
+## Cold-Path Step Telemetry Rollout
 
-Deploy Web's shared hosted-execution reader first because its strict phase-
-breakdown parser must accept the additive cold-container orchestration leaves
-before a new Worker can return them. Then deploy the Worker and runner bundle
-together through the protected Murph Cloud workflow with
-`container_rollout=immediate`, and require managed-container smoke to report the
-new bundle fingerprint. The new Worker accepts an old warm container health
-response that omits process-start and TCP-listen timestamps; the fields are
-diagnostic-only and readiness behavior is unchanged during skew.
-
-Roll back the Worker writer first; the additive Web reader is safe to retain.
-After deployment, use the bounded cold-start report to confirm new direct cold
-traces carry the lifecycle-lock, state-read, start/`onStart`, port-wait, health,
-and process-to-listen subdivisions. Keep the proof aggregate or deidentified;
-do not publish trace, attempt, mailbox, or member identifiers.
+Web and the Worker may deploy in either order. A Web direct ensure reads the
+Worker's step timings from an optional response header that Web sanitizes
+against its own contract; old Web ignores the header and an old Worker sends
+none. The slot still advertises `preparesSupervisedLaunch` so an older Worker in
+the rollback window keeps sending launch facts; the new Worker always sends
+them. Runner `/health` no longer returns process-start and listen timestamps,
+which the Worker already treated as optional. After deployment, confirm with an
+aggregate-only query that new direct cold traces carry
+`runnerTargetPathKind` and the step `*ElapsedMs` leaves.
 
 ## Gemini Video Analysis Rollout
 
@@ -645,14 +659,12 @@ open-browser window has drained and rollback artifacts below the reader floor
 are retired, a separate release may remove the legacy producer/ref/reader
 together.
 
-Browser Vault publication also participates in account-deletion draining. The
-UserRunner admits each publication under the exact runtime write fence, all 36
-object writes settle before that admission is released, and
-deletion stops the runner before inspecting the durable admission. If the
-publishing request died without releasing it, deletion establishes a 60-second
-post-stop drain before its final prefix sweep; this is longer than the Workers
-30-second post-disconnect extension window and prevents a late encrypted object
-from recreating member data after deletion completes.
+Before writing Browser Vault bytes, the Worker admits all 36 uploads through
+Web. Postgres checks the runtime write fence and records a receipt for each
+upload. The Worker releases receipts after completion or confirmed abort.
+Account deletion must reconcile outstanding uploads before its final prefix
+sweep. The 60-second post-stop drain applies only to legacy replica receipts
+without a multipart upload ID.
 
 The replica write owner encodes the complete plan before `beforeWrite` admits
 any PUT or records its top-level orphan candidate. Temporary parsed/split
@@ -817,9 +829,10 @@ Before deploying the Worker version that introduces
 - secrets `HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN_ID` and
   `HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN` for a dedicated PlanetScale
   token with only the organization-level `read_metrics_endpoints` permission;
-- secrets `HOSTED_DATABASE_ALERT_LINQ_CHAT_ID` and
-  `HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID` for two separate existing
-  direct operator chats whose sole external recipients are different; and
+- secret `HOSTED_DATABASE_ALERT_LINQ_CHAT_ID` for an existing direct operator
+  chat. A second operator chat (`HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID`,
+  a different recipient) is optional and currently retired: the deploy strips
+  it from the Worker (see `RETIRED_WORKER_SECRET_NAMES`); and
 - the already-required `LINQ_API_TOKEN`.
 
 Deploy Cloudflare only; no Web or database migration is involved. Wrangler
@@ -849,8 +862,8 @@ and production config must land together with the
 `OPENAI_AUTHORIZATION_ALERT_MONITOR` binding, and append-only SQLite migration
 `v6`. Do not alter the existing `*/5 * * * *` cron: this owner uses native
 Durable Object alarms. It adds no secret or recipient and reuses the existing
-`LINQ_API_TOKEN`, `HOSTED_DATABASE_ALERT_LINQ_CHAT_ID`, and
-`HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID`.
+`LINQ_API_TOKEN` and `HOSTED_DATABASE_ALERT_LINQ_CHAT_ID`, plus the optional
+secondary chat when one is configured.
 
 The trigger is limited to an authorized OpenAI upstream HTTP 401 or 403 after
 Worker key injection, and the singleton RPC contains only `{ status,
@@ -1734,31 +1747,32 @@ increase in failed starts, and a candidate p95 no more than one second slower
 than the prior version. A rollback must also preserve the unified-fleet
 identity compatibility floor described in the migration section.
 
-The production smoke also runs one real `gpt-6-luna` model turn inside the deployed runner container (`HOSTED_EXECUTION_SMOKE_LIVE_MODEL_TURN=true`, set by the deploy workflow's `live_model_turn` input, default on). The container runs a single non-interactive `codex exec` in a scratch workspace with the injected-credential placeholder; the Worker egress intercept authorizes exactly one deploy-smoke fenced `POST /v1/responses` request for `gpt-6-luna` and injects the real Worker-owned `OPENAI_API_KEY`, so the smoke proves the rollout target's OpenAI auth, account availability, quota, request compatibility, and network path without the raw key ever entering the container. The container accepts the smoke only when Codex JSONL reports the final agent output as exactly `OK`. Cost posture: each enabled behavioral smoke phase runs one bounded model turn; an image release checks the isolated artifact before serving replacement and retains the existing post-rollout checks; the flag remains disabled in per-PR CI and hosted-local E2E.
+Before replacing the member-serving runner, protected production deploy CI runs the candidate image’s native Codex against OpenAI on standard and Priority for each selectable model (non-Flex only, so upstream best-effort Flex capacity outages do not block deploys). The first production image deploy of a UTC day runs all 8 paid non-Flex turns. During that day the protected publisher can reuse a full proof from the live Worker. Inside the isolated candidate, the same Codex binary, catalog, arguments and smoke configuration still serialize all 10 requests—including Flex for GPT-6.1 Sol and Terra—against a loopback endpoint. The comparison includes tools, schemas, models, tiers, options and the synthetic image. The capture produces a digest and never counts as a provider turn. A matching candidate still runs a real image- and web-enabled Standard Luna turn before member rollout. Changed requests, CLI or transport inputs, a changed credential or workflow revision, an expired proof, and unavailable evidence require the full matrix. Priority probes use a short synthetic instruction file and the complete tool catalog. Only successful admission reaches the promotion that records the proof. Worker-only deploys retain that proof and run a live serving check. Scheduled Sol and Astra jobs use GPT-6.1 Sol. Scheduled Terra and Luna jobs use GPT-6.1 Terra. This routing applies only to Flex attempts. Stored preferences and standard retry targets retain the selected product model. Each includes the native `web.run` tool. Standard requests also carry a synthetic 64×64 image. Astra uses the enabled catalog. The Worker grants one request for the expected model and tier and checks the outbound payload before injecting its key. The signed artifact request names the expected Worker version. An edge on another version returns a retry before starting probes. CI also checks the version on the artifact response before accepting any receipts. Promotion requires a complete set of candidate receipts and the expected reply for each request. A rejected request stops image replacement while the previous member runner continues serving behind the compatibility Worker. A provisioning retry may repeat the probes. The optional post-rollout Luna check is controlled separately by `HOSTED_EXECUTION_SMOKE_LIVE_MODEL_TURN`. Routine PR CI uses a loopback Responses server.
 
-## Twelve-hour prompt cache rollout
+## Native prompt-cache retention
 
-The pinned native Codex request builder sets `prompt_cache_options.ttl: "12h"`
-for supported product models only when `MURPH_HOSTED_RUNTIME_PROCESS=1` and the
-provider uses `OPENAI_API_KEY`. This covers native HTTP, WebSocket continuations,
-prewarm, and Responses-based compaction. Implicit caching, prompt keys, model
-selection, and `store: false` remain unchanged. Subscription auth and non-hosted
-runs retain provider defaults. The Worker continues opaque socket forwarding;
-HTTP diagnostics recognize the finite `12h` TTL without logging request content.
+The runner's separate prompt-cache patch sends `prompt_cache_options.ttl = "12h"`
+only for opted-in session conversation reply turns on supported managed-key
+models. The label is per turn, so tool continuations, the closing call after
+`finish_without_reply`, and same-thread reconsideration retain twelve hours.
+Scheduled (`automation-cron`), notification, operator, recap, idle and in-turn
+compaction, and unrecognized turns omit the option and use the provider's
+thirty-minute default. Implicit caching, native cache keys, and thread identity
+remain unchanged.
 
-Deploy Web's allowance consumer before the new runner image. Native usage carries
-the provider-reported twelve-hour write subset through cumulative totals,
-per-turn deltas, and measured idle compaction into sanitized `rawUsageJson`.
-Web prices those tokens at twice the thirty-minute write rate, then applies the
-existing service-tier and long-context rules. Old runners and records lacking
-the subset retain thirty-minute accounting. No database migration or backfill is
-needed. Rolling back the runner restores default requests; retain the new Web
-consumer while twelve-hour usage can still arrive or be replayed.
-
-After deployment, check HTTP `cacheTtlKind`, successful ordinary replies, and
-allowance snapshots with `tokens.cacheWrite12h` and its corresponding rate.
-Cache hits remain provider-dependent. Twelve hours is minimum cache coverage,
-not a deletion deadline; it does not alter OpenAI's maximum data-retention policy.
+The existing Web and TypeScript readers already preserve and price the native
+twelve-hour write subset; Web needs no change for this rollout. Build the patched
+runner base, then deploy the runner application with its TypeScript opt-in and
+both native patches. During mixed versions, an old native binary ignores the
+label and an old application omits it; both retain provider-default behavior.
+Rollback to the previous runner is compatible with the existing usage readers.
+After deploy, confirm the deployed image fingerprint and compare bounded usage
+aggregates: fresh reply rows with twelve-hour writes should carry
+`rawUsageJson.cacheWrite12hInputTokens` within aggregate `cacheWriteTokens`;
+cron rows should have no twelve-hour subset. Cache-hit-only reply rows may have
+no writes. No historical repricing or migration is needed. A thirty-minute request can read
+a twelve-hour prefix, while a twelve-hour request rewrites a thirty-minute
+prefix; compaction replaces that prefix.
 See the [OpenAI cache lifetime contract](https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime).
 
 ## OpenAI-only inference cutover
@@ -1807,18 +1821,46 @@ Once the OpenAI-only Worker and runner consumers have converged, retire
 `VENICE_API_KEY` and `VERCEL_AI_API_KEY` through the existing protected Murph
 Cloud deployment. The ordinary Wrangler upload uses the canonical generated
 config and existing secret payload. If its binding inventory still contains a
-retired name, the existing deployment owner makes one native merge PATCH with
-`env: { VENICE_API_KEY: null, VERCEL_AI_API_KEY: null }` and the deployment's
+retired name, the existing deployment owner makes one native merge PATCH that
+nulls every name in `RETIRED_WORKER_SECRET_NAMES` and carries the deployment's
 message/tag. This follows the [official Wrangler version-secret owner](https://github.com/cloudflare/workers-sdk/blob/c82d96ba63a3b343b520e781a070889251868d9a/packages/wrangler/src/versions/secrets/index.ts#L74-L112):
 `PATCH /accounts/{accountId}/workers/workers/{name}/versions/latest` with
 `Content-Type: application/merge-patch+json`. Cloudflare preserves the remaining
 version code and configuration; the deploy helper does not reconstruct them or
 write temporary Wrangler configs. A clean uploaded inventory skips the patch.
 
+The same retirement set removes unused search/image bindings (`BRAVE_API_KEY`,
+`EXA_API_KEY`, `CLOUDFLARE_IMAGES_API_KEY`), direct Garmin/Oura/Strava/WHOOP
+client IDs and secrets, `STRAVA_WEBHOOK_SIGNING_SECRET`, the former
+`HOSTED_AI_USAGE_GATE_ALLOW_SIGNING_KEY_ID`/`HOSTED_AI_USAGE_GATE_ALLOW_SIGNING_SECRET`,
+`HOSTED_EXECUTION_AUTOMATION_RECIPIENT_PUBLIC_JWK`,
+`HOSTED_EXECUTION_RECOVERY_RECIPIENT_PUBLIC_JWK`,
+`HOSTED_EXECUTION_SMALL_RUNNER_MEMBER_SHA256`, and
+`HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET`. The egress signing key has
+no runtime reader and is no longer a preflight or local harness requirement.
+
+Merge this public contract before removing the matching Murph Cloud workflow
+inputs. The renderer only emits names in the selected public required/optional
+sets, so old private inputs are inert with this contract. The reverse order
+fails the old public required-secret contract. After the private change, select
+a public commit containing this retirement when deploying; older public commits
+are incompatible. Remove the unused GitHub entries only after the workflows
+stop supplying them. No new configuration is required.
+
+Keep `DEVICE_SYNC_SECRET`, `HOSTED_EXECUTION_AUTOMATION_RECIPIENT_PRIVATE_JWK`,
+and `HOSTED_EXECUTION_PLATFORM_ENVELOPE_KEY`; retained-data safety for the legacy
+private envelope keys is unproven. Worker binding retirement does not revoke
+provider credentials. `scripts/upload-design-proof-image.ts` and the exercise
+image uploader still use their own `CLOUDFLARE_IMAGES_API_KEY`; preserve those
+credentials and the active `CLOUDFLARE_IMAGES_SIGNING_KEY` mapping.
+
 The [raw versions API](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/versions/methods/list/)
 returns newest first, including inactive uploads. Before upload, latest must be
 the original live version for staging or the verified stage for final promotion.
-After upload, the newest pair must be uploaded/source. Immediately before a
+After upload, the newest pair must be uploaded/source. If the list still shows
+the exact pre-upload snapshot, the workflow briefly polls the read until that
+pair appears. An unexpected version or predecessor stops deployment immediately.
+Polling never repeats the upload. Immediately before a
 secret patch, latest must still be that upload; afterwards the pair must be
 patched/uploaded. A required patch must return a distinct nonempty version ID.
 The final complete secret name/type inventory must match the original baseline
@@ -1845,11 +1887,19 @@ worker-only still retains the serving images. No version deletion is needed.
 Both recovery inputs empty means ordinary deployment; partial, padded or malformed
 values fail closed. Forward these inputs only to the protected apply step.
 
-Recovery requires one live version serving 100%, a distinct named inactive version
+For two consecutive failed uploads, enter two comma-separated UUIDs and two
+comma-separated tags in the same fields, newest first and without surrounding
+spaces. Both uploads must be explicitly trusted. Recovery checks the full
+newest/older/live sequence twice and verifies each inactive version against the
+serving inventory and deployment time. After a fresh upload the three newest
+versions must be fresh/newest/older. An extra unrecognized upload stops the
+release. Single-upload recovery continues to accept an exact tag containing commas.
+
+Single-upload recovery requires one live version serving 100%, a distinct named inactive version
 with the exact tag and complete live secret name/type inventory, and the raw
 latest pair inactive/live. Its creation time must be strictly after the current
 deployment's creation time, proving it has never been activated; missing timestamps
-or a later rollback fail closed. The pair is checked before image/lifecycle preparation
+fail closed. Previously deployed versions require the staged-rollback proof below. The pair is checked before image/lifecycle preparation
 and again immediately before upload. The original live metadata still owns all
 runner preparation and final expected-secret calculations. Only the fresh upload's
 inheritance source changes; its history pair must be fresh/inactive. Full runner
@@ -1857,6 +1907,14 @@ rollouts then use the ordinary fresh promotion/stage pair, not the recovery/live
 pair. All native PATCH, inventory, live identity, smoke and activation gates
 remain required.
 Only the newly verified version can appear in the deployment receipt or activation.
+
+For an operator rollback from rejected in-place compatibility stages, use the
+same explicit IDs and tags. The protected publisher verifies the full 100%
+deployment sequence from the stable version through the named stages and back
+to stable. All stages must describe the same rejected candidate and the same
+active and previous releases. Before activation, Cloudflare must rebind every
+retained, unsynchronized secret from the exact live version. Synchronized values
+come from the protected payload. A changed history or failed patch stops activation.
 
 The operator must establish that the named upload is their trusted failed attempt.
 Matching names/types cannot prove opaque secret values are equal, and no secret
@@ -1880,11 +1938,9 @@ Set these in the selected GitHub environment as secrets:
 - `CLOUDFLARE_IMAGES_SIGNING_KEY`
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK`
 - `HOSTED_DATABASE_ALERT_LINQ_CHAT_ID`
-- `HOSTED_DATABASE_ALERT_LINQ_SECONDARY_CHAT_ID`
 - `HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN`
 - `HOSTED_DATABASE_ALERT_PLANETSCALE_SERVICE_TOKEN_ID`
 - `HOSTED_LOG_FINGERPRINT_SECRET`
-- `HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET`
 - `HOSTED_R2_PRESIGN_ACCESS_KEY_ID`
 - `HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY`
 - `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK`
@@ -1977,7 +2033,10 @@ Core execution tuning:
   reconcile before new allocation. Invalid modes fail deploy/runtime parsing.
 - `HOSTED_EXECUTION_STANDBY_TARGET` defaults to `2`, accepts integers from `0`
   through `32`, and cannot exceed the unified application's capacity. This is
-  a total global ready inventory, not a per-region reservation. Rendered Worker
+  a total global ready inventory, not a per-region reservation. During the
+  overnight quiet window (`01:00`–`06:00 America/New_York`), the coordinator's
+  effective target drops to `0` so idle standby slots drain and retire cleanly,
+  then resumes on the `06:00 America/New_York` scheduled tick. Rendered Worker
   config carries its canonical string value.
 - `CF_CONTAINER_MAX_INSTANCES` is the total member fleet budget (default `1000`
   for an unconfigured environment, with zero legacy reservation).
@@ -2069,7 +2128,10 @@ limits do not prove live account headroom.
 Observability:
 
 - `CF_LOG_HEAD_SAMPLING_RATE` defaults to `1`
-- `CF_TRACE_HEAD_SAMPLING_RATE` defaults to `1`
+- Keep automatic Worker traces disabled. Cloudflare records full fetch URLs and
+  email envelope addresses in automatic spans. This Worker handles provider
+  credentials and private media capabilities in URLs. Use its redacted
+  application logs for diagnostics. [Cloudflare span attributes](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)
 
 Signed hosted-web callback metadata:
 
@@ -2099,7 +2161,7 @@ renders, syncs, deploys, and proves the live Worker bindings.
 
 For a non-active preload, create a new non-exportable version on the existing
 GCP KMS asymmetric signing key and add its public key as `verify_only` on both
-Web and Worker. Generate the P-256 Cloudflare recipient keypair with an
+Web and Worker. Generate the ML-KEM-768 Cloudflare recipient keypair with an
 operating-system cryptographic random source, retain the private JWK only in an
 approved local secret store during transfer, add its public entry to Web as
 `disabled`, and add its private entry to Cloudflare as `decrypt_only`. Keep all
@@ -2107,6 +2169,10 @@ required single-key variables unchanged, deploy Web first, then deploy
 Cloudflare, and confirm production envelope key-reference aggregates are
 unchanged. Provider inspection and logs must show names, scopes, statuses, and
 counts only—not keyring JSON, PEM bodies, JWKs, or production rows.
+
+Before merging or deploying PR 9, activate ML-KEM-768 for Cloudflare automation and all configured attested TEE and recovery recipients on the dual-accept release. Then run fresh active-root rotation for ingress and runtime. Check every recipient wrap across control, device, ingress and runtime for both `active` and `decrypt_only` roots. Rewrap remaining classical roots or migrate their data and retire them. Repeat the check until zero classical recipient wraps remain on readable roots.
+
+Verify the callback rotation, authority re-signing, device-webhook Queue and DLQ drain, and PR #5604 Web deployment. Deploy the Settings export flag on Web and drain older Web instances before deploying the strict Worker. To roll back, restore a PQ-configured dual-accept Worker before reverting Web below the export-flag release. The strict Worker returns HTTP 400 for legitimate Settings v1 browser exports without that flag. See the [hosted crypto cutover](../../agent-docs/SECURITY.md#hosted-crypto-cutover).
 
 Web build and Worker deploy preflight must use the same runtime-state standby
 acceptance contract before either provider can promote code. It rejects
@@ -2128,8 +2194,8 @@ IDs and the operator-only
 `hosted-crypto:env-check` script with `--require-complete-preload`; complete
 mode requires the intended `verify_only` / `disabled` / `decrypt_only` entries
 to survive under distinct proposed IDs, imports the exact proposed authority
-PEM as a P-256 ECDSA verification key, and wraps then unwraps an ephemeral
-challenge through the exact proposed Cloudflare public/private JWKs. The two
+PEM as its declared authority algorithm, and wraps then unwraps an ephemeral
+challenge through each matched Cloudflare recipient keypair. The two
 proposed ID inputs are non-secret one-shot validation metadata; do not add them
 to a provider runtime.
 Validation errors identify only the configuration field. Do not put values in
@@ -2166,7 +2232,7 @@ or `decrypt_only` envelope references before retirement.
 Hosted assistant config:
 
 - `HOSTED_ASSISTANT_PROVIDER`; only `openai` is supported.
-- `HOSTED_ASSISTANT_MODEL`; worker deploy preflight requires an explicit allowance-priced direct OpenAI model slug. Supported slugs include `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-luna`. GPT-6.1 Terra is the managed OpenAI personal-chat default; Web selects GPT-6.1 Sol for all groups. Production deploys require `HOSTED_ASSISTANT_REASONING_EFFORT=low`.
+- `HOSTED_ASSISTANT_MODEL`; worker deploy preflight requires an explicit allowance-priced direct OpenAI model slug. Supported slugs include `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6-luna`, `gpt-6.2-astra`. GPT-6.1 Terra is the managed OpenAI personal-chat default; Web selects GPT-6.2 Sol for all groups. Production deploys require `HOSTED_ASSISTANT_REASONING_EFFORT=low`.
 - `HOSTED_ASSISTANT_APPROVAL_POLICY`
 - `HOSTED_ASSISTANT_REASONING_EFFORT`
 - `HOSTED_ASSISTANT_SANDBOX`
@@ -2365,10 +2431,10 @@ This rollout has an irreversible transcript cutover and must use two phases:
    It repeats only the wake, attempt-marker reset, and CAS advance; it does not
    alter content or checkpoint time. Start the drain window from that recovery
    migration and keep monitoring the same due queue to zero.
-4. Keep legacy unstamped transcript entries intact for 14 complete days after
+4. Keep legacy unstamped transcript entries intact for 30 complete days after
    the convergence instant and until phase one has drained, whichever is later.
    Newly stamped entries and the other receipt-owned message carriers use their
-   exact inclusive 14-day deadlines after their initial snapshot drain.
+   exact inclusive 30-day deadlines after their initial snapshot drain.
 5. Only after both gates, ship a separate phase-two migration that
    re-arms persisted snapshots again and enables retirement of every remaining
    unstamped user transcript entry. Verify retention wake convergence,
@@ -2469,7 +2535,6 @@ export HOSTED_ASSISTANT_REASONING_EFFORT=low
 # HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
 # HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
 # HOSTED_LOG_FINGERPRINT_SECRET,
-# HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET,
 # HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK, MURPH_DATA_API_KEY, OPENAI_API_KEY.
 pnpm --dir apps/cloudflare deploy:preflight
 pnpm --dir apps/cloudflare deploy:artifacts
@@ -2489,58 +2554,48 @@ pnpm --dir apps/cloudflare runner:docker:base
 ```
 
 That image is prepared in the local Docker cache under the stable GHCR tag
-`ghcr.io/cobuildwithus/murph-cloudflare-runner-base:node24.22.1-codex0.166.0-live1`,
+`ghcr.io/cobuildwithus/murph-cloudflare-runner-base:node24.22.1-codex0.173.0-runtime1`,
 which is also the final app-layer Dockerfile default. Using the pullable GHCR
 name avoids BuildKit treating the prepared base as a Docker Hub `library/*`
 image during local Wrangler container builds.
-The base Dockerfile builds the CLI from the checksum-pinned Codex 0.166.0 source
-with `patches/codex-public-live.patch`. It keeps the same release's bundled
-Code Mode host and sandbox resources. The patch adds public API-key Live
-compatibility, owned-session shutdown, opt-in app-server input ownership, and a
-15-second bound on a Responses websocket request that receives no provider frame.
-Existing callers retain native routing by default. No separate package registry
-or release workflow is required.
-Both the Dockerfile and patch enter the source fingerprint, so a patch-only
-change cannot reuse an older published base. The package records its upstream
-revision and patch digest in `/usr/local/lib/murph-codex/murph-source-revision`.
-The permission-sandbox CI lane extracts this package from the built image and
-runs synthetic native voice and existing provider conformance checks against
-that exact binary before its final-image sandbox proof.
+The base Dockerfile builds the CLI from checksum-pinned Codex 0.173.0 source
+with `patches/codex-websocket-ack.patch` and
+`patches/codex-prompt-cache-retention.patch`, preserving the matching release's Code Mode
+host and sandbox resources. The WebSocket patch adds a 15-second first-frame
+WebSocket timeout; subsequent frames retain the native stream idle timeout. Browser live voice and its native adapter
+are retired. The Web page, public and internal call admission, invocation media
+retention and Worker Live forwarding are removed; historical mailbox/usage
+readers remain. Roll out Web retirement before the new runner so old browser
+clients cannot start calls against the retired native interface.
 
-To update the patch, retain the pinned release as its base, run the affected
-upstream tests, and run `pnpm --dir apps/cloudflare verify:codex-upstream-source`
-to verify applicability. Codex 0.166.0 supplies the policy-aware websocket transport;
-the patch preserves upstream response-interruption acknowledgements and native
-transcript-tail history recording, retains that transport, and only adds the public Live wire adapter,
-client-managed input ownership, owned-session finalization, and the request
-acknowledgement bound. That bound fails a silently dropped reused socket so
-native fallback replays the request over HTTPS; acknowledged responses keep the
-provider stream idle timeout. It does not restore a separate model catalog or
-websocket stack. Update the source revision and archive checksum
-together when upgrading Codex, keep the npm helper version aligned, and rerun
-the exact-image compatibility and sandbox lane. Remove the patch and build
-stage once a verified upstream release provides this behavior. Cold native
-builds take longer. A persistent trusted BuildKit cache lets application-only
-changes reuse the compiled layer while preserving production's source-build
-rule. The protected deployment workflow must provide that cache before this
-patch is considered operationally ready; its current fresh-runner forced
-build would otherwise recompile Codex for each deployment.
+The Dockerfile and both patches enter the source fingerprint. The native package records
+the upstream revision and combined patch digest in `murph-source-revision`. Regenerate the
+patches against the exact source tag, run affected upstream
+Rust tests and `pnpm --dir apps/cloudflare verify:codex-upstream-source`, and keep
+the npm helper checksum aligned. The permission-sandbox lane verifies the image's
+websocket fallback, provider conformance and sandbox boundaries. Cold builds need
+the existing trusted BuildKit cache; application-only changes reuse compilation.
 
-Codex CLI 0.166.0 supplies native Sol, Luna and Astra entries. Its bundled
-Sol/Luna entries match the former pinned launch supplement, which is removed
-along with its bundle staging and fingerprint input. The native bundled catalog
-is the sole model-entry source.
-Terra is excluded from active catalogs; historical usage pricing remains readable. The existing standard catalog and separately
-authorized Astra catalog retain their model filtering, mixed Code Mode, Flex,
-and context-window validation. Missing product models fail the image build.
+Codex CLI 0.173.0 bundles the product models. The runner uses the pinned
+GPT-6.2 launch entries to preserve hosted attachment support. Missing product
+models fail the image build.
 Codex 0.158 broadens `httpConnectionFailed` to include unexpected HTTP statuses.
 Murph keeps permanent HTTP rejections terminal while preserving recovery for
 transport failures, timeouts, throttling, and server failures. The new
 `flexUnavailable`, `serverOverloaded`, and `policyCapacityUnavailable`
 classifications use Murph's existing five-minute capacity retry; none triggers
-connection recovery or a higher-priced service-tier fallback. `modelNotFound`
+connection recovery. Recap show writing is the owner-authorized exception to
+remaining on Flex indefinitely: its retained first-attempt time permits standard
+service on the next attempt at or after twenty minutes. A standard-tier capacity
+failure settles through existing failed-recap recovery instead of extending the
+retry budget. The existing system mailbox owns re-wakes, and existing session
+snapshots retain the recap's native binding. Media authority remains in the
+per-turn host-memory map, so a new attempt regenerates earlier media rather than
+trusting files or metadata retained in the writable vault. There is no durable
+media provenance receipt, in-process capacity wait or new invocation deadline.
+Other turns keep their existing tier policy. No Web schema or wire change is required. `modelNotFound`
 remains terminal even when provider prose contains a retry or rate-limit hint.
-Codex 0.166.0 defaults fresh native memory profiles to v2, but the shared hosted
+Codex 0.169.0 defaults fresh native memory profiles to v2, but the shared hosted
 config still disables the memory feature, generation, and use. Its newly stable
 reasoning-effort override remains enabled by the upstream default, as intended
 by the 0.165.0 release; Murph still sends its selected effort on each turn.
@@ -2555,19 +2610,13 @@ proof. After deployment, verify `codexVersion` in runner smoke and bounded
 provider-start/resume error aggregates. Production deployment and any rollback
 remain separately authorized operations.
 It contains Node, Python 3 exposed as both `python3` and `python`, pinned `@openai/codex` with its bundled Linux sandbox resources, `jq`, `ripgrep`, `ffmpeg`, and PDF tooling from Poppler plus `file` and `qpdf`, but no app bundle, worker secrets, or local speech models.
-Before activating GPT-6.1 Sol defaults or scheduled replacements, deploy a
-compatibility stage that adds the new ID to Web allowance/model readers and
-runner catalogs while keeping existing producers on GPT-6 Sol. Then activate
-the new defaults and scheduled replacement map. Old readers reject the new ID;
-deploying the full Web or runner change first does not establish this compatibility
-stage. Replace warm native processes through the normal runner image rollout.
-Launch prices per million tokens are Sol $2 input / $10 output and Luna $0.10
-input / $0.50 output, with published cache and service-tier multipliers.
-Saved Terra preferences resolve to Sol; historical GPT-5.6 pricing stays readable.
-A rollback after new preferences are saved requires a reader that still accepts
-those IDs.
+Roll the runner and Web model readers out together before releasing new
+preferences to older consumers. Replace warm native processes through the
+normal image rollout. Stored Astra and Sol preferences resolve to the current
+model in their family. Historical usage retains its original model and rates.
 
-The final app-layer image filters `codex debug models --bundled` to GPT-6.1 Sol, GPT-6 Sol/Luna, GPT-5.6 Luna, and the separately authorized GPT-6 Astra catalog, adds OpenAI flex service-tier support to each, forces mixed `tool_mode: code_mode`, validates the exact catalog with `jq`, and exposes it through `MURPH_HOSTED_CODEX_MODEL_CATALOG_JSON`. Hosted app-server turns can therefore keep the code executor, expose native `tool_search` for deferred dynamic tools, and send OpenAI `service_tier: flex`; individual tool `deferLoading` flags still keep broad schemas out of the initial model-visible surface. The deploy smoke validates the GPT-6.1 Sol default configuration and uses GPT-6 Luna for its bounded live turn, and native Codex validation rejects a non-product per-spawn model before provider traffic. Hosted Codex MultiAgent V2 is enabled through the generated `[features.multi_agent_v2]` config table, which also carries Murph's proactive-delegation tool and mode hints: delegate bounded background work that would otherwise block the immediate reply. Hosted launches must not pass a boolean `features.multi_agent_v2` override because that would replace the table and drop those hints. Per-spawn model selection stays disabled unless Web's existing assistant-configuration owner confirms that the current managed runtime is authorized for the full product-model catalog; Cloudflare forwards that one decision, and missing projection disables only the optional selector. Deploy the Cloudflare/runtime consumer before the Web producer so mixed versions fail closed without blocking ordinary replies or inherited-model children. The Codex App Server stays warm for the container lifetime; catalog changes take effect through normal container or process replacement, not per-turn restart.
+The final app-layer image merges the bundled Terra and Luna catalog with the pinned
+GPT-6.2 Sol and Astra launch entries, restricts Astra to the authorized catalog, builds a separate two-model catalog for scheduled Flex execution, forces mixed `tool_mode: code_mode`, validates the exact catalog with `jq`, and exposes it through `MURPH_HOSTED_CODEX_MODEL_CATALOG_JSON`. Hosted app-server turns can therefore keep the code executor, expose native `tool_search` for deferred dynamic tools, and send OpenAI `service_tier: flex`; individual tool `deferLoading` flags still keep broad schemas out of the initial model-visible surface. The deploy smoke validates the GPT-6.2 Sol default configuration and uses GPT-6 Luna for its bounded live turn, and native Codex validation rejects a non-product per-spawn model before provider traffic. Hosted Codex MultiAgent V2 is enabled through the generated `[features.multi_agent_v2]` config table, which also carries Murph's proactive-delegation tool and mode hints: delegate bounded background work that would otherwise block the immediate reply. Hosted launches must not pass a boolean `features.multi_agent_v2` override because that would replace the table and drop those hints. Per-spawn model selection stays disabled unless Web's existing assistant-configuration owner confirms that the current managed runtime is authorized for the full product-model catalog; Cloudflare forwards that one decision, and missing projection disables only the optional selector. Deploy the Cloudflare/runtime consumer before the Web producer so mixed versions fail closed without blocking ordinary replies or inherited-model children. The Codex App Server stays warm for the container lifetime; catalog changes take effect through normal container or process replacement, not per-turn restart.
 The runner bundle is root-owned and mode-normalized in an intermediate image
 stage, then copied once into a fresh final base stage. Keep that normalized-copy
 boundary instead of applying a recursive permission change after the final
@@ -2579,8 +2628,22 @@ Dockerfile/patch fingerprint's published Linux/AMD64 image config. It inspects
 bounded registry metadata, checks the source label, and never pulls layers or
 compiles a missing image. Application-only commits may reuse an earlier matching
 publication; an unrelated successful publisher run is not readiness evidence.
+`runner:docker:base -- --accept-published-version` prefers the exact image and
+otherwise adopts the newest published image for the same version tag, even when
+its source label is older, before it would compile. Only the one-vCPU latency
+comparison uses it, and only when base and candidate share the base image
+source, because both sides then run on the same image. It cannot be combined
+with `--force`, `--push`, or `--wait-published`, so no deploy, publication, or
+native behavior proof can adopt a stale image.
 Registry errors, stale labels, wrong platforms, and deadline exhaustion fail
 closed without weakening normal image admission or native sandbox proof.
+
+An explicitly authorized operator can prebuild and publish through the same
+`--push` command before CI starts; see
+[Prebuild the native image locally](README.md#prebuild-the-native-image-locally)
+for GHCR authentication, builder setup, shared-tag coordination, and matching
+compiler settings. This publishes build artifacts and cache only. Production
+credentials and deployment remain in the protected private workflow.
 
 The public Web admission workflow runs this wait in a separate prerequisite job
 before entering the credentialed admission job or minting its one-hour private
@@ -2932,15 +2995,22 @@ The GitHub deploy workflow enables `HOSTED_EXECUTION_SMOKE_RUNNER_CONTAINER` for
 
 When standby mode is `shadow` or `allocate`, the initial signed container smoke
 asks the candidate-release global coordinator to maintain inventory and reads its
-canonical state. It requires the configured number of distinct ready slots and
-no pending preparation. Incomplete inventory returns a retryable failure before
+canonical state. It requires the effective number of distinct ready slots and
+no pending preparation (`HOSTED_EXECUTION_STANDBY_TARGET`, default two, during
+active hours, or `0` during the `01:00`–`06:00 America/New_York` quiet window).
+Incomplete inventory returns a retryable failure before
 starting the container probe. The response exposes only counts and release-match
 metadata; it never returns slot names or claims a slot. The CLI requires this
-proof when the expected mode is enabled, using `HOSTED_EXECUTION_STANDBY_TARGET`
-(default two). The separate live-model phase does not repeat this inventory
-check because foreground traffic can consume a previously verified slot. This
-proves a ready inventory snapshot; the migration checks above still own failed
-preparation recovery, drain, foreground allocation and background exclusion.
+proof when the expected mode is enabled, using the same effective target
+resolver. This proves a ready inventory snapshot; the migration checks
+above still own failed preparation recovery, drain, foreground allocation and
+background exclusion.
+
+Each smoke attempt is one signed request that starts one container and runs every
+enabled check in it, including the live model turn. A request that fails before
+the model turn finishes (inventory not ready, container never started, stale
+bundle) is retried in a fresh container. A model turn that ran on the expected
+bundle and failed ends the smoke at once.
 
 Regardless of cached ready inventory, the initial smoke prepares and retires one
 synthetic unbound slot in the actual candidate namespace. Preparation returns its
@@ -2948,8 +3018,11 @@ attested image pair; smoke requires the exact candidate pair (or active pair whe
 stable), rejecting missing attestation from an older Worker. Retirement is awaited
 on success and failure. This fresh proof is independent of cached coordinator
 rows and the separate smoke application; neither proves the serving candidate
-image on its own. Artifact-only and live-model-only phases do not touch serving
-inventory.
+image on its own. The artifact-only phase does not touch serving inventory.
+If this phase rejects a newly staged candidate, the publisher creates a fresh
+Worker version that clears that candidate and retains the active runner. The
+deploy still fails. An exact retry of an existing candidate preserves its
+record because an earlier attempt may already have started the native rollout.
 
 Optional smoke env:
 
@@ -2985,7 +3058,7 @@ without rejecting durable mailbox signaling or the post-Temporal direct ensure.
 No queued hint is replayed or converted into runtime work. Memberless standby
 preparation and normal admitted ensure-processing remain unchanged.
 
-Historical latency fields remain readable, and exact legacy stop targets retain
+Exact legacy stop targets retain
 their recovery and deletion paths. This deletion writes no new persistent format
 and introduces no additional persisted-state rollback floor. Container identity,
 namespace recovery, and rollback constraints remain those of the unified fleet
@@ -3055,7 +3128,7 @@ key in Cloudflare, never copy it into a local environment or app configuration.
 
 The generated production and local configs both bind `GAME_IMAGES`. The hosted
 deploy entrypoint reads account variants before Worker upload and again before
-activation; it fails closed if any variant bypasses signatures or either required
+activation; it fails closed if any variant bypasses signatures or any required
 rendition is missing or unsafe. Its existing hosted Cloudflare token needs
 **Images Read** permission. This preflight only reads configuration; it does not
 provision variants, change existing assets, prove a paid plan/signing key, or
@@ -3067,15 +3140,54 @@ alphanumeric provider IDs exactly; hyphenated names are rejected by Images:
 
 | ID | Width / height | Fit | Metadata | Never require signed URLs |
 | --- | --- | --- | --- | --- |
+| `gameface` | 240 / 240 | crop | none | false |
+| `gamethumb` | 480 / 640 | crop | none | false |
 | `gameavatar` | 600 / 600 | scale-down | none | false |
 | `gamephoto` | 1600 / 1600 | scale-down | none | false |
+
+Faces use `face` (`gameface`); photo previews use `thumb` (`gamethumb`).
+The photo crop matches 3:4 history frames, preserves enough vertical detail
+for landscape sources, and covers expanded frames on the unfolded display.
+Rendered cards use uncropped `avatar` or `photo`. Provision both new variants in the
+bound account through an authorized Cloudflare operator before deploying the
+Worker that accepts `thumb`, then deploy Web's history signer. With the intended
+account selected in the authenticated `cf` profile, the manual provisioning step is:
+
+```bash
+cf images variants create --id gameface \
+  --options-width 240 --options-height 240 --options-fit crop \
+  --options-metadata none --never-require-signed-urls=false
+cf images variants create --id gamethumb \
+  --options-width 480 --options-height 640 --options-fit crop \
+  --options-metadata none --never-require-signed-urls=false
+```
+
+`scripts/deploy-game-images.ts` only validates these account variants; it is
+imported by `deploy-worker-version.cli.ts`, not a standalone provisioning CLI.
+The hosted command below runs that validation before upload and activation,
+after deploy artifacts are prepared:
+
+```bash
+pnpm --dir apps/cloudflare deploy:worker:apply -- --config ./.deploy/wrangler.generated.jsonc
+```
+
+Production deployment belongs to private `cobuildwithus/murph-cloud`'s
+`deploy-cloudflare-hosted.yml`; this repository's `.github/workflows` has no
+production Cloudflare deploy workflow. Do not run a production deploy locally.
+
+If Web arrives before the accepting Worker, history catches each failed `thumb`
+delivery and retains the stable media URL without a signed delivery; the app can
+still request `variant=avatar` from the media route. Existing `avatar` and `photo`
+requests remain supported. An accepting Worker without `gamethumb` provisioned
+is not safe: signing need not detect a missing CDN variant. The deploy preflight
+requires all four renditions before allowing that Worker to serve.
 
 Inspect **all** variants in the bound account: any `neverRequireSignedURLs: true`
 variant bypasses image-level privacy, even if this app never signs that variant.
 Use an account without such variants; do not silently change unrelated public
 assets. Verify a synthetic uploaded image returns 403 unsigned for every variant,
 200 with a valid capability, and rejects an expired or modified signature. Verify
-JPEG/HEIC ingestion, both rendition dimensions and absence of EXIF/location.
+JPEG/HEIC ingestion, all three rendition dimensions and absence of EXIF/location.
 Cloudflare supports HEIC input; delivery negotiates a supported output format.
 
 Deploy Worker/binding/variants first, then Web, then native. The Worker retains
@@ -3087,13 +3199,18 @@ schema is required. Validate profile save/remove, locked/unlocked player reads,
 concurrent duplicate upload, account deletion and airplane-mode app relaunch with
 synthetic members before release. Local mocks are not proof of live CDN privacy.
 
-Deletion uses versioned, opaque operational objects in the existing R2 bucket:
-`game-image-uploads/<creator>/<random>.json` records admitted/ambiguous uploads;
-`game-image-deletions/<creator>.json` permanently fences deleted owners. Neither
+In the existing R2 bucket, `game-image-uploads/<creator>/<random>.json` records
+an admitted operation. The permanent account-deletion
+fence lives at `game-image-deletions/<creator>.json`. Neither
 stores user identifiers, bytes or signed URLs. Do not apply expiry policies to
-these prefixes. The ordinary `hosted-game-media/objects/` namespace holds only
-provider UUID/size pointers for new images. Creator tags derive from the existing
-opaque namespace plus the canonical `CF_PUBLIC_BASE_URL` origin and allow deletion
+these prefixes. Under the member's `hosted-game-media/objects/` prefix, game hash
+keys retain their provider UUID and size until account deletion. Exclusive JPEGs
+use `x/{uuid}` keys and pin the SHA-256 supplied to `game-images/stage`. The
+owner-bound `DELETE game-images/purge` tombstones an exclusive key before provider
+deletion. If deleting a confirmed-private upload that lost pointer election fails,
+its receipt is released and the creator sweep removes the orphan at account deletion.
+Creator tags derive from the existing opaque namespace plus the canonical
+`CF_PUBLIC_BASE_URL` origin and allow deletion
 to include unreferenced provider uploads. Distinct preview origins isolate creator
 sweeps even when Workers share one Cloudflare account. Keep this origin stable
 for the lifetime of stored images; changing it requires an explicit migration or

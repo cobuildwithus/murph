@@ -6,11 +6,12 @@ import {
   HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_LEGACY_VALUE,
   HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_PARAM,
   HOSTED_RUNTIME_GROUP_MEMBERSHIP_INVENTORY_PROTOCOL_VALUE,
-  HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES,
+  HOSTED_WEB_REQUEST_MAX_BYTES,
 } from "@murphai/hosted-execution/runtime-control";
 import { HOSTED_RUNTIME_GROUP_TOOL_PATH } from "@murphai/hosted-execution/routes";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHostedAssistantAskRequestId } from "@/src/lib/hosted-groups/group-assistant-ask";
+import { readRawBodyBuffer } from "@/src/lib/http";
 
 const mocks = vi.hoisted(() => ({
   handoffHostedMailboxWake: vi.fn(),
@@ -46,15 +47,7 @@ describe("hosted group tool route", () => {
     mocks.handoffHostedMailboxWake.mockResolvedValue(undefined);
     mocks.requireJsonCallback.mockImplementation(
       async (request: Request, options: { maxBodyBytes: number }) => {
-        const payloadText = await request.text();
-        if (
-          new TextEncoder().encode(payloadText).byteLength >
-          options.maxBodyBytes
-        ) {
-          throw new RangeError(
-            `Request body exceeded ${options.maxBodyBytes} bytes.`,
-          );
-        }
+        const payloadText = (await readRawBodyBuffer(request, { limitBytes: options.maxBodyBytes })).toString("utf8");
         return {
           payload: JSON.parse(payloadText),
           userId: "member_group_runtime",
@@ -86,8 +79,32 @@ describe("hosted group tool route", () => {
     expect(mocks.handleTool).toHaveBeenCalledWith(expect.objectContaining({ gameMultiplayer: enabled, request: body }));
   });
 
-  it("forwards the signed game runtime identity for the mutation transaction fence", async () => {
-    const body = { action: "read_game", origin: { kind: "accepted_input", assistantInputId: `ain_${"a".repeat(32)}` } };
+  it.each(["", "?recapMedia=1"])("accepts a maximum-size recap image with new and old runner queries (%s)", async query => {
+    const body = { action: "read_game", origin: { kind: "game_recap", gameId: "synthetic-game", eventId: "game-recap:synthetic-game" },
+      recapRead: { kind: "upload", slot: "scene-0", mediaType: "image/jpeg",
+        referenceIds: Array.from({ length: 16 }, (_, i) => i.toString(16).repeat(64)),
+        bytes: Buffer.alloc(2 * 1024 * 1024).toString("base64") } };
+    mocks.handleTool.mockResolvedValue({ action: "read_game", result: { status: "ok", recapGame: {} } });
+    const request = new Request(`https://web.example.test${HOSTED_RUNTIME_GROUP_TOOL_PATH}${query}`, {
+      method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+    });
+    expect((await route.POST(request)).status).toBe(200);
+    expect(mocks.handleTool).toHaveBeenCalledWith(expect.objectContaining({ request: body }));
+  });
+
+  it.each([true, false])('grants recap media scope only after authorized material is returned (authorized=%s)', async authorized => {
+    const body = { action: 'read_game', origin: { kind: 'game_recap', gameId: 'synthetic-game', eventId: 'game-recap:synthetic-game' } };
+    mocks.handleTool.mockResolvedValue({ action: 'read_game', result: authorized
+      ? { status: 'ok', recapGame: { material: {} } } : { status: 'unavailable', reason: 'unauthorized' } });
+    const response = await route.POST(new Request(`https://web.example.test${HOSTED_RUNTIME_GROUP_TOOL_PATH}`, {
+      method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-murph-recap-scope': 'forged' },
+    }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-murph-recap-scope')).toBe(authorized ? body.origin.eventId : null);
+  });
+
+  it.each(["read_game", "leave_group", "my_game_reminders", "my_game_not_for_me"])("forwards the signed %s runtime identity for the mutation transaction fence", async action => {
+    const body = { action, ...(action === "leave_group" ? { reason: "bot_loop" } : {}), ...(action.startsWith("my_game_") ? { operation: "read" } : {}), origin: { kind: "accepted_input", assistantInputId: `ain_${"a".repeat(32)}` } };
     mocks.handleTool.mockResolvedValue({ action: "read_game", result: { status: "ok", state: { games: [] } } });
     const response = await route.POST(new Request(`https://web.example.test${HOSTED_RUNTIME_GROUP_TOOL_PATH}?runtimeAuthority=1&runtimeAttempt=attempt-synthetic&runtimeGeneration=7&runtimeWorkspaceVersion=3`, {
       method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
@@ -140,7 +157,7 @@ describe("hosted group tool route", () => {
     const payloadBytes = new TextEncoder().encode(payloadText).byteLength;
     expect(payloadBytes).toBeGreaterThan(8 * 1_024);
     expect(payloadBytes).toBeLessThanOrEqual(
-      HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES,
+      HOSTED_WEB_REQUEST_MAX_BYTES,
     );
     const request = new Request(
       `https://join.example.test${HOSTED_RUNTIME_GROUP_TOOL_PATH}`,
@@ -155,7 +172,7 @@ describe("hosted group tool route", () => {
 
     expect(response.status).toBe(200);
     expect(mocks.requireJsonCallback).toHaveBeenCalledWith(request, {
-      maxBodyBytes: HOSTED_RUNTIME_GROUP_TOOL_REQUEST_MAX_BYTES,
+      maxBodyBytes: HOSTED_WEB_REQUEST_MAX_BYTES,
     });
     expect(mocks.handleTool).toHaveBeenCalledWith({
       gameMultiplayer: false,
@@ -588,6 +605,15 @@ describe("hosted group tool route", () => {
       await expect(response.json()).resolves.toEqual(expectedResponse);
     },
   );
+
+  it.each(["leave_group", "game_chat_bootstrap", "read_game"])("rejects malformed %s schema input before effects", async (action) => {
+    const response = await route.POST(new Request(`https://web.example.test${HOSTED_RUNTIME_GROUP_TOOL_PATH}`, {
+      method: "POST", body: JSON.stringify({ action }), headers: { "content-type": "application/json" },
+    }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: { code: "INVALID_REQUEST", message: "Invalid request." } });
+    expect(mocks.handleTool).not.toHaveBeenCalled();
+  });
 
   it("rejects an unmarked legacy group request before admission", async () => {
     const request = new Request(

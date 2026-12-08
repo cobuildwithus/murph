@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   acquireHostedLinqChatOwnershipLockTx: vi.fn(),
   claimHostedLinqDeliveryProviderDispatchTx: vi.fn(),
   environment: {
-    linqFirstContactAdmissionModel: "gpt-5.6-luna",
+    linqFirstContactAdmissionModel: "gpt-6-luna",
     linqFirstContactAdmissionOpenAiApiKey: "test-openai-key" as string | null,
   },
   releaseStaleHostedLinqInstantFirstTurnAndCheckConflictTx: vi.fn(),
@@ -226,7 +226,7 @@ function buildOpenAiResponse(input: {
   return new Response(JSON.stringify({
     created_at: 1_787_400_000,
     id: "resp_123",
-    model: "gpt-5.6-luna-2026-08-01",
+    model: "gpt-6-luna-2026-08-01",
     object: "response",
     output: [{
       content: [{
@@ -257,15 +257,27 @@ function buildOpenAiResponse(input: {
 function buildUsageResponse(
   serviceTier: "default" | "priority" = "priority",
 ): OpenAiResponse {
-  // This fixture supplies only fields read by usage accounting.
-  // @ts-expect-error -- deliberate narrow provider response fixture.
   return {
+    access_programs: null,
+    created_at: 0,
+    error: null,
     id: "resp_123",
-    model: "gpt-5.6-luna-2026-08-01",
+    incomplete_details: null,
+    instructions: null,
+    metadata: null,
+    model: "gpt-6-luna-2026-08-01",
+    object: "response",
+    output: [],
+    output_text: "",
+    parallel_tool_calls: false,
     service_tier: serviceTier,
+    temperature: null,
+    tool_choice: "none",
+    tools: [],
+    top_p: null,
     usage: {
       input_tokens: 90,
-      input_tokens_details: { cached_tokens: 0 },
+      input_tokens_details: { cache_write_tokens: 0, cached_tokens: 0 },
       output_tokens: 22,
       output_tokens_details: { reasoning_tokens: 0 },
       total_tokens: 112,
@@ -290,7 +302,7 @@ describe("hosted Linq instant first turn", () => {
         parts: [{ type: "text", value: MURPH_ASSISTANT_SIGNUP_WELCOME_MESSAGE }],
       } },
     });
-    mocks.environment.linqFirstContactAdmissionModel = "gpt-5.6-luna";
+    mocks.environment.linqFirstContactAdmissionModel = "gpt-6-luna";
     mocks.environment.linqFirstContactAdmissionOpenAiApiKey = "test-openai-key";
     mocks.releaseStaleHostedLinqInstantFirstTurnAndCheckConflictTx.mockResolvedValue(
       false,
@@ -684,6 +696,34 @@ describe("hosted Linq instant first turn", () => {
     }));
     expect(mocks.acquireHostedLinqChatOwnershipLockTx.mock.invocationCallOrder[0]!)
       .toBeLessThan(mocks.abandonHostedLinqInstantFirstTurnDeliveryTx.mock.invocationCallOrder[0]!);
+  });
+
+  it("skips the chat-locked transaction when abandoning without expectedAttemptedAt and no ledger row exists", async () => {
+    mocks.hostedLinqDeliveryFindUnique.mockResolvedValueOnce(null);
+    const prisma = createPrisma();
+    await expect(abandonHostedLinqInstantFirstTurn({
+      expectedAttemptedAt: null,
+      eventId: REQUEST.eventId,
+      linqChatId: "chat_123",
+      prisma,
+      reason: "mature-member-message",
+    })).resolves.toBeUndefined();
+    expect(mocks.hostedLinqDeliveryFindUnique).toHaveBeenCalledOnce();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).not.toHaveBeenCalled();
+    expect(mocks.abandonHostedLinqInstantFirstTurnDeliveryTx).not.toHaveBeenCalled();
+
+    mocks.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({ id: "hld_existing" });
+    await expect(abandonHostedLinqInstantFirstTurn({
+      expectedAttemptedAt: null,
+      eventId: REQUEST.eventId,
+      linqChatId: "chat_123",
+      prisma,
+      reason: "existing-ledger-row",
+    })).resolves.toBeUndefined();
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).toHaveBeenCalledOnce();
+    expect(mocks.abandonHostedLinqInstantFirstTurnDeliveryTx).toHaveBeenCalledOnce();
   });
 
   it("resumes the same encrypted obligation without regenerating", async () => {

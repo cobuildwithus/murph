@@ -45,7 +45,7 @@ vi.mock('@murphai/operator-config/operator-config', async (original) => ({
 }))
 
 const cleanup: string[] = []
-const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6.1-sol', reasoningEffort: 'medium',
+const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6.2-sol', reasoningEffort: 'medium',
   modelProvider: 'openai', approvalPolicy: 'never', sandbox: 'read-only' })
 if (!target) throw new Error('Expected test target')
 const create = { action: 'create' as const, question: 'Which day?', options: ['Saturday', 'Sunday'] }
@@ -61,7 +61,7 @@ beforeEach(() => {
       codexContinuation: { kind: 'explicit-structured-history' }, codexThreadId: null,
       provider: input.route.provider, providerOptions: input.route.providerOptions,
       rawEvents: [], response, responseDeliveryContextOrdinal: 0, responseMedia: [], route: input.route,
-      session: input.resolvedSession, stderr: '', stdout: '', transcriptResponse: response,
+      session: input.resolvedSession, stderr: '',  transcriptResponse: response,
       usage: null, workingDirectory: input.plan.requestedWorkingDirectory,
     } }
   })
@@ -115,6 +115,7 @@ describe('scheduled native poll completion', () => {
     expect(result.run.outcome).toBe('no_op')
     expect(poll).toHaveBeenCalledTimes(interrupt ? 2 : 1)
     for (const [request] of poll.mock.calls) expect(request).toEqual({
+      includePollDetails: true,
       origin: { kind: 'automation_occurrence', automationId: 'automation_01K00000000000000000000000', occurrenceAt },
       route: { channel, target: authorizedTarget }, request: create,
     })

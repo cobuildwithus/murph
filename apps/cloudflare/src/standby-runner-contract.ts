@@ -1,8 +1,11 @@
+import { isHostedStandbyClaimId } from "@murphai/hosted-execution/runtime-owner";
+export { isHostedStandbyClaimId } from "@murphai/hosted-execution/runtime-owner";
 import { readHostedRunnerActiveReleaseId, readHostedRunnerBankFromName, readHostedRunnerDeployment } from "./hosted-runner-release.ts";
 import type {
-  HostedExecutionContainerNamespaceLike,
   HostedExecutionContainerStubLike,
+  RunnerContainerEnsureReadyForProcessingResult,
 } from "./runner-container.js";
+import type { HostedWorkspaceInvocationProcessingMode } from "@murphai/hosted-execution/runtime-control";
 
 export const HOSTED_RUNNER_REGION = "GLOBAL" as const;
 // Only persisted legacy standby identities use a geographic region.
@@ -15,6 +18,20 @@ export const HOSTED_STANDBY_CLAIM_TIMEOUT_MS = 1_000;
 export const HOSTED_STANDBY_READY_TIMEOUT_MS = 75_000;
 export const HOSTED_STANDBY_ORPHAN_GRACE_MS = 2 * 60_000;
 export const HOSTED_STANDBY_RETRY_MS = 30_000;
+export const HOSTED_STANDBY_QUIET_TIME_ZONE = "America/New_York" as const;
+export const HOSTED_STANDBY_QUIET_START_HOUR = 1;
+export const HOSTED_STANDBY_QUIET_END_HOUR = 6;
+
+let hostedStandbyQuietHourFormatter: Intl.DateTimeFormat | null = null;
+
+function readHostedStandbyQuietHourFormatter(): Intl.DateTimeFormat {
+  hostedStandbyQuietHourFormatter ??= new Intl.DateTimeFormat("en-US", {
+    hour: "numeric",
+    hourCycle: "h23",
+    timeZone: HOSTED_STANDBY_QUIET_TIME_ZONE,
+  });
+  return hostedStandbyQuietHourFormatter;
+}
 
 export type HostedStandbyMode = "allocate" | "off" | "shadow";
 
@@ -55,7 +72,7 @@ export interface HostedStandbyCoordinatorStubLike {
   readStandbyCoordinatorState?(): Promise<HostedStandbyCoordinatorState>;
 }
 
-interface HostedStandbyNamespaceLocationOptions {
+export interface HostedStandbyNamespaceLocationOptions {
   locationHint?: typeof HOSTED_STANDBY_LOCATION_HINT;
 }
 
@@ -66,21 +83,58 @@ export interface HostedStandbyCoordinatorNamespaceLike {
   ): HostedStandbyCoordinatorStubLike;
 }
 
+export interface HostedRunnerSlotBoundResult {
+  bound: true;
+  claimId: string;
+  releaseId: string;
+  region: HostedRunnerRegion;
+  slotName: string;
+  userId: string;
+}
+
+export type HostedRunnerSlotBindAndReadyResult =
+  | {
+      stage: "ready";
+      binding: HostedRunnerSlotBoundResult;
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+    }
+  | {
+      stage: "readiness_cleanup_unsettled";
+      binding: HostedRunnerSlotBoundResult;
+    }
+  | {
+      stage: "readiness_failed";
+      binding: HostedRunnerSlotBoundResult;
+      errorMessage: string;
+    };
+
+export type HostedRunnerSlotBindReadyAndStartResult =
+  | HostedRunnerSlotBindAndReadyResult
+  | {
+      accepted: true;
+      binding: HostedRunnerSlotBoundResult;
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+      stage: "started";
+    };
+
 export interface HostedRunnerSlotLifecycle {
+  bindAndEnsureReadyForProcessing?(input: {
+    claimId: string;
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<HostedRunnerSlotBindAndReadyResult>;
   bindStandbySlot(input: {
     claimId: string;
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
     userId: string;
-  }): Promise<{
-    bound: true;
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }>;
+  }): Promise<HostedRunnerSlotBoundResult>;
   prepareStandbySlot(input: {
     releaseId: string;
     region: HostedRunnerRegion;
@@ -91,7 +145,7 @@ export interface HostedRunnerSlotLifecycle {
   }): Promise<{
     prepared: true;
     /** Additive attestation; older Workers may omit it. Deploy smoke requires it. */
-    runnerImage?: { bundleFingerprint: string; sourceFingerprint: string };
+    runnerImage?: { bundleFingerprint: string; sourceFingerprint: string; clinicalNoticeRevision?: number };
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
@@ -217,6 +271,23 @@ export function readHostedStandbyTarget(
   return value;
 }
 
+export function isHostedStandbyQuietWindow(nowMs = Date.now()): boolean {
+  const hour = Number(readHostedStandbyQuietHourFormatter().format(nowMs)) % 24;
+  return hour >= HOSTED_STANDBY_QUIET_START_HOUR && hour < HOSTED_STANDBY_QUIET_END_HOUR;
+}
+
+export function resolveHostedStandbyEffectiveTarget(
+  source: Readonly<Record<string, unknown>>,
+  nowMs = Date.now(),
+): number {
+  const mode = readHostedStandbyMode(source);
+  const target = readHostedStandbyTarget(source);
+  if (mode === "off" || target === 0 || isHostedStandbyQuietWindow(nowMs)) {
+    return 0;
+  }
+  return target;
+}
+
 export function readHostedStandbyReleaseId(
   source: Readonly<Record<string, unknown>>,
 ): string | null {
@@ -294,10 +365,6 @@ export function createHostedStandbyClaimId(): string {
   return `standby-claim-${crypto.randomUUID()}`;
 }
 
-export function isHostedStandbyClaimId(value: unknown): value is string {
-  return typeof value === "string"
-    && /^standby-claim-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
-}
 
 export function isHostedStandbySlotName(value: unknown): boolean {
   return typeof value === "string"
@@ -366,36 +433,41 @@ function isRunnerBindingRecord(value: unknown): value is Record<string, unknown>
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function createHostedRunnerContainerNamespaceRouter(input: {
-  exactUser: HostedExecutionContainerNamespaceLike | null;
-  next?: HostedExecutionContainerNamespaceLike | null;
-  small?: HostedExecutionContainerNamespaceLike | null;
-  standby: HostedStandbyRunnerContainerNamespaceLike | null;
-}): HostedExecutionContainerNamespaceLike | null {
-  const runner = input.exactUser;
-  if (!runner) {
+/** Every caller resolves persisted targets from the complete namespace environment. */
+export function createHostedRunnerContainerNamespaceRouter<T>(input: {
+  RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
+  NEXT_RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
+  SMALL_RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
+  STANDBY_RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
+}): { getByName(name: string): T } | null {
+  const runner = input.RUNNER_CONTAINER;
+  if (!runner?.getByName) {
     return null;
   }
 
+  const primary = runner.getByName.bind(runner);
+  const locationOptions: HostedStandbyNamespaceLocationOptions = {
+    locationHint: HOSTED_STANDBY_LOCATION_HINT,
+  };
   return {
     getByName(name: string) {
       if (isHostedSmallRunnerSlotName(name)) {
-        if (!input.small) throw new Error("Hosted small runner container binding is unavailable.");
-        return input.small.getByName(name);
+        if (!input.SMALL_RUNNER_CONTAINER?.getByName) throw new Error("Hosted small runner container binding is unavailable.");
+        return input.SMALL_RUNNER_CONTAINER.getByName(name, locationOptions);
       }
       if (readHostedRunnerBankFromName(name) === "next") {
-        if (!input.next) throw new Error("Hosted next runner container binding is unavailable.");
-        return input.next.getByName(name);
+        if (!input.NEXT_RUNNER_CONTAINER?.getByName) throw new Error("Hosted next runner container binding is unavailable.");
+        return input.NEXT_RUNNER_CONTAINER.getByName(name, locationOptions);
       }
       if (isHostedStandbySlotName(name)) {
-        if (!input.standby) {
+        if (!input.STANDBY_RUNNER_CONTAINER?.getByName) {
           throw new Error("Hosted standby runner container binding is unavailable.");
         }
-        return input.standby.getByName(name, {
-          locationHint: HOSTED_STANDBY_LOCATION_HINT,
-        });
+        return input.STANDBY_RUNNER_CONTAINER.getByName(name, locationOptions);
       }
-      return runner.getByName(name);
+      return isHostedRunnerSlotName(name)
+        ? primary(name, locationOptions)
+        : primary(name);
     },
   };
 }

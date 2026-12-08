@@ -64,7 +64,7 @@ export interface WorkerRuntimeCompletionReceipt {
 }
 
 export interface WorkerRunnerContainerStubLike extends Pick<HostedExecutionContainerStubLike,
-  "beginRuntimeUsageSettlement" | "finishRuntimeUsageSettlement" | "readProviderAuthority" | "runtimeUsageSettlementAllowsProviders" | "readSupervisedInvocation" | "recordSupervisedRuntimeCompletion"
+  "setRecapMediaScope" | "consumeRecapMediaRequest" | "beginRuntimeUsageSettlement" | "finishRuntimeUsageSettlement" | "readProviderAuthority" | "runtimeUsageSettlementAllowsProviders" | "readSupervisedInvocation" | "recordSupervisedRuntimeCompletion"
 > {
   readActiveRuntimeUserFence?(): Promise<WorkerActiveRuntimeUserFenceResult>;
 }
@@ -76,6 +76,7 @@ export interface WorkerDeploySmokeRunnerContainerStubLike
    */
   readDeploySmokeLiveModelTurnFence?(): Promise<{
     active: boolean;
+    serviceTier?: string;
     model?: string;
   }>;
 }
@@ -174,7 +175,6 @@ export interface WorkerEnvironmentContract extends Readonly<Record<string, unkno
   ELEVENLABS_API_KEY?: string;
   OPENAI_API_KEY?: string;
   OPENAI_AUTHORIZATION_ALERT_MONITOR?: WorkerOpenAiAuthorizationAlertNamespaceLike;
-  HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET?: string;
   HOSTED_RUNTIME_CODEX_CHATGPT_AUTH_JSON?: string;
   HOSTED_EXECUTION_MAX_EVENT_ATTEMPTS?: string;
   HOSTED_EXECUTION_RETRY_DELAY_MS?: string;
@@ -200,6 +200,8 @@ export interface WorkerEnvironmentContract extends Readonly<Record<string, unkno
   HOSTED_EXECUTION_VERCEL_OIDC_TEAM_SLUG?: string;
   HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION?: string;
   HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM?: string;
+  HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON?: string;
+  HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2?: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID?: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK?: string;
   HOSTED_CRYPTO_ENV?: string;
@@ -231,6 +233,7 @@ export interface WorkerEnvironmentContract extends Readonly<Record<string, unkno
   XAI_API_KEY?: string;
   HOSTED_WEB_CALLBACK_SIGNING_KEY_ID?: string;
   HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK?: string;
+  HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON?: string;
   HOSTED_WEB_BASE_URL?: string;
 }
 

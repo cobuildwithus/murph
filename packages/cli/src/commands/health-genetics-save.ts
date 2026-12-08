@@ -5,17 +5,14 @@ import {
   VARIANT_SIGNIFICANCES,
   VARIANT_ZYGOSITIES,
 } from "@murphai/contracts";
-import { upsertGeneticVariant } from "@murphai/core";
+import type { upsertGeneticVariant } from "@murphai/core";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import { pathSchema } from "@murphai/operator-config/vault-cli-contracts";
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
+import type { VaultServices } from "@murphai/vault-usecases";
 import {
   createHealthEntityCrudGroup,
 } from "./health-entity-command-registry.js";
-import { suggestedCommandsCta } from "./command-factory-primitives.js";
 
 const geneticVariantSlugSchema = z
   .string()
@@ -121,6 +118,7 @@ export function registerGeneticsCommands(
     }),
     output: geneticsSaveResultSchema,
     async run(context) {
+      const { upsertGeneticVariant } = await import("@murphai/core");
       const result = await upsertGeneticVariant({
         vaultRoot: context.options.vault,
         variantId: context.options.id,
@@ -138,27 +136,7 @@ export function registerGeneticsCommands(
       });
       const saved = toGeneticsSaveResult(context.options.vault, result);
 
-      return context.ok(saved, {
-        cta: suggestedCommandsCta([
-          {
-            command: "genetics show",
-            args: {
-              id: saved.variantId,
-            },
-            description: "Show the saved genetic variant.",
-            options: {
-              vault: true,
-            },
-          },
-          {
-            command: "genetics list",
-            description: "List genetic variants.",
-            options: {
-              vault: true,
-            },
-          },
-        ]),
-      });
+      return saved;
     },
   });
 

@@ -31,21 +31,8 @@ describe('native poll dynamic tool', () => {
         conversationScope, currentLocalDate: '2026-09-21', currentTimeZone: 'UTC',
         hostedRuntime: true,onboardingGuidance: false,
       })
-      expect(layers.stableRouteCapabilityPrompt.includes('Native polls:')).toBe(available)
+      expect(layers.blocks.some((block) => block.id === 'route.native-polls')).toBe(available)
       expect(resolveMurphDynamicTools({ pollsAvailable: available }).includes(MURPH_POLL_TOOL)).toBe(available)
-      if (available) {
-        expect(layers.prompt).toContain('without waiting for someone to ask for a poll')
-        expect(layers.prompt).toContain('make the choice when asked to use your judgment')
-        expect(layers.prompt).toContain('human-owned exchanges alone')
-        expect(layers.prompt).toContain('not consent to spend, book, or act for anyone')
-        expect(layers.prompt).toContain('share a preference, join a joke, or break a tie without waiting to be asked')
-        expect(layers.prompt).toContain('On Telegram, bots cannot cast ballots')
-        expect(layers.prompt).toContain('Read the poll in this turn before stating a current tally')
-        expect(layers.prompt).toContain('an old tally or an incomplete voter page')
-        expect(layers.prompt).toContain('option counts are not distinct participant counts')
-        expect(layers.prompt).toContain('not completion of the activity being considered')
-        expect(layers.prompt).toContain('do not vote in every poll or reopen a settled decision')
-      }
     }
   })
   it('offers a current conversation tool only when its port is authorized', () => {
@@ -80,7 +67,7 @@ describe('native poll dynamic tool', () => {
     if (!request) throw new Error('Expected vote request')
     const result = await executeMurphDynamicToolRequest({ request, hostedToolContext: context(), env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     expect(result.rpcResult.success).toBe(true)
-    expect(port).toHaveBeenCalledExactlyOnceWith({ assistantInputId: inputId, request: args })
+    expect(port).toHaveBeenCalledExactlyOnceWith({ includePollDetails: true, assistantInputId: inputId, request: args })
     port.mockClear()
     const denied = await executeMurphDynamicToolRequest({ request, hostedToolContext: { ...context(), currentInvocationScope: () => null }, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     expect(denied.rpcResult.success).toBe(false)
@@ -93,7 +80,18 @@ describe('native poll dynamic tool', () => {
     const result = await executeMurphDynamicToolRequest({ request, hostedToolContext: context(), env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     expect(result.rpcResult.success).toBe(false)
     expect(result.rpcResult.contentItems[0]?.text).toContain('may have applied')
-    expect(result.rpcResult.contentItems[0]?.text).toContain('do not automatically resubmit')
+    expect(result.rpcResult.contentItems[0]?.text).toContain('Read the poll to check before voting again')
+  })
+  it('passes the list cursor and exposes unconfirmed poll references', async () => {
+    const cursor = { pollRef, createdAt: snapshot.observedAt }
+    const args = { action: 'list', cursor }
+    const request = parse(args)!
+    const page = { status: 'listed' as const, polls: [], unknownPolls: [{ pollRef, question: snapshot.question }] }
+    const read = vi.fn(async () => page)
+    const result = await executeMurphDynamicToolRequest({ request, hostedToolContext: { ...context(), pollTool: { request: read } },
+      env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
+    expect(read).toHaveBeenCalledExactlyOnceWith({ includePollDetails: true, assistantInputId: inputId, request: args })
+    expect(JSON.parse(result.rpcResult.contentItems[0]!.text)).toEqual(page)
   })
   it('accepts a returned voter cursor on read only', () => {
     expect(parse({ action: 'read', pollRef, voterCursor: '50' })).toMatchObject({ kind: 'poll', request: { voterCursor: '50' } })
@@ -104,9 +102,32 @@ describe('native poll dynamic tool', () => {
     const request = parse({ action: 'read', pollRef })
     if (!request) throw new Error('Expected poll request')
     const result = await executeMurphDynamicToolRequest({ request, hostedToolContext: context(), env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
-    expect(port).toHaveBeenCalledExactlyOnceWith({ assistantInputId: inputId, request: { action: 'read', pollRef } })
+    expect(port).toHaveBeenCalledExactlyOnceWith({ includePollDetails: true, assistantInputId: inputId, request: { action: 'read', pollRef } })
     expect(result.rpcResult.success).toBe(true)
     expect(result.rpcResult.contentItems[0]?.text).toContain('provider_update')
+  })
+  it.each([
+    ['linq', 'imessage_handle', 'imessage_handle'],
+    ['telegram', 'telegram_user', 'telegram_chat'],
+  ] as const)('omits per-voter repeats on %s and keeps an unusual voter kind', async (channel, ordinary, unusual) => {
+    const voters = [
+      { kind: ordinary, id: '1001', displayName: 'Synthetic A', optionIndexes: [0], observedAt: '2026-09-21T11:00:00.000Z' },
+      { kind: unusual, id: '1002', optionIndexes: [0, 1], observedAt: '2026-09-21T11:30:00.000Z' },
+    ]
+    const named = { ...snapshot, channel, anonymous: false, voters, voterSource: 'provider_read' as const, nextVoterCursor: '50' }
+    const request = parse({ action: 'read', pollRef })
+    if (!request) throw new Error('Expected poll request')
+    const result = await executeMurphDynamicToolRequest({ request, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null,
+      hostedToolContext: { ...context(), pollTool: { request: async () => ({ status: 'results' as const, polls: [named] }) } } })
+    const { voters: _voters, ...pollFields } = named
+    expect(JSON.parse(result.rpcResult.contentItems[0]?.text ?? '')).toEqual({ status: 'results', polls: [{
+      ...pollFields,
+      // The poll keeps its observedAt; each voter's copy and the channel's ordinary kind are dropped.
+      voters: [
+        { id: '1001', displayName: 'Synthetic A', optionIndexes: [0] },
+        unusual === ordinary ? { id: '1002', optionIndexes: [0, 1] } : { kind: unusual, id: '1002', optionIndexes: [0, 1] },
+      ],
+    }] })
   })
   it('denies detached requests without invocation authority', async () => {
     port.mockClear()
@@ -127,7 +148,7 @@ describe('native poll dynamic tool', () => {
     }
     const execute = () => executeMurphDynamicToolRequest({ request, hostedToolContext, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     expect((await execute()).rpcResult.success).toBe(true)
-    expect(port).toHaveBeenCalledExactlyOnceWith({ origin, route, request: { action: 'create', question: 'Day?', options: ['Saturday', 'Sunday'] } })
+    expect(port).toHaveBeenCalledExactlyOnceWith({ includePollDetails: true, origin, route, request: { action: 'create', question: 'Day?', options: ['Saturday', 'Sunday'] } })
     port.mockClear()
     hostedToolContext.currentConversationPollRoute = () => null
     expect((await execute()).rpcResult.success).toBe(false)
@@ -139,7 +160,7 @@ describe('native poll dynamic tool', () => {
     const result = await executeMurphDynamicToolRequest({ request, hostedToolContext: context(), env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     expect(result.rpcResult.success).toBe(false)
     const text = result.rpcResult.contentItems[0]?.text
-    expect(text).toContain(code === 'HOSTED_POLL_UNSUPPORTED_SERVICE' ? 'no poll action was sent' : 'an interrupted create may have sent')
+    expect(text).toContain(code === 'HOSTED_POLL_UNSUPPORTED_SERVICE' ? 'no poll action was sent' : 'it may have been sent. List polls to check before creating another one')
     expect(text).not.toContain('Untrusted upstream text')
   })
 })

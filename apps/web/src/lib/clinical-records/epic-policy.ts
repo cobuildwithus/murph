@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
 
 import registrationEvidence from "./epic-registration.v1.json";
@@ -513,7 +514,6 @@ export function buildEpicBetaRetrievalPlan(input: {
     slices: (input.hospitalApprovedImports ? QUERIES : EPIC_AUTOMATIC_QUERIES)
       .filter((query) => requestedResourceTypes.has(query.resourceType)).map((query) =>
       buildActiveRetrievalSlice({
-        frozenAt: input.frozenAt,
         pageCount: input.pageCount,
         query,
       }),
@@ -524,14 +524,22 @@ export function buildEpicBetaRetrievalPlan(input: {
 /** Recent clinical dates reduce daily work; every seventh check includes older corrections. */
 export function buildEpicDailyRetrievalPlan(input: {
   previous: ClinicalFhirRetrievalPlan; now: Date; generation: number;
-}): ClinicalFhirRetrievalPlan {
+}): ClinicalFhirRetrievalPlan | null {
   const from = new Date(input.now.getTime() - 7 * 86_400_000).toISOString();
   const to = new Date(input.now.getTime() + 86_400_000).toISOString();
+  const queries = input.previous.slices
+    .map(slice => QUERIES.find(query => query.queryScopeId === slice.queryScopeId))
+    .filter(query => query !== undefined);
+  const skipped = input.previous.slices.length - queries.length;
+  if (skipped > 0) console.warn("Skipped retired medical-record queries in a daily plan.", { skipped });
+  if (queries.length === 0) return null;
   return clinicalFhirRetrievalPlanSchema.parse({
     schemaVersion: input.previous.schemaVersion,
-    slices: input.previous.slices.map((slice) => {
-      const query = requireActiveQueryForScope(slice.queryScopeId);
-      const identity = { resourceType: slice.resourceType, queryScopeId: slice.queryScopeId, queryFingerprint: slice.queryFingerprint };
+    slices: queries.map(query => {
+      const identity = buildActiveRetrievalSlice({
+        pageCount: EPIC_BETA_FHIR_PAGE_COUNT,
+        query,
+      });
       return query.legacyWindowParameter && input.generation % 7 !== 0
         ? { ...identity, coverage: "bounded-window", sliceId: `daily-${input.now.toISOString().slice(0, 10)}`, from, to }
         : { ...identity, coverage: "whole-family", sliceId: "whole" };
@@ -665,7 +673,7 @@ function registrationApi(
 function requireActiveQueriesForResource(resourceType: string): EpicQuery[] {
   const queries = QUERIES.filter((candidate) => candidate.resourceType === resourceType);
   if (queries.length === 0) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `FHIR resource type ${resourceType} is outside the active Epic beta acquisition policy.`,
     );
   }
@@ -675,7 +683,7 @@ function requireActiveQueriesForResource(resourceType: string): EpicQuery[] {
 function requireActiveQueryForScope(queryScopeId: string): EpicQuery {
   const query = QUERIES.find((candidate) => candidate.queryScopeId === queryScopeId);
   if (!query) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `FHIR query scope ${queryScopeId} is outside the active Epic beta acquisition policy.`,
     );
   }
@@ -683,7 +691,6 @@ function requireActiveQueryForScope(queryScopeId: string): EpicQuery {
 }
 
 function buildActiveRetrievalSlice(input: {
-  frozenAt: Date;
   pageCount: string;
   query: EpicQuery;
 }): ClinicalFhirRetrievalSlice {
@@ -705,7 +712,7 @@ function buildActiveRetrievalSlice(input: {
 
 function requireEpicBetaResourceType(value: string): EpicBetaResourceType {
   if (!isEpicBetaResourceType(value)) {
-    throw new TypeError(
+    throw new ContractValidationError(
       `FHIR resource type ${value} is outside the active Epic beta acquisition policy.`,
     );
   }
@@ -715,7 +722,7 @@ function requireEpicBetaResourceType(value: string): EpicBetaResourceType {
 
 function assertValidFrozenAt(value: Date): void {
   if (!Number.isFinite(value.getTime()))
-    throw new TypeError("Epic retrieval plan requires a valid frozen timestamp.");
+    throw new ContractValidationError("Epic retrieval plan requires a valid frozen timestamp.");
 }
 
 function scopeGrantsEpicOperation(

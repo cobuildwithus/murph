@@ -9,7 +9,7 @@ export interface CachedUnwrappedHostedDomainRoot {
 
 type HostedDomainRootUnwrapCache = Map<string, Promise<CachedUnwrappedHostedDomainRoot>>;
 
-const hostedDomainRootUnwrapCacheStorage = new AsyncLocalStorage<HostedDomainRootUnwrapCache>();
+const hostedDomainRootUnwrapCacheStorage = new AsyncLocalStorage<{ cache?: HostedDomainRootUnwrapCache }>();
 const hostedDomainRootProviderCallsDisabledStorage = new AsyncLocalStorage<boolean>();
 
 /**
@@ -24,7 +24,7 @@ const hostedDomainRootProviderCallsDisabledStorage = new AsyncLocalStorage<boole
 export async function runWithHostedDomainRootUnwrapCache<TResult>(
   run: () => Promise<TResult>,
 ): Promise<TResult> {
-  if (hostedDomainRootUnwrapCacheStorage.getStore()) {
+  if (getHostedDomainRootUnwrapCache()) {
     return run();
   }
 
@@ -41,9 +41,12 @@ export async function runWithFreshHostedDomainRootUnwrapCache<TResult>(
   run: () => Promise<TResult>,
 ): Promise<TResult> {
   const cache: HostedDomainRootUnwrapCache = new Map();
+  const scope: { cache?: HostedDomainRootUnwrapCache } = { cache };
   try {
-    return await hostedDomainRootUnwrapCacheStorage.run(cache, run);
+    return await hostedDomainRootUnwrapCacheStorage.run(scope, run);
   } finally {
+    // Detached callbacks can inherit the async context after the response.
+    delete scope.cache;
     for (const pending of cache.values()) {
       void pending.then(
         (unwrapped) => {
@@ -57,7 +60,7 @@ export async function runWithFreshHostedDomainRootUnwrapCache<TResult>(
 }
 
 export function getHostedDomainRootUnwrapCache(): HostedDomainRootUnwrapCache | undefined {
-  return hostedDomainRootUnwrapCacheStorage.getStore();
+  return hostedDomainRootUnwrapCacheStorage.getStore()?.cache;
 }
 
 /**
@@ -78,7 +81,7 @@ export function areHostedDomainRootProviderCallsDisabled(): boolean {
 
 // Non-sliding retention from successful unwrap, not last use. At most 4 KiB of
 // process-owned plaintext roots (plus independent request/caller copies).
-export const HOSTED_INGRESS_ROOT_CACHE_TTL_MS = 5 * 60_000;
+export const HOSTED_INGRESS_ROOT_CACHE_TTL_MS = 30 * 60_000;
 export const HOSTED_INGRESS_ROOT_CACHE_MAX_ENTRIES = 128;
 
 interface CachedHostedIngressRootKey {

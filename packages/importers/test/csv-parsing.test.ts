@@ -21,6 +21,10 @@ test.each([
   ["naive fractional wall time", "2024-02-29 07:30:00.12", "America/Los_Angeles", "2024-02-29T15:30:00.120Z"],
   ["explicit GMT text", "Mon, 01 Jan 2024 00:00:00 GMT", "UTC", "2024-01-01T00:00:00.000Z"],
   ["invalid calendar date", "2023-02-29 07:30:00", "UTC", undefined],
+  ["spring gap", "2026-03-29 02:15:00", "Europe/Paris", undefined],
+  ["before spring gap", "2026-03-29 01:15:00", "Europe/Paris", "2026-03-29T00:15:00.000Z"],
+  ["after spring gap", "2026-03-29 03:15:00", "Europe/Paris", "2026-03-29T01:15:00.000Z"],
+  ["invalid offset calendar date", "2025-04-31T05:00:00-04:00", "UTC", undefined],
   ["invalid clock", "2024-01-01 25:30:00", "UTC", undefined],
   ["invalid Date", new Date(Number.NaN), "UTC", undefined],
   ["unrecognized text", "not a timestamp", "UTC", undefined],
@@ -41,4 +45,11 @@ test("parses CSV and plans a workout without loading sample planning or the vaul
   assert.equal(plan.importable, true);
   assert.equal(plan.sessions.length, 1);
   assert.equal(plan.sessions[0]?.occurredAt, "2026-03-12T07:00:00.000Z");
+});
+
+test("preserves tab delimiters instead of treating them as blank text", () => {
+  assert.deepEqual(parseDelimitedRows("time\tvalue\n2026-01-01T00:00:00Z\t7", "\t"), [
+    ["time", "value"], ["2026-01-01T00:00:00Z", "7"],
+  ]);
+  assert.throws(() => parseDelimitedRows("a,b", ""), /single character/);
 });

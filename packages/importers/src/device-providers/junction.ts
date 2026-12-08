@@ -1,4 +1,7 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { providerReportedRun, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   extractIsoDatePrefix,
@@ -42,6 +45,7 @@ import {
   slugify,
   stringId,
   trimToLength,
+  eligibleWorkoutSource,
 } from "./shared-normalization.ts";
 import {
   JUNCTION_ALLOWED_SUMMARY_RESOURCES,
@@ -122,6 +126,7 @@ import {
   normalizeJunctionSourceProviderSlug,
   readJunctionSourceProviderSlug,
   resolveJunctionOrigin,
+  attestedJunctionAppId,
   type JunctionOriginFallback,
 } from "./junction-origin.ts";
 import {
@@ -148,18 +153,12 @@ import type {
   DeviceProviderNormalizationContext,
   NormalizedDeviceBatch,
 } from "./types.ts";
-import {
-  applyJunctionCanonicalCoverageFence,
-  type JunctionCanonicalCoverageFence,
-} from "./junction-canonical-coverage.ts";
 import { JUNCTION_DEVICE_PROVIDER_DESCRIPTOR } from "./provider-descriptors.ts";
 
 export {
   deriveJunctionCanonicalCoverageEvidence,
-  type JunctionCanonicalCoverageDerivationOptions,
   type JunctionCanonicalCoverageEvent,
   type JunctionCanonicalCoverageEvidence,
-  type JunctionCanonicalCoverageFence,
 } from "./junction-canonical-coverage.ts";
 
 export {
@@ -196,6 +195,8 @@ export interface JunctionCompanionHrvRmssdSnapshotEntry {
 }
 
 export interface JunctionSnapshotInput {
+  connectionId?: string | null;
+  preparedWorkoutEvidence?: boolean;
   accountId?: string | number;
   importedAt?: string | number | Date;
   windowStart?: string | number | Date;
@@ -206,8 +207,6 @@ export interface JunctionSnapshotInput {
   summaries?: Record<string, unknown>;
   timeseries?: Record<string, unknown>;
   companionHrvRmssd?: JunctionCompanionHrvRmssdSnapshotEntry;
-  canonicalCoverageFence?: JunctionCanonicalCoverageFence;
-  canonicalCoverageProviderPulledAt?: string;
 }
 
 export type JunctionTimeseriesWindowKind = "calendar_day" | "precise";
@@ -250,7 +249,12 @@ type TimestampSemantics = NonNullable<DeviceDataOrigin["timestampSemantics"]>;
 type MealNutritionTotals = NonNullable<MealNutrition["totals"]>;
 type MealNutritionTotalKey = keyof MealNutritionTotals;
 
+const junctionWorkoutEvidenceSchema = z.object({
+  scopedInstanceId: z.string().regex(/^source-[0-9a-f]{24}$/u).nullish(),
+  accountKey: z.string().regex(/^[0-9a-f]{16}$/u).optional(), recorder: z.string().nullish(), revoked: z.boolean(),
+});
 interface ResourceContext {
+  workoutEvidence?: z.infer<typeof junctionWorkoutEvidenceSchema>;
   resource: string;
   resourceSlug: string;
   identityKind: "summary" | "timeseries";
@@ -265,6 +269,9 @@ interface ResourceContext {
 }
 
 interface NormalizationContext {
+  workoutConnectionId?: string;
+  workoutAccount?: string;
+  preparedWorkoutEvidence?: boolean;
   defaultTimeZone?: string;
   importedAt?: string;
   windowStart?: string;
@@ -305,6 +312,8 @@ interface MetricDescriptor {
 }
 
 const junctionSnapshotSchema = z.object({
+  connectionId: z.string().nullish(),
+  preparedWorkoutEvidence: z.boolean().optional(),
   accountId: z.union([z.string(), z.number()]).optional(),
   importedAt: z.union([z.string(), z.number(), z.date()]).optional(),
   windowStart: z.union([z.string(), z.number(), z.date()]).optional(),
@@ -321,11 +330,6 @@ const junctionSnapshotSchema = z.object({
   summaries: z.record(z.string(), z.unknown()).optional(),
   timeseries: z.record(z.string(), z.unknown()).optional(),
   companionHrvRmssd: z.unknown().optional(),
-  canonicalCoverageFence: z.object({
-    coverageBoundaryByResource: z.record(z.string(), z.string().nullable()),
-    sourceProviderSlug: z.string(),
-  }).strict().optional(),
-  canonicalCoverageProviderPulledAt: z.string().optional(),
 }).catchall(z.unknown());
 
 const junctionCompanionHrvRmssdSnapshotEntrySchema = z.object({
@@ -542,6 +546,7 @@ const JUNCTION_GENERIC_SUMMARY_ID_PATHS = [
   "providerId",
   "provider_id",
 ] as const;
+const JUNCTION_SLEEP_CYCLE_SLEEP_ID_PATHS = ["sleep_id", "sleepId"] as const;
 const JUNCTION_RECORD_POINT_TIMESTAMP_PATHS = [
   "observedAtRaw",
   "observed_at_raw",
@@ -1122,6 +1127,7 @@ interface JunctionSleepStageAggregate {
   parentResourceId: string;
   recordedAt?: string;
   resourceContext: ResourceContext;
+  sleepId?: string;
   stage: JunctionSleepStage;
   startAt: string;
   timestamp: ReturnType<typeof resolveRecordTimestamp>;
@@ -1137,6 +1143,7 @@ interface JunctionSleepTotalAggregate {
   parentResourceId: string;
   recordedAt?: string;
   resourceContext: ResourceContext;
+  sleepId?: string;
   startAt: string;
   timestamp: ReturnType<typeof resolveRecordTimestamp>;
   timeZone?: string;
@@ -1172,6 +1179,7 @@ interface JunctionSleepStageAggregateBucket {
   parentResourceId: string;
   recordedAt?: string;
   resourceContext: ResourceContext;
+  sleepId?: string;
   startAt: string;
   timestamp: ReturnType<typeof resolveRecordTimestamp>;
   timeZone?: string;
@@ -1180,6 +1188,7 @@ interface JunctionSleepStageAggregateBucket {
 interface JunctionSleepSummaryStageMetricOwner {
   endAt: string;
   metric: string;
+  sleepId?: string;
   sourceInstanceId?: string;
   sourceProviderSlug: string;
   sourceType?: string;
@@ -1206,7 +1215,7 @@ function parseJunctionCompanionHrvRmssdSnapshotEntry(
     .update(serializeCompanionHrvRmssdObservation(observation))
     .digest("hex");
   if (admissionId !== expectedAdmissionId) {
-    throw new TypeError("Companion HRV admission identity did not match its observation.");
+    throw new ContractValidationError("Companion HRV admission identity did not match its observation.");
   }
 
   return { admissionId, observation };
@@ -1230,7 +1239,11 @@ export function normalizeJunctionSnapshot(
     const normalized = asPlainObject(connection);
     return normalized ? [normalized] : [];
   });
+  const connectionId = providerContext.connectionId ?? snapshot.connectionId ?? undefined;
   const context: NormalizationContext = {
+    workoutConnectionId: connectionId,
+    workoutAccount: accountId ? shortHash(["account", accountId]) : connectionId && shortHash(["connection", connectionId]),
+    preparedWorkoutEvidence: snapshot.preparedWorkoutEvidence,
     defaultTimeZone: providerContext.defaultTimeZone,
     importedAt,
     windowStart,
@@ -1250,10 +1263,6 @@ export function normalizeJunctionSnapshot(
   normalizeSummaries(snapshot.summaries, context);
   normalizeTimeseries(snapshot.timeseries, context);
   normalizeCompanionHrvRmssd(companionHrvRmssd, context);
-  applyJunctionCanonicalCoverageFence(
-    events,
-    snapshot.canonicalCoverageFence,
-  );
   finalizeJunctionTemporalAuthoritativeSets(context);
   assertJunctionTimeseriesOutputBounds({
     eventCount: events.length,
@@ -1596,15 +1605,17 @@ function normalizeSummaries(
           resourceSlug,
         })
       : new Map<number, string>();
-    pushEvidencePart(
-      context.evidenceParts,
-      createEvidencePart(
-        evidencePartRole,
-        `${evidencePartRole}.json`,
-        preparedMenstrualCycle?.evidence
-          ?? buildRawResourcePayload(resource, payload, context.connectionsByKey),
-      ),
-    );
+    if (resource !== "activity") {
+      pushEvidencePart(
+        context.evidenceParts,
+        createEvidencePart(
+          evidencePartRole,
+          `${evidencePartRole}.json`,
+          preparedMenstrualCycle?.evidence
+            ?? buildRawResourcePayload(resource, payload, context.connectionsByKey),
+        ),
+      );
+    }
 
     if (preparedMenstrualCycle) {
       preparedMenstrualCycle.cycles.forEach((cycle, index) => {
@@ -1634,6 +1645,9 @@ function normalizeSummaries(
       continue;
     }
 
+    // One part per activity record identity; repeats of one identity share it.
+    const activityRecordsByRole = new Map<string, PlainObject[]>();
+    const unattributedActivityRecords: PlainObject[] = [];
     const resolvedEntries = entries.flatMap(({ entry, originFallback }, index): JunctionResolvedResourceEntry[] => {
       const resourceContext = buildResourceContext({
         entry,
@@ -1648,11 +1662,43 @@ function normalizeSummaries(
       });
 
       if (!resourceContext) {
+        if (resource === "activity") {
+          unattributedActivityRecords.push(withoutCollectionWrappers(entry));
+        }
         return [];
+      }
+
+      if (resource === "activity") {
+        const timestamp = resolveRecordTimestamp(entry, context, resourceContext.sourceProviderSlug);
+        const role = `${evidencePartRole}:${buildStableSummaryResourceId(resourceContext, entry, timestamp)}`;
+        resourceContext.evidenceRoles = [role];
+        const record = buildRawActivitySummaryRecord(entry, resourceContext);
+        const records = activityRecordsByRole.get(role) ?? [];
+        if (!records.some((existing) => isDeepStrictEqual(existing, record))) {
+          records.push(record);
+        }
+        activityRecordsByRole.set(role, records);
       }
 
       return [{ entry, resourceContext }];
     });
+    for (const [role, records] of activityRecordsByRole) {
+      pushEvidencePart(
+        context.evidenceParts,
+        createEvidencePart(role, `${role}.json`, records.length === 1 ? records[0] : records),
+      );
+    }
+    if (unattributedActivityRecords.length > 0) {
+      // Records without source attribution produce no events; keep their raw evidence.
+      pushEvidencePart(
+        context.evidenceParts,
+        createEvidencePart(
+          evidencePartRole,
+          `${evidencePartRole}.json`,
+          buildRawResourcePayload(resource, unattributedActivityRecords, context.connectionsByKey),
+        ),
+      );
+    }
 
     if (resource === "sleep_cycle") {
       pushSleepCycleEntries(resolvedEntries, context, sleepSummaryMetricOwners);
@@ -1748,6 +1794,7 @@ function collectJunctionSleepSummaryMetricOwners(
       owners.push(stripUndefined({
         endAt,
         metric: metric.metric,
+        sleepId: firstStringFromPaths(entry, JUNCTION_GENERIC_SUMMARY_ID_PATHS),
         sourceInstanceId: resourceContext.origin.sourceInstanceId ?? undefined,
         sourceProviderSlug: resourceContext.sourceProviderSlug,
         sourceType: resourceContext.origin.sourceType,
@@ -2320,6 +2367,41 @@ function normalizeTimeseries(
   }
 }
 
+/** Select only after the provider has collected the adjacent UTC days completely.
+ * Keep malformed intervals for the strict repair validator; never turn them
+ * into an authoritative empty day by filtering them out here. */
+export function selectJunctionSparseCalendarDayRecords(
+  records: readonly unknown[],
+  input: { dayKey: string; sourceProviderSlug: string; defaultTimeZone?: string },
+): unknown[] {
+  return records.filter((record) => {
+    const entry = asPlainObject(record);
+    if (!entry) return true;
+    // The SDK decodes endpoints as Dates before snapshot sanitization. Resolve
+    // them here too so valid adjacent rows cannot bypass day selection.
+    const startRaw = firstJunctionCalendarSelectionTimestamp(entry, JUNCTION_INTERVAL_START_TIMESTAMP_PATHS);
+    const startAt = resolveSafeTimestamp(startRaw);
+    const endRaw = firstJunctionCalendarSelectionTimestamp(entry, JUNCTION_INTERVAL_END_TIMESTAMP_PATHS);
+    const endAt = resolveSafeTimestamp(endRaw);
+    if (!startRaw || !startAt || !endAt || Date.parse(endAt) < Date.parse(startAt)) return true;
+    const timestamp = resolveJunctionSparseIntervalTimestamp(entry, startRaw, {}, input.sourceProviderSlug);
+    const { dayKey } = resolveJunctionTimeseriesAggregateDay(entry, timestamp, startAt, input.defaultTimeZone);
+    // Only a neighboring calendar day is covered by the collected envelope.
+    // Contradictory distant calendar metadata must still fail strict validation.
+    const calendarShift = dayKey ? Math.abs(Date.parse(dayKey) - Date.parse(startAt.slice(0, 10))) : Number.NaN;
+    return !dayKey || calendarShift > 86_400_000 || dayKey === input.dayKey;
+  });
+}
+
+function firstJunctionCalendarSelectionTimestamp(entry: PlainObject, paths: readonly string[]): string | undefined {
+  for (const path of paths) {
+    const value = readPath(entry, path);
+    const raw = value instanceof Date ? normalizeTimestamp(value) : stringId(value);
+    if (raw) return raw;
+  }
+  return undefined;
+}
+
 function assertJunctionSparseCalendarRepairRowsValid(input: {
   context: NormalizationContext;
   descriptor: JunctionDailyTimeseriesDescriptor;
@@ -2341,6 +2423,14 @@ function assertJunctionSparseCalendarRepairRowsValid(input: {
     return;
   }
 
+  const skippedValues = new Map<string, {
+    reason: string;
+    sourceProvider?: string;
+    sourceTypeKind: string;
+    unitKind?: string;
+    valueRange?: string;
+    count: number;
+  }>();
   for (const [index, { entry, originFallback }] of entries.entries()) {
     const resourceContext = buildResourceContext({
       entry,
@@ -2352,8 +2442,11 @@ function assertJunctionSparseCalendarRepairRowsValid(input: {
       fallbackArtifactRole: `junction-timeseries-reading-${input.resourceSlug}`,
       context: input.context,
     });
-    const providerValue = finiteNumber(firstValueFromPaths(entry, input.descriptor.valuePaths));
-    const value = input.descriptor.normalizeValue(providerValue, entry);
+    const providerRawValue = firstValueFromPaths(entry, input.descriptor.valuePaths);
+    const providerValue = finiteNumber(providerRawValue);
+    const valueDiagnostic = junctionSparseIntervalValueDiagnostic(
+      entry, input.descriptor, providerRawValue, providerValue,
+    );
     const startRaw = firstStringFromPaths(entry, JUNCTION_INTERVAL_START_TIMESTAMP_PATHS);
     const endRaw = firstStringFromPaths(entry, JUNCTION_INTERVAL_END_TIMESTAMP_PATHS);
     const startAt = resolveSafeTimestamp(startRaw);
@@ -2366,42 +2459,116 @@ function assertJunctionSparseCalendarRepairRowsValid(input: {
           resourceContext.sourceProviderSlug,
         )
       : null;
-    const dayKey = timestamp && startAt
-      ? resolveJunctionTimeseriesAggregateDayKey(
+    const calendarDay = timestamp && startAt
+      ? resolveJunctionTimeseriesAggregateDay(
           entry,
           timestamp,
           startAt,
           input.context.defaultTimeZone,
         )
-      : undefined;
-    const valid = resourceContext !== null
-      && providerValue !== undefined
-      && value !== undefined
-      && startRaw !== undefined
-      && endRaw !== undefined
-      && startAt !== undefined
-      && endAt !== undefined
-      && Date.parse(endAt) >= Date.parse(startAt)
-      && dayKey === expectation.dayKey
-      && resourceContext.sourceProviderSlug === expectation.sourceProviderSlug
-      && (expectation.sourceType == null
-        || resourceContext.origin.sourceType === expectation.sourceType)
-      && (expectation.sourceInstanceId == null
-        || resourceContext.origin.sourceInstanceId === expectation.sourceInstanceId);
-    if (!valid) {
+      : { dayKey: undefined, basis: "missing" as const };
+    const { dayKey } = calendarDay;
+    const reason = junctionSparseCalendarRowFailureReason({
+      resourceContext, startRaw, endRaw, startAt, endAt, dayKey, expectation,
+      valueReason: valueDiagnostic.reason,
+    });
+    if (reason?.startsWith("sparse_interval.value_")) {
+      // The ordinary sparse reader already omits values it cannot normalize.
+      // Count those omissions here so a single bad value cannot retain a whole
+      // calendar job indefinitely or disappear without an operational trace.
+      const sourceType = resourceContext?.origin.sourceType;
+      const sourceTypeKind = sourceType === "app" || sourceType === "watch" || sourceType === "ring"
+        ? sourceType : "other";
+      const diagnostic = {
+        reason,
+        sourceProvider: normalizeKnownJunctionSourceProviderSlug(resourceContext?.sourceProviderSlug),
+        sourceTypeKind,
+        unitKind: valueDiagnostic.unitKind,
+        valueRange: valueDiagnostic.valueRange,
+      };
+      const key = JSON.stringify(diagnostic);
+      const previous = skippedValues.get(key);
+      skippedValues.set(key, { ...diagnostic, count: (previous?.count ?? 0) + 1 });
+      continue;
+    }
+    if (reason) {
       throw junctionCalendarRefreshNormalizationError(
-        "sparse_interval.row_incomplete",
+        reason,
         {
+          ...valueDiagnostic,
           rowOrdinal: index + 1,
+          recordExpanded: Boolean(originFallback),
           sourceProvider: normalizeKnownJunctionSourceProviderSlug(
             resourceContext?.sourceProviderSlug,
           ),
           timestampKind: classifyJunctionNormalizationTimestampKind(startRaw),
           timestampSemantics: timestamp?.timestampSemantics,
+          ...junctionCalendarDayDiagnostic(reason, calendarDay, startRaw, startAt, expectation.dayKey),
         },
       );
     }
   }
+  for (const diagnostic of skippedValues.values()) {
+    console.warn("Junction sparse calendar values skipped after validation.", diagnostic);
+  }
+}
+
+function junctionSparseCalendarRowFailureReason(input: {
+  resourceContext: ResourceContext | null;
+  startRaw?: string;
+  endRaw?: string;
+  startAt?: string;
+  endAt?: string;
+  dayKey?: string;
+  expectation: JunctionSparseCalendarRepairExpectation;
+  valueReason?: JunctionCalendarRefreshNormalizationFailureReason;
+}): JunctionCalendarRefreshNormalizationFailureReason | undefined {
+  const { resourceContext, startRaw, endRaw, startAt, endAt, dayKey, expectation, valueReason } = input;
+  // Establish source and day authority before allowing the sparse reader to
+  // skip a bad value. Report only the first failed predicate.
+  return resourceContext === null ? "sparse_interval.source_context_missing"
+    : startRaw === undefined ? "sparse_interval.start_missing"
+    : endRaw === undefined ? "sparse_interval.end_missing"
+    : startAt === undefined ? "sparse_interval.start_invalid"
+    : endAt === undefined ? "sparse_interval.end_invalid"
+    : Date.parse(endAt) < Date.parse(startAt) ? "sparse_interval.end_before_start"
+    : dayKey !== expectation.dayKey ? "sparse_interval.day_mismatch"
+    : resourceContext.sourceProviderSlug !== expectation.sourceProviderSlug ? "sparse_interval.provider_mismatch"
+    : expectation.sourceType != null && resourceContext.origin.sourceType !== expectation.sourceType
+      ? "sparse_interval.source_type_mismatch"
+    : expectation.sourceInstanceId != null && resourceContext.origin.sourceInstanceId !== expectation.sourceInstanceId
+      ? "sparse_interval.source_instance_mismatch"
+    : valueReason;
+}
+
+function junctionSparseIntervalValueDiagnostic(
+  entry: PlainObject,
+  descriptor: JunctionDailyTimeseriesDescriptor,
+  rawValue: unknown,
+  numeric: number | undefined,
+): Partial<Pick<JunctionCalendarRefreshNormalizationDiagnostic, "reason" | "valueKind" | "valueRange" | "unitKind">> {
+  const value = descriptor.normalizeValue(numeric, entry);
+  if (numeric !== undefined && value !== undefined) return {};
+  const unit = firstValueFromPaths(entry, ["unit", "units", "valueUnit", "value_unit"]);
+  const normalizedUnit = typeof unit === "string" ? unit.trim().toLowerCase() : "";
+  return {
+    reason: rawValue == null ? "sparse_interval.value_missing"
+      : typeof rawValue === "number" && !Number.isFinite(rawValue) ? "sparse_interval.value_not_finite"
+        : numeric === undefined ? "sparse_interval.value_non_numeric" : "sparse_interval.value_out_of_range",
+    valueKind: rawValue == null ? "missing"
+      : typeof rawValue === "number" && !Number.isFinite(rawValue) ? "non_finite"
+        : numeric === undefined ? "non_numeric"
+          : typeof rawValue === "string" ? "numeric_string" : "number",
+    // All three sparse interval validators accept 0..max. Reuse them to bucket
+    // rejected values without duplicating their bounds or changing admission.
+    valueRange: numeric === undefined ? undefined
+      : numeric < 0 ? "below_range"
+        : descriptor.normalizeValue(numeric / 10, entry) !== undefined ? "above_range_up_to_10x"
+          : descriptor.normalizeValue(numeric / 1000, entry) !== undefined ? "above_range_10x_to_1000x"
+            : "above_range_over_1000x",
+    unitKind: unit == null ? "missing"
+      : (["g", "mg", "ml", "l", "min", "s"] as const).find((known) => known === normalizedUnit) ?? "other",
+  };
 }
 
 export type JunctionCalendarRefreshNormalizationFailureReason =
@@ -2412,6 +2579,20 @@ export type JunctionCalendarRefreshNormalizationFailureReason =
   | "source_context.unresolved"
   | "source_day.outside_authorized_day"
   | "sparse_interval.row_incomplete"
+  | "sparse_interval.source_context_missing"
+  | "sparse_interval.value_missing"
+  | "sparse_interval.value_non_numeric"
+  | "sparse_interval.value_not_finite"
+  | "sparse_interval.value_out_of_range"
+  | "sparse_interval.start_missing"
+  | "sparse_interval.end_missing"
+  | "sparse_interval.start_invalid"
+  | "sparse_interval.end_invalid"
+  | "sparse_interval.end_before_start"
+  | "sparse_interval.day_mismatch"
+  | "sparse_interval.provider_mismatch"
+  | "sparse_interval.source_type_mismatch"
+  | "sparse_interval.source_instance_mismatch"
   | "temporal.local_time_ambiguous_or_nonexistent"
   | "temporal.timestamp_invalid"
   | "temporal.timestamp_missing_or_non_string"
@@ -2427,12 +2608,17 @@ export type JunctionNormalizationTimestampKind =
 export interface JunctionCalendarRefreshNormalizationDiagnostic {
   reason: JunctionCalendarRefreshNormalizationFailureReason;
   rowOrdinal?: number;
+  recordExpanded?: boolean;
   sourceProvider?: string;
   timestampKind?: JunctionNormalizationTimestampKind;
   timestampSemantics?: TimestampSemantics;
+  dayBasis?: "explicit_calendar" | "timestamp_calendar" | "source_offset" | "vault_timezone" | "utc" | "missing";
+  utcDayRelation?: "before" | "equal" | "after" | "missing";
+  resolvedDayRelation?: "before" | "equal" | "after" | "missing";
   valueKind?: "missing" | "non_numeric" | "non_finite" | "numeric_string" | "number";
-  valueRange?: "negative" | "zero" | "fraction" | "percentage" | "above_percentage";
-  unitKind?: "missing" | "percent" | "ratio" | "other";
+  valueRange?: "negative" | "zero" | "fraction" | "percentage" | "above_percentage"
+    | "below_range" | "above_range_up_to_10x" | "above_range_10x_to_1000x" | "above_range_over_1000x";
+  unitKind?: "missing" | "percent" | "ratio" | "other" | "g" | "mg" | "ml" | "l" | "min" | "s";
 }
 
 export class JunctionSparseCalendarRepairNormalizationError extends Error {
@@ -5594,7 +5780,7 @@ function pushJunctionSparseIntervalReadings(
 function resolveJunctionSparseIntervalTimestamp(
   entry: PlainObject,
   startRaw: string,
-  context: NormalizationContext,
+  context: Pick<NormalizationContext, "importedAt" | "windowEnd" | "windowStart">,
   sourceProviderSlug: string,
 ): ReturnType<typeof resolveRecordTimestamp> {
   const startAt = resolveSafeTimestamp(startRaw);
@@ -6083,6 +6269,24 @@ function buildJunctionBloodPressureReadingIdentityHash(input: {
   ]);
 }
 
+// Expanded entries inherit collection wrappers; retaining those would copy the whole window.
+function withoutCollectionWrappers(entry: PlainObject): PlainObject {
+  const record = { ...entry };
+  for (const key of JUNCTION_NESTED_RESOURCE_ENTRY_KEYS) {
+    delete record[key];
+  }
+  return record;
+}
+
+function buildRawActivitySummaryRecord(entry: PlainObject, resourceContext: ResourceContext): PlainObject {
+  return stripUndefined({
+    ...asPlainObject(buildRawResourcePayload("activity", withoutCollectionWrappers(entry))),
+    sourceProviderSlug: resourceContext.sourceProviderSlug,
+    sourceType: resourceContext.origin.sourceType,
+    sourceInstanceId: resourceContext.origin.sourceInstanceId,
+  });
+}
+
 function buildRawResourcePayload(
   resource: string,
   payload: unknown,
@@ -6254,13 +6458,9 @@ function sanitizeJunctionRawSnapshot(snapshot: JunctionSnapshotInput): unknown {
   ].every((records) => Array.isArray(records) && records.length === 0);
 
   const {
-    canonicalCoverageFence: _canonicalCoverageFence,
-    canonicalCoverageProviderPulledAt: _canonicalCoverageProviderPulledAt,
     strictSparseCalendarRepair: _strictSparseCalendarRepair,
     ...sanitizedSnapshot
   } = sanitized;
-  void _canonicalCoverageFence;
-  void _canonicalCoverageProviderPulledAt;
   void _strictSparseCalendarRepair;
 
   return stripUndefined({
@@ -6529,6 +6729,7 @@ function pushSleepSummaryStageMetrics(
   const dayKey = startAt && endAt
     ? resolveSleepStageAnchorDayKey(endAt, timeZone, timestamp)
     : timestamp.dayKey ?? extractIsoDatePrefix(occurredAt) ?? undefined;
+  const sleepId = firstStringFromPaths(entry, JUNCTION_GENERIC_SUMMARY_ID_PATHS);
   for (const metric of SLEEP_STAGE_METRICS) {
     if (zeroedSummary && SLEEP_ASLEEP_STAGE_METRIC_NAMES.has(metric.metric)) {
       continue;
@@ -6537,17 +6738,21 @@ function pushSleepSummaryStageMetrics(
     if (!resolved) {
       continue;
     }
-    const externalRef = startAt && endAt
-      ? makeJunctionCanonicalSleepStageExternalRef(resourceContext, {
+    const sleepStageRefs = startAt && endAt
+      ? makeJunctionSleepStageExternalRefs(resourceContext, {
           coverageEndAt: endAt,
           coverageStartAt: startAt,
-          dayKey,
           metric: metric.metric,
-          timeZone,
+          sleepId,
         })
-      : makeJunctionExternalRef(resourceContext, entry, timestamp, metric.metric);
-    const legacyExternalRef = startAt && endAt
-      ? makeJunctionExternalRef(resourceContext, entry, timestamp, metric.metric)
+      : undefined;
+    const externalRef = sleepStageRefs?.externalRef
+      ?? makeJunctionExternalRef(resourceContext, entry, timestamp, metric.metric);
+    const legacyExternalRefs = sleepStageRefs
+      ? [
+          ...sleepStageRefs.legacyExternalRefs,
+          makeJunctionExternalRef(resourceContext, entry, timestamp, metric.metric),
+        ]
       : undefined;
 
     context.events.push(stripUndefined({
@@ -6560,7 +6765,7 @@ function pushSleepSummaryStageMetrics(
       title: metric.title,
       evidenceRoles: resourceContext.evidenceRoles,
       externalRef,
-      legacyExternalRefs: legacyExternalRef ? [legacyExternalRef] : undefined,
+      legacyExternalRefs,
       dataOrigin: buildDataOrigin(entry, resourceContext, timestamp, {
         normalizerVersion: JUNCTION_SLEEP_STAGE_SUMMARY_NORMALIZER_VERSION,
       }),
@@ -6627,11 +6832,7 @@ function pushSleepCycleEntries(
       source: "device",
       title: "Junction total sleep",
       evidenceRoles: aggregate.resourceContext.evidenceRoles,
-      externalRef: makeJunctionSleepAggregateExternalRef(
-        aggregate.resourceContext,
-        aggregate,
-        "sleep-total-minutes",
-      ),
+      ...makeJunctionSleepAggregateExternalRefs(aggregate, "sleep-total-minutes"),
       dataOrigin: buildDataOrigin(aggregate.dataOriginEntry, aggregate.resourceContext, aggregate.timestamp, {
         normalizerVersion: JUNCTION_SLEEP_UNSPECIFIED_TOTAL_NORMALIZER_VERSION,
       }),
@@ -6659,11 +6860,7 @@ function pushSleepCycleEntries(
       source: "device",
       title: metric.title,
       evidenceRoles: aggregate.resourceContext.evidenceRoles,
-      externalRef: makeJunctionSleepAggregateExternalRef(
-        aggregate.resourceContext,
-        aggregate,
-        metric.metric,
-      ),
+      ...makeJunctionSleepAggregateExternalRefs(aggregate, metric.metric),
       dataOrigin: buildDataOrigin(aggregate.dataOriginEntry, aggregate.resourceContext, aggregate.timestamp, {
         normalizerVersion: JUNCTION_SLEEP_STAGE_CYCLE_FALLBACK_NORMALIZER_VERSION,
       }),
@@ -6685,7 +6882,12 @@ function isSleepMetricOwnedBySleepSummary(
   return sleepSummaryStageMetricOwners.some((owner) =>
     owner.metric === metric &&
     sleepStageOwnerSourceMatchesAggregate(owner, aggregate) &&
-    sleepStageOwnerWindowMatchesAggregate(owner, aggregate)
+    (
+      sleepStageOwnerWindowMatchesAggregate(owner, aggregate)
+      // The provider can move a session's start or end between the summary
+      // and its stages; the session id still names one owner.
+      || (owner.sleepId !== undefined && owner.sleepId === aggregate.sleepId)
+    )
   );
 }
 
@@ -6728,6 +6930,8 @@ function collectJunctionSleepStageAggregates(
   if (!parentResourceId || !covered) {
     return;
   }
+  // The cycle names the sleep session its stages belong to.
+  const sleepId = firstStringFromPaths(entry, JUNCTION_SLEEP_CYCLE_SLEEP_ID_PATHS);
 
   const buckets = new Map<string, JunctionSleepStageAggregateBucket>();
   const entryAggregates = new Map<string, JunctionSleepStageAggregate>();
@@ -6764,6 +6968,7 @@ function collectJunctionSleepStageAggregates(
         parentResourceId,
         recordedAt: stageTimestamp.recordedAt,
         resourceContext,
+        sleepId,
         startAt: covered.coverageWindow.startAt,
         timestamp: stageTimestamp,
         timeZone: interval.timeZone,
@@ -6789,6 +6994,7 @@ function collectJunctionSleepStageAggregates(
         parentResourceId,
         recordedAt: stageTimestamp.recordedAt,
         resourceContext,
+        sleepId,
         startAt: covered.coverageWindow.startAt,
         timestamp: stageTimestamp,
         timeZone: interval.timeZone,
@@ -6820,6 +7026,7 @@ function collectJunctionSleepStageAggregates(
       parentResourceId,
       recordedAt: stageTimestamp.recordedAt,
       resourceContext,
+      sleepId,
       stage: interval.stage,
       startAt: covered.coverageWindow.startAt,
       timestamp: stageTimestamp,
@@ -6848,6 +7055,7 @@ function collectJunctionSleepStageAggregates(
         parentResourceId: bucket.parentResourceId,
         recordedAt: bucket.recordedAt,
         resourceContext: bucket.resourceContext,
+        sleepId: bucket.sleepId,
         stage,
         startAt: bucket.startAt,
         timestamp: bucket.timestamp,
@@ -6975,6 +7183,8 @@ function mergeSleepStageAggregateCandidate(
   aggregates.set(aggregateKey, {
     ...preferred,
     recordedAt,
+    // Two records covering one window keep a session id only when they agree.
+    sleepId: existing.sleepId === candidate.sleepId ? preferred.sleepId : undefined,
     timestamp: withTimestampOverride(preferred.timestamp, { recordedAt }),
   });
 }
@@ -6999,6 +7209,8 @@ function mergeSleepTotalAggregateCandidate(
   aggregates.set(aggregateKey, {
     ...preferred,
     recordedAt,
+    // Two records covering one window keep a session id only when they agree.
+    sleepId: existing.sleepId === candidate.sleepId ? preferred.sleepId : undefined,
     timestamp: withTimestampOverride(preferred.timestamp, { recordedAt }),
   });
 }
@@ -7359,43 +7571,55 @@ function hasSleepCycleCompactParentIdentity(entry: PlainObject, sourceProviderSl
     );
 }
 
-function makeJunctionSleepAggregateExternalRef(
-  resourceContext: ResourceContext,
+function makeJunctionSleepAggregateExternalRefs(
   aggregate: JunctionSleepStageAggregate | JunctionSleepTotalAggregate,
   metric: string,
-): DeviceExternalRefPayload {
-  return makeJunctionCanonicalSleepStageExternalRef(resourceContext, {
+): { externalRef: DeviceExternalRefPayload; legacyExternalRefs?: DeviceExternalRefPayload[] } {
+  const refs = makeJunctionSleepStageExternalRefs(aggregate.resourceContext, {
     coverageEndAt: aggregate.coverageEndAt,
     coverageStartAt: aggregate.coverageStartAt,
-    dayKey: aggregate.timestamp.dayKey,
     metric,
-    timeZone: aggregate.timeZone,
+    sleepId: aggregate.sleepId,
   });
+  return refs.legacyExternalRefs.length > 0
+    ? refs
+    : { externalRef: refs.externalRef };
 }
 
-function makeJunctionCanonicalSleepStageExternalRef(
+/**
+ * One owner for a sleep session's total and stage minutes, shared by the sleep
+ * summary and its sleep cycle. The provider's session id names it, so a
+ * session whose start or end is later rewritten revises the same records. The
+ * coverage window named it before, and still does when no session id came
+ * with the record; it stays as a legacy ref so stored records move across.
+ */
+function makeJunctionSleepStageExternalRefs(
   resourceContext: ResourceContext,
   input: {
     coverageEndAt: string;
     coverageStartAt: string;
-    dayKey?: string;
     metric: string;
-    timeZone?: string;
+    sleepId?: string;
   },
-): DeviceExternalRefPayload {
-  return makeProviderExternalRef(
+): { externalRef: DeviceExternalRefPayload; legacyExternalRefs: DeviceExternalRefPayload[] } {
+  const makeRef = (prefix: string, identity: readonly string[]) => makeProviderExternalRef(
     "junction",
     buildJunctionResourceType(resourceContext.sourceProviderSlug, "sleep"),
-    `sleep-stage-${shortHash([
+    `${prefix}-${shortHash([
       resourceContext.sourceProviderSlug,
       resourceContext.origin.sourceType,
       resourceContext.origin.sourceInstanceId,
-      input.coverageStartAt,
-      input.coverageEndAt,
+      ...identity,
     ])}`,
     undefined,
     slugify(input.metric, "value"),
   );
+  const windowRef = makeRef("sleep-stage", [input.coverageStartAt, input.coverageEndAt]);
+  // Core reads these two prefixes to tell a session ref from the window ref
+  // it supersedes.
+  return input.sleepId
+    ? { externalRef: makeRef("sleep-session", [input.sleepId]), legacyExternalRefs: [windowRef] }
+    : { externalRef: windowRef, legacyExternalRefs: [] };
 }
 
 function sleepStageMetricDescriptor(stage: JunctionSleepStage): Pick<MetricDescriptor, "metric" | "title"> {
@@ -7451,11 +7675,50 @@ function localDayKeyAtMs(timestampMs: number, timeZone: string): string | undefi
   }
 }
 
-function pushWorkoutSummary(
+const appleWorkoutApp = /^com\.apple\.health\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+const workoutConnectionPaths = ["connectionId", "connection_id", "providerConnectionId", "provider_connection_id"];
+
+export function junctionWorkoutId(entry: PlainObject) {
+  return firstStringFromPaths(entry,JUNCTION_WORKOUT_STABLE_ID_PATHS);
+}
+
+function hasWorkoutHardware(entry: PlainObject, type: string | undefined, family: ReturnType<typeof workoutProviderFamily>) {
+  const device = firstStringFromPaths(entry, ["source.device_id", "source.deviceId"]);
+  return ["watch", "ring", "fitness_tracker", "fitness-tracker", "band", "strap", "chest_strap"].includes(type ?? "") ||
+    (type === "wearable" && firstStringFromPaths(entry, ["source.device_id", "source.deviceId", "sourceDeviceId", "source_device_id", "device_id", "deviceId"])) ||
+    (family === "polar" && device && (!type || type === "unknown"));
+}
+
+function reportedRunStamp(entry: PlainObject, provider: string | undefined, sport: string | undefined) {
+  const family = workoutProviderFamily(provider);
+  if (!providerReportedRun(family, sport)) return;
+  const manual = family === "fitbit" && (entry.logType === "manual" || entry.log_type === "manual" ||
+    [entry.manualValuesSpecified, entry.manual_values_specified].some(values => Object.values(asPlainObject(values) ?? {}).includes(true)));
+  return manual ? "junction-reported-run.v1" : "junction-workout.v2";
+}
+
+/** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
+export function junctionWorkoutEvidence(entry: PlainObject, ingestionConnection?: string) {
+  const origin = resolveJunctionOrigin(entry);
+  const family = workoutProviderFamily(origin.sourceProviderSlug);
+  const type = origin.sourceType;
+  const id = junctionWorkoutId(entry);
+  const app = attestedJunctionAppId(entry);
+  const firstParty = appleWorkoutApp.test(app ?? "");
+  const revoked = !eligibleWorkoutSource(entry) || (family === "apple" && app !== undefined && !firstParty);
+  const recorder = !revoked && hasWorkoutHardware(entry,type,family) && (family !== "apple" || (type === "watch" && firstParty)) ? origin.sourceProviderSlug : null;
+  const connection = firstStringFromPaths(entry, workoutConnectionPaths);
+  const scopedInstanceId = id && ingestionConnection && !connection
+    ? resolveJunctionOrigin({ ...entry, connectionId: ingestionConnection }).sourceInstanceId : undefined;
+  return { revoked: Boolean(id && revoked), recorder, scopedInstanceId,
+    accountKey: connection && shortHash(["connection", connection]) };
+}
+
+function junctionWorkoutTiming(
   entry: PlainObject,
   resourceContext: ResourceContext,
   context: NormalizationContext,
-): void {
+) {
   const timestamp = resolveRecordTimestamp(entry, context, resourceContext.sourceProviderSlug);
   const startAtRaw = firstValueFromPaths(entry, ["startAt", "start_at", "start", "timeStart", "time_start"]);
   const startAt = resolveSafeTimestamp(
@@ -7479,8 +7742,9 @@ function pushWorkoutSummary(
       millisecondsToMinutes(firstNumberFromPaths(entry, ["durationMillis", "duration_millis"])),
     );
   const elapsedDurationMinutes = normalizePositiveIntegerMinutes(minutesBetween(startAt, endAt));
-  const durationMinutes = explicitDurationMinutes ?? elapsedDurationMinutes ?? movingTimeMinutes;
-  const occurredAt = startAt ?? subtractMinutes(endAt, durationMinutes) ?? timestamp.occurredAt;
+  const durationMinutes = explicitDurationMinutes ?? elapsedDurationMinutes ?? normalizePositiveIntegerMinutes(movingTimeMinutes);
+  const revoked = resourceContext.workoutEvidence?.revoked === true;
+  const occurredAt = startAt ?? subtractMinutes(endAt, durationMinutes) ?? timestamp.occurredAt ?? (revoked ? context.importedAt ?? new Date().toISOString() : undefined);
 
   const workoutTimestamp = occurredAt
     ? withTimestampOverride(timestamp, {
@@ -7489,10 +7753,37 @@ function pushWorkoutSummary(
       observedAtRaw: stringId(startAtRaw) ?? occurredAt,
     })
     : timestamp;
-  if (!occurredAt || durationMinutes === undefined) {
+  if (!occurredAt || (durationMinutes === undefined && !revoked)) {
     return;
   }
 
+  return { occurredAt, workoutTimestamp, startAt, endAt, durationMinutes, movingTimeMinutes, revoked };
+}
+
+function reportedRunMinutes(entry: PlainObject, timing: NonNullable<ReturnType<typeof junctionWorkoutTiming>>) {
+  if (timing.movingTimeMinutes !== undefined) return timing.movingTimeMinutes;
+  const supplied = ["movingTimeMinutes", "moving_time_minutes", "movingTime", "moving_time", "movingTimeMillis", "moving_time_millis"]
+    .some(key => Object.hasOwn(entry, key));
+  return supplied ? 0 : exactPositiveMinutesBetween(timing.startAt, timing.endAt);
+}
+
+function junctionWorkoutAccount(resource: ResourceContext, context: NormalizationContext) {
+  return context.workoutAccount ? shortHash([context.workoutAccount, resource.sourceProviderSlug]) : resource.workoutEvidence?.accountKey;
+}
+
+// Main may already own the reference made before the ingestion connection was filled in.
+function junctionWorkoutRefs(entry: PlainObject, resource: ResourceContext, timestamp: ReturnType<typeof resolveRecordTimestamp>) {
+  const original = makeJunctionExternalRef(resource, entry, timestamp, "session");
+  const sourceInstanceId = resource.workoutEvidence?.scopedInstanceId;
+  if (!sourceInstanceId || sourceInstanceId === resource.origin.sourceInstanceId) return { externalRef: original };
+  const scoped = { ...resource, origin: { ...resource.origin, sourceInstanceId } };
+  return { externalRef: makeJunctionExternalRef(scoped, entry, timestamp, "session"), legacyExternalRefs: [original] };
+}
+
+function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext, context: NormalizationContext): void {
+  const timing = junctionWorkoutTiming(entry,resourceContext,context);
+  if (!timing) return;
+  const { occurredAt, workoutTimestamp, startAt, endAt, durationMinutes, movingTimeMinutes, revoked } = timing;
   const dayKey = workoutTimestamp.dayKey;
   const rawSport = resolveJunctionWorkoutSport([
     firstStringFromPaths(entry, ["sport.slug", "sportSlug", "sport_slug"]),
@@ -7517,7 +7808,7 @@ function pushWorkoutSummary(
     160,
   );
   const sourceWorkoutId = trimOptionalToLength(
-    firstStringFromPaths(entry, JUNCTION_WORKOUT_ID_PATHS),
+    junctionWorkoutId(entry),
     200,
   );
   const distanceKm =
@@ -7525,17 +7816,24 @@ function pushWorkoutSummary(
     metersToKilometers(firstNumberFromPaths(entry, ["distanceMeters", "distance_meters", "distance"]));
   const workoutMetrics = buildWorkoutSessionMetrics(entry);
 
+  const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
+  const evidence = resourceContext.workoutEvidence;
+  const runStamp = reportedRunStamp(entry, resourceContext.sourceProviderSlug, sport);
+  if (startAt && endAt && sourceWorkoutId && sport && evidence && !revoked &&
+      (runStamp || evidence.recorder === resourceContext.sourceProviderSlug)) {
+    origin.normalizerVersion = runStamp ?? "junction-workout.v2";
+  }
   context.events.push(stripUndefined({
     kind: "activity_session",
     occurredAt,
-    recordedAt: timestamp.recordedAt,
+    recordedAt: workoutTimestamp.recordedAt,
     dayKey,
     timeZone: firstStringFromPaths(entry, ["timeZone", "timezone", "time_zone"]),
     source: "device",
     title,
     evidenceRoles: resourceContext.evidenceRoles,
-    externalRef: makeJunctionExternalRef(resourceContext, entry, workoutTimestamp, "session"),
-    dataOrigin: buildDataOrigin(entry, resourceContext, workoutTimestamp),
+    ...junctionWorkoutRefs(entry, resourceContext, workoutTimestamp),
+    dataOrigin: origin,
     fields: stripUndefined({
       durationMinutes,
       activityType,
@@ -7543,11 +7841,13 @@ function pushWorkoutSummary(
       workout: stripUndefined({
         sourceApp: resourceContext.sourceProviderSlug,
         sourceWorkoutId,
+        deviceWorkoutRevoked: revoked || undefined,
+        workoutAccountKey: junctionWorkoutAccount(resourceContext,context),
         sport,
         sportName,
-        startedAt: startAt ?? occurredAt,
+        startedAt: startAt ?? (revoked ? undefined : occurredAt),
         endedAt: endAt,
-        movingTimeMinutes,
+        movingTimeMinutes: runStamp === "junction-workout.v2" ? reportedRunMinutes(entry, timing) : movingTimeMinutes,
         sessionNote: title,
         metrics: workoutMetrics,
         heartRateZones: buildWorkoutHeartRateZones(entry),
@@ -9037,13 +9337,13 @@ function buildWorkoutSessionMetrics(entry: PlainObject): WorkoutSessionMetrics |
 }
 
 function resolveWorkoutMovingTimeMinutes(entry: PlainObject): number | undefined {
-  return normalizePositiveIntegerMinutes(
+  return normalizePositiveMinutes(
     firstNumberFromPaths(entry, ["movingTimeMinutes", "moving_time_minutes"]),
   ) ??
-    normalizePositiveIntegerMinutes(
+    normalizePositiveMinutes(
       secondsToMinutes(firstNumberFromPaths(entry, ["movingTime", "moving_time"])),
     ) ??
-    normalizePositiveIntegerMinutes(
+    normalizePositiveMinutes(
       millisecondsToMinutes(firstNumberFromPaths(entry, ["movingTimeMillis", "moving_time_millis"])),
     );
 }
@@ -9353,10 +9653,11 @@ function buildResourceContext(input: {
   fallbackIdentityDisambiguator?: string;
   context: NormalizationContext;
 }): ResourceContext | null {
-  const connection = resolveEntryConnection(input.entry, input.context.connectionsByKey);
+  const entry = input.entry;
+  const connection = resolveEntryConnection(entry, input.context.connectionsByKey);
   const originFallback = buildJunctionOriginFallback(connection, input.originFallback);
-  const origin = resolveJunctionOrigin(input.entry, originFallback);
-  const sourceProviderSlug = readJunctionSourceProviderSlug(input.entry, originFallback)
+  const origin = resolveJunctionOrigin(entry, originFallback);
+  const sourceProviderSlug = readJunctionSourceProviderSlug(entry, originFallback)
     ?? origin.sourceProviderSlug;
 
   if (!sourceProviderSlug) {
@@ -9367,6 +9668,9 @@ function buildResourceContext(input: {
   return {
     resource: input.resource,
     resourceSlug: input.resourceSlug,
+    ...(input.resource === "workouts" && { workoutEvidence: input.context.preparedWorkoutEvidence
+      ? junctionWorkoutEvidenceSchema.safeParse(input.entry.workoutEvidence).data
+      : junctionWorkoutEvidence(entry, input.context.workoutConnectionId) }),
     identityKind: input.identityKind,
     sourceProviderSlug,
     origin,
@@ -9532,7 +9836,7 @@ function buildStableSummaryResourceId(
   }
 
   const explicitId = resourceContext.resource === "workouts"
-    ? firstStringFromPaths(entry, JUNCTION_WORKOUT_STABLE_ID_PATHS)
+    ? junctionWorkoutId(entry)
     : resourceContext.resource === "meal"
       ? firstStringFromPaths(entry, JUNCTION_MEAL_STABLE_ID_PATHS)
     : firstStringFromPaths(entry, JUNCTION_GENERIC_SUMMARY_ID_PATHS);
@@ -10214,8 +10518,45 @@ function resolveJunctionTimeseriesAggregateDayKey(
   sampleAt: string | undefined,
   defaultTimeZone: string | undefined,
 ): string | undefined {
+  return resolveJunctionTimeseriesAggregateDay(entry, timestamp, sampleAt, defaultTimeZone).dayKey;
+}
+
+function junctionCalendarDayRelation(
+  dayKey: string | undefined,
+  expectedDay: string,
+): NonNullable<JunctionCalendarRefreshNormalizationDiagnostic["utcDayRelation"]> {
+  return !dayKey ? "missing" : dayKey === expectedDay ? "equal" : dayKey < expectedDay ? "before" : "after";
+}
+
+function junctionCalendarDayDiagnostic(
+  reason: JunctionCalendarRefreshNormalizationFailureReason,
+  calendarDay: ReturnType<typeof resolveJunctionTimeseriesAggregateDay>,
+  startRaw: string | undefined,
+  startAt: string | undefined,
+  expectedDay: string,
+): Pick<JunctionCalendarRefreshNormalizationDiagnostic, "dayBasis" | "utcDayRelation" | "resolvedDayRelation"> {
+  if (reason !== "sparse_interval.day_mismatch") return {};
+  const utcDay = classifyJunctionNormalizationTimestampKind(startRaw) === "absolute"
+    ? startAt?.slice(0, 10) : undefined;
+  return {
+    dayBasis: calendarDay.basis,
+    utcDayRelation: junctionCalendarDayRelation(utcDay, expectedDay),
+    resolvedDayRelation: junctionCalendarDayRelation(calendarDay.dayKey, expectedDay),
+  };
+}
+
+function resolveJunctionTimeseriesAggregateDay(
+  entry: PlainObject,
+  timestamp: ReturnType<typeof resolveRecordTimestamp>,
+  sampleAt: string | undefined,
+  defaultTimeZone: string | undefined,
+): { dayKey: string | undefined; basis: JunctionCalendarRefreshNormalizationDiagnostic["dayBasis"] } {
+  const timestampBasis = firstIsoDateFromPaths(entry, JUNCTION_LOCAL_CALENDAR_DATE_PATHS)
+    ? "explicit_calendar" : "timestamp_calendar";
   if (timestamp.timestampSemantics === "offset") {
-    return timestamp.dayKey ?? extractIsoDatePrefix(sampleAt) ?? undefined;
+    return timestamp.dayKey
+      ? { dayKey: timestamp.dayKey, basis: timestampBasis }
+      : { dayKey: extractIsoDatePrefix(sampleAt) ?? undefined, basis: sampleAt ? "utc" : "missing" };
   }
 
   const offsetSeconds = readJunctionTimeZoneOffsetSeconds(entry);
@@ -10229,14 +10570,17 @@ function resolveJunctionTimeseriesAggregateDayKey(
   ) {
     const offsetDayKey = extractLocalDayKeyFromUtcOffset(sampleAt, offsetSeconds);
     if (offsetDayKey) {
-      return offsetDayKey;
+      return { dayKey: offsetDayKey, basis: "source_offset" };
     }
   }
 
   const vaultDayKey = sampleAt
     ? resolveVaultLocalDayKey(sampleAt, defaultTimeZone)
     : undefined;
-  return timestamp.dayKey ?? vaultDayKey ?? extractIsoDatePrefix(sampleAt) ?? undefined;
+  if (timestamp.dayKey) return { dayKey: timestamp.dayKey, basis: timestampBasis };
+  if (vaultDayKey) return { dayKey: vaultDayKey, basis: "vault_timezone" };
+  const dayKey = extractIsoDatePrefix(sampleAt) ?? undefined;
+  return { dayKey, basis: dayKey ? "utc" : "missing" };
 }
 
 function hasValidJunctionExplicitTimeseriesTimestamp(
@@ -10960,18 +11304,18 @@ function normalizeBodyTemperatureCelsius(value: unknown): number | undefined {
   return roundJunctionDailyAggregateValue(numeric);
 }
 
-// Junction's caffeine timeseries is documented in grams
-// (docs.junction.com/api-reference/data/timeseries/caffeine); convert to
-// milligrams for the observation metric. 2 g per logged entry is already an
-// implausible single intake.
+// Junction labels caffeine in grams, while its Apple Health uploader sends
+// milligrams. A single intake above 2 g is implausible, so values above 2 and
+// through 2000 are already milligrams. The 0..2 band is ambiguous and keeps
+// its existing grams-to-milligrams conversion.
 function normalizeCaffeineMilligrams(value: unknown): number | undefined {
   const numeric = finiteNumber(value);
 
-  if (numeric === undefined || numeric < 0 || numeric > 2) {
+  if (numeric === undefined || numeric < 0 || numeric > 2000) {
     return undefined;
   }
 
-  return roundJunctionDailyAggregateValue(numeric * 1000);
+  return roundJunctionDailyAggregateValue(numeric <= 2 ? numeric * 1000 : numeric);
 }
 
 function normalizeWaterMilliliters(value: unknown): number | undefined {

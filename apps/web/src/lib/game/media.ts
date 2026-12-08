@@ -1,3 +1,4 @@
+import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
 
 import { Buffer } from "node:buffer";
@@ -5,11 +6,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { readCloudflareHostedControlHttpError, type CloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
+import type { CloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
 
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
 import { mediaKeyOwner } from "./access";
-import { gameMediaUnavailable, invalidGameRequest } from "./http/errors";
+import { assertImageDeliveryURL, imageUploadError } from "../private-images";
+import { gameMediaUnavailable } from "./http/errors";
 import { openGameMedia } from "./crypto";
 import { readRawBodyBuffer } from "../http";
 
@@ -64,10 +66,10 @@ type Store =
   | { kind: "disk"; root: string }
   | { control: CloudflareHostedControlClient; kind: "hosted" };
 
-function readStore(): Store | null {
+function readStore(timeoutMs?: number): Store | null {
   const deployment = process.env.VERCEL_ENV?.trim().toLowerCase();
   if (deployment === "production" || deployment === "preview") {
-    const control = readHostedExecutionControlClientIfConfigured();
+    const control = readHostedExecutionControlClientIfConfigured(timeoutMs);
     return control ? { control, kind: "hosted" } : null;
   }
   const root = path.resolve(process.env.MURPH_GAME_MEDIA_DIR?.trim() || path.join(process.cwd(), ".tmp", "game-media"));
@@ -97,10 +99,7 @@ export async function putGameMedia(input: {
     try {
       await store.control.putGameImage({ bytes: input.bytes, contentType: input.contentType, mediaId, userId: owner });
     } catch (error) {
-      const refusal = readCloudflareHostedControlHttpError(error);
-      if (refusal?.status === 400) throw invalidGameRequest("The upload isn't a valid image.");
-      if (refusal?.status === 413) throw invalidGameRequest("The image is too large.");
-      throw gameMediaUnavailable(error);
+      throw imageUploadError(error);
     }
     return key;
   }
@@ -121,7 +120,7 @@ export async function statGameMedia(key: string): Promise<{ byteLength: number; 
     const { mediaId, owner } = hostedName(key);
     try {
       const stored = await store.control.statGameImage({ mediaId, userId: owner })
-        ?? await recoverLegacyGameMedia(store.control, key);
+        ?? await recoverLegacyGameMedia(() => store.control, key);
       return stored ? { byteLength: stored.byteLength, contentType } : null;
     } catch (error) {
       throw gameMediaUnavailable(error);
@@ -141,7 +140,6 @@ export async function readGameMedia(key: string): Promise<{ bytes: Uint8Array; c
   if (store.kind === "hosted") {
     const delivery = await hostedDelivery(store.control, key, "photo");
     if (!delivery) return null;
-    assertImageDeliveryURL(delivery.url);
     try {
       // Compatibility for released clients which request image bytes. New
       // clients fetch the signed URL directly with no Murph credentials.
@@ -163,18 +161,28 @@ export async function readGameMedia(key: string): Promise<{ bytes: Uint8Array; c
 
 /** Null on local stacks; callers then serve local bytes. This function
  * never grants access: the route must authorize the viewer first. */
-export async function gameMediaDelivery(key: string, variant: "avatar" | "photo") {
-  const store = requireStore();
+export async function gameMediaDelivery(key: string, variant: "face" | "thumb" | "avatar" | "photo", timeoutMs?: number) {
+  const store = requireStore(timeoutMs);
   if (store.kind === "disk") return null;
-  return hostedDelivery(store.control, key, variant);
+  if (timeoutMs === undefined) return hostedDelivery(store.control, key, variant);
+  const deadline = performance.now() + timeoutMs;
+  // Legacy repair can require several calls. Each consumes the same budget.
+  return hostedDelivery(store.control, key, variant, () => {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw gameMediaUnavailable();
+    const client = readHostedExecutionControlClientIfConfigured(remaining);
+    if (!client) throw gameMediaUnavailable();
+    return client;
+  });
 }
 
-async function hostedDelivery(control: CloudflareHostedControlClient, key: string, variant: "avatar" | "photo") {
+async function hostedDelivery(control: CloudflareHostedControlClient, key: string, variant: "face" | "thumb" | "avatar" | "photo",
+  recoveryControl = () => control) {
   const { mediaId, owner } = hostedName(key);
   const request = { mediaId, userId: owner, variant };
   let delivery = await control.gameImageDelivery(request);
-  if (!delivery && await recoverLegacyGameMedia(control, key)) {
-    delivery = await control.gameImageDelivery(request);
+  if (!delivery && await recoverLegacyGameMedia(recoveryControl, key)) {
+    delivery = await recoveryControl().gameImageDelivery(request);
   }
   if (delivery) assertImageDeliveryURL(delivery.url);
   return delivery;
@@ -184,14 +192,14 @@ async function hostedDelivery(control: CloudflareHostedControlClient, key: strin
  * content-hash validation, conditional pointer write and account-deletion fence.
  * Keep the encrypted original; a failed repair can be retried on the next read.
  */
-async function recoverLegacyGameMedia(control: CloudflareHostedControlClient, key: string) {
+async function recoverLegacyGameMedia(control: () => CloudflareHostedControlClient, key: string) {
   const { mediaId, owner } = hostedName(key);
   try {
-    const envelope = await control.readGameMedia({ mediaId, userId: owner });
+    const envelope = await control().readGameMedia({ mediaId, userId: owner });
     if (envelope === null) return null;
     const bytes = await openGameMedia({ envelope, key, ownerMemberId: owner });
     try {
-      await control.putGameImage({ bytes, contentType: contentTypeOf(key), mediaId, userId: owner });
+      await control().putGameImage({ bytes, contentType: contentTypeOf(key), mediaId, userId: owner });
       return { byteLength: bytes.byteLength };
     } finally {
       bytes.fill(0);
@@ -201,15 +209,8 @@ async function recoverLegacyGameMedia(control: CloudflareHostedControlClient, ke
   }
 }
 
-function assertImageDeliveryURL(value: string): void {
-  let url: URL;
-  try { url = new URL(value); } catch { throw new Error("Game image delivery URL is invalid."); }
-  if (url.protocol !== "https:" || url.hostname !== "imagedelivery.net" || url.port || url.username || url.password
-    || !url.searchParams.get("sig") || !url.searchParams.get("exp")) throw new Error("Game image delivery URL is invalid.");
-}
-
-function requireStore(): Store {
-  const store = readStore();
+function requireStore(timeoutMs?: number): Store {
+  const store = readStore(timeoutMs);
   if (!store) throw gameMediaUnavailable();
   return store;
 }
@@ -217,21 +218,21 @@ function requireStore(): Store {
 /** A hosted photo lives under its uploader, named by its last key segment. */
 function hostedName(key: string): { mediaId: string; owner: string } {
   const owner = isGameMediaKey(key) ? mediaKeyOwner(key) : null;
-  if (!owner) throw new TypeError("Game media key is invalid.");
+  if (!owner) throw new ContractValidationError("Game media key is invalid.");
   return { mediaId: key.slice(key.lastIndexOf("/") + 1), owner };
 }
 
 function contentTypeOf(key: string): GameMediaContentType {
   const extension = key.slice(key.lastIndexOf(".") + 1);
   const type = CONTENT_TYPES.find((candidate) => EXTENSIONS[candidate] === extension);
-  if (!type) throw new TypeError("Game media key is invalid.");
+  if (!type) throw new ContractValidationError("Game media key is invalid.");
   return type;
 }
 
 function requireFile(root: string, key: string): string {
-  if (!isGameMediaKey(key)) throw new TypeError("Game media key is invalid.");
+  if (!isGameMediaKey(key)) throw new ContractValidationError("Game media key is invalid.");
   const file = path.resolve(root, key);
-  if (!file.startsWith(`${root}${path.sep}`)) throw new TypeError("Game media key is invalid.");
+  if (!file.startsWith(`${root}${path.sep}`)) throw new ContractValidationError("Game media key is invalid.");
   return file;
 }
 

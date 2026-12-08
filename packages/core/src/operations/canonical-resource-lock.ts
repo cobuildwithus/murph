@@ -70,21 +70,35 @@ interface AcquireCanonicalResourceLockInput {
   vaultRoot: string;
 }
 
-const canonicalResourceLockContextStorage = new AsyncLocalStorage<CanonicalResourceLockContext>();
-const processCanonicalResourceQueues = new Map<string, Promise<void>>();
+interface ProcessCanonicalResourceLockState {
+  contextStorage: AsyncLocalStorage<CanonicalResourceLockContext>;
+  queues: Map<string, Promise<void>>;
+}
+
+const PROCESS_CANONICAL_RESOURCE_LOCK_STATE_KEY = Symbol.for(
+  "murph.core.canonicalResourceLockState.v1",
+);
+
+interface GlobalCanonicalResourceLockStateHolder {
+  [PROCESS_CANONICAL_RESOURCE_LOCK_STATE_KEY]?: ProcessCanonicalResourceLockState;
+}
+
+const processCanonicalResourceLockState: ProcessCanonicalResourceLockState =
+  ((globalThis as GlobalCanonicalResourceLockStateHolder)[
+    PROCESS_CANONICAL_RESOURCE_LOCK_STATE_KEY
+  ] ??= {
+    contextStorage: new AsyncLocalStorage<CanonicalResourceLockContext>(),
+    queues: new Map<string, Promise<void>>(),
+  });
+
+const canonicalResourceLockContextStorage = processCanonicalResourceLockState.contextStorage;
+const processCanonicalResourceQueues = processCanonicalResourceLockState.queues;
 
 function findHeldCanonicalResource(
   context: CanonicalResourceLockContext,
   resourceKey: string,
 ): CanonicalMutationResource | undefined {
   return context.heldResources.find((resource) => resource.key === resourceKey);
-}
-
-function getHeldCanonicalResourceDepth(
-  context: CanonicalResourceLockContext,
-  resourceKey: string,
-): number {
-  return context.heldResourceStates.get(resourceKey)?.depth ?? 0;
 }
 
 function trackHeldCanonicalResource(

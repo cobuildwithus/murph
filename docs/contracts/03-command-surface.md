@@ -40,14 +40,14 @@ vault-cli knowledge show <slug> --vault <path> [--if-exists] [--request-id <id>]
 vault-cli knowledge lint --vault <path> [--request-id <id>]
 vault-cli knowledge log tail --vault <path> [--limit <n>] [--request-id <id>]
 vault-cli knowledge index rebuild --vault <path> [--request-id <id>]
-vault-cli memory show [memoryId] --vault <path> [--compact] [--record-only]
-vault-cli memory set-name <displayName> --vault <path> [--compact]
-vault-cli memory upsert <text> --vault <path> [--compact] --section <section>
-vault-cli memory update <memoryId> <text> --vault <path> [--compact] [--section <section>]
-vault-cli memory forget <memoryId> --vault <path> [--compact]
+vault-cli memory show [memoryId] --vault <path> [--compact] [--record-only] [--full]
+vault-cli memory set-name <displayName> --vault <path> [--full]
+vault-cli memory upsert <text> --vault <path> [--full] --section <section>
+vault-cli memory update <memoryId> <text> --vault <path> [--full] [--section <section>]
+vault-cli memory forget <memoryId> --vault <path> [--full]
 vault-cli automation scaffold --vault <path>
 vault-cli automation save <title> --vault <path> --instructions <text> --schedule-kind <kind> [--channel <channel>] [...]
-vault-cli automation show <lookup> --vault <path>
+vault-cli automation show <lookup> --vault <path> [--raw]
 vault-cli automation list --vault <path> [--status <status> ...] [--text <query>] [--limit <n>] [--include-instructions] [--cursor <automation-id>]
 vault-cli automation import-json --vault <path> --input @payload.json|-
 vault-cli device provider list --vault <path> [--baseUrl <url>]
@@ -82,10 +82,10 @@ vault-cli event import-json --vault <path> --input @file.json [--request-id <id>
 vault-cli event import-jsonl --vault <path> --input @file.jsonl|- [--source-raw-ref-once <raw/path>] [--apply] [--request-id <id>]
 vault-cli event payload-schema --for import-jsonl --kind <kind>
 vault-cli event note add --vault <path> --note <text> [--title <title>] [--occurred-at <ts>] [--source <source>] [--tag <tag> ...] [--request-id <id>]
-vault-cli event symptom add --vault <path> --symptom <name> --severity <0-10> [--body-region <text>] [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
+vault-cli event symptom add --vault <path> --symptom <name> [--severity <0-10>] [--body-region <text>] [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
 vault-cli event observation add --vault <path> --metric <slug> --value <number> --unit <unit> [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
-vault-cli event medication-intake add --vault <path> --medication-name <name> --dose <number> --unit <unit> [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
-vault-cli event supplement-intake add --vault <path> --supplement-name <name> --dose <number> --unit <unit> [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
+vault-cli event medication-intake add --vault <path> --medication-name <name> [--dose <number> --unit <unit>] [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
+vault-cli event supplement-intake add --vault <path> --supplement-name <name> [--dose <number> --unit <unit>] [--title <title>] [--occurred-at <ts>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
 vault-cli event encounter add --vault <path> --encounter-type <type> --occurred-at <ts> [--location <text>] [--provider-id <providerId>] [--title <title>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
 vault-cli event procedure add --vault <path> --procedure <name> --occurred-at <ts> [--status ordered|planned|completed|cancelled] [--title <title>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
 vault-cli event adverse-effect add --vault <path> --substance <text> --effect <text> --occurred-at <ts> [--severity mild|moderate|severe] [--title <title>] [--source <source>] [--note <text>] [--tag <tag> ...] [--request-id <id>]
@@ -125,6 +125,8 @@ vault-cli diagnostic-test scaffold --vault <path>
 vault-cli diagnostic-test save <testName> --vault <path> [--result-status <status>] [--summary <text>] [--test-category <text>] [--specimen-type <text>] [--lab-name <text>] [--reported-at <ts>] [--occurred-at <ts>] [--source <source>] [--title <title>] [--note <text>]
 vault-cli diagnostic-test import-json --vault <path> --input @file.json|-
 vault-cli diagnostic-test payload-schema
+vault-cli diagnostic-test show <id> --vault <path>
+vault-cli diagnostic-test list --vault <path> [--from <YYYY-MM-DD>] [--to <YYYY-MM-DD>] [--text <text>] [--limit <n>]
 vault-cli clinical-note scaffold --vault <path>
 vault-cli clinical-note import-json --vault <path> --input @file.json|-
 vault-cli clinical-note payload-schema
@@ -149,9 +151,9 @@ vault-cli intervention edit <id> --vault <path> [--title <title>] [--note <text>
 vault-cli meal manifest <id> --vault <path> [--request-id <id>]
 vault-cli samples add --vault <path> --stream <stream> --unit <unit> --recorded-at <ts> [--value <number>] [--source <source>] [--quality <quality>] [--stage <stage>] [--start-at <ts>] [--end-at <ts>] [--duration-minutes <n>] [--source-path <path>] [--batch-source-file-name <name>] [--batch-preset-id <id>] [--batch-delimiter <char>] [--batch-timestamp-column <name>] [--batch-value-column <name>] [--batch-metadata-columns <name> ...] [--request-id <id>]
 vault-cli samples import-json --vault <path> --input @file.json [--request-id <id>]
-vault-cli samples import-csv <file> --vault <path> [--preset <id>] [--stream <stream>] [--ts-column <name>] [--value-column <name>] [--unit <unit>] [--delimiter <char>] [--metadata-columns <name> ...] [--source <source>] [--request-id <id>]
-vault-cli samples csv profile <file> --vault <path> [--preset <id>] [--stream <stream>] [--ts-column <name>] [--value-column <name>] [--unit <unit>] [--delimiter <char>] [--metadata-columns <name> ...] [--source <source>] [--include-summary] [--summary-profile oxygen-night] [--threshold-below <n> ...] [--gap-seconds <n>] [--request-id <id>]
-vault-cli samples csv import <file> --vault <path> [--preset <id>] [--stream <stream>] [--ts-column <name>] [--value-column <name>] [--unit <unit>] [--delimiter <char>] [--metadata-columns <name> ...] [--source <source>] [--request-id <id>]
+vault-cli samples import-csv <file> --vault <path> [--stream <stream>] [--ts-column <name>] [--value-column <name>] [--unit <unit>] [--delimiter <char>] [--metadata-columns <name> ...] [--source <source>] [--request-id <id>]
+vault-cli samples csv profile <file> --vault <path> [--stream <stream>] [--ts-column <name>] [--value-column <name>] [--unit <unit>] [--delimiter <char>] [--metadata-columns <name> ...] [--source <source>] [--include-summary] [--summary-profile oxygen-night] [--threshold-below <n> ...] [--gap-seconds <n>] [--request-id <id>]
+vault-cli samples csv import <file> --vault <path> [--stream <stream>] [--ts-column <name>] [--value-column <name>] [--unit <unit>] [--delimiter <char>] [--metadata-columns <name> ...] [--source <source>] [--request-id <id>]
 vault-cli samples summarize --vault <path> --stream <stream> [--from <ts>] [--to <ts>] [--profile oxygen-night] [--threshold-below <n> ...] [--gap-seconds <n>] [--request-id <id>]
 vault-cli samples show <id> --vault <path> [--request-id <id>]
 vault-cli samples list --vault <path> [--stream <stream>] [--from <date>] [--to <date>] [--quality <quality>] [--limit <n>] [--request-id <id>]
@@ -193,6 +195,7 @@ vault-cli intake project <id> --vault <path> [--request-id <id>]
 vault-cli regimen import-json --vault <path> --input @file.json [--request-id <id>]
 vault-cli regimen save <title> --vault <path> --kind medication|supplement|therapy|habit [--id <regimenId>] [--slug <slug>] [--status <status>] [--started-on <date>] [--stopped-on <date>] [--schedule <text>] [--brand <text>] [--manufacturer <text>] [--serving-size <text>] [--note <text>] [--substance <text>] [--dose <number>] [--unit <unit>] [--group <text>] [--ingredient-compound <text>] [--ingredient-label <text>] [--ingredient-amount <number>] [--ingredient-unit <unit>] [--ingredient-active] [--ingredient-note <text>] [--related-goal-id <id> ...] [--related-condition-id <id> ...] [--related-regimen-id <id> ...] [--request-id <id>]
 vault-cli regimen stop <regimenId> --vault <path> [--stopped-on <date>] [--request-id <id>]
+vault-cli regimen delete <regimenId> --vault <path> [--request-id <id>]
 vault-cli regimen show <id> --vault <path> [--request-id <id>]
 vault-cli regimen list --vault <path> [--status <status>] [--limit <n>] [--request-id <id>]
 vault-cli medication history add <title> --vault <path> --started-on <date> [--id <regimenId>] [--slug <slug>] [--stopped-on <date>] [--schedule <text>] [--substance <text>] [--dose <number>] [--unit <unit>] [--group <text>] [--note <text>] [--related-goal-id <id> ...] [--related-condition-id <id> ...] [--related-regimen-id <id> ...] [--request-id <id>]
@@ -212,8 +215,10 @@ of data JSON per page in immutable-id order. Follow every `nextCursor`, retainin
 the same filters. An oversized instruction body is `null` with
 `instructionsComplete: false`; read that exact automation before judging it.
 This mode is incompatible with `--compact`. Ordinary listings retain their
-existing projection and ordering. Mutation candidates still require exact
-readback and their current revision.
+existing projection and ordering. `--compact` returns only `count`,
+`totalCount`, `nextCursor`, and items with id, slug, title, status, schedule,
+and `updatedAt`, plus `summary`, `activeUntil`, and `supportKind` when set.
+Mutation candidates still require exact readback and their current revision.
 
 When `experiment session log` receives `--reminder-intent-id`, the strict sent outbox intent is the immutable occurrence proof. The canonical writer validates private provider delivery, the exact `experiment:<experimentId>` support owner, `scheduledOccurrenceAt`, and `plannedOccurrenceAt`; derives one event identity from the experiment and planned occurrence; returns the existing event when the same planned session is confirmed through an identical retry or another accepted reminder; rejects a replay that changes the already logged effect so the caller can edit that event explicitly; and includes canonical experiment progress in the result. `--date`, `--occurred-at`, and `--source` are invalid in this mode because the writer derives the occurrence and records an explicit manual report. A legacy reminder without `plannedOccurrenceAt` remains conversational context and must use ordinary plan-based session resolution rather than this strict writer. Later automation edits, archival, or deletion do not invalidate the historical occurrence; the current automation revision and consent remain pre-send authority for future delivery.
 
@@ -255,7 +260,7 @@ Assistant delivery targets are transport-native strings only; serialized objects
 
 Onboarding state remains runtime lifecycle state. Any future user-facing, queryable, or durable assistant setting must pass the persisted-state placement gate: canonical product state is not an `assistant` runtime CRUD surface, so it must use a core-owned canonical record or explicit derived materialization.
 
-`vault-cli knowledge *` manages Murph's non-canonical personal compiled wiki under `derived/knowledge/**`. That wiki is distinct from the stable reference layer under `bank/library/**`: `bank/library` is durable shared health context, while `derived/knowledge` is the assistant-authored user-specific synthesis layer. `knowledge upsert` writes one page and refreshes `derived/knowledge/index.md`. `knowledge append-section` creates the page when needed or appends/prepends one `## <heading>` section through the same locked write path, rejects duplicate section headings on the target page, refuses to overwrite an existing page file that cannot be loaded as a knowledge graph page, refreshes the index, and appends the write log. `knowledge show` fails with `knowledge_page_not_found` for a missing slug; for an optional page, `--if-exists` instead returns `page: null` and `degradation: null`, but only when every generic page parses, because an invalid page could still declare the slug. Otherwise it fails with `knowledge_page_invalid`, and it never writes. Each successful upsert or append also appends a chronological entry to `derived/knowledge/log.md`, and whitespace-only bodies are rejected before any write. `knowledge log tail` is the intentionally small operator-facing log inspection surface; richer wiki-maintainer behavior belongs in the assistant runtime prompt, which routes wiki reads and writes through these `vault-cli knowledge` commands, not in `AGENTS.md`.
+`vault-cli knowledge *` manages Murph's non-canonical personal compiled wiki under `derived/knowledge/**`. That wiki is distinct from the stable reference layer under `bank/library/**`: `bank/library` is durable shared health context, while `derived/knowledge` is the assistant-authored user-specific synthesis layer. `knowledge upsert` writes one page and refreshes `derived/knowledge/index.md`. `knowledge append-section` creates the page when needed or appends/prepends one `## <heading>` section through the same locked write path, rejects duplicate section headings on the target page, refuses to overwrite an existing page file that cannot be loaded as a knowledge graph page, refreshes the index, and appends the write log. `knowledge show` fails with `knowledge_page_not_found` for a missing slug; for an optional page, `--if-exists` instead returns `{ "page": null }`, but only when every generic page parses, because an invalid page could still declare the slug. Otherwise it fails with `knowledge_page_invalid`, and it never writes. Each successful upsert or append also appends a chronological entry to `derived/knowledge/log.md`, and whitespace-only bodies are rejected before any write. `knowledge log tail` is the intentionally small operator-facing log inspection surface; richer wiki-maintainer behavior belongs in the assistant runtime prompt, which routes wiki reads and writes through these `vault-cli knowledge` commands, not in `AGENTS.md`.
 
 The per-command synopses above intentionally omit incur-owned global output and discovery flags such as `--format`, `--json`, `--full-output`, `--schema`, `--llms`, `skills add/list`, and `--mcp`. Leaf-command `--schema --format json` returns that command's args/options/output schema. Root or group `--schema --format json` returns a `murph.schema-index.v1` command index so agents do not receive human help text for a JSON request. For commands that take `--input @file.json|-` or `--input @file.jsonl|-`, the command schema intentionally describes the file option; a matching `payload-schema` command, where present, is the first-class file-body contract and returns the Murph-owned JSON contract as `murph.payload-schema.v1`. Scaffold commands are examples, not complete writable contracts. The current supported payload-schema tranche covers `condition import-json`, `blood-test import-json`, `encounter import-json`, `workout import-json`, `assertion import-json`, `vitals import-json`, `diagnostic-test import-json`, `clinical-note import-json`, `social-history import-json`, and per-line `event import-jsonl` rows. The payload-schema migration plan in `docs/incur-payload-schema-migration-guide.md` defines the rollout for remaining import surfaces. These surfaces are provided by incur and thin Murph CLI adapters and are not re-frozen command-by-command in this contract.
 
@@ -323,13 +328,13 @@ The placeholder grammar above applies to health nouns that expose the shared sca
 - `goal`, `condition`, `allergy`, `family`, `genetics`, `blood-test`, `immunization`, `provider`, `food`, and `event` are payload-CRUD nouns.
 - `food` is a payload-CRUD noun backed by `bank/foods/*.md` for recurring meals, grocery staples, smoothies, and remembered restaurant orders, and `food schedule` / `food unschedule` add the thinnest first-class recurring-food layer by pairing a remembered food with a daily note-only meal auto-log rule backed by assistant runtime automation internals or clearing that rule explicitly.
 - `recipe` is also a payload-CRUD noun backed by `bank/recipes/*.md`.
-- `regimen` is the private medication, supplement, therapy, and habit registry noun; it is primarily payload CRUD and also exposes `stop` as an id-preserving lifecycle helper.
+- `regimen` is the private registry for medications, supplements, therapies, and habits. Use `regimen delete` to remove a record saved by mistake, such as a duplicate. Use `regimen stop` when the regimen actually ended so its history is preserved.
 - `protocol` is the private reusable-adaptation noun; it exposes explicit reviewed JSON import plus readable/list surfaces. Health Commons no longer publishes public protocols.
 - `blood-test` is a dedicated user-facing payload-CRUD noun backed by canonical `kind: "test"` records on the shared `ledger/events` seam; it remains a projected event view rather than a separate query/storage family.
 - `profile` is the facade for stable personal health facts with no other record family. `profile show` returns the current blood type and `profile set --blood-type` saves one as a single blood-test result with slug `blood-type`; it adds no storage family. The current value is the most recently saved recognizable result (by `recordedAt`, then `occurredAt`, then id), including legacy results labelled ABO group, ABO/Rh or blood type and panels with separate ABO and Rh rows. `set` returns `unchanged` only for an exact retry; new evidence for the same value is appended.
 - `assertion` is the bounded explicit clinical assertion facade for negative, denied, normality, and no-known-* facts. It writes canonical `kind: "clinical_assertion"` events rather than allergy, condition, or social-history records.
 - `vitals` is a visit-import convenience facade over canonical `kind: "measurement"` events.
-- `diagnostic-test` is a general test-result import facade over canonical `kind: "test"` events when the specialized `blood-test` noun is too narrow.
+- `diagnostic-test` is a general test-result facade over canonical `kind: "test"` events when the specialized `blood-test` noun is too narrow. Its `list` and `show` read every test event, blood included, with the same projection and filters as `blood-test list|show`.
 - `clinical-note` is a structured-note import facade over canonical `kind: "note"` events.
 - `social-history` is an import facade that writes canonical `clinical_assertion`, `exposure`, or tagged `note` events in one validated batch and does not introduce a `social_history` event kind or registry. Every entry carries its own `externalRef`; `status: "current"` and `status: "former"` write exposures for exposure categories, `denied`/`never`/`not_applicable` write assertions, and `unknown` or missing statuses write notes.
 - `immunization` is a dedicated user-facing payload-CRUD noun backed by canonical `kind: "immunization"` records on the shared `ledger/events` seam; it remains a projected event view rather than a separate query/storage family.
@@ -354,7 +359,7 @@ The placeholder grammar above applies to health nouns that expose the shared sca
 
 These are semantic groupings, not a parallel command registry. For example, `event` remains the generic write/read surface for non-specialized event kinds, and `provider` remains the registry-backed noun for `bank/providers/*.md`.
 
-Registry-backed readable/list surfaces may expose noun-specific filters where the underlying records justify them. `goal`, `condition`, `allergy`, `regimen`, `protocol`, and similar registry nouns may expose `--status <status>`. `blood-test list` exposes `--status`, `--from`, `--to`, and `--text`; `immunization list` exposes `--from` and `--to`. Generic top-level `list` adds `--record-type`, `--status`, `--stream`, and `--tag` parity, while `event list --kind <kind>` remains the generic event-ledger filter surface.
+Registry-backed readable/list surfaces may expose noun-specific filters where the underlying records justify them. `goal`, `condition`, `allergy`, `regimen`, `protocol`, and similar registry nouns may expose `--status <status>`. `blood-test list` exposes `--status`, `--from`, `--to`, and `--text`; `diagnostic-test list` exposes `--from`, `--to`, and `--text`; `immunization list` exposes `--from` and `--to`. Generic top-level `list` adds `--record-type`, `--status`, `--stream`, and `--tag` parity, while `event list --kind <kind>` remains the generic event-ledger filter surface.
 
 ## Native Incur Contract
 
@@ -371,7 +376,19 @@ Read surfaces intentionally separate summary from detail:
 
 - `show` returns the full canonical read entity, including `markdown` when that noun owns body text.
 - `list` returns summary rows, not many embedded `show` payloads.
-- A text-filtered `blood-test list` row may add one bounded
+- Record reads (generic `show` and `list`, `event`, `meal`, `workout`, `measurement`,
+  `regimen`, `supplement`, the health-registry nouns, and the record surfaces of
+  `assistant onboarding resume-context`) state each fact once. An absent field
+  means none: no nulls, empty arrays, zero counts, or empty `links`. `data` drops
+  what the entity already says (`id`, `kind`, `title`, `occurredAt`, id aliases
+  such as `mealId`, a record's links to itself), storage detail (`schemaVersion`,
+  `docType`), and a device import's `dataOrigin` and `externalRef`, which become
+  `data.provider`. `markdown` and `excerpt` appear only when the body is not a
+  ledger record's own note or a registry body core generates from `data`.
+  `data.lifecycle.revision` stays the value for `--expected-revision`. `show`
+  keeps `rawRefs`, `timeZone`, and the record's own file `path`; list rows omit
+  all three, and a supplement list row summarizes each ingredient as text.
+- A text-filtered `blood-test list` or `diagnostic-test list` row may add one bounded
   `data.matchedResult` containing only the matched analyte's answer-bearing
   scalars (`analyte`, numeric or text value, unit, comparator, flag, and compact
   reference range). It does not embed the full panel or unrelated results;
@@ -387,11 +404,11 @@ Read surfaces intentionally separate summary from detail:
 - `--baseUrl <url>` remains in device command signatures. Hosted execution rejects explicit local control-plane targets.
 - `--request-id` is optional where exposed, forwarded to package service calls, and reserved for audit correlation.
 - Incur's global output flags are available everywhere; this contract freezes only the command-specific option semantics and JSON payload shapes described below.
-- Machine-stable callers that need metadata or CTA suggestions should prefer `--full-output --format json`. The payload examples below describe the `data` body emitted by plain JSON mode.
+- Machine-stable callers that need metadata or CTA suggestions should prefer `--full-output --format json`. The payload examples below describe the `data` body emitted by plain JSON mode. Save, stop, and import writes return no CTA; their payload is the readback.
 - Retrieval filters and similar multi-value options use repeatable flags such as `--kind meal --kind note`, `--entry-type event --entry-type sample_summary`, or `--metadata-columns device --metadata-columns context`. Comma-delimited tokens such as `--kind meal,note` are invalid and should be rewritten as repeated flags. `sample_summary` refers to display-grade metric/sample summaries, not raw generic `ledger/samples` telemetry.
 - Canonical ids emitted by core/import flows follow the frozen `<prefix>_<ULID>` policy in `docs/contracts/02-record-schemas.md`.
 - Commands that create or read canonical records align to the generated schemas in `packages/contracts/generated/`.
-- Write/import commands return `lookupId` or `lookupIds` when the follow-on read path should use the canonical read id rather than a batch id or internal provenance id.
+- Write/import commands return `lookupId` or `lookupIds` when the follow-on read path should use the canonical read id rather than a batch id or internal provenance id. A `lookupId` that would repeat another id in the same payload, such as `eventId` or `mealId`, is omitted; use that named id.
 - `import-json --input @file.json` uses one file argument and does not expose per-field mutation flags in the public grammar.
 
 ## Lookup Rules
@@ -419,7 +436,6 @@ For plain `--format json`, successful commands write the command payload directl
 
 ```json
 {
-  "vault": "<path>",
   "created": true,
   "directories": ["journal/2026"],
   "files": ["CORE.md"]
@@ -429,6 +445,8 @@ For plain `--format json`, successful commands write the command payload directl
 Field rules:
 
 - Success output is the command-specific payload described below, with no extra wrapper fields.
+- Vault-scoped payloads never echo the caller's vault root or an internal `ledgerFile` path, omit a null `manifestFile`, a null `nextCursor`, a top-level `path` that repeats `entity.path`, and redundant `data.dayKey` / `data.recordedAt` fields that duplicate `occurredAt`, and echo only the `filters` that were set or resolved, such as `limit`. The assistant re-reads every byte of a tool result on later model calls.
+- Memory reads (`memory show`) omit raw `document.markdown`, `sourcePath`, and `sourceLine` by default (`--full` includes them). Memory writes (`memory upsert|update|forget|set-name`) return the outcome plus the affected record's `id`, `section`, and `text`; `--full` adds the whole memory document and the record's storage metadata. `--compact` is still accepted and changes nothing.
 - With `--full-output --format json`, the same payload appears under `data` in incur's success envelope.
 - Exit code `0` indicates success.
 - The payload examples below are representative rather than exhaustive. Newer noun and mutation commands follow the same direct-payload rule and are covered by the runtime schemas in `packages/cli/src/**/*.ts`.
@@ -460,7 +478,6 @@ The examples below are the full successful plain `--format json` response bodies
 
 ```json
 {
-  "vault": "<path>",
   "created": true,
   "directories": ["journal/2026"],
   "files": ["CORE.md"]
@@ -471,7 +488,6 @@ The examples below are the full successful plain `--format json` response bodies
 
 ```json
 {
-  "vault": "<path>",
   "valid": true,
   "issues": [
     {
@@ -503,13 +519,11 @@ document.
 ```json
 {
   "created": true,
-  "vault": "<path>",
   "sourceFile": "<path>",
   "rawFile": "<path>",
   "manifestFile": "<path>",
   "documentId": "doc_123",
-  "eventId": "evt_123",
-  "lookupId": "doc_123"
+  "eventId": "evt_123"
 }
 ```
 
@@ -517,10 +531,8 @@ document.
 
 ```json
 {
-  "vault": "<path>",
   "mealId": "meal_123",
   "eventId": "evt_123",
-  "lookupId": "meal_123",
   "occurredAt": "2026-03-12T09:30:00-05:00",
   "photoPath": null,
   "audioPath": null,
@@ -533,10 +545,7 @@ document.
 
 ```json
 {
-  "vault": "<path>",
   "eventId": "evt_123",
-  "lookupId": "evt_123",
-  "ledgerFile": "ledger/events/2026/2026-03.jsonl",
   "created": true,
   "occurredAt": "2026-03-12T17:30:00Z",
   "kind": "activity_session",
@@ -576,7 +585,7 @@ document.
 }
 ```
 
-Positional workout text is preserved verbatim as `note` and is never parsed into structured fields. Duration, activity type, distance, and exercises must come from typed flags or structured payloads; an applicable saved capture default may supply an omitted duration. All rich workout detail lives under the canonical nested `workout` payload. This keeps the CLI deterministic while the assistant translates member language into typed arguments.
+Positional workout text is preserved verbatim as `note` and is never parsed into structured fields. Duration, activity type, distance, and exercises must come from typed flags or structured payloads; an applicable saved capture default or workout timestamps may supply the duration. If the duration is unknown, the result omits `durationMinutes`. All rich workout detail lives under the canonical nested `workout` payload. This keeps the CLI deterministic while the assistant translates member language into typed arguments.
 
 For structured agent writes, `workout payload-schema --format json` emits the import file-body contract used by `workout import-json --input @file.json|-`. Its `strengthExercises` form is the compact path for repeated strength sets such as `setCount` plus `repsPerSet`; ambiguous load text belongs in `loadDescription` so the note is preserved without inventing a numeric weight.
 
@@ -584,7 +593,7 @@ For structured agent writes, `workout payload-schema --format json` emits the im
 
 `workout import inspect` is the non-mutating planner for Strong and Hevy-style workout exports. It parses timestamps in the vault timezone, reports aggregate row repair and omission counts, estimates the workout count, and returns explicit weight or distance unit requirements without writing raw evidence or canonical events. Its public result never includes source header cells or row content; malformed and near-limit files therefore keep assistant-facing output fixed and bounded. Unitless positive values make the plan non-importable until the caller supplies the matching unit option; Murph must not infer those units from locale or value magnitude.
 
-`workout import csv` validates the complete structured batch before writing. A malformed mapped workout rejects the whole structured import without storing its raw batch. A valid import stores one immutable raw CSV and manifest, then commits all canonical `activity_session` decisions through one batch operation. The CSV owner alone may omit an invalid, over-range, or absent source duration with an aggregate warning while preserving otherwise valid exercises and sets; generic event JSONL import, ordinary add, workout import-json, and saved-format logging still require or derive a duration before writing. Replaying the same source sessions returns skipped-existing counts and does not store another raw copy. Response identifier and ledger-path lists are capped at ten entries with explicit truncation flags, so large history imports do not expand assistant context in proportion to the workout count.
+`workout import csv` validates the complete structured batch before writing. A malformed mapped workout rejects the whole structured import without storing its raw batch. A valid import stores one immutable raw CSV and manifest, then commits all canonical `activity_session` decisions through one batch operation. The CSV importer omits missing, invalid, or over-range source durations with an aggregate warning while preserving valid exercises and sets. Replaying the same source sessions returns skipped-existing counts and does not store another raw copy. Response identifier and ledger-path lists are capped at ten entries with explicit truncation flags, so large history imports do not expand assistant context in proportion to the workout count.
 
 The confirmed `--weight-unit` applies to every positive unitless load field, including bodyweight, assistance, and added weight. Unit-bearing values and headers remain authoritative; conflicts block the batch. Auxiliary loads are converted to canonical kilograms before persistence. If a member previously confirmed the wrong unit, rerun the exact original CSV with the corrected unit and `--correct-units`; this route requires exact prior raw evidence, reparses with the original evidence timezone, starts from each latest attached canonical event, and patches only unit-derived load or distance fields plus the source revision. Tags, activity classification, links, experiment context, evidence, attachments, data origin, workout media, route/metrics, routine context, timestamps, notes, reps, set duration, RPE, and other non-unit fields therefore survive by construction. Only an exercise/set insertion, deletion, or reorder that makes positional unit ownership ambiguous blocks the correction structure check; an edit to the selected load or distance axis must still match a valid interpretation of the exact raw file. Correction stores no duplicate raw batch and cannot be combined with `--store-raw-only`. If the original timezone or provider cannot be proved, correction fails before mutation.
 
@@ -608,7 +617,6 @@ The generic transform does not invent `externalRef` identity. Exact-artifact com
 
 ```json
 {
-  "vault": "<path>",
   "name": "Push Day A",
   "slug": "push-day-a",
   "path": "bank/workout-formats/push-day-a.md",
@@ -626,10 +634,7 @@ Saved workout formats are vault-local Markdown docs only. They store a reusable 
 
 ```json
 {
-  "vault": "<path>",
   "eventId": "evt_123",
-  "lookupId": "evt_123",
-  "ledgerFile": "ledger/events/2026/2026-03.jsonl",
   "created": true,
   "occurredAt": "2026-03-12T19:30:00Z",
   "kind": "intervention_session",
@@ -652,11 +657,10 @@ Experiment linking is conservative. If exactly one active experiment matches the
 
 `samples csv profile` is the non-mutating companion to CSV import. It returns the planner's view of the file: detected columns, row counts, blank rows, inferred timestamp column, vault timezone assumption, candidate streams, skipped-row reasons, source-shape hints, and optional pre-write summaries. It must not write canonical samples, raw sample manifests, or audit ledger entries.
 
-When `--include-summary` is supplied, the command summarizes the planned numeric samples before write. `--summary-profile oxygen-night` adds the generic SpO2 thresholds `92`, `90`, and `88`, run/cluster detection, gap detection, and a cautious oxygen-trace screen. The screen is a data summary only; it must not diagnose or rule out sleep apnea.
+When `--include-summary` is supplied, the command summarizes the planned numeric samples before write. `--summary-profile oxygen-night` adds the generic SpO2 thresholds `92`, `90`, and `88`, run/cluster detection, and gap detection. Results are numerical summaries; no categorical oxygen classification is emitted.
 
 ```json
 {
-  "vault": "<path>",
   "sourceFile": "<path>",
   "file": {
     "kind": "csv",
@@ -709,7 +713,6 @@ Source hints are advisory only. They may describe familiar export shapes, but du
 
 ```json
 {
-  "vault": "<path>",
   "summary": {
     "stream": "spo2",
     "unit": "%",
@@ -740,13 +743,12 @@ Source hints are advisory only. They may describe familiar export shapes, but du
 }
 ```
 
-For `--profile oxygen-night`, the summary defaults to SpO2 threshold burden below `92`, `90`, and `88`, reports longest runs and cluster counts, and may include a conservative `screen` field. The screen is intended for assistant grounding, not clinical diagnosis.
+For `--profile oxygen-night`, the summary defaults to SpO2 threshold burden below `92`, `90`, and `88`, and reports longest runs and cluster counts. Results remain numerical summaries; missing evidence is not assigned an oxygen category.
 
 ### `samples import-csv`
 
 ```json
 {
-  "vault": "<path>",
   "sourceFile": "<path>",
   "timeZone": "America/New_York",
   "tsColumn": "Time",
@@ -788,7 +790,6 @@ Each entry in `imports` represents one stream-specific batch attempt. When a str
 
 ```json
 {
-  "vault": "<path>",
   "dryRun": false,
   "plan": {
     "planId": null,
@@ -818,7 +819,6 @@ The `plan.operations` values are internal core plan operation names, not public 
 
 ```json
 {
-  "vault": "<path>",
   "date": "2026-03-12",
   "lookupId": "journal:2026-03-12",
   "journalPath": "<path>",
@@ -837,16 +837,18 @@ The `plan.operations` values are internal core plan operation names, not public 
 
 ```json
 {
-  "vault": "<path>",
   "entity": {
     "id": "meal_123",
     "kind": "meal",
     "title": "Lunch bowl",
     "occurredAt": "2026-03-12T12:15:00-05:00",
-    "path": "<path>",
-    "markdown": "# Lunch",
-    "data": {},
-    "links": []
+    "data": {
+      "id": "evt_123",
+      "timeZone": "America/New_York",
+      "source": "manual",
+      "note": "Rice, salmon, and greens",
+      "lifecycle": { "revision": 1 }
+    }
   }
 }
 ```
@@ -857,12 +859,9 @@ The `plan.operations` values are internal core plan operation names, not public 
 
 ```json
 {
-  "vault": "<path>",
   "filters": {
     "recordType": ["event"],
     "kind": "meal",
-    "status": null,
-    "stream": [],
     "experiment": "sleep-window",
     "from": "2026-03-01",
     "to": "2026-03-12",
@@ -875,35 +874,25 @@ The `plan.operations` values are internal core plan operation names, not public 
       "kind": "meal",
       "title": "Lunch bowl",
       "occurredAt": "2026-03-12T12:15:00-05:00",
-      "path": "<path>"
+      "data": {
+        "id": "evt_123",
+        "source": "manual",
+        "note": "Rice, salmon, and greens"
+      }
     }
   ],
-  "count": 1,
-  "nextCursor": null
+  "count": 1
 }
 ```
 
 ### `search query`
 
-`recordId` is the surfaced canonical read identity; `aliasIds` includes alternate read aliases such as the event id when that differs.
+`recordId` is the surfaced canonical read identity; `aliasIds` includes alternate read aliases such as the event id and appears only when it adds an id other than `recordId`. `stream` and `experimentSlug` appear only when set. Hits omit request echoes, storage paths, and ranking internals; follow up with `show <recordId>`.
 
 The query text may be passed either positionally as `vault-cli search query <query>` or explicitly as `vault-cli search query --text <query>`.
 
 ```json
 {
-  "vault": "<path>",
-  "query": "ferritin labcorp",
-  "filters": {
-    "text": "ferritin labcorp",
-    "recordTypes": ["event"],
-    "kinds": ["document"],
-    "streams": [],
-    "experiment": null,
-    "from": null,
-    "to": null,
-    "tags": ["labs"],
-    "limit": 20
-  },
   "total": 2,
   "hits": [
     {
@@ -911,21 +900,11 @@ The query text may be passed either positionally as `vault-cli search query <que
       "aliasIds": ["doc_123", "evt_123"],
       "recordType": "event",
       "kind": "document",
-      "stream": null,
       "title": "Lab Report",
       "occurredAt": "2026-03-12T08:00:00Z",
       "date": "2026-03-12",
-      "experimentSlug": null,
       "tags": ["labs"],
-      "path": "ledger/events/2026/2026-03.jsonl",
-      "snippet": "...ferritin from Labcorp...",
-      "score": 21.5,
-      "matchedTerms": ["ferritin", "labcorp"],
-      "citation": {
-        "path": "ledger/events/2026/2026-03.jsonl",
-        "recordId": "doc_123",
-        "aliasIds": ["doc_123", "evt_123"]
-      }
+      "snippet": "...ferritin from Labcorp..."
     }
   ]
 }
@@ -935,10 +914,9 @@ The query text may be passed either positionally as `vault-cli search query <que
 
 ```json
 {
-  "vault": "<path>",
-  "dbPath": ".runtime/projections/query.sqlite",
+  "dbPath": ".runtime/projections/query-entities.sqlite",
   "exists": true,
-  "schemaVersion": "murph.query-projection.v1",
+  "schemaVersion": "murph.query-projection",
   "builtAt": "2026-04-07T03:55:00.000Z",
   "entityCount": 42,
   "searchDocumentCount": 42,
@@ -946,16 +924,19 @@ The query text may be passed either positionally as `vault-cli search query <que
 }
 ```
 
-`dbPath` always reports the shared query-owned local projection at `.runtime/projections/query.sqlite`. Inbox runtime databases are separate stores and are never treated as fallbacks for query reads or lexical search; retired `gateway.sqlite` residue is ignored as machine-local projection state.
+`exists` is true when any section has the current schema version. Counts and
+`builtAt` come from the entities section and remain zero/null until that section
+is published; `fresh` requires all three sections to match the canonical manifest.
+
+`dbPath` always reports the entities section of the query-owned local projection at `.runtime/projections/query-entities.sqlite`. Inbox runtime databases are separate stores and are never treated as fallbacks for query reads or lexical search; retired `gateway.sqlite` residue is ignored as machine-local projection state.
 
 ### `query projection rebuild`
 
 ```json
 {
-  "vault": "<path>",
-  "dbPath": ".runtime/projections/query.sqlite",
+  "dbPath": ".runtime/projections/query-entities.sqlite",
   "exists": true,
-  "schemaVersion": "murph.query-projection.v1",
+  "schemaVersion": "murph.query-projection",
   "builtAt": "2026-04-07T03:55:00.000Z",
   "entityCount": 42,
   "searchDocumentCount": 42,
@@ -966,19 +947,21 @@ The query text may be passed either positionally as `vault-cli search query <que
 
 ### `timeline`
 
+`stream` and `experimentSlug` appear only when set, and `relatedIds` only when it names a record other than the entry itself. Entries omit request echoes and storage paths.
+
 ```json
 {
-  "vault": "<path>",
-  "filters": {
-    "from": "2026-03-12",
-    "to": "2026-03-12",
-    "experiment": null,
-    "kinds": [],
-    "streams": [],
-    "entryTypes": [],
-    "limit": 50
-  },
   "items": [
+    {
+      "id": "meal_123",
+      "entryType": "event",
+      "occurredAt": "2026-03-12T12:30:00Z",
+      "date": "2026-03-12",
+      "title": "Lentil salad",
+      "kind": "meal",
+      "experimentSlug": "sleep-window",
+      "tags": []
+    },
     {
       "id": "sample-summary:2026-03-12:heart_rate",
       "entryType": "sample_summary",
@@ -987,9 +970,6 @@ The query text may be passed either positionally as `vault-cli search query <que
       "title": "heart_rate daily summary",
       "kind": "sample_summary",
       "stream": "heart_rate",
-      "experimentSlug": null,
-      "path": "ledger/metric-samples/heart_rate/2026/2026-03.jsonl",
-      "relatedIds": ["smp_123", "smp_124"],
       "tags": ["sample_summary", "heart_rate"]
     }
   ]
@@ -1000,7 +980,6 @@ The query text may be passed either positionally as `vault-cli search query <que
 
 ```json
 {
-  "vault": "<path>",
   "from": "2026-03-01",
   "to": "2026-03-12",
   "experiment": "sleep-window",

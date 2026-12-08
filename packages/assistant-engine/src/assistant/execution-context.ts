@@ -1,3 +1,4 @@
+import type { HostedCustomConnectionsPort } from "@murphai/hosted-execution";
 import type { CompanionPresence } from "@murphai/hosted-execution/companion-presence";
 import { gameGroupMissedCheckInPolicySchema, type HostedGameGroupMissedCheckInPolicy } from '@murphai/hosted-execution/runtime-control'
 import type { AssistantCurrentDeliveryRoute } from '@murphai/operator-config/assistant/current-delivery-route'
@@ -23,6 +24,7 @@ import type {
   AutomationAssistantTargetOverride,
   AutomationContextReference,
   AutomationContinuityPolicy,
+  AutomationRoute,
   AutomationSchedule,
   AutomationStatus,
   AutomationSupportKind,
@@ -30,6 +32,8 @@ import type {
 import type {
   HostedClinicalRecordsConnectLinkRequest,
   HostedClinicalRecordsConnectLinkResponse,
+  HostedClinicalRecordsDirectorySearchRequest,
+  HostedClinicalRecordsDirectorySearchResponse,
 } from '@murphai/hosted-execution/clinical-records'
 import type {
   HostedRuntimeAssistantPersonalizationToolAuthority,
@@ -140,6 +144,7 @@ export type AssistantHostedDeviceToolRequest =
       accountId: string
       action: 'reconcile'
     }
+  | { action: 'disconnect'; accountId: string }
   | {
       action: 'configure_no_data_outreach'
       afterDays: number
@@ -157,6 +162,13 @@ export type AssistantHostedDeviceToolRequest =
       sourceProvider: string
     }
 
+export interface AssistantHostedDeviceSourceSummary {
+  sourceProvider: string
+  status: 'connected' | 'disconnected' | 'error' | 'unavailable'
+  firstSeenAt: string
+  lastDataAt: string | null
+}
+
 export interface AssistantHostedDeviceAccountSummary {
   accountId: string
   displayName: string | null
@@ -164,6 +176,7 @@ export interface AssistantHostedDeviceAccountSummary {
   lastSyncCompletedAt: string | null
   provider: string
   status: 'active' | 'disconnected' | 'reauthorization_required'
+  sources?: readonly AssistantHostedDeviceSourceSummary[]
 }
 
 export type AssistantHostedDeviceToolResponse =
@@ -184,6 +197,7 @@ export type AssistantHostedDeviceToolResponse =
       occurredAt: string
       status: 'queued'
     }
+  | { action: 'disconnect'; status: 'disconnected' | 'already_disconnected' | 'not_finished' }
   | {
       action: 'configure_no_data_outreach'
       effectiveAfterDays: number | null
@@ -217,6 +231,8 @@ export type AssistantHostedAutomationToolRequest =
     }
   | {
       action: 'save'
+      /** Host-owned time of the accepted request for a one-shot reminder. */
+      requestedAt?: string
       activeUntil?: string | null
       assistantTargetOverride?: AutomationAssistantTargetOverride | null
       automationId?: string
@@ -243,6 +259,7 @@ export type AssistantHostedAutomationToolRequest =
       instructions?: string
       lookup: string
       plannedOccurrenceOffsetMs?: number | null
+      resumeAt?: Date
       retargetToCurrentConversation?: boolean
       schedule?: AutomationSchedule
       slug?: string
@@ -388,6 +405,7 @@ export interface AssistantHostedSubscriptionTool {
   ): Promise<HostedRuntimeSubscriptionToolResponse>
 }
 
+/** Links that connect the member's medical records: the general one, or one per place a directory search finds. */
 export interface AssistantHostedClinicalRecordsConnectLinkTool {
   createConnectLink(
     options?: {
@@ -395,6 +413,10 @@ export interface AssistantHostedClinicalRecordsConnectLinkTool {
       signal?: AbortSignal | null
     },
   ): Promise<HostedClinicalRecordsConnectLinkResponse>
+  searchDirectory(
+    request: HostedClinicalRecordsDirectorySearchRequest,
+    options?: { signal?: AbortSignal | null },
+  ): Promise<HostedClinicalRecordsDirectorySearchResponse>
 }
 
 export interface AssistantHostedPersonalizationTool {
@@ -584,7 +606,7 @@ export class AssistantWorkspaceArtifactMaterializationError extends Error {
 }
 
 export type AssistantWorkspaceArtifactUnavailableReason =
-  | 'missing' | 'expired' | 'integrity' | 'size' | 'transport' | 'obsolete'
+  | 'missing' | 'expired' | 'integrity' | 'size' | 'download_budget' | 'transport' | 'obsolete'
 
 /** Keys are canonical root-qualified paths, e.g. vault:raw/inbox/photo.jpg.
  * A rejection is authoritative even when a local file remains at that path. */
@@ -606,13 +628,15 @@ export type AssistantWorkspaceArtifactMaterializer = (
 ) => Promise<AssistantWorkspaceArtifactMaterializationResult>
 
 export interface AssistantHostedExecutionContext {
-  gameRecapScope?: { gameId: string; eventId: string; pairFingerprint: string; loreAccess?: 'read' } | null
+  gameRecapScope?: { gameId: string; eventId: string; pairFingerprint: string; loreAccess?: 'read'; show?: true; video?: true } | null
   gameMissedCheckInScope?: HostedGameGroupMissedCheckInPolicy | { gameId: string; eventId: string; memberId: string; firstMissedDate: string; pairFingerprint: string } | null
   actionApprovalPort?: AssistantHostedActionApprovalPort | null
   assertTurnCommitAuthority?(input: {
     acceptedInputs: readonly AssistantAcceptedTurnInputItemInput[]
     turnId: string
   }): Promise<void>
+  /** Tracked best-effort post-commit hook so optional diagnostics never delay reply delivery. */
+  scheduleBestEffortDiagnostic?(task: Promise<void>): void
   automationTool?: AssistantHostedAutomationTool | null
   createAutomationTool?(route: AssistantCurrentDeliveryRoute): AssistantHostedAutomationTool | null
   createScheduledGroupTools?(input: {
@@ -626,7 +650,9 @@ export interface AssistantHostedExecutionContext {
   } | null
   assistantConfigurationTool?: AssistantHostedAssistantConfigurationTool | null
   channelTypingDependencies?: AssistantChannelTypingDependencies
+  customConnections?: HostedCustomConnectionsPort | null
   connectedApps?: AssistantConnectedAppsPort | null
+  preparedJournal?: import('./journal-connected-context-prepare.js').PreparedJournalContext | null
   clinicalRecordsConnectLinkTool?: AssistantHostedClinicalRecordsConnectLinkTool | null
   defaultTarget?: AssistantModelTarget | null
   deviceConnectProviders?: readonly AssistantHostedDeviceConnectProvider[]
@@ -635,6 +661,7 @@ export interface AssistantHostedExecutionContext {
   pollTool?: ConversationPollTool | null
   imessageContactTool?: AssistantHostedIMessageContactTool | null
   personalizationTool?: AssistantHostedPersonalizationTool | null
+  myGameRemindersTool?: AssistantHostedGroupTool | null
   groupParticipantDisplayNameReader?: AssistantHostedGroupParticipantDisplayNameReader | null
   groupPermissionOfferTool?: AssistantHostedGroupPermissionOfferTool | null
   groupSharedReader?: AssistantHostedGroupSharedReader | null
@@ -666,7 +693,14 @@ export interface AssistantHostedExecutionContext {
   phoneCalls?: AssistantPhoneCallPort | null
   publicInternetFetch?: typeof fetch | null
   releaseSha?: string | null
+  resolveMemberNotificationRoute?(input?: {
+    signal?: AbortSignal | null
+  }): Promise<AutomationRoute | null>
+  resolveMemberNotificationRoutes?(input?: {
+    signal?: AbortSignal | null
+  }): Promise<readonly AutomationRoute[]>
   resolveScheduledLinqRoute?(input: {
+    idempotencyKey?: string
     fromPhoneNumber?: string | null
     homeRouteFallbackAllowed: boolean
     signal?: AbortSignal | null
@@ -674,6 +708,7 @@ export interface AssistantHostedExecutionContext {
     targetKind: 'explicit' | 'thread'
   }): Promise<{
     conversationThreadId?: string | null
+    clinicalReplyAuthorized?: boolean
     deliveryBlockCode?: HostedRuntimeLinqDeliveryBlockCode | null
     deliveryPosture?: HostedRuntimeLinqDeliveryPosture | null
     target: string
@@ -716,7 +751,7 @@ function normalizeAssistantGameRecapScope(scope: AssistantHostedExecutionContext
   const gameId = normalizeNullableString(scope?.gameId)
   const eventId = normalizeNullableString(scope?.eventId)
   const pairFingerprint = normalizeNullableString(scope?.pairFingerprint)
-  return gameId && eventId && pairFingerprint ? { gameId, eventId, pairFingerprint, ...(scope?.loreAccess === 'read' ? { loreAccess: 'read' as const } : {}) } : null
+  return gameId && eventId && pairFingerprint ? { gameId, eventId, pairFingerprint, ...(scope?.loreAccess === 'read' ? { loreAccess: 'read' as const } : {}), ...(scope?.show === true ? { show: true as const } : {}), ...(scope?.show === true && scope.video === true ? { video: true as const } : {}) } : null
 }
 
 function normalizeAssistantGameMissedCheckInScope(scope: AssistantHostedExecutionContext['gameMissedCheckInScope']): NonNullable<AssistantHostedExecutionContext['gameMissedCheckInScope']> | null {
@@ -818,13 +853,21 @@ export function normalizeAssistantExecutionContext(
               hosted.assertTurnCommitAuthority.bind(hosted),
           }
         : {}),
+      ...(typeof hosted.scheduleBestEffortDiagnostic === 'function'
+        ? {
+            scheduleBestEffortDiagnostic:
+              hosted.scheduleBestEffortDiagnostic.bind(hosted),
+          }
+        : {}),
       ...optionalHostedField('automationTool', automationTool),
       ...optionalHostedField('createAutomationTool', hosted.createAutomationTool),
       ...(typeof hosted.createScheduledGroupTools === 'function'
         ? { createScheduledGroupTools: hosted.createScheduledGroupTools }
         : {}),
       ...optionalHostedField('assistantConfigurationTool', assistantConfigurationTool),
+      ...optionalHostedField('customConnections', hosted.customConnections),
       ...optionalHostedField('connectedApps', connectedApps),
+      ...optionalHostedField('preparedJournal', hosted.preparedJournal),
       ...optionalHostedField('clinicalRecordsConnectLinkTool', clinicalRecordsConnectLinkTool),
       ...(hosted.imageGenerationLauncher
         ? { imageGenerationLauncher: hosted.imageGenerationLauncher }
@@ -833,6 +876,7 @@ export function normalizeAssistantExecutionContext(
       ...optionalHostedField('pollTool', hosted.pollTool && typeof hosted.pollTool.request === 'function' ? { request: hosted.pollTool.request.bind(hosted.pollTool) } : undefined),
       ...optionalHostedField('imessageContactTool', imessageContactTool),
       ...optionalHostedField('personalizationTool', personalizationTool),
+      ...optionalHostedField('myGameRemindersTool', hosted.myGameRemindersTool),
       ...optionalHostedField('groupParticipantDisplayNameReader', groupParticipantDisplayNameReader),
       ...optionalHostedField('groupPermissionOfferTool', groupPermissionOfferTool),
       ...optionalHostedField('groupSharedReader', groupSharedReader),
@@ -883,6 +927,7 @@ export function normalizeAssistantExecutionContext(
       ...(typeof hosted.publicInternetFetch === 'function'
         ? { publicInternetFetch: hosted.publicInternetFetch }
         : {}),
+      ...readHostedMemberNotificationRouteFields(hosted),
       ...(typeof hosted.resolveScheduledLinqRoute === 'function'
         ? { resolveScheduledLinqRoute: hosted.resolveScheduledLinqRoute }
         : {}),
@@ -941,6 +986,28 @@ function normalizeAssistantActionApprovalPort(
   }
 }
 
+function readHostedMemberNotificationRouteFields(
+  hosted: AssistantHostedExecutionContext,
+): Pick<
+  AssistantHostedExecutionContext,
+  'resolveMemberNotificationRoute' | 'resolveMemberNotificationRoutes'
+> {
+  return {
+    ...(typeof hosted.resolveMemberNotificationRoute === 'function'
+      ? {
+          resolveMemberNotificationRoute:
+            hosted.resolveMemberNotificationRoute,
+        }
+      : {}),
+    ...(typeof hosted.resolveMemberNotificationRoutes === 'function'
+      ? {
+          resolveMemberNotificationRoutes:
+            hosted.resolveMemberNotificationRoutes,
+        }
+      : {}),
+  }
+}
+
 function normalizeAssistantAutomationTool(
   input: AssistantHostedExecutionContext['automationTool'] | undefined,
 ): AssistantHostedAutomationTool | undefined {
@@ -980,12 +1047,13 @@ function normalizeAssistantConnectedAppsPort(
 function normalizeAssistantClinicalRecordsConnectLinkTool(
   input: AssistantHostedExecutionContext['clinicalRecordsConnectLinkTool'] | undefined,
 ): AssistantHostedClinicalRecordsConnectLinkTool | undefined {
-  if (!input || typeof input.createConnectLink !== 'function') {
+  if (!input || typeof input.createConnectLink !== 'function' || typeof input.searchDirectory !== 'function') {
     return undefined
   }
 
   return {
     createConnectLink: input.createConnectLink.bind(input),
+    searchDirectory: input.searchDirectory.bind(input),
   }
 }
 
@@ -1329,7 +1397,7 @@ export function resolveAssistantExecutionOperatorDefaults(input: {
   }
 
   return {
-    ...(input.defaults ?? {}),
+    ...input.defaults,
     identityId: input.defaults?.identityId ?? null,
     selfDeliveryTargets: input.defaults?.selfDeliveryTargets ?? null,
     backend: hostedDefaultTarget,

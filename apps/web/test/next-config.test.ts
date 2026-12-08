@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -28,6 +28,7 @@ import {
   buildHostedWebSecurityHeaders,
   configureHostedWebWebpack,
   configureHostedWebWorkflowLocalDataDir,
+  HOSTED_WEB_NOINDEX_HEADER,
 
 
 } from "../next.config";
@@ -69,6 +70,33 @@ test("resolveHostedWebWorkspaceSourceEntries points at hosted source package ent
 
 test("next.config transpiles hosted workspace source packages instead of pinning dist aliases", () => {
   assert.deepEqual(productionNextConfig.transpilePackages, [...WORKSPACE_SOURCE_PACKAGE_NAMES]);
+});
+
+test("image optimization accepts public asset paths and excludes private routes", () => {
+  const { hasLocalMatch }: typeof import("next/dist/shared/lib/match-local-pattern") =
+    require("next/dist/shared/lib/match-local-pattern");
+  const patterns = productionNextConfig.images?.localPatterns;
+  for (const src of [
+    "/doorstep-delivery.jpg",
+    "/meal-snap-2.jpg",
+    "/design-assets/cold-plunge-tub.jpeg",
+    "/brand-logos/connect/oura.png",
+    "/brand-logos/murph-logo-avatar-light.png",
+    "/compare/logos/whoop.png",
+    "/personas/sleeper-avatar.avif",
+    "/logo-mark.svg",
+  ]) {
+    assert.equal(hasLocalMatch(patterns, src), true, src);
+  }
+  for (const src of [
+    "/imessage/card/v1/example.png",
+    "/recap/example/cover/example",
+    "/api/game/v1/media/example",
+    "/g/example/opengraph-image",
+    "/meal-snap-2.jpg?context=example",
+  ]) {
+    assert.equal(hasLocalMatch(patterns, src), false, src);
+  }
 });
 
 test("next.config stays out of hosted web runtime source modules", () => {
@@ -204,7 +232,7 @@ test("hosted web build tsconfig keeps tests out of Next production checks", () =
   assert.ok(tsconfig.exclude?.includes("test"));
 });
 
-test("hosted web keeps Next on TypeScript 5 while workspace checks use TypeScript 7", () => {
+test("hosted web keeps Next on TypeScript 6 while workspace checks use TypeScript 7", () => {
   const rootRequire = createRequire(path.join(repoRoot, "package.json"));
   const hostedWebRequire = createRequire(path.join(repoRoot, "apps/web/package.json"));
 
@@ -222,7 +250,7 @@ test("hosted web keeps Next on TypeScript 5 while workspace checks use TypeScrip
   };
 
   assert.match(readTypeScriptVersion(rootRequire), /^7\./u);
-  assert.match(readTypeScriptVersion(hostedWebRequire), /^5\./u);
+  assert.match(readTypeScriptVersion(hostedWebRequire), /^6\./u);
 });
 
 test("hosted web dist-dir selection reserves a dedicated artifact directory for interactive dev", () => {
@@ -259,8 +287,8 @@ test("next.config externalizes one Temporal client instance in every server arti
     createHostedWebSmokeEnvironment(createProcessEnv({})),
   );
 
-  assert.deepEqual(smokeNextConfig.serverExternalPackages, ["@temporalio/client"]);
-  assert.deepEqual(productionNextConfig.serverExternalPackages, ["@temporalio/client"]);
+  assert.deepEqual(smokeNextConfig.serverExternalPackages, ["@temporalio/client", "pdfkit"]);
+  assert.deepEqual(productionNextConfig.serverExternalPackages, ["@temporalio/client", "pdfkit"]);
 });
 
 test("hosted web smoke can isolate concurrent dev and production runs with a dist-dir suffix", () => {
@@ -425,6 +453,7 @@ test("production build skips only the duplicate typecheck after the runner prove
 
 test("next.config leaves agent guidance under repository ownership", () => {
   assert.equal(productionNextConfig.agentRules, false);
+  assert.equal(productionNextConfig.experimental?.agentUpgrade, false);
 });
 
 test("production build config isolates Webpack compilation from static generation", () => {
@@ -498,6 +527,24 @@ test("next.config traces generated Health Commons route files without the monoli
   );
 });
 
+test("the medical summary route traces its fonts and Unicode data", () => {
+  const includes = productionNextConfig.outputFileTracingIncludes?.["/api/clinical-records/companion/summary-pdf"];
+  assert.ok(includes);
+  const paths = globSync(includes, { cwd: path.join(repoRoot, "apps/web") });
+  for (const asset of ["DMSans-400.ttf", "DMSans-600.ttf", "Fraunces-600.ttf", "unicode-properties/data.trie"]) {
+    assert.ok(paths.some(file => file.endsWith("/" + asset)), `Missing PDF trace asset: ${asset}`);
+  }
+});
+
+test("no traced include reaches a file through a symlink, which Vercel cannot package", () => {
+  for (const [route, includes] of Object.entries(productionNextConfig.outputFileTracingIncludes ?? {})) {
+    for (const file of globSync(includes, { cwd: path.join(repoRoot, "apps/web") })) {
+      const absolute = path.join(repoRoot, "apps/web", file);
+      assert.equal(realpathSync(absolute), absolute, `${route} traces ${file} through a symlink`);
+    }
+  }
+});
+
 test("next.config traces bundled image assets for the iMessage nutrition route", () => {
   const sharedImageAssets =
     productionNextConfig.outputFileTracingIncludes?.["/opengraph-image"];
@@ -521,15 +568,17 @@ test("next.config traces every selectable contact-card avatar into its route", (
   );
 });
 
-test("next.config traces the App Review game seed's photos into its ops route", () => {
+test("next.config traces the App Review game photos into both seed routes", () => {
+  const photos = [
+    "public/design-assets/hero-at-home-static-stretching-latest.jpeg",
+    "public/design-assets/hero-morning-outdoor-light-exposure.jpeg",
+    "public/design-assets/hero-walking-after-every-meal.jpeg",
+  ];
   assert.deepEqual(
     [...(productionNextConfig.outputFileTracingIncludes?.["/api/ops/app-review-game"] ?? [])].sort(),
-    [
-      "public/design-assets/hero-at-home-static-stretching-latest.jpeg",
-      "public/design-assets/hero-morning-outdoor-light-exposure.jpeg",
-      "public/design-assets/hero-walking-after-every-meal.jpeg",
-    ],
+    photos,
   );
+  assert.deepEqual([...(productionNextConfig.outputFileTracingIncludes?.["/api/game/v1/home"] ?? [])].sort(), photos);
 });
 
 test("next.config disables the Turbopack dev filesystem cache by default and honors explicit opt-in", () => {
@@ -564,13 +613,10 @@ test("buildHostedWebTurbopackConfig always points Turbopack at the repo root", (
   const hasOptionalModule = resolveHostedOptionalModule();
 
   assert.equal(turbopackConfig?.root, process.cwd());
-  if (hasOptionalModule) {
-    assert.equal(resolveAlias, undefined);
-  } else {
-    assert.deepEqual(resolveAlias, {
-      "@farcaster/mini-app-solana": "./src/lib/empty-module.ts",
-    });
-  }
+  assert.deepEqual(resolveAlias, {
+    "@eshaz/web-worker": "./src/lib/server-web-worker.ts",
+    ...(hasOptionalModule ? {} : { "@farcaster/mini-app-solana": "./src/lib/empty-module.ts" }),
+  });
 });
 
 
@@ -756,7 +802,7 @@ test("next.config serves global security headers", async () => {
   const routes = await productionNextConfig.headers?.();
 
   assert.ok(routes);
-  assert.equal(routes.length, 1);
+  assert.equal(routes.length, 3, "global security headers, the location page, then the noindex default");
   assert.equal(routes[0]?.source, "/(.*)");
   assert.deepEqual(
     routes[0]?.headers.map((header) => header.key),
@@ -827,3 +873,42 @@ function assertScriptDirectiveHasNoBroadSource(
     assert.ok(!sources.includes(broadSource), `${directive} must not include ${broadSource}.`);
   }
 }
+
+test("only the records connect document may ask for the browser's location", async () => {
+  const { buildCustomRoute } = require("next/dist/lib/build-custom-route") as {
+    buildCustomRoute: (type: "header", route: { source: string; headers: unknown[] }) => { regex: string };
+  };
+  const rules = await productionNextConfig.headers!();
+  // Next applies every matching rule in order, so the last value for a key wins.
+  const permissionsPolicy = (path: string) => rules
+    .filter((rule) => new RegExp(buildCustomRoute("header", { source: rule.source, headers: [] }).regex).test(path))
+    .flatMap((rule) => rule.headers)
+    .filter((header) => header.key === "Permissions-Policy")
+    .at(-1)?.value;
+  assert.equal(permissionsPolicy("/records/connect"), "camera=(), geolocation=(self), microphone=(self)");
+  for (const path of ["/", "/records", "/records/connect/other", "/settings", "/design", "/api/clinical-records/providers/search"]) {
+    assert.equal(permissionsPolicy(path), "camera=(), geolocation=(), microphone=(self)", path);
+  }
+});
+
+test("only public pages may be indexed; every private link answers noindex", async () => {
+  const { buildCustomRoute } = require("next/dist/lib/build-custom-route") as {
+    buildCustomRoute: (type: "header", route: { source: string; headers: unknown[] }) => { regex: string };
+  };
+  const rules = await productionNextConfig.headers!();
+  const noindex = rules.filter((rule) => rule.headers.some((header) => header.key === HOSTED_WEB_NOINDEX_HEADER.key));
+  assert.equal(noindex.length, 1);
+  assert.match(HOSTED_WEB_NOINDEX_HEADER.value, /\bnoindex\b.*\bnofollow\b/u);
+  const matcher = new RegExp(buildCustomRoute("header", { source: noindex[0]!.source, headers: [] }).regex);
+  const hidden = ["/recap/game/cover/token", "/g/token", "/approve/approval", "/join/code", "/r/code",
+    "/groups/join/code", "/family/accept/code", "/calendar/payload", "/imessage/card/v1/payload",
+    "/api/game/v1/media/key", "/about/anything", "/aboutx", "/settings", "/hero.jpg"];
+  for (const path of hidden) assert.ok(matcher.test(path), `${path} must answer noindex`);
+  const { default: sitemap } = await import("../app/sitemap");
+  const listed = sitemap().map((entry) => new URL(entry.url).pathname);
+  assert.ok(listed.length > 10);
+  for (const path of [...listed, "/", "/robots.txt", "/sitemap.xml", "/llms.txt", "/_next/static/chunk.js"]) {
+    assert.ok(!matcher.test(path), `${path} is public and must stay indexable`);
+  }
+});
+

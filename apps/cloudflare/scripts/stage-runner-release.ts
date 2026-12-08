@@ -1,3 +1,5 @@
+import { CLINICAL_DAILY_NOTICE_REVISION } from "@murphai/hosted-execution/clinical-records-boundary";
+import { retainedAdmissionVariables } from "./deploy-model-admission.ts";
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -21,6 +23,7 @@ export interface StagedRunnerRelease {
   configPath: string;
   deployment: HostedRunnerDeployment;
   promotionConfigPath: string;
+  rejectedConfigPath: string | null;
   workerOnly: boolean;
 }
 
@@ -76,13 +79,14 @@ export async function stageHostedRunnerRelease(input: {
   currentVersionId: string;
   immediate?: boolean;
   retainServingRunner?: boolean;
+  requireStableServingImage?: boolean;
   releaseSha: string;
   listApplications: ListCloudflareContainerApplications;
 }): Promise<StagedRunnerRelease> {
   const config: unknown = JSON.parse(await readFile(input.configPath, "utf8"));
   if (!isObjectRecord(config) || !isObjectRecord(config.vars)
     || !Array.isArray(config.containers) || typeof config.name !== "string") throw invalid();
-  const vars = config.vars;
+  const vars = retainedAdmissionVariables(config.vars, input.currentVersion);
   const liveVars = readReleaseVariables(input.currentVersion);
   const liveDeployment = readHostedRunnerDeployment(liveVars);
   const active: HostedRunnerRelease = liveDeployment?.active ?? {
@@ -111,8 +115,10 @@ export async function stageHostedRunnerRelease(input: {
   const serving = entries.find(entry => entry.className === activeClass);
   const smoke = entries.find(entry => entry.className === "DeploySmokeRunnerContainer");
   if (!serving?.live || !smoke?.live || smoke.live.max_instances !== 1 || smoke.rendered.max_instances !== 1) throw invalid();
+  assertStableServingImage(serving.live, active, input.requireStableServingImage);
   const specification = runnerApplicationSpecification(serving.rendered, logsEnabled);
   const artifact = {
+    clinicalNoticeRevision: CLINICAL_DAILY_NOTICE_REVISION,
     releaseSha: input.releaseSha,
     bundleFingerprint: requiredString(vars.HOSTED_EXECUTION_RUNNER_BUNDLE_FINGERPRINT),
     sourceFingerprint: requiredString(vars.HOSTED_EXECUTION_RUNNER_SOURCE_FINGERPRINT),
@@ -138,17 +144,40 @@ export async function stageHostedRunnerRelease(input: {
     specification: runnerApplicationSpecification(entry.rendered, logsEnabled),
   }));
   readHostedRunnerDeployment({ HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify(deployment) });
+  const configs = await writeReleaseConfigs(path.dirname(input.configPath), config, vars, effectiveContainers,
+    deployment, promoted, Boolean(liveDeployment?.candidate));
+  return { activeApplicationName: serving.name, applications, retirements, deployment,
+    ...configs, workerOnly: !!input.retainServingRunner };
+}
+
+async function writeReleaseConfigs(directory: string, config: Record<string, unknown>, vars: Record<string, unknown>,
+  effectiveContainers: Record<string, unknown>[], deployment: HostedRunnerDeployment, promoted: HostedRunnerDeployment,
+  resumingCandidate: boolean) {
   const attempt = randomUUID();
-  const configPath = path.join(path.dirname(input.configPath), `wrangler.stage-${attempt}.jsonc`);
-  const promotionConfigPath = path.join(path.dirname(input.configPath), `wrangler.promote-${attempt}.jsonc`);
+  const configPath = path.join(directory, `wrangler.stage-${attempt}.jsonc`);
+  const promotionConfigPath = path.join(directory, `wrangler.promote-${attempt}.jsonc`);
   const render = (release: HostedRunnerDeployment) => `${JSON.stringify({
     ...config, containers: effectiveContainers, vars: { ...vars,
       HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify(release) },
   }, null, 2)}\n`;
   await writeFile(configPath, render(deployment), { encoding: "utf8", flag: "wx" });
   await writeFile(promotionConfigPath, render(promoted), { encoding: "utf8", flag: "wx" });
-  return { activeApplicationName: serving.name, applications, retirements, configPath, deployment,
-    promotionConfigPath, workerOnly: !!input.retainServingRunner };
+  // Only this attempt's fresh candidate can be discarded before native admission.
+  // A resumed candidate may already be serving on some instances.
+  const rejectedConfigPath = deployment.candidate && !resumingCandidate
+    ? path.join(directory, `wrangler.rejected-${attempt}.jsonc`) : null;
+  if (rejectedConfigPath) {
+    await writeFile(rejectedConfigPath, render({ ...deployment, candidate: null }), { encoding: "utf8", flag: "wx" });
+  }
+  return { configPath, promotionConfigPath, rejectedConfigPath };
+}
+
+function assertStableServingImage(application: Record<string, unknown>, active: HostedRunnerRelease, required?: boolean) {
+  if (!required) return;
+  if (!active.image || application.active_rollout_id || !isObjectRecord(application.configuration)
+    || application.configuration.image !== active.image) {
+    throw new Error("Native serving image is not stable at the rolled-back Worker release.");
+  }
 }
 
 /** Retained releases use native resource ownership. */
@@ -186,7 +215,7 @@ function prepareImageTransition({ active, liveDeployment, artifact, specificatio
     active, candidate, previous: liveDeployment?.previous ?? null,
   };
   const promoted: HostedRunnerDeployment = retainServingRunner ? deployment : {
-    active: candidate ?? { ...active, ...artifact, image: specification.configuration.image,
+    active: candidate ?? { ...active, ...artifact, clinicalNoticeRevision: active.clinicalNoticeRevision, image: specification.configuration.image,
       executionIdentity: runnerApplicationExecutionIdentity(specification) },
     candidate: null, previous: deployment.previous,
   };
@@ -206,7 +235,11 @@ function readNamespaceId(version: unknown, className: string): string {
 }
 /** Public commit of the serving runner release; null when the live record predates release SHAs. */
 export function readLiveRunnerReleaseSha(version: unknown): string | null {
-  return readHostedRunnerDeployment(readReleaseVariables(version))?.active.releaseSha ?? null;
+  return readWorkerRunnerDeployment(version)?.active.releaseSha ?? null;
+}
+
+export function readWorkerRunnerDeployment(version: unknown): HostedRunnerDeployment | null {
+  return readHostedRunnerDeployment(readReleaseVariables(version));
 }
 function readReleaseVariables(version: unknown): Record<string, string> {
   const names = new Set(["HOSTED_EXECUTION_RUNNER_DEPLOYMENT", "HOSTED_EXECUTION_RUNNER_BUNDLE_FINGERPRINT", "HOSTED_EXECUTION_RUNNER_SOURCE_FINGERPRINT"]);

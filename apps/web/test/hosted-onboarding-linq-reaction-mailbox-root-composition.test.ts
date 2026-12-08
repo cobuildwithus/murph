@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -208,7 +209,7 @@ function createPrismaStub(): PrismaClient {
         return [{ rootKeyId: TEST_ROOT_KEY_ID }];
       }
       if (sql.includes("INSERT INTO hosted_mailbox_lane_counter")) {
-        return [{ seq: 1n }];
+        return [{ causalSeq: 1n, laneSeq: 1n }];
       }
       if (sql.includes("INSERT INTO hosted_mailbox_item")) {
         state.calls.push("mailbox-insert");
@@ -297,19 +298,17 @@ function createPrismaStub(): PrismaClient {
 
 async function createSignedIngressEnvelope(): Promise<HostedDomainRootKeyEnvelopeV1> {
   const signer = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
-  const automationKey = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  if (!("privateKey" in signer)) throw new Error("Expected a key pair.");
+  const automationKey = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in automationKey)) throw new Error("Expected a key pair.");
   const signerPublicKeyPem = toSpkiPem(
     await crypto.subtle.exportKey("spki", signer.publicKey),
   );
-  const automationPublicJwk = await crypto.subtle.exportKey(
+  const automationPublicJwk = await webcrypto.subtle.exportKey(
     "jwk",
     automationKey.publicKey,
   );
@@ -342,11 +341,12 @@ async function createSignedIngressEnvelope(): Promise<HostedDomainRootKeyEnvelop
     }],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     signer.privateKey,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

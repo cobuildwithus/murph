@@ -6,20 +6,17 @@ tunable numeric settings, incident history, and rollout case law belong in
 owner docs and executable tests. A fixed numeric floor appears here only when
 it has been explicitly elevated to a cross-cutting invariant.
 
-## Hosted runtime authority cutover
+## Hosted runtime authority
 
-- Exactly one durable owner admits a member's runtime effects. After Postgres
-  activation, runtime attempt/generation validation and canonical Web mutations
-  share one transaction; workspace CAS version is a separate freshness check.
+- Exactly one durable owner admits a member's runtime effects. Postgres runtime
+  attempt/generation validation and canonical Web mutations share one
+  transaction; workspace CAS version is a separate freshness check.
 - An uncertain native launch or stop retains its exact allocation and target.
   Elapsed time can request reconciliation, never prove stoppedness.
   Once destruction of an attempt is authorized it can never become reusable,
   and completion never vetoes destruction.
 - Upload and cleanup obligations survive member deletion. A pending multipart
   write requires exact completion/abort proof before cleanup can pass it.
-- The migration gate is monotonic: legacy, draining, Postgres. Frozen legacy
-  state exports resources and generation high-water, never active authority.
-  See `agent-docs/references/hosted-postgres-runtime.md` for the finite cutover.
 
 ## Admission Test
 
@@ -259,10 +256,11 @@ it has been explicitly elevated to a cross-cutting invariant.
   advances the existing checkpoint deadline after foreground work, so waiting
   does not consume the request's ten-minute validity. An exact foreground reply
   prerequisite may also advance it; no later pass may rearm the deadline while
-  that reply waits. Dispatching a transport-idempotent Linq reply boundary with a
-  follow-up or direct nutrition invitation also advances publication to now to
-  preserve its settlement state, even if delivery fails; runner loss
-  before publication finishes can still lose that obligation. Internal assistant,
+  that reply waits. Member-visible replies never wait on publication: dispatching
+  a Linq reply boundary with a parked file-approval cycle, a follow-up or a direct
+  nutrition invitation sends first and advances publication to now to preserve
+  that state, even if delivery fails; runner loss before publication finishes
+  can still lose that obligation. Internal assistant,
   maintenance, retention, cleanup, projection, and scheduled wakes must not shorten
   it. A background delivery
   claim waiting for publication keeps that window within eight minutes of the
@@ -409,6 +407,14 @@ it has been explicitly elevated to a cross-cutting invariant.
 - Provenance-bearing raw evidence and append-only records are immutable by
   default. Repair is an explicit owner primitive with precondition proof and a
   metadata-only audit trail.
+- Reply email aliases select a destination only. Before raw storage or assistant
+  admission, require trusted platform sender authentication and bind the sender
+  to the alias owner's current verified email; group aliases retain their
+  membership/share checks after sender authentication. Model approval flags
+  cannot grant authority to an unauthenticated email sender.
+- Public invite status must not disclose pending email addresses or member setup
+  state without the matching session. Expired invitations expose no contact
+  hints or private setup projection.
 - A guard or authority change is complete only when every path to the protected
   effect routes through it durably or is proved unreachable.
 - For any storage owner placed under a private-content classification guard,

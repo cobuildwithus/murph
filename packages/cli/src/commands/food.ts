@@ -1,7 +1,3 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
-
 import {
   FOOD_STATUSES,
   NUTRITION_CONFIDENCE_LEVELS,
@@ -14,8 +10,9 @@ import { requestIdFromOptions, withBaseOptions } from '@murphai/operator-config/
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   isoTimestampSchema,
-  listItemSchema,
   pathSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
   showResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import {
@@ -29,10 +26,8 @@ import {
   MAX_HOSTED_DATA_API_LABEL_BATCH_QUERY_LENGTH,
   MAX_HOSTED_DATA_API_LABEL_LIMIT,
 } from '../hosted-data-api-labels.js'
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
+import type { VaultServices } from '@murphai/vault-usecases'
 import { dailyFoodTimeSchema } from '@murphai/vault-usecases/records'
 import { createRegistryDocEntityGroup } from './entity-command-groups.js'
 import {
@@ -45,6 +40,10 @@ import {
   stringArrayOption,
   stringOption,
 } from './record-mutation-command-helpers.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const foodStatusSchema = z.enum(FOOD_STATUSES)
 const nutritionProvenanceSourceSchema = z.enum(NUTRITION_PROVENANCE_SOURCES)
@@ -91,7 +90,7 @@ const foodListResultSchema = z.object({
     status: foodStatusSchema.nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listItemSchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -250,20 +249,6 @@ export function buildFoodSavePayload(input: FoodSavePayloadInput): FoodSavePaylo
   return payload
 }
 
-async function writeFoodSavePayloadFile(payload: FoodSavePayload) {
-  const directory = await mkdtemp(path.join(tmpdir(), 'murph-food-save-'))
-  const payloadPath = path.join(directory, 'payload.json')
-  await writeFile(payloadPath, `${JSON.stringify(payload)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  })
-
-  return {
-    directory,
-    inputFile: `@${payloadPath}`,
-  }
-}
-
 function createFoodSaveCommandConfig(services: VaultServices) {
   return {
     args: z.object({
@@ -367,20 +352,11 @@ function createFoodSaveCommandConfig(services: VaultServices) {
         title: context.args.title,
         vendor: context.options.vendor,
       })
-      const { directory, inputFile } = await writeFoodSavePayloadFile(payload)
-
-      try {
-        return await services.core.upsertFood({
-          vault: context.options.vault,
-          requestId: requestIdFromOptions(context.options),
-          inputFile,
-        })
-      } finally {
-        await rm(directory, {
-          force: true,
-          recursive: true,
-        })
-      }
+      return services.core.upsertFood({
+        vault: context.options.vault,
+        requestId: requestIdFromOptions(context.options),
+        payload,
+      })
     },
   }
 }
@@ -525,13 +501,13 @@ export function registerFoodCommands(cli: Cli.Cli, services: VaultServices) {
       description: 'Show one food by canonical id or slug.',
       argName: 'id',
       argSchema: z.string().min(1).describe('Food id or slug to show.'),
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return services.query.showFood({
+        return projectRecordShowResult(await services.query.showFood({
           lookup: input.id,
           vault: input.vault,
           requestId: input.requestId,
-        })
+        }))
       },
     },
     list: {
@@ -539,12 +515,12 @@ export function registerFoodCommands(cli: Cli.Cli, services: VaultServices) {
       output: foodListResultSchema,
       statusOption: foodStatusSchema.optional(),
       async run(input) {
-        return services.query.listFoods({
+        return projectRecordListResult(await services.query.listFoods({
           vault: input.vault,
           requestId: input.requestId,
           status: input.status,
           limit: input.limit ?? 10,
-        })
+        }))
       },
     },
   })

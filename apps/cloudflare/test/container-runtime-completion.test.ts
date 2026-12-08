@@ -213,6 +213,20 @@ describe("recordHostedContainerRuntimeCompletionBestEffort", () => {
 const COMPLETED_AT = "2026-01-01T00:00:00.000Z";
 
 describe("completion client, router, and native receipt composition", () => {
+  it("routes a retained small target completion to its original namespace", async () => {
+    const f = createRoutedCompletion();
+    const retainedTarget = `runner-small--v-release_1--${"1".repeat(32)}`;
+    f.owner.runnerContainerName = retainedTarget;
+    const primaryGet = vi.fn(() => { throw new Error("Wrong namespace"); });
+    const smallGet = vi.fn(() => f.container);
+    f.env.SMALL_RUNNER_CONTAINER = { getByName: smallGet };
+    f.env.RUNNER_CONTAINER = { getByName: primaryGet };
+    await recordHostedContainerRuntimeCompletionBestEffort({ ...f.input, fetchImpl: f.fetchImpl });
+    expect(f.responses).toEqual([{ completed: true }]);
+    expect(smallGet).toHaveBeenCalledExactlyOnceWith(retainedTarget, { locationHint: "enam" });
+    expect(primaryGet).not.toHaveBeenCalled();
+  });
+
   it("records an early callback and its duplicate without claiming outer settlement", async () => {
     const f = createRoutedCompletion();
     const before = structuredClone(f.input);
@@ -330,7 +344,7 @@ describe("completion client, router, and native receipt composition", () => {
     await expect(recordHostedContainerRuntimeCompletionBestEffort({ ...f.input, fetchImpl: f.fetchImpl })).resolves.toBeUndefined();
     expect(f.responses).toEqual([{ completed: false, reason }]);
     expect(f.fetchImpl).toHaveBeenCalledOnce();
-    expect(f.getByName).toHaveBeenCalledExactlyOnceWith(f.owner.runnerContainerName);
+    expect(f.getByName).toHaveBeenCalledExactlyOnceWith(f.owner.runnerContainerName, { locationHint: "enam" });
     expect(f.nativeCompletion).toHaveBeenCalledExactlyOnceWith({ userId: f.input.job.request.userId, ...f.identity, result: f.input.result });
     expect(f.recorded).not.toHaveBeenCalled();
     const canonicalRejected = reason === "canonical_completion_rejected";
@@ -340,6 +354,30 @@ describe("completion client, router, and native receipt composition", () => {
     ]);
     expect(f.receipts.read()).toEqual(canonicalRejected ? { ...f.identity, state: "completed" } : before);
     expectCompletionLog("warn", false, reason, canonicalRejected);
+  });
+
+  it.each([
+    { owner: { phase: "idle", attemptId: null, completedAt: COMPLETED_AT }, reason: "already_completed", level: "info" },
+    { owner: { generation: "8", attemptId: "attempt_successor" }, reason: "superseded", level: "info" },
+    { owner: { phase: "idle", attemptId: null, completedAt: null }, reason: "canonical_completion_rejected", level: "warn" },
+    { owner: { phase: "retiring", completedAt: null }, reason: "canonical_completion_rejected", level: "warn" },
+    { owner: {}, reason: "canonical_completion_rejected", level: "warn" },
+  ] as const)("classifies a post-routing canonical race as $reason ($level)", async ({ owner, reason, level }) => {
+    const f = createRoutedCompletion();
+    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+      if (command.operation === "reconcile") return f.state;
+      if (command.operation === "complete") return {
+        cutover: "postgres", status: "stale", owner: { ...f.owner, ...owner },
+      };
+      throw new Error("Unexpected synthetic completion command.");
+    });
+    await recordHostedContainerRuntimeCompletionBestEffort({ ...f.input, fetchImpl: f.fetchImpl });
+    expect(f.responses).toEqual([{ completed: false, reason }]);
+    expectCompletionLog(level, false, reason, true);
+    expect(f.recorded).not.toHaveBeenCalled();
+    expect(f.receipts.read()).toMatchObject({ ...f.identity, state: "completed" });
+    expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([call]) => call.command.operation))
+      .toEqual(["reconcile", "complete"]);
   });
 
   it.each(["binding", "RPC"])("warns when the native %s is unavailable", async (missing) => {
@@ -413,7 +451,7 @@ function createRoutedCompletion(nativeIdentity?: RunnerInvocationIdentity | null
     responses.push(await response.clone().json());
     return response;
   });
-  const fixture = { input, identity, owner, state, env, receipts, nativeCompletion, recorded, getByName, fetchImpl, responses,
+  const fixture = { input, identity, owner, state, env, receipts, container, nativeCompletion, recorded, getByName, fetchImpl, responses,
     canonicalStatus: "updated" as "updated" | "stale" };
   vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
     if (command.operation === "reconcile") return state;

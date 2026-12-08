@@ -243,10 +243,11 @@ describe("HostedBillingSettings", () => {
       showMaxPlan: true,
     }));
 
+    assert.match(markup, /No cancellation is needed/);
     assert.match(markup, /Max/);
     assert.match(markup, /Current plan/);
-    assert.match(markup, /Choose Edge/);
-    assert.match(markup, /Choose Pulse/);
+    assert.match(markup, /Switch to Edge/);
+    assert.match(markup, /Switch to Pulse/);
     assert.doesNotMatch(markup, /Choose Max/);
   });
 
@@ -1543,6 +1544,54 @@ describe("HostedBillingSettings", () => {
     assert.match(markup, /Manage billing/);
   });
 
+  test("never labels a payment-method Portal as a plan choice", async () => {
+    const { HostedBillingSettings } = await import("@/src/components/settings/hosted-billing-settings");
+    for (const billingStatus of ["canceled", "past_due", "paused", "unpaid"]) {
+      const markup = renderToStaticMarkup(createElement(HostedBillingSettings, {
+        authenticated: true,
+        billingStatus,
+        canManageBilling: true,
+        currentBillingPhase: "paid",
+        currentBillingPlanCode: "launch_max_monthly",
+        showMaxPlan: true,
+      }));
+      assert.match(markup, /Manage billing/);
+      assert.doesNotMatch(markup, />Choose (?:Pulse|Edge|Max)</);
+      assert.doesNotMatch(markup, /Choose a plan below/);
+    }
+  });
+
+  test("opens the selected Edge checkout for a canceled member", async () => {
+    mocks.requestHostedOnboardingJson.mockResolvedValueOnce({
+      alreadyActive: false,
+      url: "https://stripe.example.test/checkout/restart_edge",
+    });
+    const { HostedBillingSettings } = await import("@/src/components/settings/hosted-billing-settings");
+    const rendered = await renderClientComponent(createElement(HostedBillingSettings, {
+      authenticated: true,
+      billingStatus: "canceled",
+      canManageBilling: true,
+      canStartDirectPlan: true,
+      currentBillingPhase: "paid",
+      currentBillingPlanCode: "launch_max_monthly",
+      showMaxPlan: true,
+    }));
+    try {
+      await act(async () => {
+        findButtonByText(rendered.window.document, "Choose Edge", rendered.window)
+          .dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
+      });
+      assert.deepEqual(mocks.requestHostedOnboardingJson.mock.calls, [[{
+        method: "POST",
+        payload: { billingPlanCode: "launch_edge_monthly" },
+        url: "/api/settings/billing/checkout",
+      }]]);
+      assert.deepEqual(rendered.assign.mock.calls, [["https://stripe.example.test/checkout/restart_edge"]]);
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
   test("renders retained inactive billing as lapsed with a recovery path", async () => {
     const { HostedBillingSettings } = await import(
       "@/src/components/settings/hosted-billing-settings"
@@ -2170,7 +2219,7 @@ describe("HostedBillingSettings", () => {
 
     assert.match(markup, /Edge/);
     assert.match(markup, /Current plan/);
-    assert.match(markup, /Choose Pulse/);
+    assert.match(markup, /Switch to Pulse/);
     assert.doesNotMatch(markup, /Upgrade to Edge/);
   });
 
@@ -2198,8 +2247,12 @@ describe("HostedBillingSettings", () => {
   });
 
   test("opens Stripe directly for an Edge upgrade without a duplicate confirmation", async () => {
-    const { UpgradeToEdgeButton } = await import("@/src/components/settings/hosted-plan-upgrade-button");
-    const rendered = await renderClientComponent(createElement(UpgradeToEdgeButton));
+    const { HostedPlanChangeButton } = await import("@/src/components/settings/hosted-plan-change-button");
+    const rendered = await renderClientComponent(createElement(HostedPlanChangeButton, {
+      expectedCurrentPlanCode: "launch_monthly",
+      mode: "upgrade",
+      targetPlanCode: "launch_edge_monthly",
+    }));
 
     await act(async () => {
       rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
@@ -2226,8 +2279,11 @@ describe("HostedBillingSettings", () => {
       details: { code: "cancellation" },
       message: "Your subscription is scheduled to cancel.",
     }));
-    const { SwitchToPulseButton } = await import("@/src/components/settings/hosted-plan-switch-to-pulse-button");
-    const rendered = await renderClientComponent(createElement(SwitchToPulseButton));
+    const { HostedPlanChangeButton } = await import("@/src/components/settings/hosted-plan-change-button");
+    const rendered = await renderClientComponent(createElement(HostedPlanChangeButton, {
+      mode: "schedule",
+      targetPlanCode: "launch_monthly",
+    }));
 
     try {
       await act(async () => {
@@ -2247,7 +2303,7 @@ describe("HostedBillingSettings", () => {
           .dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
       });
       assert.deepEqual(mocks.requestHostedOnboardingJson.mock.calls.map(([request]) => request), [
-        { method: "POST", url: "/api/settings/billing/switch-to-pulse" },
+        { method: "POST", payload: { targetPlanCode: "launch_monthly" }, url: "/api/settings/billing/switch-plan" },
         { method: "POST", url: "/api/settings/billing/portal" },
       ]);
       assert.deepEqual(rendered.assign.mock.calls, [["https://stripe.example.test/portal/recovery"]]);
@@ -2263,9 +2319,14 @@ describe("HostedBillingSettings", () => {
       scheduledBillingPlanCode: "launch_monthly",
       status: "scheduled",
     });
-    const { SwitchToPulseButton } = await import("@/src/components/settings/hosted-plan-switch-to-pulse-button");
-    const rendered = await renderClientComponent(createElement(SwitchToPulseButton, {
+    const { EdgeToPulseSwitchSummary, HostedPlanChangeButton } = await import("@/src/components/settings/hosted-plan-change-button");
+    const rendered = await renderClientComponent(createElement(HostedPlanChangeButton, {
+      confirmationDetails: createElement(EdgeToPulseSwitchSummary, {
+        currentPeriodEnd: "2026-05-06T12:00:00.000Z",
+      }),
       currentPeriodEnd: "2026-05-06T12:00:00.000Z",
+      mode: "schedule",
+      targetPlanCode: "launch_monthly",
     }));
 
     await act(async () => {
@@ -2285,7 +2346,8 @@ describe("HostedBillingSettings", () => {
 
     assert.deepEqual(mocks.requestHostedOnboardingJson.mock.calls[0]?.[0], {
       method: "POST",
-      url: "/api/settings/billing/switch-to-pulse",
+      payload: { targetPlanCode: "launch_monthly" },
+      url: "/api/settings/billing/switch-plan",
     });
     assert.equal(mocks.routerRefresh.mock.calls.length, 1);
 
@@ -2474,21 +2536,26 @@ describe("HostedBillingSettings", () => {
       scheduledBillingPlanCode: "launch_edge_monthly",
       status: "scheduled",
     });
-    const { HostedPlanChangeButton } = await import(
-      "@/src/components/settings/hosted-plan-change-button"
+    const { HostedBillingSettings } = await import(
+      "@/src/components/settings/hosted-billing-settings"
     );
     const rendered = await renderClientComponent(createElement(
-      HostedPlanChangeButton,
+      HostedBillingSettings,
       {
-        currentPeriodEnd: "2026-09-01T00:00:00.000Z",
-        mode: "schedule",
-        targetPlanCode: "launch_edge_monthly",
+        authenticated: true,
+        billingStatus: "active",
+        canManageBilling: true,
+        canSwitchToEdge: true,
+        canSwitchToPulse: true,
+        currentBillingPhase: "paid",
+        currentBillingPlanCode: "launch_max_monthly",
+        currentPeriodEnd: new Date("2026-09-01T00:00:00.000Z"),
+        showMaxPlan: true,
       },
-      "Choose Edge",
     ));
 
     await act(async () => {
-      rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
+      findButtonByText(rendered.window.document, "Switch to Edge", rendered.window).dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
     });
     assert.match(
       rendered.window.document.body.textContent ?? "",
@@ -2511,6 +2578,7 @@ describe("HostedBillingSettings", () => {
       },
       url: "/api/settings/billing/switch-plan",
     });
+    assert.equal(rendered.assign.mock.calls.length, 0);
     assert.equal(mocks.routerRefresh.mock.calls.length, 1);
     assert.doesNotMatch(
       rendered.window.document.body.textContent ?? "",
@@ -2539,8 +2607,12 @@ describe("HostedBillingSettings", () => {
       status: "pending_payment",
     });
 
-    const { UpgradeToEdgeButton } = await import("@/src/components/settings/hosted-plan-upgrade-button");
-    const rendered = await renderClientComponent(createElement(UpgradeToEdgeButton));
+    const { HostedPlanChangeButton } = await import("@/src/components/settings/hosted-plan-change-button");
+    const rendered = await renderClientComponent(createElement(HostedPlanChangeButton, {
+      expectedCurrentPlanCode: "launch_monthly",
+      mode: "upgrade",
+      targetPlanCode: "launch_edge_monthly",
+    }));
 
     await act(async () => {
       rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
@@ -2559,12 +2631,16 @@ describe("HostedBillingSettings", () => {
       new Error("Could not open Stripe. Try again."),
     );
 
-    const { UpgradeToEdgeButton } = await import(
-      "@/src/components/settings/hosted-plan-upgrade-button"
+    const { HostedPlanChangeButton } = await import(
+      "@/src/components/settings/hosted-plan-change-button"
     );
     const rendered = await renderClientComponent(createElement(
-      UpgradeToEdgeButton,
-      { expectedCurrentPlanCode: "launch_monthly" },
+      HostedPlanChangeButton,
+      {
+        expectedCurrentPlanCode: "launch_monthly",
+        mode: "upgrade",
+        targetPlanCode: "launch_edge_monthly",
+      },
     ));
 
     await act(async () => {

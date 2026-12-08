@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import {
+  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
+  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+} from "./hosted-execution-fixtures.ts";
 
 import {
   listHostedDeployEnvironmentInvariantErrors,
@@ -517,24 +521,17 @@ describe("runHostedWorkerDeployment", () => {
       dependencies,
       env: createPreviewDeploymentEnv({
         HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "authority-v1",
-        HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM:
-          "-----BEGIN PUBLIC KEY-----\\nactive\\n-----END PUBLIC KEY-----",
+        HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
         HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:
           "cloudflare-automation:v1",
-        HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify({
-          crv: "P-256",
-          d: "active-private-coordinate",
-          kty: "EC",
-          x: "active-public-x",
-          y: "active-public-y",
-        }),
+        HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
         ...overrides,
       }),
       resultPath: "/tmp/deployment-result.json",
       runnerBundleDir: "/tmp/runner-bundle",
       secretsFilePath: "/tmp/worker-secrets.json",
       workerName: "hosted-runner-staging",
-    })).rejects.toThrow(/HOSTED_CRYPTO_/u);
+    })).rejects.toThrow(Object.keys(overrides)[0]);
 
     expect(dependencies.validatePreparedArtifacts).not.toHaveBeenCalled();
     expect(dependencies.deployDirect).not.toHaveBeenCalled();
@@ -640,7 +637,7 @@ function createPreviewDeploymentEnv(
     CF_BUNDLES_PREVIEW_BUCKET: "hosted-bundles-staging",
     CF_PUBLIC_BASE_URL: "https://hosted-runner-staging.example.test",
     CF_WORKER_NAME: "hosted-runner-staging",
-    HOSTED_ASSISTANT_MODEL: "gpt-6.1-sol",
+    HOSTED_ASSISTANT_MODEL: "gpt-6.2-sol",
     HOSTED_ASSISTANT_PROVIDER: "openai",
     HOSTED_CRYPTO_ENV: "preview",
     HOSTED_EXECUTION_DEPLOY_CONTEXT: "preview",

@@ -7,33 +7,21 @@ import {
   type AssistantProviderConfigLike,
 } from '@murphai/operator-config/assistant/provider-config'
 import {
-  resolveStrictAssistantCodexModelProvider,
-} from '@murphai/operator-config/assistant/target-runtime'
-import {
   mergeAssistantProviderActivityLabels,
   type AssistantProviderProgressEvent,
 } from './provider-progress.js'
 import {
-  CODEX_ASSISTANT_CAPABILITIES,
   executeCodexAssistantTurnAttempt as executeCodexAssistantTurnAttemptUnchecked,
   preinitializeCodexAssistantProcess as preinitializeCodexAssistantProcessUnchecked,
-  startCodexAssistantVoice,
-  resolveCodexAssistantLabel as resolveCodexAssistantConfigLabel,
 } from './providers/codex-cli.js'
 
 import type {
   AssistantProviderAttemptMetadata,
-  AssistantProviderCapabilities,
   AssistantProviderTurnAttemptResult,
   AssistantProviderTurnExecutionInput,
   AssistantProviderTurnExecutionResult,
   AssistantProviderTurnInput,
 } from './providers/types.js'
-import type { CodexRealtimeOptions, CodexRealtimeSession } from '../assistant-codex.js'
-
-export function resolveCodexAssistantCapabilities(): AssistantProviderCapabilities {
-  return cloneAssistantProviderCapabilities(CODEX_ASSISTANT_CAPABILITIES)
-}
 
 export interface HostedCodexAssistantProcessPreparationInput {
   env?: NodeJS.ProcessEnv
@@ -41,27 +29,8 @@ export interface HostedCodexAssistantProcessPreparationInput {
   target: AssistantModelTarget
   workingDirectory: string
 }
-
 export interface HostedCodexAssistantProcessPreparation {
   cancelPending(): Promise<void>
-}
-
-export interface HostedCodexAssistantVoiceInput
-  extends Omit<HostedCodexAssistantProcessPreparationInput, 'signal'>, CodexRealtimeOptions {
-  mediaModel: string
-  mediaModelProvider: string
-}
-
-/** Keep the member's process identity; only the tool-free media thread uses OpenAI. */
-export async function startHostedCodexAssistantVoice(
-  input: HostedCodexAssistantVoiceInput,
-): Promise<CodexRealtimeSession> {
-  return await startCodexAssistantVoice({
-    ...input,
-    providerConfig: normalizeAssistantProviderConfig(
-      assistantModelTargetToProviderConfigInput(input.target),
-    ),
-  })
 }
 
 /**
@@ -82,37 +51,6 @@ export async function prepareHostedCodexAssistantProcess(
     signal: input.signal ?? undefined,
     workingDirectory: input.workingDirectory,
   })
-}
-
-export function resolveCodexAssistantTargetCapabilities(
-  input: AssistantProviderConfigLike | null | undefined,
-): AssistantProviderCapabilities {
-  const normalized = normalizeAssistantProviderConfig(input)
-  resolveStrictAssistantCodexModelProvider(normalized.target.modelProvider)
-
-  return cloneAssistantProviderCapabilities({
-    ...CODEX_ASSISTANT_CAPABILITIES,
-    supportsNativeResume: true,
-    supportsReasoningEffort: true,
-  })
-}
-
-export function resolveCodexAssistantLabel(
-  input: AssistantProviderConfigLike | null | undefined,
-): string {
-  const normalized = normalizeAssistantProviderConfig(input)
-  return resolveCodexAssistantConfigLabel(normalized)
-}
-
-export async function executeCodexAssistantTurn(
-  input: AssistantProviderTurnExecutionInput,
-): Promise<AssistantProviderTurnExecutionResult> {
-  const result = await executeCodexAssistantTurnAttempt(input)
-  if (!result.ok) {
-    throw result.error
-  }
-
-  return result.result
 }
 
 export async function executeCodexAssistantTurnAttempt(
@@ -142,14 +80,6 @@ export async function executeCodexAssistantTurnAttempt(
   }
 }
 
-export async function executeCodexAssistantTurnFromInput(
-  input: AssistantProviderTurnInput,
-): Promise<AssistantProviderTurnExecutionResult> {
-  return await executeCodexAssistantTurn(
-    toAssistantProviderTurnExecutionInput(input),
-  )
-}
-
 export async function executeCodexAssistantTurnAttemptFromInput(
   input: AssistantProviderTurnInput,
 ): Promise<AssistantProviderTurnAttemptResult> {
@@ -169,7 +99,6 @@ function toAssistantProviderTurnExecutionInput(
 
 export type {
   AssistantProviderAttemptMetadata,
-  AssistantProviderCapabilities,
   AssistantProviderTurnAttemptResult,
   AssistantProviderTurnExecutionInput,
   AssistantProviderTurnExecutionResult,
@@ -179,9 +108,7 @@ export type {
 function createEmptyAssistantProviderAttemptMetadata(): AssistantProviderAttemptMetadata {
   return {
     activityLabels: [],
-    executedToolCount: 0,
     providerActionCount: 0,
-    rawToolEvents: [],
     runtimeIssueInputs: [],
   }
 }
@@ -209,16 +136,5 @@ function finalizeAssistantProviderAttemptMetadata(
       events: progressEvents,
       labels: metadata.activityLabels,
     }),
-  }
-}
-
-function cloneAssistantProviderCapabilities(
-  capabilities: AssistantProviderCapabilities,
-): AssistantProviderCapabilities {
-  return {
-    supportedUserMessageContentTypes: [...capabilities.supportedUserMessageContentTypes],
-    supportsNativeResume: capabilities.supportsNativeResume,
-    supportsReasoningEffort: capabilities.supportsReasoningEffort,
-    supportsRichUserMessageContent: capabilities.supportsRichUserMessageContent,
   }
 }

@@ -143,6 +143,10 @@ export function createCloudflareMediaStore(input: {
         url: new URL(`/media/${descriptor.mediaId}`, `${CLOUDFLARE_HOSTED_RUNTIME_BASE_URLS.mediaStore}/`),
       });
     } catch (error) {
+      const fetchDiagnostics = readHostedRuntimeControlPlaneFetchFailureDiagnostics(error);
+      const cancelledByCaller =
+        fetchDiagnostics?.fetchCallerSignalAborted === true
+        && !fetchDiagnostics.fetchTimeoutSignalAborted;
       emitHostedExecutionStructuredLog({
         component: "hosted.runtime.media-store",
         details: {
@@ -150,8 +154,10 @@ export function createCloudflareMediaStore(input: {
           durationMs: Date.now() - startedAt,
           ...buildHostedRuntimeSafeErrorMetadata(error),
         },
-        level: "warn",
-        message: "Hosted runtime media upload failed before response.",
+        level: cancelledByCaller ? "info" : "warn",
+        message: cancelledByCaller
+          ? "Hosted runtime media upload cancelled by caller."
+          : "Hosted runtime media upload failed before response.",
         phase: "checkpoint",
         userId: null,
       });

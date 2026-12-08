@@ -382,7 +382,7 @@ function assertNoBloodTestValueTextAlias(payload: JsonObject): void {
   }
 }
 
-function parseBloodTestImportPayload(payload: JsonObject): JsonObject {
+function parseBloodTestImportPayload(payload: JsonObject) {
   assertNoBloodTestValueTextAlias(payload);
   const result = bloodTestImportPayloadSchema.safeParse(payload);
   if (!result.success) {
@@ -392,10 +392,10 @@ function parseBloodTestImportPayload(payload: JsonObject): JsonObject {
     });
   }
 
-  return result.data as JsonObject;
+  return result.data;
 }
 
-function parseImmunizationImportPayload(payload: JsonObject): JsonObject {
+function parseImmunizationImportPayload(payload: JsonObject) {
   const result = immunizationImportPayloadSchema.safeParse(payload);
   if (!result.success) {
     throw new VaultCliError("invalid_payload", "immunization payload failed validation.", {
@@ -404,7 +404,7 @@ function parseImmunizationImportPayload(payload: JsonObject): JsonObject {
     });
   }
 
-  return result.data as JsonObject;
+  return result.data;
 }
 
 function callRegistryRuntimeUpsert(
@@ -1004,35 +1004,6 @@ function toRegistryDocReadEntity(
   };
 }
 
-function toRegistryDocListEntity(
-  config: Pick<RegistryDocFamilyConfig<string>, "kind" | "readEntityIdKeys">,
-  record: object,
-) {
-  const data = toRegistryDocEntityData(record)
-  const entity = readRegistryRecordEntity(record)
-  const document = readRegistryRecordDocument(record)
-
-  if (config.kind === "regimen") {
-    const protocolKind = firstNonEmptyString(entity, ["kind"])
-    if (protocolKind) {
-      data.kind = protocolKind
-    }
-  }
-
-  return toListEntity({
-    id: firstNonEmptyString(entity, config.readEntityIdKeys) ?? "",
-    kind: config.kind,
-    title: firstNonEmptyString(entity, ["title", "summary", "name", "label"]),
-    occurredAt: null,
-    path: firstNonEmptyString(document, ["relativePath", "path"]),
-    markdown: firstRawString(document, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-    }),
-  })
-}
-
 function toAssessmentReadEntity(record: object) {
   const data = toRegistryDocEntityData(record);
 
@@ -1051,24 +1022,6 @@ function toAssessmentReadEntity(record: object) {
   };
 }
 
-function toAssessmentListEntity(record: object) {
-  const data = toRegistryDocEntityData(record)
-
-  return toListEntity({
-    id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind: "assessment" as const,
-    title: firstNonEmptyString(record, ["title", "summary", "name", "label"]),
-    occurredAt: firstNonEmptyString(record, ["recordedAt", "occurredAt", "importedAt"]),
-    path: firstNonEmptyString(record, ["relativePath", "path"]),
-    markdown: firstRawString(record, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-      relatedIds: stringArray(Reflect.get(record, "relatedIds")),
-    }),
-  })
-}
-
 function toNestedHealthEntityData(record: object) {
   const rawData = Reflect.get(record, "data")
   const dataSource =
@@ -1084,12 +1037,12 @@ function toNestedHealthEntityData(record: object) {
   );
 }
 
-function toBloodTestReadEntity(record: object) {
+function toTestReadEntity(record: object, kind: "blood_test" | "test") {
   const data = toNestedHealthEntityData(record);
 
   return {
     id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind: "blood_test" as const,
+    kind,
     title: firstNonEmptyString(record, ["title", "summary", "name", "label"]),
     occurredAt: firstNonEmptyString(record, [
       "occurredAt",
@@ -1108,7 +1061,7 @@ function toBloodTestReadEntity(record: object) {
   };
 }
 
-function toBloodTestMatchedResult(
+function toTestMatchedResult(
   data: Record<string, unknown>,
   text: string | undefined,
 ): Record<string, unknown> | null {
@@ -1155,7 +1108,7 @@ function toBloodTestMatchedResult(
     return null;
   }
   const result = matchedResult;
-  const analyte = boundedBloodTestMatchedResultString(result.analyte, 80);
+  const analyte = boundedMatchedResultString(result.analyte, 80);
   if (!analyte) {
     return null;
   }
@@ -1171,7 +1124,7 @@ function toBloodTestMatchedResult(
     ["comparator", 16],
     ["flag", 16],
   ] as const) {
-    const scalar = boundedBloodTestMatchedResultString(result[key], maxLength);
+    const scalar = boundedMatchedResultString(result[key], maxLength);
     if (scalar) {
       summary[key] = scalar;
     }
@@ -1190,7 +1143,7 @@ function toBloodTestMatchedResult(
         referenceRangeSummary[key] = boundary;
       }
     }
-    const rangeText = boundedBloodTestMatchedResultString(referenceRange.text, 80);
+    const rangeText = boundedMatchedResultString(referenceRange.text, 80);
     if (rangeText) {
       referenceRangeSummary.text = rangeText;
     }
@@ -1202,7 +1155,7 @@ function toBloodTestMatchedResult(
   return summary;
 }
 
-function boundedBloodTestMatchedResultString(
+function boundedMatchedResultString(
   value: unknown,
   maxLength: number,
 ): string | null {
@@ -1218,32 +1171,11 @@ function boundedBloodTestMatchedResultString(
     : `${normalized.slice(0, Math.max(1, maxLength - 3)).trimEnd()}...`;
 }
 
-function toBloodTestListEntity(record: object, text?: string) {
-  const data = toNestedHealthEntityData(record)
-  const matchedResult = toBloodTestMatchedResult(data, text)
-  if (matchedResult) {
-    data.matchedResult = matchedResult
-  }
-
-  return toListEntity({
-    id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind: "blood_test" as const,
-    title: firstNonEmptyString(record, ["title", "summary", "name", "label"]),
-    occurredAt: firstNonEmptyString(record, [
-      "occurredAt",
-      "recordedAt",
-      "capturedAt",
-      "updatedAt",
-      "importedAt",
-    ]),
-    path: firstNonEmptyString(record, ["relativePath", "path"]),
-    markdown: firstRawString(record, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-      relatedIds: stringArray(Reflect.get(record, "relatedIds")),
-    }),
-  })
+function toTestListEntity(record: object, kind: "blood_test" | "test", text?: string) {
+  const entity = toTestReadEntity(record, kind);
+  const matchedResult = toTestMatchedResult(entity.data, text);
+  if (matchedResult) entity.data.matchedResult = matchedResult;
+  return toListEntity(entity);
 }
 
 function toImmunizationReadEntity(record: object) {
@@ -1268,30 +1200,6 @@ function toImmunizationReadEntity(record: object) {
       relatedIds: stringArray(Reflect.get(record, "relatedIds")),
     }),
   };
-}
-
-function toImmunizationListEntity(record: object) {
-  const data = toNestedHealthEntityData(record)
-
-  return toListEntity({
-    id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind: "immunization" as const,
-    title: firstNonEmptyString(record, ["title", "vaccineName", "name", "label"]),
-    occurredAt: firstNonEmptyString(record, [
-      "occurredAt",
-      "recordedAt",
-      "capturedAt",
-      "updatedAt",
-      "importedAt",
-    ]),
-    path: firstNonEmptyString(record, ["relativePath", "path"]),
-    markdown: firstRawString(record, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-      relatedIds: stringArray(Reflect.get(record, "relatedIds")),
-    }),
-  })
 }
 
 function toPrivateProtocolSummary(
@@ -1419,7 +1327,7 @@ function createRegistryDocQueryServices(
           limit: input.limit ?? 10,
           status: input.status,
         },
-        records.map((record) => toRegistryDocListEntity(config, record)),
+        records.map((record) => toListEntity(toRegistryDocReadEntity(config, record))),
       );
     };
   }
@@ -1554,6 +1462,29 @@ export function createExplicitHealthCoreServices(
         status: String(result.record.entity.status),
       };
     },
+    async deleteRegimen(input) {
+      const { core } = await loadRuntime();
+      try {
+        const result = await core.deleteRegimen({
+          vaultRoot: input.vault,
+          regimenId: input.regimenId,
+        });
+        return {
+          vault: input.vault,
+          entityId: result.regimenId,
+          lookupId: result.regimenId,
+          kind: "regimen",
+          deleted: result.deleted,
+          retainedPaths: [],
+        };
+      } catch (error) {
+        throw toVaultCliError(error, {
+          VAULT_REGIMEN_MISSING: { code: "not_found", message: "Regimen was not found." },
+          VAULT_INVALID_INPUT: { code: "contract_invalid" },
+          VAULT_INVALID_REGIMEN: { code: "contract_invalid" },
+        });
+      }
+    },
   } as Pick<
     CoreWriteServices,
     | "scaffoldGoal"
@@ -1576,6 +1507,7 @@ export function createExplicitHealthCoreServices(
     | "upsertGeneticVariant"
     | "upsertPrivateProtocol"
     | "stopRegimen"
+    | "deleteRegimen"
   >;
 }
 
@@ -1608,7 +1540,7 @@ export function createExplicitHealthQueryServices(
           to: input.to,
           limit: input.limit ?? 10,
         },
-        records.map((record) => toAssessmentListEntity(record)),
+        records.map((record) => toListEntity(toAssessmentReadEntity(record))),
       );
     },
     ...createRegistryDocQueryServices(loadRuntime),
@@ -1625,17 +1557,21 @@ export function createExplicitHealthQueryServices(
     async listRegimens(input: HealthListInput) {
       const { query } = await loadRuntime();
       const records = await query.listRegimens(input.vault, {
-        limit: input.limit,
+        limit: input.kind ? undefined : input.limit,
         status: input.status,
       });
+      const items = records.map((record) => toRegimenListEntity(record));
 
       return asListEnvelope(
         input.vault,
         {
           limit: input.limit ?? 10,
           status: input.status,
+          ...(input.kind ? { kind: input.kind } : {}),
         },
-        records.map((record) => toRegimenListEntity(record)),
+        input.kind
+          ? items.filter((item) => item.data.kind === input.kind).slice(0, input.limit ?? 10)
+          : items,
       );
     },
     async showPrivateProtocol(input: EntityLookupInput) {
@@ -1699,7 +1635,7 @@ export function createExplicitHealthQueryServices(
 
       return asEntityEnvelope(
         input.vault,
-        record ? toBloodTestReadEntity(record) : null,
+        record ? toTestReadEntity(record, "blood_test") : null,
         `No blood test found for "${input.id}".`,
       );
     },
@@ -1722,7 +1658,37 @@ export function createExplicitHealthQueryServices(
           to: input.to,
           limit: input.limit ?? 10,
         },
-        records.map((record) => toBloodTestListEntity(record, input.text)),
+        records.map((record) => toTestListEntity(record, "blood_test", input.text)),
+      );
+    },
+    async showDiagnosticTest(input: EntityLookupInput) {
+      const { query } = await loadRuntime();
+      const record = await query.showDiagnosticTest(input.vault, input.id);
+
+      return asEntityEnvelope(
+        input.vault,
+        record ? toTestReadEntity(record, "test") : null,
+        `No test found for "${input.id}".`,
+      );
+    },
+    async listDiagnosticTests(input: HealthListInput) {
+      const { query } = await loadRuntime();
+      const records = await query.listDiagnosticTests(input.vault, {
+        from: input.from,
+        text: input.text,
+        to: input.to,
+        limit: input.limit,
+      });
+
+      return asListEnvelope(
+        input.vault,
+        {
+          from: input.from,
+          text: input.text,
+          to: input.to,
+          limit: input.limit ?? 10,
+        },
+        records.map((record) => toTestListEntity(record, "test", input.text)),
       );
     },
     async showImmunization(input: EntityLookupInput) {
@@ -1750,7 +1716,7 @@ export function createExplicitHealthQueryServices(
           to: input.to,
           limit: input.limit ?? 10,
         },
-        records.map((record) => toImmunizationListEntity(record)),
+        records.map((record) => toListEntity(toImmunizationReadEntity(record))),
       );
     },
     async showSupplement(input: CommandContext & { id: string }) {
@@ -1765,6 +1731,7 @@ export function createExplicitHealthQueryServices(
     },
     async listSupplements(
       input: CommandContext & {
+        includeDetails?: boolean;
         limit: number;
         status?: string;
       },
@@ -1781,7 +1748,9 @@ export function createExplicitHealthQueryServices(
           limit: input.limit,
           status: input.status,
         },
-        records.map((record: object) => toSupplementListEntity(record)),
+        records.map((record: object) => input.includeDetails
+          ? toSupplementReadEntity(record)
+          : toSupplementListEntity(record)),
       );
     },
     async showSupplementCompound(
@@ -1853,6 +1822,8 @@ export function createExplicitHealthQueryServices(
     | "listPrivateProtocols"
     | "showBloodTest"
     | "listBloodTests"
+    | "showDiagnosticTest"
+    | "listDiagnosticTests"
     | "showImmunization"
     | "listImmunizations"
     | "showFamilyMember"

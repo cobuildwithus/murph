@@ -1,3 +1,5 @@
+import { listAssistantOutboxIntents } from "@murphai/assistant-engine";
+import { initializeVault } from "@murphai/core";
 import assert from "node:assert/strict";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +19,7 @@ import {
 import {
   createHostedRuntimeEffectsPortStub,
   createHostedRuntimeResolvedConfig,
+  createHostedRuntimeWorkspace,
 } from "./hosted-runtime-test-helpers.ts";
 
 const mocks = vi.hoisted(() => ({
@@ -207,6 +210,33 @@ afterEach(() => {
 });
 
 describe("executeHostedMailboxEvent", () => {
+  it("queues a records review and reports a missing saved reply on replay", async () => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-pointer-");
+    const runtime = createRuntime();
+    const readNotification = vi.fn().mockResolvedValue({ mode: "detail", threadId: "synthetic-thread" });
+    const wake = { kind: "clinical-records.change-recorded" as const, eventId: "synthetic-event",
+      generation: 2, occurredAt: "2026-11-01T18:00:00.000Z", runId: "synthetic-run", userId: "synthetic-member" };
+    try {
+      await initializeVault({ vaultRoot: workspace.vaultRoot, timezone: "UTC" });
+      const consume = () => executeHostedMailboxEvent({ wake, runtimeEnv: {}, vaultRoot: workspace.vaultRoot,
+        executionContext, runtime: { ...runtime, platform: { ...runtime.platform, clinicalRecordsPort: {
+          readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn(), searchDirectory: vi.fn(),
+        } } } });
+      const first = await consume();
+      expect(first.postCheckpointRecord).toBeNull();
+      expect((await consume()).deliveryIntentIds).toEqual(first.deliveryIntentIds);
+      expect(await listAssistantOutboxIntents(workspace.vaultRoot)).toHaveLength(0);
+      const savedTurnId = "turn_" + "a".repeat(32);
+      readNotification.mockResolvedValueOnce({ mode: "detail", threadId: "synthetic-thread", savedTurnId })
+        .mockResolvedValueOnce({ mode: "off" });
+      expect((await consume()).deliveryIntentIds ?? []).toHaveLength(0);
+      expect(readNotification.mock.calls.at(-1)?.[0]).toEqual({ generation: 2, runId: wake.runId,
+        savedReplyResult: { status: "missing", turnId: savedTurnId } });
+      expect(mocks.prepareHostedWakeContext).not.toHaveBeenCalled();
+      expect(mocks.sendAssistantNotification).not.toHaveBeenCalled();
+    } finally { await workspace.cleanup(); }
+  });
+
   it("drops spoofed raw-looking values from hosted context diagnostic traces", () => {
     const wake = buildHostedExecutionAssistantNotificationRequestedWake({
       eventId: "evt_context_spoof",
@@ -383,312 +413,6 @@ describe("executeHostedMailboxEvent", () => {
     });
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw-user-id");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw prompt text");
-  });
-
-  it("captures hosted Codex invalid-output diagnostics without raw identifiers", () => {
-    const wake = buildHostedExecutionAssistantNotificationRequestedWake({
-      eventId: "evt_codex_invalid_output",
-      memberId: "member_123",
-      notification: {
-        instructions: "Reply in chat.",
-        route: {
-          actorId: "+15550002222",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "thread_123",
-          threadIsDirect: true,
-        },
-      },
-      occurredAt: "2026-04-08T00:00:00.000Z",
-    });
-
-    const entry = emitHostedAssistantProviderTraceLog({
-      details: Object.fromEntries(
-        Array.from({ length: 60 }, (_value, index) => [
-          `context${index}`,
-          `value-${index}`,
-        ]),
-      ),
-      event: {
-        codexThreadId: "raw-provider-session-id",
-        rawEvent: {
-          schema: "murph.assistant-codex-invalid-output-diagnostics.v1",
-          type: "assistant.codex.invalid_output_resume_failure",
-          providerTraceKind: "codex.invalid_output_resume_failure",
-          codexInvalidOutputTraceType: "failure",
-          codexInvalidOutputPhase: "resume-failed",
-          codexInvalidOutputInputIndex: 193,
-          codexInvalidOutputErrorField: "input.193.output",
-          codexInvalidOutputErrorCode: "ASSISTANT_CODEX_FAILED",
-          codexInvalidOutputErrorKind: "invalid-input-output",
-          codexInvalidOutputErrorMessageLength: 96,
-          codexInvalidOutputErrorPreview: "raw HbA1c 9.1 should not persist",
-          codexInvalidOutputFallbackAttempted: true,
-          codexInvalidOutputFallbackErrorCode: "ASSISTANT_CODEX_FAILED",
-          codexInvalidOutputFallbackResult: "succeeded",
-          codexInvalidOutputResumeSessionPresent: true,
-          codexInvalidOutputFailureSessionPresent: true,
-          codexInvalidOutputFailureTurnPresent: true,
-          codexInvalidOutputResumeMatchesFailureSession: true,
-          codexInvalidOutputFailureProviderActionCount: 2,
-          codexInvalidOutputFailureEventCount: 3,
-          codexInvalidOutputFailureEventMethods: [
-            "turn/started",
-            "turn/completed",
-            "private HbA1c 9.1",
-          ],
-          codexInvalidOutputFailureEventStatuses: ["failed", "private symptom"],
-          codexInvalidOutputFailureOutputKinds: ["array", "private health"],
-          codexInvalidOutputFailureOutputObjectKeys: [
-            "[key],text,type",
-            "HbA1c,patientName",
-          ],
-          codexInvalidOutputFailureOutputArrayLengths: [2],
-          codexInvalidOutputFailureOutputPartTypes: [
-            "input_text",
-            "input_image",
-            "https://example.invalid/raw-part-type",
-          ],
-          codexInvalidOutputFailureParamKeys: [
-            "[key]",
-            "output,HbA1c",
-          ],
-          codexThreadId: "raw-provider-session-id",
-        },
-        updates: [],
-      },
-      wake,
-    });
-
-    expect(entry).toEqual(
-      expect.objectContaining({
-        component: "runtime.provider",
-        eventId: "evt_codex_invalid_output",
-        level: "info",
-        message: "Hosted assistant Codex invalid-output diagnostics captured.",
-        phase: "wake.running",
-        redacted: expect.objectContaining({
-          codexInvalidOutputErrorCode: "ASSISTANT_CODEX_FAILED",
-          codexInvalidOutputErrorField: "input.193.output",
-          codexInvalidOutputErrorKind: "invalid-input-output",
-          codexInvalidOutputErrorMessageLength: 96,
-          codexInvalidOutputFailureEventMethods: [
-            "turn/started",
-            "turn/completed",
-          ],
-          codexInvalidOutputFailureEventStatuses: ["failed"],
-          codexInvalidOutputFailureOutputObjectKeys: ["[key],text,type"],
-          codexInvalidOutputFailureOutputArrayLengths: [2],
-          codexInvalidOutputFailureOutputKinds: ["array"],
-          codexInvalidOutputFailureOutputPartTypes: [
-            "input_text",
-            "input_image",
-          ],
-          codexInvalidOutputFailureParamKeys: ["[key]"],
-          codexInvalidOutputFailureProviderActionCount: 2,
-          codexInvalidOutputInputIndex: 193,
-          codexInvalidOutputPhase: "resume-failed",
-          codexInvalidOutputTraceType: "failure",
-          providerTraceKind: "codex.invalid_output_resume_failure",
-          schema: "murph.assistant-codex-invalid-output-diagnostics.v1",
-        }),
-      }),
-    );
-    expect(entry?.redacted).not.toHaveProperty("codexThreadId");
-    expect(entry?.redacted).not.toHaveProperty("codexInvalidOutputErrorPreview");
-    expect(entry?.redacted).not.toHaveProperty("codexInvalidOutputFallbackAttempted");
-    expect(entry?.redacted).not.toHaveProperty("codexInvalidOutputFallbackErrorCode");
-    expect(entry?.redacted).not.toHaveProperty("codexInvalidOutputFallbackResult");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("raw-provider-session-id");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("HbA1c");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("patientName");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("example.invalid");
-    expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
-      expect.objectContaining({
-        component: "runtime.provider",
-        message: "Hosted assistant Codex invalid-output diagnostics captured.",
-        phase: "wake.running",
-        wake,
-      }),
-    );
-  });
-
-  it("captures hosted Codex resume-failure diagnostics without raw identifiers", () => {
-    const wake = buildHostedExecutionAssistantNotificationRequestedWake({
-      eventId: "evt_codex_resume_failure",
-      memberId: "member_123",
-      notification: {
-        instructions: "Reply in chat.",
-        route: {
-          actorId: "+15550002222",
-          channel: "linq",
-          delivery: {
-            kind: "thread",
-            target: "thread_123",
-          },
-          identityId: "hbidx:phone:v1:test",
-          threadId: "thread_123",
-          threadIsDirect: true,
-        },
-      },
-      occurredAt: "2026-04-08T00:00:00.000Z",
-    });
-
-    const entry = emitHostedAssistantProviderTraceLog({
-      details: {},
-      event: {
-        codexThreadId: "raw-provider-session-id",
-        rawEvent: {
-          schema: "murph.assistant-codex-resume-failure-diagnostics.v1",
-          type: "assistant.codex.resume_failure",
-          providerTraceKind: "codex.resume_failure",
-          codexResumeFailureTraceType: "failure",
-          codexResumeFailurePhase: "resume-failed",
-          codexResumeFailureCodexAbortRequested: false,
-          codexResumeFailureCodexExitSignal: "SIGKILL",
-          codexResumeFailureCodexFailureStage: "turn_failed",
-          codexResumeFailureCodexTurnStatus: "failed",
-          codexResumeFailureCodexJsonEventCount: 3,
-          codexResumeFailureCodexLifecycleStage: "turn_running",
-          codexResumeFailureCodexLiveTurnOpen: true,
-          codexResumeFailureCodexPendingRpcCount: 1,
-          codexResumeFailureCodexPendingRpcMethod: "turn/start",
-          codexResumeFailureCodexProcessGroupPresent: true,
-          codexResumeFailureCodexProcessLifetimeMs: 2041,
-          codexResumeFailureCodexProviderRequestStarted: true,
-          codexResumeFailureCodexShutdownRequested: false,
-          codexResumeFailureCodexStderrBytes: 128,
-          codexResumeFailureCodexTerminationSignalSent: "SIGTERM",
-          codexResumeFailureErrorCode: "ASSISTANT_CODEX_APP_SERVER_RPC_FAILED",
-          codexResumeFailureErrorKind: "rpc-failed",
-          codexResumeFailureErrorMessage:
-            "Codex app-server turn failed. status failed. Authorization: Bearer raw-token-value",
-          codexResumeFailureErrorMessageLength: 251,
-          codexResumeFailureErrorMessagePresent: true,
-          codexResumeFailureErrorPhrases: [
-            "codex-turn-failed",
-            "status-failed",
-            "raw private value",
-          ],
-          codexResumeFailureResumeSessionPresent: true,
-          codexResumeFailureSessionPresent: true,
-          codexResumeFailureTurnPresent: true,
-          codexResumeFailureResumeMatchesFailureSession: true,
-          codexResumeFailureProviderActionCount: 0,
-          codexResumeFailureEventCount: 2,
-          codexResumeFailureEventMethods: [
-            "rpc.error",
-            "turn/completed",
-            "private method",
-          ],
-          codexResumeFailureEventStatuses: [
-            "failed",
-            "turn_failed",
-            "private symptom",
-          ],
-          codexResumeFailureEventKinds: ["message", "process_exit", "private"],
-          codexResumeFailureOutputKinds: ["array", "object", "private value"],
-          codexResumeFailureOutputArrayLengths: [3],
-          codexResumeFailureOutputPartTypes: [
-            "input_text",
-            "process_exit",
-            "https://example.invalid/raw-part-type",
-          ],
-          codexResumeFailureOutputObjectKeys: [
-            "[key],text,type",
-            "privateField,privateName",
-          ],
-          codexResumeFailureOutputStringLengths: [48],
-          codexResumeFailureParamKeys: [
-            "[key]",
-            "output,[key]",
-            "output,privateField",
-          ],
-          codexResumeFailureRetryable: false,
-          codexResumeFailureErrorPreview: "raw private text should not persist",
-          codexThreadId: "raw-provider-session-id",
-        },
-        updates: [],
-      },
-      wake,
-    });
-
-    expect(entry).toEqual(
-      expect.objectContaining({
-        component: "runtime.provider",
-        eventId: "evt_codex_resume_failure",
-        level: "info",
-        message: "Hosted assistant Codex resume-failure diagnostics captured.",
-        phase: "wake.running",
-        redacted: expect.objectContaining({
-          codexResumeFailureCodexAbortRequested: false,
-          codexResumeFailureCodexExitSignal: "SIGKILL",
-          codexResumeFailureCodexFailureStage: "turn_failed",
-          codexResumeFailureCodexTurnStatus: "failed",
-          codexResumeFailureCodexJsonEventCount: 3,
-          codexResumeFailureCodexLifecycleStage: "turn_running",
-          codexResumeFailureCodexLiveTurnOpen: true,
-          codexResumeFailureCodexPendingRpcCount: 1,
-          codexResumeFailureCodexPendingRpcMethod: "turn/start",
-          codexResumeFailureCodexProcessGroupPresent: true,
-          codexResumeFailureCodexProcessLifetimeMs: 2041,
-          codexResumeFailureCodexProviderRequestStarted: true,
-          codexResumeFailureCodexShutdownRequested: false,
-          codexResumeFailureCodexStderrBytes: 128,
-          codexResumeFailureCodexTerminationSignalSent: "SIGTERM",
-          codexResumeFailureErrorCode: "ASSISTANT_CODEX_APP_SERVER_RPC_FAILED",
-          codexResumeFailureErrorKind: "rpc-failed",
-          codexResumeFailureErrorMessage:
-            "Codex app-server turn failed. status failed. Authorization=Bearer [redacted]",
-          codexResumeFailureErrorMessageLength: 251,
-          codexResumeFailureErrorMessagePresent: true,
-          codexResumeFailureErrorPhrases: [
-            "codex-turn-failed",
-            "status-failed",
-          ],
-          codexResumeFailureEventCount: 2,
-          codexResumeFailureEventKinds: ["message", "process_exit"],
-          codexResumeFailureEventMethods: ["rpc.error", "turn/completed"],
-          codexResumeFailureEventStatuses: ["failed", "turn_failed"],
-          codexResumeFailureOutputArrayLengths: [3],
-          codexResumeFailureOutputKinds: ["array", "object"],
-          codexResumeFailureOutputObjectKeys: ["[key],text,type"],
-          codexResumeFailureOutputPartTypes: ["input_text", "process_exit"],
-          codexResumeFailureOutputStringLengths: [48],
-          codexResumeFailureParamKeys: ["[key]", "output,[key]"],
-          codexResumeFailurePhase: "resume-failed",
-          codexResumeFailureProviderActionCount: 0,
-          codexResumeFailureResumeMatchesFailureSession: true,
-          codexResumeFailureResumeSessionPresent: true,
-          codexResumeFailureRetryable: false,
-          codexResumeFailureSessionPresent: true,
-          codexResumeFailureTraceType: "failure",
-          codexResumeFailureTurnPresent: true,
-          providerTraceKind: "codex.resume_failure",
-          schema: "murph.assistant-codex-resume-failure-diagnostics.v1",
-        }),
-      }),
-    );
-    expect(entry?.redacted).not.toHaveProperty("codexThreadId");
-    expect(entry?.redacted).not.toHaveProperty("codexResumeFailureErrorPreview");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("raw-provider-session-id");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("raw-token-value");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("privateField");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("privateName");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("example.invalid");
-    expect(JSON.stringify(entry?.redacted)).not.toContain("private");
-    expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
-      expect.objectContaining({
-        component: "runtime.provider",
-        message: "Hosted assistant Codex resume-failure diagnostics captured.",
-        phase: "wake.running",
-        wake,
-      }),
-    );
   });
 
   it.each(["provider-output-received", "assistant-output-received", "turn-completed"])(
@@ -1165,6 +889,11 @@ describe("executeHostedMailboxEvent", () => {
           codexActionReasoningOutputUnitMax: 300,
           codexActionSlowDurationMs: [123, 60],
           codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+          codexActionSlowOutputBytes: [64, 32],
+          codexActionSlowTools: [
+            "readSummary",
+            "vault-cli.wearables.day",
+          ],
           codexActionSlowLabels: [
             "dynamic.tool.call",
             "dynamic.vault.readSummary",
@@ -1180,6 +909,8 @@ describe("executeHostedMailboxEvent", () => {
           codexActionToolSummaries: [
             {
               callCount: 1,
+              durationMsMax: 123,
+              durationMsTotal: 123,
               kind: "dynamic.tool.call",
               namespace: "raw-namespace-should-drop",
               namespacePresent: true,
@@ -1189,9 +920,12 @@ describe("executeHostedMailboxEvent", () => {
             },
             {
               callCount: 1,
+              durationMsMax: 60,
+              durationMsTotal: 60,
               kind: "command.execution",
               outputBytesMax: 32,
               outputBytesTotal: 32,
+              tool: "vault-cli.wearables.day",
             },
             {
               callCount: 1,
@@ -1237,9 +971,13 @@ describe("executeHostedMailboxEvent", () => {
         codexActionProviderActionCount: 2,
         codexActionSlowDurationMs: [123, 60],
         codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+        codexActionSlowOutputBytes: [64, 32],
+        codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
         codexActionToolSummaries: [
           {
             callCount: 1,
+            durationMsMax: 123,
+            durationMsTotal: 123,
             kind: "dynamic.tool.call",
             namespacePresent: true,
             outputBytesMax: 64,
@@ -1248,9 +986,12 @@ describe("executeHostedMailboxEvent", () => {
           },
           {
             callCount: 1,
+            durationMsMax: 60,
+            durationMsTotal: 60,
             kind: "command.execution",
             outputBytesMax: 32,
             outputBytesTotal: 32,
+            tool: "vault-cli.wearables.day",
           },
           {
             callCount: 1,
@@ -1284,12 +1025,16 @@ describe("executeHostedMailboxEvent", () => {
       codexActionProgressUpdateCallCount: 1,
       codexActionProgressUpdateFirstCallElapsedMs: 2_400,
       codexActionProgressUpdateSentCount: 1,
+      codexActionSlowOutputBytes: [64, 32],
+      codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
       codexActionTurnCorrelation: 281_474_976_710_655,
     }));
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw-provider-session-id");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw-namespace-should-drop");
     expect(JSON.stringify(entry?.redacted)).not.toContain("/tmp/raw-path");
     expect(JSON.stringify(entry?.redacted)).not.toContain("/tmp/raw-slow-path");
+    expect(JSON.stringify(entry?.redacted)).not.toContain("/tmp/raw-slow-tool");
+    expect(JSON.stringify(entry?.redacted)).not.toContain("unsafe tool with spaces");
     expect(entry?.redacted).not.toHaveProperty("codexActionLabels");
     expect(entry?.redacted).not.toHaveProperty("codexActionSlowLabels");
     expect(entry?.redacted).not.toHaveProperty("codexActionToolCallCounts");
@@ -1298,6 +1043,28 @@ describe("executeHostedMailboxEvent", () => {
     expect(entry?.redacted).not.toHaveProperty("codexActionToolOutputBytesTotal");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw prompt");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw tool output");
+
+    const misaligned = emitHostedAssistantProviderTraceLog({
+      details: { requestId: "req-codex-action-diag-misaligned" },
+      event: {
+        rawEvent: {
+          schema: "murph.assistant-codex-action-diagnostics.v1",
+          type: "assistant.codex.action_diagnostics",
+          codexActionSlowDurationMs: [1200, 60],
+          codexActionSlowKinds: ["mcp.tool.call", "command.execution"],
+          codexActionSlowOutputBytes: [5000, 32],
+          codexActionSlowTools: ["/tmp/raw-slow-tool", "vault-cli.wearables.day"],
+        },
+      },
+      wake,
+    });
+    expect(misaligned?.redacted).toEqual(expect.objectContaining({
+      codexActionSlowDurationMs: [1200, 60],
+      codexActionSlowKinds: ["mcp.tool.call", "command.execution"],
+      codexActionSlowOutputBytes: [5000, 32],
+    }));
+    expect(misaligned?.redacted).not.toHaveProperty("codexActionSlowTools");
+    expect(JSON.stringify(misaligned?.redacted)).not.toContain("/tmp/raw-slow-tool");
   });
 
   it("captures generated-audio phase timing without content or identifiers", () => {
@@ -1491,7 +1258,7 @@ describe("executeHostedMailboxEvent", () => {
     expect(emit(inheritedGenerationDuration)).toBeNull();
   });
 
-  it("accepts legacy hosted provider plan diagnostic keys", () => {
+  it("projects canonical hosted provider plan diagnostic keys", () => {
     const wake = buildHostedExecutionAssistantNotificationRequestedWake({
       eventId: "evt_provider_plan_legacy_keys",
       memberId: "member_123",
@@ -1521,27 +1288,20 @@ describe("executeHostedMailboxEvent", () => {
         rawEvent: {
           schema: "murph.assistant-provider-plan-diagnostics.v1",
           type: "assistant.provider.plan",
-          providerContinuation: "provider-state-optimization",
+          codexContinuation: "provider-state-optimization",
           providerRequestOrdinal: 2,
-          resumeProviderSessionIdPresent: true,
-          routePlanningActiveExperimentContextElapsedMs: 6000,
-          routePlanningAnyBootstrapContextPrepared: true,
+          resumeCodexThreadIdPresent: true,
           routePlanningBootstrapContextPrepared: false,
           routePlanningCliBootstrapElapsedMs: null,
           routePlanningElapsedMs: 7000,
-          routePlanningFallbackInstructionsElapsedMs: 80,
           routePlanningFreshThreadFallbackPrepared: true,
           routePlanningFreshThreadFallbackPromptElapsedMs: 80,
-          routePlanningMemoryOverviewElapsedMs: 900,
           routePlanningMeasuredElapsedMs: 6988,
-          routePlanningPrimaryInstructionsElapsedMs: 70,
           routePlanningPrimarySystemPromptElapsedMs: 70,
           routePlanningResumeBindingElapsedMs: 3,
-          routePlanningSlowestStage: "memory_overview",
+          routePlanningSlowestStage: "primary_instructions",
           routePlanningSlowestStageElapsedMs: 900,
-          routePlanningTargetCapabilitiesElapsedMs: 5,
           routePlanningUnaccountedElapsedMs: 12,
-          routePlanningVaultOverviewElapsedMs: 900,
           routePlanningRawPath: "/tmp/raw-path",
           workingDirectoryKind: "hosted-stable-proc-cwd",
         },
@@ -1562,21 +1322,14 @@ describe("executeHostedMailboxEvent", () => {
         providerRequestOrdinal: 2,
         requestId: "req_legacy_keys",
         resumeCodexThreadIdPresent: true,
-        routePlanningActiveExperimentContextElapsedMs: 6000,
-        routePlanningAnyBootstrapContextPrepared: true,
         routePlanningBootstrapContextPrepared: false,
         routePlanningElapsedMs: 7000,
-        routePlanningFallbackInstructionsElapsedMs: 80,
-        routePlanningMemoryOverviewElapsedMs: 900,
         routePlanningMeasuredElapsedMs: 6988,
-        routePlanningPrimaryInstructionsElapsedMs: 70,
         routePlanningPrimarySystemPromptElapsedMs: 70,
         routePlanningResumeBindingElapsedMs: 3,
-        routePlanningSlowestStage: "memory_overview",
+        routePlanningSlowestStage: "primary_instructions",
         routePlanningSlowestStageElapsedMs: 900,
-        routePlanningTargetCapabilitiesElapsedMs: 5,
         routePlanningUnaccountedElapsedMs: 12,
-        routePlanningVaultOverviewElapsedMs: 900,
         workingDirectoryKind: "hosted-stable-proc-cwd",
       }),
     });
@@ -3288,7 +3041,7 @@ describe("executeHostedMailboxEvent", () => {
           adapter: "codex-cli" as const,
           approvalPolicy: "never" as const,
           codexCommand: null,
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           modelProvider: "openai",
           oss: false,
           profile: null,
@@ -3659,7 +3412,7 @@ describe("executeHostedMailboxEvent", () => {
         details: {
           assistantNotificationProvider: "codex-cli",
           assistantNotificationProviderBaseUrlOrigin: "https://api.openai.com",
-          assistantNotificationProviderModel: "gpt-6.1-sol",
+          assistantNotificationProviderModel: "gpt-6.2-sol",
           assistantNotificationStage: "provider",
         },
         statusCode: 401,
@@ -3697,7 +3450,7 @@ describe("executeHostedMailboxEvent", () => {
           assistantNotificationProvider: "codex-cli",
           assistantNotificationProviderBaseUrlConfigured: true,
           assistantNotificationProviderErrorCode: "invalid_api_key",
-          assistantNotificationProviderModel: "gpt-6.1-sol",
+          assistantNotificationProviderModel: "gpt-6.2-sol",
           assistantNotificationStage: "provider",
           errorCode: "authorization_error",
           notificationRouteThreadIsDirect: null,

@@ -63,9 +63,36 @@
       "types": "./dist/clinical-enrichment.d.ts",
       "default": "./dist/clinical-enrichment.js"
     },
+    "./clinical-duplicate-cleanup": {
+      "types": "./dist/clinical-duplicate-cleanup.d.ts",
+      "default": "./dist/clinical-duplicate-cleanup.js"
+    },
     "./workouts": {
       "types": "./dist/workouts.d.ts",
       "default": "./dist/workouts.js"
+    },
+    "./json-input": {
+      "types": "./dist/json-input.d.ts",
+      "import": "./dist/json-input.js",
+      "default": "./dist/json-input.js"
+    },
+    "./option-utils": {
+      "types": "./dist/option-utils.d.ts",
+      "import": "./dist/option-utils.js",
+      "default": "./dist/option-utils.js"
+    },
+    "./health-cli-descriptors": {
+      "types": "./dist/health-cli-descriptors.d.ts",
+      "import": "./dist/health-cli-descriptors.js",
+      "default": "./dist/health-cli-descriptors.js"
+    },
+    "./clinical-imports": {
+      "types": "./dist/clinical-imports.d.ts",
+      "default": "./dist/clinical-imports.js"
+    },
+    "./experiment-onboarding-options": {
+      "types": "./dist/experiment-onboarding-options.d.ts",
+      "default": "./dist/experiment-onboarding-options.js"
     }
   },
   "files": [
@@ -91,7 +118,7 @@
     "@murphai/runtime-state": "workspace:*"
   },
   "devDependencies": {
-    "zod": "^4.5.4"
+    "zod": "^4.6.7"
   },
   "engines": {
     "node": ">=24.22.1"

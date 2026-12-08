@@ -1,3 +1,5 @@
+import { ATHENA_ENDPOINT_TRUST, resolveAthenaAuth } from "./athena-integration";
+import { clinicalGrantProfileSchema, isAthenaProfile, isOracleProfile, type ClinicalGrantProfile } from "./grant-profile";
 import "server-only";
 
 import { randomUUID } from "node:crypto";
@@ -9,15 +11,20 @@ import { assertHostedLaunchRequiredConsentGranted } from "../legal/consent";
 import { getPrisma } from "../prisma";
 import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { clinicalRecordsError, isClinicalRecordsControlPlaneError } from "./errors";
-import { readEpicPersistentCredentials } from "./epic-import-config";
-import { openClinicalConnectionSecret, sealClinicalConnectionSecret } from "./secrets";
-import { refreshSmartAccessToken, type SmartTokenResponse } from "./smart";
+import { resolveSavedEpicAuth } from "./epic-import-config";
+import {
+  requireOracleSmartEndpoint,
+  resolveOracleClientAuth,
+} from "./oracle-integration";
+import { openClinicalConnectionFhirBaseUrl, openClinicalConnectionSecret, sealClinicalConnectionSecret } from "./secrets";
+import { requirePinnedEndpoint, refreshSmartAccessToken, type SmartTokenResponse } from "./smart";
 
-export const CLINICAL_DAILY_SYNC_MS = 24 * 60 * 60 * 1000;
+import { CLINICAL_DAILY_SYNC_MS } from "./run-lifecycle";
 export const CLEAR_CLINICAL_PERSISTENT_ACCESS = {
   refreshTokenEncrypted: null, refreshLeaseId: null, refreshLeaseExpiresAt: null, nextSyncAt: null,
 } as const;
 const refreshPayloadSchema = z.object({
+  profile: clinicalGrantProfileSchema.optional(),
   schemaVersion: z.literal(1), clientId: z.string().min(1).max(512),
   tokenEndpoint: z.string().url().max(2048), refreshToken: z.string().min(1).max(65_536),
   grantedScopes: z.array(z.string().min(1).max(200)).max(50),
@@ -25,14 +32,14 @@ const refreshPayloadSchema = z.object({
 
 export async function prepareClinicalPersistentAccess(input: {
   connectionId: string; memberId: string; tokenVersion: number; clientId: string;
-  tokenEndpoint: string; requestedScopes: readonly string[]; token: SmartTokenResponse; now: Date;
+  profile?: ClinicalGrantProfile; tokenEndpoint: string; requestedScopes: readonly string[]; token: SmartTokenResponse; now: Date;
 }) {
   if (!input.requestedScopes.includes("offline_access") || !input.token.grantedScopes.includes("offline_access") || !input.token.refreshToken) {
     return CLEAR_CLINICAL_PERSISTENT_ACCESS;
   }
   const refreshTokenEncrypted = await sealClinicalConnectionSecret({
     connectionId: input.connectionId, memberId: input.memberId, tokenVersion: input.tokenVersion, field: "refreshToken",
-    value: JSON.stringify({ schemaVersion: 1, clientId: input.clientId, tokenEndpoint: input.tokenEndpoint,
+    value: JSON.stringify({ schemaVersion: 1, profile: input.profile, clientId: input.clientId, tokenEndpoint: input.tokenEndpoint,
       refreshToken: input.token.refreshToken, grantedScopes: input.token.grantedScopes }),
   });
   if (!refreshTokenEncrypted) throw new TypeError("Persistent access encryption returned an empty value.");
@@ -82,12 +89,19 @@ export async function renewClinicalAccess(input: {
       if (!token) throw authorizationRequired();
       return token;
     }
+    let exchangeAttempted = false;
     try {
       const value = await openClinicalConnectionSecret({ ...identity, field: "refreshToken", encrypted: current.refreshTokenEncrypted });
       const payload = refreshPayloadSchema.parse(JSON.parse(value ?? "null"));
-      const credentials = readEpicPersistentCredentials(current.providerDirectoryEntryId);
-      if (!credentials || credentials.clientId !== payload.clientId) throw authorizationRequired();
-      const token = await refreshSmartAccessToken({ ...payload, clientSecret: credentials.clientSecret, fetchImpl: input.fetchImpl });
+      const base = await openClinicalConnectionFhirBaseUrl({ ...identity, encrypted: current.fhirBaseUrlEncrypted });
+      const auth = resolveRefreshAuth(current, payload, new URL(base));
+      if (auth.method === "public") throw new Error("Refresh client unavailable.");
+      const token = await refreshSmartAccessToken({ ...payload, auth, sendGrantedScopes: isAthenaProfile(payload.profile),
+        fetchImpl: (url, init) => {
+          exchangeAttempted = true;
+          return (input.fetchImpl ?? fetch)(url, init);
+        },
+      });
       if (token.patientId) {
         const binding = await openClinicalConnectionSecret({ ...identity, field: "patientBinding", encrypted: current.patientBindingEncrypted });
         if (binding !== hashClinicalFhirPatientId(token.patientId)) throw authorizationRequired();
@@ -112,18 +126,42 @@ export async function renewClinicalAccess(input: {
       return token.accessToken;
     } catch (error) {
       const retryable = isClinicalRecordsControlPlaneError(error) && error.code === "CLINICAL_RECORD_SMART_REFRESH_TEMPORARILY_UNAVAILABLE";
-      if (retryable) {
+      if (!exchangeAttempted || retryable) {
         await prisma.clinicalRecordConnection.updateMany({ where: {
           id: current.id, memberId: input.memberId, tokenVersion: current.tokenVersion,
           retrievalGeneration: input.generation, refreshLeaseId: leaseId,
         }, data: { refreshLeaseId: null, refreshLeaseExpiresAt: null } });
-        throw error;
+        if (retryable) throw error;
+        if (isClinicalRecordsControlPlaneError(error) && error.code === "CLINICAL_RECORD_BASIC_CREDENTIAL_CHANGED") throw authorizationRequired();
+        throw clinicalRecordsError({ code: "CLINICAL_RECORD_REFRESH_PREPARATION_FAILED", httpStatus: 503,
+          retryable: true, message: "Medical-record access could not be renewed yet." });
       }
       // Keep a possibly consumed token leased until retrieval atomically ends
       // both the connection and run through its generation-fenced reauth owner.
       throw authorizationRequired();
     }
   });
+}
+
+/** The row's vendor and the saved profile must agree; signed vendor grants always carry a profile. */
+function resolveRefreshAuth(
+  current: { providerDirectoryEntryId: string; sourceSystem: string },
+  payload: z.infer<typeof refreshPayloadSchema>,
+  fhirBase: URL,
+) {
+  const stored = { clientId: payload.clientId, grant: "refresh" as const };
+  if (current.sourceSystem === "athena-fhir" && isAthenaProfile(payload.profile)) {
+    ATHENA_ENDPOINT_TRUST.token(payload.tokenEndpoint, fhirBase);
+    return resolveAthenaAuth(payload.profile, { id: current.providerDirectoryEntryId, fhirBaseUrl: fhirBase.href }, stored);
+  }
+  if (current.sourceSystem === "cerner-fhir" && isOracleProfile(payload.profile)) {
+    requireOracleSmartEndpoint("token", payload.tokenEndpoint, fhirBase);
+    return resolveOracleClientAuth(payload.profile, { id: current.providerDirectoryEntryId, fhirBaseUrl: fhirBase.href }, stored);
+  }
+  if (current.sourceSystem !== "epic-fhir" || current.providerDirectoryEntryId.startsWith("oracle-") || current.providerDirectoryEntryId.startsWith("athena-")
+    || isOracleProfile(payload.profile) || isAthenaProfile(payload.profile)) throw authorizationRequired();
+  requirePinnedEndpoint(payload.tokenEndpoint, fhirBase, "token endpoint");
+  return resolveSavedEpicAuth(current.providerDirectoryEntryId, stored, payload.profile);
 }
 
 function authorizationRequired() {

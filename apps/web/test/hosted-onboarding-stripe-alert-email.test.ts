@@ -10,6 +10,8 @@ vi.mock("next/server", () => ({
 
 import {
   buildHostedStripeOperationCorrelationId,
+  sendHostedStripeMissedWebhookAlert,
+  sendHostedStripeMissedWebhookBatchAlert,
   sendHostedStripeOperationFailureAlert,
   sendHostedStripePaymentFailureEventAlert,
   sendHostedStripeReconciliationFailureAlert,
@@ -247,6 +249,96 @@ describe("hosted Stripe alert email", () => {
       "error code: HOSTED_STRIPE_EVENT_RETRIEVE_RETRY_REQUIRED",
     );
     expect(sendEmail.mock.calls[0]?.[0].text).toContain("mode: test");
+  });
+
+  it("sends one email for every event a backfill pass pulled, keyed to that exact set", async () => {
+    const sendEmail = createSendEmailMock();
+    const events = [
+      ...Array.from({ length: 21 }, (_, index) => ({
+        id: `evt_batch_${String(index).padStart(2, "0")}`,
+        type: "invoice.paid",
+      })),
+      { id: "evt_batch_schedule", type: "subscription_schedule.released" },
+    ];
+
+    await expect(sendHostedStripeMissedWebhookBatchAlert({
+      env: ALERT_ENV,
+      events,
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("sent");
+    // The same set in another order is the same email.
+    await sendHostedStripeMissedWebhookBatchAlert({
+      env: ALERT_ENV,
+      events: [...events].reverse(),
+      livemode: true,
+      sendEmail,
+    });
+
+    const [first, second] = sendEmail.mock.calls.map(([call]) => call);
+    expect(first).toMatchObject({
+      idempotencyKey: expect.stringMatching(/^hosted-stripe-alert\/missed-webhook\/[a-f0-9]{64}$/u),
+      subject: "Murph pulled 22 Stripe events its webhook missed",
+      to: ["operator@example.com"],
+    });
+    expect(second?.idempotencyKey).toBe(first?.idempotencyKey);
+    expect(first?.text).toContain("- invoice.paid: 21");
+    expect(first?.text).toContain("- subscription_schedule.released: 1");
+    expect(first?.text).toContain("- evt_batch_00");
+    expect(first?.text).toContain("- and 2 more");
+    expect(first?.text).toContain("signing secret");
+  });
+
+  it("tells the operator a payment event was pulled because its webhook never arrived", async () => {
+    const sendEmail = createSendEmailMock();
+
+    await expect(sendHostedStripeMissedWebhookAlert({
+      env: ALERT_ENV,
+      eventId: "evt_missed_123",
+      eventType: "payment_intent.succeeded",
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("sent");
+
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({
+      idempotencyKey: expect.stringMatching(/^hosted-stripe-alert\/missed-webhook\/[a-f0-9]{64}$/u),
+      subject: "Murph Stripe webhook missed — payment_intent.succeeded",
+      to: ["operator@example.com"],
+    }));
+    const text = sendEmail.mock.calls[0]?.[0].text ?? "";
+    expect(text).toContain("Stripe event id: evt_missed_123");
+    expect(text).toContain("mode: live");
+    expect(text).toContain("subscribes to this event type");
+    await expect(sendHostedStripeMissedWebhookAlert({
+      env: {},
+      eventId: "evt_missed_123",
+      eventType: "payment_intent.succeeded",
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("not_configured");
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a separate final alert when a receipt is abandoned after retries", async () => {
+    const sendEmail = createSendEmailMock();
+    const input = {
+      env: ALERT_ENV,
+      errorCode: "HOSTED_STRIPE_EVENT_FAILED",
+      eventId: "evt_reconcile_123",
+      eventType: "customer.subscription.deleted",
+      livemode: true,
+      sendEmail,
+    };
+
+    await sendHostedStripeReconciliationFailureAlert(input);
+    await sendHostedStripeReconciliationFailureAlert({ ...input, abandoned: true });
+
+    const [first, final] = sendEmail.mock.calls.map((call) => call[0]);
+    expect(final?.idempotencyKey).not.toBe(first?.idempotencyKey);
+    expect(final?.subject).toBe(
+      "Murph Stripe event abandoned after retries — customer.subscription.deleted",
+    );
+    expect(final?.text).toContain("nothing will retry it");
   });
 
   it("does not send when the shared operational email channel is unconfigured", async () => {

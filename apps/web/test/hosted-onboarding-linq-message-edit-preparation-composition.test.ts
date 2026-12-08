@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
@@ -302,19 +303,17 @@ describe("Linq message-edit preparation composition", () => {
       "workspace-ensure",
       "mailbox-dedupe-lock",
       "mailbox-dedupe-read",
-      "mailbox-causal-lock",
-      "mailbox-causal-seq",
-      "mailbox-lane-seq",
+      "mailbox-sequences",
       "mailbox-insert",
     ]);
-    expect(harness.state.datastoreCalls).toHaveLength(19);
+    expect(harness.state.datastoreCalls).toHaveLength(17);
     expect(harness.state.datastoreCalls.map(
       (call) => call.inTransaction,
     )).toEqual([
       false,
       false,
       false,
-      ...Array.from({ length: 16 }, () => true),
+      ...Array.from({ length: 14 }, () => true),
     ]);
     expect(harness.state.kms.returnedPlaintexts).toHaveLength(6);
     expect(harness.state.kms.returnedPlaintexts.every((plaintext) =>
@@ -382,17 +381,15 @@ async function createCompositionHarness(input: {
   sourceRowCount: 5 | 6;
 }): Promise<CompositionHarness> {
   const signer = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
-  const automation = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  if (!("privateKey" in signer)) throw new Error("Expected a key pair.");
+  const automation = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in automation)) throw new Error("Expected a key pair.");
   configureHostedCryptoEnv({
-    automationPublicJwk: await crypto.subtle.exportKey(
+    automationPublicJwk: await webcrypto.subtle.exportKey(
       "jwk",
       automation.publicKey,
     ),
@@ -655,11 +652,9 @@ function createPrismaStub(input: {
       return [{ value: 1 }];
     }
     if (lowerSql.includes("insert into hosted_mailbox_lane_counter")) {
-      const label = invocation.values.length === 1
-        ? "mailbox-causal-seq"
-        : "mailbox-lane-seq";
-      recordDatastoreCall(label);
-      return [{ seq: BigInt(input.sourceRows.length + 1) }];
+      recordDatastoreCall("mailbox-sequences");
+      const seq = BigInt(input.sourceRows.length + 1);
+      return [{ causalSeq: seq, laneSeq: seq }];
     }
     if (lowerSql.includes("insert into hosted_mailbox_item")) {
       recordDatastoreCall("mailbox-insert");
@@ -705,10 +700,6 @@ function createPrismaStub(input: {
       recordDatastoreCall("chat-ownership-lock");
       return 1;
     }
-    if (lowerSql.includes("mailbox-causal-seq")) {
-      recordDatastoreCall("mailbox-causal-lock");
-      return 1;
-    }
     if (lowerSql.includes("pg_advisory_xact_lock")) {
       recordDatastoreCall("mailbox-dedupe-lock");
       return 1;
@@ -731,6 +722,7 @@ function createPrismaStub(input: {
       }),
     },
     hostedMember: {
+      updateMany: vi.fn(async () => ({ count: 1 })),
       findUnique: vi.fn(async (findInput: unknown) => {
         expect(findInput).toMatchObject({ where: { id: TEST_USER_ID } });
         recordDatastoreCall("access-authority");
@@ -758,6 +750,7 @@ function createPrismaStub(input: {
         };
       }),
     },
+    hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
     hostedThreadRoute: {
       findFirst: vi.fn(async (findInput: unknown) => {
         expect(findInput).toMatchObject({
@@ -992,11 +985,12 @@ async function createSignedIngressRoot(input: {
     }],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

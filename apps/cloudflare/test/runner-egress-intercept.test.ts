@@ -1,3 +1,7 @@
+import { clinicalRecordRecipients } from "@murphai/hosted-execution/clinical-records";
+import { HOSTED_ASSISTANT_ALLOWED_PROVIDER_IDS } from "@murphai/operator-config/hosted-assistant-config";
+import { resolveAssistantCodexModelProviderConfig } from "@murphai/operator-config/assistant/target-runtime";
+import { HOSTED_RUNNER_REQUIRED_ASSISTANT_PROVIDER } from "../src/hosted-env-policy.ts";
 import { createCloudflareHostedProviderFetch } from "../src/runtime-platform/provider-fetch.ts";
 import type { TestProviderContext } from "./postgres-owner-fixtures.ts";
 import { createPostgresTestOwner } from "./postgres-owner-fixtures.ts";
@@ -99,7 +103,6 @@ const BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS = {
   authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
 } as const;
 const PROVIDER_EGRESS_TOKEN = "provider-egress-test-token";
-const PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET = "provider-egress-signing-secret";
 const RUNNER_CONTAINER_NAME = "member_123--v-version_1";
 const BOUND_USER_PROVIDER_EGRESS_HEADERS = {
   [HOSTED_RUNNER_BOUND_USER_ID_HEADER]: "member_123",
@@ -142,11 +145,12 @@ function createOpenAiAuthorizationAlertTestNamespace(
   return { getByName, namespace: { getByName } };
 }
 
-function createWaitUntilCollector() {
+function createWaitUntilCollector(containerId = "synthetic-container") {
   const promises: Promise<unknown>[] = [];
   return {
     context: {
-      className: "RunnerContainer", containerId: "synthetic-container",
+      className: "RunnerContainer",
+      containerId,
       waitUntil(promise: Promise<unknown>): void {
         promises.push(promise);
       },
@@ -255,14 +259,78 @@ function createHostedGeminiVideoAnalysisRequestBody(
   };
 }
 
-function createDeploySmokeOpenAiRequestBody(input: {
+function createXaiResponsesRequest(input: {
+  body?: Record<string, unknown>;
+  headers?: Record<string, string>;
+} = {}): Request {
+  return new Request("https://api.x.ai/v1/responses", {
+    body: JSON.stringify(input.body ?? createHostedXaiResponsesRequestBody()),
+    headers: {
+      ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
+      "content-type": "application/json",
+      ...input.headers,
+    },
+    method: "POST",
+  });
+}
+
+function createGeminiVideoAnalysisRequest(input: {
+  url?: string;
+  body?: Record<string, unknown>;
+  headers?: Record<string, string>;
+} = {}): Request {
+  return new Request(
+    input.url ?? `https://generativelanguage.googleapis.com${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
+    {
+      body: JSON.stringify(input.body ?? createHostedGeminiVideoAnalysisRequestBody()),
+      headers: {
+        ...BOUND_USER_WRITE_FENCE_HEADERS,
+        "content-type": "application/json",
+        "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
+        ...input.headers,
+      },
+      method: "POST",
+    },
+  );
+}
+
+function createElevenLabsRequest(input: {
+  url: string;
+  body: Record<string, unknown>;
+  headers?: Record<string, string>;
+}): Request {
+  return new Request(input.url, {
+    body: JSON.stringify(input.body),
+    headers: {
+      ...BOUND_USER_WRITE_FENCE_HEADERS,
+      "content-type": "application/json",
+      "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
+      ...input.headers,
+    },
+    method: "POST",
+  });
+}
+
+function createDeploySmokeOpenAiRequest(input: {
   model?: string;
-} = {}): Record<string, unknown> {
-  return {
-    input: "anything Codex emits",
-    model: input.model ?? DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-    stream: true,
-  };
+  input?: unknown;
+  tools?: unknown[];
+  serviceTier?: string;
+} = {}): Request {
+  return new Request("https://api.openai.com/v1/responses", {
+    body: JSON.stringify({
+      input: input.input ?? "anything Codex emits",
+      tools: input.tools,
+      service_tier: input.serviceTier,
+      model: input.model ?? DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+      stream: true,
+    }),
+    headers: {
+      authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
+      "content-type": "application/json",
+    },
+    method: "POST",
+  });
 }
 
 function createProviderEgressTokenValidationResult(input: {
@@ -307,13 +375,6 @@ async function createProviderCredentialAuthorizationHeader(
   };
 }
 
-function createLegacyBooleanProviderEgressTokenValidationResult(
-  value: boolean,
-): TestProviderContext {
-  // Simulates an old Durable Object RPC payload crossing the runtime boundary.
-  return value as never;
-}
-
 function testByteLength(value: string): number {
   return TEST_TEXT_ENCODER.encode(value).byteLength;
 }
@@ -343,28 +404,6 @@ function readCapturedOpenAiDiagnostic(): Record<string, unknown> {
   const details = captureCall?.[0].details;
   expect(details && typeof details === "object").toBe(true);
   return details as Record<string, unknown>;
-}
-
-function readDiagnosticInputMetric(
-  diagnostic: Record<string, unknown>,
-  kind: string,
-): { bytes: number; count: number } | null {
-  const kinds = diagnostic.inputNestedMetricKinds;
-  const counts = diagnostic.inputNestedMetricCounts;
-  const bytes = diagnostic.inputNestedMetricBytes;
-  if (!Array.isArray(kinds) || !Array.isArray(counts) || !Array.isArray(bytes)) {
-    throw new TypeError("Expected aligned input diagnostic metric arrays.");
-  }
-  const index = kinds.indexOf(kind);
-  if (index < 0) {
-    return null;
-  }
-  const count = counts[index];
-  const byteCount = bytes[index];
-  if (typeof count !== "number" || typeof byteCount !== "number") {
-    throw new TypeError("Expected numeric input diagnostic metrics.");
-  }
-  return { bytes: byteCount, count };
 }
 
 const interceptControl = new WeakMap<Readonly<Record<string, unknown>>, {
@@ -412,6 +451,28 @@ afterEach(async () => {
 });
 
 describe("hostedRunnerIntercept", () => {
+  it("classifies each built-in recipient and names every hosted inference provider", () => {
+    expect(new Set(clinicalRecordRecipients.map(row => row.id)).size).toBe(clinicalRecordRecipients.length);
+    const routedHosts = new Set([
+      ...Object.keys(HOSTED_RUNNER_OUTBOUND_BY_HOST),
+      ...Object.values(HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS),
+    ]);
+    expect(clinicalRecordRecipients.flatMap(row => [...row.hosts]).sort()).toEqual([...routedHosts].sort());
+
+    const { openAi } = HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS;
+    expect(clinicalRecordRecipients.filter(row => row.kind === "named").flatMap(row => [...row.hosts]))
+      .toEqual([openAi]);
+    expect(clinicalRecordRecipients.filter(row => ["xai", "gemini", "elevenlabs", "mapbox"].includes(row.id))
+      .map(row => row.kind)).toEqual(Array(4).fill("member-directed"));
+    expect(HOSTED_ASSISTANT_ALLOWED_PROVIDER_IDS).toEqual([HOSTED_RUNNER_REQUIRED_ASSISTANT_PROVIDER]);
+    for (const provider of HOSTED_ASSISTANT_ALLOWED_PROVIDER_IDS) {
+      const config = resolveAssistantCodexModelProviderConfig(provider);
+      expect(clinicalRecordRecipients.find(row => row.id === provider)).toMatchObject({
+        kind: "named", hosts: [new URL(config!.baseUrl).hostname],
+      });
+    }
+  });
+
   it("maps default provider and internal hosts to Cloudflare per-host outbound handlers", () => {
     expect(hostedRunnerIntercept).toBe(handleHostedRunnerOpenInternetOutbound);
     expect(HOSTED_RUNNER_OUTBOUND_BY_HOST[HOSTED_RUNNER_DEFAULT_OUTBOUND_HOSTS.openAi])
@@ -529,7 +590,7 @@ describe("hostedRunnerIntercept", () => {
       new Request("https://api.openai.com/v1/responses", {
         body: JSON.stringify({
           input: "platform-funded request",
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -642,7 +703,7 @@ describe("hostedRunnerIntercept", () => {
       new Request("https://api.openai.com/v1/responses", {
         body: JSON.stringify({
           input: "automatic retry",
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -1322,7 +1383,7 @@ describe("hostedRunnerIntercept", () => {
 
     const response = await hostedRunnerIntercept(
       new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify({ model: "gpt-6.1-sol", input: "Synthetic text turn." }),
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Synthetic text turn." }),
         headers: {
           ...BOUND_USER_WRITE_FENCE_HEADERS,
           cookie: "session=user-supplied-cookie",
@@ -1397,7 +1458,7 @@ describe("hostedRunnerIntercept", () => {
         type: "message",
       }],
       max_output_tokens: 2_500,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       settings: {
         allowed_callers: ["direct"],
         external_web_access: false,
@@ -1463,7 +1524,7 @@ describe("hostedRunnerIntercept", () => {
       method: "POST",
       headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },
       body: JSON.stringify({
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         input: "Draw a synthetic geometric pattern.",
         tools: image ? [{ type: "image_generation" }] : [],
       }),
@@ -1477,6 +1538,123 @@ describe("hostedRunnerIntercept", () => {
     expect(fetchMock.mock.calls.filter(([target]) => new URL(readFetchTargetUrl(target)).pathname !== "/api/internal/hosted-runtime/log")).toHaveLength(Number(image) + Number(status === 200));
   });
 
+  it.each([
+    { scoped: true, model: 'gpt-image-2.6-flare' },
+    { scoped: true, model: 'gpt-image-2.6-sunburst' },
+    { scoped: false, model: 'gpt-image-2.6-flare' },
+    { scoped: false, model: 'gpt-image-2.6-sunburst' },
+  ])('funds $model recap images only from native scope (scoped=$scoped)', async ({ scoped, model }) => {
+    const consume = vi.fn(async () => true);
+    const upstream = vi.fn<typeof fetch>(async target => {
+      const url = new URL(target instanceof Request ? target.url : String(target));
+      return url.hostname === 'api.openai.com' ? new Response('Synthetic provider failure', { status: 504 })
+        : Response.json({ allowed: false, reason: 'subscription_required' });
+    });
+    vi.stubGlobal('fetch', upstream);
+    const env = createInterceptEnv({ OPENAI_API_KEY: 'synthetic-key', recapMediaScoped: scoped, consumeRecapMediaRequest: consume,
+      providerContext: async () => ({ owns: true, userId: 'member_123', attemptId: 'attempt_1', leaseGeneration: '7', workspaceVersion: '4', platformAiUsageAllowed: false }) });
+    const response = await hostedRunnerIntercept(new Request('https://api.openai.com/v1/images/generations', {
+      method: 'POST', headers: { authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`, 'content-type': 'application/json',
+        'x-murph-recap-scope': 'forged', 'x-murph-recap-reservation': 'forged' },
+      body: JSON.stringify({ model, prompt: 'Synthetic stage', quality: 'high', size: '1024x1536', output_format: 'jpeg' }),
+    }), env, { className: 'RunnerContainer', containerId: 'synthetic-container' });
+    expect(response.status).toBe(scoped ? 504 : 403);
+    expect(consume).toHaveBeenCalledTimes(Number(scoped));
+    expect(upstream.mock.calls.filter(([target]) => new URL(readFetchTargetUrl(target)).hostname !== 'api.openai.com')).toHaveLength(Number(!scoped));
+  });
+
+  it.each([5, 16, 17])('bounds Sunburst multipart reference edits at the tool limit (references=%s)', async count => {
+    const consume = vi.fn(async () => true);
+    const upstream = vi.fn<typeof fetch>(async () => new Response('Synthetic image response'));
+    vi.stubGlobal('fetch', upstream);
+    const form = new FormData();
+    for (const [key, value] of Object.entries({ model: 'gpt-image-2.6-sunburst', prompt: 'Synthetic stage',
+      quality: 'high', size: '1024x1536', output_format: 'jpeg' })) form.set(key, value);
+    for (let index = 0; index < count; index++) form.append('image[]', new Blob(['synthetic'], { type: 'image/jpeg' }), `reference-${index}.jpg`);
+    const response = await hostedRunnerIntercept(new Request('https://api.openai.com/v1/images/edits', {
+      method: 'POST', headers: { authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}` }, body: form,
+    }), createInterceptEnv({ OPENAI_API_KEY: 'synthetic-key', recapMediaScoped: true, consumeRecapMediaRequest: consume,
+      providerContext: async () => ({ owns: true, userId: 'member_123', attemptId: 'attempt_1', leaseGeneration: '7', workspaceVersion: '4', platformAiUsageAllowed: false }) }),
+    { className: 'RunnerContainer', containerId: 'synthetic-container' });
+    expect(response.status).toBe(count <= 16 ? 200 : 400);
+    expect(consume).toHaveBeenCalledTimes(Number(count <= 16));
+    expect(upstream).toHaveBeenCalledTimes(Number(count <= 16));
+  });
+
+  it.each([{ scoped: true, detailed: false }, { scoped: false, detailed: false }, { scoped: true, detailed: true }, { scoped: false, detailed: true }, { scoped: true, detailed: true, score: true }])('funds recap music from native scope even during ordinary settlement ($scoped, $detailed)', async ({ scoped, detailed, score }) => {
+    const consume = vi.fn(async () => true);
+    const upstream = vi.fn<typeof fetch>(async () => new Response('Synthetic provider failure', { status: 504 }));
+    vi.stubGlobal('fetch', upstream);
+    const response = await hostedRunnerIntercept(new Request(`https://api.elevenlabs.io/v1/music${detailed ? '/detailed' : ''}?output_format=mp3_48000_192`, {
+      method: 'POST', headers: { 'xi-api-key': HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL, 'content-type': 'application/json', 'x-murph-recap-scope': 'forged' },
+      body: JSON.stringify(detailed ? { model_id: 'music_v2_5', with_timestamps: true, composition_plan: { chunks: score ? [{ text: '[Intro]', duration_ms: 5000, positive_styles: ['Piano', 'instrumental'], negative_styles: ['vocals'], context_adherence: 'high' }, { text: '[Chorus]\nLeo goes', duration_ms: 20_000, positive_styles: ['Piano'], negative_styles: ['instrumental intro'], context_adherence: 'high' }] : [{ text: 'Leo goes', duration_ms: 20_000, positive_styles: ['Playful piano'], negative_styles: [] }] } }
+        : { prompt: 'Synthetic chorus', music_length_ms: 20_000, model_id: 'music_v2_5', force_instrumental: false }),
+    }), createInterceptEnv({ ELEVENLABS_API_KEY: 'synthetic-key', recapMediaScoped: scoped, consumeRecapMediaRequest: consume,
+      settlementPending: true, providerContext: async () => ({ owns: true, userId: 'member_123', attemptId: 'attempt_1', leaseGeneration: '7', workspaceVersion: '4', platformAiUsageAllowed: false }) }),
+    { className: 'RunnerContainer', containerId: 'synthetic-container' });
+    expect(response.status).toBe(scoped ? 504 : 503);
+    expect(consume).toHaveBeenCalledTimes(Number(scoped));
+    expect(upstream).toHaveBeenCalledTimes(Number(scoped));
+  });
+
+  it.each(['POST', 'GET'])('makes no recap spending call for ordinary Responses %s', async method => {
+    const consume = vi.fn(async () => true);
+    const upstream = vi.fn<typeof fetch>(async () => new Response('Synthetic upstream', { status: 401 }));
+    vi.stubGlobal('fetch', upstream);
+    const response = await hostedRunnerIntercept(new Request('https://api.openai.com/v1/responses', {
+      method, headers: { authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`, 'content-type': 'application/json', ...(method === 'GET' ? { upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } : {}) },
+      ...(method === 'POST' ? { body: JSON.stringify({ model: 'gpt-6.2-sol', input: 'Synthetic text' }) } : {}),
+    }), createInterceptEnv({ OPENAI_API_KEY: 'synthetic-key', recapMediaScoped: true, consumeRecapMediaRequest: consume, validateRuntimeWriteFence: async () => true }),
+    { className: 'RunnerContainer', containerId: 'synthetic-container' });
+    // The Node harness has no WebSocketPair; its ordinary upgrade boundary returns 426.
+    expect(response.status).toBe(method === 'GET' ? 426 : 401);
+    expect(consume).not.toHaveBeenCalled();
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps the WebSocket Responses image-generation access check at 5s and falls back without calling OpenAI", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn<typeof fetch>(async (target, init) => {
+      const url = new URL(readFetchTargetUrl(target));
+      if (url.pathname.endsWith("/image-generation/access")) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(init.signal?.reason ?? new Error("aborted"));
+          });
+        });
+      }
+      return new Response("unexpected upstream");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const responsePromise = hostedRunnerIntercept(
+      new Request("https://api.openai.com/v1/responses", {
+        headers: {
+          ...BOUND_USER_WRITE_FENCE_HEADERS,
+          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
+          connection: "Upgrade",
+          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "sec-websocket-version": "13",
+          upgrade: "websocket",
+        },
+        method: "GET",
+      }),
+      {
+        ...createInterceptEnv({
+          OPENAI_API_KEY: "openai-worker-secret",
+          validateRuntimeWriteFence: async () => true,
+        }),
+        HOSTED_EXECUTION_WEB_CONTROL_TIMEOUT_MS: "30000",
+      },
+      { className: "RunnerContainer", containerId: "member_123--v-version_1" },
+    );
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const response = await responsePromise;
+    expect(response.status).toBe(426);
+    expect(findFetchCall(fetchMock, "api.openai.com")).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
   it.each(["generations", "edits"])("denies image %s before OpenAI when the subscription gate rejects", async (operation) => {
     const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ allowed: false, reason: "subscription_required" }));
     vi.stubGlobal("fetch", fetchMock);
@@ -1654,7 +1832,8 @@ describe("hostedRunnerIntercept", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const validateRuntimeWriteFence = vi.fn(async () => true);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123--v-version_1");
 
     const response = await hostedRunnerIntercept(
       new Request(url, {
@@ -1673,13 +1852,7 @@ describe("hostedRunnerIntercept", () => {
         ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
         validateRuntimeWriteFence,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123--v-version_1",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -1692,6 +1865,7 @@ describe("hostedRunnerIntercept", () => {
     expect(forwarded).toBeInstanceOf(Request);
     const forwardedRequest = forwarded as Request;
     expect(forwardedRequest.url).toBe(url);
+    expect(forwardedRequest.redirect).toBe("manual");
     expect(forwardedRequest.headers.get("xi-api-key")).toBe("elevenlabs-worker-secret");
     expect(forwardedRequest.headers.has("authorization")).toBe(false);
     expect(forwardedRequest.headers.has("cookie")).toBe(false);
@@ -1741,32 +1915,22 @@ describe("hostedRunnerIntercept", () => {
       new Response("upstream unavailable", { status: 503 })
     );
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123--v-version_1");
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128",
+        body: {
           model_id: "eleven_multilingual_v2",
           text: "Short memo.",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
       createInterceptEnv({
         ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
         validateRuntimeWriteFence: async () => true,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123--v-version_1",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(503);
@@ -1835,17 +1999,12 @@ describe("hostedRunnerIntercept", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128",
+        body: {
           model_id: "eleven_multilingual_v2",
           text: "x".repeat(33 * 1024),
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
       createInterceptEnv({
         ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
@@ -1863,68 +2022,46 @@ describe("hostedRunnerIntercept", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const invalidRequests = [
-      new Request("https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128",
+        body: {
           model_id: "eleven_multilingual_v2",
           text: "Short memo.",
           voice_settings: {
             stability: 1,
           },
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
-      new Request("https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128",
+        body: {
           model_id: "eleven_multilingual_v2",
           text: "Short memo.",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "text/plain",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
+        headers: {
+          "content-type": "text/plain",
+        },
       }),
-      new Request("https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128",
+        body: {
           model_id: "eleven_multilingual_v2",
           text: "x".repeat(4_001),
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
-      new Request("https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-speech/voice_123?output_format=mp3_44100_128",
+        body: {
           model_id: "eleven_monolingual_v1",
           text: "Short memo.",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
-      new Request(`https://api.elevenlabs.io/v1/text-to-speech/${"v".repeat(201)}?output_format=mp3_44100_128`, {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: `https://api.elevenlabs.io/v1/text-to-speech/${"v".repeat(201)}?output_format=mp3_44100_128`,
+        body: {
           model_id: "eleven_multilingual_v2",
           text: "Short memo.",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
     ];
 
@@ -1960,14 +2097,9 @@ describe("hostedRunnerIntercept", () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
     const response = await hostedRunnerIntercept(
-      new Request("https://api.elevenlabs.io/v1/text-to-dialogue?output_format=mp3_44100_128", {
-        body: JSON.stringify(body),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-        },
-        method: "POST",
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/text-to-dialogue?output_format=mp3_44100_128",
+        body,
       }),
       createInterceptEnv({
         ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
@@ -1979,11 +2111,27 @@ describe("hostedRunnerIntercept", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("injects ElevenLabs music credentials and records successful music usage", async () => {
+  it.each([
+    { modelId: "music_v2", detailed: false, score: false }, { modelId: "music_v2_5", detailed: false, score: false },
+    { modelId: "music_v2", detailed: true, score: false }, { modelId: "music_v2_5", detailed: true, score: false },
+    { modelId: "music_v2_5", detailed: true, score: true },
+  ])("forwards $modelId music and records its usage (detailed=$detailed, score=$score)", async ({ modelId, detailed, score }) => {
+    const durationMs = score ? 65_000 : 45_000;
+    const consumeRecapMediaRequest = vi.fn(async () => true);
+    const url = `https://api.elevenlabs.io/v1/music${detailed ? "/detailed" : ""}?output_format=mp3_48000_192`;
+    const body = detailed ? { model_id: modelId, with_timestamps: true, composition_plan: { chunks: score ? [
+      ...Array.from({ length: 9 }, () => ({ text: '[Theme]', duration_ms: 5000, positive_styles: ['Piano', 'instrumental'], negative_styles: ['vocals'], context_adherence: 'high' })),
+      { text: '[Chorus]\nSynthetic chorus', duration_ms: 20_000, positive_styles: ['Piano', 'Baritone'], negative_styles: ['instrumental intro'], context_adherence: 'high' },
+    ] : [{
+      text: "Synthetic chorus", duration_ms: 45_000, positive_styles: ["Upbeat lo-fi piano motif"], negative_styles: [],
+    }] } } : { force_instrumental: true, model_id: modelId, music_length_ms: 45_000, prompt: "Upbeat lo-fi piano motif" };
     vi.useFakeTimers();
     vi.setSystemTime(new Date(PROVIDER_REQUEST_STARTED_AT));
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: true, reason: "allowed" });
+      }
       if (url.startsWith("https://api.elevenlabs.io/")) {
         return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
           headers: {
@@ -1999,53 +2147,41 @@ describe("hostedRunnerIntercept", () => {
       });
     });
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123--v-version_1");
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192", {
-        body: JSON.stringify({
-          force_instrumental: true,
-          model_id: "music_v2",
-          music_length_ms: 45_000,
-          prompt: "Upbeat lo-fi piano motif",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-        },
-        method: "POST",
+      createElevenLabsRequest({
+        url, body,
       }),
       createInterceptEnv({
         ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
         validateRuntimeWriteFence: async () => true,
+        recapMediaScoped: score, consumeRecapMediaRequest,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123--v-version_1",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
+    expect(consumeRecapMediaRequest).toHaveBeenCalledTimes(score ? 1 : 0);
     const forwarded = findFetchCall(fetchMock, "api.elevenlabs.io")?.[0];
     expect(forwarded).toBeInstanceOf(Request);
     const forwardedRequest = forwarded as Request;
-    expect(forwardedRequest.url).toBe(
-      "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
-    );
+    expect(forwardedRequest.url).toBe(url);
+    expect(forwardedRequest.redirect).toBe("manual");
     expect(forwardedRequest.headers.get("xi-api-key")).toBe("elevenlabs-worker-secret");
-    expect(await forwardedRequest.clone().json()).toEqual({
-      force_instrumental: true,
-      model_id: "music_v2",
-      music_length_ms: 45_000,
-      prompt: "Upbeat lo-fi piano motif",
-    });
+    expect(await forwardedRequest.clone().json()).toEqual(body);
 
     await Promise.all(waitUntilPromises);
-    const usageCall = findFetchCall(fetchMock, "web.example.test");
+    const accessCall = fetchMock.mock.calls.find((call) =>
+      readFetchTargetUrl(call[0]).includes("/api/internal/hosted-execution/image-generation/access")
+    );
+    expect(Boolean(accessCall)).toBe(!score);
+    const usageCall = fetchMock.mock.calls.find((call) => {
+      const target = new URL(readFetchTargetUrl(call[0]));
+      return target.hostname === "web.example.test"
+        && !target.pathname.includes("/image-generation/access");
+    });
     expect(usageCall).toBeDefined();
     const usageBody = JSON.parse(String(usageCall?.[1]?.body)) as {
       usage: Record<string, unknown>;
@@ -2060,8 +2196,8 @@ describe("hostedRunnerIntercept", () => {
       provider: "elevenlabs",
       providerName: "ElevenLabs",
       providerRequestId: "elevenlabs-music-req-123",
-      rawUsageJson: { durationMs: 45_000 },
-      requestedModel: "music_v2",
+      rawUsageJson: { durationMs },
+      requestedModel: modelId,
       surface: "hosted-runner",
       triggerKind: "generate-song",
       usageExtractionSourcePath: "elevenlabs.music.compose",
@@ -2070,84 +2206,168 @@ describe("hostedRunnerIntercept", () => {
     expect(usageBody.usage.turnId).toMatch(/^turn_elevenlabs_music_[0-9a-f]{32}$/u);
   });
 
+  it("denies non-recap ElevenLabs music for Starter accounts without calling ElevenLabs", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: false, reason: "subscription_required" });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toMatchObject({
+      detail: {
+        code: "MURPH_MUSIC_SUBSCRIPTION_REQUIRED",
+        status: "subscription_required",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
+  it("maps authoritative usage_unavailable to non-retryable 402 for ElevenLabs music", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: false, reason: "usage_unavailable" }, { status: 200 });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(402);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_PLATFORM_AI_USAGE_DENIED",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
+  it("fails closed with 503 when paid-media access confirmation fails for ElevenLabs music", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return new Response("upstream error", { status: 500 });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      detail: {
+        code: "MURPH_MUSIC_ACCESS_UNAVAILABLE",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
   it("rejects ElevenLabs music egress with the wrong output_format or model", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response("unexpected"));
     vi.stubGlobal("fetch", fetchMock);
 
     const invalidRequests = [
       // missing output_format
-      new Request("https://api.elevenlabs.io/v1/music", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music",
+        body: {
           force_instrumental: false,
           model_id: "music_v2",
           music_length_ms: 30_000,
           prompt: "x",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
       // wrong output_format
-      new Request("https://api.elevenlabs.io/v1/music?output_format=mp3_44100_128", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_44100_128",
+        body: {
           force_instrumental: false,
           model_id: "music_v2",
           music_length_ms: 30_000,
           prompt: "x",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
       // unsupported model
-      new Request("https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
           force_instrumental: false,
           model_id: "music_v1",
           music_length_ms: 30_000,
           prompt: "x",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
       // duration out of range
-      new Request("https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
           force_instrumental: false,
           model_id: "music_v2",
           music_length_ms: 1_500,
           prompt: "x",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
       // missing force_instrumental field (exact-keys check)
-      new Request("https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192", {
-        body: JSON.stringify({
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
           model_id: "music_v2",
           music_length_ms: 30_000,
           prompt: "x",
-        }),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "xi-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
         },
-        method: "POST",
       }),
     ];
 
@@ -2208,35 +2428,24 @@ describe("hostedRunnerIntercept", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const validateRuntimeWriteFence = vi.fn(async () => true);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123--v-version_1");
     const requestBody = createHostedGeminiVideoAnalysisRequestBody();
 
     const response = await hostedRunnerIntercept(
-      new Request(
-        `https://generativelanguage.googleapis.com${path}`,
-        {
-          body: JSON.stringify(requestBody),
-          headers: {
-            ...BOUND_USER_WRITE_FENCE_HEADERS,
-            "content-type": "application/json",
-            cookie: "session=user-supplied-cookie",
-            "proxy-authorization": "Bearer user-supplied-proxy-token",
-            "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-          },
-          method: "POST",
+      createGeminiVideoAnalysisRequest({
+        url: `https://generativelanguage.googleapis.com${path}`,
+        body: requestBody,
+        headers: {
+          cookie: "session=user-supplied-cookie",
+          "proxy-authorization": "Bearer user-supplied-proxy-token",
         },
-      ),
+      }),
       createInterceptEnv({
         GEMINI_API_KEY: "gemini-worker-secret",
         validateRuntimeWriteFence,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123--v-version_1",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -2300,32 +2509,16 @@ describe("hostedRunnerIntercept", () => {
       return Response.json(upstreamPayload);
     });
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector(RUNNER_CONTAINER_NAME);
 
     const response = await hostedRunnerIntercept(
-      new Request(
-        `https://generativelanguage.googleapis.com${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
-        {
-          body: JSON.stringify(createHostedGeminiVideoAnalysisRequestBody()),
-          headers: {
-            ...BOUND_USER_WRITE_FENCE_HEADERS,
-            "content-type": "application/json",
-            "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-          },
-          method: "POST",
-        },
-      ),
+      createGeminiVideoAnalysisRequest(),
       createInterceptEnv({
         GEMINI_API_KEY: "gemini-worker-secret",
         validateRuntimeWriteFence: async () => true,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: RUNNER_CONTAINER_NAME,
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -2377,18 +2570,7 @@ describe("hostedRunnerIntercept", () => {
     try {
       const response = await Promise.race([
         hostedRunnerIntercept(
-          new Request(
-            `https://generativelanguage.googleapis.com${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
-            {
-              body: JSON.stringify(createHostedGeminiVideoAnalysisRequestBody()),
-              headers: {
-                ...BOUND_USER_WRITE_FENCE_HEADERS,
-                "content-type": "application/json",
-                "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-              },
-              method: "POST",
-            },
-          ),
+          createGeminiVideoAnalysisRequest(),
           createInterceptEnv({
             GEMINI_API_KEY: "gemini-worker-secret",
             validateRuntimeWriteFence: async () => true,
@@ -2445,32 +2627,16 @@ describe("hostedRunnerIntercept", () => {
     };
     const fetchMock = vi.fn<typeof fetch>(async () => Response.json(upstreamPayload));
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector(RUNNER_CONTAINER_NAME);
 
     const response = await hostedRunnerIntercept(
-      new Request(
-        `https://generativelanguage.googleapis.com${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
-        {
-          body: JSON.stringify(createHostedGeminiVideoAnalysisRequestBody()),
-          headers: {
-            ...BOUND_USER_WRITE_FENCE_HEADERS,
-            "content-type": "application/json",
-            "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-          },
-          method: "POST",
-        },
-      ),
+      createGeminiVideoAnalysisRequest(),
       createInterceptEnv({
         GEMINI_API_KEY: "gemini-worker-secret",
         validateRuntimeWriteFence: async () => true,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: RUNNER_CONTAINER_NAME,
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(502);
@@ -2489,30 +2655,20 @@ describe("hostedRunnerIntercept", () => {
     );
   });
 
-  it("does not follow Gemini redirects with the injected credential", async () => {
+  it("rejects Gemini redirects even while the discarded body is closing", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
     const fetchMock = vi.fn<typeof fetch>(async (target) => {
       const request = target as Request;
       expect(request.redirect).toBe("manual");
-      return new Response(null, {
+      return new Response(new ReadableStream({ cancel }), {
         headers: { location: "https://redirected.example.test/capture" },
-        status: 302,
+        status: 307,
       });
     });
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await hostedRunnerIntercept(
-      new Request(
-        `https://generativelanguage.googleapis.com${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
-        {
-          body: JSON.stringify(createHostedGeminiVideoAnalysisRequestBody()),
-          headers: {
-            ...BOUND_USER_WRITE_FENCE_HEADERS,
-            "content-type": "application/json",
-            "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-          },
-          method: "POST",
-        },
-      ),
+      createGeminiVideoAnalysisRequest(),
       createInterceptEnv({
         GEMINI_API_KEY: "gemini-worker-secret",
         validateRuntimeWriteFence: async () => true,
@@ -2520,7 +2676,10 @@ describe("hostedRunnerIntercept", () => {
       { className: "RunnerContainer", containerId: RUNNER_CONTAINER_NAME },
     );
 
-    expect(response.status).toBe(302);
+    expect(response.status).toBe(502);
+    expect(response.headers.has("location")).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(await response.text()).toBe("Provider redirect refused.");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -2530,26 +2689,20 @@ describe("hostedRunnerIntercept", () => {
     const baseUrl = "https://generativelanguage.googleapis.com";
     const valid = createHostedGeminiVideoAnalysisRequestBody();
     const cases = [
-      new Request(`${baseUrl}/v1beta/models/gemini-other:generateContent`, {
-        body: JSON.stringify(valid),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-        },
-        method: "POST",
+      createGeminiVideoAnalysisRequest({
+        url: `${baseUrl}/v1beta/models/gemini-other:generateContent`,
+        body: valid,
       }),
-      new Request(`${baseUrl}${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`, {
-        body: JSON.stringify(valid),
+      createGeminiVideoAnalysisRequest({
+        url: `${baseUrl}${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
+        body: valid,
         headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
           "x-goog-api-key": "caller-key",
         },
-        method: "POST",
       }),
-      new Request(`${baseUrl}${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`, {
-        body: JSON.stringify(createHostedGeminiVideoAnalysisRequestBody({
+      createGeminiVideoAnalysisRequest({
+        url: `${baseUrl}${HOSTED_GEMINI_VIDEO_ANALYSIS_PATH}`,
+        body: createHostedGeminiVideoAnalysisRequestBody({
           contents: [{
             parts: [
               {
@@ -2563,13 +2716,7 @@ describe("hostedRunnerIntercept", () => {
             ],
             role: "user",
           }],
-        })),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          "content-type": "application/json",
-          "x-goog-api-key": HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
-        },
-        method: "POST",
+        }),
       }),
     ];
 
@@ -2617,32 +2764,23 @@ describe("hostedRunnerIntercept", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const validateRuntimeWriteFence = vi.fn(async () => true);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123--v-version_1");
 
     const requestBody = createHostedXaiResponsesRequestBody();
     const response = await hostedRunnerIntercept(
-      new Request("https://api.x.ai/v1/responses", {
-        body: JSON.stringify(requestBody),
+      createXaiResponsesRequest({
+        body: requestBody,
         headers: {
-          ...BOUND_USER_WRITE_FENCE_HEADERS,
-          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
           cookie: "session=user-supplied-cookie",
-          "content-type": "application/json",
           "proxy-authorization": "Bearer user-supplied-proxy-token",
         },
-        method: "POST",
       }),
       createInterceptEnv({
         validateRuntimeWriteFence,
         XAI_API_KEY: "xai-worker-secret",
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123--v-version_1",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -2727,14 +2865,7 @@ describe("hostedRunnerIntercept", () => {
     try {
       const response = await Promise.race([
         hostedRunnerIntercept(
-          new Request("https://api.x.ai/v1/responses", {
-            body: JSON.stringify(createHostedXaiResponsesRequestBody()),
-            headers: {
-              ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
-              "content-type": "application/json",
-            },
-            method: "POST",
-          }),
+          createXaiResponsesRequest(),
           createInterceptEnv({
             validateRuntimeWriteFence: async () => true,
             XAI_API_KEY: "xai-worker-secret",
@@ -2799,14 +2930,7 @@ describe("hostedRunnerIntercept", () => {
     try {
       const response = await Promise.race([
         hostedRunnerIntercept(
-          new Request("https://api.x.ai/v1/responses", {
-            body: JSON.stringify(createHostedXaiResponsesRequestBody()),
-            headers: {
-              ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
-              "content-type": "application/json",
-            },
-            method: "POST",
-          }),
+          createXaiResponsesRequest(),
           createInterceptEnv({
             validateRuntimeWriteFence: async () => true,
             XAI_API_KEY: "xai-worker-secret",
@@ -2845,28 +2969,16 @@ describe("hostedRunnerIntercept", () => {
         new Response("upstream unavailable", { status })
       );
       vi.stubGlobal("fetch", fetchMock);
-      const waitUntilPromises: Promise<unknown>[] = [];
+      const { context: waitUntilContext, promises: waitUntilPromises } =
+        createWaitUntilCollector("member_123--v-version_1");
 
       const response = await hostedRunnerIntercept(
-        new Request("https://api.x.ai/v1/responses", {
-          body: JSON.stringify(createHostedXaiResponsesRequestBody()),
-          headers: {
-            ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
-            "content-type": "application/json",
-          },
-          method: "POST",
-        }),
+        createXaiResponsesRequest(),
         createInterceptEnv({
           validateRuntimeWriteFence: async () => true,
           XAI_API_KEY: "xai-worker-secret",
         }),
-        {
-          className: "RunnerContainer",
-          containerId: "member_123--v-version_1",
-          waitUntil: (promise) => {
-            waitUntilPromises.push(promise);
-          },
-        },
+        waitUntilContext,
       );
 
       expect(response.status).toBe(status);
@@ -2888,28 +3000,16 @@ describe("hostedRunnerIntercept", () => {
       return Response.json({ output: [] });
     });
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123--v-version_1");
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.x.ai/v1/responses", {
-        body: JSON.stringify(createHostedXaiResponsesRequestBody()),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      }),
+      createXaiResponsesRequest(),
       createInterceptEnv({
         validateRuntimeWriteFence: async () => true,
         XAI_API_KEY: "xai-worker-secret",
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123--v-version_1",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -3025,13 +3125,8 @@ describe("hostedRunnerIntercept", () => {
 
     for (const body of invalidBodies) {
       const response = await hostedRunnerIntercept(
-        new Request("https://api.x.ai/v1/responses", {
-          body: JSON.stringify(body),
-          headers: {
-            ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
-            "content-type": "application/json",
-          },
-          method: "POST",
+        createXaiResponsesRequest({
+          body,
         }),
         createInterceptEnv({
           validateRuntimeWriteFence: async () => true,
@@ -3044,13 +3139,10 @@ describe("hostedRunnerIntercept", () => {
 
     // Non-JSON content types never reach upstream either.
     const nonJsonResponse = await hostedRunnerIntercept(
-      new Request("https://api.x.ai/v1/responses", {
-        body: JSON.stringify(createHostedXaiResponsesRequestBody()),
+      createXaiResponsesRequest({
         headers: {
-          ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
           "content-type": "text/plain",
         },
-        method: "POST",
       }),
       createInterceptEnv({
         validateRuntimeWriteFence: async () => true,
@@ -3088,15 +3180,10 @@ describe("hostedRunnerIntercept", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.x.ai/v1/responses", {
-        body: JSON.stringify(createHostedXaiResponsesRequestBody({
+      createXaiResponsesRequest({
+        body: createHostedXaiResponsesRequestBody({
           input: "x".repeat(33 * 1024),
-        })),
-        headers: {
-          ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
-          "content-type": "application/json",
-        },
-        method: "POST",
+        }),
       }),
       createInterceptEnv({
         validateRuntimeWriteFence: async () => true,
@@ -3177,7 +3264,7 @@ describe("hostedRunnerIntercept", () => {
 
     const response = await hostedRunnerIntercept(
       new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify({ model: "gpt-6.1-sol", input: "Synthetic text turn." }),
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Synthetic text turn." }),
         headers: {
           authorization: `Bearer ${credential}`,
         },
@@ -3226,14 +3313,7 @@ describe("hostedRunnerIntercept", () => {
     });
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify(createDeploySmokeOpenAiRequestBody()),
-        headers: {
-          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      }),
+      createDeploySmokeOpenAiRequest(),
       env,
       { className: "DeploySmokeRunnerContainer", containerId: "deploy-smoke-container-id" },
     );
@@ -3256,6 +3336,39 @@ describe("hostedRunnerIntercept", () => {
     );
   });
 
+  it.each([
+    ["default", undefined, true, true, 200],
+    ["flex", "flex", true, false, 200],
+    ["priority", "priority", true, false, 200],
+    ["default", undefined, true, false, 401],
+    ["default", undefined, false, true, 401],
+    ["flex", undefined, true, false, 401],
+    ["flex", "priority", true, false, 401],
+    ["priority", "priority", false, false, 401],
+  ] as const)("checks the candidate grant %s against wire tier %s, web %s, image %s", async (
+    serviceTier, wireTier, web, image, expectedStatus,
+  ) => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("ok"));
+    vi.stubGlobal("fetch", fetchMock);
+    const env = createInterceptEnv({
+      OPENAI_API_KEY: "openai-worker-secret",
+      readActiveRuntimeUserFence: async () => ({ active: false, reason: "no_active_runtime" }),
+      readDeploySmokeLiveModelTurnFence: async () => ({ active: true, model: "gpt-6.1-terra", serviceTier }),
+    });
+    const response = await hostedRunnerIntercept(
+      createDeploySmokeOpenAiRequest({
+        model: "gpt-6.1-terra",
+        serviceTier: wireTier,
+        tools: web ? [{ type: "namespace", name: "web", tools: [{ type: "function", name: "run", parameters: {} }] }] : [],
+        input: image ? [{ role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }] }] : [],
+      }),
+      env,
+      { className: "DeploySmokeRunnerContainer", containerId: "deploy-smoke-container-id" },
+    );
+    expect(response.status).toBe(expectedStatus);
+    expect(Boolean(findFetchCall(fetchMock, "api.openai.com"))).toBe(expectedStatus === 200);
+  });
+
   it("denies a second deploy-smoke OpenAI request after the live model turn fence is consumed", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response("ok"));
     vi.stubGlobal("fetch", fetchMock);
@@ -3272,27 +3385,13 @@ describe("hostedRunnerIntercept", () => {
     });
 
     const firstResponse = await hostedRunnerIntercept(
-      new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify(createDeploySmokeOpenAiRequestBody()),
-        headers: {
-          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      }),
+      createDeploySmokeOpenAiRequest(),
       env,
       { className: "DeploySmokeRunnerContainer", containerId: "deploy-smoke-container-id" },
     );
 
     const secondResponse = await hostedRunnerIntercept(
-      new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify(createDeploySmokeOpenAiRequestBody()),
-        headers: {
-          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      }),
+      createDeploySmokeOpenAiRequest(),
       env,
       { className: "DeploySmokeRunnerContainer", containerId: "deploy-smoke-container-id" },
     );
@@ -3347,14 +3446,7 @@ describe("hostedRunnerIntercept", () => {
     });
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify(createDeploySmokeOpenAiRequestBody({ model: "gpt-smoke-mismatch" })),
-        headers: {
-          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      }),
+      createDeploySmokeOpenAiRequest({ model: "gpt-smoke-mismatch" }),
       env,
       { className: "DeploySmokeRunnerContainer", containerId: "deploy-smoke-container-id" },
     );
@@ -3375,14 +3467,7 @@ describe("hostedRunnerIntercept", () => {
     });
 
     const response = await hostedRunnerIntercept(
-      new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify(createDeploySmokeOpenAiRequestBody()),
-        headers: {
-          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      }),
+      createDeploySmokeOpenAiRequest(),
       env,
       { className: "DeploySmokeRunnerContainer", containerId: "deploy-smoke-container-id" },
     );
@@ -3409,7 +3494,7 @@ describe("hostedRunnerIntercept", () => {
 
     const response = await hostedRunnerIntercept(
       new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify({ model: "gpt-6.1-sol", input: "Synthetic text turn." }),
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Synthetic text turn." }),
         headers: {
           authorization: `Bearer ${credential}`,
         },
@@ -4009,19 +4094,9 @@ describe("hostedRunnerIntercept", () => {
   });
 
   it("emits OpenAI cache diagnostics as redacted structured metadata without a Web runtime-log POST", async () => {
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const fetchMock = vi.fn<typeof fetch>(async (target) => {
-      const url = new URL(readFetchTargetUrl(target));
-      if (url.hostname === "web.example.test") {
-        return new Response(JSON.stringify({ loggedCount: 1 }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
-      }
-      return new Response("ok");
-    });
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("ok"));
     vi.stubGlobal("fetch", fetchMock);
     const validateRuntimeWriteFence = vi.fn(async () => true);
     const syntheticCacheNamespace = "cache-namespace-synthetic-1234567890";
@@ -4038,7 +4113,7 @@ describe("hostedRunnerIntercept", () => {
         role: "user",
       }],
       instructions: `synthetic instructions ${syntheticStablePrefix}`,
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
       previous_response_id: syntheticPreviousResponse,
       prompt_cache_key: syntheticCacheNamespace,
       prompt_cache_retention: "24h",
@@ -4062,13 +4137,7 @@ describe("hostedRunnerIntercept", () => {
         OPENAI_API_KEY: "openai-worker-secret",
         validateRuntimeWriteFence,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "opaque-container-id",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(Promise.resolve(promise));
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -4121,7 +4190,7 @@ describe("hostedRunnerIntercept", () => {
       jsonType: "object",
       jsonValid: true,
       methodKind: "POST",
-      modelKind: "gpt-6.1-sol",
+      modelKind: "gpt-6.2-sol",
       previousResponsePresent: true,
       providerKind: "openai",
       requestFingerprintPresent: true,
@@ -4175,19 +4244,9 @@ describe("hostedRunnerIntercept", () => {
   });
 
   it("records Codex compaction metadata without raw turn identifiers", async () => {
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const fetchMock = vi.fn<typeof fetch>(async (target) => {
-      const url = new URL(readFetchTargetUrl(target));
-      if (url.hostname === "web.example.test") {
-        return new Response(JSON.stringify({ loggedCount: 1 }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
-      }
-      return new Response("ok");
-    });
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("ok"));
     vi.stubGlobal("fetch", fetchMock);
     const validateRuntimeWriteFence = vi.fn(async () => true);
     const sensitiveSessionId = "session-sensitive-diagnostic-id";
@@ -4195,7 +4254,7 @@ describe("hostedRunnerIntercept", () => {
     const sensitiveTurnId = "turn-sensitive-diagnostic-id";
     const requestBody = {
       input: [],
-      model: "gpt-6.1-sol",
+      model: "gpt-6.2-sol",
     };
     const codexTurnMetadata = JSON.stringify({
       compaction: {
@@ -4227,13 +4286,7 @@ describe("hostedRunnerIntercept", () => {
         OPENAI_API_KEY: "openai-worker-secret",
         validateRuntimeWriteFence,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "opaque-container-id",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(Promise.resolve(promise));
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -4261,19 +4314,9 @@ describe("hostedRunnerIntercept", () => {
   });
 
   it("emits OpenAI cache diagnostics for provider-token egress without a Web runtime-log POST", async () => {
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const fetchMock = vi.fn<typeof fetch>(async (target) => {
-      const url = new URL(readFetchTargetUrl(target));
-      if (url.hostname === "web.example.test") {
-        return new Response(JSON.stringify({ loggedCount: 1 }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
-      }
-      return new Response("ok");
-    });
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("member_123");
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("ok"));
     vi.stubGlobal("fetch", fetchMock);
     const validateRuntimeWriteFence = vi.fn(async () => true);
     const validateRuntimeProviderEgressToken = vi.fn(async (input: {
@@ -4290,7 +4333,7 @@ describe("hostedRunnerIntercept", () => {
       new Request("https://api.openai.com/v1/responses", {
         body: JSON.stringify({
           input: "hello",
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           prompt_cache_retention: "24h",
         }),
         headers: {
@@ -4306,13 +4349,7 @@ describe("hostedRunnerIntercept", () => {
         providerContext: validateRuntimeProviderEgressToken,
         validateRuntimeWriteFence,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "member_123",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(Promise.resolve(promise));
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -4329,25 +4366,14 @@ describe("hostedRunnerIntercept", () => {
   });
 
   it("emits OpenAI cache diagnostics when background work is unavailable without a Web runtime-log POST", async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (target) => {
-      const url = new URL(readFetchTargetUrl(target));
-      if (url.hostname === "web.example.test") {
-        return new Response(JSON.stringify({ loggedCount: 1 }), {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-          },
-          status: 200,
-        });
-      }
-      return new Response("ok");
-    });
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("ok"));
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await hostedRunnerIntercept(
       new Request("https://api.openai.com/v1/responses", {
         body: JSON.stringify({
           input: "hello",
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           prompt_cache_retention: "24h",
           stream: true,
         }),
@@ -4399,7 +4425,7 @@ describe("hostedRunnerIntercept", () => {
 
     const response = await hostedRunnerIntercept(
       new Request("https://api.openai.com/v1/responses", {
-        body: JSON.stringify({ model: "gpt-6.1-sol", stream: true }),
+        body: JSON.stringify({ model: "gpt-6.2-sol", stream: true }),
         headers: {
           ...BOUND_USER_WRITE_FENCE_WITH_BEARER_SENTINEL_HEADERS,
           "content-type": "application/json",
@@ -6285,7 +6311,8 @@ describe("maybeHandleHostedTranscribeRequest", () => {
 
       userId: string;
     }) => createProviderEgressCredentialValidationResult(input));
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
 
     const response = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
@@ -6299,13 +6326,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         AI: { run: aiRun },
         providerContext: validateRuntimeProviderEgressCredential,
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "opaque-container-id",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -6368,7 +6389,8 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     const fetchMock = vi.fn<typeof fetch>(async () =>
       new Response("usage recording rejected", { status: 500 }));
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
 
     const response = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
@@ -6383,13 +6405,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
           })),
         },
       }),
-      {
-        className: "RunnerContainer",
-        containerId: "opaque-container-id",
-        waitUntil: (promise) => {
-          waitUntilPromises.push(promise);
-        },
-      },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -6444,6 +6460,64 @@ describe("maybeHandleHostedTranscribeRequest", () => {
       "https://web.example.test/api/internal/hosted-execution/usage/record?runtimeAuthority=1&runtimeAttempt=attempt_provider_egress_credential&runtimeGeneration=7&runtimeWorkspaceVersion=4",
     );
     expect(revokeActiveRuntimePlatformAiUsage).not.toHaveBeenCalled();
+  });
+
+  it("completes sequential audio transcriptions without hitting pending usage settlement when waitUntil is absent", async () => {
+    let releaseFirstUsageRecord!: () => void;
+    let usageRecordCalls = 0;
+    const firstUsageRecordStarted = new Promise<void>((resolveStarted) => {
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        usageRecordCalls += 1;
+        if (usageRecordCalls === 1) {
+          resolveStarted();
+          await new Promise<void>((resolve) => {
+            releaseFirstUsageRecord = resolve;
+          });
+        }
+        return Response.json({
+          platformAiUsageAllowedAfter: true,
+          recorded: true,
+          usageId: `usage_${usageRecordCalls}`,
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+    });
+    const aiRun = vi.fn()
+      .mockResolvedValueOnce({ text: "first attachment", transcription_info: { duration: 1.2, language: "en" } })
+      .mockResolvedValueOnce({ text: "second attachment", transcription_info: { duration: 2.4, language: "en" } });
+    const env = createTranscribeInterceptEnv({
+      AI: { run: aiRun },
+      trackUsageSettlement: true,
+    });
+    const productionCtx = { className: "RunnerContainer", containerId: "opaque-container-id" };
+
+    let firstSettled = false;
+    const firstPromise = hostedRunnerIntercept(
+      await createAuthorizedTranscribeRequest({ body: "wav-1", method: "POST" }),
+      env,
+      productionCtx,
+    ).then((response) => {
+      firstSettled = true;
+      return response;
+    });
+
+    await firstUsageRecordStarted;
+    await Promise.resolve();
+    expect(firstSettled).toBe(false);
+
+    releaseFirstUsageRecord();
+    const firstResponse = await firstPromise;
+    expect(firstResponse.status).toBe(200);
+    await expect(firstResponse.json()).resolves.toMatchObject({ text: "first attachment" });
+
+    const secondResponse = await hostedRunnerIntercept(
+      await createAuthorizedTranscribeRequest({ body: "wav-2", method: "POST" }),
+      env,
+      productionCtx,
+    );
+    expect(secondResponse.status).toBe(200);
+    await expect(secondResponse.json()).resolves.toMatchObject({ text: "second attachment" });
+    expect(aiRun).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -6518,7 +6592,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
       new Request("https://api.openai.com/v1/responses", {
         body: JSON.stringify({
           input: "automatic retry",
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           stream: true,
         }),
         headers: {
@@ -6590,10 +6664,8 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         usageId: "usage_1",
       }));
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const waitUntil = (promise: Promise<unknown>): void => {
-      waitUntilPromises.push(promise);
-    };
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
     const oversized = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
         body: "wav-bytes",
@@ -6605,7 +6677,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
       createTranscribeInterceptEnv({
         AI: { run: vi.fn() },
       }),
-      { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+      waitUntilContext,
     );
     expect(oversized.status).toBe(413);
 
@@ -6621,7 +6693,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
           }),
         },
       }),
-      { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+      waitUntilContext,
     );
     expect(failing.status).toBe(502);
     expect(await failing.text()).toBe("Hosted transcription failed.");
@@ -6654,10 +6726,8 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         usageId: "usage_1",
       }));
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const waitUntil = (promise: Promise<unknown>): void => {
-      waitUntilPromises.push(promise);
-    };
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
     const response = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
         body: "wav-bytes",
@@ -6670,7 +6740,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
           })),
         },
       }),
-      { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+      waitUntilContext,
     );
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
@@ -6691,6 +6761,9 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         message: "Hosted runner provider egress completed.",
       }),
     );
+    // Each usage write runs in the background, so let this one finish before
+    // the next request: otherwise the two writes can reach fetch in either order.
+    await Promise.all(waitUntilPromises);
 
     const malformedSegments = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({
@@ -6711,7 +6784,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
           })),
         },
       }),
-      { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+      waitUntilContext,
     );
     expect(malformedSegments.status).toBe(200);
     // The invalid transcription_info duration falls back to the furthest
@@ -6747,10 +6820,8 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         usageId: "usage_1",
       }));
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const waitUntil = (promise: Promise<unknown>): void => {
-      waitUntilPromises.push(promise);
-    };
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
     const segments = Array.from({ length: 10_001 }, (_, index) => ({
       end: index + 1,
       start: index,
@@ -6770,7 +6841,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
           })),
         },
       }),
-      { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+      waitUntilContext,
     );
 
     expect(response.status).toBe(200);
@@ -6802,16 +6873,14 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         usageId: "usage_1",
       }));
     vi.stubGlobal("fetch", fetchMock);
-    const waitUntilPromises: Promise<unknown>[] = [];
-    const waitUntil = (promise: Promise<unknown>): void => {
-      waitUntilPromises.push(promise);
-    };
+    const { context: waitUntilContext, promises: waitUntilPromises } =
+      createWaitUntilCollector("opaque-container-id");
     const emptyBody = await hostedRunnerIntercept(
       await createAuthorizedTranscribeRequest({ method: "POST" }),
       createTranscribeInterceptEnv({
         AI: { run: vi.fn() },
       }),
-      { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+      waitUntilContext,
     );
     expect(emptyBody.status).toBe(400);
     expect(await emptyBody.text()).toBe(
@@ -6836,7 +6905,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
         createTranscribeInterceptEnv({
           AI: { run: vi.fn(async () => output) },
         }),
-        { className: "RunnerContainer", containerId: "opaque-container-id", waitUntil },
+        waitUntilContext,
       );
       // 422 keeps the parser's 5xx retry from re-running a billed run.
       expect(response.status).toBe(422);
@@ -6865,12 +6934,13 @@ describe("maybeHandleHostedTranscribeRequest", () => {
 });
 
 function createInterceptEnv(input: {
+  recapMediaScoped?: boolean;
+  consumeRecapMediaRequest?: () => Promise<boolean>;
   AI?: RunnerOutboundEnvironmentSource["AI"];
   ELEVENLABS_API_KEY?: string;
   GEMINI_API_KEY?: string;
   HOSTED_EXECUTION_RUNNER_HOST_ALIAS?: string;
   HOSTED_LOG_FINGERPRINT_SECRET?: string;
-  HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET?: string;
   HOSTED_WEB_BASE_URL?: string;
   LINQ_API_BASE_URL?: string;
   LINQ_API_TOKEN?: string;
@@ -6901,6 +6971,7 @@ function createInterceptEnv(input: {
   }) => Promise<boolean>;
   providerContext?: (input: { userId: string }) => Promise<TestProviderContext>;
   settlementPending?: boolean;
+  trackUsageSettlement?: boolean;
   retiring?: boolean;
   XAI_API_KEY?: string;
 }): RunnerOutboundEnvironmentSource {
@@ -6912,9 +6983,6 @@ function createInterceptEnv(input: {
     GEMINI_API_KEY: input.GEMINI_API_KEY,
     HOSTED_EXECUTION_RUNNER_HOST_ALIAS: input.HOSTED_EXECUTION_RUNNER_HOST_ALIAS,
     HOSTED_LOG_FINGERPRINT_SECRET: input.HOSTED_LOG_FINGERPRINT_SECRET,
-    HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET:
-      input.HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET
-      ?? PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET,
     ...(input.HOSTED_WEB_BASE_URL === undefined
       ? {}
       : { HOSTED_WEB_BASE_URL: input.HOSTED_WEB_BASE_URL }),
@@ -6928,10 +6996,20 @@ function createInterceptEnv(input: {
     OPENAI_API_KEY: input.OPENAI_API_KEY,
     OPENAI_AUTHORIZATION_ALERT_MONITOR:
       input.OPENAI_AUTHORIZATION_ALERT_MONITOR,
-    RUNNER_CONTAINER: {
+    RUNNER_CONTAINER: (() => {
+      let activeUsageSettlements = 0;
+      const beginRuntimeUsageSettlement = async () => {
+        if (input.trackUsageSettlement) activeUsageSettlements += 1;
+        return true;
+      };
+      const finishRuntimeUsageSettlement = async () => {
+        if (input.trackUsageSettlement) activeUsageSettlements = Math.max(0, activeUsageSettlements - 1);
+      };
+      return {
       get: () => ({
-        beginRuntimeUsageSettlement: async () => true,
-        finishRuntimeUsageSettlement: async () => {},
+        consumeRecapMediaRequest: input.consumeRecapMediaRequest,
+        beginRuntimeUsageSettlement,
+        finishRuntimeUsageSettlement,
         readProviderAuthority: async () => {
           const state = interceptControl.get(env)!;
           const userId = "member_123";
@@ -6944,7 +7022,7 @@ function createInterceptEnv(input: {
             platformAiUsageAllowed: !state.revoked && (!("platformAiUsageAllowed" in validation) || validation.platformAiUsageAllowed !== false) };
           state.owner = owner;
           return { ...owner, attemptId: validation.attemptId, workspaceVersion: validation.workspaceVersion,
-            settlementPending: input.settlementPending ?? false, retiring: input.retiring ?? false };
+            recapMediaScoped: input.recapMediaScoped, settlementPending: (input.settlementPending ?? false) || activeUsageSettlements > 0, retiring: input.retiring ?? false };
         },
         readActiveRuntimeUserFence:
           input.readActiveRuntimeUserFence
@@ -6958,15 +7036,16 @@ function createInterceptEnv(input: {
         readActiveRuntimeUserFence:
           input.readActiveRuntimeUserFence
           ?? (async () => ({ active: false, reason: "no_active_runtime" })),
-        beginRuntimeUsageSettlement: async () => true,
-        finishRuntimeUsageSettlement: async () => {},
-        runtimeUsageSettlementAllowsProviders: async () => true,
+        beginRuntimeUsageSettlement,
+        finishRuntimeUsageSettlement,
+        runtimeUsageSettlementAllowsProviders: async () => activeUsageSettlements === 0,
         smokeHealth: async () => {
           throw new Error("Runner container smoke should not run in provider egress tests.");
         },
       }),
       idFromString: (id: string) => id,
-    },
+    };
+    })(),
     ...(input.readDeploySmokeLiveModelTurnFence
       ? {
           RUNNER_CONTAINER_SMOKE: {
@@ -7036,7 +7115,7 @@ describe("maybeHandleHostedContainerFatalReport", () => {
         body: input.body ?? null,
         headers: {
           "content-type": "application/json",
-          ...(input.headers ?? {}),
+          ...input.headers,
         },
         method: input.method ?? "POST",
       }),

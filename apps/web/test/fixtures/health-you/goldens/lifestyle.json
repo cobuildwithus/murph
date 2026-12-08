@@ -1,0 +1,1046 @@
+{
+  "years": 0,
+  "answered": 0,
+  "total": 38,
+  "toUpdate": 0,
+  "parts": [
+    {
+      "key": "moving",
+      "title": "Moving",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "lifting_frequency",
+          "text": "How often do you lift weights or do strength training?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never",
+              "label": "Never"
+            },
+            {
+              "value": "Less than once a month",
+              "label": "Less than once a month"
+            },
+            {
+              "value": "1 to 3 times a month",
+              "label": "1 to 3 times a month"
+            },
+            {
+              "value": "Once or twice a week",
+              "label": "Once or twice a week"
+            },
+            {
+              "value": "3 or more times a week",
+              "label": "3 or more times a week"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "usual_pace",
+          "text": "When you go for your regular walks, how fast do you usually walk?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Slowly",
+              "label": "Slowly"
+            },
+            {
+              "value": "At an average pace",
+              "label": "At an average pace"
+            },
+            {
+              "value": "Briskly or fast",
+              "label": "Briskly or fast"
+            },
+            {
+              "value": "I do not walk regularly",
+              "label": "I do not walk regularly"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "cycle_commute",
+          "text": "How do you usually get to work?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Bike",
+              "label": "Bike"
+            },
+            {
+              "value": "Car or public transport",
+              "label": "Car or public transport"
+            },
+            {
+              "value": "Walk",
+              "label": "Walk"
+            },
+            {
+              "value": "A mix",
+              "label": "A mix"
+            },
+            {
+              "value": "Work from home",
+              "label": "Work from home"
+            },
+            {
+              "value": "Not working",
+              "label": "Not working"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "cycle_participation",
+          "text": "In the past four weeks, did you ride a bicycle for at least 15 minutes at a time, for any reason?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            },
+            {
+              "value": "Only an indoor bike",
+              "label": "Only an indoor bike"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "racquet_sport",
+          "text": "In the past four weeks, did you play tennis, badminton, squash, pickleball or padel?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "swim_participation",
+          "text": "In the past four weeks, did you swim for exercise?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "aerobics_participation",
+          "text": "In the past four weeks, did you do aerobics or a keep-fit class?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            },
+            {
+              "value": "Only yoga or pilates",
+              "label": "Only yoga or pilates"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "home_stairs",
+          "text": "How many flights of stairs do you climb at home on a usual day?",
+          "hint": "Think of the past four weeks. One flight is 10 steps.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "No flights",
+              "label": "No flights"
+            },
+            {
+              "value": "No stairs where I live",
+              "label": "No stairs where I live"
+            },
+            {
+              "value": "1 to 5",
+              "label": "1 to 5"
+            },
+            {
+              "value": "6 to 10",
+              "label": "6 to 10"
+            },
+            {
+              "value": "More than 10",
+              "label": "More than 10"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "sitting_hours",
+          "text": "How many hours do you sit on a usual day?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Under 4 hours",
+              "label": "Under 4 hours"
+            },
+            {
+              "value": "4 to 8 hours",
+              "label": "4 to 8 hours"
+            },
+            {
+              "value": "More than 8 hours",
+              "label": "More than 8 hours"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "exercise_last_week",
+          "text": "Did you exercise last week?",
+          "hint": "Count walks for exercise or fun and any moderate or hard activity.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "tv_hours",
+          "text": "How many hours of TV do you watch most days?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "0",
+              "label": "0"
+            },
+            {
+              "value": "1",
+              "label": "1"
+            },
+            {
+              "value": "2",
+              "label": "2"
+            },
+            {
+              "value": "3",
+              "label": "3"
+            },
+            {
+              "value": "4",
+              "label": "4"
+            },
+            {
+              "value": "5",
+              "label": "5"
+            },
+            {
+              "value": "6",
+              "label": "6"
+            },
+            {
+              "value": "7",
+              "label": "7"
+            },
+            {
+              "value": "8",
+              "label": "8"
+            },
+            {
+              "value": "9",
+              "label": "9"
+            },
+            {
+              "value": "10+",
+              "label": "10+"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "food",
+      "title": "Food and drink",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "coffee_cups",
+          "text": "How many cups of coffee do you drink most days?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "0",
+              "label": "0"
+            },
+            {
+              "value": "1",
+              "label": "1"
+            },
+            {
+              "value": "2",
+              "label": "2"
+            },
+            {
+              "value": "3",
+              "label": "3"
+            },
+            {
+              "value": "4",
+              "label": "4"
+            },
+            {
+              "value": "5",
+              "label": "5"
+            },
+            {
+              "value": "6",
+              "label": "6"
+            },
+            {
+              "value": "7",
+              "label": "7"
+            },
+            {
+              "value": "8",
+              "label": "8"
+            },
+            {
+              "value": "9",
+              "label": "9"
+            },
+            {
+              "value": "10+",
+              "label": "10+"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "tea_cups",
+          "text": "How many cups of black or green tea do you drink most days?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "0",
+              "label": "0"
+            },
+            {
+              "value": "1",
+              "label": "1"
+            },
+            {
+              "value": "2",
+              "label": "2"
+            },
+            {
+              "value": "3",
+              "label": "3"
+            },
+            {
+              "value": "4",
+              "label": "4"
+            },
+            {
+              "value": "5",
+              "label": "5"
+            },
+            {
+              "value": "6",
+              "label": "6"
+            },
+            {
+              "value": "7",
+              "label": "7"
+            },
+            {
+              "value": "8",
+              "label": "8"
+            },
+            {
+              "value": "9",
+              "label": "9"
+            },
+            {
+              "value": "10+",
+              "label": "10+"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "nut_frequency",
+          "text": "Over the past year, how often did you eat a handful of peanuts or tree nuts (28 g), excluding nut butter?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never or almost never",
+              "label": "Never or almost never"
+            },
+            {
+              "value": "One to three times a month",
+              "label": "One to three times a month"
+            },
+            {
+              "value": "Once a week",
+              "label": "Once a week"
+            },
+            {
+              "value": "Two to four times a week",
+              "label": "Two to four times a week"
+            },
+            {
+              "value": "Five or six times a week",
+              "label": "Five or six times a week"
+            },
+            {
+              "value": "Daily or more",
+              "label": "Daily or more"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "yogurt_frequency",
+          "text": "Over the past year, how often did you eat one cup of yogurt (245 g)?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "None",
+              "label": "None"
+            },
+            {
+              "value": "Up to three times a month",
+              "label": "Up to three times a month"
+            },
+            {
+              "value": "Once a week",
+              "label": "Once a week"
+            },
+            {
+              "value": "Two to four times a week",
+              "label": "Two to four times a week"
+            },
+            {
+              "value": "More than four times a week",
+              "label": "More than four times a week"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "olive_oil",
+          "text": "How much olive oil do you use most days?",
+          "hint": "Include oil used in cooking.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "None or rarely",
+              "label": "None or rarely"
+            },
+            {
+              "value": "Less than half a tablespoon",
+              "label": "Less than half a tablespoon"
+            },
+            {
+              "value": "Half a tablespoon",
+              "label": "Half a tablespoon"
+            },
+            {
+              "value": "More than half a tablespoon",
+              "label": "More than half a tablespoon"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "table_salt",
+          "text": "How often do you add salt to food at the table, after cooking?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never or rarely",
+              "label": "Never or rarely"
+            },
+            {
+              "value": "Sometimes",
+              "label": "Sometimes"
+            },
+            {
+              "value": "Usually",
+              "label": "Usually"
+            },
+            {
+              "value": "Always",
+              "label": "Always"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "fruit_juice",
+          "text": "How much pure fruit juice do you drink?",
+          "hint": "A small glass holds 6 fl oz. A large glass holds 12 fl oz.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "None",
+              "label": "None"
+            },
+            {
+              "value": "One small glass a week",
+              "label": "One small glass a week"
+            },
+            {
+              "value": "Some, not every day",
+              "label": "Some, not every day"
+            },
+            {
+              "value": "One small glass a day",
+              "label": "One small glass a day"
+            },
+            {
+              "value": "One large glass a day or more",
+              "label": "One large glass a day or more"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "menopause",
+          "text": "Have your periods stopped for good?",
+          "hint": "Choose yes if you have gone through menopause, naturally or after surgery.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes, I am past menopause",
+              "label": "Yes, I am past menopause"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "fried_chicken",
+          "text": "In the past three months, how often did you eat fried chicken?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never",
+              "label": "Never"
+            },
+            {
+              "value": "Under twice a month",
+              "label": "Under twice a month"
+            },
+            {
+              "value": "2 or 3 times a month",
+              "label": "2 or 3 times a month"
+            },
+            {
+              "value": "Once a week or more",
+              "label": "Once a week or more"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "fried_seafood",
+          "text": "In the past three months, how often did you eat fried fish or shellfish?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never",
+              "label": "Never"
+            },
+            {
+              "value": "Under twice a month",
+              "label": "Under twice a month"
+            },
+            {
+              "value": "2 or 3 times a month",
+              "label": "2 or 3 times a month"
+            },
+            {
+              "value": "Once a week or more",
+              "label": "Once a week or more"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "sleep",
+      "title": "Sleep",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "sleep_initiation",
+          "text": "How often do you have trouble falling asleep at bedtime?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Rarely or never",
+              "label": "Rarely or never"
+            },
+            {
+              "value": "Sometimes",
+              "label": "Sometimes"
+            },
+            {
+              "value": "Most of the time",
+              "label": "Most of the time"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "early_waking",
+          "text": "How often do you wake earlier than you want and have trouble falling asleep again?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Rarely or never",
+              "label": "Rarely or never"
+            },
+            {
+              "value": "Sometimes",
+              "label": "Sometimes"
+            },
+            {
+              "value": "Most of the time",
+              "label": "Most of the time"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "daytime_sleepiness",
+          "text": "How often do you doze off during the day without meaning to?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Rarely or never",
+              "label": "Rarely or never"
+            },
+            {
+              "value": "Sometimes",
+              "label": "Sometimes"
+            },
+            {
+              "value": "Often or almost always",
+              "label": "Often or almost always"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "habitual_nap",
+          "text": "How long do you usually nap during the day?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "No, or rarely",
+              "label": "No, or rarely"
+            },
+            {
+              "value": "Under 1 hour",
+              "label": "Under 1 hour"
+            },
+            {
+              "value": "1 hour or more",
+              "label": "1 hour or more"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "people",
+      "title": "People",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "living_alone",
+          "text": "Do you live alone?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "visit_frequency",
+          "text": "How often do you see friends or family in person?",
+          "hint": "Count visits you make and visits to you.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Every day",
+              "label": "Every day"
+            },
+            {
+              "value": "2 to 4 times a week",
+              "label": "2 to 4 times a week"
+            },
+            {
+              "value": "Once a week",
+              "label": "Once a week"
+            },
+            {
+              "value": "Once a month",
+              "label": "Once a month"
+            },
+            {
+              "value": "Once every 3 months",
+              "label": "Once every 3 months"
+            },
+            {
+              "value": "Never",
+              "label": "Never"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "loneliness",
+          "text": "Do you often feel lonely?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "weekly_group_activity",
+          "text": "Do you usually take part in a group activity at least once a week, such as a club, class or community gathering?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
+            },
+            {
+              "value": "No",
+              "label": "No"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "volunteer_hours",
+          "text": "Over the past year, how much time did you volunteer in a typical week?",
+          "hint": "Count unpaid time for a charity, school, health group or faith group. Use your yearly total if you are near a cutoff.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "None",
+              "label": "None"
+            },
+            {
+              "value": "Under 1 hour (1 to 49 hours a year)",
+              "label": "Under 1 hour (1 to 49 hours a year)"
+            },
+            {
+              "value": "1 to 2 hours (50 to 99 hours a year)",
+              "label": "1 to 2 hours (50 to 99 hours a year)"
+            },
+            {
+              "value": "2 hours or more (100+ hours a year)",
+              "label": "2 hours or more (100+ hours a year)"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "smoking",
+      "title": "Smoking and drinks",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "smoking",
+          "text": "Have you smoked at least 100 cigarettes in your life? If so, do you smoke now?",
+          "options": [
+            {
+              "value": "never",
+              "label": "Fewer than 100"
+            },
+            {
+              "value": "former",
+              "label": "100 or more and stopped"
+            },
+            {
+              "value": "current",
+              "label": "100 or more and smoke now"
+            },
+            {
+              "value": "unsure",
+              "label": "Not sure"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "other_tobacco",
+          "text": "Which best fits your lifetime tobacco use?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never used tobacco",
+              "label": "Never used tobacco"
+            },
+            {
+              "value": "Only cigars, every day now",
+              "label": "Only cigars, every day now"
+            },
+            {
+              "value": "Only chew or snuff, still using it",
+              "label": "Only chew or snuff, still using it"
+            },
+            {
+              "value": "Another history",
+              "label": "Another history"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "passive_smoke",
+          "text": "How often does someone smoke inside your home?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never",
+              "label": "Never"
+            },
+            {
+              "value": "Some days",
+              "label": "Some days"
+            },
+            {
+              "value": "Every day",
+              "label": "Every day"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "body",
+      "title": "Body",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "widespread_pain",
+          "text": "Where have you had pain for more than three months?",
+          "hint": "Count pain that got in the way of your usual activities in the past month.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "No",
+              "label": "No"
+            },
+            {
+              "value": "In some places",
+              "label": "In some places"
+            },
+            {
+              "value": "All over",
+              "label": "All over"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "health",
+      "title": "Health",
+      "years": 0,
+      "questions": [
+        {
+          "key": "selfRatedHealth",
+          "text": "How would you rate your overall health?",
+          "options": [
+            {
+              "value": "excellent",
+              "label": "Excellent"
+            },
+            {
+              "value": "veryGood",
+              "label": "Very good"
+            },
+            {
+              "value": "good",
+              "label": "Good"
+            },
+            {
+              "value": "fair",
+              "label": "Fair"
+            },
+            {
+              "value": "poor",
+              "label": "Poor"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "seriousDisease",
+          "text": "Has a doctor ever told you that you had heart failure, a heart attack, a stroke or cancer?",
+          "options": [
+            {
+              "value": "yes",
+              "label": "Yes"
+            },
+            {
+              "value": "no",
+              "label": "No"
+            },
+            {
+              "value": "unsure",
+              "label": "Not sure"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "diabetes",
+          "text": "Have you been diagnosed with diabetes outside of pregnancy?",
+          "options": [
+            {
+              "value": "yes",
+              "label": "Yes"
+            },
+            {
+              "value": "no",
+              "label": "No"
+            },
+            {
+              "value": "unsure",
+              "label": "Not sure"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "ageEligibility",
+          "text": "Does pregnancy or recovery after childbirth apply to you now?",
+          "options": [
+            {
+              "value": "pregnant",
+              "label": "Currently pregnant"
+            },
+            {
+              "value": "postpartum",
+              "label": "Gave birth in the past 180 days"
+            },
+            {
+              "value": "neither",
+              "label": "Neither"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    }
+  ]
+}

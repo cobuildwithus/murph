@@ -1,3 +1,4 @@
+import { jsonError } from "@/src/lib/hosted-onboarding/http";
 import { HostedBillingStatus } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -145,8 +146,25 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
     mocks.cleanupHostedStandardCheckoutLoser.mockResolvedValue(undefined);
     mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mockResolvedValue(undefined);
     mocks.getHostedInviteStatus.mockResolvedValue(createStatus({
-      stage: "activating",
+      stage: "active",
     }));
+  });
+
+  it("keeps a Stripe URIError as a server failure", async () => {
+    const failure = new URIError("Synthetic SDK failure.");
+    mocks.stripe.checkout.sessions.retrieve.mockRejectedValueOnce(failure);
+    const error = await reconcileHostedBillingCheckoutSuccess({
+      inviteCode: "synthetic-invite", member: createMemberSnapshot().core,
+      sessionId: "cs_synthetic", prisma: {} as never,
+    }).catch(error => error);
+    const response = jsonError(error);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: {
+      code: "INTERNAL_ERROR",
+      message: "Internal error.",
+    } });
+    expect(mocks.requireHostedInviteForAuthentication).toHaveBeenCalledOnce();
+    expect(mocks.stripe.checkout.sessions.retrieve).toHaveBeenCalledTimes(1);
   });
 
   it.each(checkoutSubscriptionStatuses)(
@@ -181,7 +199,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
         prisma: prisma as never,
         sessionId: `cs_${status}`,
       })).resolves.toEqual(createStatus({
-        stage: "activating",
+        stage: "active",
       }));
 
       expect(mocks.stripe.checkout.sessions.retrieve).toHaveBeenCalledWith(`cs_${status}`, {
@@ -287,7 +305,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       prisma: prisma as never,
       sessionId: "cs_123",
     })).resolves.toEqual(createStatus({
-      stage: "activating",
+      stage: "active",
     }));
 
     expect(mocks.applyStripeCheckoutCompleted).toHaveBeenCalledWith(
@@ -327,7 +345,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       member: createAuthenticatedMember(),
       prisma: prisma as never,
       sessionId: "cs_123",
-    })).resolves.toEqual(createStatus({ stage: "activating" }));
+    })).resolves.toEqual(createStatus({ stage: "active" }));
 
     expect(mocks.cleanupHostedFamilySponsoredDirectSubscription).toHaveBeenCalledWith({
       checkoutSessionId: "cs_123",
@@ -363,7 +381,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       member: createAuthenticatedMember(),
       prisma: prisma as never,
       sessionId: "cs_123",
-    })).resolves.toEqual(createStatus({ stage: "activating" }));
+    })).resolves.toEqual(createStatus({ stage: "active" }));
 
     expect(mocks.cleanupHostedStandardCheckoutLoser).toHaveBeenCalledWith({
       checkoutSessionId: "cs_123",
@@ -415,7 +433,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       member: createAuthenticatedMember(),
       prisma: prisma as never,
       sessionId: "cs_accepted_before_family",
-    })).resolves.toEqual(createStatus({ stage: "activating" }));
+    })).resolves.toEqual(createStatus({ stage: "active" }));
 
     expect(mocks.applyStripeCheckoutCompleted).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -446,7 +464,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       prisma: prisma as never,
       sessionId: "cs_123",
     })).resolves.toEqual(createStatus({
-      stage: "activating",
+      stage: "active",
     }));
 
     expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
@@ -480,7 +498,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       prisma: prisma as never,
       sessionId: "cs_no_subscription",
     })).resolves.toEqual(createStatus({
-      stage: "activating",
+      stage: "active",
     }));
 
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
@@ -549,7 +567,7 @@ describe("reconcileHostedBillingCheckoutSuccess", () => {
       prisma: prisma as never,
       sessionId: "cs_123",
     })).resolves.toEqual(createStatus({
-      stage: "activating",
+      stage: "active",
     }));
 
     expect(mocks.findMemberForStripeObject).not.toHaveBeenCalled();
