@@ -367,17 +367,20 @@ describe("clinical raw retirement", () => {
     await expectSameVaultReads(vaultRoot, controlVault);
   });
 
-  it("retires an earlier summary copy that a kept copy says the same in, and keeps a changed one and a note", async () => {
+  it("retires an earlier summary copy when a kept copy of the same document says the same, and nothing else", async () => {
     // A synthetic summary: its generator stamps each copy with its own id and time.
     const ccda = (stamp: string, rate: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>`
       + `<ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/>`
       + `<component><structuredBody><component><section><text>Heart rate ${rate} bpm.</text></section></component></structuredBody></component></ClinicalDocument>`);
-    const pages = (stamp: string, changedRate: string, noteStamp = stamp): BatchPageSpec[] => [{
+    const pages = (stamp: string, changedRate: string, noteStamp = stamp, extra: Array<{ resourceId: string; bytes: Buffer }> = []): BatchPageSpec[] => [{
       slice: DOC_SUMMARY_SLICE_WHOLE,
-      content: searchBundle([documentReference("doc-sum-1", "application/xml"), documentReference("doc-sum-2", "application/xml")]),
+      content: searchBundle(["doc-sum-1", "doc-sum-2", "doc-sum-5", ...extra.map((document) => document.resourceId)]
+        .map((id) => documentReference(id, "application/xml"))),
       attachments: [
         { resourceId: "doc-sum-1", mediaType: "application/xml", bytes: ccda(stamp, "70") },
         { resourceId: "doc-sum-2", mediaType: "application/xml", bytes: ccda(stamp, changedRate) },
+        { resourceId: "doc-sum-5", mediaType: "application/xml", bytes: ccda(stamp, "68") },
+        ...extra.map((document) => ({ ...document, mediaType: "application/xml" })),
       ],
     }, {
       slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
@@ -387,9 +390,15 @@ describe("clinical raw retirement", () => {
     const vaultRoot = await createVault();
     await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-12-07T01:00:00.000Z", pages: pages("20261207010000", "71"), bound: false });
     const gen2 = await importRun({
-      vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-12-08T01:00:00.000Z", pages: pages("20261208010000", "71", "20261207010000"), bound: false,
+      vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-12-08T01:00:00.000Z", bound: false,
+      // Another document shares the fifth summary's file.
+      pages: pages("20261208010000", "71", "20261207010000", [{ resourceId: "doc-sum-4", bytes: ccda("20261208010000", "68") }]),
     });
-    await importRun({ vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-09T01:00:00.000Z", pages: pages("20261209010000", "72"), bound: false });
+    // A new document says what the second summary said before, but it is another document.
+    await importRun({
+      vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-09T01:00:00.000Z", bound: false,
+      pages: pages("20261209010000", "72", "20261209010000", [{ resourceId: "doc-sum-3", bytes: ccda("20261209010000", "71") }]),
+    });
     const gen2Path = (batch: number, stamp: string, rate: string) =>
       `${path.posix.dirname(gen2[batch]!.manifestPath)}/attachments/${sha256(ccda(stamp, rate))}.bin`;
     const controlVault = await copyVault(vaultRoot);
@@ -398,8 +407,10 @@ describe("clinical raw retirement", () => {
     const retirable = retirablePaths(classification);
     // The latest copy of the first summary says the same, under new stamps.
     expect(retirable).toContain(gen2Path(0, "20261208010000", "70"));
-    // The second summary changed, and a note is compared by its bytes.
+    // The second summary changed; only another document says what it said.
     expect(retirable).not.toContain(gen2Path(0, "20261208010000", "71"));
+    // A file two documents share, and a note, are compared by their bytes.
+    expect(retirable).not.toContain(gen2Path(0, "20261208010000", "68"));
     expect(retirable).not.toContain(gen2Path(1, "20261207010000", "70"));
     await retireAll(vaultRoot, classification);
     await expectSameVaultReads(vaultRoot, controlVault);

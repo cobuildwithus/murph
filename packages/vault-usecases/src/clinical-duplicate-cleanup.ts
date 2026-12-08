@@ -115,8 +115,8 @@ interface ListedFile {
   sha256: string;
   byteLength?: number;
   kind: "page" | "attachment";
-  /** A generated summary's media type: a copy with the same content digest also holds it. */
-  summaryMediaType?: string;
+  /** A generated summary: another copy of the same document with the same content digest also holds it. */
+  summary?: { resourceId: string; mediaType: string };
 }
 
 interface RawBatch {
@@ -130,7 +130,7 @@ interface RawBatch {
 interface HolderIndex {
   resourceDigests: Set<string>;
   attachmentPaths: Map<string, string[]>;
-  summaryDigests: Set<string>;
+  summaryKeys: Set<string>;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
@@ -295,8 +295,9 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
     sha256: file.sha256,
     kind: "page",
   }));
-  const summaries = "retrievalSlices" in manifest
-    && manifest.retrievalSlices.some((slice) => CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(slice.queryScopeId));
+  // Each document is a summary by the query of the page that lists it.
+  const summaryPages = new Set(manifest.resourceFiles.flatMap((file) =>
+    "queryScopeId" in file && CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(String(file.queryScopeId)) ? [file.sha256] : []));
   for (const attachment of manifest.documentAttachments ?? []) {
     if (attachment.status !== "downloaded") continue;
     listed.push({
@@ -304,13 +305,16 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
       sha256: attachment.sha256,
       byteLength: attachment.byteLength,
       kind: "attachment",
-      ...(summaries && hasClinicalDocumentContentDigest(attachment.mediaType) ? { summaryMediaType: attachment.mediaType } : {}),
+      ...(summaryPages.has(attachment.parentPageSha256) && hasClinicalDocumentContentDigest(attachment.mediaType)
+        ? { summary: { resourceId: attachment.resourceId, mediaType: attachment.mediaType } } : {}),
     });
   }
   const byPath = new Map<string, ListedFile>();
   for (const file of listed) {
     const existing = byPath.get(file.relativePath);
     if (existing && existing.sha256 !== file.sha256) return null;
+    // A file two documents share is a summary only when both are the same document.
+    if (existing && existing.summary?.resourceId !== file.summary?.resourceId) delete existing.summary;
     byPath.set(file.relativePath, existing ?? file);
   }
   return [...byPath.values()];
@@ -443,9 +447,10 @@ async function readVerifiedListedFile(vaultRoot: string, file: ListedFile): Prom
   return bytes;
 }
 
-/** The content digest of a summary's verified bytes; null for any other file. */
-function summaryDigest(file: ListedFile, bytes: Buffer): string | null {
-  return file.summaryMediaType === undefined ? null : clinicalDocumentContentDigest(bytes, file.summaryMediaType);
+/** A summary's document and the content digest of its verified bytes; null for any other file. */
+function summaryKey(file: ListedFile, bytes: Buffer): string | null {
+  const digest = file.summary ? clinicalDocumentContentDigest(bytes, file.summary.mediaType) : null;
+  return digest === null ? null : JSON.stringify([file.summary!.resourceId, digest]);
 }
 
 async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile): Promise<void> {
@@ -455,10 +460,10 @@ async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile
     paths.push(file.relativePath);
     index.attachmentPaths.set(file.sha256, paths);
     // Summaries are read now: their digest needs the bytes.
-    if (file.summaryMediaType === undefined) return;
+    if (!file.summary) return;
     const bytes = await readVerifiedListedFile(vaultRoot, file);
-    const digest = bytes ? summaryDigest(file, bytes) : null;
-    if (digest) index.summaryDigests.add(digest);
+    const key = bytes ? summaryKey(file, bytes) : null;
+    if (key) index.summaryKeys.add(key);
     return;
   }
   const bytes = await readVerifiedListedFile(vaultRoot, file);
@@ -511,7 +516,7 @@ function pinReason(relativePath: string, directory: string, pins: Pins): Clinica
 
 /** Splits every batch's files into kept holders and target candidates, counting why target files stay. */
 async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
-  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), summaryDigests: new Set() };
+  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), summaryKeys: new Set() };
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
   // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
@@ -548,8 +553,8 @@ async function proveCandidate(
   if (!bytes) return "unreadable";
   const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length };
   if (file.kind === "attachment") {
-    const digest = summaryDigest(file, bytes);
-    return (digest !== null && holders.summaryDigests.has(digest))
+    const key = summaryKey(file, bytes);
+    return (key !== null && holders.summaryKeys.has(key))
       || await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
       ? retirable : "unproven_attachment";
   }
