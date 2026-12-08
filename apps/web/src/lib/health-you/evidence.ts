@@ -17,11 +17,14 @@ export interface MarkerInput {
   value: number;
   unit: string;
   system: string;
-  /** Null only when the lab gave neither a flag nor a readable range. */
+  /** As `labVerdict` decided it. Null only with no range of Murph's own, and neither a flag nor a readable range from the lab. */
   flag: "high" | "low" | "normal" | null;
-  /** The reporting lab's own range, in the value's unit, or Murph's typical one where `rangeSource` says so. */
+  /** The range the value is read against, in its unit: the reporting lab's own, or Murph's where `rangeSource` says so. */
   range?: LabBounds;
-  /** Set when `range` is Murph's typical adult range: no copy of the reading came with a range of its lab's own. */
+  /**
+   * Set when `range` is Murph's: its own range for the test, which decides whatever the lab printed, or on a day's
+   * reading its typical adult range, where no copy came with a range of its lab's own.
+   */
   rangeSource?: "murph";
   /** Murph's typical range for this copy, when its lab printed none and any flag the lab gave agrees with it. */
   typical?: LabBounds;

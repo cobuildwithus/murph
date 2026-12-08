@@ -37,9 +37,9 @@ import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswe
 import { projectedWorkout } from "../health-time/workout-source";
 import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
-import { labFlag, printedDecimals, type MarkerInput, type YouInputs } from "./evidence";
+import { printedDecimals, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
-import { typicalRange } from "./typical-ranges";
+import { labVerdict } from "./typical-ranges";
 import { labFactorKey, withLabVerdicts } from "./views";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
@@ -555,22 +555,33 @@ function recordMetric(
   });
 }
 
-// Source-unit catalog entries may retain an arbitrary reporting unit. Only publish a unit the catalog can name.
-function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canonical: string | null) {
-  if (row.normalizedValue === null || !Number.isFinite(row.normalizedValue) || !unit) return null;
+type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear" | "birthYearPrecision">;
+/**
+ * A result as the Blood page reads it, with Murph's verdict on it. Source-unit catalog entries may retain an
+ * arbitrary reporting unit: only a unit the catalog can name is published. The member's age at the draw is the age
+ * they turn that year.
+ */
+function markerReading(row: BrowserVaultLabResultRow, key: string, unit: string | null, canonical: string | null, member: Member) {
+  const value = row.normalizedValue;
+  if (value === null || !Number.isFinite(value) || !unit) return null;
   if (!isKnownLabUnit(unit) && normalizeUnit(canonical) !== unit) return null;
-  // An unreadable range is no range: the lab's own flag still counts.
-  const range = labReferenceBounds(row) ?? undefined;
-  const { comparator } = row;
+  const { comparator, fastingStatus } = row;
+  const unflagged = !row.flag || row.flag === "unknown";
+  const { biologicalSex: sex, birthYear, birthYearPrecision } = member;
   return {
-    value: row.normalizedValue,
+    value,
     // A value the vault converted from other units carries no printed precision.
-    ...(row.value === row.normalizedValue && { decimals: printedDecimals(row.value) }),
+    ...(row.value === value && { decimals: printedDecimals(row.value) }),
     unit: unit === "percent" ? "%" : unit,
-    flag: labFlag(row.normalizedValue, row.flag, range, comparator ?? undefined),
-    ...(range && { range }),
     ...(comparator && { comparator }),
-    ...((row.flag === "abnormal" || row.flag === "critical") && { abnormal: true as const }),
+    ...labVerdict(key, {
+      value, unit, flag: row.flag, comparator: comparator ?? undefined, name: row.analyte, lab: row.labName,
+      fasting: fastingStatus === "unknown" ? null : fastingStatus === "fasting",
+      // An unreadable range is no range: the lab's own flag still counts.
+      range: labReferenceBounds(row) ?? undefined,
+      unranged: !row.referenceRange,
+      passed: unflagged && ["normal", "abnormal", "mixed"].includes(row.parentResultStatus),
+    }, { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear, birthYearExact: birthYearPrecision === "exact" }),
   };
 }
 
@@ -605,15 +616,17 @@ function labObservation(
 
 function displayReading(
   row: BrowserVaultLabResultRow,
+  key: string,
   modelKey: string,
   unit: string | null,
   canonical: string | null,
+  member: Member,
 ) {
   const bounds = fields[modelKey] ?? lookup(model.candidates, modelKey) ?? lookup(model.lipids, modelKey);
   const reading =
     row.parentResultStatus !== "pending" &&
     comparableLabSpecimen(modelKey, row.specimenKind) &&
-    markerReading(row, unit, canonical);
+    markerReading(row, key, unit, canonical, member);
   const valid =
     reading &&
     !(
@@ -691,39 +704,21 @@ function convertedCopies(candidates: LabCandidate[]) {
   }));
 }
 
-type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear" | "birthYearPrecision">;
-/**
- * Murph's typical range for a result, only where its lab printed no range at all, readable or not. A result the lab
- * left unflagged on a report where it flagged others is one it passed, so the range may only agree with that. The
- * member's age at the draw is the age they turn that year.
- */
-function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, unit: string | null, member: Member) {
-  if (row.referenceRange) return undefined;
-  const unflagged = !row.flag || row.flag === "unknown";
-  const passed = unflagged && ["normal", "abnormal", "mixed"].includes(row.parentResultStatus);
-  const { biologicalSex: sex, birthYear, birthYearPrecision } = member;
-  return typicalRange(key, { value, unit, flag: passed ? "normal" : row.flag, fasting: row.fastingStatus === "fasting",
-    name: row.analyte, lab: row.labName },
-  { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear, birthYearExact: birthYearPrecision === "exact" });
-}
-
-type LabEntry = LabCandidate & { marker: string; unit: string | null; observation: Observation; modelKey: string };
+type LabEntry = LabCandidate & { marker: string; observation: Observation; modelKey: string };
 /** A result's draw for its marker, and what the Blood page shows of it when Murph can read it. */
-function addLabDraw(entry: LabEntry, byMarker: Map<string, LabDraw[]>, display: Map<LabDraw, MarkerInput>, member: Member) {
-  const { row, key, reading, marker, unit, observation, modelKey } = entry;
+function addLabDraw(entry: LabEntry, byMarker: Map<string, LabDraw[]>, display: Map<LabDraw, MarkerInput>) {
+  const { row, key, reading, marker, observation, modelKey } = entry;
   const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
   const group = byMarker.get(key) ?? [];
   group.push(draw);
   byMarker.set(key, group);
   if (!reading) return;
-  const typical = typicalFor(row, key, reading.value, unit, member);
   display.set(draw, {
     date: row.date,
     key,
     analyte: labs[marker]?.[0] ?? marker,
     label: youLabel(marker) ?? youLabel(key)!,
     ...reading,
-    ...(typical && { typical }),
     ...(draw.collected && { collected: draw.collected }),
     system: markerSystem(marker),
     modelKey,
@@ -755,15 +750,15 @@ function readLabs(
     // Keep the existing scoring and marker horizon, independently of report recency.
     if (!def || row.date < from) continue;
     const modelKey = labFactorKey(marker, unit, row.fastingStatus === "fasting");
-    const reading = displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
+    const reading = displayReading(row, def.key, modelKey, unit, def.canonicalUnit ?? null, member);
     if (!urinalysisRow(row, def.key, reading !== null))
-      candidates.push({ row, key: def.key, reading, marker, unit, observation, modelKey });
+      candidates.push({ row, key: def.key, reading, marker, observation, modelKey });
   }
   const copies = convertedCopies(candidates);
   for (const entry of candidates) {
     if (copies.has(entry)) continue;
     labRows.push(entry.observation);
-    addLabDraw(entry, byMarker, display, member);
+    addLabDraw(entry, byMarker, display);
   }
   appendLatestMarkers(byMarker, display, markers);
   return hasRecentLabReport;

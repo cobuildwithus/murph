@@ -1,16 +1,21 @@
 import { normalizeUnit, REVIEWED_BIOMARKER_FALLBACK_RANGES } from "@murphai/health-metrics";
-import { labFlag, type LabBounds } from "./evidence";
+import { labFlag, type LabBounds, type MarkerInput } from "./evidence";
 
 /**
- * Murph's typical adult range for each lab result key a vault can hold, shown only when the member's lab sent a
- * result with no range of its own. It stands for what the lab would have printed. The lab's range and flag always
- * win, and the age never reads these.
+ * Murph's adult ranges for each lab result key a vault can hold. They are of two kinds.
  *
- * Where the numbers come from, in this order:
+ * A range marked `inCharge` is Murph's own: every member is read against it, whatever range or flag their lab
+ * printed. It comes from a guideline's decision limit, or is the one range that stands for Mayo Clinic Laboratories,
+ * ARUP, Quest Diagnostics and Labcorp where the four print ranges within 15% of each other. The README lists them.
+ *
+ * Any other range is a typical one, shown only when the member's lab sent a result with no range of its own. It
+ * stands for what the lab would have printed, and the lab's range and flag always win over it.
+ *
+ * Where the typical numbers come from, in this order:
  * 1. Murph's reviewed Mayo Clinic Laboratories intervals (`lab-reference-ranges.ts` in health-metrics), where that
  *    table already holds an in-range interval, so Murph shows one typical range for a marker.
  * 2. Mayo Clinic Laboratories for the rest of the blood count, creatine kinase, iron, uric acid and the male
- *    estradiol and FSH intervals, and Labcorp for MCH and MCHC: where ABIM gives one interval for both sexes, or
+ *    estradiol and FSH intervals, and Labcorp for MCH: where ABIM gives one interval for both sexes, or
  *    an interval narrower or shifted from what the large laboratories print.
  * 3. The ABIM Laboratory Test Reference Ranges, revised January 2025, for other standard tests.
  * 4. Named guidelines for heart, sugar, kidney and vitamin D markers, where ABIM prints risk categories or the
@@ -24,14 +29,18 @@ export interface Typical {
   /** A result in any other unit gets no typical range rather than a wrong one. */
   unit: string | readonly string[];
   range: LabBounds | Sexed;
-  /** Only a draw the lab marked fasting. Without it, the entry is for a draw whatever its fasting state. */
-  fasting?: true;
+  /** `true`: only a draw the lab marked fasting. `false`: only one it marked not fasting. Without it, any draw. */
+  fasting?: boolean;
   /** Only a result whose printed test name matches, where the key also holds a test this range is wrong for. */
   named?: RegExp;
   /** Only a result from a laboratory whose name matches, where the major laboratories print intervals that differ. */
   lab?: RegExp;
   /** Only a member whose age at the draw is certainly within these years, inclusive. */
   ages?: readonly [number, number];
+  /** Murph's own range: it decides the result whatever range or flag the lab printed. */
+  inCharge?: true;
+  /** Murph sets the lower limit alone: the upper one is the lab's, where it printed one in the result's unit. */
+  labHigh?: true;
   source: string;
 }
 
@@ -40,15 +49,17 @@ const mayo = (test: string, id: number) =>
   `Mayo Clinic Laboratories, ${test}, adult reference values, https://www.mayocliniclabs.com/test-catalog/overview/${id}`;
 const CBC = mayo("Complete Blood Cell Count with Differential, Blood", 9109);
 const LABCORP_CBC = "Labcorp, Complete Blood Count (CBC) With Differential/Platelet, test 005009, sample report reference intervals, https://files.labcorp.com/testmenu-d8/sample_reports/005009.pdf";
-const ADA ="American Diabetes Association, Standards of Care in Diabetes 2025, section 2: normal is A1C below 5.7% and fasting glucose below 100 mg/dL";
+const ADA = "American Diabetes Association, Standards of Care in Diabetes 2025, section 2: normal is A1C below 5.7% and fasting glucose below 100 mg/dL";
 const ATP3 = "NCEP Adult Treatment Panel III, Circulation 2002;106:3143 (ABIM prints the same categories)";
 const EAS_EFLM = "EAS/EFLM joint consensus statement on non-fasting lipid profiles, Eur Heart J 2016;37:1944: flag non-fasting triglycerides at 175 mg/dL (2 mmol/L) or above";
 const KDIGO = "KDIGO 2024 Clinical Practice Guideline for Chronic Kidney Disease, Kidney Int 2024;105(4S): a GFR below 60 is decreased";
 const EAS = "European Atherosclerosis Society Lp(a) consensus statement, Eur Heart J 2022;43:3925: below 30 mg/dL or 75 nmol/L rules out raised risk";
-const AHA_CDC = "AHA/CDC scientific statement on inflammation markers, Circulation 2003;107:499: above 3.0 mg/L is the higher-risk group";
-// The 2024 Endocrine Society guideline sets no threshold, and ABIM prints 30–60 ng/mL; the 2011 sufficiency floor is
-// the one laboratories print, and no upper limit is cited here.
+const AHA_CDC = "AHA/CDC scientific statement on inflammation markers, Circulation 2003;107:499: it sorts risk at 1.0 and 3.0 mg/L";
 const ENDOCRINE = "Endocrine Society clinical practice guideline on vitamin D deficiency, J Clin Endocrinol Metab 2011;96:1911: sufficiency is at least 30 ng/mL (75 nmol/L)";
+const ACC_AHA = "ACC/AHA guideline on the management of blood cholesterol";
+const BIG_LABS = "Mayo Clinic Laboratories, ARUP, Quest Diagnostics and Labcorp";
+/** The one range that stands for the four big laboratories, which print ranges within `spread` of each other. */
+const agreed = (spread: string) => `${BIG_LABS} print ranges within ${spread} of each other, and this one stands for all four`;
 
 /** One interval for both sexes. */
 const all = (unit: Typical["unit"], low: number | undefined, high: number | undefined, source: string,
@@ -60,6 +71,9 @@ const sexed = (unit: Typical["unit"], female: (number | undefined)[] | null, mal
 function bounds(low: number | undefined, high: number | undefined, exclusive?: true): LabBounds {
   return { ...(low !== undefined && { low }), ...(high !== undefined && { high }), ...(exclusive && { exclusive }) };
 }
+/** Murph's own ranges: they decide a result whatever its lab printed. */
+const own = (entries: Typical[], more: Pick<Typical, "labHigh"> = {}): Typical[] =>
+  entries.map((entry) => ({ ...entry, ...more, inCharge: true }));
 /** Murph's reviewed in-range intervals for a health-commons biomarker, in each unit it lists. */
 function reviewed(biomarker: string): Typical[] {
   return (REVIEWED_BIOMARKER_FALLBACK_RANGES[biomarker] ?? []).flatMap(({ range, statusMapping }) => {
@@ -80,7 +94,9 @@ const PHASE = "A woman's level depends on the phase of her cycle and on menopaus
 // A standard CRP resolves to the hs-CRP key too, and laboratories read it on a wider scale meant for infection: only
 // a high-sensitivity test's name ("hs-CRP", "high sensitivity", "cardio", "cardiac") gets the heart-risk range.
 const HIGH_SENSITIVITY = /(?<![a-z])hs(?=crp|[^a-z]|$)|high[\s-]*sens|cardi(?:o|ac)/iu;
-const LDL: Typical[] = all("mg/dL", undefined, 100, `${ATP3}: optimal LDL cholesterol is below 100 mg/dL`, true);
+// For a member with no known heart disease: Murph doesn't know the risk a lower goal would follow from.
+const LDL = own(all("mg/dL", undefined, 99, `${ACC_AHA}; ${ATP3}: optimal LDL cholesterol is below 100 mg/dL`));
+// A limit of 90 would flag 30% of healthy adults, and 66% of those aged 60 to 79; 60 flags 1.8%.
 const EGFR: Typical[] = all("mL/min/1.73m^2", 60, undefined, KDIGO);
 
 // The reporting laboratory, by the name it reports under ("Quest Diagnostics / Function Health").
@@ -156,21 +172,22 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   albumin: reviewed("biomarker:albumin"),
   creatinine: sexed("mg/dL", [0.5, 1.1], [0.7, 1.3], ABIM),
   "blood-urea-nitrogen": all("mg/dL", 8, 20, ABIM),
-  egfr: EGFR,
-  "egfr-ckd-epi": EGFR,
+  egfr: own(EGFR),
+  "egfr-ckd-epi": own(EGFR),
+  // The older race-based estimates are tests of their own: the lab's range, then this one.
   "gfr-mdrd-af-amer": EGFR,
   "gfr-mdrd-non-af-amer": EGFR,
   "bun-creatinine-ratio": RATIO,
   "uric-acid": sexed("mg/dL", [2.7, 6.1], [3.7, 8.0], mayo("Uric Acid, Serum", 8440)),
-  sodium: reviewed("biomarker:sodium"),
-  potassium: reviewed("biomarker:potassium"),
-  chloride: reviewed("biomarker:chloride"),
-  "carbon-dioxide": reviewed("biomarker:carbon-dioxide"),
+  sodium: own(reviewed("biomarker:sodium")),
+  potassium: own(all("mmol/L", 3.5, 5.2, agreed("9%"))),
+  chloride: own(all("mmol/L", 98, 107, agreed("4%"))),
+  "carbon-dioxide": own(all("mmol/L", 20, 29, agreed("10%"))),
   "anion-gap": reviewed("biomarker:anion-gap"),
-  calcium: all("mg/dL", 8.6, 10.2, ABIM),
+  calcium: own(all("mg/dL", 8.6, 10.2, ABIM)),
   // Albumin-corrected calcium is read against the total calcium interval.
   "adjusted-calcium": all("mg/dL", 8.6, 10.2, ABIM),
-  phosphate: reviewed("biomarker:phosphate"),
+  phosphate: own(all("mg/dL", 2.5, 4.5, agreed("12%"))),
   "urine-protein": "A random urine concentration moves with how dilute the sample is; only a 24-hour total or a ratio to creatinine has a range.",
   "urine-albumin-random-without-creatinine": "A random urine concentration moves with how dilute the sample is; ABIM ranges the 24-hour total and the albumin-to-creatinine ratio.",
   // Liver and protein.
@@ -178,7 +195,7 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   ast: all("U/L", 10, 40, ABIM),
   ggt: sexed("U/L", [8, 40], [9, 50], ABIM),
   "alkaline-phosphatase": all("U/L", 30, 120, ABIM),
-  "total-bilirubin": reviewed("biomarker:bilirubin"),
+  "total-bilirubin": own(all("mg/dL", undefined, 1.2, agreed("0%"))),
   "total-protein": reviewed("biomarker:total-protein"),
   "total-globulin": all("g/dL", 2.0, 3.5, ABIM),
   "albumin-globulin-ratio": RATIO,
@@ -186,31 +203,38 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "creatine-kinase": sexed("U/L", [26, 192], [39, 308], mayo("Creatine Kinase (CK), Serum", 8336)),
   fib4: "A liver-scarring risk score, not a measurement: its cut-offs sort risk and change after age 65.",
   // Sugar.
-  glucose: [{ unit: "mg/dL", range: bounds(70, 99), fasting: true,
-    source: `${ABIM} (fasting plasma glucose 70–99 mg/dL); ${ADA}. A glucose not marked fasting gets none: after a meal it runs higher.` }],
-  hba1c: all("percent", undefined, 5.7, `${ADA}. ABIM prints 4.0–5.6%.`, true),
+  glucose: own([{ unit: "mg/dL", range: bounds(70, 99), fasting: true,
+    source: `${ABIM} (fasting plasma glucose 70–99 mg/dL); ${ADA}. A glucose not marked fasting gets none: after a meal it runs higher.` }]),
+  hba1c: own(all("percent", undefined, 5.6, `${ADA}. ABIM prints 4.0–5.6%.`)),
   insulin: [{ unit: "mIU/L", range: bounds(undefined, 20, true), fasting: true, source: `${ABIM} (fasting insulin below 20 µU/mL)` }],
   "c-peptide": [{ unit: "ng/mL", range: bounds(0.8, 3.1), fasting: true,
     source: `${ABIM} (fasting C-peptide 0.8–3.1 ng/mL). Like insulin, it rises after a meal.` }],
   // Cholesterol and heart.
-  "total-cholesterol": all("mg/dL", undefined, 200, `${ATP3}: desirable total cholesterol is below 200 mg/dL`, true),
+  "total-cholesterol": own(all("mg/dL", undefined, 199, `${ACC_AHA}; ${ATP3}: desirable total cholesterol is below 200 mg/dL`)),
   "ldl-c": LDL,
   "ldl-calculated": LDL,
   "ldl-chol-calc-nih": LDL,
-  "hdl-c": sexed("mg/dL", [50, undefined], [40, undefined], `${ABIM}: low HDL cholesterol is below 50 mg/dL in women and below 40 mg/dL in men`),
+  "hdl-c": own(sexed("mg/dL", [50, undefined], [40, undefined],
+    `${ACC_AHA}; ${ABIM}: low HDL cholesterol is below 50 mg/dL in women and below 40 mg/dL in men`)),
   triglycerides: [
-    { unit: "mg/dL", range: bounds(undefined, 150, true), fasting: true, source: `${ATP3}: normal fasting triglycerides are below 150 mg/dL` },
-    // A draw not known to be fasting takes the looser limit, so a healthy member is never flagged on a guess.
+    ...own([
+      { unit: "mg/dL", range: bounds(undefined, 149), fasting: true, source: `${ATP3}: normal fasting triglycerides are below 150 mg/dL` },
+      { unit: "mg/dL", range: bounds(undefined, 174), fasting: false, source: EAS_EFLM },
+    ]),
+    // A draw that doesn't say takes the looser limit as a typical range, so a healthy member is never flagged on a guess.
     { unit: "mg/dL", range: bounds(undefined, 175, true), source: EAS_EFLM },
   ],
-  "non-hdl-cholesterol": all("mg/dL", undefined, 130, `${ATP3}: the non-HDL goal is 30 mg/dL above the LDL goal of 100`, true),
-  apob: all("mg/dL", undefined, 90, `${ABIM}: desirable apolipoprotein B is below 90 mg/dL`, true),
+  "non-hdl-cholesterol": own(all("mg/dL", undefined, 129,
+    `${ACC_AHA}; ${ATP3}: the non-HDL goal is 30 mg/dL above the LDL goal of 100`)),
+  apob: own(all("mg/dL", undefined, 89, `${ACC_AHA}; ${ABIM}: desirable apolipoprotein B is below 90 mg/dL`)),
   "lipoprotein-a": [
+    // Mass and particle concentrations don't convert into each other: Murph's own range is the particle count's.
+    ...own(all("nmol/L", undefined, 74, EAS)),
     { unit: "mg/dL", range: bounds(undefined, 30, true), source: `${EAS}; ABIM's desirable Lp(a) is also below 30 mg/dL` },
-    // Mass and particle concentrations don't convert into each other.
-    { unit: "nmol/L", range: bounds(undefined, 75, true), source: EAS },
   ],
-  "hs-crp": [{ unit: "mg/L", range: bounds(undefined, 3), named: HIGH_SENSITIVITY, source: `${AHA_CDC}; ABIM prints the same categories` }],
+  // The limit is an open question: research says below 1.
+  "hs-crp": own([{ unit: "mg/L", range: bounds(undefined, 2), named: HIGH_SENSITIVITY,
+    source: `${AHA_CDC}. Murph reads 2.0, which flags 29% of healthy adults where 1.0 flags 51%.` }]),
   homocysteine: all("umol/L", 5, 15, ABIM),
   "cholesterol-hdl-ratio": RATIO,
   "vldl-cholesterol-calculated": "Worked out as triglycerides divided by five; the cholesterol guidelines don't grade it.",
@@ -224,13 +248,14 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "poc-troponin-i": "A point-of-care test for heart injury, read against its own device's cut-off.",
   // Blood count.
   "white-blood-cell-count": reviewed("biomarker:white-blood-cell-count"),
-  "red-blood-cell-count": sexed("10^6/uL", [3.92, 5.13], [4.35, 5.65], CBC),
-  hemoglobin: sexed("g/dL", [11.6, 15.0], [13.2, 16.6], CBC),
+  "red-blood-cell-count": own(sexed("10^6/uL", [3.9, 5.2], [4.35, 5.8], agreed("11%"))),
+  hemoglobin: own(sexed("g/dL", [12, undefined], [13, undefined], "World Health Organization anemia thresholds: "
+    + "hemoglobin below 12.0 g/dL in women who are not pregnant and below 13.0 g/dL in men"), { labHigh: true }),
   hematocrit: sexed("percent", [35.5, 44.9], [38.3, 48.6], CBC),
-  "mean-corpuscular-volume": reviewed("biomarker:mean-corpuscular-volume"),
+  "mean-corpuscular-volume": own(all("fL", 80, 98, agreed("5%"))),
   "mean-corpuscular-hemoglobin": all("pg", 26.6, 33.0, LABCORP_CBC),
-  "mean-corpuscular-hemoglobin-concentration": all("g/dL", 31.5, 35.7, LABCORP_CBC),
-  "red-cell-distribution-width": sexed("percent", [12.2, 16.1], [11.8, 14.5], CBC),
+  "mean-corpuscular-hemoglobin-concentration": own(all("g/dL", 32, 35, agreed("3%"))),
+  "red-cell-distribution-width": own(all("percent", 11.7, 15, agreed("10%"))),
   "platelet-count": sexed("10^3/uL", [157, 371], [135, 317], CBC),
   "mean-platelet-volume": "The platelet size an analyzer reads depends on its method; ABIM's 7–9 fL doesn't fit every analyzer.",
   "absolute-neutrophils": reviewed("biomarker:absolute-neutrophils"),
@@ -246,18 +271,24 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "basophil-percentage": SHARE,
   "immature-granulocyte-percentage": SHARE,
   // Iron.
-  ferritin: sexed("ng/mL", [24, 307], [24, 336], ABIM),
+  ferritin: own(all("ng/mL", 30, undefined, `Ferritin below 30 ng/mL is read as iron deficiency; ${ABIM} prints a lower limit of 24`),
+    { labHigh: true }),
   iron: sexed("mcg/dL", [35, 145], [50, 150], mayo("Iron and Total Iron-Binding Capacity, Serum", 621385)),
-  "total-iron-binding-capacity": reviewed("biomarker:total-iron-binding-capacity"),
+  "total-iron-binding-capacity": own(all("mcg/dL", 250, 450, agreed("11%"))),
   "iron-saturation": reviewed("biomarker:iron-saturation"),
   // Thyroid.
-  "thyroid-stimulating-hormone": reviewed("biomarker:thyroid-stimulating-hormone"),
-  "free-t4": reviewed("biomarker:free-t4"),
+  "thyroid-stimulating-hormone": own(all("mIU/L", 0.4, 4.5, agreed("7% at the upper limit"))),
+  "free-t4": own(all("ng/dL", 0.9, 1.7, agreed("9%"))),
   "free-t3": reviewed("biomarker:free-t3"),
   "thyroglobulin-antibodies": ANTIBODY,
   "thyroid-peroxidase-antibodies": ANTIBODY,
   // Hormones.
-  "total-testosterone": sexed("ng/dL", [18, 54], [291, 1100], ABIM),
+  "total-testosterone": [
+    ...own(sexed("ng/dL", null, [264, 916], "Harmonized Reference Ranges for Circulating Testosterone Levels in Men of Four "
+      + "Cohort Studies in the United States and Europe, J Clin Endocrinol Metab 2017: 264–916 ng/dL on assays standardized to the CDC's")),
+    // A woman's is read on her lab's range, then on this one.
+    ...sexed("ng/dL", [18, 54], null, ABIM),
+  ],
   "free-testosterone": FREE_T,
   estradiol: sexed("pg/mL", null, [10, 40], `${mayo("Estradiol, Serum", 81816)}. ${PHASE}`),
   "follicle-stimulating-hormone": sexed(["mIU/mL", "U/L"], null, [1.2, 15.8],
@@ -268,14 +299,16 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   prolactin: all("ng/mL", undefined, 20, ABIM, true),
   cortisol: "Read against the hour it was drawn and the test it was drawn for: a dexamethasone suppression test runs a "
     + "plain morning cortisol on its own cut-off, and a result doesn't say which test it belongs to.",
-  // Many urologists read a lower limit for younger men; 4.0 is the one the laboratories print for any adult man.
-  "psa-total": sexed("ng/mL", null, [undefined, 4], `${quest("PSA, Total", 5363)}: male ≤4.00 ng/mL, female not established; `
-    + `${labcorp("Prostate-Specific Antigen (PSA)", "010322")}: male 0–4.0 ng/mL. Neither prints an age-specific limit.`),
+  // Research offers 3 for men aged 45 to 69; 4.0 is the one every big laboratory prints for any adult man.
+  "psa-total": own(sexed("ng/mL", null, [undefined, 4], `${quest("PSA, Total", 5363)}: male ≤4.00 ng/mL, female not established; `
+    + `${labcorp("Prostate-Specific Antigen (PSA)", "010322")}: male 0–4.0 ng/mL. Neither prints an age-specific limit.`)),
   "psa-free": "Read only as a share of the total PSA, which itself has no normal level.",
   "psa-percent-free": "Read only beside a total PSA, which itself has no normal level.",
   // Vitamins, minerals and metals.
   "vitamin-d": [
-    { unit: "ng/mL", range: bounds(30, undefined), source: ENDOCRINE },
+    ...own(all("ng/mL", 20, 50, "Endocrine Society clinical practice guideline on vitamin D for the prevention of disease, "
+      + "J Clin Endocrinol Metab 2024, which retired the 2011 sufficiency floor of 30 ng/mL; Murph reads 20–50 ng/mL")),
+    // In the other unit, the floor laboratories print stays a typical range.
     { unit: "nmol/L", range: bounds(75, undefined), source: ENDOCRINE },
   ],
   zinc: reviewed("biomarker:zinc"),
@@ -285,8 +318,9 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
     { unit: "mg/dL", range: bounds(4, 6.4), lab: QUEST, source: `${quest("Magnesium, RBC", 623)}: 4.0–6.4 mg/dL` },
     { unit: "mg/dL", range: bounds(3.7, 7), lab: LABCORP, source: `${labcorp("Magnesium, RBC", "080283")}: 3.7–7.0 mg/dL` },
   ],
-  lead: all("mcg/dL", undefined, 5, ABIM, true),
-  mercury: "Measured for exposure: ABIM gives no interval, and laboratories read it against exposure limits.",
+  lead: own(all("mcg/dL", undefined, 3.4, "CDC blood lead reference value of 3.5 mcg/dL: a result at or above it is high")),
+  // A limit of 5 would flag 12% of healthy women aged 20 to 49.
+  mercury: own(all("mcg/L", undefined, 10, `The upper limit ${BIG_LABS} each print for blood mercury`)),
   "omega-3-total-omegacheck": FATTY_ACIDS,
   "omegacheck-total": FATTY_ACIDS,
   "omega-6-total": FATTY_ACIDS,
@@ -319,37 +353,87 @@ function inBand([from, to]: readonly [number, number], { age, birthYearExact }: 
 export interface TypicalReading {
   value: number;
   unit: string | null;
+  /** The lab's own word for the result: high, low, normal, abnormal, critical, or none. */
   flag: string | null;
-  fasting: boolean;
+  /** Whether the lab marked the draw fasting or not fasting; null where it didn't say. */
+  fasting: boolean | null;
   name: string;
   lab?: string | null;
 }
+type Draw = Omit<TypicalReading, "value" | "flag">;
 
-function fits(e: Typical, reading: TypicalReading, unit: string | null, member: TypicalMember) {
-  return [e.unit].flat().some((u) => unitKey(u) === unit) && (!e.fasting || reading.fasting)
-    && (!e.named || e.named.test(reading.name)) && (!e.lab || e.lab.test(reading.lab ?? ""))
+function fits(e: Typical, draw: Draw, unit: string | null, member: TypicalMember) {
+  return [e.unit].flat().some((u) => unitKey(u) === unit) && (e.fasting === undefined || e.fasting === draw.fasting)
+    && (!e.named || e.named.test(draw.name)) && (!e.lab || e.lab.test(draw.lab ?? ""))
     && (!e.ages || inBand(e.ages, member));
 }
 
 /**
- * Murph's typical range for a result its lab sent without one, in the result's own unit, for this member's sex and
- * age and the draw's fasting state, test name and laboratory. None when the key has none, when it can't apply,
- * for a member known to be under 18 at the draw, or when any word the lab gave disagrees with where the range puts
- * the value: the lab's own word wins.
+ * A key's first range of one kind that applies to a result: in the result's own unit, for this member's sex and age
+ * and the draw's fasting state, test name and laboratory. None for a member known to be under 18 at the draw.
+ */
+function rangeFor(key: string, draw: Draw, member: TypicalMember, inCharge: boolean) {
+  const entries = TYPICAL_RANGES[key];
+  if (typeof entries === "string" || !entries || (member.age != null && member.age < 18)) return undefined;
+  const unit = unitKey(draw.unit);
+  const { sex } = member;
+  const forSex = ({ range }: Typical) => ("female" in range ? (sex ? range[sex] : null) : range);
+  const entry = entries.find((e) => !e.inCharge === !inCharge && fits(e, draw, unit, member) && forSex(e));
+  const range = entry && forSex(entry);
+  return range ? { entry, range } : undefined;
+}
+
+/**
+ * Murph's own range for a result, where it has one that applies: it decides the result whatever its lab printed.
+ * `lab` is the lab's own range, which lends its upper limit to a range Murph sets only the lower limit of.
+ */
+export function rangeInCharge(key: string, draw: Draw, member: TypicalMember, lab?: LabBounds): LabBounds | undefined {
+  const own = rangeFor(key, draw, member, true);
+  if (!own) return undefined;
+  const high = own.entry.labHigh && !lab?.exclusive && (lab?.high ?? -Infinity) > (own.range.low ?? -Infinity) ? lab?.high : undefined;
+  return { ...own.range, ...(high !== undefined && { high }) };
+}
+
+/**
+ * Murph's typical range for a result its lab sent without one. None when the key has none, when it can't apply, or
+ * when any word the lab gave disagrees with where the range puts the value: the lab's own word wins.
  */
 export function typicalRange(
   key: string,
   reading: TypicalReading,
   member: TypicalMember,
 ): LabBounds | undefined {
-  const entries = TYPICAL_RANGES[key];
-  if (typeof entries === "string" || !entries || (member.age != null && member.age < 18)) return undefined;
-  const unit = unitKey(reading.unit);
-  const { sex } = member;
-  const forSex = ({ range }: Typical) => ("female" in range ? (sex ? range[sex] : null) : range);
-  const entry = entries.find((e) => fits(e, reading, unit, member) && forSex(e));
-  const range = entry && forSex(entry);
+  const range = rangeFor(key, reading, member, false)?.range;
   if (!range) return undefined;
   const flag = labFlag(reading.value, reading.flag, range);
   return flag && flag === labFlag(reading.value, null, range) ? { ...range } : undefined;
+}
+
+/** One result as its lab printed it. */
+export interface PrintedResult extends TypicalReading {
+  comparator?: MarkerInput["comparator"];
+  /** The lab's own range, where Murph can read it. */
+  range?: LabBounds;
+  /** The lab printed no range at all, readable or not: only then can a typical range stand in for one. */
+  unranged: boolean;
+  /** The lab left it unflagged on a report where it flagged others: one it passed, so a typical range may only agree. */
+  passed?: boolean;
+}
+/**
+ * What Murph says of one printed result: the one place that decides a reading's flag and the range it is read
+ * against. Murph's own range, where one applies, decides both and the lab's range and flag are not read. Otherwise the
+ * lab's flag wins, then its range, and a typical range rides along for a lab that printed none.
+ */
+export function labVerdict(key: string, printed: PrintedResult, member: TypicalMember):
+  Pick<MarkerInput, "flag" | "range" | "rangeSource" | "typical" | "abnormal"> {
+  const { value, flag, comparator, range } = printed;
+  const own = rangeInCharge(key, printed, member, range);
+  if (own) return { flag: labFlag(value, null, own, comparator), range: own, rangeSource: "murph" };
+  const typical = printed.unranged ? typicalRange(key, { ...printed, flag: printed.passed ? "normal" : flag }, member) : undefined;
+  return {
+    flag: labFlag(value, flag, range, comparator),
+    ...(range && { range }),
+    ...(typical && { typical }),
+    ...((flag === "abnormal" || flag === "critical") && { abnormal: true as const }),
+  };
 }

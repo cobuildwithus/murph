@@ -7,7 +7,7 @@
   "flag": "normal",
   "labRange": {
     "low": null,
-    "high": 3,
+    "high": 2,
     "unit": "mg/L",
     "source": "murph"
   },

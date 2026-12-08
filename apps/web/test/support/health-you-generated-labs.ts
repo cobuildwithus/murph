@@ -8,7 +8,7 @@ import { adapt } from "../../src/lib/health-you/engine/feeds";
 import { fields, lookup, model, offset, released, type Observation } from "../../src/lib/health-you/engine/model";
 import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
-import { typicalRange } from "../../src/lib/health-you/typical-ranges";
+import { labVerdict } from "../../src/lib/health-you/typical-ranges";
 import { withLabVerdicts } from "../../src/lib/health-you/views";
 
 type LabRow = BrowserVaultReplica["labResultRows"][number];
@@ -236,14 +236,14 @@ export function personaInput(row: Case, rng: Rng, history = true): YouInputs {
     // A value outside what the model can read never shows, as `displayReading` drops it.
     const bounds = fields[modelKey];
     if (bounds && normalizeUnit(bounds.unit) === normalizeUnit(String(r.unit)) && (value < bounds.min || value > bounds.max)) return [];
-    // Half the personas' labs print a range; the rest stand on Murph's typical one where it has one.
+    // Half the personas' labs print a range; the rest stand on Murph's typical one where it has one. Murph's own
+    // range decides either way, where it has one.
     const range = rng.chance(0.5) ? lookup(personaRanges, key) : undefined;
-    const typical = range ? undefined
-      : typicalRange(key, { value, unit: String(r.unit), flag: null, fasting: r.fasting === true, name: String(r.marker) }, member);
     return [{
       date: String(r.date), key, label: youLabel(String(r.marker)) ?? key, unit: String(r.unit), value,
-      system: markerSystem(String(r.marker)), flag: labFlag(value, null, range), ...(range && { range }), ...(typical && { typical }),
-      modelKey, analyte: modelKey,
+      system: markerSystem(String(r.marker)), modelKey, analyte: modelKey,
+      ...labVerdict(key, { value, unit: String(r.unit), flag: null, range, unranged: !range,
+        fasting: typeof r.fasting === "boolean" ? r.fasting : null, name: String(r.marker) }, member),
     }];
   });
   // Without history the views read no earlier weeks: much faster, and nothing these checks read depends on them.
