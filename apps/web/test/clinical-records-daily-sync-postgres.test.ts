@@ -385,27 +385,28 @@ describe.skipIf(!enabled)("daily clinical admission PostgreSQL", () => {
   it("recovers an incomplete baseline only after a full catch-up and never upgrades the catch-up run", async () => {
     const f = await notificationFixture("detail", { baselineStatus: "partial" });
     try {
-      for (let generation = 2; generation <= 7; generation++) {
+      // Each Epic daily check reads the whole history, so the first one that completes is the catch-up.
+      for (let generation = 2; generation <= 3; generation++) {
         const run = await client.clinicalRecordRetrievalRun.findUniqueOrThrow({
           where: { connectionId_generation: { connectionId: f.connectionId, generation } },
         });
         expect(run.retrievalProtocol).toBe("query-slices-v2");
         const pointer = { runId: run.id, generation };
         const plan = clinicalFhirRetrievalPlanSchema.parse(run.retrievalPlanJson);
-        expect(plan.slices.every(slice => slice.coverage === "whole-family")).toBe(generation === 7);
+        expect(plan.slices.every(slice => slice.coverage === "whole-family")).toBe(true);
         await recordClinicalRetrievalOutcome({ memberId: f.memberId, request: { ...pointer,
           retrievalProtocol: "query-slices-v2", retrievalSlices: plan.slices.map(({ queryScopeId, sliceId }) => ({ queryScopeId, sliceId })),
-          counts: emptyCounts, status: "completed", hasChangeReceipt: true,
+          counts: emptyCounts, status: generation === 3 ? "completed" : "partial", hasChangeReceipt: true,
         } });
         const connection = await f.row();
-        expect(connection.baselineTokenVersion).toBe(generation === 7 ? connection.tokenVersion : null);
+        expect(connection.baselineTokenVersion).toBe(generation === 3 ? connection.tokenVersion : null);
         expect(await admitClinicalDailySync({ connectionId: f.connectionId, memberId: f.memberId,
           now: connection.nextSyncAt! })).toBe(true);
         await recordClinicalChangeProof({ memberId: f.memberId, ...pointer });
         expect(await f.count()).toBe(0);
       }
       expect(await client.clinicalRecordRetrievalRun.findUniqueOrThrow({
-        where: { connectionId_generation: { connectionId: f.connectionId, generation: 8 } },
+        where: { connectionId_generation: { connectionId: f.connectionId, generation: 4 } },
       })).toMatchObject({ retrievalProtocol: "query-slices-receipts-v3", notificationTokenVersion: 1 });
     } finally { await f.cleanup(); }
   });

@@ -458,8 +458,8 @@ describe("hosted clinical records maintenance", () => {
   });
 
   // Each case starts with a document fact decided by the Observation. Daily sync reuses an
-  // unchanged match; a held conflict or a one-time import publishes, so enrichment plans after
-  // the whole retrieval. With documents first, daily sync restores a reused match on the next repeat.
+  // unchanged match or held conflict; a one-time import publishes, so enrichment plans after
+  // the whole retrieval. With documents first, daily sync restores a reused fact on the next repeat.
   it.each([
     { conflict: false, documentsFirst: false, daily: true }, { conflict: false, documentsFirst: true, daily: true },
     { conflict: true, documentsFirst: true, daily: true }, { conflict: false, documentsFirst: true, daily: false },
@@ -503,7 +503,7 @@ describe("hosted clinical records maintenance", () => {
       status: conflict ? "blocked" : "complete", counts: { created: 0, existing: conflict ? 0 : 1, held: conflict ? 1 : 0 } });
     const initial = await storageUsage(".");
     const second = await sync(2);
-    const reused = daily && !conflict;
+    const reused = daily;
     if (reused) {
       expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
       expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();

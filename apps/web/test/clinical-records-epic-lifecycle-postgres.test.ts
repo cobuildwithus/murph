@@ -235,37 +235,30 @@ describe.skipIf(!enabled)("Epic vendor lifecycle on PostgreSQL", () => {
     await f.nearExpiry();
     const repeatStart = f.vendor.returnedIds.length;
     const repeat = await importGeneration(f, initial.workspace);
-    const dailyIds = f.vendor.returnedIds.slice(repeatStart);
-    expect(dailyIds).toEqual(expect.arrayContaining(["recent-visit", "first", "second"]));
-    expect(dailyIds).not.toContain("older-visit");
+    // Every daily check asks for the whole history, without a date filter.
+    const datedEncounterSearches = (from: number) => f.vendor.requests.slice(from)
+      .filter(({ url }) => url.pathname.endsWith("/Encounter") && url.searchParams.has("date"));
+    expect(f.vendor.returnedIds.slice(repeatStart)).toEqual(expect.arrayContaining(["older-visit", "recent-visit", "first", "second"]));
+    expect(datedEncounterSearches(repeatStart)).toEqual([]);
     expect(await canonicalFiles(repeat.workspace.vaultRoot)).toEqual(original);
     expect(refreshes(f)).toBe(1);
     expect(repeat.run.outcomeCountsJson).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
     expect(await fact(repeat.workspace.vaultRoot, "first")).toEqual(first);
     expect(await f.projection()).toMatchObject({ state: "nothing_new" });
-    const encounterWindow = (from: number) => f.vendor.requests.slice(from)
-      .find(({ url }) => url.pathname.endsWith("/Encounter") && url.searchParams.has("date"))?.url.searchParams.getAll("date");
-    let previousWindow = encounterWindow(0);
-    expect(previousWindow).toHaveLength(2);
     await admit(new Date(nextDay.getTime() + 86_400_000));
     const secondDailyStart = f.vendor.requests.length;
     const repeatAgain = await importGeneration(f, repeat.workspace);
     expect(await canonicalFiles(repeatAgain.workspace.vaultRoot)).toEqual(original);
     expect(repeatAgain.run.outcomeCountsJson).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
     expect(await f.projection()).toMatchObject({ state: "nothing_new" });
-    previousWindow = encounterWindow(secondDailyStart);
+    expect(datedEncounterSearches(secondDailyStart)).toEqual([]);
     const changed = new Date(now.getTime() + 1000);
     f.vendor.setSearchResults("Observation", "laboratory", [lab("first", 7, null, "corrected"), lab("second", 6, changed, "entered-in-error")]);
     await admit(new Date(nextDay.getTime() + 2 * 86_400_000));
     const startAt = f.vendor.requests.length;
     const daily = await importGeneration(f, repeatAgain.workspace);
     expect(daily.run.outcomeCountsJson).toMatchObject({ supersededCount: 1, retractedCount: 1 });
-    const nextWindow = encounterWindow(startAt);
-    expect(nextWindow).toHaveLength(2);
-    const [previousFrom, previousTo] = previousWindow!.map(date => Date.parse(date.slice(2)));
-    const [nextFrom] = nextWindow!.map(date => Date.parse(date.slice(2)));
-    expect(nextFrom).toBeGreaterThan(previousFrom!);
-    expect(nextFrom).toBeLessThan(previousTo!);
+    expect(datedEncounterSearches(startAt)).toEqual([]);
     const corrected = await fact(daily.workspace.vaultRoot, "first");
     expect(corrected).toMatchObject({ results: [{ value: 7 }] });
     expect(await fact(daily.workspace.vaultRoot, "second")).toBeNull();
