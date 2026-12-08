@@ -41,6 +41,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA,
   HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE,
+  HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS,
   HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS,
   HostedClinicalDuplicateCleanupFatalError,
   isFatalClinicalCleanupError,
@@ -241,7 +242,7 @@ async function seedThreeGenerationVault(vaultRoot: string, extraUnboundRuns = 0)
   const gen1 = await importGen("run_hosted_1", 1, "2026-12-01T01:00:00.000Z", false);
   // Gen 2 predates receipt binding, so nothing names its page or attachment.
   const gen2 = await importGen("run_hosted_2", 2, "2026-12-02T01:00:00.000Z", false, false);
-  // More unbound copies before the cutoff, each a retirable batch of its own.
+  // More unbound earlier copies, each a retirable batch of its own.
   for (let index = 0; index < extraUnboundRuns; index += 1) {
     await importGen(`run_hosted_extra_${index}`, 3 + index, `2026-12-0${3 + index}T01:00:00.000Z`, false, false);
   }
@@ -976,6 +977,41 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
       persistCanonicalCleanupRun: async (write) => await write(),
     });
     expect(skippedOutcome).toEqual({ status: "skipped", reason: "already_completed" });
+  });
+
+  it("runs again over an earlier pass's marker, after a sync stores a batch, and a week after completing", async () => {
+    const vaultRoot = await createTempDir("murph-standing-");
+    const { gen2, gen2Attachment } = await seedThreeGenerationVault(vaultRoot);
+    const t0 = Date.parse("2026-12-09T12:00:00.000Z");
+    const pass = (nowMs: number) => runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_standing",
+      mode: "apply",
+      now: () => nowMs,
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+    // The one-time pass that came before left a marker that covers nothing now.
+    const markerPath = resolveClinicalDuplicateCleanupMarkerPath(vaultRoot);
+    await mkdir(path.dirname(markerPath), { recursive: true });
+    await writeFile(markerPath, JSON.stringify({ schema: "murph.clinical-raw-retirement-pass.v1", cutoffIso: "2026-12-06T03:36:00.000Z" }));
+    expect(await pass(t0)).toMatchObject({ status: "applied", completed: true, retiredCommits: 1 });
+    await expect(stat(path.join(vaultRoot, gen2Attachment))).rejects.toThrow();
+    expect(await pass(t0 + 1_000)).toEqual({ status: "skipped", reason: "already_completed" });
+
+    // A sync that stores a batch reopens the pass once the batch's manifest has landed.
+    const batchDirectory = path.join(vaultRoot, path.posix.dirname(path.posix.dirname(gen2.manifestPath)), "run_hosted_8-batch-0");
+    await mkdir(batchDirectory);
+    expect(await pass(t0 + 2_000)).toEqual({ status: "skipped", reason: "already_completed" });
+    await writeFile(path.join(batchDirectory, "manifest.json"), "{}");
+    expect(await pass(t0 + 3_000)).toMatchObject({ status: "applied", completed: true });
+    expect(await pass(t0 + 4_000)).toEqual({ status: "skipped", reason: "already_completed" });
+
+    // A week on, it runs again with no new batch, for pins released since.
+    expect(await pass(t0 + 3_000 + HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS)).toMatchObject({ status: "applied", completed: true });
   });
 
   it("commits batch by batch, stops at its deadline after the first commit without a marker, and finishes on later passes", async () => {

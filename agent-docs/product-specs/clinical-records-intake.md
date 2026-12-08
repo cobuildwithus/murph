@@ -1134,9 +1134,10 @@ lists manifest resource files and downloaded attachments that were deleted as
 copies of evidence kept elsewhere on the same connection, or as search pages
 that hold no resources. Validation accepts
 those listed files as absent; every other manifest rule still applies. The
-one-time hosted pass that writes it retires only pre-repeat-elision copies that
-no event revision, receipt, repeat locator, active enrichment job or minimized
-document names.
+hosted pass that writes it retires only copies from earlier retrievals that no
+event revision, receipt, repeat locator, active enrichment job or minimized
+document names; each connection's latest retrieval stays whole. It runs again
+after any sync that stores a batch, and at least weekly.
 V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before
 the batch can proceed. Deploy Core
