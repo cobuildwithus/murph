@@ -49,9 +49,9 @@ const factor = z.object({
   yearsText: s,
   list: z.enum(["needsWork", "healthy"]).optional(),
   /**
-   * The member's own lab flags the reading this row reads high or low. The row is in Needs work and its years stay
-   * the model's, which can say it keeps the member young, so the app keeps it out of what keeps them young and
-   * mutes its years. Absent otherwise.
+   * The reading this row reads is flagged high or low: on Murph's own range for a test that has one, else by the
+   * member's own lab. The row is in Needs work and earns no years, so the app keeps it out of what keeps them young
+   * and mutes its years. Absent otherwise.
    */
   labFlag: z.enum(["high", "low"]).optional(),
   gain: n.positive().nullable().optional(),
@@ -247,7 +247,7 @@ const section = z.object({
   tiles: z.array(z.object({ label: s, value: s })),
   question: maybe(question),
 });
-// Normal is inside the lab's range; null means the lab gave no range to read.
+// Normal is inside the range the result is read against; null means there was no flag and no range to read.
 const labFlag = z.enum(["high", "low", "normal"]).nullable();
 /** The lab printed the result past `value`: "<0.2" is a value below 0.2. Absent for an exact result. */
 const comparator = z.enum(["<", "<=", ">", ">="]).optional();
@@ -286,8 +286,9 @@ const marker = z.object({
   comparator,
   workedOut,
   /**
-   * The reporting lab's own range for the latest reading, in its unit; one side can be open. `source: "murph"`
-   * marks Murph's typical adult range, sent when the lab gave none: an app labels it as typical, not the lab's.
+   * The range the latest reading is read against, in its unit; one side can be open. `source: "murph"` marks a
+   * range of Murph's: its own for a test that has one, whatever the lab printed, or its typical adult range, sent
+   * when the lab gave none. Without it the range is the reporting lab's own.
    */
   labRange: z.object({ low: n.nullable(), high: n.nullable(), unit: s, source: z.literal("murph").optional() })
     .nullable().default(null),

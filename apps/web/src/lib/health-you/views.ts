@@ -260,12 +260,14 @@ function markerText(last: MarkerInput) {
   return whatItIs ? { whatItIs } : {};
 }
 /**
- * One day's copies of a reading, as one: none when the values differ. Copies
- * that say nothing defer to those that do. One flag stands when every copy
- * that flags agrees and none marked abnormal says normal; one range stands
- * when every copy with a range has the same one. Otherwise neither. Murph's
- * typical range, and the flag it gives, stand in only when every copy carries
- * the same one: none came with a range of its lab's own or a flag against it.
+ * One day's copies of a reading, as one: none when the values differ. Each
+ * copy comes with the verdict `labVerdict` gave it, so copies read on Murph's
+ * own range agree. Copies that say nothing defer to those that do. One flag
+ * stands when every copy that flags agrees and none marked abnormal says
+ * normal; one range stands when every copy with a range has the same one, and
+ * is Murph's when a copy says so. Otherwise neither. Murph's typical range,
+ * and the flag it gives, stand in only when every copy carries the same one:
+ * none came with a range of its lab's own or a flag against it.
  */
 function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const [first] = matches;
@@ -273,16 +275,17 @@ function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const flags = new Set(matches.flatMap((r) => (r.flag ? [r.flag] : [])));
   const abnormal = matches.some((r) => r.abnormal);
   const [flag = null] = flags.size === 1 && !(abnormal && flags.has("normal")) ? flags : [];
-  const ranged = matches.flatMap((r) => (r.range ? [r.range] : []));
+  const ranged = matches.filter((r) => r.range);
   const same = (a: LabBounds, b: LabBounds) => a.low === b.low && a.high === b.high && !a.exclusive === !b.exclusive;
-  const range = ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined;
+  const range = ranged.every((r) => same(r.range!, ranged[0].range!)) ? ranged[0]?.range : undefined;
   const { typical } = first;
   if (typical && matches.every((r) => r.typical && same(r.typical, typical)))
     return { ...first, flag: labFlag(first.value, null, typical, first.comparator), range: typical, rangeSource: "murph", ...(abnormal && { abnormal: true as const }) };
-  return { ...first, flag, range, ...(abnormal && { abnormal: true as const }) };
+  const rangeSource = range && ranged.find((r) => r.rangeSource)?.rangeSource;
+  return { ...first, flag, range, rangeSource, ...(abnormal && { abnormal: true as const }) };
 }
 /**
- * The lab's range, or Murph's typical one where the lab printed none, only
+ * Murph's own range, the lab's, or Murph's typical one where the lab printed none, only
  * when the reading's flag agrees with where it sits on it: an unrated result,
  * or one the lab flagged against its own range, draws no "In range" band to
  * contradict it. Both a marker's detail and a row's bar read it.
@@ -292,7 +295,7 @@ function labLimits(last: MarkerInput): LabLimits | null {
   if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
   if (low === undefined && high === undefined) return null;
   // A value on a limit its lab leaves out ("<5.7" for 5.7) is flagged, but a band would draw it on its green edge.
-  if (exclusive && (last.value === low || last.value === high)) return null;
+  if (exclusive && last.value === (high ?? low)) return null;
   return { low: low ?? null, high: high ?? null };
 }
 function labRange(last: MarkerInput) {
@@ -725,17 +728,18 @@ const testRange = (report: MarkerInput) => report.range ?? report.typical;
 
 /**
  * A value Murph worked out from other results, as a reading of its own: dated by the newest of them, and read
- * against the range of the latest lab report of the same test in the same unit, which is that test's range. None
- * without such a report to show it beside.
+ * against the range of the latest lab report of the same test in the same unit, which is that test's range (Murph's
+ * own for eGFR and non-HDL). None without such a report to show it beside.
  */
 function workedOut(k: string, parts: string[], row: Contribution, { markers, evidence }: YouInputs, at: string): MarkerInput | null {
   const date = (evidence.labs ?? []).filter((r) => parts.includes(String(r.marker)) && r.status !== "pending" && rowDay(r) <= at)
     .map(rowDay).sort().at(-1);
   const report = testReports(markers, k, row.unit).filter((m) => m.date <= at).at(-1);
   if (typeof row.value !== "number" || !date || !report) return null;
-  const { key, analyte, label, unit, system, typical } = report, range = testRange(report);
+  const { key, analyte, label, unit, system } = report, range = testRange(report);
+  const rangeSource = report.range ? report.rangeSource : range && ("murph" as const);
   return { date, key, analyte, label, unit, system, modelKey: k, value: row.value, flag: labFlag(row.value, null, range),
-    ...(range && { range }), ...(!report.range && typical && { rangeSource: "murph" as const }), workedOut: true };
+    ...(range && { range }), ...(rangeSource && { rangeSource }), workedOut: true };
 }
 /** The row a lab record is read by. Fasting glucose and Lp(a) in nmol/L have rows of their own. */
 export function labFactorKey(marker: string, unit: string | null, fasting: boolean) {
@@ -769,8 +773,8 @@ const flagOf = (lab: MarkerInput | null) => lab?.flag === "high" || lab?.flag ==
 type Earlier = NonNullable<ReturnType<typeof earlierReading>>;
 
 /**
- * The member's own lab's range as a row's bar, where the lab gives one for the draw the row reads. It is sent
- * whatever the row's list says: the bar shows where the lab puts the reading, the list and years what the model
+ * The range the draw a row reads is read against, as the row's bar: Murph's own, or the member's lab's. It is sent
+ * whatever the row's list says: the bar shows where that range puts the reading, the list and years what the model
  * charges for it, and the two can disagree.
  */
 function labBar(k: string, input: YouInputs, current: Score, lab: MarkerInput | null) {

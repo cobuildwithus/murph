@@ -461,8 +461,8 @@ it("resolves the step plateau on the birthday and writes sleep, step and blood l
   const steps = rows.find(r => r.key === "steps")!;
   expect(steps.bar!.labels.map(l => l.text)).toContain("11k");
   expect(steps).toMatchObject({ list: "needsWork", years: -1.6, gain: 0.6 });
-  // The golden's lab gives A1c an upper limit of 5.6, so its bar is labelled with the lab's limit.
-  expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toContain("5.6%");
+  // The golden's lab gives A1c an upper limit of 5.6. Murph reads it on its own "below 5.7", and labels its bar with that.
+  expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toEqual(["5.7%"]);
 });
 
 it("accepts archived You responses without any list fields", () => {

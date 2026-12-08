@@ -8,7 +8,7 @@ import { adapt } from "../../src/lib/health-you/engine/feeds";
 import { fields, lookup, model, offset, released, type Observation } from "../../src/lib/health-you/engine/model";
 import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
-import { typicalRange } from "../../src/lib/health-you/typical-ranges";
+import { labVerdict } from "../../src/lib/health-you/typical-ranges";
 import { withLabVerdicts } from "../../src/lib/health-you/views";
 
 type LabRow = BrowserVaultReplica["labResultRows"][number];
@@ -202,12 +202,23 @@ function reports(rng: Rng) {
   return rows;
 }
 
+/** Lp(a) by mass, a unit Murph's own range (a particle count) isn't in and nothing converts to. */
+const LPA_BY_MASS: Analyte = { keys: ["lipoprotein-a"], unit: "mg/dL", high: 30, mid: 22, spread: 20, decimals: 0 };
+/** For one member in three, on their latest report where it holds no Lp(a) already. */
+function byMass(rng: Rng, rows: LabRow[]) {
+  const date = rows.at(-1)?.date;
+  if (!date || !rng.chance(0.35) || rows.some((row) => row.date === date && row.metricKey === "lipoprotein-a")) return [];
+  return result(rng, LPA_BY_MASS, date, "draw-mass", "normal");
+}
+
 export function generated(seed: number) {
   const rng = prng(seed);
   const age = rng.chance(0.08) ? Math.floor(rng.between(14, 18)) : Math.floor(rng.between(20, 82));
   const sex = rng.chance(0.08) ? null : rng.pick(["male", "female"] as const);
   const r = replica(Number(today.slice(0, 4)) - age, sex, rng.chance(0.6));
-  r.labResultRows = reports(rng).map((row, i) => ({ ...row, id: `lab-${i}` }));
+  const rows = reports(rng);
+  // On a stream of its own, so every other result of a seed stays as it was.
+  r.labResultRows = [...rows, ...byMass(prng(seed + 7_000_000), rows)].map((row, i) => ({ ...row, id: `lab-${i}` }));
   return r;
 }
 
@@ -236,14 +247,14 @@ export function personaInput(row: Case, rng: Rng, history = true): YouInputs {
     // A value outside what the model can read never shows, as `displayReading` drops it.
     const bounds = fields[modelKey];
     if (bounds && normalizeUnit(bounds.unit) === normalizeUnit(String(r.unit)) && (value < bounds.min || value > bounds.max)) return [];
-    // Half the personas' labs print a range; the rest stand on Murph's typical one where it has one.
+    // Half the personas' labs print a range; the rest stand on Murph's typical one where it has one. Murph's own
+    // range decides either way, where it has one.
     const range = rng.chance(0.5) ? lookup(personaRanges, key) : undefined;
-    const typical = range ? undefined
-      : typicalRange(key, { value, unit: String(r.unit), flag: null, fasting: r.fasting === true, name: String(r.marker) }, member);
     return [{
       date: String(r.date), key, label: youLabel(String(r.marker)) ?? key, unit: String(r.unit), value,
-      system: markerSystem(String(r.marker)), flag: labFlag(value, null, range), ...(range && { range }), ...(typical && { typical }),
-      modelKey, analyte: modelKey,
+      system: markerSystem(String(r.marker)), modelKey, analyte: modelKey,
+      ...labVerdict(key, { value, unit: String(r.unit), flag: null, range, unranged: !range,
+        fasting: typeof r.fasting === "boolean" ? r.fasting : null, name: String(r.marker) }, member),
     }];
   });
   // Without history the views read no earlier weeks: much faster, and nothing these checks read depends on them.
