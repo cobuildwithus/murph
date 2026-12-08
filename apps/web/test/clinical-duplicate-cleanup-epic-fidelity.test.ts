@@ -286,8 +286,8 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
       3: "2026-12-03T01:00:00.000Z",
       4: "2026-12-04T01:00:00.000Z",
       5: "2026-12-05T01:00:00.000Z",
-      6: "2026-12-06T01:00:00.000Z", // strictly before cutoff 2026-12-06T03:36:00.000Z
-      7: "2026-12-07T01:00:00.000Z", // Dec 7 whole-family baseline (>= cutoff)
+      6: "2026-12-06T01:00:00.000Z",
+      7: "2026-12-07T01:00:00.000Z", // Dec 7 whole-family baseline, the latest retrieval
     };
 
     let sawPatientReviewDecision = false;

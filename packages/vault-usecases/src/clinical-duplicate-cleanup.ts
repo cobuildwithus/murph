@@ -29,17 +29,15 @@ import {
 import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 
 /**
- * One-time retirement of duplicate pre-#5685 clinical raw files, one file at a time.
+ * Retirement of duplicate clinical raw files, one file at a time.
  *
- * Before #5685 every daily sync stored a full copy of the member's history. Each sync
- * also wrote a few ledger revisions whose evidence names that day's files, so no whole
+ * A daily sync that cannot prove a page unchanged stores it again. Each sync also
+ * writes a few ledger revisions whose evidence names that day's files, so no whole
  * run can go. Most files in a run are named by nothing, and the same content is kept
  * in a later copy. Those files are retired: deleted, with a `retired.json` beside the
- * batch manifest recording which listed files were removed on purpose.
+ * batch manifest recording which listed files were removed on purpose. Each
+ * connection's latest retrieval is kept whole, so the newest copy always stays.
  */
-
-/** Batches fetched before the repeat-elision runner went live are targets; later ones are never touched. */
-export const CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO = "2026-12-06T03:36:00.000Z";
 
 export const CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME = "clinical-raw-retirement.v1.json";
 export const CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME = "clinical-raw-retirement.dry-run.v1.json";
@@ -87,7 +85,8 @@ export interface RetirableClinicalBatch {
 }
 
 export interface ClinicalRawRetirementClassification {
-  cutoffIso: string;
+  /** The batches this classification saw; see `readClinicalRawBatchSetSha256`. */
+  batchSetSha256: string;
   /** Pin state could not be read; nothing is retirable. */
   unreadablePins: boolean;
   targetBatchCount: number;
@@ -339,23 +338,40 @@ async function listSubdirectories(absolutePath: string): Promise<string[]> {
   }
 }
 
-/** Non-Apple clinical batches by connection; a batch whose manifest cannot be read is `null` (never touched). */
-async function collectRawBatches(
-  vaultRoot: string,
-  checkInterrupt: InterruptCheck,
-): Promise<Map<string, Array<RawBatch | null>>> {
+/** Every non-Apple clinical batch directory, vault-relative, in order. */
+async function listClinicalRawBatchDirectories(vaultRoot: string, checkInterrupt: InterruptCheck): Promise<string[]> {
   const root = await resolveVaultPathOnDisk(vaultRoot, "raw/clinical/fhir");
-  const byConnection = new Map<string, Array<RawBatch | null>>();
+  const directories: string[] = [];
   for (const connectionId of await listSubdirectories(root.absolutePath)) {
     if (APPLE_CONNECTION_PATTERN.test(connectionId)) continue;
-    const batches: Array<RawBatch | null> = [];
     for (const job of await listSubdirectories(path.join(root.absolutePath, connectionId))) {
       checkInterrupt();
-      batches.push(await readRawBatch(vaultRoot, `raw/clinical/fhir/${connectionId}/${job}`));
+      directories.push(`raw/clinical/fhir/${connectionId}/${job}`);
     }
-    byConnection.set(connectionId, batches);
   }
-  return byConnection;
+  return directories;
+}
+
+const batchSetSha256 = (directories: readonly string[]) => sha256Hex(JSON.stringify(directories));
+
+/**
+ * Names the set of clinical raw batches by their directories alone. A sync that
+ * stores anything adds a batch; retiring files never changes it.
+ */
+export async function readClinicalRawBatchSetSha256(vaultRoot: string): Promise<string> {
+  return batchSetSha256(await listClinicalRawBatchDirectories(vaultRoot, () => {}));
+}
+
+/** Non-Apple clinical batches by connection; a batch whose manifest cannot be read is `null` (never touched). */
+async function collectRawBatches(vaultRoot: string, checkInterrupt: InterruptCheck) {
+  const directories = await listClinicalRawBatchDirectories(vaultRoot, checkInterrupt);
+  const byConnection = new Map<string, Array<RawBatch | null>>();
+  for (const directory of directories) {
+    checkInterrupt();
+    const connectionId = directory.split("/")[3]!;
+    byConnection.set(connectionId, [...(byConnection.get(connectionId) ?? []), await readRawBatch(vaultRoot, directory)]);
+  }
+  return { byConnection, batchSetSha256: batchSetSha256(directories) };
 }
 
 // ---------------------------------------------------------------------------
@@ -451,14 +467,13 @@ async function hasVerifiedAttachmentHolder(
 interface ConnectionContext {
   vaultRoot: string;
   pins: Pins;
-  cutoffMs: number;
   counts: Partial<Record<ClinicalRawKeepReason, number>>;
   checkInterrupt: InterruptCheck;
 }
 
-/** A pre-cutoff batch not yet retired; later batches and retired ones are only ever holders. */
-function isTarget(batch: RawBatch, context: ConnectionContext): boolean {
-  return !batch.retired && batch.fetchedAtMs < context.cutoffMs;
+/** A batch from an earlier retrieval, not yet retired; the latest retrieval and retired batches are only ever holders. */
+function isTarget(batch: RawBatch, latestFetchedAtMs: number): boolean {
+  return !batch.retired && batch.fetchedAtMs < latestFetchedAtMs;
 }
 
 function pinReason(relativePath: string, directory: string, pins: Pins): ClinicalRawKeepReason | null {
@@ -473,10 +488,12 @@ async function splitConnectionFiles(batches: Array<RawBatch | null>, context: Co
   const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map() };
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
+  // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
+  const latestFetchedAtMs = Math.max(...batches.flatMap((batch) => batch && Number.isFinite(batch.fetchedAtMs) ? [batch.fetchedAtMs] : []));
   for (const batch of batches) {
     context.checkInterrupt();
     if (batch === null) continue;
-    const target = isTarget(batch, context);
+    const target = isTarget(batch, latestFetchedAtMs);
     if (target) targetBatchCount += 1;
     for (const file of batch.files) {
       const reason = target ? pinReason(file.relativePath, batch.directory, context.pins) : null;
@@ -536,17 +553,14 @@ async function classifyConnection(batches: Array<RawBatch | null>, context: Conn
 
 export async function classifyClinicalRawRetirement(input: {
   vaultRoot: string;
-  cutoffIso?: string;
   signal?: AbortSignal | null;
   shouldYield?: () => boolean;
 }): Promise<ClinicalRawRetirementClassification> {
-  const cutoffIso = input.cutoffIso ?? CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO;
-  const cutoffMs = Date.parse(cutoffIso);
-  if (!Number.isFinite(cutoffMs)) throw new Error("Invalid clinical raw retirement cutoff timestamp.");
   const checkInterrupt = createInterruptCheck(input.signal, input.shouldYield);
   const pins = await collectPins(input.vaultRoot, checkInterrupt);
+  const { byConnection, batchSetSha256 } = await collectRawBatches(input.vaultRoot, checkInterrupt);
   const result: ClinicalRawRetirementClassification = {
-    cutoffIso,
+    batchSetSha256,
     unreadablePins: pins.unreadable,
     targetBatchCount: 0,
     retirableBatches: [],
@@ -555,8 +569,8 @@ export async function classifyClinicalRawRetirement(input: {
     keptFileCounts: {},
   };
   if (pins.unreadable) return result;
-  const context = { vaultRoot: input.vaultRoot, pins, cutoffMs, counts: result.keptFileCounts, checkInterrupt };
-  for (const batches of (await collectRawBatches(input.vaultRoot, checkInterrupt)).values()) {
+  const context = { vaultRoot: input.vaultRoot, pins, counts: result.keptFileCounts, checkInterrupt };
+  for (const batches of byConnection.values()) {
     const classified = await classifyConnection(batches, context);
     result.targetBatchCount += classified.targetBatchCount;
     result.retirableBatches.push(...classified.retirableBatches);

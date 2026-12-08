@@ -6,7 +6,6 @@ import { emitHostedExecutionStructuredLog } from "@murphai/hosted-execution";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import {
   CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
-  CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO,
   CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
   CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME,
   ClinicalDuplicateCleanupYieldedError,
@@ -14,6 +13,7 @@ import {
   chunkClinicalRawRetirement,
   classifyClinicalRawRetirement,
   hasClinicalRawEvidence,
+  readClinicalRawBatchSetSha256,
   recheckClinicalRawRetirementUnderLocks,
   retireClinicalRawBatches,
   withClinicalDuplicateCleanupLocks,
@@ -26,9 +26,11 @@ export type HostedClinicalDuplicateCleanupMode = "off" | "dry-run" | "apply";
 /** Retires at the conversation idle checkpoint; "dry-run" logs the aggregate counts only. */
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE: HostedClinicalDuplicateCleanupMode = "apply";
 
-export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v1";
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v2";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA = "murph.clinical-raw-retirement-attempt.v1";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS = 20 * 60 * 60 * 1000;
+/** A completed pass covers the batches it saw for a week, so a file whose pin is released since waits at most that long. */
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_CLEANUP_DEADLINE_MS = 15_000;
 
@@ -71,7 +73,6 @@ export interface RunHostedClinicalDuplicateCleanupInput {
   vaultRoot: string;
   userId: string;
   mode?: HostedClinicalDuplicateCleanupMode;
-  cutoffIso?: string;
   deadlineMs?: number;
   now?: () => number;
   idleCheckpointTrigger: string;
@@ -162,25 +163,40 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function isWithinAttemptBackoff(vaultRoot: string, nowMs: number): Promise<boolean> {
+/** A marker's fields, or null when it is missing or not a JSON object. */
+async function readMarker(markerPath: string): Promise<object | null> {
   let raw: string;
   try {
-    raw = await readFile(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot), "utf8");
+    raw = await readFile(markerPath, "utf8");
   } catch (error) {
-    if (isMissingFileError(error)) return false;
+    if (isMissingFileError(error)) return null;
     throw error;
   }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return false;
-    const attemptedAt = Reflect.get(parsed, "attemptedAt");
-    if (typeof attemptedAt !== "string") return false;
-    const attemptedMs = Date.parse(attemptedAt);
-    const elapsed = nowMs - attemptedMs;
-    return Number.isFinite(attemptedMs) && elapsed >= 0 && elapsed < HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS;
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function isWithin(marker: object | null, field: string, nowMs: number, windowMs: number): boolean {
+  const at = marker ? Reflect.get(marker, field) : undefined;
+  const elapsed = nowMs - (typeof at === "string" ? Date.parse(at) : Number.NaN);
+  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < windowMs;
+}
+
+async function isWithinAttemptBackoff(vaultRoot: string, nowMs: number): Promise<boolean> {
+  const marker = await readMarker(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot));
+  return isWithin(marker, "attemptedAt", nowMs, HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS);
+}
+
+/** A pass completed within the week covers the same batches; any sync that stored something reopens it. */
+async function isCoveredByCompletedPass(vaultRoot: string, nowMs: number): Promise<boolean> {
+  const marker = await readMarker(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot));
+  return marker !== null && Reflect.get(marker, "schema") === HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA
+    && isWithin(marker, "completedAt", nowMs, HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS)
+    && Reflect.get(marker, "batchSetSha256") === await readClinicalRawBatchSetSha256(vaultRoot);
 }
 
 async function writeAttemptMarker(vaultRoot: string, nowMs: number): Promise<void> {
@@ -251,7 +267,6 @@ function emitCleanupSummaryLog(input: {
         : "Hosted clinical raw retirement apply pass completed.",
     details: {
       clinicalDuplicateCleanupMode: input.mode,
-      clinicalDuplicateCleanupCutoffIso: c.cutoffIso,
       clinicalDuplicateCleanupUnreadablePins: c.unreadablePins,
       clinicalDuplicateCleanupTargetBatches: c.targetBatchCount,
       clinicalDuplicateCleanupRetirableBatches: c.retirableBatches.length,
@@ -295,10 +310,10 @@ function emitNonFatalCleanupErrorLog(input: {
   });
 }
 
-async function writeCompletionMarker(vaultRoot: string, cutoffIso: string): Promise<void> {
+async function writeCompletionMarker(vaultRoot: string, batchSetSha256: string, nowMs: number): Promise<void> {
   await writeJsonFileAtomic(
     resolveClinicalDuplicateCleanupMarkerPath(vaultRoot),
-    { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, cutoffIso },
+    { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, batchSetSha256, completedAt: new Date(nowMs).toISOString() },
     { mode: 0o600 },
   );
   await clearStaleMarkersBestEffort(vaultRoot);
@@ -326,8 +341,9 @@ async function checkCleanupFastSkips(
     return { status: "skipped", reason: "ineligible_boundary" };
   }
   if (
-    await pathExists(resolveClinicalDuplicateCleanupMarkerPath(input.vaultRoot))
-    || (mode === "dry-run" && await pathExists(resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot)))
+    mode === "dry-run"
+      ? await pathExists(resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot))
+      : await isCoveredByCompletedPass(input.vaultRoot, nowMs)
   ) {
     return { status: "skipped", reason: "already_completed" };
   }
@@ -341,8 +357,9 @@ async function checkCleanupFastSkips(
 }
 
 /**
- * One-shot quiescent idle-checkpoint pass that retires duplicate pre-#5685 clinical
- * raw files nothing names and whose content a kept copy holds.
+ * Quiescent idle-checkpoint pass that retires duplicate clinical raw files nothing
+ * names and whose content a kept copy holds. It runs again after any sync that
+ * stores a batch, and at least weekly.
  */
 export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
   input: RunHostedClinicalDuplicateCleanupInput,
@@ -362,10 +379,8 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
     input.signal?.throwIfAborted();
     if (input.shouldYield?.()) return { status: "yielded" };
 
-    const cutoffIso = input.cutoffIso ?? CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO;
     const classification = await classifyClinicalRawRetirement({
       vaultRoot: input.vaultRoot,
-      cutoffIso,
       signal: input.signal,
       shouldYield: input.shouldYield,
     });
@@ -374,7 +389,7 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
       emitCleanupSummaryLog({ userId: input.userId, mode: "dry-run", classification });
       await writeJsonFileAtomic(
         resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot),
-        { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, cutoffIso },
+        { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, batchSetSha256: classification.batchSetSha256 },
         { mode: 0o600 },
       );
       return { status: "dry_run", classification };
@@ -382,7 +397,7 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
 
     if (classification.retirableBatches.length === 0) {
       return await finishApplyPass({
-        input, cutoffIso, nowMs: now(), classification, preCleanupSnapshotPublished: false,
+        input, nowMs: now(), classification, preCleanupSnapshotPublished: false,
         counts: {
           completed: false, attemptMarkerWritten: false, stoppedEarly: false,
           retiredCommits: 0, retiredFiles: 0, retiredBytes: 0, recheckDroppedFiles: 0,
@@ -390,7 +405,7 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
       });
     }
 
-    return await applyClinicalRawRetirement({ input, cutoffIso, now, classification, progress });
+    return await applyClinicalRawRetirement({ input, now, classification, progress });
   } catch (error) {
     return await settleCleanupPassError({ error, input, mode, now, progress });
   }
@@ -450,17 +465,16 @@ async function settleCleanupPassError(params: {
  */
 async function finishApplyPass(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
-  cutoffIso: string;
   nowMs: number;
   classification: ClinicalRawRetirementClassification;
   preCleanupSnapshotPublished: boolean;
   counts: AppliedCounts;
 }): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" }>> {
-  const { input, cutoffIso, nowMs, classification, counts } = params;
+  const { input, nowMs, classification, counts } = params;
   const completed = !counts.stoppedEarly && !classification.unreadablePins;
   let attemptMarkerWritten = false;
   if (completed) {
-    await writeCompletionMarker(input.vaultRoot, cutoffIso);
+    await writeCompletionMarker(input.vaultRoot, classification.batchSetSha256, nowMs);
   } else if (!counts.stoppedEarly) {
     await writeAttemptMarkerBestEffort(input.vaultRoot, nowMs);
     attemptMarkerWritten = true;
@@ -499,12 +513,11 @@ async function commitOneChunk(params: {
 
 async function applyClinicalRawRetirement(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
-  cutoffIso: string;
   now: () => number;
   classification: ClinicalRawRetirementClassification;
   progress: CleanupPassProgress;
 }): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" | "yielded" }>> {
-  const { input, cutoffIso, now, classification, progress } = params;
+  const { input, now, classification, progress } = params;
   input.signal?.throwIfAborted();
   if (input.shouldYield?.()) return { status: "yielded" };
 
@@ -542,7 +555,7 @@ async function applyClinicalRawRetirement(params: {
   });
 
   return await finishApplyPass({
-    input, cutoffIso, nowMs: now(), classification, preCleanupSnapshotPublished: true,
+    input, nowMs: now(), classification, preCleanupSnapshotPublished: true,
     counts: { ...counts, completed: false, attemptMarkerWritten: false, retiredCommits: progress.retiredCommits },
   });
 }

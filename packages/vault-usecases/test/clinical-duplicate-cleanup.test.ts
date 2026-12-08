@@ -19,6 +19,7 @@ import {
   chunkClinicalRawRetirement,
   classifyClinicalRawRetirement,
   clinicalPageResourceDigests,
+  readClinicalRawBatchSetSha256,
   recheckClinicalRawRetirementUnderLocks,
   retireClinicalRawBatches,
   type ClinicalRawRetirementClassification,
@@ -218,7 +219,7 @@ function dailyPages(overrides: { labContent?: string; noteHtml?: Buffer } = {}):
 
 /**
  * Gen 1 creates the records; gens 2 (before receipt binding) and 3 (bound) are
- * pre-cutoff repeats; gen 7 runs after the cutoff and seeds the repeat locator.
+ * repeats; gen 7 is the latest retrieval and seeds the repeat locator.
  */
 async function seedDailyRuns(vaultRoot: string, gen2Pages = dailyPages(), gen3Pages = dailyPages(), gen3Bound = true) {
   const gen1 = await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-11-20T01:00:00.000Z", pages: dailyPages(), bound: false });
@@ -280,7 +281,7 @@ async function exists(vaultRoot: string, relativePath: string): Promise<boolean>
 }
 
 describe("clinical raw retirement", () => {
-  it("retires unnamed pre-cutoff copies a kept copy holds, and the vault validates and reads the same", async () => {
+  it("retires unnamed earlier copies a kept copy holds, and the vault validates and reads the same", async () => {
     const vaultRoot = await createVault();
     const { gen1, gen2, gen3, gen7 } = await seedDailyRuns(vaultRoot);
     const controlVault = await copyVault(vaultRoot);
@@ -333,6 +334,29 @@ describe("clinical raw retirement", () => {
     }, 0);
     expect(repeated?.counts.rawFileCount).toBe(0);
     expect(gen7).toHaveLength(3);
+  });
+
+  it("keeps each connection's latest retrieval whole, and retires an earlier one once a later sync holds it", async () => {
+    const vaultRoot = await createVault();
+    await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-12-07T01:00:00.000Z", pages: dailyPages(), bound: false });
+    const gen2 = await importRun({ vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-12-08T01:00:00.000Z", pages: dailyPages(), bound: false });
+    // Nothing names the latest copy, and it stays whole.
+    const first = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(retirablePaths(first).some((file) => file.includes("run_gen_2"))).toBe(false);
+    expect(first.batchSetSha256).toBe(await readClinicalRawBatchSetSha256(vaultRoot));
+
+    // A later sync stores its own copy, so the one before it can go.
+    await importRun({ vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-09T01:00:00.000Z", pages: dailyPages(), bound: false });
+    const controlVault = await copyVault(vaultRoot);
+    const second = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(second.batchSetSha256).not.toBe(first.batchSetSha256);
+    const gen2Files = (await Promise.all(gen2.map((batch) => manifestFiles(batch.manifestPath, vaultRoot)))).flat();
+    expect(retirablePaths(second)).toEqual(expect.arrayContaining(gen2Files));
+    expect(retirablePaths(second).some((file) => file.includes("run_gen_3"))).toBe(false);
+    await retireAll(vaultRoot, second);
+    // Retiring files leaves the batch set as it was, and the vault reads the same.
+    expect(await readClinicalRawBatchSetSha256(vaultRoot)).toBe(second.batchSetSha256);
+    await expectSameVaultReads(vaultRoot, controlVault);
   });
 
   it("keeps whole batches a repeat locator or an active enrichment job reads", async () => {
