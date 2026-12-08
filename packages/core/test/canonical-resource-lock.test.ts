@@ -430,3 +430,60 @@ test("canonical resource locks clear malformed and stale on-disk metadata before
   });
   await staleHandle.release();
 });
+
+test("canonical resource lock state stays shared across reloaded module instances", async () => {
+  const { initializeVault } = await loadCoreIndex();
+  const firstMod = await loadCanonicalResourceLockModule();
+  const vaultRoot = await makeScratchRoot("murph-core-resource-lock-cross-instance-");
+  await initializeVault({ vaultRoot });
+
+  vi.resetModules();
+  const secondMod = await loadCanonicalResourceLockModule();
+  assert.notEqual(firstMod, secondMod);
+
+  const resource = firstMod.canonicalPathResource("bank/memory.md");
+  const order: string[] = [];
+  let releaseOuter!: () => void;
+  const outerEntered = new Promise<void>((resolve) => {
+    void firstMod.withCanonicalResourceLocks({
+      vaultRoot,
+      resources: [resource],
+      run: async () => {
+        order.push("first:start");
+        await secondMod.withCanonicalResourceLocks({
+          vaultRoot,
+          resources: [resource],
+          timeoutMs: 100,
+          run: async () => {
+            order.push("second:reentered");
+          },
+        });
+        resolve();
+        await new Promise<void>((done) => {
+          releaseOuter = done;
+        });
+        order.push("first:end");
+      },
+    });
+  });
+
+  await outerEntered;
+  const external = secondMod.withCanonicalResourceLocks({
+    vaultRoot,
+    resources: [resource],
+    run: async () => {
+      order.push("second:external");
+    },
+  });
+  await sleep(25);
+  assert.deepEqual(order, ["first:start", "second:reentered"]);
+  releaseOuter();
+  await external;
+
+  assert.deepEqual(order, [
+    "first:start",
+    "second:reentered",
+    "first:end",
+    "second:external",
+  ]);
+});

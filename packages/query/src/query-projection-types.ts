@@ -44,6 +44,14 @@ export interface QueryCanonicalEntityFilters {
   to?: string;
 }
 
+export interface AutomaticMealPhotoCloseoutEventFilters {
+  limit?: number | null;
+  /** Optional canonical write lock wait budget (ms) when falling back to direct event-ledger reads. */
+  lockTimeoutMs?: number;
+  occurrenceAt: string;
+  to?: string;
+}
+
 export interface QueryMetricTarget {
   goalId: string;
   id: string;
