@@ -86,35 +86,36 @@ The Combine takes the primary action when the profile permits exercise and its f
 
 Each blood result carries a flag: high, low, normal, or null. `labVerdict` in `typical-ranges.ts` decides it, once for each result a lab printed, together with the range the result is read against. The result's bar, its High, Low or In range word, the Needs work list and the age's no-years rule all read that one verdict.
 
-For the tests in the table below, Murph's own range decides: every member is read against the same researched range, and the range and the flag their lab printed are not read. A limit counts as in range: "at most 5.6" passes 5.6 and flags 5.7. A result printed past a value ("<0.2") is read against it the way any range reads one. The range applies only where all of these hold, and a result it doesn't apply to is read as every other test is:
+For the tests in the table below, Murph's own range decides: every member is read against the same researched range, and the range and the flag their lab printed are not read. A range worded "below 100" is the guideline's cut-off: 99.9 is in range and 100 itself is high, so a result converted from mmol/L to 99.1 mg/dL reads as the guideline reads it. A result exactly on a cut-off is flagged and draws no band or bar, as under any lab range printed "<100". Every other limit counts as in range: "at most 2.0" passes 2.0, and "70 to below 100" passes 70. A result printed past a value ("<0.2") is read against it the way any range reads one. The range applies only where all of these hold, and a result it doesn't apply to is read as every other test is:
 
-- The result is in the range's own unit after the vault's normalization. Nothing is converted for it: Lp(a) is read as a particle count in nmol/L only, and one in mg/dL keeps its lab's range.
+- The result is in the range's own unit after the vault's normalization. Nothing is converted for it: Lp(a) is read as a particle count in nmol/L only, and one in mg/dL keeps its lab's range. Vitamin D's one range is stated in each unit a lab reports it in.
+- The result's printed name doesn't say another specimen: urine, stool, saliva, sweat, spinal or another fluid. The ranges are for blood, and such a result filed under a blood test's key is left to its lab. Only the name tells: a report's specimen reaches these screens only as serum, plasma or whole blood, so a urine result printed under the blood test's exact name is not told apart.
 - The member is not known to be under 18 at the draw.
 - Where the range is split by sex, the member's sex is known.
-- Glucose: the draw is marked fasting. Triglycerides: the draw is marked fasting (at most 149) or marked not fasting (at most 174); one that doesn't say keeps its lab's range.
+- Glucose: the draw is marked fasting. Triglycerides: the draw is marked fasting (below 150) or marked not fasting (below 175); one that doesn't say keeps its lab's range.
 - hs-CRP: the test is named high-sensitivity. A standard CRP shares its catalog key and keeps its lab's range.
 
-For hemoglobin and ferritin Murph sets the lower limit alone. The upper limit is the lab's, where it printed one in the result's unit that Murph can read and that the lab counts in ("<400" is not one); otherwise that side is open. The detail's range carries `source: "murph"`. Copies of one day's reading agree on Murph's range whatever each lab printed; for hemoglobin and ferritin, where their labs printed the same upper limit.
+For hemoglobin and ferritin Murph sets the lower limit alone, and decides only whether a result is low: below the limit is Low whatever the lab said, and at or above it is never Low. Above it, high is the lab's to call. Its High flag stands. Otherwise its upper limit decides, where it printed one in the result's unit that Murph can read ("<400" puts 400 itself over). An abnormal or critical flag that the upper limit doesn't turn into High leaves the result unrated, never "In range". A result with no upper limit that its lab called normal, or said nothing of, is in range. The detail's range carries `source: "murph"`. Copies of one day's reading agree on Murph's range whatever each lab printed; for hemoglobin and ferritin, where their labs printed the same upper limit.
 
 | Test | Murph's range | Source |
 | --- | --- | --- |
-| Glucose, fasting | 70 to 99 mg/dL | American Diabetes Association, Standards of Care in Diabetes: normal fasting glucose is below 100 mg/dL |
-| HbA1c | at most 5.6% | American Diabetes Association: normal is below 5.7% |
-| Total cholesterol | at most 199 mg/dL | ACC/AHA cholesterol guideline; NCEP ATP III: desirable is below 200 |
-| LDL cholesterol, measured or calculated | at most 99 mg/dL | ACC/AHA; NCEP ATP III: optimal is below 100. For no known heart disease, the member's risk unknown |
+| Glucose, fasting | 70 to below 100 mg/dL | American Diabetes Association, Standards of Care in Diabetes: normal fasting glucose is below 100 mg/dL |
+| HbA1c | below 5.7% | American Diabetes Association: normal is below 5.7% |
+| Total cholesterol | below 200 mg/dL | ACC/AHA cholesterol guideline; NCEP ATP III: desirable is below 200 |
+| LDL cholesterol, measured or calculated | below 100 mg/dL | ACC/AHA; NCEP ATP III: optimal is below 100. For no known heart disease, the member's risk unknown |
 | HDL cholesterol | women at least 50, men at least 40 mg/dL | ACC/AHA; ABIM reference ranges |
-| Triglycerides | fasting at most 149, not fasting at most 174 mg/dL | NCEP ATP III (fasting below 150); EAS/EFLM consensus on non-fasting lipids (below 175) |
-| Non-HDL cholesterol | at most 129 mg/dL | ACC/AHA; NCEP ATP III: 30 above the LDL goal |
-| ApoB | at most 89 mg/dL | ACC/AHA; ABIM: desirable is below 90 |
-| Lp(a) | at most 74 nmol/L | European Atherosclerosis Society consensus statement, 2022: below 75 nmol/L (30 mg/dL) rules out raised risk |
+| Triglycerides | fasting below 150, not fasting below 175 mg/dL | NCEP ATP III (fasting below 150); EAS/EFLM consensus on non-fasting lipids (below 175) |
+| Non-HDL cholesterol | below 130 mg/dL | ACC/AHA; NCEP ATP III: 30 above the LDL goal |
+| ApoB | below 90 mg/dL | ACC/AHA; ABIM: desirable is below 90 |
+| Lp(a) | below 75 nmol/L | European Atherosclerosis Society consensus statement, 2022: below 75 nmol/L (30 mg/dL) rules out raised risk |
 | hs-CRP | at most 2.0 mg/L | An open question. Research says below 1, which flags 51% of healthy adults; 2 flags 29%. AHA/CDC sorts risk at 1 and 3 |
 | eGFR, reported or CKD-EPI | at least 60 mL/min/1.73m² | KDIGO 2024. A limit of 90 would flag 30% of healthy adults (66% at ages 60 to 79); 60 flags 1.8% |
 | Urine albumin-to-creatinine ratio | at most 29 mg/g | KDIGO. Not yet read: see below |
-| Vitamin D | 20 to 50 ng/mL | Endocrine Society, 2024, which retired the 2011 floor of 30 |
-| Lead | at most 3.4 µg/dL | CDC blood lead reference value of 3.5 |
+| Vitamin D | 20 to 50 ng/mL, which is 50 to 125 nmol/L | Endocrine Society, 2024, which retired the 2011 floor of 30 |
+| Lead | below 3.5 µg/dL | CDC blood lead reference value of 3.5: a result at or above it is high |
 | Mercury | at most 10 µg/L | The limit Mayo Clinic Laboratories, ARUP, Quest and Labcorp each print. A limit of 5 would flag 12% of healthy women aged 20 to 49 |
-| Hemoglobin | women at least 12.0, men at least 13.0 g/dL; upper limit from the lab | World Health Organization anemia thresholds |
-| Ferritin | at least 30 ng/mL; upper limit from the lab | The line for iron deficiency |
+| Hemoglobin | women at least 12.0, men at least 13.0 g/dL; high is the lab's to call | World Health Organization anemia thresholds |
+| Ferritin | at least 30 ng/mL; high is the lab's to call | The line for iron deficiency |
 | Sodium | 135 to 145 mmol/L | Harmonized interval; Mayo Clinic Laboratories prints the same |
 | Calcium | 8.6 to 10.2 mg/dL | Harmonized interval; ABIM prints the same |
 | Total testosterone | men 264 to 916 ng/dL; a woman's keeps her lab's range | Harmonized range for men on CDC-standardized assays (J Clin Endocrinol Metab, 2017) |
