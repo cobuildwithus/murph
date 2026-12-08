@@ -112,9 +112,11 @@ The live ownership split is:
   meal-media work; without a replacement retention wake, pending work, wake
   interruption or shutdown preserves the previous retention retry regardless of
   compaction's outcome.
-  A scheduled wake, including a member-facing retry, waits for a running
-  compaction within the reserved budget. Cron freshness is unchanged, and a wake
-  that passes it during compaction expires like any other late wake.
+  A wake that is already due, or not yet committed, when compaction starts,
+  including a member-facing retry, waits for it within the reserved budget. A
+  committed wake that comes due during compaction reaches the runner as a wake
+  notification and aborts it. Cron freshness is unchanged, and a wake that
+  passes it during compaction expires like any other late wake.
   Fresh wake notifications and shutdown still abort compaction, and failure
   still permits checkpoint publication and successor work. Compaction uses the
   existing timeout before snapshot publication, starts no cold process and does

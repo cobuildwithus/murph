@@ -7630,7 +7630,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           foregroundWorkPending: runtimeOwnerHandoffRequested
             || pendingDurableCheckpointEffects.length > 0
             || durableCheckpointFollowUpPending
-            || invocationStatus === "budget_exhausted",
+            || invocationStatus === "budget_exhausted"
+            || mailboxBudgetExhausted(),
           nextWakeAt: effectiveIdlePendingWake.nextWakeAt,
           nowMs: Date.now(),
         });
