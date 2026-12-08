@@ -535,11 +535,7 @@ export function buildEpicDailyRetrievalPlan(previous: ClinicalFhirRetrievalPlan)
   if (queries.length === 0) return null;
   return clinicalFhirRetrievalPlanSchema.parse({
     schemaVersion: previous.schemaVersion,
-    slices: queries.map(query => ({
-      ...buildActiveRetrievalSlice({ pageCount: EPIC_BETA_FHIR_PAGE_COUNT, query }),
-      coverage: "whole-family",
-      sliceId: "whole",
-    })),
+    slices: queries.map(query => buildActiveRetrievalSlice({ pageCount: EPIC_BETA_FHIR_PAGE_COUNT, query })),
   });
 }
 

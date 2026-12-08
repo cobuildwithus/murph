@@ -881,7 +881,7 @@ function clinicalResourcePayloadHold(payload: ClinicalDocumentExtractionPayload,
   return null;
 }
 
-type PlannedHold = { kind: "record" | "family"; reason: string; identity: string };
+type PlannedHold = { reason: string; identity: string };
 
 function recordPlannedReasons(job: Job, holds: PlannedHold[]) {
   for (const hold of holds) recordHoldReason(job, hold.reason);
@@ -932,17 +932,17 @@ async function planClinicalEnrichmentPage(
   const evidence = clinicalResourceEvidence(source, sourceText);
   const sourceSha256 = unitSha256(job, source);
   // A hold names what it holds, so a recheck can tell which facts are held, not just how many.
-  const holdFor = (kind: PlannedHold["kind"], subject: string, reason: string) => {
-    holds.push({ kind, reason, identity: holdIdentity(sourceSha256, prepared.page, subject, reason) });
+  const holdFor = (subject: string, reason: string) => {
+    holds.push({ reason, identity: holdIdentity(sourceSha256, prepared.page, subject, reason) });
   };
   for (const family of families) {
     const output = clinicalDocumentExtractionOutputSchemaForFamily(family).parse(prepared.outputs[family]);
-    if (output.status === "blocked") holdFor("family", family, `${family}: ${output.reason}`.slice(0, 500));
+    if (output.status === "blocked") holdFor(family, `${family}: ${output.reason}`.slice(0, 500));
     for (const record of output.records) {
       const proposed = record.payload;
       // Identity belongs to the frozen proposal, including across a date-policy upgrade.
       const facet = `document-extraction-${hash(`${sourceSha256}\n${family}\n${factKey(proposed)}`)}`;
-      const hold = (reason: string) => holdFor("record", facet, reason);
+      const hold = (reason: string) => holdFor(facet, reason);
       const evidenceHold = clinicalEvidenceHoldReason(record, evidence, sourceText);
       if (evidenceHold) {
         hold(evidenceHold); continue;
@@ -979,7 +979,7 @@ async function planClinicalEnrichmentPage(
       return;
     }
     const rows = dayReads.get(day)!;
-    const hold = (reason: string) => holdFor("record", facet, reason);
+    const hold = (reason: string) => holdFor(facet, reason);
     if (rows.length >= 501) { otherSourceOutcomes++; return hold("Clinical date exceeds the bounded canonical overlap lookup."); }
     if (!payload.title.trim() || (payload.kind === "note" && !payload.note.trim())) {
       return hold("Clinical fact lacks required non-empty text.");
@@ -1111,9 +1111,6 @@ type RecheckedEnrichment = {
   held: number;
   existing: number;
   otherSourceOutcomes: number;
-  ineligibleResources: number;
-  reasons: Set<string>;
-  recordReasons: Set<string>;
   holdsDigest: string;
 };
 
@@ -1140,8 +1137,7 @@ export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manife
     const units = [...downloaded, ...priorSources.map((_, resourceIndex) => ({ resourceIndex }))];
     // The caller matched every fresh attachment outcome to the retained manifest.
     const checked: RecheckedEnrichment = {
-      pages: 0, documents: 0, held: attachments.length - downloaded.length, existing: 0, otherSourceOutcomes: 0,
-      ineligibleResources: 0, reasons: new Set(), recordReasons: new Set(), holdsDigest: noHolds,
+      pages: 0, documents: 0, held: attachments.length - downloaded.length, existing: 0, otherSourceOutcomes: 0, holdsDigest: noHolds,
     };
     for (const locator of units) {
       const kept = "attachmentIndex" in locator ? keptAttachments.find(item => item.attachmentIndex === locator.attachmentIndex) : undefined;
@@ -1156,29 +1152,18 @@ export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manife
 
 function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment, scheduledRepeat: boolean) {
   if (checked.pages !== job.counts.pages || checked.held !== job.counts.held) return false;
-  // A job that kept each hold by identity proves which facts it held.
-  const proven = job.holdsDigest !== undefined;
   // A later slice of this retrieval can withdraw the other source's fact. Without
   // reuse the fresh job plans after the whole retrieval. With reuse only the next
   // whole-history retrieval rechecks it: the next daily check, or a week later for
-  // a dated window. A one-time import never runs one. So daily sync reuses a
-  // completed match, and a blocked one only when its holds are proven.
-  if (checked.otherSourceOutcomes && (!scheduledRepeat || (job.status === "blocked" && !proven))) return false;
+  // a dated window. A one-time import never runs one, so only daily sync reuses it.
+  if (checked.otherSourceOutcomes && !scheduledRepeat) return false;
   if (job.status === "complete") return checked.held === 0;
-  if (!checked.held || checked.documents !== job.counts.documents
-    || checked.existing !== job.counts.existing + job.counts.created) return false;
   // Every hold a recheck can reproduce counts in the digest by what it held and
   // why. The same holds mean no held fact or source traded places with one that
   // succeeded or with another hold; anything else fails the recheck or the count.
-  if (proven) return checked.holdsDigest === job.holdsDigest;
-  // The job retains 20 distinct reasons at most. A full list could have lost an earlier one.
-  if (job.holdReasons.length >= maxHoldReasons || checked.reasons.size !== job.holdReasons.length
-    || !job.holdReasons.every(reason => checked.reasons.has(reason))) return false;
-  // Structured parents can change independently. An aggregate cannot identify a swap.
-  if (checked.ineligibleResources && checked.ineligibleResources !== job.structuredSources?.length) return false;
-  // Family holds belong to frozen outputs. Record holds have no persisted identity.
-  // If some records succeeded, or different reasons could trade places, publish again.
-  return !checked.recordReasons.size || (checked.recordReasons.size === 1 && checked.existing === 0);
+  // A blocked job from before the digest proves nothing, so its page publishes once more.
+  return job.holdsDigest !== undefined && checked.held > 0 && checked.documents === job.counts.documents
+    && checked.existing === job.counts.existing + job.counts.created && checked.holdsDigest === job.holdsDigest;
 }
 
 async function recheckClinicalUnit(vaultRoot: string, job: Job, reads: ClinicalJobReads,
@@ -1189,9 +1174,7 @@ async function recheckClinicalUnit(vaultRoot: string, job: Job, reads: ClinicalJ
   if (!parent.eligible) {
     if (!parent.reason) return false;
     checked.held++;
-    checked.reasons.add(parent.reason);
     checked.holdsDigest = addHolds(checked.holdsDigest, [holdIdentity(sha256, 0, "parent", parent.reason)]);
-    if (source.resource) checked.ineligibleResources++;
     return true;
   }
   let totalPages = 1;
@@ -1208,10 +1191,6 @@ async function recheckClinicalUnit(vaultRoot: string, job: Job, reads: ClinicalJ
     checked.otherSourceOutcomes += plan.otherSourceOutcomes;
     checked.held += plan.holds.length;
     checked.holdsDigest = addHolds(checked.holdsDigest, plan.holds.map(hold => hold.identity));
-    for (const hold of plan.holds) {
-      checked.reasons.add(hold.reason);
-      if (hold.kind === "record") checked.recordReasons.add(hold.reason);
-    }
   }
   checked.documents++;
   return true;

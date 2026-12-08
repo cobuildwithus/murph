@@ -27,8 +27,11 @@ const STAMPS = new Map<string, Stamp>([
   ["ClinicalDocument/documentationOf/serviceEvent/effectiveTime/high", { attribute: "value", evidence: "generatedDate" }],
 ]);
 const STAMP_DEPTH = 8;
-// Each id is checked against the whole document, so a summary with more is compared by bytes.
+// Each document or section id is searched for across the whole document, so a
+// summary with more is compared by bytes. Entry UUIDs are counted in one pass.
 const MAX_IDENTIFIERS = 32;
+// Every UUID-shaped run, overlapping ones included, so each count is its number of occurrences.
+const UUID_RUN = /(?=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))/gu;
 const NAMESPACE = "urn:hl7-org:v3";
 const IDENTIFIER = /^(?:[0-2](?:\.(?:0|[1-9][0-9]*))+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/u;
 const UUID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/u;
@@ -42,7 +45,7 @@ const TOKEN = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<\/([A-Za
 const ATTRIBUTE = /\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu;
 
 type Attribute = { value: string; start: number };
-type Blank = { start: number; end: number; identifier: boolean };
+type Blank = { start: number; end: number; identifier?: "searched" | "counted" };
 
 /**
  * The queries that return documents generated again on each download (Epic's
@@ -69,15 +72,19 @@ export function clinicalDocumentContentDigest(bytes: Uint8Array, mediaType: stri
   const text = hasClinicalDocumentContentDigest(mediaType) ? decodeUtf8(bytes) : null;
   const blanks = text === null ? null : findStamps(text);
   if (text === null || blanks === null) return null;
-  const identifiers = blanks.filter((blank) => blank.identifier).length;
-  if (identifiers > MAX_IDENTIFIERS) return null;
+  if (blanks.filter((blank) => blank.identifier === "searched").length > MAX_IDENTIFIERS) return null;
   // An id referenced elsewhere in the document, in any spelling, is part of what it says.
-  const references = identifiers > 0 ? decodeCharacterReferences(text).toLowerCase() : "";
+  const references = blanks.some((blank) => blank.identifier) ? decodeCharacterReferences(text).toLowerCase() : "";
+  const uuids = new Map<string, number>();
+  if (blanks.some((blank) => blank.identifier === "counted")) {
+    for (const [, uuid] of references.matchAll(UUID_RUN)) uuids.set(uuid!, (uuids.get(uuid!) ?? 0) + 1);
+  }
   const hash = createHash("sha256");
   let last = 0;
   for (const { start, end, identifier } of blanks) {
     const value = text.slice(start, end).toLowerCase();
-    if (identifier && references.indexOf(value) !== references.lastIndexOf(value)) continue;
+    if (identifier === "searched" && references.indexOf(value) !== references.lastIndexOf(value)) continue;
+    if (identifier === "counted" && uuids.get(value) !== 1) continue;
     // A removed stamp hashes as `<`, which no attribute value can contain.
     hash.update(text.slice(last, start)).update("<");
     last = end;
@@ -137,7 +144,8 @@ function stampAt(elementPath: string, attributes: Map<string, Attribute>, state:
   const stamped = stamp ? attributes.get(stamp.attribute) : undefined;
   if (!stamp || !stamped || !isStamp(stamp, stamped.value, attributes, state.generated)) return undefined;
   if (stamp.evidence === "generated") state.generated = stamped.value;
-  return { start: stamped.start, end: stamped.start + stamped.value.length, identifier: stamp.evidence === "identifier" || stamp.evidence === "uuid" };
+  const identifier = stamp.evidence === "identifier" ? "searched" : stamp.evidence === "uuid" ? "counted" : undefined;
+  return { start: stamped.start, end: stamped.start + stamped.value.length, ...(identifier ? { identifier } : {}) };
 }
 
 function readAttributes(text: string, offset: number): Map<string, Attribute> | null {
