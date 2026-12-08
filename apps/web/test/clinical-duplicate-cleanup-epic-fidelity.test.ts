@@ -6,10 +6,13 @@ import path from "node:path";
 import {
   buildEpicBetaRetrievalPlan,
   buildEpicDailyRetrievalPlan,
+  EPIC_ACQUISITION_POLICY,
   EPIC_BETA_FHIR_PAGE_COUNT,
 } from "@/src/lib/clinical-records/epic-policy";
 import {
+  clinicalFhirRetrievalPlanSchema,
   hashClinicalFhirBaseUrl,
+  type ClinicalFhirRetrievalPlan,
   hashClinicalFhirPatientId,
   type ClinicalDocumentAttachment,
   type ClinicalFhirRetrievalSlice,
@@ -297,11 +300,7 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
         const plan =
           generation === 1
             ? filteredGen1Plan
-            : buildEpicDailyRetrievalPlan({
-                previous: filteredGen1Plan,
-                now: new Date(fetchedAt),
-                generation,
-              })!;
+            : historicEpicDailyPlan(filteredGen1Plan, new Date(fetchedAt), generation);
         expect(plan.slices).toHaveLength(6);
 
         const runId = `${conn.connectionId}_run_gen_${generation}`;
@@ -533,3 +532,14 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
     expect(appleLater.snapshot?.receipt.witnesses?.length).toBe(1);
   }, 180_000);
 });
+
+/** A plan as daily sync built it before every Epic check asked for the whole history. */
+function historicEpicDailyPlan(previous: ClinicalFhirRetrievalPlan, now: Date, generation: number): ClinicalFhirRetrievalPlan {
+  const daily = buildEpicDailyRetrievalPlan(previous)!;
+  if (generation % 7 === 0) return daily;
+  const windowed = new Set(EPIC_ACQUISITION_POLICY.queries.filter((query) => query.legacyWindowParameter).map((query) => query.queryScopeId));
+  return clinicalFhirRetrievalPlanSchema.parse({ ...daily, slices: daily.slices.map((slice) => windowed.has(slice.queryScopeId)
+    ? { ...slice, coverage: "bounded-window", sliceId: `daily-${now.toISOString().slice(0, 10)}`,
+        from: new Date(now.getTime() - 7 * 86_400_000).toISOString(), to: new Date(now.getTime() + 86_400_000).toISOString() }
+    : slice) });
+}

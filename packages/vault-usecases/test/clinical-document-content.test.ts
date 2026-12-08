@@ -44,6 +44,20 @@ describe("clinical document content digest", () => {
     expect(digest(summary({ ...restamped, ...change }))).not.toBe(digest(summary("base" in change ? { base: "https://ehr.example.test/$/" } : {})));
   });
 
+  it("agrees when an entry's own UUID or the covered period's end is restamped", () => {
+    // A generator mints a fresh UUID for an entry act and ends a current summary's period on its own date.
+    const current = (stamp: string, act: string) => summary({ stamp, act, period: stamp.slice(0, 8) });
+    const fresh = "6f1c2d3e-0000-4000-8000-00000000000";
+    expect(digest(current("20261129210000", fresh + "2"))).toBe(digest(current("20261125061300", fresh + "1")));
+    // An entry UUID another entry cites, or one carrying an extension, is compared.
+    const cited = (stamp: string, act: string) => summary({ stamp, act, extra: `<reference value="${fresh}1"/>` });
+    expect(digest(cited("20261129210000", fresh + "2"))).not.toBe(digest(cited("20261125061300", fresh + "1")));
+    const extended = (stamp: string, act: string) => summary({ stamp }).replace('<act><id root="1.2.840.114350.9"/>', `<act><id root="${act}" extension="7"/>`);
+    expect(digest(extended("20261129210000", fresh + "2"))).not.toBe(digest(extended("20261125061300", fresh + "1")));
+    // A period that ends on another date says what the summary covers.
+    expect(digest(summary({ stamp: "20261129210000", period: "20261128" }))).not.toBe(digest(summary({ period: "20261124" })));
+  });
+
   it("keeps an id that is referenced elsewhere, or carries an extension, or is not an OID or UUID", () => {
     // The first copy's entry points at its section; the second copy's section no longer matches it.
     const referenced = (stamp: string) => summary({ stamp, extra: '<reference value="1.2.840.20261125061300.1"/>' });

@@ -7,25 +7,31 @@ import { createHash } from "node:crypto";
 // differs:
 // - the ids of the document and its top-level sections, when shaped as an OID
 //   or UUID, carrying no extension, and referenced nowhere else in the document;
+// - a top-level entry act's id on the same terms, but only as a UUID, which a
+//   generator mints per copy: an OID names a record other documents can cite;
 // - the document's version and its parent document's version, as digits;
-// - the document's generation time, and author and signature times equal to it.
-// Everything else is compared: entries and their ids, every other attribute,
-// narrative, comments, processing instructions and embedded media.
-type Stamp = { attribute: "root" | "value"; evidence: "identifier" | "version" | "generated" | "generatedCopy" };
+// - the document's generation time, author and signature times equal to it,
+//   and the end of the period it covers when that is the generation date.
+// Everything else is compared: other entry ids and entries, every other
+// attribute, narrative, comments, processing instructions and embedded media.
+type Stamp = { attribute: "root" | "value"; evidence: "identifier" | "uuid" | "version" | "generated" | "generatedCopy" | "generatedDate" };
 const STAMPS = new Map<string, Stamp>([
   ["ClinicalDocument/id", { attribute: "root", evidence: "identifier" }],
   ["ClinicalDocument/component/structuredBody/component/section/id", { attribute: "root", evidence: "identifier" }],
+  ["ClinicalDocument/component/structuredBody/component/section/entry/act/id", { attribute: "root", evidence: "uuid" }],
   ["ClinicalDocument/versionNumber", { attribute: "value", evidence: "version" }],
   ["ClinicalDocument/relatedDocument/parentDocument/versionNumber", { attribute: "value", evidence: "version" }],
   ["ClinicalDocument/effectiveTime", { attribute: "value", evidence: "generated" }],
   ["ClinicalDocument/author/time", { attribute: "value", evidence: "generatedCopy" }],
   ["ClinicalDocument/legalAuthenticator/time", { attribute: "value", evidence: "generatedCopy" }],
+  ["ClinicalDocument/documentationOf/serviceEvent/effectiveTime/high", { attribute: "value", evidence: "generatedDate" }],
 ]);
-const STAMP_DEPTH = 6;
+const STAMP_DEPTH = 8;
 // Each id is checked against the whole document, so a summary with more is compared by bytes.
 const MAX_IDENTIFIERS = 32;
 const NAMESPACE = "urn:hl7-org:v3";
 const IDENTIFIER = /^(?:[0-2](?:\.(?:0|[1-9][0-9]*))+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/u;
+const UUID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/u;
 const VERSION = /^[0-9]{1,9}$/u;
 const TIMESTAMP = /^[0-9]{4,14}(?:\.[0-9]{1,4})?(?:[+-][0-9]{4})?$/u;
 
@@ -131,7 +137,7 @@ function stampAt(elementPath: string, attributes: Map<string, Attribute>, state:
   const stamped = stamp ? attributes.get(stamp.attribute) : undefined;
   if (!stamp || !stamped || !isStamp(stamp, stamped.value, attributes, state.generated)) return undefined;
   if (stamp.evidence === "generated") state.generated = stamped.value;
-  return { start: stamped.start, end: stamped.start + stamped.value.length, identifier: stamp.evidence === "identifier" };
+  return { start: stamped.start, end: stamped.start + stamped.value.length, identifier: stamp.evidence === "identifier" || stamp.evidence === "uuid" };
 }
 
 function readAttributes(text: string, offset: number): Map<string, Attribute> | null {
@@ -154,8 +160,10 @@ function admitsElement(name: string, attributes: Map<string, Attribute>, depth: 
 function isStamp(stamp: Stamp, value: string, attributes: Map<string, Attribute>, generated: string | undefined): boolean {
   switch (stamp.evidence) {
     case "identifier": return IDENTIFIER.test(value) && !attributes.has("extension");
+    case "uuid": return UUID.test(value) && !attributes.has("extension");
     case "version": return VERSION.test(value);
     case "generated": return TIMESTAMP.test(value);
     case "generatedCopy": return generated !== undefined && value === generated;
+    case "generatedDate": return generated !== undefined && /^[0-9]{8}$/u.test(value) && generated.startsWith(value);
   }
 }

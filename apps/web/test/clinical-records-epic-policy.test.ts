@@ -451,14 +451,18 @@ function requireSlice(
 }
 
 
-it("uses overlapping daily windows and restores lifetime acquisition every seventh generation", () => {
+it("asks for the whole history on every daily check, since Epic ignores date windows", () => {
   const now = new Date("2026-09-17T12:00:00.000Z");
   const previous = buildEpicBetaRetrievalPlan({ frozenAt: now, pageCount: "100", resourceTypes: ["Patient", "Observation", "DocumentReference"] });
-  const daily = buildEpicDailyRetrievalPlan({ previous, now, generation: 2 })!;
-  expect(daily.slices.find((slice) => slice.queryScopeId === "patient-demographics")?.coverage).toBe("whole-family");
-  const notes = daily.slices.find((slice) => slice.queryScopeId === "document-references-notes")!;
-  expect(notes).toMatchObject({ coverage: "bounded-window", from: "2026-09-10T12:00:00.000Z", to: "2026-09-18T12:00:00.000Z" });
-  expect(buildEpicDailyRetrievalPlan({ previous: daily, now, generation: 7 })!.slices.every((slice) => slice.coverage === "whole-family")).toBe(true);
+  const daily = buildEpicDailyRetrievalPlan(previous)!;
+  expect(daily.slices.map((slice) => slice.queryScopeId)).toEqual(previous.slices.map((slice) => slice.queryScopeId));
+  // A stable slice identity lets an unchanged page match yesterday's.
+  expect(daily.slices.every((slice) => slice.coverage === "whole-family" && slice.sliceId === "whole")).toBe(true);
+  expect(buildEpicDailyRetrievalPlan(daily)).toEqual(daily);
+  for (const retrievalSlice of daily.slices) {
+    const url = buildEpicBetaInitialFhirPageUrl({ fhirBaseUrl: "https://fhir.example.test/FHIR/R4", pageCount: "100", patientId: "patient-1", retrievalSlice });
+    for (const parameter of ["period", "date", "issued"]) expect(url.searchParams.has(parameter)).toBe(false);
+  }
 });
 
 
@@ -482,12 +486,8 @@ it("upgrades legacy care-plan queries for new daily runs without rewriting the f
     schemaVersion: "murph.clinical-retrieval-plan.v1" as const,
     slices: [legacy],
   };
-  for (const generation of [2, 7, 100]) {
-    previous = buildEpicDailyRetrievalPlan({
-      previous,
-      now: new Date("2026-11-11T12:00:00.000Z"),
-      generation,
-    })!;
+  for (let check = 0; check < 3; check++) {
+    previous = buildEpicDailyRetrievalPlan(previous)!;
     expect(previous.slices).toHaveLength(1);
     expect(previous.slices[0]?.queryScopeId).toBe(legacy.queryScopeId);
     const request = buildEpicBetaInitialFhirPageUrl({

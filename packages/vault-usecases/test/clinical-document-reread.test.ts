@@ -9,7 +9,7 @@ import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { applyClinicalEnrichmentProposals, terminalClinicalEnrichmentCovers, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
-import { importClinicalFhirSnapshot } from "../src/clinical-records.js";
+import { checkRepeatedClinicalPage, importClinicalFhirSnapshot } from "../src/clinical-records.js";
 
 // Counts canonical source-note lookups, which attesting a structured source makes.
 const sourceLookups = vi.hoisted(() => ({ count: 0 }));
@@ -57,7 +57,7 @@ function snapshot(vaultRoot: string, retrievalJobId: string, fetchedAt: string, 
   };
 }
 
-async function importDocument(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
+function documentInput(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
   const content = bundle({
     ...resource, resourceType: "DocumentReference", id: "synthetic-document", status: "current", date: documentDate,
     subject: { reference: "Patient/synthetic-patient" },
@@ -66,13 +66,17 @@ async function importDocument(vaultRoot: string, retrievalJobId: string, fetched
   const bytes = download.status === "downloaded" ? Buffer.from(download.body) : null;
   const identity = { parentPageSha256: digest(content), resourceType: "DocumentReference", resourceId: "synthetic-document", attachmentIndex: 0 } as const;
   const relativePath = bytes ? `attachments/${digest(bytes)}.bin` : null;
-  return importClinicalFhirSnapshot({
+  return {
     ...snapshot(vaultRoot, retrievalJobId, fetchedAt, "DocumentReference", content, download.status === "downloaded" ? download.query : undefined),
     documentAttachments: [bytes && relativePath && download.status === "downloaded"
-      ? { ...identity, status: "downloaded", relativePath, sha256: digest(bytes), byteLength: bytes.length, mediaType: download.mediaType }
-      : { ...identity, status: "unavailable", errorCode: "synthetic_unavailable" }],
+      ? { ...identity, status: "downloaded" as const, relativePath, sha256: digest(bytes), byteLength: bytes.length, mediaType: download.mediaType }
+      : { ...identity, status: "unavailable" as const, errorCode: "synthetic_unavailable" }],
     attachments: bytes && relativePath ? [{ relativePath, contentBase64: bytes.toString("base64") }] : [],
-  });
+  };
+}
+
+async function importDocument(...args: Parameters<typeof documentInput>) {
+  return importClinicalFhirSnapshot(documentInput(...args));
 }
 
 async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
@@ -580,4 +584,30 @@ describe("a long text document read in windows", () => {
     const long = await retrieve(vaultRoot, "synthetic-retrieval-2", later, longSummary("20261129210000", { value: "64", tail: 600_000 }));
     expect((await plannedPages(vaultRoot, long.jobId)).map((unit) => unit.page)).toContain(1);
   });
+});
+
+describe("a daily retrieval that repeats a generated summary", () => {
+  // A daily sync's page: one batch of a run, remembered for the next day's check.
+  const daily = (vaultRoot: string, day: number, fetchedAt: string, download: Download) => ({
+    ...documentInput(vaultRoot, `synthetic-run-${day}-batch-0`, fetchedAt, download),
+    batch: { runId: `synthetic-run-${day}`, index: 0 }, generation: day, evidenceRepresentation: "original-json-v1" as const, completedRetrievalSlices: [],
+    assertCurrent: async () => {},
+  });
+
+  // Only a query whose documents are generated on each download takes the stamp rule.
+  it.each([["document-references-summaries", true], ["document-references-notes", false]] as const)(
+    "keeps the earlier copy of a %s download only when its generator's stamps changed", async (query, kept) => {
+      const vaultRoot = await vault();
+      const imported = await importClinicalFhirSnapshot(daily(vaultRoot, 1, first, summary("20261125061300", { query })), 0);
+      const { jobId } = await enqueueClinicalEnrichment({ vaultRoot, manifestPath: imported.manifestPath, manifestSha256: imported.manifestSha256 });
+      await extractAndApply(vaultRoot, { jobId });
+      expect((await drive(vaultRoot, { jobId })).status).toMatchObject({ status: "complete" });
+
+      const same = await checkRepeatedClinicalPage(daily(vaultRoot, 2, later, summary("20261125061300", { query })), 0);
+      expect(same?.counts).toMatchObject({ rawFileCount: 0, createdCount: 0, supersededCount: 0, retractedCount: 0 });
+      const restamped = await checkRepeatedClinicalPage(daily(vaultRoot, 2, later, summary("20261129210000", { query })), 0);
+      expect(restamped === null ? null : restamped.counts.rawFileCount).toBe(kept ? 0 : null);
+      // A changed summary is published again.
+      expect(await checkRepeatedClinicalPage(daily(vaultRoot, 2, later, summary("20261129210000", { query, body: "Heart rate 64 bpm." })), 0)).toBeNull();
+    });
 });

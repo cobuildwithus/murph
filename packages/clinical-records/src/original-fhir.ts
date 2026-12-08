@@ -104,7 +104,8 @@ export function clinicalSearchPageComparison(text: string): string {
   return canonical(root);
 }
 
-// Only unreferenced, Bundle-local UUIDs on uniquely identified resources are incidental.
+// Only unreferenced, Bundle-local UUIDs on uniquely identified resources are incidental,
+// and on a search outcome, which no import reads: Epic stamps a fresh one on every response.
 // Other fullUrls can identify an issuer, an unidentified resource, or a cross-resource link.
 function omitEphemeralEntryUrls(bundle: Map<string, Value>) {
   const entries = bundle.get("entry");
@@ -117,21 +118,37 @@ function omitEphemeralEntryUrls(bundle: Map<string, Value>) {
     mentions.set(key, (mentions.get(key) ?? 0) + 1);
   }
   if (!mentions.size) return;
+  const unreferenced = (entry: Map<string, Value>) => {
+    const url = entry.get("fullUrl");
+    return typeof url === "string" && mentions.get(url.toLowerCase()) === 1;
+  };
   const identities = new Map<string, number>();
   const candidates = [];
   for (const entry of entries) {
     if (!(entry instanceof Map)) continue;
     const resource = entry.get("resource");
     if (!(resource instanceof Map)) continue;
-    const id = resource.get("id");
-    const type = resource.get("resourceType");
-    if (typeof id !== "string" || !id || typeof type !== "string" || !type) continue;
-    const identity = JSON.stringify([type, id]);
+    if (isSearchOutcome(entry, resource)) {
+      if (unreferenced(entry)) entry.delete("fullUrl");
+      continue;
+    }
+    const identity = resourceIdentity(resource);
+    if (!identity) continue;
     identities.set(identity, (identities.get(identity) ?? 0) + 1);
-    const url = entry.get("fullUrl");
-    if (typeof url === "string" && mentions.get(url.toLowerCase()) === 1) candidates.push({ entry, identity });
+    if (unreferenced(entry)) candidates.push({ entry, identity });
   }
   for (const { entry, identity } of candidates) {
     if (identities.get(identity) === 1) entry.delete("fullUrl");
   }
+}
+
+const isSearchOutcome = (entry: Map<string, Value>, resource: Map<string, Value>) => {
+  const search = entry.get("search");
+  return resource.get("resourceType") === "OperationOutcome" && search instanceof Map && search.get("mode") === "outcome";
+};
+
+function resourceIdentity(resource: Map<string, Value>): string | undefined {
+  const id = resource.get("id");
+  const type = resource.get("resourceType");
+  return typeof id === "string" && id && typeof type === "string" && type ? JSON.stringify([type, id]) : undefined;
 }

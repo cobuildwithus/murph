@@ -250,9 +250,9 @@ async function admitClinicalRun(input: DailyAdmission, readLockedSample: () => C
 }
 
 /** Each vendor's frozen slices resolve only inside its own catalog. */
-function buildClinicalDailyPlan(sourceSystem: string, input: Parameters<typeof buildEpicDailyRetrievalPlan>[0]) {
+function buildClinicalDailyPlan(sourceSystem: string, input: Parameters<typeof buildOracleDailyRetrievalPlan>[0]) {
   if (sourceSystem === "athena-fhir") return buildAthenaDailyRetrievalPlan(input.previous);
-  return sourceSystem === "cerner-fhir" ? buildOracleDailyRetrievalPlan(input) : buildEpicDailyRetrievalPlan(input);
+  return sourceSystem === "cerner-fhir" ? buildOracleDailyRetrievalPlan(input) : buildEpicDailyRetrievalPlan(input.previous);
 }
 
 // Paused integrations retain the saved grant and do not start another run.
