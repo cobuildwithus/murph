@@ -1,6 +1,7 @@
 ---
 title: 'Instruction budget regeneration rewrites every unrelated ceiling'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5717'
 ---
 
 ## Expected Behavior
