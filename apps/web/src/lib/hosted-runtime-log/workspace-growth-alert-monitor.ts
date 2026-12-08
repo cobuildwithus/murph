@@ -14,9 +14,11 @@ import type { HostedRuntimeLogSqlDatabase } from "./store";
 // Seven-day calibration (2026-12-01 to 2026-12-08): healthy workspaces grow
 // under 1 MB a day, and one-off imports add 20 to 60 MB in a single day before
 // going flat. Only duplicated clinical raw files grew 11 to 69 MB on every day.
-// Requiring this growth on two consecutive days separates the two.
+// Requiring this growth on two consecutive UTC days separates the two.
 export const HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD = 10_000_000;
 export const HOSTED_WORKSPACE_GROWTH_DAY_MS = 24 * 60 * 60_000;
+// How far before the first day boundary to look for a subject's size there.
+export const HOSTED_WORKSPACE_GROWTH_LOOKBACK_MS = 3 * HOSTED_WORKSPACE_GROWTH_DAY_MS;
 export const HOSTED_WORKSPACE_GROWTH_SUBJECT_LIMIT = 10;
 export const HOSTED_WORKSPACE_GROWTH_REMINDER_INTERVAL_MS = HOSTED_WORKSPACE_GROWTH_DAY_MS;
 
@@ -61,30 +63,31 @@ export async function readHostedWorkspaceGrowthHealth(input: {
   database?: LogDatabase;
 }): Promise<GrowthHealth> {
   const database = input.database ?? getHostedRuntimeLogPool();
-  // Each subject's size at three points from its own snapshots: the first and
-  // last of the previous day, and the last of the current day. Growth must
-  // reach the threshold on both days. Time-indexed range, no member lookup.
+  // Sizes are the latest snapshot at or before three fixed UTC midnights, so
+  // health changes only at a day boundary and each day's growth includes every
+  // checkpoint in it. Time-indexed range, no member lookup.
+  const end = Math.floor(input.now.getTime() / HOSTED_WORKSPACE_GROWTH_DAY_MS) * HOSTED_WORKSPACE_GROWTH_DAY_MS;
+  const start = end - 2 * HOSTED_WORKSPACE_GROWTH_DAY_MS;
   const result = await database.query<GrowthRow>(`
     WITH snapshots AS (
       SELECT subject_key, at,
         (redacted_json->>'workspaceSnapshotPlainBytes')::numeric AS bytes,
         (redacted_json->>'workspaceSnapshotFileCount')::numeric AS files,
-        redacted_json->'workspaceSnapshotClassSummary' AS classes,
-        at > $2 AS current_day
+        redacted_json->'workspaceSnapshotClassSummary' AS classes
       FROM hosted_runtime_log
-      WHERE at > $1 AND at <= $3
+      WHERE at > $1 AND at <= $4
         AND event_code = 'checkpoint.snapshot_finished'
         AND jsonb_typeof(redacted_json->'workspaceSnapshotPlainBytes') = 'number'
         AND jsonb_typeof(redacted_json->'workspaceSnapshotFileCount') = 'number'
     ), points AS (
       SELECT subject_key,
-        (array_agg(bytes ORDER BY at) FILTER (WHERE NOT current_day))[1] AS start_bytes,
-        (array_agg(bytes ORDER BY at DESC) FILTER (WHERE NOT current_day))[1] AS middle_bytes,
-        (array_agg(bytes ORDER BY at DESC) FILTER (WHERE current_day))[1] AS end_bytes,
-        (array_agg(files ORDER BY at) FILTER (WHERE NOT current_day))[1] AS start_files,
-        (array_agg(files ORDER BY at DESC) FILTER (WHERE current_day))[1] AS end_files,
-        (array_agg(classes ORDER BY at) FILTER (WHERE NOT current_day))[1] AS start_classes,
-        (array_agg(classes ORDER BY at DESC) FILTER (WHERE current_day))[1] AS end_classes
+        (array_agg(bytes ORDER BY at DESC) FILTER (WHERE at <= $2))[1] AS start_bytes,
+        (array_agg(bytes ORDER BY at DESC) FILTER (WHERE at <= $3))[1] AS middle_bytes,
+        (array_agg(bytes ORDER BY at DESC))[1] AS end_bytes,
+        (array_agg(files ORDER BY at DESC) FILTER (WHERE at <= $2))[1] AS start_files,
+        (array_agg(files ORDER BY at DESC))[1] AS end_files,
+        (array_agg(classes ORDER BY at DESC) FILTER (WHERE at <= $2))[1] AS start_classes,
+        (array_agg(classes ORDER BY at DESC))[1] AS end_classes
       FROM snapshots
       GROUP BY subject_key
     )
@@ -96,11 +99,11 @@ export async function readHostedWorkspaceGrowthHealth(input: {
       end_files::text AS "endFiles", start_classes AS "startClasses",
       end_classes AS "endClasses", count(*) OVER ()::text AS "growingSubjectCount"
     FROM points
-    WHERE middle_bytes - start_bytes >= $4 AND end_bytes - middle_bytes >= $4
+    WHERE middle_bytes - start_bytes >= $5 AND end_bytes - middle_bytes >= $5
     ORDER BY end_bytes - start_bytes DESC, subject_key
-    LIMIT $5
-  `, [new Date(input.now.getTime() - 2 * HOSTED_WORKSPACE_GROWTH_DAY_MS),
-    new Date(input.now.getTime() - HOSTED_WORKSPACE_GROWTH_DAY_MS), input.now,
+    LIMIT $6
+  `, [new Date(start - HOSTED_WORKSPACE_GROWTH_LOOKBACK_MS), new Date(start),
+    new Date(start + HOSTED_WORKSPACE_GROWTH_DAY_MS), new Date(end),
     HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD, HOSTED_WORKSPACE_GROWTH_SUBJECT_LIMIT]);
   return {
     anomalous: result.rows.length > 0,
@@ -152,15 +155,15 @@ const signed = (count: number) => `${count >= 0 ? "+" : ""}${count.toLocaleStrin
 export function buildHostedWorkspaceGrowthAlertMessage(health: GrowthHealth, now: Date): string {
   const worst = health.subjects[0];
   const summary = worst
-    ? `One member's workspace grew ${megabytes(worst.lastDayBytes)} in the last day and ${megabytes(worst.previousDayBytes)} the day before, and is now ${megabytes(worst.currentBytes)}. At this rate it adds about ${(((worst.lastDayBytes + worst.previousDayBytes) / 2) * 30 / 1_000_000_000).toFixed(1)} GB a month, and every restore and checkpoint gets slower until it is fixed.`
+    ? `One member's workspace grew ${megabytes(worst.lastDayBytes)} yesterday and ${megabytes(worst.previousDayBytes)} the day before (UTC days), and was ${megabytes(worst.currentBytes)} at midnight UTC. At this rate it adds about ${(((worst.lastDayBytes + worst.previousDayBytes) / 2) * 30 / 1_000_000_000).toFixed(1)} GB a month, and every restore and checkpoint gets slower until it is fixed.`
     : "A member's workspace is growing quickly and needs attention.";
   return [
     summary,
     `Growing workspaces: ${health.growingSubjectCount}.`,
-    `Threshold: at least ${megabytes(HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD)} of growth in each of the last two 24-hour windows, from workspaceSnapshotPlainBytes on checkpoint.snapshot_finished events.`,
+    `Threshold: at least ${megabytes(HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD)} of growth on each of the last two complete UTC days, from workspaceSnapshotPlainBytes on checkpoint.snapshot_finished events.`,
     `Top ${health.subjects.length} subjects (digest prefixes):`,
     ...health.subjects.map(subject => [
-      `${subject.subjectPrefix}: now ${megabytes(subject.currentBytes)}; last day +${megabytes(subject.lastDayBytes)}, day before +${megabytes(subject.previousDayBytes)}; ${signed(subject.twoDayFiles)} files over two days`,
+      `${subject.subjectPrefix}: ${megabytes(subject.currentBytes)}; yesterday +${megabytes(subject.lastDayBytes)}, day before +${megabytes(subject.previousDayBytes)}; ${signed(subject.twoDayFiles)} files over two days`,
       subject.topClass
         ? `; most growth in ${subject.topClass.name} (+${megabytes(subject.topClass.bytes)}, ${signed(subject.topClass.files)} files).`
         : ".",

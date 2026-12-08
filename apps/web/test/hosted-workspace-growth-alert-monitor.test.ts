@@ -14,7 +14,7 @@ vi.mock("@/src/lib/hosted-runtime-log/database", () => ({
 
 import {
   HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD,
-  HOSTED_WORKSPACE_GROWTH_DAY_MS,
+  HOSTED_WORKSPACE_GROWTH_LOOKBACK_MS,
   runHostedWorkspaceGrowthAlertMonitor,
 } from "@/src/lib/hosted-runtime-log/workspace-growth-alert-monitor";
 
@@ -61,14 +61,16 @@ function growthRow(overrides: Record<string, unknown> = {}) {
 }
 
 describe("workspace growth incident monitor", () => {
-  it("stays healthy and reads two trailing days when no workspace grows on both", async () => {
+  it("stays healthy and reads the two complete UTC days when no workspace grows on both", async () => {
     expect(await runHostedWorkspaceGrowthAlertMonitor({ now, env, sendAlert }))
       .toMatchObject({ configured: true, outcome: "healthy", health: { anomalous: false } });
     expect(sendAlert).not.toHaveBeenCalled();
     expect(mocks.query).toHaveBeenCalledOnce();
+    const dayStart = new Date("2026-12-06T00:00:00Z");
     expect(mocks.query.mock.calls[0]?.[1]).toEqual([
-      new Date(+now - 2 * HOSTED_WORKSPACE_GROWTH_DAY_MS), new Date(+now - HOSTED_WORKSPACE_GROWTH_DAY_MS),
-      now, HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD, 10,
+      new Date(+dayStart - HOSTED_WORKSPACE_GROWTH_LOOKBACK_MS), dayStart,
+      new Date("2026-12-07T00:00:00Z"), new Date("2026-12-08T00:00:00Z"),
+      HOSTED_WORKSPACE_GROWTH_DAILY_BYTES_THRESHOLD, 10,
     ]);
   });
 
@@ -78,12 +80,12 @@ describe("workspace growth incident monitor", () => {
     expect(result.outcome).toBe("alert_sent");
     expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({
       subject: "Member workspace growing too fast",
-      text: expect.stringContaining("One member's workspace grew 32.0 MB in the last day and 30.0 MB the day before, and is now 162.0 MB. At this rate it adds about 0.9 GB a month"),
+      text: expect.stringContaining("One member's workspace grew 32.0 MB yesterday and 30.0 MB the day before (UTC days), and was 162.0 MB at midnight UTC. At this rate it adds about 0.9 GB a month"),
       idempotencyKey: expect.stringMatching(/^murph\/workspace-growth\/.+\/alert$/u),
     }));
     const details = state?.detailsJson as Prisma.JsonObject;
     expect(details.message).toContain(
-      "abcdef01: now 162.0 MB; last day +32.0 MB, day before +30.0 MB; +640 files over two days; most growth in raw (+60.0 MB, +600 files).",
+      "abcdef01: 162.0 MB; yesterday +32.0 MB, day before +30.0 MB; +640 files over two days; most growth in raw (+60.0 MB, +600 files).",
     );
     expect(JSON.stringify(details)).not.toMatch(/userId|memberId|@|phone|subjectKey/iu);
     expect(state?.status).toBe("growth_alerting");

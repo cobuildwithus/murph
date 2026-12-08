@@ -1265,16 +1265,17 @@ migration, or runtime control action is required.
 
 ### Workspace growth alert
 
-The same cron runs the workspace growth monitor. From each subject's
-`checkpoint.snapshot_finished` `workspaceSnapshotPlainBytes` it takes the first
-and last snapshot of the previous 24 hours and the last of the current 24 hours.
-Growth of at least 10 MB on both days opens the shared operational email
-incident; a one-day jump, a missing day or shrinkage does not. The calibration
-is in the monitor's constants. The email names at most ten subjects by digest
-prefix, ranked by two-day growth, with size, daily growth, file change and the
-allowlisted `workspaceSnapshotClassSummary` class that grew most (`unknown`
-otherwise). Reminders repeat daily outside quiet hours; a healthy evaluation
-clears the incident silently.
+The same cron runs the workspace growth monitor. A subject's size at each of
+the last three UTC midnights is its latest `checkpoint.snapshot_finished`
+`workspaceSnapshotPlainBytes` at or before it (three days of lookback).
+Growth of at least 10 MB on both complete days opens the shared operational
+email incident, so health changes only at midnight UTC. A one-day jump, a
+missing first size or shrinkage does not alert; an import split across
+midnight with 10 MB on each side does. The email names at most ten subjects by
+digest prefix, ranked by two-day growth, with size, daily growth, file change
+and the allowlisted `workspaceSnapshotClassSummary` class that grew most
+(`unknown` otherwise). Reminders repeat daily outside quiet hours; a healthy
+evaluation clears the incident silently.
 
 ### Maintenance replay-barrier failure evidence
 
