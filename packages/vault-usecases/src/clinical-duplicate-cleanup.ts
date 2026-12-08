@@ -39,6 +39,7 @@ import { resolveRuntimePaths } from "@murphai/runtime-state/node";
  * connection's latest retrieval is kept whole, so the newest copy always stays.
  */
 
+// The name predates the standing pass. Runtimes before it skip whenever this file exists.
 export const CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME = "clinical-raw-retirement.v1.json";
 export const CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME = "clinical-raw-retirement.dry-run.v1.json";
 export const CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME = "clinical-raw-retirement.attempt.v1.json";
@@ -338,21 +339,28 @@ async function listSubdirectories(absolutePath: string): Promise<string[]> {
   }
 }
 
-/** Every non-Apple clinical batch directory, vault-relative, in order. */
-async function listClinicalRawBatchDirectories(vaultRoot: string, checkInterrupt: InterruptCheck): Promise<string[]> {
+/**
+ * Every non-Apple clinical batch directory that has a manifest, vault-relative and
+ * grouped by connection, in order. A directory whose manifest has not landed is
+ * left out, so its manifest landing changes the set.
+ */
+async function listClinicalRawBatchDirectories(vaultRoot: string, checkInterrupt: InterruptCheck): Promise<Map<string, string[]>> {
   const root = await resolveVaultPathOnDisk(vaultRoot, "raw/clinical/fhir");
-  const directories: string[] = [];
+  const byConnection = new Map<string, string[]>();
   for (const connectionId of await listSubdirectories(root.absolutePath)) {
     if (APPLE_CONNECTION_PATTERN.test(connectionId)) continue;
+    const directories: string[] = [];
     for (const job of await listSubdirectories(path.join(root.absolutePath, connectionId))) {
       checkInterrupt();
-      directories.push(`raw/clinical/fhir/${connectionId}/${job}`);
+      const directory = `raw/clinical/fhir/${connectionId}/${job}`;
+      if (await vaultFileExists(vaultRoot, `${directory}/manifest.json`)) directories.push(directory);
     }
+    byConnection.set(connectionId, directories);
   }
-  return directories;
+  return byConnection;
 }
 
-const batchSetSha256 = (directories: readonly string[]) => sha256Hex(JSON.stringify(directories));
+const batchSetSha256 = (byConnection: Map<string, string[]>) => sha256Hex(JSON.stringify([...byConnection.values()].flat()));
 
 /**
  * Names the set of clinical raw batches by their directories alone. A sync that
@@ -362,16 +370,14 @@ export async function readClinicalRawBatchSetSha256(vaultRoot: string): Promise<
   return batchSetSha256(await listClinicalRawBatchDirectories(vaultRoot, () => {}));
 }
 
-/** Non-Apple clinical batches by connection; a batch whose manifest cannot be read is `null` (never touched). */
-async function collectRawBatches(vaultRoot: string, checkInterrupt: InterruptCheck) {
-  const directories = await listClinicalRawBatchDirectories(vaultRoot, checkInterrupt);
-  const byConnection = new Map<string, Array<RawBatch | null>>();
+/** Each connection's batches; a batch whose manifest cannot be read is `null` (never touched). */
+async function readRawBatches(vaultRoot: string, directories: readonly string[], checkInterrupt: InterruptCheck) {
+  const batches: Array<RawBatch | null> = [];
   for (const directory of directories) {
     checkInterrupt();
-    const connectionId = directory.split("/")[3]!;
-    byConnection.set(connectionId, [...(byConnection.get(connectionId) ?? []), await readRawBatch(vaultRoot, directory)]);
+    batches.push(await readRawBatch(vaultRoot, directory));
   }
-  return { byConnection, batchSetSha256: batchSetSha256(directories) };
+  return batches;
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +495,10 @@ async function splitConnectionFiles(batches: Array<RawBatch | null>, context: Co
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
   // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
-  const latestFetchedAtMs = Math.max(...batches.flatMap((batch) => batch && Number.isFinite(batch.fetchedAtMs) ? [batch.fetchedAtMs] : []));
+  let latestFetchedAtMs = Number.NEGATIVE_INFINITY;
+  for (const batch of batches) {
+    if (batch && Number.isFinite(batch.fetchedAtMs)) latestFetchedAtMs = Math.max(latestFetchedAtMs, batch.fetchedAtMs);
+  }
   for (const batch of batches) {
     context.checkInterrupt();
     if (batch === null) continue;
@@ -558,9 +567,9 @@ export async function classifyClinicalRawRetirement(input: {
 }): Promise<ClinicalRawRetirementClassification> {
   const checkInterrupt = createInterruptCheck(input.signal, input.shouldYield);
   const pins = await collectPins(input.vaultRoot, checkInterrupt);
-  const { byConnection, batchSetSha256 } = await collectRawBatches(input.vaultRoot, checkInterrupt);
+  const directories = await listClinicalRawBatchDirectories(input.vaultRoot, checkInterrupt);
   const result: ClinicalRawRetirementClassification = {
-    batchSetSha256,
+    batchSetSha256: batchSetSha256(directories),
     unreadablePins: pins.unreadable,
     targetBatchCount: 0,
     retirableBatches: [],
@@ -570,8 +579,8 @@ export async function classifyClinicalRawRetirement(input: {
   };
   if (pins.unreadable) return result;
   const context = { vaultRoot: input.vaultRoot, pins, counts: result.keptFileCounts, checkInterrupt };
-  for (const batches of byConnection.values()) {
-    const classified = await classifyConnection(batches, context);
+  for (const connectionDirectories of directories.values()) {
+    const classified = await classifyConnection(await readRawBatches(input.vaultRoot, connectionDirectories, checkInterrupt), context);
     result.targetBatchCount += classified.targetBatchCount;
     result.retirableBatches.push(...classified.retirableBatches);
   }

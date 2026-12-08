@@ -1002,14 +1002,16 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     await expect(stat(path.join(vaultRoot, gen2Attachment))).rejects.toThrow();
     expect(await pass(t0 + 1_000)).toEqual({ status: "skipped", reason: "already_completed" });
 
-    // A sync that stores a batch reopens the pass.
-    const connectionDirectory = path.posix.dirname(path.posix.dirname(gen2.manifestPath));
-    await mkdir(path.join(vaultRoot, connectionDirectory, "run_hosted_8-batch-0"));
-    expect(await pass(t0 + 2_000)).toMatchObject({ status: "applied", completed: true });
-    expect(await pass(t0 + 3_000)).toEqual({ status: "skipped", reason: "already_completed" });
+    // A sync that stores a batch reopens the pass once the batch's manifest has landed.
+    const batchDirectory = path.join(vaultRoot, path.posix.dirname(path.posix.dirname(gen2.manifestPath)), "run_hosted_8-batch-0");
+    await mkdir(batchDirectory);
+    expect(await pass(t0 + 2_000)).toEqual({ status: "skipped", reason: "already_completed" });
+    await writeFile(path.join(batchDirectory, "manifest.json"), "{}");
+    expect(await pass(t0 + 3_000)).toMatchObject({ status: "applied", completed: true });
+    expect(await pass(t0 + 4_000)).toEqual({ status: "skipped", reason: "already_completed" });
 
     // A week on, it runs again with no new batch, for pins released since.
-    expect(await pass(t0 + 2_000 + HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS)).toMatchObject({ status: "applied", completed: true });
+    expect(await pass(t0 + 3_000 + HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS)).toMatchObject({ status: "applied", completed: true });
   });
 
   it("commits batch by batch, stops at its deadline after the first commit without a marker, and finishes on later passes", async () => {
