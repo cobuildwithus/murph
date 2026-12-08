@@ -14,11 +14,12 @@ import { runHostedRuntimeProgressAlertMonitor } from "@/src/lib/hosted-runtime-p
 import { runHostedAutomationLossAlertMonitor } from "@/src/lib/hosted-runtime-log/automation-loss-alert-monitor";
 import { runHostedProviderRejectionAlertMonitor } from "@/src/lib/hosted-runtime-log/provider-rejection-alert-monitor";
 import { runHostedRuntimeRunawayAlertMonitor } from "@/src/lib/hosted-runtime-log/runaway-alert-monitor";
+import { runHostedWorkspaceGrowthAlertMonitor } from "@/src/lib/hosted-runtime-log/workspace-growth-alert-monitor";
 
 export const GET = withJsonError(async (request: Request) => {
   requireVercelCronRequest(request);
 
-  const [typingResult, latencyResult, progressResult, usageOvershootResult, starterAbuseResult, deviceImportResult, runawayResult, automationLossResult, providerRejectionResult, finalReplyDeliveryResult, toolFailureResult, workflowHeartbeatResult, billingStuckStateResult, providerWebhookSubscriptionResult] = await Promise.allSettled([
+  const [typingResult, latencyResult, progressResult, usageOvershootResult, starterAbuseResult, deviceImportResult, runawayResult, automationLossResult, providerRejectionResult, finalReplyDeliveryResult, toolFailureResult, workflowHeartbeatResult, billingStuckStateResult, providerWebhookSubscriptionResult, workspaceGrowthResult] = await Promise.allSettled([
     runHostedRuntimeTypingAlertMonitor(),
     runHostedRuntimeLatencyAlertMonitor({
       signal: request.signal,
@@ -39,6 +40,7 @@ export const GET = withJsonError(async (request: Request) => {
     runHostedWorkflowHeartbeatAlertMonitor({ signal: request.signal }),
     runHostedBillingStuckStateAlertMonitor({ signal: request.signal }),
     runHostedProviderWebhookSubscriptionAlertMonitor({ signal: request.signal }),
+    runHostedWorkspaceGrowthAlertMonitor({ signal: request.signal }),
   ]);
 
   if (typingResult.status === "rejected") {
@@ -66,6 +68,7 @@ export const GET = withJsonError(async (request: Request) => {
   if (workflowHeartbeatResult.status === "rejected") throw workflowHeartbeatResult.reason;
   if (billingStuckStateResult.status === "rejected") throw billingStuckStateResult.reason;
   if (providerWebhookSubscriptionResult.status === "rejected") throw providerWebhookSubscriptionResult.reason;
+  if (workspaceGrowthResult.status === "rejected") throw workspaceGrowthResult.reason;
 
   return jsonOk({
     billingStuckStateAlert: billingStuckStateResult.value,
@@ -76,6 +79,7 @@ export const GET = withJsonError(async (request: Request) => {
     providerRejectionAlert: providerRejectionResult.value,
     finalReplyDeliveryAlert: finalReplyDeliveryResult.value,
     runtimeRunawayAlert: runawayResult.value,
+    workspaceGrowthAlert: workspaceGrowthResult.value,
     deviceImportAlert: deviceImportResult.value,
     starterAbuseAlert: starterAbuseResult.value,
     runtimeLatencyAlert: latencyResult.value,
