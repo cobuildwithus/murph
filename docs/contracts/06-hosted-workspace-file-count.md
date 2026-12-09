@@ -148,15 +148,21 @@ landing; record the chosen posture here so the decision is reviewable.
   slice, including its verbatim pagination prefix. Historic evidence and receipts
   remain available to audit, exports and Apple overlap verification, except that
   a quiescent hosted pass may retire individual SMART raw files from earlier
-  retrievals that nothing names and whose content a kept file on the same
-  connection holds (a search page with no resources needs no holder). A
-  regenerated summary or note is held by a kept copy with the same content
-  digest, the rule repeat checks use. The document a live record's cited page
-  lists for it stays, since each sync compares a fresh download with it. Each
-  connection's latest retrieval is kept whole. The
-  pass runs again after any sync that stores a batch, when its rules change, and
-  at least weekly. Each retired batch keeps its manifest and gains a
-  `retired.json` listing the removed files. Storage can grow with real changes
+  retrievals that no reader still uses and whose content a kept file on the
+  same connection holds (a search page with no resources needs no holder).
+  Readers are each record's current revision, receipts, repeat locators, active
+  enrichment jobs and minimized documents. An earlier revision, or a deleted
+  record, keeps naming a copy it cited; validation accepts that copy as absent
+  once its batch's `retired.json` lists it. A regenerated summary or note is
+  held by a kept copy with the same content digest, the rule repeat checks use.
+  The document a live record's cited page lists for it stays, since each sync
+  compares a fresh download with it. When no kept file holds an attachment, its
+  newest copy stays and holds the older ones. Each connection's latest retrieval
+  is kept whole. The pass runs again after any sync that stores a batch, when
+  its rules change, and at least weekly. Each retired batch keeps its manifest
+  and gains a `retired.json` listing the removed files; a later pass that
+  retires more from it replaces that record, guarded by its exact bytes, with
+  one listing both. Storage can grow with real changes
   and conservative fallbacks.
   Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
   replaces one terminal outcome so a redelivered run returns its original counts.

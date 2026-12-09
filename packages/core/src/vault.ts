@@ -1,4 +1,9 @@
-import { clinicalRawSnapshotDirectory, groupClinicalRawSnapshotFiles, validateClinicalRawSnapshot } from "./clinical-raw-validation.ts";
+import {
+  clinicalRawSnapshotDirectory,
+  createRetiredClinicalRawLookup,
+  groupClinicalRawSnapshotFiles,
+  validateClinicalRawSnapshot,
+} from "./clinical-raw-validation.ts";
 import { listAuditShardPaths } from "./audit-storage.ts";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -633,8 +638,10 @@ function resolveJsonlFamilyPostValidator(
           vaultRoot,
           record as UnknownRecord & { rawPath: string },
         );
-    case "events":
-      return async (record) => validateEventRecordReferences(vaultRoot, record);
+    case "events": {
+      const isRetiredClinicalRaw = createRetiredClinicalRawLookup(vaultRoot);
+      return async (record) => validateEventRecordReferences(vaultRoot, record, isRetiredClinicalRaw);
+    }
     case "inboxCaptures":
       {
         let retentionIndexPromise: Promise<ReadonlySet<string>> | null = null;
@@ -1011,19 +1018,22 @@ async function validateAssessmentRecordReferences(
 async function validateEventRecordReferences(
   vaultRoot: string,
   record: UnknownRecord,
+  isRetiredClinicalRaw: (relativePath: string) => Promise<boolean>,
 ): Promise<ValidationIssue[]> {
   const issues: ValidationIssue[] = [];
   const manifestDirectories = new Set<string>();
 
   for (const referencedPath of collectEventRawReferencePaths(record)) {
-    issues.push(
-      ...(await validateExistingVaultFile(
-        vaultRoot,
-        referencedPath,
-        "RAW_REFERENCE_MISSING",
-        `Referenced raw artifact "${referencedPath}" is missing.`,
-      )),
+    const fileIssues = await validateExistingVaultFile(
+      vaultRoot,
+      referencedPath,
+      "RAW_REFERENCE_MISSING",
+      `Referenced raw artifact "${referencedPath}" is missing.`,
     );
+    // A clinical copy retired as a duplicate stays named by the revisions that cited it.
+    const retired = fileIssues.length === 1 && fileIssues[0]!.code === "RAW_REFERENCE_MISSING"
+      && await isRetiredClinicalRaw(referencedPath);
+    if (!retired) issues.push(...fileIssues);
 
     if (
       referencedPath.startsWith(`${VAULT_LAYOUT.rawDirectory}/`) &&

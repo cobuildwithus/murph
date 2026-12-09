@@ -571,3 +571,31 @@ After Part 2 shipped, daily syncs still superseded a few documents on two Epic c
 - On the vault copy, every changed summary and note in the newest pair of downloads compares unchanged, except one summary whose content really changed. No live record cites a retired download that its fresh copy differs from.
 - A unit test of each rule, an end-to-end reread for a late-signed summary and an anchored note, and a retirement test that syncs again after retiring. Each fails with its rule removed; without the pin, the next sync supersedes two summaries and the note.
 
+
+## Part 7: retire the copies the churn left behind (Dec 9)
+
+With Part 6 live, the daily churn stops, but each churn day left its copy of every churned summary and note on disk. On the member's vault copy, most of these could not retire, for three reasons:
+- **History pins.** The pass pinned every raw path any ledger line names. Each churn day withdrew facts read from one copy and made them again from the next, so every day's copy stayed named by a withdrawn fact's earlier revision. Core validation checked every revision's references, so retiring one would have reported it missing.
+- **Retired batches.** A batch an earlier pass retired from (most of them, from the byte-only pass) was never a target again, because raw is write-once and its `retired.json` could not change.
+- **No kept holder.** When every copy of a document sat in earlier batches, none was a kept holder, so all of them stayed.
+
+The changes:
+- **Pins** (`clinical-duplicate-cleanup.ts`): only each record's current revision pins what it names, and a deleted record pins nothing. A record whose id or lifecycle cannot be read pins everything its lines name.
+- **Validation** (`core/src/vault.ts`, `clinical-raw-validation.ts`): an event revision may name a clinical raw file that is absent when its batch's retirement record, bound to the batch manifest, lists it. The same rule already held for the manifest's own listing.
+- **Retired batches:** a later pass may retire more from one. The commit replaces the record through Core's guarded raw replacement (`rawReplacement`, the path clinical image minimization uses), with one listing every retired file. Classification reads the record's bytes, and the commit is refused if they changed. A record that does not match its manifest leaves the batch a holder only.
+- **Newest copy holds the rest:** when no kept file holds an attachment, its newest verified copy stays and the older copies with the same bytes or content digest retire. Pages still need a kept holder.
+- The pass marker moves to `v5`.
+
+No reader of a deleted record's, or an earlier revision's, raw files was found. Validation accepted them as absent; the hosted media walkers read only capture, meal and inbox paths; and workout, document and activity raw-ref lookups do not touch clinical paths.
+
+**Verification:**
+- On a copy of the member's vault, the new rules retire most of the remaining duplicate summary and note copies; almost all of their batches already had a record, which the commit replaced. Validation reports no issues before or after. Entities, metrics, presentation aliases and the export are identical to the untouched copy, and a second pass finds nothing more.
+- Tests:
+  - a copy named only by an earlier revision, or by a deleted record, retires, and the vault still validates and reads the same;
+  - a copy a current revision names stays;
+  - a batch retired from earlier retires more, with a record listing both;
+  - a record changed after classification, or created by another writer, refuses the commit;
+  - a record bound to another manifest leaves its batch a holder only;
+  - the newer of two candidate copies stays and holds the older;
+  - Core accepts a retired copy only when a bound record lists it.
+- Each rule fails its test when removed: all revisions pinned, deleted records pinned, the Core rule off, retired batches skipped, no union, retired files not excluded, no manifest binding, and either record guard off.

@@ -143,6 +143,30 @@ it("accepts a retirement record that lists the absent files of its manifest", as
   expect(result.valid).toBe(true);
 });
 
+it.each(["listed", "not listed", "record bound to another manifest"])("checks an event revision that names a retired clinical copy (%s)", async kind => {
+  const { vaultRoot } = await snapshot();
+  // An earlier revision of a fact that cited this copy before it was retired.
+  await mkdir(path.join(vaultRoot, "ledger/events/2026"), { recursive: true });
+  await writeFile(path.join(vaultRoot, "ledger/events/2026/2026-07.jsonl"), `${JSON.stringify({
+    schemaVersion: "murph.event.v1", id: "evt_01JQ8PWXP5A68SQM1W0GYM40V7", kind: "note",
+    occurredAt: "2026-07-01T12:00:00.000Z", recordedAt: "2026-07-01T12:00:00.000Z", dayKey: "2026-07-01",
+    source: "manual", title: "Synthetic fact", note: "Cited a clinical copy.", rawRefs: [`${directory}/${pagePath}`],
+  })}\n`);
+  await rm(path.join(vaultRoot, directory, pagePath));
+  if (kind !== "not listed") {
+    await retire(vaultRoot, {
+      schemaVersion: "murph.clinical-raw-retirement.v1",
+      manifestSha256: kind === "listed" ? await manifestSha256(vaultRoot) : sha256("another manifest"),
+      retiredAt: "2026-12-08T00:00:00.000Z",
+      files: [pagePath],
+    });
+  }
+  const result = await validateVault({ vaultRoot });
+  expect(result.valid).toBe(kind === "listed");
+  expect(result.issues.some(issue => issue.code === "RAW_REFERENCE_MISSING" && issue.path === `${directory}/${pagePath}`
+    && issue.message.startsWith("Referenced raw artifact"))).toBe(kind !== "listed");
+});
+
 it.each(["manifest digest", "manifest itself", "unlisted path", "duplicate path", "schema", "present but changed", "absent but not listed"])(
   "rejects a retirement record with a wrong %s",
   async kind => {

@@ -10,11 +10,14 @@ import {
   clinicalFhirManifestPathSchema,
   clinicalRawManifestSchema,
   clinicalRawPathSchema,
+  clinicalRawRetirementSchema,
   indexOriginalClinicalResources,
   type ClinicalRawManifest,
   type ClinicalRawRetirement,
 } from "@murphai/clinical-records";
-import { collectEventRawReferencePaths } from "@murphai/contracts";
+import {
+  collectEventRawReferencePaths, compareEventRevisionPriority, hasInvalidEventLifecycle, isDeletedEventLifecycle, type EventRevisionPriorityFields,
+} from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 import {
   applyCanonicalWriteBatch,
@@ -37,8 +40,10 @@ import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./c
  * writes a few ledger revisions whose evidence names that day's files, so no whole
  * run can go. Most files in a run are named by nothing, and the same content is kept
  * in a later copy. Those files are retired: deleted, with a `retired.json` beside the
- * batch manifest recording which listed files were removed on purpose. Each
- * connection's latest retrieval is kept whole, so the newest copy always stays.
+ * batch manifest recording which listed files were removed on purpose. A later
+ * pass may retire more of the same batch: it replaces that record, guarded by its
+ * exact bytes, with one listing every retired file. Each connection's latest
+ * retrieval is kept whole, so the newest copy always stays.
  * A rendered summary or note is held by a kept copy that says the same: its
  * renderer stamps each download, so no two copies share bytes. The documents a
  * live record's page lists for it stay, since each sync compares a fresh
@@ -91,6 +96,15 @@ export interface RetirableClinicalBatch {
   directory: string;
   manifestSha256: string;
   files: RetirableClinicalFile[];
+  /** The batch's retirement record from an earlier pass, which this commit replaces with one listing both. */
+  retirement?: ExistingRetirement;
+}
+
+/** A batch's retirement record as read: its exact bytes, which guard its replacement, and its manifest-relative files. */
+export interface ExistingRetirement {
+  sha256: string;
+  byteLength: number;
+  files: string[];
 }
 
 export interface ClinicalRawRetirementClassification {
@@ -131,7 +145,9 @@ interface RawBatch {
   directory: string;
   manifestSha256: string;
   fetchedAtMs: number;
-  retired: boolean;
+  /** Null before any retirement; "unreadable" for a record that does not match this manifest. */
+  retirement: ExistingRetirement | "unreadable" | null;
+  /** The listed files still present by the batch's retirement record. */
   files: ListedFile[];
 }
 
@@ -211,37 +227,57 @@ async function vaultFileExists(vaultRoot: string, relativePath: string): Promise
 // ---------------------------------------------------------------------------
 // Pins: anything that names a raw file keeps it.
 
+/**
+ * Each record's current revision names the raw files its readers use. An earlier
+ * revision, or a deleted record, names files no reader opens again: Core accepts
+ * such a file as absent once its batch's retirement record lists it. A record
+ * whose id or lifecycle cannot be read keeps every file any of its lines names.
+ */
 async function collectEventPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
-  const latest = new Map<string, LedgerDocuments>();
+  const current = new Map<string, CurrentRevision>();
   for (const relativePath of await listEventLedgerShardPaths(vaultRoot)) {
     checkInterrupt();
     for (const record of await readEventLedgerShardRecords({ vaultRoot, relativePath })) {
-      for (const referencedPath of collectEventRawReferencePaths(record)) pins.eventFiles.add(referencedPath);
-      const revision = ledgerDocuments(record);
-      if (!revision || (revision.documents.length === 0 && !latest.has(revision.id))) continue;
-      if ((latest.get(revision.id)?.revision ?? -1) <= revision.revision) latest.set(revision.id, revision);
+      const id = field(record, "id");
+      if (typeof id !== "string" || hasInvalidEventLifecycle(field(record, "lifecycle"))) {
+        for (const referencedPath of collectEventRawReferencePaths(record)) pins.eventFiles.add(referencedPath);
+        continue;
+      }
+      const held = current.get(id);
+      const revision = currentRevision(record);
+      if (!held || compareEventRevisionPriority(held, revision) <= 0) current.set(id, revision);
     }
   }
-  for (const { live, documents } of latest.values()) {
-    if (live) for (const key of documents) pins.liveDocuments.add(key);
+  for (const revision of current.values()) {
+    if (isDeletedEventLifecycle(revision.lifecycle)) continue;
+    for (const referencedPath of revision.rawRefs) pins.eventFiles.add(referencedPath);
+    for (const key of revision.documents) pins.liveDocuments.add(key);
   }
 }
 
-type LedgerDocuments = { id: string; revision: number; live: boolean; documents: string[] };
+/** What a revision's priority and pins need, so the scan holds no whole records. */
+type CurrentRevision = EventRevisionPriorityFields & { rawRefs: string[]; documents: string[] };
+
+function currentRevision(record: Record<string, unknown>): CurrentRevision {
+  const time = (key: string) => {
+    const value = record[key];
+    return typeof value === "string" ? value : null;
+  };
+  return {
+    lifecycle: record.lifecycle, occurredAt: time("occurredAt"), recordedAt: time("recordedAt"),
+    rawRefs: collectEventRawReferencePaths(record), documents: evidenceDocuments(record),
+  };
+}
 
 const field = (value: unknown, key: string): unknown => typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
 
-/** A ledger revision's record id, whether it is live, and the documents its evidence names. */
-function ledgerDocuments(record: unknown): LedgerDocuments | null {
-  const id = field(record, "id");
-  if (typeof id !== "string") return null;
-  const lifecycle = field(record, "lifecycle");
-  const evidence = field(record, "evidence");
-  const documents = (Array.isArray(evidence) ? evidence : []).flatMap((item: unknown) => {
+/** The page and resource each evidence item names, as `documentKey` writes them. */
+function evidenceDocuments(record: Record<string, unknown>): string[] {
+  const evidence = record.evidence;
+  return (Array.isArray(evidence) ? evidence : []).flatMap((item: unknown) => {
     const [rawRef, sourceLabel] = [field(item, "rawRef"), field(item, "sourceLabel")];
     return typeof rawRef === "string" && typeof sourceLabel === "string" && sourceLabel.includes("/") ? [documentKey(rawRef, sourceLabel)] : [];
   });
-  return { id, revision: Number(field(lifecycle, "revision") ?? 0), live: field(lifecycle, "state") !== "deleted", documents };
 }
 
 async function collectReceiptPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
@@ -375,13 +411,35 @@ async function readRawBatch(vaultRoot: string, directory: string): Promise<RawBa
   if (`raw/clinical/fhir/${manifest.connectionId}/${manifest.retrievalJobId}` !== directory) return null;
   const files = listedFiles(directory, manifest);
   if (!files) return null;
+  const manifestSha256 = sha256Hex(bytes);
+  const retirement = await readExistingRetirement(vaultRoot, directory, manifestSha256, files);
+  const retired = new Set(retirement && retirement !== "unreadable" ? retirement.files.map((file) => `${directory}/${file}`) : []);
   return {
     directory,
-    manifestSha256: sha256Hex(bytes),
+    manifestSha256,
     fetchedAtMs: Date.parse(manifest.fetchedAt),
-    retired: await vaultFileExists(vaultRoot, `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`),
-    files,
+    retirement,
+    files: files.filter((file) => !retired.has(file.relativePath)),
   };
+}
+
+const RETIREMENT_RECORD_MAX_BYTES = 1024 * 1024;
+
+/** The batch's retirement record, read as Core validates it: bound to this manifest and listing only its files. */
+async function readExistingRetirement(vaultRoot: string, directory: string, manifestSha256: string, files: readonly ListedFile[]) {
+  const relativePath = `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`;
+  if (!await vaultFileExists(vaultRoot, relativePath)) return null;
+  const bytes = await readBoundedVaultFile(vaultRoot, relativePath, RETIREMENT_RECORD_MAX_BYTES);
+  let record: ClinicalRawRetirement;
+  try {
+    record = clinicalRawRetirementSchema.parse(JSON.parse(bytes?.toString("utf8") ?? ""));
+  } catch {
+    return "unreadable";
+  }
+  const listed = new Set(files.map((file) => file.relativePath));
+  return record.manifestSha256 === manifestSha256 && new Set(record.files).size === record.files.length
+    && record.files.every((file) => listed.has(`${directory}/${file}`))
+    ? { sha256: sha256Hex(bytes!), byteLength: bytes!.length, files: record.files } : "unreadable";
 }
 
 async function listSubdirectories(absolutePath: string): Promise<string[]> {
@@ -545,9 +603,13 @@ interface ConnectionContext {
   checkInterrupt: InterruptCheck;
 }
 
-/** A batch from an earlier retrieval, not yet retired; the latest retrieval and retired batches are only ever holders. */
+/**
+ * A batch from an earlier retrieval, including one an earlier pass retired from.
+ * The latest retrieval, and a batch whose retirement record cannot be read, are
+ * only ever holders.
+ */
 function isTarget(batch: RawBatch, latestFetchedAtMs: number): boolean {
-  return !batch.retired && batch.fetchedAtMs < latestFetchedAtMs;
+  return batch.retirement !== "unreadable" && batch.fetchedAtMs < latestFetchedAtMs;
 }
 
 function pinReason(file: Pick<ListedFile, "relativePath" | "documents">, directory: string, pins: Pins): ClinicalRawKeepReason | null {
@@ -585,12 +647,15 @@ async function splitConnectionFiles(batches: Array<RawBatch | null>, context: Co
   return { holders, candidates, targetBatchCount };
 }
 
+/** An attachment no kept file holds, with the content key its other copies share. */
+type UnheldAttachment = { unheld: string; retirable: RetirableClinicalFile };
+
 async function proveCandidate(
   context: ConnectionContext,
   holders: HolderIndex,
   verifiedAttachments: Map<string, boolean>,
   file: ListedFile,
-): Promise<RetirableClinicalFile | ClinicalRawKeepReason> {
+): Promise<RetirableClinicalFile | UnheldAttachment | ClinicalRawKeepReason> {
   if (await vaultFileExists(context.vaultRoot, `${file.relativePath}.storage.json`)) return "sidecar";
   const bytes = await readVerifiedListedFile(context.vaultRoot, file);
   if (!bytes) return "unreadable";
@@ -599,7 +664,7 @@ async function proveCandidate(
     const key = renderedKey(file, bytes);
     return (key !== null && holders.renderedKeys.has(key))
       || await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
-      ? retirable : "unproven_attachment";
+      ? retirable : { unheld: key ?? JSON.stringify(["sha256", file.sha256]), retirable };
   }
   // A page with no resources (an empty search window) holds no clinical content, so it
   // needs no holder. Bundle envelopes (paging links, totals) are not kept; the kept
@@ -613,19 +678,29 @@ async function classifyConnection(batches: Array<RawBatch | null>, context: Conn
   const { holders, candidates, targetBatchCount } = await splitConnectionFiles(batches, context);
   const verifiedAttachments = new Map<string, boolean>();
   const retirable = new Map<RawBatch, RetirableClinicalFile[]>();
+  const unheld = new Map<string, Array<{ batch: RawBatch; retirable: RetirableClinicalFile }>>();
   for (const { batch, file } of candidates) {
     context.checkInterrupt();
     const outcome = await proveCandidate(context, holders, verifiedAttachments, file);
     if (typeof outcome === "string") {
       increment(context.counts, outcome);
-      continue;
+    } else if ("unheld" in outcome) {
+      unheld.set(outcome.unheld, [...(unheld.get(outcome.unheld) ?? []), { batch, retirable: outcome.retirable }]);
+    } else {
+      retirable.set(batch, [...(retirable.get(batch) ?? []), outcome]);
     }
-    retirable.set(batch, [...(retirable.get(batch) ?? []), outcome]);
+  }
+  // When no kept file holds an attachment, its newest verified copy stays and holds the others.
+  for (const copies of unheld.values()) {
+    copies.sort((left, right) => right.batch.fetchedAtMs - left.batch.fetchedAtMs);
+    increment(context.counts, "unproven_attachment");
+    for (const { batch, retirable: file } of copies.slice(1)) retirable.set(batch, [...(retirable.get(batch) ?? []), file]);
   }
   const retirableBatches = [...retirable].map(([batch, files]) => ({
     directory: batch.directory,
     manifestSha256: batch.manifestSha256,
     files,
+    ...(batch.retirement && batch.retirement !== "unreadable" ? { retirement: batch.retirement } : {}),
   }));
   return { targetBatchCount, retirableBatches };
 }
@@ -729,8 +804,12 @@ export function chunkClinicalRawRetirement(batches: readonly RetirableClinicalBa
 
 async function assertRetirementPreimages(vaultRoot: string, batch: RetirableClinicalBatch): Promise<void> {
   const manifest = await safeStatAndHashVaultFile(vaultRoot, `${batch.directory}/manifest.json`);
-  if (manifest.kind !== "ok" || manifest.integrity.sha256 !== batch.manifestSha256
-    || await vaultFileExists(vaultRoot, `${batch.directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`)) {
+  const record = await safeStatAndHashVaultFile(vaultRoot, `${batch.directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`);
+  // The retirement record must be as classified: absent, or the exact bytes this commit replaces.
+  const recordAsClassified = batch.retirement
+    ? record.kind === "ok" && record.integrity.sha256 === batch.retirement.sha256 && record.integrity.byteSize === batch.retirement.byteLength
+    : record.kind === "missing";
+  if (manifest.kind !== "ok" || manifest.integrity.sha256 !== batch.manifestSha256 || !recordAsClassified) {
     throw new Error("Clinical raw batch changed before retirement commit.");
   }
   for (const file of batch.files) {
@@ -741,19 +820,23 @@ async function assertRetirementPreimages(vaultRoot: string, batch: RetirableClin
   }
 }
 
-function retirementRecord(batch: RetirableClinicalBatch, retiredAt: string): ClinicalRawRetirement {
-  return {
+/** The batch's retirement record after this commit: every file it has retired, this time and before. */
+function retirementRecord(batch: RetirableClinicalBatch, retiredAt: string): string {
+  const files = new Set([...batch.retirement?.files ?? [], ...batch.files.map((file) => file.relativePath.slice(batch.directory.length + 1))]);
+  const record: ClinicalRawRetirement = {
     schemaVersion: "murph.clinical-raw-retirement.v1",
     manifestSha256: batch.manifestSha256,
     retiredAt,
-    files: batch.files.map((file) => file.relativePath.slice(batch.directory.length + 1)).sort(),
+    files: [...files].sort(),
   };
+  return `${JSON.stringify(record, null, 2)}\n`;
 }
 
 /**
  * Retires one chunk of rechecked batches in one guarded, audited Core write: each
  * file is deleted only if its bytes still match, and each batch gains its
- * `retired.json`.
+ * `retired.json`, or has the one an earlier pass wrote replaced only if its bytes
+ * still match.
  */
 export async function retireClinicalRawBatches(input: {
   vaultRoot: string;
@@ -781,12 +864,18 @@ export async function retireClinicalRawBatches(input: {
         allowRaw: true,
         expectedTargetReceipt: { sha256: file.sha256, byteLength: file.byteLength },
       })),
-      rawContents: input.batches.map((batch) => ({
+      rawContents: input.batches.filter((batch) => !batch.retirement).map((batch) => ({
         targetRelativePath: `${batch.directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`,
-        content: `${JSON.stringify(retirementRecord(batch, input.retiredAt), null, 2)}\n`,
+        content: retirementRecord(batch, input.retiredAt),
         originalFileName: CLINICAL_RAW_RETIREMENT_FILENAME,
         mediaType: "application/json",
       })),
+      textWrites: input.batches.flatMap((batch) => batch.retirement ? [{
+        relativePath: `${batch.directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`,
+        content: retirementRecord(batch, input.retiredAt),
+        overwrite: true,
+        rawReplacement: { sha256: batch.retirement.sha256, byteLength: batch.retirement.byteLength },
+      }] : []),
     });
     return { retiredFileCount: files.length, retiredByteCount };
   });
