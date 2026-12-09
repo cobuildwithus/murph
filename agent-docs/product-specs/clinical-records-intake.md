@@ -1140,12 +1140,19 @@ lists manifest resource files and downloaded attachments that were deleted as
 copies of evidence kept elsewhere on the same connection, or as search pages
 that hold no resources. A regenerated summary or note counts as a copy of a
 kept one with the same content digest. Validation accepts
-those listed files as absent; every other manifest rule still applies. The
-hosted pass that writes it retires only copies from earlier retrievals that no
-event revision, receipt, repeat locator, active enrichment job or minimized
-document names. A document the cited page of a live record lists for that
-record also stays, since each sync compares a fresh download with it; each
-connection's latest retrieval stays whole. It runs again
+those listed files as absent, including where an event revision names one;
+every other manifest rule still applies. The hosted pass that writes it retires
+only copies from earlier retrievals that no record's current revision, receipt,
+repeat locator, active enrichment job or minimized document names. A deleted
+source record's current revision counts, since the import's keep proof and
+parser holds read the page it cites. An earlier revision, or a withdrawn fact
+(a deleted record with a facet), names only what an earlier read cited: the
+facts of a superseded document, for example. A document the cited
+page of a live record lists for that record also stays, since each sync
+compares a fresh download with it. When no kept file holds an attachment, its
+newest copy stays and holds the older ones. Each connection's latest retrieval
+stays whole. A later pass may retire more from a batch: it replaces the batch's
+record, guarded by its exact bytes, with one listing every retired file. It runs again
 after any sync that stores a batch, when its rules change, and at least weekly.
 V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before

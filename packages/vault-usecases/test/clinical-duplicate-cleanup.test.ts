@@ -10,7 +10,7 @@ import {
   type ClinicalFhirRetrievalSlice,
 } from "@murphai/clinical-records";
 import { CLINICAL_RECEIPT_PROTOCOL } from "@murphai/clinical-records/retrieval-limits";
-import { clinicalChangeRunRef, initializeVault, readClinicalPresentationAliases, validateVault } from "@murphai/core";
+import { clinicalChangeRunRef, deleteEvent, initializeVault, readClinicalPresentationAliases, upsertEvent, validateVault } from "@murphai/core";
 import { buildExportPack, listCanonicalEntities, listMetricPoints, readVaultTolerant } from "@murphai/query";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -315,10 +315,11 @@ describe("clinical raw retirement", () => {
     expect(record).toMatchObject({ schemaVersion: "murph.clinical-raw-retirement.v1", manifestSha256: gen2[0]!.manifestSha256 });
     await expectSameVaultReads(vaultRoot, controlVault);
 
-    // A second pass finds nothing, and retired batches are no longer targets.
+    // A second pass finds nothing more; retired batches stay targets for what they still hold.
     const again = await classifyClinicalRawRetirement({ vaultRoot });
     expect(again.retirableFileCount).toBe(0);
-    expect(again.targetBatchCount).toBe(classification.targetBatchCount - classification.retirableBatches.length);
+    expect(again.targetBatchCount).toBe(classification.targetBatchCount);
+    expect(again.keptFileCounts.unreadable).toBeUndefined();
 
     // The repeat locator still reads the kept gen 7 baseline.
     const repeated = await checkRepeatedClinicalPage({
@@ -365,6 +366,101 @@ describe("clinical raw retirement", () => {
     // Retiring files leaves the batch set as it was, and the vault reads the same.
     expect(await readClinicalRawBatchSetSha256(vaultRoot)).toBe(second.batchSetSha256);
     await expectSameVaultReads(vaultRoot, controlVault);
+  });
+
+  it("retires a copy only an earlier revision or a withdrawn fact names, and keeps one a current or deleted source record names", async () => {
+    const vaultRoot = await createVault();
+    const { gen2, gen3, gen7 } = await seedDailyRuns(vaultRoot);
+    const noteCopy = async (batch: { manifestPath: string }) => (await manifestFiles(batch.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    const [labPage] = await manifestFiles(gen2[0]!.manifestPath, vaultRoot);
+    const [vitalsPage] = await manifestFiles(gen2[1]!.manifestPath, vaultRoot);
+    const externalRef = (resourceId: string, facet?: string) => ({ system: "synthetic-ehr", resourceType: "document-reference", resourceId, ...(facet ? { facet } : {}) });
+    const fact = (rawRefs: string[], options: { id?: string; externalRef?: ReturnType<typeof externalRef> } = {}) => upsertEvent({ vaultRoot, payload: {
+      ...(options.id ? { id: options.id } : {}), ...(options.externalRef ? { externalRef: options.externalRef } : {}),
+      kind: "note", occurredAt: "2026-12-08T09:00:00.000Z", title: "Synthetic fact", note: "Read from a note.", rawRefs,
+    } });
+    // A fact withdrawn and made again from a later copy, the way a superseded document's facts are.
+    const remade = await fact([await noteCopy(gen2[2]!)]);
+    await fact([await noteCopy(gen7[2]!)], { id: remade.eventId });
+    const withdrawn = await fact([await noteCopy(gen3[2]!)], { externalRef: externalRef("doc-note-1", "fact-1") });
+    await deleteEvent({ vaultRoot, eventId: withdrawn.eventId });
+    // A deleted source record: the import's keep proof and parser holds still read its page.
+    const source = await fact([vitalsPage!], { externalRef: externalRef("synthetic-source") });
+    await deleteEvent({ vaultRoot, eventId: source.eventId });
+    await fact([labPage!]);
+    const controlVault = await copyVault(vaultRoot);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    expect(retirable).toEqual(expect.arrayContaining([await noteCopy(gen2[2]!), await noteCopy(gen3[2]!)]));
+    expect(retirable).not.toContain(labPage);
+    expect(retirable).not.toContain(vitalsPage);
+    await retireAll(vaultRoot, classification);
+    // The earlier revisions still name the retired copies, which their records list.
+    await expectSameVaultReads(vaultRoot, controlVault);
+  });
+
+  it("retires more from a batch an earlier pass retired from, replacing its record with one listing both", async () => {
+    const vaultRoot = await createVault();
+    const { gen2 } = await seedDailyRuns(vaultRoot);
+    const controlVault = await copyVault(vaultRoot);
+    // The note's batch: its page and its attachment are both copies.
+    const batchDirectory = path.posix.dirname(gen2[2]!.manifestPath);
+    const recordPath = `${batchDirectory}/retired.json`;
+
+    // An earlier pass, under narrower rules, retired only the batch's pages.
+    const full = await classifyClinicalRawRetirement({ vaultRoot });
+    const pagesOnly = full.retirableBatches.map((batch) => ({ ...batch, files: batch.files.filter((file) => !file.relativePath.includes("/attachments/")) }))
+      .filter((batch) => batch.files.length > 0);
+    const attachments = retirablePaths(full).filter((file) => file.startsWith(`${batchDirectory}/attachments/`));
+    expect(attachments.length).toBeGreaterThan(0);
+    await retireClinicalRawBatches({ vaultRoot, batches: pagesOnly, retiredAt: "2026-12-07T00:00:00.000Z" });
+    const first = JSON.parse(await readFile(path.join(vaultRoot, recordPath), "utf8"));
+    expect(first.files.some((file: string) => file.startsWith("attachments/"))).toBe(false);
+
+    // The next pass retires the rest from the same batch, guarded by the record it read.
+    const next = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(retirablePaths(next)).toEqual(expect.arrayContaining(attachments));
+    expect(retirablePaths(next).filter((file) => !file.includes("/attachments/"))).toEqual([]);
+    expect(next.keptFileCounts.unreadable).toBeUndefined();
+    const batch = next.retirableBatches.find((candidate) => candidate.directory === batchDirectory)!;
+    expect(batch.retirement).toMatchObject({ sha256: sha256(await readFile(path.join(vaultRoot, recordPath))), files: first.files });
+    await retireAll(vaultRoot, next);
+    const replaced = JSON.parse(await readFile(path.join(vaultRoot, recordPath), "utf8"));
+    expect(replaced).toMatchObject({ schemaVersion: "murph.clinical-raw-retirement.v1", manifestSha256: gen2[2]!.manifestSha256, retiredAt: "2026-12-08T00:00:00.000Z" });
+    expect(replaced.files).toEqual([...first.files, ...attachments.map((file) => file.slice(batchDirectory.length + 1))].sort());
+    for (const file of attachments) expect(await exists(vaultRoot, file), file).toBe(false);
+    await expectSameVaultReads(vaultRoot, controlVault);
+    expect((await classifyClinicalRawRetirement({ vaultRoot })).retirableFileCount).toBe(0);
+  });
+
+  it("commits nothing when a batch's retirement record changed after classification, and never retargets a record it cannot read", async () => {
+    const vaultRoot = await createVault();
+    const { gen2 } = await seedDailyRuns(vaultRoot);
+    const batchDirectory = path.posix.dirname(gen2[2]!.manifestPath);
+    const recordPath = path.join(vaultRoot, batchDirectory, "retired.json");
+    const full = await classifyClinicalRawRetirement({ vaultRoot });
+    const ofBatch = full.retirableBatches.find((batch) => batch.directory === batchDirectory)!;
+    const [page, ...rest] = ofBatch.files;
+    await retireClinicalRawBatches({ vaultRoot, batches: [{ ...ofBatch, files: [page!] }], retiredAt: "2026-12-07T00:00:00.000Z" });
+
+    // Classified before the batch had a record: the commit is refused and nothing is deleted.
+    await expect(retireClinicalRawBatches({ vaultRoot, batches: [{ ...ofBatch, files: rest }], retiredAt: "2026-12-08T00:00:00.000Z" }))
+      .rejects.toThrow("Clinical raw batch changed before retirement commit.");
+    for (const file of rest) expect(await exists(vaultRoot, file.relativePath), file.relativePath).toBe(true);
+
+    // Classified before another writer touched the record: the commit is refused and nothing is deleted.
+    const next = await classifyClinicalRawRetirement({ vaultRoot });
+    const original = await readFile(recordPath);
+    await writeFile(recordPath, original.toString("utf8").replace("2026-12-07T00:00:00.000Z", "2026-12-07T00:00:01.000Z"));
+    await expect(retireAll(vaultRoot, next)).rejects.toThrow("Clinical raw batch changed before retirement commit.");
+    for (const file of rest) expect(await exists(vaultRoot, file.relativePath), file.relativePath).toBe(true);
+
+    // A record bound to another manifest leaves its batch a holder only.
+    await writeFile(recordPath, original.toString("utf8").replace(gen2[2]!.manifestSha256, "0".repeat(64)));
+    const unreadable = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(unreadable.retirableBatches.some((batch) => batch.directory === batchDirectory)).toBe(false);
+    expect(unreadable.targetBatchCount).toBe(full.targetBatchCount - 1);
   });
 
   it("retires an earlier rendered copy that a kept copy of the same document says the same as, but not the one its record compares with", async () => {
@@ -454,23 +550,29 @@ describe("clinical raw retirement", () => {
     expect(classification.keptFileCounts.pinned_dir).toBe(3);
   });
 
-  it("keeps a file whose content no kept copy holds, and never lets two candidates vouch for each other", async () => {
+  it("keeps a page whose content no kept copy holds, and the newest copy of such an attachment", async () => {
     const vaultRoot = await createVault();
     // Same value, different number lexeme: no ledger change, but not the same original JSON.
     const relexed = searchBundle([lab]).replace('"value":101', '"value":101.0');
     const changedHtml = Buffer.from("<html><body><p>Synthetic visit note</p><!-- regenerated --></body></html>");
     const variant = dailyPages({ labContent: relexed, noteHtml: changedHtml });
     // Gen 3 unbound too, so its copy is a candidate rather than a kept holder.
-    const { gen2 } = await seedDailyRuns(vaultRoot, variant, variant, false);
+    const { gen2, gen3 } = await seedDailyRuns(vaultRoot, variant, variant, false);
 
     const classification = await classifyClinicalRawRetirement({ vaultRoot });
     const retirable = retirablePaths(classification);
     const [labPage] = await manifestFiles(gen2[0]!.manifestPath, vaultRoot);
-    const noteAttachment = (await manifestFiles(gen2[2]!.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    const noteCopy = async (batch: { manifestPath: string }) => (await manifestFiles(batch.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
+    // Two candidate pages never vouch for each other.
     expect(retirable).not.toContain(labPage);
-    expect(retirable).not.toContain(noteAttachment);
     expect(classification.keptFileCounts.unproven_page).toBe(2);
-    expect(classification.keptFileCounts.unproven_attachment).toBe(2);
+    // Two candidate copies of one attachment: the newer stays and holds the older.
+    expect(retirable).toContain(await noteCopy(gen2[2]!));
+    expect(retirable).not.toContain(await noteCopy(gen3[2]!));
+    expect(classification.keptFileCounts.unproven_attachment).toBe(1);
+    const controlVault = await copyVault(vaultRoot);
+    await retireAll(vaultRoot, classification);
+    await expectSameVaultReads(vaultRoot, controlVault);
   });
 
   it("finds nothing retirable when pin state cannot be read", async () => {

@@ -54,13 +54,7 @@ export async function validateClinicalRawSnapshot(
     invalid("Clinical raw manifest path does not match its connection and retrieval identity.");
     return issues;
   }
-  const artifacts: Array<{ relativePath: string; sha256: string; byteSize?: number }> =
-    manifest.resourceFiles.map(file => ({ relativePath: `${directory}/${file.relativePath}`, sha256: file.sha256 }));
-  for (const attachment of manifest.documentAttachments ?? []) {
-    if (attachment.status === "downloaded") {
-      artifacts.push({ relativePath: `${directory}/${attachment.relativePath}`, sha256: attachment.sha256, byteSize: attachment.byteLength });
-    }
-  }
+  const artifacts = manifestArtifacts(directory, manifest);
   const retirementPath = `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`;
   const retired = rawFiles.includes(retirementPath)
     ? await readRetiredPaths(vaultRoot, manifestPath, retirementPath, directory, artifacts, invalid)
@@ -79,6 +73,50 @@ export async function validateClinicalRawSnapshot(
     if (issue) issues.push(issue);
   }
   return issues;
+}
+
+type ManifestArtifact = { relativePath: string; sha256: string; byteSize?: number };
+
+function manifestArtifacts(directory: string, manifest: ReturnType<typeof clinicalRawManifestSchema.parse>): ManifestArtifact[] {
+  const artifacts: ManifestArtifact[] =
+    manifest.resourceFiles.map(file => ({ relativePath: `${directory}/${file.relativePath}`, sha256: file.sha256 }));
+  for (const attachment of manifest.documentAttachments ?? []) {
+    if (attachment.status === "downloaded") {
+      artifacts.push({ relativePath: `${directory}/${attachment.relativePath}`, sha256: attachment.sha256, byteSize: attachment.byteLength });
+    }
+  }
+  return artifacts;
+}
+
+/**
+ * Whether a clinical raw file was retired on purpose: its batch's retirement
+ * record, bound to the batch manifest, lists it. An event revision that cited a
+ * copy before it was retired still names it. Each batch is read once per lookup.
+ */
+export function createRetiredClinicalRawLookup(vaultRoot: string): (relativePath: string) => Promise<boolean> {
+  const batches = new Map<string, Promise<ReadonlySet<string>>>();
+  return async (relativePath) => {
+    const directory = clinicalRawSnapshotDirectory(relativePath);
+    if (directory === null) return false;
+    const retired = batches.get(directory) ?? readBatchRetiredPaths(vaultRoot, directory);
+    batches.set(directory, retired);
+    return (await retired).has(relativePath);
+  };
+}
+
+async function readBatchRetiredPaths(vaultRoot: string, directory: string): Promise<ReadonlySet<string>> {
+  const manifestPath = `${directory}/manifest.json`;
+  let parsed: ReturnType<typeof clinicalRawManifestSchema.safeParse>;
+  try {
+    parsed = clinicalRawManifestSchema.safeParse(await readJsonFile(vaultRoot, manifestPath));
+  } catch {
+    return new Set();
+  }
+  if (!parsed.success || directory !== `raw/clinical/fhir/${parsed.data.connectionId}/${parsed.data.retrievalJobId}`) return new Set();
+  let valid = true;
+  const retired = await readRetiredPaths(vaultRoot, manifestPath, `${directory}/${CLINICAL_RAW_RETIREMENT_FILENAME}`, directory,
+    manifestArtifacts(directory, parsed.data), () => { valid = false; });
+  return valid ? retired : new Set();
 }
 
 /** A listed file must hold its manifest bytes; it may be absent only when its batch's retirement record lists it. */
