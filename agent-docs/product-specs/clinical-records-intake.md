@@ -973,17 +973,23 @@ attachment it downloaded to have the same original bytes as the one the active
 record's retrieval downloaded at the same position on the same cited page, and
 the active record must be a live record of the kind this read renders. Equal
 text is not enough: an extraction can read a document's original file, so
-markup a provider regenerates at each download is a change. The one exception
-is an XML clinical document summary that both downloads took from the
-provider's generated-summary query, whose copies differ only in the stamps its
-generator puts on each copy, each ignored only with evidence that it is one:
-the document's and its top-level sections' own unreferenced OID or UUID ids,
-its version and its parent's, its generation time, and author and signature
-times equal to that time. Every other attribute, all narrative and every entry,
-including entry and device ids, are still compared, and a summary that cannot
-be read strictly compares by bytes. Such a kept attachment carries the earlier
-download's hash, which keys its extraction cache and fact identities, so the
-summary is neither extracted nor applied again. A replayed import proves each
+markup a provider regenerates at each download is a change. There are two
+exceptions, each for a document both downloads took from the same query. An
+XML clinical document summary from the provider's generated-summary query
+differs between copies only in the stamps its generator puts on each copy, each
+ignored only with evidence that it is one: the document's and its top-level
+sections' own unreferenced OID or UUID ids, its version and its parent's, its
+generation time, and author and signature times equal to that time or up to a
+minute after it, in its offset. Every other attribute, all narrative and every
+entry, including entry and device ids, are still compared, and a summary that
+cannot be read strictly compares by bytes. An HTML or RTF clinical note from
+the notes query differs only in its citation anchors, which the provider names
+afresh on each download (`epiccitedata` or `epiccitedisp` and a UUID); an
+anchor is ignored only as an HTML `id` found once in the note, or as an RTF
+bookmark name found only at that bookmark's start and end. A note's XML, whose
+ids and dates a correction changes together, compares by bytes. Such a kept
+attachment carries the earlier download's hash, which keys its extraction cache
+and fact identities, so the document is neither extracted nor applied again. A replayed import proves each
 keep again against the record as it then stands. An attachment that failed to
 download this time is not compared. The import hands each kept document's
 attachments, with the kept revision, to its enrichment job, whose facts bind
@@ -1132,12 +1138,14 @@ A clinical raw batch may carry `retired.json`
 (`murph.clinical-raw-retirement.v1`). It binds the batch manifest's digest and
 lists manifest resource files and downloaded attachments that were deleted as
 copies of evidence kept elsewhere on the same connection, or as search pages
-that hold no resources. A regenerated summary counts as a copy of a kept one
-with the same content digest. Validation accepts
+that hold no resources. A regenerated summary or note counts as a copy of a
+kept one with the same content digest. Validation accepts
 those listed files as absent; every other manifest rule still applies. The
 hosted pass that writes it retires only copies from earlier retrievals that no
 event revision, receipt, repeat locator, active enrichment job or minimized
-document names; each connection's latest retrieval stays whole. It runs again
+document names. A document the cited page of a live record lists for that
+record also stays, since each sync compares a fresh download with it; each
+connection's latest retrieval stays whole. It runs again
 after any sync that stores a batch, when its rules change, and at least weekly.
 V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before

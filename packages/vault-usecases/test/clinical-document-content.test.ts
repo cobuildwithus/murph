@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { clinicalDocumentContentDigest, hasClinicalDocumentContentDigest } from "../src/clinical-document-content.js";
+import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "../src/clinical-document-content.js";
 
 // A synthetic summary: the stamps its generator puts on each copy, then clinical content.
 type SummaryParts = Partial<Record<"stamp" | "authored" | "period" | "act" | "device" | "value" | "taken" | "note" | "base" | "extra", string>>;
@@ -67,6 +67,20 @@ describe("clinical document content digest", () => {
     expect(digest(summary({ stamp: "20261129210000", period: "20261128" }))).not.toBe(digest(summary({ period: "20261124" })));
   });
 
+  it("agrees when the author and signature times fall a second after the generation time", () => {
+    // A generator that crosses a second while writing stamps the author and signature with the next one.
+    const timed = (stamp: string, generated: string, signed: string) => summary({ stamp, authored: signed })
+      .replace(`<effectiveTime value="${stamp}"/>`, `<effectiveTime value="${generated}"/>`)
+      .replace(`<time value='${stamp}'/>`, `<time value='${signed}'/>`);
+    const settled = timed("20261129210000", "20261129210000-0500", "20261129210000-0500");
+    expect(digest(timed("20261125061300", "20261125061359-0500", "20261125061400-0500"))).toBe(digest(settled));
+    expect(digest(timed("20261125061300", "20261125061300", "20261125061301"))).toBe(digest(timed("20261129210000", "20261129210000", "20261129210000")));
+    // Only up to a minute after, in the same offset, is the copy's own time.
+    for (const signed of ["20261125061401-0500", "20261125061259-0500", "20261125061301-0600", "20261125061301"]) {
+      expect(digest(timed("20261125061300", "20261125061300-0500", signed))).not.toBe(digest(settled));
+    }
+  });
+
   it("keeps an id that is referenced elsewhere, or carries an extension, or is not an OID or UUID", () => {
     // The first copy's entry points at its section; the second copy's section no longer matches it.
     const referenced = (stamp: string) => summary({ stamp, extra: '<reference value="1.2.840.20261125061300.1"/>' });
@@ -108,10 +122,59 @@ describe("clinical document content digest", () => {
     expect(clinicalDocumentContentDigest(Buffer.concat([Buffer.from(summary().slice(0, 60)), Buffer.from([0xff, 0xfe])]), "application/xml")).toBeNull();
   });
 
-  it("names the media types that can have a digest", () => {
-    expect(["application/xml", "text/xml", "application/xml; charset=utf-8", 'text/xml;charset="UTF-8"'].map(hasClinicalDocumentContentDigest))
-      .toEqual([true, true, true, true]);
-    expect(["text/html", "application/xml; charset=latin1", "application/xml; version=2"].map(hasClinicalDocumentContentDigest))
-      .toEqual([false, false, false]);
+  it("compares a summary's XML and a note's HTML or RTF by content, and every other document by bytes", () => {
+    const cases: Array<[string, string, boolean]> = [
+      ["document-references-summaries", "application/xml", true],
+      ["document-references-summaries", "text/xml", true],
+      ["document-references-summaries", "application/xml; charset=utf-8", true],
+      ["document-references-summaries", 'text/xml;charset="UTF-8"', true],
+      ["document-references-notes", "text/html", true],
+      ["document-references-notes", "text/html; charset=utf-8", true],
+      ["document-references-notes", "text/rtf", true],
+      ["document-references-notes", "application/rtf", true],
+      // A note's XML changes its ids and dates together when corrected.
+      ["document-references-notes", "application/xml", false],
+      ["document-references-summaries", "text/html", false],
+      ["documentreference", "text/html", false],
+      ["diagnostic-reports", "text/html", false],
+      ["document-references-notes", "text/html; charset=windows-1252", false],
+      ["document-references-notes", "text/plain", false],
+      ["document-references-summaries", "application/xml; charset=latin1", false],
+      ["document-references-summaries", "application/xml; version=2", false],
+    ];
+    expect(cases.map(([query, mediaType]) => isRerenderedClinicalDocument(query, mediaType))).toEqual(cases.map(([, , expected]) => expected));
+  });
+});
+
+describe("clinical note content digest", () => {
+  // A synthetic rendered note: Epic names each citation anchor afresh on every download.
+  const anchor = (copy: number, index: number, kind = "data") => `epiccite${kind}${copy}f1c2d3e-0000-4000-8000-${String(index).padStart(12, "0")}`;
+  const html = (copy: number, { text = "Seen for a follow-up visit.", extra = "" } = {}) => `<html><body><p>${text}</p>`
+    + `<p><span id="${anchor(copy, 1)}">Plan</span> and <span id="${anchor(copy, 2, "disp")}">orders</span></p>${extra}</body></html>`;
+  const rtf = (copy: number, { text = "Seen for a follow-up visit.", extra = "" } = {}) => `{\\rtf1\\ansi {\\*\\bkmkstart ${anchor(copy, 1)}}${text}`
+    + `{\\*\\bkmkend ${anchor(copy, 1)}}${extra}\\par}`;
+
+  it("agrees for copies that differ only in their citation anchors", () => {
+    expect(digest(html(1), "text/html")).toMatch(/^[a-f0-9]{64}$/u);
+    expect(digest(html(2), "text/html")).toBe(digest(html(1), "text/html"));
+    expect(digest(rtf(2), "text/rtf")).toBe(digest(rtf(1), "text/rtf"));
+    // An HTML and an RTF copy of the same note never share a digest.
+    expect(digest(rtf(1), "text/html")).not.toBe(digest(rtf(1), "text/rtf"));
+  });
+
+  it("differs for changed text, or an anchor something links to", () => {
+    expect(digest(html(2, { text: "Seen for a new visit." }), "text/html")).not.toBe(digest(html(1), "text/html"));
+    const linked = (copy: number) => html(copy, { extra: `<a href="#${anchor(copy, 1)}">Plan</a>` });
+    expect(digest(linked(2), "text/html")).not.toBe(digest(linked(1), "text/html"));
+  });
+
+  it("compares an anchor outside an id, or a bookmark named again, and any other id", () => {
+    const loose = (copy: number) => `<html><body><p>See ${anchor(copy, 1)}</p></body></html>`;
+    expect(digest(loose(2), "text/html")).not.toBe(digest(loose(1), "text/html"));
+    const other = (copy: number) => `<html><body><p id="note${copy}f1c2d3e-0000-4000-8000-000000000001">Seen.</p></body></html>`;
+    expect(digest(other(2), "text/html")).not.toBe(digest(other(1), "text/html"));
+    const renamed = (copy: number) => rtf(copy, { extra: `{\\field ${anchor(copy, 1)}}` });
+    expect(digest(renamed(2), "text/rtf")).not.toBe(digest(renamed(1), "text/rtf"));
+    expect(digest(rtf(2, { text: "Seen for a new visit." }), "text/rtf")).not.toBe(digest(rtf(1), "text/rtf"));
   });
 });

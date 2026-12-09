@@ -28,7 +28,7 @@ import {
 } from "@murphai/core";
 import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 
-import { CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest, hasClinicalDocumentContentDigest } from "./clinical-document-content.ts";
+import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./clinical-document-content.ts";
 
 /**
  * Retirement of duplicate clinical raw files, one file at a time.
@@ -39,8 +39,10 @@ import { CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest,
  * in a later copy. Those files are retired: deleted, with a `retired.json` beside the
  * batch manifest recording which listed files were removed on purpose. Each
  * connection's latest retrieval is kept whole, so the newest copy always stays.
- * A generated summary is held by a kept copy that says the same: its generator
- * stamps each download, so no two copies share bytes.
+ * A rendered summary or note is held by a kept copy that says the same: its
+ * renderer stamps each download, so no two copies share bytes. The documents a
+ * live record's page lists for it stay, since each sync compares a fresh
+ * download with them.
  */
 
 // The name predates the standing pass. Runtimes before it skip whenever this file exists.
@@ -81,6 +83,8 @@ export interface RetirableClinicalFile {
   relativePath: string;
   sha256: string;
   byteLength: number;
+  /** For a document, the pages and resources that list it, so the recheck sees a record that now names one. */
+  documents?: string[];
 }
 
 export interface RetirableClinicalBatch {
@@ -105,6 +109,8 @@ type InterruptCheck = () => void;
 
 interface Pins {
   eventFiles: Set<string>;
+  /** Each live record's evidence page and resource, as `documentKey` writes them. */
+  liveDocuments: Set<string>;
   receiptFiles: Set<string>;
   dirs: Set<string>;
   unreadable: boolean;
@@ -115,8 +121,10 @@ interface ListedFile {
   sha256: string;
   byteLength?: number;
   kind: "page" | "attachment";
-  /** A generated summary: another copy of the same document with the same content digest also holds it. */
-  summary?: { resourceId: string; mediaType: string };
+  /** The pages and resources that list this document, as `documentKey` writes them. */
+  documents?: string[];
+  /** A rendered summary or note: another copy of the same document with the same content digest also holds it. */
+  rendered?: { resourceId: string; mediaType: string };
 }
 
 interface RawBatch {
@@ -130,7 +138,7 @@ interface RawBatch {
 interface HolderIndex {
   resourceDigests: Set<string>;
   attachmentPaths: Map<string, string[]>;
-  summaryKeys: Set<string>;
+  renderedKeys: Set<string>;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
@@ -171,6 +179,9 @@ function batchDirectoryOf(relativePath: string): string | null {
   return clinicalFhirManifestPathSchema.safeParse(`${directory}/manifest.json`).success ? directory : null;
 }
 
+/** A page and the resource it lists a document for, as a record's evidence names them. */
+const documentKey = (pagePath: string, sourceLabel: string) => JSON.stringify([pagePath, sourceLabel]);
+
 function increment(counts: Partial<Record<ClinicalRawKeepReason, number>>, reason: ClinicalRawKeepReason): void {
   counts[reason] = (counts[reason] ?? 0) + 1;
 }
@@ -201,12 +212,36 @@ async function vaultFileExists(vaultRoot: string, relativePath: string): Promise
 // Pins: anything that names a raw file keeps it.
 
 async function collectEventPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
+  const latest = new Map<string, LedgerDocuments>();
   for (const relativePath of await listEventLedgerShardPaths(vaultRoot)) {
     checkInterrupt();
     for (const record of await readEventLedgerShardRecords({ vaultRoot, relativePath })) {
       for (const referencedPath of collectEventRawReferencePaths(record)) pins.eventFiles.add(referencedPath);
+      const revision = ledgerDocuments(record);
+      if (!revision || (revision.documents.length === 0 && !latest.has(revision.id))) continue;
+      if ((latest.get(revision.id)?.revision ?? -1) <= revision.revision) latest.set(revision.id, revision);
     }
   }
+  for (const { live, documents } of latest.values()) {
+    if (live) for (const key of documents) pins.liveDocuments.add(key);
+  }
+}
+
+type LedgerDocuments = { id: string; revision: number; live: boolean; documents: string[] };
+
+const field = (value: unknown, key: string): unknown => typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
+
+/** A ledger revision's record id, whether it is live, and the documents its evidence names. */
+function ledgerDocuments(record: unknown): LedgerDocuments | null {
+  const id = field(record, "id");
+  if (typeof id !== "string") return null;
+  const lifecycle = field(record, "lifecycle");
+  const evidence = field(record, "evidence");
+  const documents = (Array.isArray(evidence) ? evidence : []).flatMap((item: unknown) => {
+    const [rawRef, sourceLabel] = [field(item, "rawRef"), field(item, "sourceLabel")];
+    return typeof rawRef === "string" && typeof sourceLabel === "string" && sourceLabel.includes("/") ? [documentKey(rawRef, sourceLabel)] : [];
+  });
+  return { id, revision: Number(field(lifecycle, "revision") ?? 0), live: field(lifecycle, "state") !== "deleted", documents };
 }
 
 async function collectReceiptPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
@@ -267,7 +302,7 @@ async function collectEnrichmentPins(vaultRoot: string, pins: Pins, checkInterru
 }
 
 async function collectPins(vaultRoot: string, checkInterrupt: InterruptCheck): Promise<Pins> {
-  const pins: Pins = { eventFiles: new Set(), receiptFiles: new Set(), dirs: new Set(), unreadable: false };
+  const pins: Pins = { eventFiles: new Set(), liveDocuments: new Set(), receiptFiles: new Set(), dirs: new Set(), unreadable: false };
   try {
     await collectEventPins(vaultRoot, pins, checkInterrupt);
     await collectReceiptPins(vaultRoot, pins, checkInterrupt);
@@ -295,29 +330,37 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
     sha256: file.sha256,
     kind: "page",
   }));
-  // Each document is a summary by the query of the page that lists it.
-  const summaryPages = new Set(manifest.resourceFiles.flatMap((file) =>
-    "queryScopeId" in file && CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(String(file.queryScopeId)) ? [file.sha256] : []));
   for (const attachment of manifest.documentAttachments ?? []) {
-    if (attachment.status !== "downloaded") continue;
-    listed.push({
-      relativePath: `${directory}/${attachment.relativePath}`,
-      sha256: attachment.sha256,
-      byteLength: attachment.byteLength,
-      kind: "attachment",
-      ...(summaryPages.has(attachment.parentPageSha256) && hasClinicalDocumentContentDigest(attachment.mediaType)
-        ? { summary: { resourceId: attachment.resourceId, mediaType: attachment.mediaType } } : {}),
-    });
+    if (attachment.status === "downloaded") listed.push(listedAttachment(directory, manifest, attachment));
   }
   const byPath = new Map<string, ListedFile>();
   for (const file of listed) {
     const existing = byPath.get(file.relativePath);
     if (existing && existing.sha256 !== file.sha256) return null;
-    // A file two documents share is a summary only when both are the same document.
-    if (existing && existing.summary?.resourceId !== file.summary?.resourceId) delete existing.summary;
+    if (existing) {
+      existing.documents = [...existing.documents ?? [], ...file.documents ?? []];
+      // A file two documents share is rendered only when both are the same document.
+      if (existing.rendered?.resourceId !== file.rendered?.resourceId) delete existing.rendered;
+    }
     byPath.set(file.relativePath, existing ?? file);
   }
   return [...byPath.values()];
+}
+
+type DownloadedRawAttachment = Extract<NonNullable<ClinicalRawManifest["documentAttachments"]>[number], { status: "downloaded" }>;
+
+/** A downloaded document, the document key of the page that lists it, and whether that page's query renders it again. */
+function listedAttachment(directory: string, manifest: ClinicalRawManifest, attachment: DownloadedRawAttachment): ListedFile {
+  const page = manifest.resourceFiles.find((file) => file.sha256 === attachment.parentPageSha256 && file.resourceType === attachment.resourceType);
+  const rendered = page !== undefined && "queryScopeId" in page && isRerenderedClinicalDocument(page.queryScopeId, attachment.mediaType);
+  return {
+    relativePath: `${directory}/${attachment.relativePath}`,
+    sha256: attachment.sha256,
+    byteLength: attachment.byteLength,
+    kind: "attachment",
+    documents: page ? [documentKey(`${directory}/${page.relativePath}`, `${attachment.resourceType}/${attachment.resourceId}`)] : [],
+    ...(rendered ? { rendered: { resourceId: attachment.resourceId, mediaType: attachment.mediaType } } : {}),
+  };
 }
 
 async function readRawBatch(vaultRoot: string, directory: string): Promise<RawBatch | null> {
@@ -447,10 +490,10 @@ async function readVerifiedListedFile(vaultRoot: string, file: ListedFile): Prom
   return bytes;
 }
 
-/** A summary's document and the content digest of its verified bytes; null for any other file. */
-function summaryKey(file: ListedFile, bytes: Buffer): string | null {
-  const digest = file.summary ? clinicalDocumentContentDigest(bytes, file.summary.mediaType) : null;
-  return digest === null ? null : JSON.stringify([file.summary!.resourceId, digest]);
+/** A rendered document and the content digest of its verified bytes; null for any other file. */
+function renderedKey(file: ListedFile, bytes: Buffer): string | null {
+  const digest = file.rendered ? clinicalDocumentContentDigest(bytes, file.rendered.mediaType) : null;
+  return digest === null ? null : JSON.stringify([file.rendered!.resourceId, digest]);
 }
 
 async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile): Promise<void> {
@@ -459,11 +502,11 @@ async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile
     const paths = index.attachmentPaths.get(file.sha256) ?? [];
     paths.push(file.relativePath);
     index.attachmentPaths.set(file.sha256, paths);
-    // Summaries are read now: their digest needs the bytes.
-    if (!file.summary) return;
+    // Rendered documents are read now: their digest needs the bytes.
+    if (!file.rendered) return;
     const bytes = await readVerifiedListedFile(vaultRoot, file);
-    const key = bytes ? summaryKey(file, bytes) : null;
-    if (key) index.summaryKeys.add(key);
+    const key = bytes ? renderedKey(file, bytes) : null;
+    if (key) index.renderedKeys.add(key);
     return;
   }
   const bytes = await readVerifiedListedFile(vaultRoot, file);
@@ -507,16 +550,16 @@ function isTarget(batch: RawBatch, latestFetchedAtMs: number): boolean {
   return !batch.retired && batch.fetchedAtMs < latestFetchedAtMs;
 }
 
-function pinReason(relativePath: string, directory: string, pins: Pins): ClinicalRawKeepReason | null {
+function pinReason(file: Pick<ListedFile, "relativePath" | "documents">, directory: string, pins: Pins): ClinicalRawKeepReason | null {
   if (pins.dirs.has(directory)) return "pinned_dir";
-  if (pins.eventFiles.has(relativePath)) return "event_ref";
-  if (pins.receiptFiles.has(relativePath)) return "receipt_ref";
+  if (pins.eventFiles.has(file.relativePath) || file.documents?.some((key) => pins.liveDocuments.has(key))) return "event_ref";
+  if (pins.receiptFiles.has(file.relativePath)) return "receipt_ref";
   return null;
 }
 
 /** Splits every batch's files into kept holders and target candidates, counting why target files stay. */
 async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
-  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), summaryKeys: new Set() };
+  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), renderedKeys: new Set() };
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
   // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
@@ -530,7 +573,7 @@ async function splitConnectionFiles(batches: Array<RawBatch | null>, context: Co
     const target = isTarget(batch, latestFetchedAtMs);
     if (target) targetBatchCount += 1;
     for (const file of batch.files) {
-      const reason = target ? pinReason(file.relativePath, batch.directory, context.pins) : null;
+      const reason = target ? pinReason(file, batch.directory, context.pins) : null;
       if (target && reason === null) {
         candidates.push({ batch, file });
         continue;
@@ -551,10 +594,10 @@ async function proveCandidate(
   if (await vaultFileExists(context.vaultRoot, `${file.relativePath}.storage.json`)) return "sidecar";
   const bytes = await readVerifiedListedFile(context.vaultRoot, file);
   if (!bytes) return "unreadable";
-  const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length };
+  const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length, ...(file.documents?.length ? { documents: file.documents } : {}) };
   if (file.kind === "attachment") {
-    const key = summaryKey(file, bytes);
-    return (key !== null && holders.summaryKeys.has(key))
+    const key = renderedKey(file, bytes);
+    return (key !== null && holders.renderedKeys.has(key))
       || await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
       ? retirable : "unproven_attachment";
   }
@@ -657,7 +700,7 @@ export async function recheckClinicalRawRetirementUnderLocks(input: {
     const pins = await collectPins(input.vaultRoot, createInterruptCheck(input.signal, input.shouldYield));
     if (pins.unreadable) throw new ClinicalRawRetirementPinsUnreadableError();
     return input.classification.retirableBatches.flatMap((batch) => {
-      const files = batch.files.filter((file) => pinReason(file.relativePath, batch.directory, pins) === null);
+      const files = batch.files.filter((file) => pinReason(file, batch.directory, pins) === null);
       return files.length > 0 ? [{ ...batch, files }] : [];
     });
   });

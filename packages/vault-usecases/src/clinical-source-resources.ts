@@ -9,9 +9,7 @@ import {
 import { compareIsoTimestampsAscending, isWritableIsoDateTime, type EventImportDecision, type EventRecord } from "@murphai/contracts";
 import { findEventsByExternalRefs, readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "@murphai/core";
 
-import {
-  CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest, hasClinicalDocumentContentDigest,
-} from "./clinical-document-content.ts";
+import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./clinical-document-content.ts";
 
 export { readAttestedClinicalPage } from "@murphai/core";
 
@@ -23,7 +21,7 @@ type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string };
  * A document attachment of this retrieval whose parent kept an earlier revision
  * with the same content. `sha256` names the earlier download's bytes when this
  * copy differs only in what its renderer restamps: the facts and extraction stay
- * keyed by those bytes, so the unchanged summary is not read again.
+ * keyed by those bytes, so the unchanged document is not read again.
  */
 export type ClinicalKeptAttachment = { attachmentIndex: number; revision: string; sha256?: string };
 type KeptDocument = { index: number; sha256?: string };
@@ -55,11 +53,10 @@ export function createClinicalSourceDigests(vaultRoot: string, binding: SourceBi
 
 const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
 
-/** Whether a download came from a query whose documents are generated again on each download. */
-function generatedSummary({ manifest }: AttestedManifest, attachment: DownloadedAttachment): boolean {
+/** Whether a download is rendered again on each download, by the query that returned it and its media type. */
+function rerendered({ manifest }: AttestedManifest, attachment: DownloadedAttachment): boolean {
   const page = manifest.resourceFiles.find((file) => file.sha256 === attachment.parentPageSha256 && file.resourceType === attachment.resourceType);
-  return page !== undefined && "queryScopeId" in page && typeof page.queryScopeId === "string"
-    && CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(page.queryScopeId);
+  return page !== undefined && "queryScopeId" in page && isRerenderedClinicalDocument(page.queryScopeId, attachment.mediaType);
 }
 
 type DocumentDigests = (attested: AttestedManifest, attachment: DownloadedAttachment) => Promise<string | null>;
@@ -81,16 +78,16 @@ function clinicalDocumentDigests(vaultRoot: string): DocumentDigests {
 }
 
 // Any extraction can read a document's original bytes, so equal facts need equal
-// bytes. The one exception is a generated clinical summary whose two copies
-// differ only in the stamps its generator puts on each download: the copy's
-// own ids, version and generation time, never clinical content.
+// bytes. The one exception is a rendered clinical summary or note whose two
+// copies differ only in the stamps its renderer puts on each download: the
+// copy's own ids, version, generation time and citation anchors, never
+// clinical content.
 async function sameClinicalDocument(digests: DocumentDigests, earlier: { attested: AttestedManifest; attachment: ClinicalDocumentAttachment },
   current: { attested: AttestedManifest; attachment: DownloadedAttachment }): Promise<boolean> {
   const [before, after] = [earlier.attachment, current.attachment];
   if (before.status !== "downloaded" || before.mediaType !== after.mediaType) return false;
   if (before.sha256 === after.sha256) return before.byteLength === after.byteLength;
-  if (!hasClinicalDocumentContentDigest(after.mediaType) || !generatedSummary(earlier.attested, before)
-    || !generatedSummary(current.attested, after)) return false;
+  if (!rerendered(earlier.attested, before) || !rerendered(current.attested, after)) return false;
   const [a, b] = await Promise.all([digests(earlier.attested, before), digests(current.attested, after)]);
   return a !== null && a === b;
 }

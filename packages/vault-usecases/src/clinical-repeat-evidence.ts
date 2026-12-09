@@ -10,7 +10,7 @@ import {
 import { readAttestedClinicalManifest, readBoundedClinicalFile, readClinicalChangeReceipt, resolveVaultPathOnDisk } from "@murphai/core";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import * as z from "@murphai/contracts/zod-runtime";
-import { CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest } from "./clinical-document-content.ts";
+import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./clinical-document-content.ts";
 import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
 import type { ClinicalFhirSnapshotAttachment, ClinicalFhirSnapshotImportInput, ClinicalFhirSnapshotImportResult } from "./clinical-records.ts";
 
@@ -59,32 +59,33 @@ const documentSlot = ({ parentPageSha256: _page, ...attachment }: ClinicalDocume
 
 /**
  * Each fresh download holds the retained download's bytes, at the same place
- * in both pages. The one exception is a generated clinical summary whose two
- * copies differ only in the stamps its generator puts on each download. The
+ * in both pages. The one exception is a rendered clinical summary or note whose
+ * two copies differ only in the stamps its renderer puts on each download. The
  * page then keeps the earlier copy, as an import keeps it for the record.
  */
 async function sameDownloads(input: ClinicalFhirSnapshotImportInput, current: Manifest, retained: Manifest, manifestPath: string) {
   const [fresh, kept] = [current.documentAttachments ?? [], retained.documentAttachments ?? []];
   if (fresh.length !== kept.length) return false;
   const supplied = new Map(input.attachments?.map(attachment => [attachment.relativePath, attachment]));
-  const generated = CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES.has(input.pages[0]!.queryScopeId);
   for (const [index, earlier] of kept.entries()) {
     const later = fresh[index]!;
     if (earlier.parentPageSha256 !== retained.resourceFiles[0]!.sha256 || later.parentPageSha256 !== current.resourceFiles[0]!.sha256
       || !isDeepStrictEqual(documentSlot(earlier), documentSlot(later))) return false;
-    if (earlier.status === "downloaded" && later.status === "downloaded" && !await sameDocument(input.vaultRoot,
-      path.posix.join(path.posix.dirname(manifestPath), earlier.relativePath), earlier, later, supplied.get(later.relativePath), generated)) return false;
+    if (earlier.status !== "downloaded" || later.status !== "downloaded") continue;
+    const rerendered = isRerenderedClinicalDocument(input.pages[0]!.queryScopeId, later.mediaType);
+    if (!await sameDocument(input.vaultRoot, path.posix.join(path.posix.dirname(manifestPath), earlier.relativePath),
+      earlier, later, supplied.get(later.relativePath), rerendered)) return false;
   }
   return true;
 }
 
 async function sameDocument(vaultRoot: string, rawRef: string, earlier: Downloaded, later: Downloaded,
-  file: ClinicalFhirSnapshotAttachment | undefined, generated: boolean) {
+  file: ClinicalFhirSnapshotAttachment | undefined, rerendered: boolean) {
   if (!file) return false;
   const stored = await readClinicalStoredDocument({ vaultRoot, source: { ...earlier, rawRef } });
   if (earlier.sha256 === later.sha256 && earlier.byteLength === later.byteLength) return true;
-  // A minimized copy no longer has the summary's original text to compare.
-  const bytes = generated && !stored.receipt ? decodeClinicalDocumentBase64(file.contentBase64) : null;
+  // A minimized copy no longer has the document's original text to compare.
+  const bytes = rerendered && !stored.receipt ? decodeClinicalDocumentBase64(file.contentBase64) : null;
   if (!bytes || bytes.length !== later.byteLength || hashClinicalDocumentBytes(bytes) !== later.sha256) return false;
   const digest = clinicalDocumentContentDigest(stored.bytes, earlier.mediaType);
   return digest !== null && digest === clinicalDocumentContentDigest(bytes, later.mediaType);

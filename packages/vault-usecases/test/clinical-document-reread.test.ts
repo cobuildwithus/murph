@@ -144,14 +144,20 @@ const countPlanned = async (vaultRoot: string, jobId: string) =>
 const html = (body: string): Download => ({ status: "downloaded", mediaType: "text/html", body: `<html><body><p>${body}</p></body></html>` });
 // A generated clinical summary. Its generator stamps each copy with its own
 // ids, version and generation time; the entry carries the clinical data.
-const summary = (stamp: string, { body = "Heart rate 70 bpm.", value = "70", taken = "20200312", query = "document-references-summaries" } = {}): Download => ({
+const summary = (stamp: string, { body = "Heart rate 70 bpm.", value = "70", taken = "20200312", query = "document-references-summaries", authored = stamp } = {}): Download => ({
   status: "downloaded", mediaType: "application/xml", query,
   body: `<?xml version="1.0" encoding="UTF-8"?><ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/>`
-    + `<effectiveTime value="${stamp}"/><versionNumber value="${stamp.slice(-4)}"/><author><time value="${stamp}"/></author>`
+    + `<effectiveTime value="${stamp}"/><versionNumber value="${stamp.slice(-4)}"/><author><time value="${authored}"/></author>`
     + `<legalAuthenticator><time value="${stamp}"/></legalAuthenticator><component><structuredBody><component><section>`
     + `<id root="1.2.840.${stamp}.1"/><text>${body}</text><entry><observation><id root="1.2.840.114350.7"/>`
     + `<effectiveTime value="${taken}"/><value value="${value}" unit="/min"/></observation></entry></section></component>`
     + `</structuredBody></component></ClinicalDocument>`,
+});
+
+// A clinical note as Epic renders it, naming its citation anchor afresh on each download.
+const renderedNote = (copy: number): Download => ({
+  status: "downloaded", mediaType: "text/html", query: "document-references-notes",
+  body: `<html><body><p>Heart rate 70 bpm.</p><p><span id="epiccitedata${copy}f1c2d3e-0000-4000-8000-000000000001">Plan</span></p></body></html>`,
 });
 
 const first = "2026-11-25T06:13:00.000Z";
@@ -211,14 +217,20 @@ describe("later retrievals of unchanged clinical documents", () => {
     expect(rebuiltFact?.attributes.occurredAt).toMatch(new RegExp(`^${day}`, "u"));
   });
 
-  it("keeps a summary whose copy differs only in what its renderer restamps, and reads nothing again", async () => {
+  it.each([
+    { name: "a summary", copy: (index: number) => summary(["20261125061300", "20261129210000", "20261201210000"][index]!) },
+    // Its generator crossed a second while writing the later copies.
+    { name: "a summary signed a second after it was generated", copy: (index: number) => summary(
+      ["20261125061300", "20261129205959", "20261201210000"][index]!, { authored: ["20261125061300", "20261129210000", "20261201210001"][index]! }) },
+    { name: "a note", copy: renderedNote },
+  ])("keeps $name whose copy differs only in what its renderer restamps, and reads nothing again", async ({ copy }) => {
     const vaultRoot = await vault();
-    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, summary("20261125061300"));
+    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, copy(0));
     await extractAndApply(vaultRoot, initial);
     const facts = await liveFacts(vaultRoot);
     expect(facts).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
-    for (const [index, [fetchedAt, stamp]] of [[later, "20261129210000"], ["2026-12-01T21:00:00.000Z", "20261201210000"]].entries()) {
-      const reread = await retrieve(vaultRoot, `synthetic-retrieval-${index + 2}`, fetchedAt!, summary(stamp!));
+    for (const [index, fetchedAt] of [later, "2026-12-01T21:00:00.000Z"].entries()) {
+      const reread = await retrieve(vaultRoot, `synthetic-retrieval-${index + 2}`, fetchedAt, copy(index + 1));
       expect(reread.sha256).not.toBe(initial.sha256);
       expect(reread.imported.canonical).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
       // Each later copy is compared with the download the kept record came from.
@@ -594,9 +606,9 @@ describe("a daily retrieval that repeats a generated summary", () => {
     assertCurrent: async () => {},
   });
 
-  // Only a query whose documents are generated on each download takes the stamp rule.
-  it.each([["document-references-summaries", true], ["document-references-notes", false]] as const)(
-    "keeps the earlier copy of a %s download only when its generator's stamps changed", async (query, kept) => {
+  // Only a summary takes the stamp rule: a note's XML changes its ids and dates together when corrected.
+  it.each([["document-references-summaries", true], ["document-references-notes", false], ["documentreference", false]] as const)(
+    "keeps the earlier copy of a %s download only when its renderer's stamps changed", async (query, kept) => {
       const vaultRoot = await vault();
       const imported = await importClinicalFhirSnapshot(daily(vaultRoot, 1, first, summary("20261125061300", { query })), 0);
       const { jobId } = await enqueueClinicalEnrichment({ vaultRoot, manifestPath: imported.manifestPath, manifestSha256: imported.manifestSha256 });
