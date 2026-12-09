@@ -10,8 +10,10 @@ import { createHash } from "node:crypto";
 // - a top-level entry act's id on the same terms, but only as a UUID, which a
 //   generator mints per copy: an OID names a record other documents can cite;
 // - the document's version and its parent document's version, as digits;
-// - the document's generation time, author and signature times equal to it,
-//   and the end of the period it covers when that is the generation date.
+// - the document's generation time, author and signature times equal to it or
+//   up to a minute after it (a generator that crosses a second while writing
+//   stamps them a second later), and the end of the period it covers when that
+//   is the generation date.
 // Everything else is compared: other entry ids and entries, every other
 // attribute, narrative, comments, processing instructions and embedded media.
 type Stamp = { attribute: "root" | "value"; evidence: "identifier" | "uuid" | "version" | "generated" | "generatedCopy" | "generatedDate" };
@@ -37,6 +39,15 @@ const IDENTIFIER = /^(?:[0-2](?:\.(?:0|[1-9][0-9]*))+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]
 const UUID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/u;
 const VERSION = /^[0-9]{1,9}$/u;
 const TIMESTAMP = /^[0-9]{4,14}(?:\.[0-9]{1,4})?(?:[+-][0-9]{4})?$/u;
+const WHOLE_SECOND = /^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([+-][0-9]{4})?$/u;
+const MAX_STAMP_DELAY_MS = 60_000;
+
+// Epic renders a clinical note again on each download and names each citation
+// anchor afresh: `epiccitedata` or `epiccitedisp` and a new UUID. Across real
+// downloads of unchanged notes, only these differed. An anchor is left out only
+// where it names nothing else: in HTML, an `id` value found once in the note; in
+// RTF, a bookmark name found only at that bookmark's start and end.
+const NOTE_ANCHOR = /epiccite(?:data|disp)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu;
 
 // Strict on purpose: anything outside this shape has no digest. No DTD (so no
 // entities it could define), and no `<` or `>` inside an attribute value, so a
@@ -47,31 +58,48 @@ const ATTRIBUTE = /\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu;
 type Attribute = { value: string; start: number };
 type Blank = { start: number; end: number; identifier?: "searched" | "counted" };
 
-/**
- * The queries that return documents generated again on each download (Epic's
- * `summary-document` category; see the web app's Epic policy). A stored
- * document whose bytes change was edited, so only these take the stamp rule. A
- * renamed scope only makes summaries compare by bytes again.
- */
-export const CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES: ReadonlySet<string> = new Set(["document-references-summaries"]);
+type ContentFormat = "xml" | "html" | "rtf";
 
-/** Whether a document of this media type can have a content digest: XML, in UTF-8 if a charset is named. */
-export function hasClinicalDocumentContentDigest(mediaType: string): boolean {
+/** XML, HTML or RTF, in UTF-8 if a charset is named; null for any other document. */
+function contentFormat(mediaType: string): ContentFormat | null {
   const [type, ...parameters] = mediaType.split(";").map((part) => part.trim().toLowerCase());
-  return (type === "application/xml" || type === "text/xml")
-    && parameters.every((parameter) => /^charset=(?:utf-8|"utf-8")$/u.test(parameter));
+  if (!parameters.every((parameter) => /^charset=(?:utf-8|"utf-8")$/u.test(parameter))) return null;
+  if (type === "application/xml" || type === "text/xml") return "xml";
+  if (type === "text/html") return "html";
+  return type === "text/rtf" || type === "application/rtf" ? "rtf" : null;
 }
 
 /**
- * A digest of what a clinical document summary says, leaving out only the
- * stamps its generator puts on each copy, so two downloads of an unchanged
- * summary agree. Null for any other document, and for a summary that cannot be
- * read strictly: those compare by their exact bytes.
+ * Whether a document Epic returned for this query is rendered again on each
+ * download, so it compares by its content digest: a summary (category
+ * `summary-document`) as XML, and a clinical note as HTML or RTF (see the web
+ * app's Epic policy). A stored document changes its bytes only when edited, so
+ * a note's XML, whose ids and dates a correction changes together, and every
+ * other query compare by bytes. A renamed scope only makes its documents
+ * compare by bytes again.
+ */
+export function isRerenderedClinicalDocument(queryScopeId: unknown, mediaType: string): boolean {
+  const format = contentFormat(mediaType);
+  if (queryScopeId === "document-references-summaries") return format === "xml";
+  return queryScopeId === "document-references-notes" && (format === "html" || format === "rtf");
+}
+
+/**
+ * A digest of what a rendered clinical document says, leaving out only the
+ * stamps its renderer puts on each copy, so two downloads of an unchanged
+ * summary or note agree. Null for any other document, and for a summary that
+ * cannot be read strictly: those compare by their exact bytes.
  */
 export function clinicalDocumentContentDigest(bytes: Uint8Array, mediaType: string): string | null {
-  const text = hasClinicalDocumentContentDigest(mediaType) ? decodeUtf8(bytes) : null;
-  const blanks = text === null ? null : findStamps(text);
-  if (text === null || blanks === null) return null;
+  const format = contentFormat(mediaType);
+  const text = format === null ? null : decodeUtf8(bytes);
+  if (text === null) return null;
+  return format === "xml" ? summaryDigest(text) : noteDigest(text, format!);
+}
+
+function summaryDigest(text: string): string | null {
+  const blanks = findStamps(text);
+  if (blanks === null) return null;
   if (blanks.filter((blank) => blank.identifier === "searched").length > MAX_IDENTIFIERS) return null;
   // An id referenced elsewhere in the document, in any spelling, is part of what it says.
   const references = blanks.some((blank) => blank.identifier) ? decodeCharacterReferences(text).toLowerCase() : "";
@@ -90,6 +118,30 @@ export function clinicalDocumentContentDigest(bytes: Uint8Array, mediaType: stri
     last = end;
   }
   return hash.update(text.slice(last)).digest("hex");
+}
+
+/** The text between the note's citation anchors, so equal digests mean equal text everywhere else. */
+function noteDigest(text: string, format: "html" | "rtf"): string {
+  // An anchor referenced elsewhere, in any spelling, is part of what the note says.
+  const references = (format === "html" ? decodeCharacterReferences(text) : text).toLowerCase();
+  const counts = new Map<string, number>();
+  for (const [anchor] of references.matchAll(NOTE_ANCHOR)) counts.set(anchor, (counts.get(anchor) ?? 0) + 1);
+  const segments: string[] = [];
+  let last = 0;
+  for (const match of text.matchAll(NOTE_ANCHOR)) {
+    const [anchor] = match;
+    const start = match.index!;
+    const end = start + anchor.length;
+    const before = text.slice(Math.max(0, start - 11), start);
+    const named = format === "html"
+      ? counts.get(anchor) === 1 && before.endsWith(' id="') && text[end] === '"'
+      : counts.get(anchor) === 2 && /\\bkmk(?:start|end) $/u.test(before) && text[end] === "}";
+    if (!named) continue;
+    segments.push(text.slice(last, start));
+    last = end;
+  }
+  segments.push(text.slice(last));
+  return createHash("sha256").update(JSON.stringify([format, segments])).digest("hex");
 }
 
 function decodeCharacterReferences(text: string): string {
@@ -171,7 +223,16 @@ function isStamp(stamp: Stamp, value: string, attributes: Map<string, Attribute>
     case "uuid": return UUID.test(value) && !attributes.has("extension");
     case "version": return VERSION.test(value);
     case "generated": return TIMESTAMP.test(value);
-    case "generatedCopy": return generated !== undefined && value === generated;
+    case "generatedCopy": return generated !== undefined && (value === generated || stampedAfter(value, generated));
     case "generatedDate": return generated !== undefined && /^[0-9]{8}$/u.test(value) && generated.startsWith(value);
   }
+}
+
+/** Whether a whole-second time, in the generation time's own offset or lack of one, falls up to a minute after it. */
+function stampedAfter(value: string, generated: string): boolean {
+  const [later, earlier] = [WHOLE_SECOND.exec(value), WHOLE_SECOND.exec(generated)];
+  if (!later || !earlier || later[7] !== earlier[7]) return false;
+  const at = (parts: RegExpExecArray) => Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]), Number(parts[4]), Number(parts[5]), Number(parts[6]));
+  const delay = at(later) - at(earlier);
+  return delay > 0 && delay <= MAX_STAMP_DELAY_MS;
 }

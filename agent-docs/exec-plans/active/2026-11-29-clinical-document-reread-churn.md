@@ -108,12 +108,12 @@ The 13 summaries were compared pairwise across two downloads, using element path
 - `documentationOf/serviceEvent/effectiveTime/high` (1 of 13)
 - section `id` and one entry `act/id` (47 in all)
 
-The rule applies only when both downloads came from Epic's generated-summary query (`document-references-summaries`, category `summary-document`). That query's documents are generated again on each download. A stored document from any other query changes its bytes only when edited, so it compares by bytes even when its stamps alone moved.
+The rule applies only when both downloads came from Epic's generated-summary query (`document-references-summaries`, category `summary-document`). That query's documents are generated again on each download. A stored document from any other query changes its bytes only when edited, so it compares by bytes even when its stamps alone moved. Part 6 adds the notes query's HTML and RTF renderings, with their own narrower rule.
 
 `clinicalDocumentContentDigest` (`clinical-document-content.ts`) hashes an HL7 v3 `ClinicalDocument` with only those stamps blanked, and each one only with evidence that it is a stamp:
 - **Ids:** the document's `id@root` and each top-level section's `id@root`, when shaped as an OID or UUID, without `extension`, and occurring nowhere else in the document, so not a reference target. The reference check decodes numeric character references and ignores case. A document with more than 32 such ids compares by bytes, which bounds that check. Entry ids, device ids and references are compared.
 - **Versions:** `versionNumber@value` and the parent document's, as digits.
-- **Times:** the document's `effectiveTime@value`, as a timestamp, and `author/time` and `legalAuthenticator/time` only when equal to it. In all 26 real copies they were equal. `serviceEvent/effectiveTime/high` is compared: it never equalled the copy's time, and in a procedure note it is the procedure's end.
+- **Times:** the document's `effectiveTime@value`, as a timestamp, and `author/time` and `legalAuthenticator/time` only when equal to it or, as whole seconds in the same offset, up to a minute after it (Part 6). In all 26 real copies they were equal. `serviceEvent/effectiveTime/high` is compared: it never equalled the copy's time, and in a procedure note it is the procedure's end.
 
 Everything else is compared: narrative, every other attribute, comments, CDATA, processing instructions and embedded media. Blanking is by position, so no retained value is rewritten. A removed stamp hashes as `<`, which no attribute value can contain, so it never equals a literal value such as an empty time. Anything outside a strict shape has no digest and compares by bytes:
 - not UTF-8, or a charset other than UTF-8
@@ -557,3 +557,17 @@ A third hunt confirmed all five fixes. It found no unit-selection difference acr
   - The vault-usecases clinical suites (205 tests) and the assistant-runtime clinical suites (177) pass.
   - The test typecheck passes for both packages.
   - The complexity guard and the docs drift check pass.
+
+## Part 6: summaries signed a second late, and notes rendered again (Dec 9)
+
+After Part 2 shipped, daily syncs still superseded a few documents on two Epic connections of another organization, and withdrew every fact derived from them. Each fact was then extracted again. The member's vault was read locally, with consent, and compared by element paths and counts only. The causes:
+- **Summaries signed a second late.** In some copies, `author/time` and `legalAuthenticator/time` were one second after `effectiveTime`, when the generator crossed a second while writing. Every other difference was a stamp Part 2 already blanks. These times are now blanked when they are whole seconds in the generation time's own offset (or both have none), up to a minute after it. A clinical correction that moves an author time would have to land within a minute after a fresh generation time, so this keeps the review finding that blanking documented times hides corrections.
+- **Notes rendered again.** Epic renders a clinical note again on each download. The HTML gave each citation `span` a new `id`, and the RTF gave each citation bookmark a new name, always `epiccitedata` or `epiccitedisp` followed by a UUID; the text and everything else were identical. For the notes query's HTML and RTF only, `clinicalDocumentContentDigest` hashes the text between such anchors. An anchor is skipped only as an HTML `id` value found once in the note, or as an RTF name found exactly twice, each after `\bkmkstart` or `\bkmkend` and before `}`. An anchor referenced anywhere else, in any spelling, is compared. The note's XML still compares by bytes, so the review finding about a corrected stored C-CDA note stands. `isRerenderedClinicalDocument(query, mediaType)` is the single gate for the import's keep proof, the repeat check and raw retirement.
+- **A retired copy the keep proof needed.** The proof reads the download the live record's cited page lists, whenever the fresh copy's bytes differ. Raw retirement pinned only the page, so a summary copy held by a later copy with the same digest could go, and the next sync then superseded the record because its earlier download was unreadable. Retirement now keeps every document that a live record's cited page lists for that record, as `event_ref`. That is one copy per document; the later repeats still retire. The pass marker schema moves to `v4`, so every vault runs once under the new rules.
+
+**Still open.** Epic sets a smoking-status observation's `effectivePeriod.end` to the download date, and the source note renders the resource, so that record supersedes daily, with its two structured facts. Fixing it means treating the end as a stamp in the importer's note, the keep proof, the repeat check and retirement. It is left for a separate change.
+
+**Verification:**
+- On the vault copy, every changed summary and note in the newest pair of downloads compares unchanged, except one summary whose content really changed. No live record cites a retired download that its fresh copy differs from.
+- A unit test of each rule, an end-to-end reread for a late-signed summary and an anchored note, and a retirement test that syncs again after retiring. Each fails with its rule removed; without the pin, the next sync supersedes two summaries and the note.
+

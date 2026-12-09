@@ -367,11 +367,14 @@ describe("clinical raw retirement", () => {
     await expectSameVaultReads(vaultRoot, controlVault);
   });
 
-  it("retires an earlier summary copy when a kept copy of the same document says the same, and nothing else", async () => {
+  it("retires an earlier rendered copy that a kept copy of the same document says the same as, but not the one its record compares with", async () => {
     // A synthetic summary: its generator stamps each copy with its own id and time.
     const ccda = (stamp: string, rate: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>`
       + `<ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/>`
       + `<component><structuredBody><component><section><text>Heart rate ${rate} bpm.</text></section></component></structuredBody></component></ClinicalDocument>`);
+    // A synthetic note as Epic renders it, naming its citation anchor afresh on each download.
+    const note = (stamp: string) => Buffer.from(`<html><body><p>Heart rate 70 bpm.</p>`
+      + `<span id="epiccitedata${stamp.slice(0, 8)}-0000-4000-8000-${stamp.slice(8).padStart(12, "0")}">Plan</span></body></html>`);
     const pages = (stamp: string, changedRate: string, noteStamp = stamp, extra: Array<{ resourceId: string; bytes: Buffer }> = []): BatchPageSpec[] => [{
       slice: DOC_SUMMARY_SLICE_WHOLE,
       content: searchBundle(["doc-sum-1", "doc-sum-2", "doc-sum-5", ...extra.map((document) => document.resourceId)]
@@ -384,11 +387,11 @@ describe("clinical raw retirement", () => {
       ],
     }, {
       slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
-      content: searchBundle([documentReference("doc-note-xml", "application/xml")]),
-      attachments: [{ resourceId: "doc-note-xml", mediaType: "application/xml", bytes: ccda(noteStamp, "70") }],
+      content: searchBundle([documentReference("doc-note-1", "text/html")]),
+      attachments: [{ resourceId: "doc-note-1", mediaType: "text/html", bytes: note(noteStamp) }],
     }];
     const vaultRoot = await createVault();
-    await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-12-07T01:00:00.000Z", pages: pages("20261207010000", "71"), bound: false });
+    const gen1 = await importRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-12-07T01:00:00.000Z", pages: pages("20261207010000", "71"), bound: false });
     const gen2 = await importRun({
       vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-12-08T01:00:00.000Z", bound: false,
       // Another document shares the fifth summary's file.
@@ -399,21 +402,32 @@ describe("clinical raw retirement", () => {
       vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-09T01:00:00.000Z", bound: false,
       pages: pages("20261209010000", "72", "20261209010000", [{ resourceId: "doc-sum-3", bytes: ccda("20261209010000", "71") }]),
     });
-    const gen2Path = (batch: number, stamp: string, rate: string) =>
-      `${path.posix.dirname(gen2[batch]!.manifestPath)}/attachments/${sha256(ccda(stamp, rate))}.bin`;
+    const copyPath = (run: typeof gen2, batch: number, bytes: Buffer) => `${path.posix.dirname(run[batch]!.manifestPath)}/attachments/${sha256(bytes)}.bin`;
+    const gen2Path = (batch: number, stamp: string, rate: string) => copyPath(gen2, batch, ccda(stamp, rate));
     const controlVault = await copyVault(vaultRoot);
 
     const classification = await classifyClinicalRawRetirement({ vaultRoot });
     const retirable = retirablePaths(classification);
     // The latest copy of the first summary says the same, under new stamps.
     expect(retirable).toContain(gen2Path(0, "20261208010000", "70"));
+    // Its record still compares each new download with its first copy, so that one stays.
+    expect(retirable).not.toContain(copyPath(gen1, 0, ccda("20261207010000", "70")));
     // The second summary changed; only another document says what it said.
     expect(retirable).not.toContain(gen2Path(0, "20261208010000", "71"));
-    // A file two documents share, and a note, are compared by their bytes.
+    // A file two documents share is compared by its bytes.
     expect(retirable).not.toContain(gen2Path(0, "20261208010000", "68"));
-    expect(retirable).not.toContain(gen2Path(1, "20261207010000", "70"));
+    // A note is rendered again too: its record's first copy stays and the repeat goes.
+    expect(retirable).toContain(copyPath(gen2, 1, note("20261207010000")));
+    expect(retirable).not.toContain(copyPath(gen1, 1, note("20261207010000")));
     await retireAll(vaultRoot, classification);
     await expectSameVaultReads(vaultRoot, controlVault);
+
+    // The next sync still proves both documents unchanged, so neither record is replaced.
+    const gen4 = await importRun({
+      vaultRoot, runId: "run_gen_4", generation: 4, fetchedAt: "2026-12-10T01:00:00.000Z", bound: false,
+      pages: pages("20261210010000", "72", "20261210010000", [{ resourceId: "doc-sum-3", bytes: ccda("20261210010000", "71") }]),
+    });
+    expect(gen4.map((result) => result.canonical.supersededCount)).toEqual([0, 0]);
   });
 
   it("keeps whole batches a repeat locator or an active enrichment job reads", async () => {

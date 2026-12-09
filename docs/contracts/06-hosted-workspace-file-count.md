@@ -150,8 +150,10 @@ landing; record the chosen posture here so the decision is reviewable.
   a quiescent hosted pass may retire individual SMART raw files from earlier
   retrievals that nothing names and whose content a kept file on the same
   connection holds (a search page with no resources needs no holder). A
-  regenerated summary is held by a kept copy with the same content digest, the
-  rule repeat checks use. Each connection's latest retrieval is kept whole. The
+  regenerated summary or note is held by a kept copy with the same content
+  digest, the rule repeat checks use. The document a live record's cited page
+  lists for it stays, since each sync compares a fresh download with it. Each
+  connection's latest retrieval is kept whole. The
   pass runs again after any sync that stores a batch, when its rules change, and
   at least weekly. Each retired batch keeps its manifest and gains a
   `retired.json` listing the removed files. Storage can grow with real changes
