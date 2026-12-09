@@ -1143,9 +1143,11 @@ kept one with the same content digest. Validation accepts
 those listed files as absent, including where an event revision names one;
 every other manifest rule still applies. The hosted pass that writes it retires
 only copies from earlier retrievals that no record's current revision, receipt,
-repeat locator, active enrichment job or minimized document names. An earlier
-revision, or a deleted record, names only what an earlier read cited: the
-withdrawn facts of a superseded document, for example. A document the cited
+repeat locator, active enrichment job or minimized document names. A deleted
+source record's current revision counts, since the import's keep proof and
+parser holds read the page it cites. An earlier revision, or a withdrawn fact
+(a deleted record with a facet), names only what an earlier read cited: the
+facts of a superseded document, for example. A document the cited
 page of a live record lists for that record also stays, since each sync
 compares a fresh download with it. When no kept file holds an attachment, its
 newest copy stays and holds the older ones. Each connection's latest retrieval

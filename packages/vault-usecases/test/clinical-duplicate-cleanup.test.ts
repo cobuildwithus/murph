@@ -368,19 +368,25 @@ describe("clinical raw retirement", () => {
     await expectSameVaultReads(vaultRoot, controlVault);
   });
 
-  it("retires a copy only an earlier revision or a deleted record names, and keeps one a current revision names", async () => {
+  it("retires a copy only an earlier revision or a withdrawn fact names, and keeps one a current or deleted source record names", async () => {
     const vaultRoot = await createVault();
     const { gen2, gen3, gen7 } = await seedDailyRuns(vaultRoot);
     const noteCopy = async (batch: { manifestPath: string }) => (await manifestFiles(batch.manifestPath, vaultRoot)).find((file) => file.includes("/attachments/"))!;
     const [labPage] = await manifestFiles(gen2[0]!.manifestPath, vaultRoot);
-    const fact = (rawRefs: string[], id?: string) => upsertEvent({ vaultRoot, payload: {
-      ...(id ? { id } : {}), kind: "note", occurredAt: "2026-12-08T09:00:00.000Z", title: "Synthetic fact", note: "Read from a note.", rawRefs,
+    const [vitalsPage] = await manifestFiles(gen2[1]!.manifestPath, vaultRoot);
+    const externalRef = (resourceId: string, facet?: string) => ({ system: "synthetic-ehr", resourceType: "document-reference", resourceId, ...(facet ? { facet } : {}) });
+    const fact = (rawRefs: string[], options: { id?: string; externalRef?: ReturnType<typeof externalRef> } = {}) => upsertEvent({ vaultRoot, payload: {
+      ...(options.id ? { id: options.id } : {}), ...(options.externalRef ? { externalRef: options.externalRef } : {}),
+      kind: "note", occurredAt: "2026-12-08T09:00:00.000Z", title: "Synthetic fact", note: "Read from a note.", rawRefs,
     } });
     // A fact withdrawn and made again from a later copy, the way a superseded document's facts are.
     const remade = await fact([await noteCopy(gen2[2]!)]);
-    await fact([await noteCopy(gen7[2]!)], remade.eventId);
-    const withdrawn = await fact([await noteCopy(gen3[2]!)]);
+    await fact([await noteCopy(gen7[2]!)], { id: remade.eventId });
+    const withdrawn = await fact([await noteCopy(gen3[2]!)], { externalRef: externalRef("doc-note-1", "fact-1") });
     await deleteEvent({ vaultRoot, eventId: withdrawn.eventId });
+    // A deleted source record: the import's keep proof and parser holds still read its page.
+    const source = await fact([vitalsPage!], { externalRef: externalRef("synthetic-source") });
+    await deleteEvent({ vaultRoot, eventId: source.eventId });
     await fact([labPage!]);
     const controlVault = await copyVault(vaultRoot);
 
@@ -388,6 +394,7 @@ describe("clinical raw retirement", () => {
     const retirable = retirablePaths(classification);
     expect(retirable).toEqual(expect.arrayContaining([await noteCopy(gen2[2]!), await noteCopy(gen3[2]!)]));
     expect(retirable).not.toContain(labPage);
+    expect(retirable).not.toContain(vitalsPage);
     await retireAll(vaultRoot, classification);
     // The earlier revisions still name the retired copies, which their records list.
     await expectSameVaultReads(vaultRoot, controlVault);

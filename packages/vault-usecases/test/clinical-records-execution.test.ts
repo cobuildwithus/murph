@@ -30,6 +30,12 @@ import { applyClinicalEnrichmentProposals, enqueueClinicalEnrichment, persistCli
 import { listMetricPoints, rebuildQueryProjection, summarizeWearableBodyStateRuntime, summarizeWearableRecoveryRuntime } from "@murphai/query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as clinicalStorage from "../src/clinical-document-storage.ts";
+import {
+  chunkClinicalRawRetirement,
+  classifyClinicalRawRetirement,
+  recheckClinicalRawRetirementUnderLocks,
+  retireClinicalRawBatches,
+} from "../src/clinical-duplicate-cleanup.ts";
 
 const FHIR_BASE_URL = "https://ehr.example.test/fhir";
 const FHIR_BASE_URL_HASH = hashClinicalFhirBaseUrl(FHIR_BASE_URL);
@@ -103,6 +109,37 @@ describe("importClinicalFhirSnapshot", () => {
     const changed = { ...refresh, retrievalJobId: "changed-same-revision", batch: undefined, completedRetrievalSlices: initial.completedRetrievalSlices,
       pages: [{ queryScopeId: "observation", sliceId: "whole", resourceType: "Observation", content: fhirBundle([{ ...resource, note: [{ text: "Different source evidence" }] }]) }] };
     await expect(importClinicalFhirSnapshot(changed)).rejects.toBeInstanceOf(ClinicalFhirSnapshotRejectedError);
+    expect(await findEventByExternalRef({ vaultRoot: initial.vaultRoot, ...ref, includeDeleted: true })).toEqual(held);
+  });
+
+  it("keeps the page a historical parser hold reads through raw retirement, so later refreshes still import", async () => {
+    const resource = { resourceType: "Observation", id: "prior-held", status: "final", subject: { reference: `Patient/${PATIENT_ID}` },
+      meta: { lastUpdated: "2026-07-01T12:00:00.000Z" }, effectiveDateTime: "2026-07-01T11:00:00.000Z",
+      code: { text: "Unmapped assessment" }, valueString: "Source finding" };
+    const initial = await createSnapshotInput({ pages: [{ resourceType: "Observation", content: fhirBundle([resource]) }], resourceTypes: ["Observation"] });
+    let authorityChecks = 0;
+    await expect(importClinicalFhirSnapshot({ ...initial, assertCurrent: async () => {
+      if (++authorityChecks === 2) throw new Error("fixture pauses before canonical import");
+    } })).rejects.toThrow("fixture pauses");
+    const ref = { system: `epic-fhir-${FHIR_BASE_URL_HASH}-${PATIENT_ID_HASH}`, resourceType: "observation", resourceId: resource.id, version: resource.meta.lastUpdated };
+    const rawRef = `raw/clinical/fhir/${initial.connectionId}/${initial.retrievalJobId}/observation/whole/Observation/page-0001.json`;
+    await importEventBatch({ vaultRoot: initial.vaultRoot, apply: true, decisions: [{ action: "retract", externalRef: ref,
+      reason: "observation code is not importable", evidence: [{ rawRef, sourceLabel: `Observation/${resource.id}` }] }] });
+    const held = await findEventByExternalRef({ vaultRoot: initial.vaultRoot, ...ref, includeDeleted: true });
+    // Two later retrievals hold the same Observation, so only a pin keeps the hold's original page.
+    const refresh = (day: number, extra: string): ClinicalFhirSnapshotImportInput => ({ ...initial, fetchedAt: `2026-07-${day}T12:00:00.000Z`,
+      retrievalJobId: `refresh-${day}`, pages: [{ ...initial.pages[0]!, content: fhirBundle([resource, heartRateObservation(extra)]) }] });
+    await importClinicalFhirSnapshot(refresh(11, "fresh-result"));
+    await importClinicalFhirSnapshot(refresh(12, "fresh-result"));
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot: initial.vaultRoot });
+    expect(classification.retirableBatches.flatMap((batch) => batch.files.map((file) => file.relativePath))).not.toContain(rawRef);
+    for (const batches of chunkClinicalRawRetirement(await recheckClinicalRawRetirementUnderLocks({ vaultRoot: initial.vaultRoot, classification }))) {
+      await retireClinicalRawBatches({ vaultRoot: initial.vaultRoot, batches, retiredAt: "2026-07-12T13:00:00.000Z" });
+    }
+    await expect(access(path.join(initial.vaultRoot, rawRef))).resolves.toBeUndefined();
+    // The next refresh still reads the hold's page, keeps the hold and imports its fresh result.
+    expect((await importClinicalFhirSnapshot(refresh(13, "later-result"))).canonical.createdCount).toBe(1);
     expect(await findEventByExternalRef({ vaultRoot: initial.vaultRoot, ...ref, includeDeleted: true })).toEqual(held);
   });
 

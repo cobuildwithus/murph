@@ -228,10 +228,12 @@ async function vaultFileExists(vaultRoot: string, relativePath: string): Promise
 // Pins: anything that names a raw file keeps it.
 
 /**
- * Each record's current revision names the raw files its readers use. An earlier
- * revision, or a deleted record, names files no reader opens again: Core accepts
- * such a file as absent once its batch's retirement record lists it. A record
- * whose id or lifecycle cannot be read keeps every file any of its lines names.
+ * Each record's current revision names the raw files its readers use. That
+ * includes a deleted source record: the import's keep proof and its historical
+ * parser holds read the page it cites. An earlier revision, or a withdrawn fact
+ * (a deleted record with a facet), names files no reader opens again; Core
+ * accepts such a file as absent once its batch's retirement record lists it. A
+ * record whose id or lifecycle cannot be read keeps every file its lines name.
  */
 async function collectEventPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
   const current = new Map<string, CurrentRevision>();
@@ -249,22 +251,24 @@ async function collectEventPins(vaultRoot: string, pins: Pins, checkInterrupt: I
     }
   }
   for (const revision of current.values()) {
-    if (isDeletedEventLifecycle(revision.lifecycle)) continue;
+    if (revision.withdrawnFact) continue;
     for (const referencedPath of revision.rawRefs) pins.eventFiles.add(referencedPath);
     for (const key of revision.documents) pins.liveDocuments.add(key);
   }
 }
 
 /** What a revision's priority and pins need, so the scan holds no whole records. */
-type CurrentRevision = EventRevisionPriorityFields & { rawRefs: string[]; documents: string[] };
+type CurrentRevision = EventRevisionPriorityFields & { withdrawnFact: boolean; rawRefs: string[]; documents: string[] };
 
 function currentRevision(record: Record<string, unknown>): CurrentRevision {
   const time = (key: string) => {
     const value = record[key];
     return typeof value === "string" ? value : null;
   };
+  const facet = field(record.externalRef, "facet");
   return {
     lifecycle: record.lifecycle, occurredAt: time("occurredAt"), recordedAt: time("recordedAt"),
+    withdrawnFact: isDeletedEventLifecycle(record.lifecycle) && typeof facet === "string" && facet.length > 0,
     rawRefs: collectEventRawReferencePaths(record), documents: evidenceDocuments(record),
   };
 }

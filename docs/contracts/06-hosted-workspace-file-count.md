@@ -150,10 +150,12 @@ landing; record the chosen posture here so the decision is reviewable.
   a quiescent hosted pass may retire individual SMART raw files from earlier
   retrievals that no reader still uses and whose content a kept file on the
   same connection holds (a search page with no resources needs no holder).
-  Readers are each record's current revision, receipts, repeat locators, active
-  enrichment jobs and minimized documents. An earlier revision, or a deleted
-  record, keeps naming a copy it cited; validation accepts that copy as absent
-  once its batch's `retired.json` lists it. A regenerated summary or note is
+  Readers are each record's current revision, a deleted source record included
+  (the import's keep proof and parser holds read its page), receipts, repeat
+  locators, active enrichment jobs and minimized documents. An earlier
+  revision, or a withdrawn fact (a deleted record with a facet), keeps naming a
+  copy it cited; validation accepts that copy as absent once its batch's
+  `retired.json` lists it. A regenerated summary or note is
   held by a kept copy with the same content digest, the rule repeat checks use.
   The document a live record's cited page lists for it stays, since each sync
   compares a fresh download with it. When no kept file holds an attachment, its
