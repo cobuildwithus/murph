@@ -44,10 +44,12 @@ const MAX_STAMP_DELAY_MS = 60_000;
 
 // Epic renders a clinical note again on each download and names each citation
 // anchor afresh: `epiccitedata` or `epiccitedisp` and a new UUID. Across real
-// downloads of unchanged notes, only these differed. An anchor is left out only
-// where it names nothing else: in HTML, an `id` value found once in the note; in
-// RTF, a bookmark name found only at that bookmark's start and end.
+// downloads of unchanged notes, only these differed, plus Epic's own RTF header
+// version control word (`{\rtf1\epicV<digits>\`) across Epic releases. An anchor
+// is left out only where it names nothing else: in HTML, an `id` value found once
+// in the note; in RTF, a bookmark name found only at that bookmark's start and end.
 const NOTE_ANCHOR = /epiccite(?:data|disp)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu;
+const RTF_EPIC_VERSION = /^\{\\rtf1\\epicV[0-9]{1,9}(?=\\)/u;
 
 // Strict on purpose: anything outside this shape has no digest. No DTD (so no
 // entities it could define), and no `<` or `>` inside an attribute value, so a
@@ -120,17 +122,20 @@ function summaryDigest(text: string): string | null {
   return hash.update(text.slice(last)).digest("hex");
 }
 
-/** The text between the note's citation anchors, so equal digests mean equal text everywhere else. */
+/** The text between the note's citation anchors (and after any Epic RTF version header), so equal digests mean equal text everywhere else. */
 function noteDigest(text: string, format: "html" | "rtf"): string {
+  const versionMatch = format === "rtf" ? RTF_EPIC_VERSION.exec(text) : null;
+  const bodyStart = versionMatch ? versionMatch[0].length : 0;
   // An anchor referenced elsewhere, in any spelling, is part of what the note says.
   const references = (format === "html" ? decodeCharacterReferences(text) : text).toLowerCase();
   const counts = new Map<string, number>();
   for (const [anchor] of references.matchAll(NOTE_ANCHOR)) counts.set(anchor, (counts.get(anchor) ?? 0) + 1);
   const segments: string[] = [];
-  let last = 0;
+  let last = bodyStart;
   for (const match of text.matchAll(NOTE_ANCHOR)) {
     const [anchor] = match;
     const start = match.index!;
+    if (start < bodyStart) continue;
     const end = start + anchor.length;
     const before = text.slice(Math.max(0, start - 11), start);
     const named = format === "html"
@@ -141,7 +146,8 @@ function noteDigest(text: string, format: "html" | "rtf"): string {
     last = end;
   }
   segments.push(text.slice(last));
-  return createHash("sha256").update(JSON.stringify([format, segments])).digest("hex");
+  const payload = versionMatch ? [format, "epicV", segments] : [format, segments];
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
 function decodeCharacterReferences(text: string): string {

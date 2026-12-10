@@ -177,4 +177,17 @@ describe("clinical note content digest", () => {
     expect(digest(renamed(2), "text/rtf")).not.toBe(digest(renamed(1), "text/rtf"));
     expect(digest(rtf(2, { text: "Seen for a new visit." }), "text/rtf")).not.toBe(digest(rtf(1), "text/rtf"));
   });
+
+  it("ignores only Epic's leading RTF version header control word across releases", () => {
+    const versioned = (version: string, copy: number, text = "Seen for a follow-up visit.") =>
+      `{\\rtf1\\epicV${version}\\ansi {\\*\\bkmkstart ${anchor(copy, 1)}}${text}{\\*\\bkmkend ${anchor(copy, 1)}}\\par}`;
+    expect(digest(versioned("11803", 2), "text/rtf")).toBe(digest(versioned("11802", 1), "text/rtf"));
+    // Changed body text still differs.
+    expect(digest(versioned("11803", 2, "Seen for a new visit."), "text/rtf")).not.toBe(digest(versioned("11802", 1), "text/rtf"));
+    // Versioned and unversioned RTF never collide.
+    expect(digest(versioned("11802", 1), "text/rtf")).not.toBe(digest(rtf(1), "text/rtf"));
+    // An \epicV control word anywhere after the header, or not followed by another control word, is compared.
+    expect(digest(`{\\rtf1\\ansi \\epicV11803\\par}`, "text/rtf")).not.toBe(digest(`{\\rtf1\\ansi \\epicV11802\\par}`, "text/rtf"));
+    expect(digest(`{\\rtf1\\epicV11803 hello}`, "text/rtf")).not.toBe(digest(`{\\rtf1\\epicV11802 hello}`, "text/rtf"));
+  });
 });

@@ -3,8 +3,8 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  clinicalFhirResourceText, clinicalRawPathSchema,
-  indexClinicalFhirResources, type ClinicalDocumentAttachment, type ClinicalRawManifest,
+  CLINICAL_RAW_RETIREMENT_FILENAME, clinicalFhirResourceText, clinicalRawPathSchema, clinicalRawRetirementSchema,
+  indexClinicalFhirResources, type ClinicalDocumentAttachment, type ClinicalRawManifest, type ClinicalRawRetirement,
 } from "@murphai/clinical-records";
 import { compareIsoTimestampsAscending, isWritableIsoDateTime, type EventImportDecision, type EventRecord } from "@murphai/contracts";
 import { findEventsByExternalRefs, readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "@murphai/core";
@@ -16,7 +16,7 @@ export { readAttestedClinicalPage } from "@murphai/core";
 type SourceBinding = Pick<ClinicalRawManifest, "connectionId" | "sourceSystem" | "fhirBaseUrlHash" | "patientIdHash">;
 type Evidence = NonNullable<EventRecord["evidence"]>[number];
 type DownloadedAttachment = Extract<ClinicalDocumentAttachment, { status: "downloaded" }>;
-type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string };
+type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string; manifestSha256: string };
 /**
  * A document attachment of this retrieval whose parent kept an earlier revision
  * with the same content. `sha256` names the earlier download's bytes when this
@@ -52,6 +52,7 @@ export function createClinicalSourceDigests(vaultRoot: string, binding: SourceBi
 }
 
 const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+const MAX_RETIREMENT_BYTES = 1024 * 1024;
 
 /** Whether a download is rendered again on each download, by the query that returned it and its media type. */
 function rerendered({ manifest }: AttestedManifest, attachment: DownloadedAttachment): boolean {
@@ -59,18 +60,54 @@ function rerendered({ manifest }: AttestedManifest, attachment: DownloadedAttach
   return page !== undefined && "queryScopeId" in page && isRerenderedClinicalDocument(page.queryScopeId, attachment.mediaType);
 }
 
-type DocumentDigests = (attested: AttestedManifest, attachment: DownloadedAttachment) => Promise<string | null>;
+type DocumentDigests = (attested: AttestedManifest, attachment: DownloadedAttachment, allowRetired?: boolean) => Promise<string | null>;
+
+const isMissingFileError = (error: unknown): boolean => error instanceof Error && "code" in error && error.code === "ENOENT";
+
+/** The batch's bound retirement record, or null when missing, invalid, or bound to another manifest. */
+async function readAttestedRetirement(vaultRoot: string, attested: AttestedManifest): Promise<ClinicalRawRetirement | null> {
+  const pathOfRecord = path.posix.join(path.posix.dirname(attested.manifestPath), CLINICAL_RAW_RETIREMENT_FILENAME);
+  try {
+    const bytes = await readBoundedClinicalFile(vaultRoot, pathOfRecord, MAX_RETIREMENT_BYTES, "retirement");
+    const record = clinicalRawRetirementSchema.parse(JSON.parse(bytes.toString("utf8")));
+    return record.manifestSha256 === attested.manifestSha256 ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Content digest recorded when an earlier copy was retired, or null unless the record binds this manifest and path unambiguously. */
+async function readRetiredDocumentDigest(
+  retirements: Map<string, Promise<ClinicalRawRetirement | null>>,
+  vaultRoot: string,
+  attested: AttestedManifest,
+  attachment: DownloadedAttachment,
+): Promise<string | null> {
+  const shared = (attested.manifest.documentAttachments ?? [])
+    .filter((candidate): candidate is DownloadedAttachment => candidate.status === "downloaded" && candidate.relativePath === attachment.relativePath);
+  if (shared.some((candidate) => candidate.mediaType !== attachment.mediaType)) return null;
+  const key = `${attested.manifestPath}\n${attested.manifestSha256}`;
+  if (!retirements.has(key)) retirements.set(key, readAttestedRetirement(vaultRoot, attested));
+  const record = await retirements.get(key)!;
+  if (!record?.contentDigests || !record.files.includes(attachment.relativePath)) return null;
+  return Object.hasOwn(record.contentDigests, attachment.relativePath) ? record.contentDigests[attachment.relativePath]! : null;
+}
 
 /** Content digests of downloaded documents, each read once per import and checked against its manifest hash. */
 function clinicalDocumentDigests(vaultRoot: string): DocumentDigests {
   const digests = new Map<string, Promise<string | null>>();
-  return ({ manifestPath }, attachment) => {
-    const key = `${attachment.sha256}\n${attachment.mediaType}`;
+  const retirements = new Map<string, Promise<ClinicalRawRetirement | null>>();
+  return (attested, attachment, allowRetired = false) => {
+    const rawRef = path.posix.join(path.posix.dirname(attested.manifestPath), attachment.relativePath);
+    const key = `${allowRetired ? "r" : "d"}\n${rawRef}\n${attachment.sha256}\n${attachment.mediaType}`;
     if (!digests.has(key)) {
-      digests.set(key, readBoundedClinicalFile(vaultRoot, path.posix.join(path.posix.dirname(manifestPath), attachment.relativePath), MAX_DOCUMENT_BYTES, "document")
+      digests.set(key, readBoundedClinicalFile(vaultRoot, rawRef, MAX_DOCUMENT_BYTES, "document")
         .then((bytes) => {
           if (sha256(bytes) !== attachment.sha256) throw new Error("Clinical document integrity mismatch.");
           return clinicalDocumentContentDigest(bytes, attachment.mediaType);
+        }, (error) => {
+          if (allowRetired && isMissingFileError(error)) return readRetiredDocumentDigest(retirements, vaultRoot, attested, attachment);
+          throw error;
         }));
     }
     return digests.get(key)!;
@@ -88,7 +125,7 @@ async function sameClinicalDocument(digests: DocumentDigests, earlier: { atteste
   if (before.status !== "downloaded" || before.mediaType !== after.mediaType) return false;
   if (before.sha256 === after.sha256) return before.byteLength === after.byteLength;
   if (!rerendered(earlier.attested, before) || !rerendered(current.attested, after)) return false;
-  const [a, b] = await Promise.all([digests(earlier.attested, before), digests(current.attested, after)]);
+  const [a, b] = await Promise.all([digests(earlier.attested, before, true), digests(current.attested, after, false)]);
   return a !== null && a === b;
 }
 

@@ -1001,7 +1001,7 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     await writeFile(markerPath, JSON.stringify({ schema: "murph.clinical-raw-retirement-pass.v1", cutoffIso: "2026-12-06T03:36:00.000Z" }));
     expect(await pass(t0)).toMatchObject({ status: "applied", completed: true, retiredCommits: 1 });
     await writeFile(markerPath, JSON.stringify({
-      schema: "murph.clinical-raw-retirement-pass.v5",
+      schema: "murph.clinical-raw-retirement-pass.v6",
       batchSetSha256: await readClinicalRawBatchSetSha256(vaultRoot),
       completedAt: new Date(t0).toISOString(),
     }));

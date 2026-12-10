@@ -48,8 +48,11 @@ import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./c
  * renderer stamps each download, so no two copies share bytes. An Epic summary is
  * also held by a newer kept version of the same document: Epic renders every
  * summary again with the chart as it is now, so only the newest version is kept.
- * The documents a live record's page lists for it stay, since each sync compares
- * a fresh download with them.
+ * A document copy a live record or fact names can also retire once a kept copy
+ * holds the same content; for rendered documents, `retired.json` records its
+ * content digest so later syncs still prove an unchanged re-render without keeping
+ * the older copy. Dated `bounded-window` repeat locators never match a later run,
+ * so they do not pin older batches.
  */
 
 // The name predates the standing pass. Runtimes before it skip whenever this file exists.
@@ -92,6 +95,10 @@ export interface RetirableClinicalFile {
   byteLength: number;
   /** For a document, the pages and resources that list it, so the recheck sees a record that now names one. */
   documents?: string[];
+  /** Content digest of a retired rendered document, recorded in `retired.json` for later sync comparisons. */
+  contentDigest?: string;
+  /** Same-content attachment whose event pin is safe to ignore during the locked recheck. */
+  allowEventRef?: boolean;
 }
 
 export interface RetirableClinicalBatch {
@@ -107,6 +114,7 @@ export interface ExistingRetirement {
   sha256: string;
   byteLength: number;
   files: string[];
+  contentDigests?: Record<string, string>;
 }
 
 export interface ClinicalRawRetirementClassification {
@@ -141,8 +149,15 @@ interface ListedFile {
   documents?: string[];
   /** A rendered summary or note: another copy of the same document with the same content digest also holds it. */
   rendered?: { resourceId: string; mediaType: string };
+  /** Media type used to compute a retired rendered document's content digest; "conflict" if shared across differing types. */
+  digestMediaType?: string | "conflict";
   /** A rendered Epic summary's document identity: a newer kept version of it also holds it. */
   summary?: string;
+}
+
+interface RetiredAttachment {
+  file: ListedFile;
+  contentDigest?: string;
 }
 
 interface RawBatch {
@@ -153,6 +168,15 @@ interface RawBatch {
   retirement: ExistingRetirement | "unreadable" | null;
   /** The listed files still present by the batch's retirement record. */
   files: ListedFile[];
+  /** Already-retired attachments of this batch, so live pins on them still protect a surviving copy. */
+  retiredAttachments: RetiredAttachment[];
+}
+
+interface LiveRetiredContent {
+  sha256s: Set<string>;
+  renderedKeys: Set<string>;
+  /** Summary identities whose live-cited retired copy has no recorded content digest (fail closed). */
+  unreadableSummaries: Set<string>;
 }
 
 interface HolderIndex {
@@ -168,7 +192,10 @@ const APPLE_CONNECTION_PATTERN = /^apple-health-[a-f0-9]{64}$/u;
 const ACTIVE_ENRICHMENT_STATUSES = new Set(["pending", "prepared"]);
 
 const repeatEvidenceFileSchema = z.object({
-  pages: z.array(z.object({ manifestPath: clinicalFhirManifestPathSchema }).passthrough().nullable()),
+  pages: z.array(z.object({
+    manifestPath: clinicalFhirManifestPathSchema,
+    sha256: z.string().regex(DIGEST_PATTERN).optional(),
+  }).passthrough().nullable()),
 }).passthrough();
 
 const enrichmentPendingSchema = z.object({
@@ -313,13 +340,36 @@ async function readRuntimeJsonFiles(directory: string, checkInterrupt: Interrupt
   return files;
 }
 
-/** The #5685 repeat locator reads whole batches it names; keep them whole. */
+/**
+ * A dated bounded-window batch carries unique window bounds and slice id, so
+ * a repeat locator pointing to it can never match a later run. Fail closed
+ * (return false -> keep pinned) on any unreadable, v2, or non-windowed manifest.
+ */
+async function isBoundedWindowRepeatBatch(vaultRoot: string, manifestPath: string, expectedSha256?: string): Promise<boolean> {
+  if (!expectedSha256) return false;
+  const bytes = await readBoundedVaultFile(vaultRoot, manifestPath, CLINICAL_RAW_MANIFEST_MAX_BYTES);
+  if (!bytes || sha256Hex(bytes) !== expectedSha256) return false;
+  let manifest: ClinicalRawManifest;
+  try {
+    manifest = clinicalRawManifestSchema.parse(JSON.parse(bytes.toString("utf8")));
+  } catch {
+    return false;
+  }
+  if (manifest.schemaVersion !== "murph.clinical-raw-manifest.v3" || manifest.resourceFiles.length === 0
+    || `raw/clinical/fhir/${manifest.connectionId}/${manifest.retrievalJobId}/manifest.json` !== manifestPath) return false;
+  const slices = new Map(manifest.retrievalSlices.map((slice) => [`${slice.queryScopeId}\n${slice.sliceId}`, slice.coverage]));
+  return manifest.resourceFiles.every((file) => slices.get(`${file.queryScopeId}\n${file.sliceId}`) === "bounded-window");
+}
+
+/** The #5685 repeat locator reads whole batches it names; keep non-windowed ones whole. */
 async function collectRepeatEvidencePins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
   const directory = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "repeat-evidence");
   for (const value of (await readRuntimeJsonFiles(directory, checkInterrupt)).values()) {
     for (const page of repeatEvidenceFileSchema.parse(value).pages) {
-      const directoryOfPage = page ? batchDirectoryOf(page.manifestPath) : null;
-      if (directoryOfPage) pins.dirs.add(directoryOfPage);
+      if (!page) continue;
+      const directoryOfPage = batchDirectoryOf(page.manifestPath);
+      if (!directoryOfPage || await isBoundedWindowRepeatBatch(vaultRoot, page.manifestPath, page.sha256)) continue;
+      pins.dirs.add(directoryOfPage);
     }
   }
 }
@@ -393,6 +443,7 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
 function mergeListing(existing: ListedFile, file: ListedFile): void {
   existing.documents = [...existing.documents ?? [], ...file.documents ?? []];
   if (existing.rendered?.resourceId !== file.rendered?.resourceId) delete existing.rendered;
+  if (existing.digestMediaType !== file.digestMediaType) existing.digestMediaType = "conflict";
   if (existing.summary !== file.summary) delete existing.summary;
 }
 
@@ -410,7 +461,7 @@ function listedAttachment(directory: string, manifest: ClinicalRawManifest, atta
     byteLength: attachment.byteLength,
     kind: "attachment",
     documents: page ? [documentKey(`${directory}/${page.relativePath}`, `${resourceType}/${resourceId}`)] : [],
-    ...(rendered ? { rendered: { resourceId, mediaType } } : {}),
+    ...(rendered ? { rendered: { resourceId, mediaType }, digestMediaType: mediaType } : {}),
     ...(rendered && scope === "document-references-summaries"
       ? { summary: JSON.stringify([resourceType, resourceId, attachmentIndex, mediaType]) } : {}),
   };
@@ -431,12 +482,20 @@ async function readRawBatch(vaultRoot: string, directory: string): Promise<RawBa
   const manifestSha256 = sha256Hex(bytes);
   const retirement = await readExistingRetirement(vaultRoot, directory, manifestSha256, files);
   const retired = new Set(retirement && retirement !== "unreadable" ? retirement.files.map((file) => `${directory}/${file}`) : []);
+  const retiredDigests = retirement && retirement !== "unreadable" ? retirement.contentDigests : undefined;
+  const retiredAttachments = files.flatMap((file) => {
+    if (file.kind !== "attachment" || !retired.has(file.relativePath)) return [];
+    const manifestRel = file.relativePath.slice(directory.length + 1);
+    const contentDigest = retiredDigests && Object.hasOwn(retiredDigests, manifestRel) ? retiredDigests[manifestRel] : undefined;
+    return [{ file, ...(contentDigest ? { contentDigest } : {}) }];
+  });
   return {
     directory,
     manifestSha256,
     fetchedAtMs: Date.parse(manifest.fetchedAt),
     retirement,
     files: files.filter((file) => !retired.has(file.relativePath)),
+    retiredAttachments,
   };
 }
 
@@ -454,9 +513,14 @@ async function readExistingRetirement(vaultRoot: string, directory: string, mani
     return "unreadable";
   }
   const listed = new Set(files.map((file) => file.relativePath));
+  const attachments = new Set(files.filter((file) => file.kind === "attachment").map((file) => file.relativePath));
+  const digestKeys = Object.keys(record.contentDigests ?? {});
   return record.manifestSha256 === manifestSha256 && new Set(record.files).size === record.files.length
     && record.files.every((file) => listed.has(`${directory}/${file}`))
-    ? { sha256: sha256Hex(bytes!), byteLength: bytes!.length, files: record.files } : "unreadable";
+    && digestKeys.every((file) => attachments.has(`${directory}/${file}`))
+    ? { sha256: sha256Hex(bytes!), byteLength: bytes!.length, files: record.files,
+      ...(record.contentDigests ? { contentDigests: record.contentDigests } : {}) }
+    : "unreadable";
 }
 
 async function listSubdirectories(absolutePath: string): Promise<string[]> {
@@ -565,10 +629,17 @@ async function readVerifiedListedFile(vaultRoot: string, file: ListedFile): Prom
   return bytes;
 }
 
+/** Content digest of an unambiguously rendered attachment's verified bytes; null for any other file. */
+function documentContentDigest(file: ListedFile, bytes: Buffer): string | null {
+  return typeof file.digestMediaType === "string" && file.digestMediaType !== "conflict"
+    ? clinicalDocumentContentDigest(bytes, file.digestMediaType) : null;
+}
+
 /** A rendered document and the content digest of its verified bytes; null for any other file. */
-function renderedKey(file: ListedFile, bytes: Buffer): string | null {
-  const digest = file.rendered ? clinicalDocumentContentDigest(bytes, file.rendered.mediaType) : null;
-  return digest === null ? null : JSON.stringify([file.rendered!.resourceId, digest]);
+function renderedKey(file: ListedFile, bytes: Buffer, precomputed?: string | null): string | null {
+  if (!file.rendered) return null;
+  const digest = precomputed !== undefined ? precomputed : clinicalDocumentContentDigest(bytes, file.rendered.mediaType);
+  return digest === null ? null : JSON.stringify([file.rendered.resourceId, digest]);
 }
 
 async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile, fetchedAtMs: number): Promise<void> {
@@ -632,16 +703,26 @@ function isTarget(batch: RawBatch, latestFetchedAtMs: number): boolean {
   return batch.retirement !== "unreadable" && batch.fetchedAtMs < latestFetchedAtMs;
 }
 
-function pinReason(file: Pick<ListedFile, "relativePath" | "documents">, directory: string, pins: Pins): ClinicalRawKeepReason | null {
+function isEventPinned(file: Pick<ListedFile, "relativePath" | "documents">, pins: Pins): boolean {
+  return pins.eventFiles.has(file.relativePath) || Boolean(file.documents?.some((key) => pins.liveDocuments.has(key)));
+}
+
+function hardPinReason(file: Pick<ListedFile, "relativePath">, directory: string, pins: Pins): ClinicalRawKeepReason | null {
   if (pins.dirs.has(directory)) return "pinned_dir";
-  if (pins.eventFiles.has(file.relativePath) || file.documents?.some((key) => pins.liveDocuments.has(key))) return "event_ref";
   if (pins.receiptFiles.has(file.relativePath)) return "receipt_ref";
   return null;
 }
 
-/** Splits every batch's files into kept holders and target candidates, counting why target files stay. */
+function pinReason(file: Pick<RetirableClinicalFile, "relativePath" | "documents" | "allowEventRef">, directory: string, pins: Pins): ClinicalRawKeepReason | null {
+  const hard = hardPinReason(file, directory, pins);
+  if (hard) return hard;
+  return !file.allowEventRef && isEventPinned(file, pins) ? "event_ref" : null;
+}
+
+/** Splits every batch's files into kept holders, event-pinned attachment checks, and target candidates. */
 async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
   const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), renderedKeys: new Set(), newestSummaries: new Map() };
+  const eventAttachments: Array<{ batch: RawBatch; file: ListedFile }> = [];
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
   // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
@@ -655,21 +736,113 @@ async function splitConnectionFiles(batches: Array<RawBatch | null>, context: Co
     const target = isTarget(batch, latestFetchedAtMs);
     if (target) targetBatchCount += 1;
     for (const file of batch.files) {
-      const reason = target ? pinReason(file, batch.directory, context.pins) : null;
-      if (target && reason === null) {
-        candidates.push({ batch, file });
-        continue;
-      }
-      if (reason) increment(context.counts, reason);
-      await addHolder(context.vaultRoot, holders, file, batch.fetchedAtMs);
+      await routeBatchFile({ batch, file, target, holders, eventAttachments, candidates }, context);
     }
   }
-  return { holders, candidates, targetBatchCount };
+  return { holders, eventAttachments, candidates, targetBatchCount };
+}
+
+async function routeBatchFile(
+  input: {
+    batch: RawBatch;
+    file: ListedFile;
+    target: boolean;
+    holders: HolderIndex;
+    eventAttachments: Array<{ batch: RawBatch; file: ListedFile }>;
+    candidates: Array<{ batch: RawBatch; file: ListedFile }>;
+  },
+  context: ConnectionContext,
+): Promise<void> {
+  const { batch, file, target } = input;
+  if (!target) {
+    await addHolder(context.vaultRoot, input.holders, file, batch.fetchedAtMs);
+    return;
+  }
+  const hard = hardPinReason(file, batch.directory, context.pins);
+  if (hard) {
+    increment(context.counts, hard);
+    await addHolder(context.vaultRoot, input.holders, file, batch.fetchedAtMs);
+    return;
+  }
+  if (!isEventPinned(file, context.pins)) {
+    input.candidates.push({ batch, file });
+    return;
+  }
+  if (file.kind === "attachment" && file.digestMediaType !== "conflict") {
+    input.eventAttachments.push({ batch, file });
+    return;
+  }
+  increment(context.counts, "event_ref");
+  await addHolder(context.vaultRoot, input.holders, file, batch.fetchedAtMs);
+}
+
+/** Collects content identities of already-retired attachments that a live record or fact still cites. */
+function collectLiveRetiredContent(batches: ReadonlyArray<RawBatch | null>, pins: Pins): LiveRetiredContent {
+  const result: LiveRetiredContent = { sha256s: new Set(), renderedKeys: new Set(), unreadableSummaries: new Set() };
+  for (const batch of batches) {
+    if (!batch) continue;
+    for (const { file, contentDigest } of batch.retiredAttachments) {
+      if (!isEventPinned(file, pins)) continue;
+      result.sha256s.add(file.sha256);
+      if (file.rendered && contentDigest) {
+        result.renderedKeys.add(JSON.stringify([file.rendered.resourceId, contentDigest]));
+      } else if (file.summary) {
+        result.unreadableSummaries.add(file.summary);
+      }
+    }
+  }
+  return result;
+}
+
+/** Whether a candidate attachment holds the content of an already-retired attachment a live record still cites. */
+function preservesLiveRetiredContent(liveRetired: LiveRetiredContent, file: ListedFile, key: string | null): boolean {
+  return liveRetired.sha256s.has(file.sha256)
+    || (key !== null && liveRetired.renderedKeys.has(key))
+    || (file.summary !== undefined && liveRetired.unreadableSummaries.has(file.summary));
 }
 
 /** An Epic summary a newer kept version of the same document holds. */
 function heldByNewerSummary(holders: HolderIndex, batch: RawBatch, file: ListedFile): boolean {
   return file.summary !== undefined && (holders.newestSummaries.get(file.summary) ?? -Infinity) > batch.fetchedAtMs;
+}
+
+function retirableFile(file: ListedFile, byteLength: number, contentDigest: string | null, allowEventRef: boolean): RetirableClinicalFile {
+  return {
+    relativePath: file.relativePath,
+    sha256: file.sha256,
+    byteLength,
+    ...(file.documents?.length ? { documents: file.documents } : {}),
+    ...(contentDigest ? { contentDigest } : {}),
+    ...(allowEventRef ? { allowEventRef: true } : {}),
+  };
+}
+
+async function isHeldBySameContent(
+  vaultRoot: string,
+  holders: HolderIndex,
+  verifiedAttachments: Map<string, boolean>,
+  file: ListedFile,
+  key: string | null,
+): Promise<boolean> {
+  return (key !== null && holders.renderedKeys.has(key))
+    || await hasVerifiedAttachmentHolder(vaultRoot, holders, verifiedAttachments, file.sha256);
+}
+
+/** An event-pinned attachment retires only when a kept copy holds the same content and any rendered digest is recorded. */
+async function proveEventAttachment(
+  context: ConnectionContext,
+  holders: HolderIndex,
+  verifiedAttachments: Map<string, boolean>,
+  { file }: { batch: RawBatch; file: ListedFile },
+): Promise<RetirableClinicalFile | null> {
+  if (await vaultFileExists(context.vaultRoot, `${file.relativePath}.storage.json`)) return null;
+  const bytes = await readVerifiedListedFile(context.vaultRoot, file);
+  if (!bytes) return null;
+  const contentDigest = documentContentDigest(file, bytes);
+  if (file.digestMediaType !== undefined && contentDigest === null) return null;
+  const key = renderedKey(file, bytes, contentDigest);
+  if (!await isHeldBySameContent(context.vaultRoot, holders, verifiedAttachments, file, key)) return null;
+  return retirableFile(file, bytes.length, contentDigest, true);
 }
 
 /** An attachment no kept file holds, with the content key its other copies share. */
@@ -678,17 +851,21 @@ type UnheldAttachment = { unheld: string; retirable: RetirableClinicalFile };
 async function proveCandidate(
   context: ConnectionContext,
   holders: HolderIndex,
+  liveRetired: LiveRetiredContent,
   verifiedAttachments: Map<string, boolean>,
   { batch, file }: { batch: RawBatch; file: ListedFile },
 ): Promise<RetirableClinicalFile | UnheldAttachment | ClinicalRawKeepReason> {
   if (await vaultFileExists(context.vaultRoot, `${file.relativePath}.storage.json`)) return "sidecar";
   const bytes = await readVerifiedListedFile(context.vaultRoot, file);
   if (!bytes) return "unreadable";
-  const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length, ...(file.documents?.length ? { documents: file.documents } : {}) };
   if (file.kind === "attachment") {
-    const key = renderedKey(file, bytes);
-    return heldByNewerSummary(holders, batch, file) || (key !== null && holders.renderedKeys.has(key))
-      || await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
+    const contentDigest = documentContentDigest(file, bytes);
+    const key = renderedKey(file, bytes, contentDigest);
+    const sameContent = await isHeldBySameContent(context.vaultRoot, holders, verifiedAttachments, file, key);
+    const allowEventRef = sameContent && (file.digestMediaType === undefined || (file.digestMediaType !== "conflict" && contentDigest !== null));
+    const retirable = retirableFile(file, bytes.length, contentDigest, allowEventRef);
+    const canRetireDifferentSummary = !preservesLiveRetiredContent(liveRetired, file, key) && heldByNewerSummary(holders, batch, file);
+    return sameContent || canRetireDifferentSummary
       ? retirable : { unheld: key ?? JSON.stringify(["sha256", file.sha256]), retirable };
   }
   // A page with no resources (an empty search window) holds no clinical content, so it
@@ -696,18 +873,29 @@ async function proveCandidate(
   // manifest still records each page's query and digest.
   const digests = clinicalPageResourceDigests(bytes.toString("utf8"));
   return digests !== null && digests.every((digest) => holders.resourceDigests.has(digest))
-    ? retirable : "unproven_page";
+    ? retirableFile(file, bytes.length, null, false) : "unproven_page";
 }
 
 async function classifyConnection(batches: Array<RawBatch | null>, context: ConnectionContext) {
-  const { holders, candidates, targetBatchCount } = await splitConnectionFiles(batches, context);
+  const { holders, eventAttachments, candidates, targetBatchCount } = await splitConnectionFiles(batches, context);
+  const liveRetired = collectLiveRetiredContent(batches, context.pins);
   const verifiedAttachments = new Map<string, boolean>();
   const retirable = new Map<RawBatch, RetirableClinicalFile[]>();
   const unheld = new Map<string, Array<{ batch: RawBatch; retirable: RetirableClinicalFile }>>();
+  for (const entry of eventAttachments) {
+    context.checkInterrupt();
+    const proven = await proveEventAttachment(context, holders, verifiedAttachments, entry);
+    if (proven) {
+      retirable.set(entry.batch, [...(retirable.get(entry.batch) ?? []), proven]);
+    } else {
+      increment(context.counts, "event_ref");
+      await addHolder(context.vaultRoot, holders, entry.file, entry.batch.fetchedAtMs);
+    }
+  }
   for (const candidate of candidates) {
     const { batch } = candidate;
     context.checkInterrupt();
-    const outcome = await proveCandidate(context, holders, verifiedAttachments, candidate);
+    const outcome = await proveCandidate(context, holders, liveRetired, verifiedAttachments, candidate);
     if (typeof outcome === "string") {
       increment(context.counts, outcome);
     } else if ("unheld" in outcome) {
@@ -849,11 +1037,19 @@ async function assertRetirementPreimages(vaultRoot: string, batch: RetirableClin
 /** The batch's retirement record after this commit: every file it has retired, this time and before. */
 function retirementRecord(batch: RetirableClinicalBatch, retiredAt: string): string {
   const files = new Set([...batch.retirement?.files ?? [], ...batch.files.map((file) => file.relativePath.slice(batch.directory.length + 1))]);
+  const digests = new Map<string, string>(Object.entries(batch.retirement?.contentDigests ?? {}));
+  for (const file of batch.files) {
+    if (file.contentDigest) digests.set(file.relativePath.slice(batch.directory.length + 1), file.contentDigest);
+  }
+  const contentDigests = digests.size > 0
+    ? Object.fromEntries([...digests.entries()].sort(([left], [right]) => left.localeCompare(right)))
+    : undefined;
   const record: ClinicalRawRetirement = {
     schemaVersion: "murph.clinical-raw-retirement.v1",
     manifestSha256: batch.manifestSha256,
     retiredAt,
     files: [...files].sort(),
+    ...(contentDigests ? { contentDigests } : {}),
   };
   return `${JSON.stringify(record, null, 2)}\n`;
 }

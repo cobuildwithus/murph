@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -622,4 +622,92 @@ describe("a daily retrieval that repeats a generated summary", () => {
       // A changed summary is published again.
       expect(await checkRepeatedClinicalPage(daily(vaultRoot, 2, later, summary("20261129210000", { query, body: "Heart rate 64 bpm." })), 0)).toBeNull();
     });
+
+  it("proves an unchanged restamped copy from a bound retired.json contentDigest, and fails closed when damaged", async () => {
+    const { classifyClinicalRawRetirement, recheckClinicalRawRetirementUnderLocks, retireClinicalRawBatches } = await import("../src/clinical-duplicate-cleanup.js");
+    const vaultRoot = await vault();
+    const firstImport = await importClinicalFhirSnapshot(daily(vaultRoot, 1, first, summary("20261125061300")), 0);
+    const { jobId } = await enqueueClinicalEnrichment({ vaultRoot, manifestPath: firstImport.manifestPath, manifestSha256: firstImport.manifestSha256 });
+    await extractAndApply(vaultRoot, { jobId });
+    expect((await drive(vaultRoot, { jobId })).status).toMatchObject({ status: "complete" });
+    // Second retrieval keeps a newer copy in repeat-evidence so day 1's copy can retire with its contentDigest.
+    const secondImport = await importClinicalFhirSnapshot(daily(vaultRoot, 2, later, summary("20261129210000")), 0);
+    expect(secondImport.canonical.supersededCount).toBe(0);
+    const { jobId: job2 } = await enqueueClinicalEnrichment({
+      vaultRoot, manifestPath: secondImport.manifestPath, manifestSha256: secondImport.manifestSha256, keptAttachments: secondImport.keptDocumentAttachments,
+    });
+    expect((await drive(vaultRoot, { jobId: job2 })).status).toMatchObject({ status: "complete" });
+    // Compact completed jobs out of pending.json, as the hosted enrichment loop does before idle checkpoint.
+    expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });
+    await retireClinicalRawBatches({ vaultRoot, batches: rechecked, retiredAt: "2026-12-01T00:00:00.000Z" });
+    const firstDir = path.posix.dirname(firstImport.manifestPath);
+    const firstDownload = summary("20261125061300");
+    if (firstDownload.status !== "downloaded") throw new Error("Expected downloaded summary.");
+    const firstSha = digest(firstDownload.body);
+    const firstAttPath = path.join(vaultRoot, firstDir, `attachments/${firstSha}.bin`);
+    await expect(stat(firstAttPath)).rejects.toThrow();
+
+    // Repeat check and forced fresh import both prove day 3 unchanged from day 1's retired.json digest.
+    const day3 = daily(vaultRoot, 3, "2026-12-02T01:00:00.000Z", summary("20261202010000"));
+    const repeat = await checkRepeatedClinicalPage(day3, 0);
+    expect(repeat?.counts).toMatchObject({ rawFileCount: 0, supersededCount: 0, retractedCount: 0 });
+    const forced = await importClinicalFhirSnapshot({ ...day3, batch: { runId: "synthetic-run-3-forced", index: 0 }, retrievalJobId: "synthetic-run-3-forced-batch-0" });
+    expect(forced.canonical.supersededCount).toBe(0);
+    expect(forced.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, revision: first, sha256: firstSha }]);
+    // Replay of the same import also reconstructs keptDocumentAttachments from retired.json.
+    const replayed = await importClinicalFhirSnapshot({ ...day3, batch: { runId: "synthetic-run-3-forced", index: 0 }, retrievalJobId: "synthetic-run-3-forced-batch-0" });
+    expect(replayed.keptDocumentAttachments).toEqual(forced.keptDocumentAttachments);
+
+    // Real content change still supersedes.
+    const changed = await importClinicalFhirSnapshot(daily(vaultRoot, 4, "2026-12-03T01:00:00.000Z", summary("20261203010000", { body: "Heart rate 88 bpm." })));
+    expect(changed.canonical.supersededCount).toBe(1);
+  });
+
+  it("fails closed when a retired.json digest is missing, unbound, or contradicted by corrupt bytes on disk", async () => {
+    const { classifyClinicalRawRetirement, recheckClinicalRawRetirementUnderLocks, retireClinicalRawBatches } = await import("../src/clinical-duplicate-cleanup.js");
+    for (const fault of ["unbound-manifest", "missing-digest", "corrupt-on-disk"] as const) {
+      const vaultRoot = await vault();
+      const firstImport = await importClinicalFhirSnapshot(daily(vaultRoot, 1, first, summary("20261125061300")), 0);
+      await importClinicalFhirSnapshot(daily(vaultRoot, 2, later, summary("20261129210000")), 0);
+      const classification = await classifyClinicalRawRetirement({ vaultRoot });
+      const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });
+      await retireClinicalRawBatches({ vaultRoot, batches: rechecked, retiredAt: "2026-12-01T00:00:00.000Z" });
+      const firstDir = path.posix.dirname(firstImport.manifestPath);
+      const retiredPath = path.join(vaultRoot, firstDir, "retired.json");
+      const record = JSON.parse(await readFile(retiredPath, "utf8"));
+      if (fault === "unbound-manifest") {
+        await writeFile(retiredPath, JSON.stringify({ ...record, manifestSha256: "0".repeat(64) }));
+      } else if (fault === "missing-digest") {
+        const { contentDigests: _drop, ...withoutDigests } = record;
+        await writeFile(retiredPath, JSON.stringify(withoutDigests));
+      } else {
+        // Corrupt bytes present on disk must fail integrity instead of falling back to retired.json.
+        await writeFile(path.join(vaultRoot, firstDir, record.files[0]), "corrupted bytes");
+      }
+      const next = await importClinicalFhirSnapshot(daily(vaultRoot, 3, "2026-12-02T01:00:00.000Z", summary("20261202010000")));
+      expect(next.canonical.supersededCount, fault).toBe(1);
+    }
+  });
+
+  it("does not write a repeat-evidence locator for a bounded-window slice", async () => {
+    const vaultRoot = await vault();
+    const base = daily(vaultRoot, 1, first, summary("20261125061300"));
+    const bounded = {
+      ...base,
+      retrievalSlices: [{
+        ...base.retrievalSlices[0]!,
+        coverage: "bounded-window" as const,
+        sliceId: "daily-2026-11-25",
+        from: "2026-11-18T00:00:00.000Z",
+        to: "2026-11-26T00:00:00.000Z",
+      }],
+      pages: [{ ...base.pages[0]!, sliceId: "daily-2026-11-25" }],
+    };
+    await importClinicalFhirSnapshot(bounded, 0);
+    const repeatDir = path.join(vaultRoot, ".runtime/operations/clinical-records/repeat-evidence");
+    await expect(stat(repeatDir)).rejects.toThrow();
+  });
 });

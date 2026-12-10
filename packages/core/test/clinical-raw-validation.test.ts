@@ -200,3 +200,42 @@ it.each(["manifest digest", "manifest itself", "unlisted path", "duplicate path"
     expect(result.issues.some(issue => issue.path === `${directory}/retired.json`)).toBe(recordFault);
   },
 );
+
+it.each(["valid attachment digest", "page digest rejected", "unlisted digest rejected"])(
+  "validates retirement record contentDigests (%s)",
+  async kind => {
+    const { vaultRoot, manifest } = await snapshot();
+    const document = "<html><body><p>Synthetic note</p></body></html>";
+    const attPath = `attachments/${sha256(document)}.bin`;
+    const withAttachment = {
+      ...manifest,
+      documentAttachments: [{
+        parentPageSha256: sha256(page),
+        resourceType: "DocumentReference",
+        resourceId: "doc-1",
+        attachmentIndex: 0,
+        status: "downloaded",
+        relativePath: attPath,
+        mediaType: "text/html",
+        sha256: sha256(document),
+        byteLength: Buffer.byteLength(document),
+      }],
+    };
+    await writeFile(path.join(vaultRoot, directory, "manifest.json"), JSON.stringify(withAttachment));
+    const files = kind === "page digest rejected" ? [pagePath, attPath] : [attPath];
+    if (kind === "page digest rejected") await rm(path.join(vaultRoot, directory, pagePath));
+    const digestKey = kind === "page digest rejected" ? pagePath
+      : kind === "unlisted digest rejected" ? "attachments/" + sha256("other") + ".bin"
+      : attPath;
+    await retire(vaultRoot, {
+      schemaVersion: "murph.clinical-raw-retirement.v1",
+      manifestSha256: await manifestSha256(vaultRoot),
+      retiredAt: "2026-12-08T00:00:00.000Z",
+      files,
+      contentDigests: { [digestKey]: sha256("content-digest") },
+    });
+    const result = await validateVault({ vaultRoot });
+    expect(result.valid).toBe(kind === "valid attachment digest");
+    expect(result.issues.some(issue => issue.path === `${directory}/retired.json`)).toBe(kind !== "valid attachment digest");
+  },
+);

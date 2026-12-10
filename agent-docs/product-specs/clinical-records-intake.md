@@ -1138,7 +1138,9 @@ A clinical raw batch may carry `retired.json`
 (`murph.clinical-raw-retirement.v1`). It binds the batch manifest's digest and
 lists manifest resource files and downloaded attachments that were deleted as
 copies of evidence kept elsewhere on the same connection, or as search pages
-that hold no resources. A regenerated summary or note counts as a copy of a
+that hold no resources. For retired rendered documents, `contentDigests`
+records the content digest beside the manifest so later syncs can prove an
+unchanged re-render against the retired copy without keeping it on disk. A regenerated summary or note counts as a copy of a
 kept one with the same content digest. An earlier version of an Epic summary
 counts as a copy of a newer kept version of the same document whose content
 can be read: Epic renders every summary again with the chart as it is now, so
@@ -1147,16 +1149,19 @@ Validation accepts
 those listed files as absent, including where an event revision names one;
 every other manifest rule still applies. The hosted pass that writes it retires
 only copies from earlier retrievals that no record's current revision, receipt,
-repeat locator, active enrichment job or minimized document names. A deleted
+live repeat locator, active enrichment job or minimized document names, except
+that a document copy named only by live records or facts can also retire once a
+kept copy holds the same content (recording its content digest when rendered).
+Dated `bounded-window` slices write no repeat locator and legacy ones do not pin
+older batches. A deleted
 source record's current revision counts, since the import's keep proof and
 parser holds read the page it cites. An earlier revision, or a withdrawn fact
 (a deleted record with a facet), names only what an earlier read cited: the
-facts of a superseded document, for example. A document the cited
-page of a live record lists for that record also stays, since each sync
-compares a fresh download with it. When no kept file holds an attachment, its
+facts of a superseded document, for example. When no kept file holds an attachment, its
 newest copy stays and holds the older ones. Each connection's latest retrieval
 stays whole. A later pass may retire more from a batch: it replaces the batch's
-record, guarded by its exact bytes, with one listing every retired file. It runs again
+record, guarded by its exact bytes, with one listing every retired file and
+preserving earlier content digests. It runs again
 after any sync that stores a batch, when its rules change, and at least weekly.
 V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before
