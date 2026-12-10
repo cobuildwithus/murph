@@ -45,6 +45,36 @@ function isBoundedWindowSlice(input: ClinicalFhirSnapshotImportInput): boolean {
     && slice.sliceId === page.sliceId && slice.coverage === "bounded-window");
 }
 
+/**
+ * A dated bounded-window batch carries unique window bounds and slice id, so
+ * a repeat locator pointing to it can never match a later run. Fail closed
+ * (return false) on any unreadable, v2, or non-windowed manifest.
+ */
+export async function isBoundedWindowRepeatBatch(
+  vaultRoot: string,
+  manifestPath: string,
+  expectedSha256?: string,
+): Promise<boolean> {
+  if (!expectedSha256) return false;
+  let bytes: Buffer;
+  try {
+    bytes = await readBoundedClinicalFile(vaultRoot, manifestPath, CLINICAL_RAW_MANIFEST_MAX_BYTES, "repeat");
+  } catch {
+    return false;
+  }
+  if (hash(bytes) !== expectedSha256) return false;
+  let manifest: ClinicalRawManifest;
+  try {
+    manifest = clinicalRawManifestSchema.parse(JSON.parse(bytes.toString("utf8")));
+  } catch {
+    return false;
+  }
+  if (manifest.schemaVersion !== "murph.clinical-raw-manifest.v3" || manifest.resourceFiles.length === 0
+    || `raw/clinical/fhir/${manifest.connectionId}/${manifest.retrievalJobId}/manifest.json` !== manifestPath) return false;
+  const slices = new Map(manifest.retrievalSlices.map((slice) => [`${slice.queryScopeId}\n${slice.sliceId}`, slice.coverage]));
+  return manifest.resourceFiles.every((file) => slices.get(`${file.queryScopeId}\n${file.sliceId}`) === "bounded-window");
+}
+
 export async function rememberClinicalPage(input: ClinicalFhirSnapshotImportInput, pageIndex: number, result: ClinicalFhirSnapshotImportResult) {
   if (!input.generation || !input.batch || input.pages.length !== 1 || isBoundedWindowSlice(input)) return;
   const file = await indexFile(input);

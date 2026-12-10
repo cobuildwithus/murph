@@ -32,6 +32,20 @@ import {
 import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 
 import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./clinical-document-content.ts";
+import { isBoundedWindowRepeatBatch } from "./clinical-repeat-evidence.ts";
+import {
+  ClinicalDuplicateCleanupYieldedError,
+  pruneClinicalDuplicateCleanupRuntime,
+  type ClinicalRuntimePruneResult,
+  type PruneClinicalDuplicateCleanupRuntimeInput,
+} from "./clinical-runtime-prune.ts";
+
+export {
+  ClinicalDuplicateCleanupYieldedError,
+  pruneClinicalDuplicateCleanupRuntime,
+  type ClinicalRuntimePruneResult,
+  type PruneClinicalDuplicateCleanupRuntimeInput,
+};
 
 /**
  * Retirement of duplicate clinical raw files, one file at a time.
@@ -68,15 +82,6 @@ export const LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES = [
 
 /** Files retired per Core commit; keeps each audited write receipt small. */
 const MAX_FILES_PER_COMMIT = 400;
-
-export class ClinicalDuplicateCleanupYieldedError extends Error {
-  readonly code = "CLINICAL_DUPLICATE_CLEANUP_YIELDED" as const;
-
-  constructor() {
-    super("Clinical duplicate raw cleanup yielded to incoming work.");
-    this.name = "ClinicalDuplicateCleanupYieldedError";
-  }
-}
 
 /** Why a manifest-listed file in a target batch stays. */
 export type ClinicalRawKeepReason =
@@ -338,27 +343,6 @@ async function readRuntimeJsonFiles(directory: string, checkInterrupt: Interrupt
     }
   }
   return files;
-}
-
-/**
- * A dated bounded-window batch carries unique window bounds and slice id, so
- * a repeat locator pointing to it can never match a later run. Fail closed
- * (return false -> keep pinned) on any unreadable, v2, or non-windowed manifest.
- */
-async function isBoundedWindowRepeatBatch(vaultRoot: string, manifestPath: string, expectedSha256?: string): Promise<boolean> {
-  if (!expectedSha256) return false;
-  const bytes = await readBoundedVaultFile(vaultRoot, manifestPath, CLINICAL_RAW_MANIFEST_MAX_BYTES);
-  if (!bytes || sha256Hex(bytes) !== expectedSha256) return false;
-  let manifest: ClinicalRawManifest;
-  try {
-    manifest = clinicalRawManifestSchema.parse(JSON.parse(bytes.toString("utf8")));
-  } catch {
-    return false;
-  }
-  if (manifest.schemaVersion !== "murph.clinical-raw-manifest.v3" || manifest.resourceFiles.length === 0
-    || `raw/clinical/fhir/${manifest.connectionId}/${manifest.retrievalJobId}/manifest.json` !== manifestPath) return false;
-  const slices = new Map(manifest.retrievalSlices.map((slice) => [`${slice.queryScopeId}\n${slice.sliceId}`, slice.coverage]));
-  return manifest.resourceFiles.every((file) => slices.get(`${file.queryScopeId}\n${file.sliceId}`) === "bounded-window");
 }
 
 /** The #5685 repeat locator reads whole batches it names; keep non-windowed ones whole. */
