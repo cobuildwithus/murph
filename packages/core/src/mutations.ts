@@ -1,3 +1,4 @@
+import { extractEpicSmokingPeriodEndStamp, isEligibleEpicSmokingPeriodEndProgression } from "@murphai/clinical-records";
 import { invalidateIntegrationIngestInventory } from "./integration-ingest-inventory.ts";
 import { mealNameViolation, MEAL_NAME_GUIDANCE } from "@murphai/contracts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -5492,7 +5493,9 @@ function replaysEqualEventImportDecision(latest: EventRecord, incoming: EventRec
 // A retrieval revision records when the source was read. A later read with the
 // active record's clinical content leaves that record as its revision.
 function rereadsActiveEventImportContent(latest: EventRecord, incoming: EventRecord): boolean {
-  return !isDeletedEventSpineRecord(latest) && clinicalReceiptContentKey(latest) === clinicalReceiptContentKey(incoming);
+  if (isDeletedEventSpineRecord(latest)) return false;
+  return clinicalReceiptContentKey(latest) === clinicalReceiptContentKey(incoming)
+    || rereadsRetrievalDatedEpicSmokingObservationNote(latest, incoming);
 }
 
 // An older revision is stale. The same revision, or a later retrieval read,
@@ -8640,6 +8643,80 @@ function withoutRetrievalReceiptLine(record: EventRecord): EventRecord | null {
   const line = `\nRecord timestamp describes the retrieval revision: ${record.occurredAt}.`;
   return record.kind === "note" && record.noteType === "clinical-document-receipt" && record.note?.includes(line)
     ? { ...record, note: record.note.replace(line, ""), occurredAt: "" } : null;
+}
+
+const OBSERVATION_SOURCE_NOTE_PREFIX =
+  "Original source observation. Values and codes are preserved without metric normalization or inferred units.\n\n";
+const SPLIT_SOURCE_NOTE_PLACEHOLDER =
+  "The complete provider record is retained in the ordered sections below.";
+const EPIC_FHIR_EXTERNAL_REF_SYSTEM = /^epic-fhir-[a-f0-9]{64}-[a-f0-9]{64}$/u;
+
+function observationSourceNoteBody(record: Extract<EventRecord, { kind: "note" }>): string | null {
+  if (!record.sections) return record.note ?? null;
+  const generatedSections = record.note === SPLIT_SOURCE_NOTE_PLACEHOLDER
+    && record.sections.every((section, index) => section.kind === "other" && section.heading === `Provider record — part ${index + 1}`);
+  return generatedSections ? record.sections.map((section) => section.text).join("") : null;
+}
+
+/** Patch a fixed-length character range inside a single-note or split-section body without changing any section boundary. */
+function replaceRangeInNoteBody(
+  record: Extract<EventRecord, { kind: "note" }>,
+  start: number,
+  end: number,
+  replacement: string,
+): Extract<EventRecord, { kind: "note" }> {
+  if (!record.sections) {
+    return { ...record, note: `${record.note.slice(0, start)}${replacement}${record.note.slice(end)}` };
+  }
+  let cursor = 0;
+  const sections = record.sections.map((section) => {
+    const sectionStart = cursor;
+    const sectionEnd = cursor + section.text.length;
+    cursor = sectionEnd;
+    if (sectionEnd <= start || sectionStart >= end) return section;
+    const overlapStart = Math.max(start, sectionStart);
+    const overlapEnd = Math.min(end, sectionEnd);
+    const localStart = overlapStart - sectionStart;
+    const localEnd = overlapEnd - sectionStart;
+    const slice = replacement.slice(overlapStart - start, overlapEnd - start);
+    return { ...section, text: `${section.text.slice(0, localStart)}${slice}${section.text.slice(localEnd)}` };
+  });
+  return { ...record, sections };
+}
+
+function epicObservationSourceNoteJson(
+  record: EventRecord,
+): { noteRecord: Extract<EventRecord, { kind: "note" }>; json: string; version: string; system: string } | null {
+  if (record.kind !== "note" || record.noteType !== "fhir_observation_source") return null;
+  const system = record.externalRef?.system;
+  const version = record.externalRef?.version;
+  if (!system || !version || !EPIC_FHIR_EXTERNAL_REF_SYSTEM.test(system)) return null;
+  const body = observationSourceNoteBody(record);
+  if (!body?.startsWith(OBSERVATION_SOURCE_NOTE_PREFIX)) return null;
+  return { noteRecord: record, json: body.slice(OBSERVATION_SOURCE_NOTE_PREFIX.length), version, system };
+}
+
+// Retrieval-dated Epic FHIR Smoking Status source notes embed the provider JSON verbatim.
+// Patch only the exact 10-char `effectivePeriod.end` stamp on a verified forward retrieval
+// progression so member edits to `meta`, whitespace, formatting, or section boundaries never match.
+function rereadsRetrievalDatedEpicSmokingObservationNote(latest: EventRecord, incoming: EventRecord): boolean {
+  const earlier = epicObservationSourceNoteJson(latest);
+  const later = epicObservationSourceNoteJson(incoming);
+  if (!earlier || !later || earlier.system !== later.system) return false;
+  const latestStamp = extractEpicSmokingPeriodEndStamp(earlier.json, { fetchedAt: earlier.version, sourceSystem: "epic-fhir" });
+  const incomingStamp = extractEpicSmokingPeriodEndStamp(later.json, { fetchedAt: later.version, sourceSystem: "epic-fhir" });
+  if (!latestStamp || !incomingStamp
+    || latestStamp.valueStart === undefined || latestStamp.valueEnd === undefined
+    || !isEligibleEpicSmokingPeriodEndProgression(latestStamp, incomingStamp)) {
+    return false;
+  }
+  const patchedLatest = replaceRangeInNoteBody(
+    earlier.noteRecord,
+    OBSERVATION_SOURCE_NOTE_PREFIX.length + latestStamp.valueStart,
+    OBSERVATION_SOURCE_NOTE_PREFIX.length + latestStamp.valueEnd,
+    incomingStamp.end,
+  );
+  return clinicalReceiptContentKey(patchedLatest) === clinicalReceiptContentKey(incoming);
 }
 
 function clinicalChangeForAppend({ record, previous }: EventImportAppendEntry, invalidated?: ReadonlyMap<string, number>): ClinicalRecordChange | null {

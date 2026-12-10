@@ -49,8 +49,13 @@ import {
   readClinicalEnrichmentParentEligibility,
   type ClinicalParentPages,
 } from "./clinical-enrichment-parent.ts";
-import { isBoundedWindowRepeatBatch } from "./clinical-repeat-evidence.ts";
 import {
+  clinicalRepeatEvidenceEntrySchema,
+  clinicalRepeatEvidenceFileSchema,
+  isBoundedWindowRepeatBatch,
+} from "./clinical-repeat-evidence.ts";
+import {
+  readActiveClinicalSourceRevision,
   readClinicalStructuredSourceFile,
   type ClinicalStructuredPages,
 } from "./clinical-structured-enrichment.ts";
@@ -106,16 +111,8 @@ const MAX_RUNTIME_JSON_BYTES = 16 * 1024 * 1024;
 // are always single-page and never produce shared text-window keys.
 const MULTIPAGE_TEXT_MIN_BYTES = 12_000;
 
-const repeatEvidenceEntrySchema = z.object({
-  manifestPath: clinicalFhirManifestPathSchema,
-  sha256: z.string().regex(DIGEST_PATTERN),
-  generation: z.number().int().positive(),
-}).strict();
-
-const repeatEvidenceFileSchema = z.object({
-  schema: z.literal("murph.clinical-repeat-evidence.v1"),
-  pages: z.array(repeatEvidenceEntrySchema.nullable()),
-}).strict();
+const repeatEvidenceEntrySchema = clinicalRepeatEvidenceEntrySchema;
+const repeatEvidenceFileSchema = clinicalRepeatEvidenceFileSchema;
 
 interface LoadedBatch {
   connectionId: string;
@@ -1025,21 +1022,51 @@ async function pinOneKeptJobCacheDirs(
     if (!ok) return false;
   }
   for (const source of job.structuredSources ?? []) {
-    ctx.control.checkInterrupt();
-    let file;
+    if (!await pinStructuredSourceCacheDir(ctx, batch, source, structuredPages)) return false;
+  }
+  return true;
+}
+
+async function pinStructuredSourceCacheDir(
+  ctx: AttachmentPinContext,
+  batch: LoadedBatch,
+  source: NonNullable<ClinicalEnrichmentJobRecord["structuredSources"]>[number],
+  structuredPages: ClinicalStructuredPages,
+): Promise<boolean> {
+  ctx.control.checkInterrupt();
+  let file;
+  try {
+    file = await readClinicalStructuredSourceFile({
+      vaultRoot: ctx.vaultRoot,
+      manifestPath: batch.manifestPath,
+      manifest: batch.manifest,
+      source,
+      pages: structuredPages,
+    });
+  } catch (error) {
+    ctx.control.rethrowIfInterrupted(error);
+    return false;
+  }
+  ctx.liveDirs.add(clinicalExtractionCacheDirectoryKey(source.sha256, file.mediaType, file.clinicalOccurredAt));
+  // Only an attested retrieval-dated Epic smoking-status observation can bind to an earlier parent's cache key.
+  if (file.retrievalDated && file.comparison?.epicSmokingPeriodEnd) {
+    ctx.control.checkDeadline(false);
     try {
-      file = await readClinicalStructuredSourceFile({
+      const active = await readActiveClinicalSourceRevision({
         vaultRoot: ctx.vaultRoot,
-        manifestPath: batch.manifestPath,
         manifest: batch.manifest,
         source,
-        pages: structuredPages,
+        ref: file.ref,
+        comparison: file.comparison,
+        retrievalDated: file.retrievalDated,
       });
+      if (active?.canonicalSourceSha256) {
+        ctx.liveDirs.add(clinicalExtractionCacheDirectoryKey(active.canonicalSourceSha256, file.mediaType, file.clinicalOccurredAt));
+      }
     } catch (error) {
       ctx.control.rethrowIfInterrupted(error);
       return false;
     }
-    ctx.liveDirs.add(clinicalExtractionCacheDirectoryKey(source.sha256, file.mediaType, file.clinicalOccurredAt));
   }
   return true;
 }

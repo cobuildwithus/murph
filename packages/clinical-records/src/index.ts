@@ -1201,4 +1201,17 @@ function isExpectedEpicPatientNotice(issue: object): boolean {
 
 export { selectClinicalFhirResource, clinicalFhirResourceText, clinicalFhirResourceExtractionText, indexClinicalFhirResources } from "./enrichment.ts";
 
-export { clinicalSearchPageComparison, indexOriginalClinicalResources } from "./original-fhir.ts";
+export {
+  clinicalSearchPageComparison,
+  compareClinicalSearchPage,
+  extractEpicSmokingPeriodEndStamp,
+  indexClinicalResourcesForComparison,
+  indexOriginalClinicalResources,
+  isEligibleEpicSmokingPeriodEndProgression,
+  sameClinicalComparisonResource,
+  sameClinicalSearchPage,
+  type ClinicalComparisonOptions,
+  type ClinicalComparisonResource,
+  type EpicSmokingPeriodEndStamp,
+  type ObservedSmokingEnd,
+} from "./original-fhir.ts";

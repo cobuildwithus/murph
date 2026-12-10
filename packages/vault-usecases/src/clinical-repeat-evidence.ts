@@ -4,8 +4,10 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  CLINICAL_RAW_MANIFEST_MAX_BYTES, CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalRawManifestSchema, clinicalFhirManifestPathSchema, clinicalSearchPageComparison,
-  decodeClinicalDocumentBase64, hashClinicalDocumentBytes, type ClinicalDocumentAttachment, type ClinicalRawManifest,
+  CLINICAL_RAW_MANIFEST_MAX_BYTES, CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalIsoDateTimeSchema,
+  clinicalRawManifestSchema, clinicalFhirManifestPathSchema, compareClinicalSearchPage,
+  decodeClinicalDocumentBase64, hashClinicalDocumentBytes,
+  type ClinicalDocumentAttachment, type ClinicalRawManifest, type ObservedSmokingEnd,
 } from "@murphai/clinical-records";
 import { readAttestedClinicalManifest, readBoundedClinicalFile, readClinicalChangeReceipt, resolveVaultPathOnDisk } from "@murphai/core";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
@@ -17,10 +19,21 @@ import type { ClinicalFhirSnapshotAttachment, ClinicalFhirSnapshotImportInput, C
 type Manifest = Extract<ClinicalRawManifest, { schemaVersion: "murph.clinical-raw-manifest.v3" }>;
 type Downloaded = Extract<ClinicalDocumentAttachment, { status: "downloaded" }>;
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const location = z.object({
-  manifestPath: clinicalFhirManifestPathSchema, sha256: digest, generation: z.number().int().positive(),
+const observedSmokingEndSchema = z.object({
+  end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
+  fetchedAt: clinicalIsoDateTimeSchema,
 }).strict();
-const baseline = z.object({ schema: z.literal("murph.clinical-repeat-evidence.v1"), pages: z.array(location.nullable()) }).strict();
+export const clinicalRepeatEvidenceEntrySchema = z.object({
+  manifestPath: clinicalFhirManifestPathSchema,
+  sha256: digest,
+  generation: z.number().int().positive(),
+  observedSmokingEnds: z.record(z.string().min(1).max(240), observedSmokingEndSchema).optional(),
+}).strict();
+export const clinicalRepeatEvidenceFileSchema = z.object({
+  schema: z.literal("murph.clinical-repeat-evidence.v1"),
+  pages: z.array(clinicalRepeatEvidenceEntrySchema.nullable()),
+}).strict();
+const baseline = clinicalRepeatEvidenceFileSchema;
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
 async function indexFile(input: ClinicalFhirSnapshotImportInput) {
@@ -128,6 +141,27 @@ async function sameDocument(vaultRoot: string, rawRef: string, earlier: Download
   return digest !== null && digest === clinicalDocumentContentDigest(bytes, later.mediaType);
 }
 
+export async function recordObservedClinicalRepeatSmokingEnds(
+  input: ClinicalFhirSnapshotImportInput,
+  pageIndex: number,
+  expectedHint: { manifestPath: string; sha256: string; generation: number },
+  observedSmokingEnds: Record<string, ObservedSmokingEnd>,
+): Promise<boolean> {
+  if (!input.generation || !input.batch || input.pages.length !== 1 || isBoundedWindowSlice(input)) return false;
+  const file = await indexFile(input);
+  const pages = await readIndex(file);
+  const existing = pages[pageIndex];
+  if (!existing
+    || existing.manifestPath !== expectedHint.manifestPath
+    || existing.sha256 !== expectedHint.sha256
+    || existing.generation !== expectedHint.generation) {
+    return false;
+  }
+  pages[pageIndex] = { ...existing, observedSmokingEnds };
+  await writeJsonFileAtomic(file, { schema: "murph.clinical-repeat-evidence.v1", pages }, { mode: 0o600 });
+  return true;
+}
+
 /** A locator is a hint. Re-attest the immutable bytes and their successful publication on every reuse. */
 export async function retainedClinicalPage(input: ClinicalFhirSnapshotImportInput, current: Manifest, pageIndex: number) {
   if (isBoundedWindowSlice(input)) return;
@@ -142,13 +176,22 @@ export async function retainedClinicalPage(input: ClinicalFhirSnapshotImportInpu
   if (file.relativePath !== incomingFile.relativePath || file.count !== incomingFile.count) return;
   const rawPath = path.posix.join(path.posix.dirname(manifestPath), file.relativePath);
   const bytes = await readBoundedClinicalFile(input.vaultRoot, rawPath, CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, "repeat");
-  if (file.sha256 !== hash(bytes)
-    || clinicalSearchPageComparison(bytes.toString("utf8")) !== clinicalSearchPageComparison(input.pages[0]!.content)) return;
+  if (file.sha256 !== hash(bytes)) return;
+  const comparison = compareClinicalSearchPage(
+    { text: bytes.toString("utf8"), fetchedAt: manifest.fetchedAt, sourceSystem: manifest.sourceSystem },
+    { text: input.pages[0]!.content, fetchedAt: input.fetchedAt, sourceSystem: input.sourceSystem },
+    hint.observedSmokingEnds,
+  );
+  if (!comparison.matched) return;
   if (!await sameDownloads(input, current, manifest, manifestPath)) return;
   const receipt = await readClinicalChangeReceipt(input.vaultRoot, { runId: manifest.batch.runId, connectionId: manifest.connectionId,
     inputDigest: hash(JSON.stringify([hint.sha256, []])), unit: { kind: "retrieval", generation: hint.generation, batch: manifest.batch.index } });
   if (!receipt || (input.evidenceRepresentation === "original-json-v1" ? receipt.binding?.manifestSha256 !== hint.sha256 : receipt.binding !== undefined)) return;
-  return { manifest, manifestPath, rawPath, content: bytes.toString("utf8"), receipt, sha256: hint.sha256 };
+  return {
+    manifest, manifestPath, rawPath, content: bytes.toString("utf8"), receipt, sha256: hint.sha256,
+    hint: { manifestPath: hint.manifestPath, sha256: hint.sha256, generation: hint.generation },
+    nextObservedSmokingEnds: comparison.observedSmokingEnds,
+  };
 }
 
 /** A crash may leave raw bytes before the receipt. Replay that slice through the immutable writer.

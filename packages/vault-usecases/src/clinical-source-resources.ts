@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   CLINICAL_RAW_RETIREMENT_FILENAME, clinicalFhirResourceText, clinicalRawPathSchema, clinicalRawRetirementSchema,
-  indexClinicalFhirResources, type ClinicalDocumentAttachment, type ClinicalRawManifest, type ClinicalRawRetirement,
+  extractEpicSmokingPeriodEndStamp, indexClinicalFhirResources, indexClinicalResourcesForComparison, sameClinicalComparisonResource,
+  type ClinicalComparisonResource, type ClinicalDocumentAttachment, type ClinicalRawManifest, type ClinicalRawRetirement,
 } from "@murphai/clinical-records";
 import { compareIsoTimestampsAscending, isWritableIsoDateTime, type EventImportDecision, type EventRecord } from "@murphai/contracts";
 import { findEventsByExternalRefs, readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "@murphai/core";
@@ -29,25 +30,49 @@ type KeptDocument = { index: number; sha256?: string };
 export type ClinicalKeptSource = { recordId: string; attachments: ClinicalKeptAttachment[] };
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
-/** Everything in a source resource except `meta`, which carries no clinical content. */
-export function clinicalSourceDigest(resource: Record<string, unknown>): string {
-  const { meta: _meta, ...content } = resource;
-  return sha256(clinicalFhirResourceText(content));
+export interface AttestedClinicalSourceResource {
+  comparison: ClinicalComparisonResource;
+  resource: Record<string, unknown>;
+  /** SHA-256 of `clinicalFhirResourceText(resource)` for structured enrichment identity binding. */
+  textSha256: string;
 }
 
-/** Digests of the resources a record's evidence names. Unattested or ambiguous sources have none. */
-export function createClinicalSourceDigests(vaultRoot: string, binding: SourceBinding) {
-  const pages = new Map<string, Promise<ReturnType<typeof indexClinicalFhirResources> | null>>();
-  return async (evidence: Evidence): Promise<string | undefined> => {
+/** Lossless comparison records of the resources a record's evidence names. Unattested, over-nested, or ambiguous sources have none. */
+export function createClinicalSourceComparisons(
+  vaultRoot: string,
+  binding: SourceBinding,
+  manifests: (rawRef: string) => Promise<AttestedManifest> = clinicalManifestReader(vaultRoot, binding),
+) {
+  const pages = new Map<string, Promise<{
+    comparisons: ReturnType<typeof indexClinicalResourcesForComparison>;
+    resources: ReturnType<typeof indexClinicalFhirResources>;
+  } | null>>();
+  return async (evidence: Evidence): Promise<AttestedClinicalSourceResource | undefined> => {
     const [resourceType] = evidence.sourceLabel?.split("/") ?? [];
     if (!evidence.rawRef || !resourceType) return undefined;
     const key = `${resourceType}\n${evidence.rawRef}`;
     if (!pages.has(key)) {
-      pages.set(key, readAttestedClinicalPage(vaultRoot, evidence.rawRef, binding, resourceType)
-        .then((page) => indexClinicalFhirResources(page.toString("utf8")), () => null));
+      pages.set(key, Promise.all([
+        manifests(evidence.rawRef),
+        readAttestedClinicalPage(vaultRoot, evidence.rawRef, binding, resourceType),
+      ]).then(([attested, page]) => {
+        const text = page.toString("utf8");
+        return {
+          comparisons: indexClinicalResourcesForComparison(text, {
+            fetchedAt: attested.manifest.fetchedAt,
+            sourceSystem: attested.manifest.sourceSystem,
+            excludeMeta: true,
+          }),
+          resources: indexClinicalFhirResources(text),
+        };
+      }, () => null));
     }
-    const resource = (await pages.get(key))?.get(evidence.sourceLabel ?? "");
-    return resource ? clinicalSourceDigest(resource) : undefined;
+    const loaded = await pages.get(key);
+    const label = evidence.sourceLabel ?? "";
+    const comparison = loaded?.comparisons.get(label);
+    const resource = loaded?.resources.get(label);
+    if (!comparison || !resource) return undefined;
+    return { comparison, resource, textSha256: sha256(clinicalFhirResourceText(resource)) };
   };
 }
 
@@ -202,7 +227,7 @@ export async function confirmUnchangedClinicalSources(input: {
   for (const decision of input.decisions) {
     const record = stored.get(decision);
     const check = record ? sourceCheck(record, decision) : null;
-    const proof = check ? await prove(record!, decision) : null;
+    const proof = check ? await prove(record!, decision, check === "later-read") : null;
     if (check === "later-read" && !proof) {
       const { retrievalRevision: _unproven, ...superseding } = decision;
       decisions.push(superseding);
@@ -216,23 +241,58 @@ export async function confirmUnchangedClinicalSources(input: {
   return { decisions, unchangedCount, kept };
 }
 
+const OBSERVATION_SOURCE_NOTE_PREFIX =
+  "Original source observation. Values and codes are preserved without metric normalization or inferred units.\n\n";
+const SPLIT_SOURCE_NOTE_PLACEHOLDER =
+  "The complete provider record is retained in the ordered sections below.";
+
+function storedNoteMatchesAttestedSmokingEnd(record: EventRecord, attestedEarlierEnd: string): boolean {
+  if (record.kind !== "note" || record.noteType !== "fhir_observation_source" || !record.externalRef?.version) {
+    return true;
+  }
+  const body = record.sections
+    ? (record.note === SPLIT_SOURCE_NOTE_PLACEHOLDER
+        && record.sections.every((section, index) => section.kind === "other" && section.heading === `Provider record — part ${index + 1}`)
+        ? record.sections.map((section) => section.text).join("") : null)
+    : record.note;
+  if (!body?.startsWith(OBSERVATION_SOURCE_NOTE_PREFIX)) return false;
+  const stamp = extractEpicSmokingPeriodEndStamp(
+    body.slice(OBSERVATION_SOURCE_NOTE_PREFIX.length),
+    { fetchedAt: record.externalRef.version, sourceSystem: "epic-fhir" },
+  );
+  return stamp !== null && stamp.end === attestedEarlierEnd;
+}
+
 /**
  * Proves that a read leaves a stored record's sources, and so its facts,
  * unchanged: the documents it kept, bound to that record's revision, or null.
  * Sources without documents prove with an empty list.
  */
 function clinicalKeepProof(vaultRoot: string, manifest: ClinicalRawManifest) {
-  const digest = createClinicalSourceDigests(vaultRoot, manifest);
   const manifests = clinicalManifestReader(vaultRoot, manifest);
+  const readSource = createClinicalSourceComparisons(vaultRoot, manifest, manifests);
   const digests = clinicalDocumentDigests(vaultRoot);
-  return async (record: EventRecord, decision: EventImportDecision): Promise<ClinicalKeptAttachment[] | null> => {
+  return async (
+    record: EventRecord,
+    decision: EventImportDecision,
+    allowRetrievalProgression: boolean,
+  ): Promise<ClinicalKeptAttachment[] | null> => {
     const before = (record.evidence ?? []).filter((item) => item.sourceLabel?.includes("/"));
     const after = decisionEvidence(decision).filter((item) => item.sourceLabel?.includes("/"));
     if (!isDeepStrictEqual(before.map((item) => item.sourceLabel), after.map((item) => item.sourceLabel))) return null;
     const documents: KeptDocument[] = [];
     for (const [index, item] of after.entries()) {
-      const current = await digest(item);
-      if (!current || current !== await digest(before[index]!)) return null;
+      const [earlierSource, currentSource] = await Promise.all([readSource(before[index]!), readSource(item)]);
+      if (!earlierSource || !currentSource) return null;
+      const sameSource = allowRetrievalProgression
+        ? sameClinicalComparisonResource(earlierSource.comparison, currentSource.comparison)
+        : earlierSource.comparison.exact === currentSource.comparison.exact;
+      if (!sameSource) return null;
+      if (allowRetrievalProgression && earlierSource.comparison.exact !== currentSource.comparison.exact
+        && earlierSource.comparison.epicSmokingPeriodEnd
+        && !storedNoteMatchesAttestedSmokingEnd(record, earlierSource.comparison.epicSmokingPeriodEnd.end)) {
+        return null;
+      }
       const kept = await keptClinicalAttachments(digests, manifests, before[index]!, item).catch(() => null);
       if (!kept) return null;
       documents.push(...kept);
@@ -275,7 +335,7 @@ export async function keptClinicalSourcesOnReplay(input: {
     if (!revision) continue;
     const attachments = record!.lifecycle?.state === "deleted"
       ? await withheldAttachments(manifests, decision, revision)
-      : await prove(record!, decision);
+      : await prove(record!, decision, true);
     if (attachments?.length) kept.push({ recordId: record!.id, attachments });
   }
   return kept;
@@ -301,11 +361,11 @@ async function withheldAttachments(manifests: (rawRef: string) => Promise<Attest
   return attachments;
 }
 
-function clinicalManifestReader(vaultRoot: string, manifest: ClinicalRawManifest) {
+function clinicalManifestReader(vaultRoot: string, binding: SourceBinding) {
   const reads = new Map<string, Promise<AttestedManifest>>();
   return (rawRef: string) => {
     const key = clinicalRawPathSchema.parse(rawRef).split("/").slice(0, 5).join("/");
-    if (!reads.has(key)) reads.set(key, readAttestedClinicalManifest(vaultRoot, rawRef, manifest));
+    if (!reads.has(key)) reads.set(key, readAttestedClinicalManifest(vaultRoot, rawRef, binding));
     return reads.get(key)!;
   };
 }

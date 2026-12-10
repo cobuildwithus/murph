@@ -1159,7 +1159,23 @@ root batch has a valid manifest-bound `retired.json` (and is referenced by
 neither `pending.json`, pending hosted enrichment mailbox wakes, nor surviving
 repeat evidence), and unreachable `extraction-v4` cache directories once
 enrichment is quiescent (failing closed on active enrichment, symlinks, or
-unreadable state). A deleted
+unreadable state). For attested `epic-fhir` retrievals, repeat-page comparison,
+keep proof, structured enrichment attestation, raw retirement proof, and Core's
+retrieval-reread comparison preserve exact raw-token equality first and accept
+pairwise strictly-forward `effectivePeriod.end` progression (tracking elapsed
+wall-clock time within +/-1 day + 1 h) only on retrieval-dated
+(`meta.lastUpdated` absent) `social-history` (`observation-category`) Smoking
+Status (`LOINC 72166-2`) observations whose `end` is a bare `YYYY-MM-DD` date
+strictly after `start`'s stated calendar date and within +/-1 day of `fetchedAt`;
+non-Epic providers, same-revision conflicts, backward `end` moves, unchanged
+historical dates, `meta.lastUpdated`-versioned records, and any clinical or note
+edit still compare strictly verbatim, and kept structured sources retain the
+active parent's source identity so enrichment never re-extracts or resurrects
+deleted/moved facts. Runtime pin scanning and cleanup marker I/O open files with
+`O_NOFOLLOW` inside verified vault-contained directories, pin mailbox-held
+enrichment batches during raw retirement, and check retry backoff before reading
+completion markers.
+A deleted
 source record's current revision counts, since the import's keep proof and
 parser holds read the page it cites. An earlier revision, or a withdrawn fact
 (a deleted record with a facet), names only what an earlier read cited: the

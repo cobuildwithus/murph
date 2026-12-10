@@ -710,4 +710,375 @@ describe("a daily retrieval that repeats a generated summary", () => {
     const repeatDir = path.join(vaultRoot, ".runtime/operations/clinical-records/repeat-evidence");
     await expect(stat(repeatDir)).rejects.toThrow();
   });
+
+  it("keeps retrieval-dated Epic Smoking History observations unchanged across daily effectivePeriod.end bumps and supersedes on real stop dates or value changes", async () => {
+    const vaultRoot = await vault();
+    const slice = {
+      queryScopeId: "observation-social-history",
+      sliceId: "whole",
+      resourceType: "Observation" as const,
+      coverage: "whole-family" as const,
+      queryFingerprint: digest("epic-fhir-r4:Observation:social-history:v1"),
+    };
+    const smokingObs = (end: string, valueText = "Never") => ({
+      resourceType: "Observation",
+      id: "obs-smoking-daily-1",
+      status: "final",
+      category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "social-history", display: "Social History" }] }],
+      code: { coding: [{ system: "http://loinc.org", code: "72166-2", display: "Tobacco smoking status" }], text: "Smoking History" },
+      subject: { reference: "Patient/synthetic-reread-patient" },
+      effectivePeriod: { start: "2024-10-25", end },
+      issued: "2024-10-25T04:00:00Z",
+      valueCodeableConcept: { text: valueText },
+    });
+    const makeSocialSnapshot = (generation: number, fetchedAt: string, resources: Record<string, unknown>[]) => ({
+      vaultRoot,
+      connectionId: "conn_reread_smoking",
+      retrievalJobId: `run_smoking_${generation}-batch-0`,
+      retrievalProtocol: "query-slices-receipts-v3" as const,
+      evidenceRepresentation: "original-json-v1" as const,
+      sourceSystem: "epic-fhir" as const,
+      fhirBaseUrlHash: hashClinicalFhirBaseUrl("https://synthetic-smoking.example.test/r4"),
+      patientIdHash: hashClinicalFhirPatientId("synthetic-reread-patient"),
+      fetchedAt,
+      generation,
+      requestedScopes: ["patient/Observation.read", "offline_access"],
+      grantedScopes: ["patient/Observation.read", "offline_access"],
+      retrievalSlices: [slice],
+      completedRetrievalSlices: [],
+      batch: { runId: `run_smoking_${generation}`, index: 0 },
+      pages: [{
+        queryScopeId: slice.queryScopeId,
+        sliceId: slice.sliceId,
+        resourceType: "Observation" as const,
+        content: JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: resources.map((resource) => ({ resource })) }),
+      }],
+      documentAttachments: [],
+      attachments: [],
+      assertCurrent: async () => {},
+    });
+
+    // Day 1: import Smoking History and complete its structured enrichment fact.
+    const day1 = await importClinicalFhirSnapshot(makeSocialSnapshot(1, "2026-12-08T01:15:00.000Z", [smokingObs("2026-12-07")]), 0);
+    expect(day1.canonical.createdCount).toBe(1);
+    expect(day1.structuredEnrichmentSources).toHaveLength(1);
+    const job = await enqueueClinicalEnrichment({
+      vaultRoot,
+      manifestPath: day1.manifestPath,
+      manifestSha256: day1.manifestSha256,
+      structuredSources: day1.structuredEnrichmentSources,
+    });
+    const work = await readNextClinicalEnrichment({ vaultRoot, jobId: job.jobId });
+    if (work?.status !== "extract") throw new Error(`Expected extract work, got ${work?.status}`);
+    await persistClinicalEnrichmentProposals({
+      vaultRoot,
+      jobId: job.jobId,
+      sourceSha256: work.source.sha256,
+      page: 1,
+      totalPages: 1,
+      outputs: {
+        labs: empty,
+        measurements: empty,
+        history: {
+          status: "complete",
+          records: [{
+            dateBasis: "document",
+            dateEvidence: "2024-10-25T04:00:00Z",
+            excerpt: "Never",
+            payload: {
+              kind: "note",
+              occurredAt: "2024-10-25T04:00:00.000Z",
+              title: "Smoking status: Never",
+              note: "Tobacco smoking status: Never.",
+              noteType: "clinical_fact",
+              clinicalFact: {
+                category: "social-history",
+                label: "Smoking History",
+                subject: "member",
+                clinicalDate: "2024-10-25T04:00:00.000Z",
+                statement: "Tobacco smoking status: Never.",
+                value: "Never",
+                status: "final",
+              },
+            },
+          }],
+        },
+      },
+    });
+    await applyClinicalEnrichmentProposals({ vaultRoot, jobId: job.jobId });
+    await readNextClinicalEnrichment({ vaultRoot, jobId: job.jobId });
+    expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: job.jobId })).toMatchObject({
+      status: "complete",
+      counts: { created: 1, held: 0 },
+    });
+
+    // Day 2: Epic bumps effectivePeriod.end to 2026-12-08 -> checkRepeatedClinicalPage elides the whole page.
+    const day2Input = makeSocialSnapshot(2, "2026-12-09T01:15:00.000Z", [smokingObs("2026-12-08")]);
+    const repeated = await checkRepeatedClinicalPage(day2Input, 0);
+    expect(repeated).not.toBeNull();
+    expect(repeated!.counts).toMatchObject({ rawFileCount: 0, supersededCount: 0, retractedCount: 0, createdCount: 0 });
+
+    // Day 3: a sibling social-history Observation is added while Smoking History bumps end to 2026-12-09.
+    // Smoking History must stay on Day 1's revision without superseding or retracting its derived fact.
+    const alcoholObs = {
+      resourceType: "Observation",
+      id: "obs-alcohol-1",
+      status: "final",
+      category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "social-history" }] }],
+      code: { coding: [{ system: "http://loinc.org", code: "11331-6", display: "Alcohol Use History" }], text: "Alcohol Use History" },
+      subject: { reference: "Patient/synthetic-reread-patient" },
+      effectiveDateTime: "2024-10-25T04:00:00Z",
+      valueCodeableConcept: { text: "No" },
+    };
+    const day3 = await importClinicalFhirSnapshot(
+      makeSocialSnapshot(3, "2026-12-10T01:15:00.000Z", [smokingObs("2026-12-09"), alcoholObs]),
+      0,
+    );
+    expect(day3.canonical).toMatchObject({ createdCount: 1, supersededCount: 0, retractedCount: 0 });
+
+    // Day 5: a real historical end date (>1 day before fetchedAt) supersedes Smoking History and retracts its old fact.
+    const day5 = await importClinicalFhirSnapshot(
+      makeSocialSnapshot(4, "2026-12-12T01:15:00.000Z", [smokingObs("2026-12-08"), alcoholObs]),
+      0,
+    );
+    expect(day5.canonical).toMatchObject({ supersededCount: 1, retractedCount: 1 });
+
+    // Day 6: a genuine value change also supersedes even when effectivePeriod.end tracks the retrieval date.
+    const changedSmoking = { ...smokingObs("2026-12-12"), valueCodeableConcept: { text: "Former" } };
+    const day6 = await importClinicalFhirSnapshot(
+      makeSocialSnapshot(5, "2026-12-13T01:15:00.000Z", [changedSmoking, alcoholObs]),
+      0,
+    );
+    expect(day6.canonical).toMatchObject({ supersededCount: 1 });
+  });
+
+  it("keeps member-deleted smoking facts deleted across sibling changes, rejects same-revision end conflicts, and tolerates over-nested non-smoking resources", async () => {
+    const vaultRoot = await vault();
+    const slice = {
+      queryScopeId: "observation-social-history",
+      sliceId: "whole",
+      resourceType: "Observation" as const,
+      coverage: "whole-family" as const,
+      queryFingerprint: "e".repeat(64),
+    };
+    const smokingObs = (end: string) => ({
+      resourceType: "Observation",
+      id: "obs-smoking-del",
+      status: "final",
+      category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "social-history" }] }],
+      code: { coding: [{ system: "http://loinc.org", code: "72166-2", display: "Tobacco smoking status" }], text: "Smoking History" },
+      subject: { reference: "Patient/synthetic-reread-patient" },
+      effectivePeriod: { start: "2024-10-25", end },
+      issued: "2024-10-25T04:00:00Z",
+      valueCodeableConcept: { text: "Never" },
+    });
+    const makeSnapshot = (generation: number, fetchedAt: string, resources: Record<string, unknown>[], runSuffix = "") => ({
+      vaultRoot,
+      connectionId: "conn_reread_smoking_edge",
+      retrievalJobId: `run_smoking_edge_${generation}${runSuffix}-batch-0`,
+      retrievalProtocol: "query-slices-receipts-v3" as const,
+      evidenceRepresentation: "original-json-v1" as const,
+      sourceSystem: "epic-fhir" as const,
+      fhirBaseUrlHash: hashClinicalFhirBaseUrl("https://synthetic-smoking-edge.example.test/r4"),
+      patientIdHash: hashClinicalFhirPatientId("synthetic-reread-patient"),
+      fetchedAt,
+      generation,
+      requestedScopes: ["patient/Observation.read", "offline_access"],
+      grantedScopes: ["patient/Observation.read", "offline_access"],
+      retrievalSlices: [slice],
+      completedRetrievalSlices: [],
+      batch: { runId: `run_smoking_edge_${generation}${runSuffix}`, index: 0 },
+      pages: [{
+        queryScopeId: slice.queryScopeId,
+        sliceId: slice.sliceId,
+        resourceType: "Observation" as const,
+        content: JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: resources.map((resource) => ({ resource })) }),
+      }],
+      documentAttachments: [],
+      attachments: [],
+      assertCurrent: async () => {},
+    });
+
+    // 1. Day 1 imports Smoking History and derives one clinical_fact; member deletes that fact.
+    const day1 = await importClinicalFhirSnapshot(makeSnapshot(1, "2026-12-08T01:15:00.000Z", [smokingObs("2026-12-07")]), 0);
+    const job1 = await enqueueClinicalEnrichment({
+      vaultRoot,
+      manifestPath: day1.manifestPath,
+      manifestSha256: day1.manifestSha256,
+      structuredSources: day1.structuredEnrichmentSources,
+    });
+    const work1 = await readNextClinicalEnrichment({ vaultRoot, jobId: job1.jobId });
+    if (work1?.status !== "extract") throw new Error(`Expected extract, got ${work1?.status}`);
+    await persistClinicalEnrichmentProposals({
+      vaultRoot,
+      jobId: job1.jobId,
+      sourceSha256: work1.source.sha256,
+      page: 1,
+      totalPages: 1,
+      outputs: {
+        labs: empty,
+        measurements: empty,
+        history: {
+          status: "complete",
+          records: [{
+            dateBasis: "document",
+            dateEvidence: "2024-10-25T04:00:00Z",
+            excerpt: "Never",
+            payload: {
+              kind: "note",
+              occurredAt: "2024-10-25T04:00:00.000Z",
+              title: "Smoking status: Never",
+              note: "Tobacco smoking status: Never.",
+              noteType: "clinical_fact",
+              clinicalFact: {
+                category: "social-history",
+                label: "Smoking History",
+                subject: "member",
+                clinicalDate: "2024-10-25T04:00:00.000Z",
+                statement: "Tobacco smoking status: Never.",
+                value: "Never",
+                status: "final",
+              },
+            },
+          }],
+        },
+      },
+    });
+    await applyClinicalEnrichmentProposals({ vaultRoot, jobId: job1.jobId });
+    await readNextClinicalEnrichment({ vaultRoot, jobId: job1.jobId });
+    const derivedFacts = (await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["note"], limit: 50 }))
+      .filter((entity) => entity.attributes.noteType === "clinical_fact");
+    expect(derivedFacts).toHaveLength(1);
+    await deleteEvent({ vaultRoot, eventId: derivedFacts[0]!.entityId });
+
+    // 2. Day 2 adds a sibling observation while Smoking History moves effectivePeriod.end forward.
+    // Running Day 2's enrichment must reuse Day 1's cached extraction + facet identity and NOT resurrect the deleted fact.
+    const alcoholObs = {
+      resourceType: "Observation",
+      id: "obs-alcohol-del",
+      status: "final",
+      category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "social-history" }] }],
+      code: { coding: [{ system: "http://loinc.org", code: "11331-6", display: "Alcohol Use History" }], text: "Alcohol Use History" },
+      subject: { reference: "Patient/synthetic-reread-patient" },
+      effectiveDateTime: "2024-10-25T04:00:00Z",
+      valueCodeableConcept: { text: "No" },
+    };
+    const day2 = await importClinicalFhirSnapshot(makeSnapshot(2, "2026-12-09T01:15:00.000Z", [smokingObs("2026-12-08"), alcoholObs]), 0);
+    expect(day2.canonical).toMatchObject({ createdCount: 1, supersededCount: 0, retractedCount: 0 });
+    const job2 = await enqueueClinicalEnrichment({
+      vaultRoot,
+      manifestPath: day2.manifestPath,
+      manifestSha256: day2.manifestSha256,
+      structuredSources: day2.structuredEnrichmentSources,
+    });
+    // First resource (Smoking History) hits Day 1's cache under canonicalSourceSha256 and advances without extracting or applying.
+    expect(await readNextClinicalEnrichment({ vaultRoot, jobId: job2.jobId })).toEqual({ status: "advance", jobId: job2.jobId });
+    const factsAfterSibling = (await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["note"], limit: 50 }))
+      .filter((entity) => entity.attributes.noteType === "clinical_fact");
+    expect(factsAfterSibling).toHaveLength(0);
+
+    // 3. Same-revision conflict at the same fetchedAt with a different eligible end must NOT be swallowed by same-revision-rendering.
+    const conflictError = await importClinicalFhirSnapshot(
+      makeSnapshot(1, "2026-12-08T01:15:00.000Z", [smokingObs("2026-12-08")], "_conflict"),
+    ).catch((error: unknown) => error);
+    expect(conflictError).toBeInstanceOf(Error);
+    expect((conflictError as { cause?: { code?: string } }).cause?.code).toBe("EVENT_SOURCE_REVISION_CONFLICT");
+
+    // 4. Deeply nested (>80 levels) non-smoking resource fails closed as unproven without throwing or breaking unchanged siblings.
+    let nested: Record<string, unknown> = { leaf: "v1" };
+    for (let depth = 0; depth < 85; depth++) nested = { extension: [nested] };
+    const deepObs = (val: string) => ({
+      resourceType: "Observation",
+      id: "obs-deep-1",
+      status: "final",
+      code: { text: "Deep" },
+      subject: { reference: "Patient/synthetic-reread-patient" },
+      effectiveDateTime: "2024-10-25T04:00:00Z",
+      valueString: val,
+      extension: [nested],
+    });
+    await importClinicalFhirSnapshot(makeSnapshot(3, "2026-12-10T01:15:00.000Z", [smokingObs("2026-12-09"), deepObs("v1")]));
+    const deepLater = await importClinicalFhirSnapshot(makeSnapshot(4, "2026-12-11T01:15:00.000Z", [smokingObs("2026-12-10"), deepObs("v1")]));
+    // Only the over-nested observation supersedes; the shallow Smoking History sibling still proves unchanged.
+    expect(deepLater.canonical).toMatchObject({ supersededCount: 1 });
+
+    // 5. An elided forward Smoking History read records its observed end so a subsequent backward correction is NOT elided.
+    const backVault = await vault();
+    const makeBackSnap = (generation: number, fetchedAt: string, end: string) => ({
+      ...makeSnapshot(generation, fetchedAt, [smokingObs(end)]),
+      vaultRoot: backVault,
+      connectionId: "conn_reread_back",
+      retrievalJobId: `run_back_${generation}-batch-0`,
+      batch: { runId: `run_back_${generation}`, index: 0 },
+    });
+    const b1 = await importClinicalFhirSnapshot(makeBackSnap(1, "2026-06-10T23:00:00.000Z", "2026-06-10"), 0);
+    const bJob = await enqueueClinicalEnrichment({
+      vaultRoot: backVault,
+      manifestPath: b1.manifestPath,
+      manifestSha256: b1.manifestSha256,
+      structuredSources: b1.structuredEnrichmentSources,
+    });
+    const bWork = await readNextClinicalEnrichment({ vaultRoot: backVault, jobId: bJob.jobId });
+    if (bWork?.status !== "extract") throw new Error(`Expected extract, got ${bWork?.status}`);
+    await persistClinicalEnrichmentProposals({
+      vaultRoot: backVault,
+      jobId: bJob.jobId,
+      sourceSha256: bWork.source.sha256,
+      page: 1,
+      totalPages: 1,
+      outputs: {
+        labs: empty,
+        measurements: empty,
+        history: {
+          status: "complete",
+          records: [{
+            dateBasis: "document",
+            dateEvidence: "2024-10-25T04:00:00Z",
+            excerpt: '"end": "2026-06-10"',
+            payload: {
+              kind: "note",
+              occurredAt: "2024-10-25T04:00:00.000Z",
+              title: "Smoking status: Never",
+              note: "Tobacco smoking status: Never.",
+              noteType: "clinical_fact",
+              clinicalFact: {
+                category: "social-history",
+                label: "Smoking History",
+                subject: "member",
+                clinicalDate: "2024-10-25T04:00:00.000Z",
+                statement: "Tobacco smoking status: Never.",
+                value: "Never",
+                status: "final",
+              },
+            },
+          }],
+        },
+      },
+    });
+    await applyClinicalEnrichmentProposals({ vaultRoot: backVault, jobId: bJob.jobId });
+    await readNextClinicalEnrichment({ vaultRoot: backVault, jobId: bJob.jobId });
+    // Forward read to Jun 12 elides and records observedSmokingEnds = Jun 12.
+    expect(await checkRepeatedClinicalPage(makeBackSnap(2, "2026-06-12T01:00:00.000Z", "2026-06-12"), 0)).not.toBeNull();
+    // Subsequent backward correction to Jun 11 MUST NOT elide.
+    expect(await checkRepeatedClinicalPage(makeBackSnap(3, "2026-06-12T02:00:00.000Z", "2026-06-11"), 0)).toBeNull();
+
+    // 6. Cached proposal whose literal excerpt quoted Day 1's end ("2026-06-10") still passes without holding on a forward sibling import.
+    const bSibling = await importClinicalFhirSnapshot({
+      ...makeBackSnap(4, "2026-06-12T03:00:00.000Z", "2026-06-12"),
+      pages: [{
+        queryScopeId: slice.queryScopeId,
+        sliceId: slice.sliceId,
+        resourceType: "Observation" as const,
+        content: JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: [{ resource: smokingObs("2026-06-12") }, { resource: alcoholObs }] }),
+      }],
+    });
+    const bSibJob = await enqueueClinicalEnrichment({
+      vaultRoot: backVault,
+      manifestPath: bSibling.manifestPath,
+      manifestSha256: bSibling.manifestSha256,
+      structuredSources: bSibling.structuredEnrichmentSources,
+    });
+    expect(await readNextClinicalEnrichment({ vaultRoot: backVault, jobId: bSibJob.jobId })).toEqual({ status: "advance", jobId: bSibJob.jobId });
+    expect((await readClinicalEnrichmentStatus({ vaultRoot: backVault, jobId: bSibJob.jobId })).counts.held).toBe(0);
+  });
 });

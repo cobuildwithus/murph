@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -964,6 +964,23 @@ describe("clinical raw retirement", () => {
       .rejects.toBeInstanceOf(ClinicalDuplicateCleanupYieldedError);
     await expect(classifyClinicalRawRetirement({ vaultRoot, signal: AbortSignal.abort() })).rejects.toThrow();
   });
+
+  it("fails closed on symlinked repeat-evidence or enrichment pin files before retiring raw copies", async () => {
+    const vaultRoot = await createVault();
+    await seedDailyRuns(vaultRoot);
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "murph-dup-symlink-out-"));
+    tempRoots.push(outsideDir);
+    const externalLocator = path.join(outsideDir, "locator.json");
+    await writeFile(externalLocator, JSON.stringify({ schema: "murph.clinical-repeat-evidence.v1", pages: [] }));
+
+    const repeatDir = path.join(vaultRoot, ".runtime/operations/clinical-records/repeat-evidence");
+    await mkdir(repeatDir, { recursive: true });
+    await symlink(externalLocator, path.join(repeatDir, `${sha256("symlinked-pin")}.json`));
+
+    const cls = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(cls.unreadablePins).toBe(true);
+    expect(cls.retirableBatches).toEqual([]);
+  });
 });
 
 describe("chunkClinicalRawRetirement", () => {
@@ -975,6 +992,90 @@ describe("chunkClinicalRawRetirement", () => {
     });
     const chunks = chunkClinicalRawRetirement([batch("a", 300), batch("b", 100), batch("c", 50), batch("d", 400)]);
     expect(chunks.map((chunk) => chunk.map((entry) => entry.directory.split("/").pop()))).toEqual([["a", "b"], ["c"], ["d"]]);
+  });
+  it("retires older Epic Smoking Status pages only on attested forward effectivePeriod.end progression, never on non-Epic or backward moves", async () => {
+    const smoking = (end: string) => ({
+      resourceType: "Observation",
+      id: "obs-smoke-retire-1",
+      status: "final",
+      category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "social-history" }] }],
+      code: { coding: [{ system: "http://loinc.org", code: "72166-2" }] },
+      subject: { reference: "Patient/synthetic-patient" },
+      effectivePeriod: { start: "2024-10-25", end },
+      valueCodeableConcept: { text: "Never" },
+    });
+    const writeSocialBatch = async (
+      vaultRoot: string,
+      input: { connectionId: string; runId: string; fetchedAt: string; sourceSystem: "epic-fhir" | "cerner-fhir"; end: string },
+    ) => {
+      const relPage = "observation-social-history/whole/Observation/page-0001.json";
+      const content = searchBundle([smoking(input.end)]);
+      const retrievalJobId = `${input.runId}-batch-0`;
+      const batchDir = path.join(vaultRoot, "raw/clinical/fhir", input.connectionId, retrievalJobId);
+      await mkdir(path.join(batchDir, path.posix.dirname(relPage)), { recursive: true });
+      await writeFile(path.join(batchDir, relPage), content);
+      await writeFile(path.join(batchDir, "manifest.json"), JSON.stringify({
+        schemaVersion: "murph.clinical-raw-manifest.v3",
+        kind: "clinical_fhir_retrieval",
+        connectionId: input.connectionId,
+        retrievalJobId,
+        retrievalProtocol: CLINICAL_RECEIPT_PROTOCOL,
+        batch: { runId: input.runId, index: 0 },
+        sourceSystem: input.sourceSystem,
+        fhirBaseUrlHash: BASE_URL_HASH_1,
+        patientIdHash: PATIENT_HASH_1,
+        fetchedAt: input.fetchedAt,
+        requestedScopes: ["patient/Observation.read"],
+        grantedScopes: ["patient/Observation.read"],
+        retrievalSlices: [{
+          queryScopeId: "observation-social-history",
+          sliceId: "whole",
+          resourceType: "Observation",
+          coverage: "whole-family",
+          queryFingerprint: sha256("social-history-whole"),
+        }],
+        completedRetrievalSlices: [],
+        resourceFiles: [{
+          queryScopeId: "observation-social-history",
+          sliceId: "whole",
+          resourceType: "Observation",
+          relativePath: relPage,
+          count: 1,
+          sha256: sha256(content),
+        }],
+      }, null, 2));
+    };
+
+    // 1. Epic forward progression (Dec 7 at Dec 8 -> Dec 8 at Dec 9) retires the older copy cleanly.
+    const epicVault = await createVault();
+    await writeSocialBatch(epicVault, { connectionId: "conn-epic-smoke", runId: "run-1", fetchedAt: "2026-12-08T01:15:00.000Z", sourceSystem: "epic-fhir", end: "2026-12-07" });
+    await writeSocialBatch(epicVault, { connectionId: "conn-epic-smoke", runId: "run-2", fetchedAt: "2026-12-09T01:15:00.000Z", sourceSystem: "epic-fhir", end: "2026-12-08" });
+    const epicPlan = await classifyClinicalRawRetirement({ vaultRoot: epicVault });
+    expect(epicPlan.retirableFileCount).toBe(1);
+
+    // 2. Non-Epic provider (cerner-fhir) with identical moving ends must NOT retire.
+    const cernerVault = await createVault();
+    await writeSocialBatch(cernerVault, { connectionId: "conn-cerner-smoke", runId: "run-1", fetchedAt: "2026-12-08T01:15:00.000Z", sourceSystem: "cerner-fhir", end: "2026-12-07" });
+    await writeSocialBatch(cernerVault, { connectionId: "conn-cerner-smoke", runId: "run-2", fetchedAt: "2026-12-09T01:15:00.000Z", sourceSystem: "cerner-fhir", end: "2026-12-08" });
+    const cernerPlan = await classifyClinicalRawRetirement({ vaultRoot: cernerVault });
+    expect(cernerPlan.retirableFileCount).toBe(0);
+    expect(cernerPlan.keptFileCounts.unproven_page).toBe(1);
+
+    // 3. Backward end move on Epic (Mar 15 -> Mar 14) must NOT retire the older copy.
+    const backwardVault = await createVault();
+    await writeSocialBatch(backwardVault, { connectionId: "conn-epic-back", runId: "run-1", fetchedAt: "2026-03-15T12:00:00.000Z", sourceSystem: "epic-fhir", end: "2026-03-15" });
+    await writeSocialBatch(backwardVault, { connectionId: "conn-epic-back", runId: "run-2", fetchedAt: "2026-03-15T18:00:00.000Z", sourceSystem: "epic-fhir", end: "2026-03-14" });
+    const backwardPlan = await classifyClinicalRawRetirement({ vaultRoot: backwardVault });
+    expect(backwardPlan.retirableFileCount).toBe(0);
+    expect(backwardPlan.keptFileCounts.unproven_page).toBe(1);
+
+    // 4. An unresolved pinnedEnrichmentJobIds entry fails closed instead of leaving its batch eligible.
+    const unresolvedPlan = await classifyClinicalRawRetirement({
+      vaultRoot: epicVault,
+      pinnedEnrichmentJobIds: new Set(["missing-mailbox-job-id"]),
+    });
+    expect(unresolvedPlan.unreadablePins).toBe(true);
+    expect(unresolvedPlan.retirableFileCount).toBe(0);
   });
 });
 
