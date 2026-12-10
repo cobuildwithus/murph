@@ -64,6 +64,78 @@ describe("recent Worker version metadata", () => {
   });
 });
 
+describe("Worker version propagation reads", () => {
+  const versionNotFound = () => Response.json({
+    success: false,
+    errors: [{ code: 100146, message: "The requested Worker version could not be found, please check the ID being passed and try again." }],
+  }, { status: 404 });
+
+  it("fails immediately on HTTP 404 (100146) when propagation waiting is not enabled", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => versionNotFound());
+    await expect(createRunnerReleaseProvider({ accountId: "fixture", apiToken: "fixture", fetchImpl })
+      .readWorkerVersion("worker", "version-1")).rejects.toThrow("Read Worker version: HTTP 404");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("polls transient HTTP 404 (100146) until a newly uploaded version propagates and notifies retry once", async () => {
+    const onPropagationRetry = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(versionNotFound())
+      .mockResolvedValueOnce(versionNotFound())
+      .mockResolvedValueOnce(Response.json({ success: true, result: { id: "version-1", resources: { bindings: [] } } }));
+    await expect(createRunnerReleaseProvider({ accountId: "fixture", apiToken: "fixture", fetchImpl })
+      .readWorkerVersion("worker", "version-1", { waitForPropagation: true, onPropagationRetry }))
+      .resolves.toEqual({ id: "version-1", resources: { bindings: [] } });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(onPropagationRetry).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["other 404 code", () => Response.json({ success: false, errors: [{ code: 10007, message: "script not found" }] }, { status: 404 })],
+    ["mixed error codes", () => Response.json({ success: false, errors: [{ code: 100146, message: "not found" }, { code: 10000, message: "auth" }] }, { status: 404 })],
+    ["empty errors", () => Response.json({ success: false, errors: [] }, { status: 404 })],
+    ["malformed success true 404", () => Response.json({ success: true, errors: [{ code: 100146, message: "not found" }] }, { status: 404 })],
+    ["HTTP 500 with 100146", () => Response.json({ success: false, errors: [{ code: 100146, message: "not found" }] }, { status: 500 })],
+    ["HTTP 200 with success false", () => Response.json({ success: false, errors: [{ code: 100146, message: "not found" }] }, { status: 200 })],
+    ["invalid JSON 404", () => new Response("not json", { status: 404 })],
+  ])("does not retry non-propagation failure during waitForPropagation: %s", async (_label, makeResponse) => {
+    const onPropagationRetry = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>(async () => makeResponse());
+    await expect(createRunnerReleaseProvider({ accountId: "fixture", apiToken: "fixture", fetchImpl })
+      .readWorkerVersion("worker", "version-1", { waitForPropagation: true, onPropagationRetry }))
+      .rejects.toThrow("Read Worker version:");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(onPropagationRetry).not.toHaveBeenCalled();
+  });
+
+  it("stops retrying HTTP 404 (100146) once the 30s propagation deadline expires", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const fetchImpl = vi.fn<typeof fetch>(async () => {
+        vi.setSystemTime(Date.now() + 500);
+        return versionNotFound();
+      });
+      await expect(createRunnerReleaseProvider({ accountId: "fixture", apiToken: "fixture", fetchImpl })
+        .readWorkerVersion("worker", "version-1", { waitForPropagation: true }))
+        .rejects.toThrow('Read Worker version: HTTP 404; errors=[{"code":100146');
+      expect(fetchImpl).toHaveBeenCalledTimes(60);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("redacts worker name and version ID if echoed by a Worker version read error", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      success: false,
+      errors: [{ code: 10001, message: "worker-secret-name rejected version-secret-id" }],
+    }, { status: 403 }));
+    await expect(createRunnerReleaseProvider({ accountId: "fixture", apiToken: "fixture", fetchImpl })
+      .readWorkerVersion("worker-secret-name", "version-secret-id")).rejects.toMatchObject({
+        message: 'Authoritative runner release state is unavailable; deployment stopped. Read Worker version: HTTP 403; errors=[{"code":10001,"message":"<redacted> rejected <redacted>"}].',
+      });
+  });
+});
+
 describe("rollback deployment history", () => {
   const sequence = ["live", "newest", "older", "live"];
   it.each(["exact", "reordered", "split", "missing", "foreign"])("validates the full sequence: %s", async scenario => {

@@ -4,6 +4,10 @@ import { isObjectRecord } from "./deploy-automation/shared.ts";
 import { RETIRED_WORKER_SECRET_NAMES } from "./deploy-retired-inference-secrets.ts";
 import { runnerApplicationMatches, runnerApplicationResources, type RunnerApplicationSpecification } from "./runner-release-application.ts";
 
+const WORKER_VERSION_NOT_FOUND_ERROR_CODE = 100146;
+const WORKER_VERSION_PROPAGATION_TIMEOUT_MS = 30_000;
+const WORKER_VERSION_PROPAGATION_POLL_MS = 500;
+
 /** Native admission and release evidence. Provider failures never permit a Worker switch. */
 export function createRunnerReleaseProvider(input: {
   accountId: string;
@@ -33,7 +37,10 @@ export function createRunnerReleaseProvider(input: {
       const configuration = isObjectRecord(requestBody.configuration) ? requestBody.configuration : {};
       const privateValues = [input.apiToken, input.accountId, requestBody.name, configuration.image, ...privateRequestValues]
         .filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
-      throw unavailable(`${operation}: HTTP ${response.status}; errors=${providerErrorSummary(value, privateValues)}.`);
+      throw new ProviderRequestError(
+        `${operation}: HTTP ${response.status}; errors=${providerErrorSummary(value, privateValues)}.`,
+        isMissingWorkerVersionResponse(response.status, value),
+      );
     }
     return value;
   };
@@ -131,9 +138,31 @@ export function createRunnerReleaseProvider(input: {
         diskMB: positive(limits.total_disk_mb),
       };
     },
-    async readWorkerVersion(workerName: string, versionId: string): Promise<unknown> {
-      const response = await request("Read Worker version", `/workers/scripts/${encodeURIComponent(workerName)}/versions/${encodeURIComponent(versionId)}`);
-      return response.result;
+    async readWorkerVersion(
+      workerName: string,
+      versionId: string,
+      options?: { onPropagationRetry?: () => void; waitForPropagation?: boolean },
+    ): Promise<unknown> {
+      const pathname = `/workers/scripts/${encodeURIComponent(workerName)}/versions/${encodeURIComponent(versionId)}`;
+      const deadline = options?.waitForPropagation ? Date.now() + WORKER_VERSION_PROPAGATION_TIMEOUT_MS : 0;
+      let retried = false;
+      for (;;) {
+        try {
+          const response = await request("Read Worker version", pathname, "GET", undefined, [workerName, versionId]);
+          return response.result;
+        } catch (error) {
+          const remainingMs = deadline - Date.now();
+          if (!options?.waitForPropagation || !(error instanceof ProviderRequestError)
+            || !error.retryableMissingWorkerVersion || remainingMs <= 0) {
+            throw error;
+          }
+          if (!retried) {
+            retried = true;
+            options.onPropagationRetry?.();
+          }
+          await delay(Math.min(WORKER_VERSION_PROPAGATION_POLL_MS, remainingMs));
+        }
+      }
     },
     async assertRollbackHistory(workerName: string, liveId: string, rejectedIds: string[]): Promise<void> {
       const response = await request("Read rollback deployments", `/workers/scripts/${encodeURIComponent(workerName)}/deployments`);
@@ -288,6 +317,22 @@ function providerErrorSummary(value: unknown, privateValues: readonly string[]):
       .replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 320);
     return { code: typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : null, message };
   }));
+}
+
+class ProviderRequestError extends Error {
+  readonly retryableMissingWorkerVersion: boolean;
+  constructor(detail: string, retryableMissingWorkerVersion: boolean) {
+    super(`Authoritative runner release state is unavailable; deployment stopped.${detail ? ` ${detail}` : ""}`);
+    this.retryableMissingWorkerVersion = retryableMissingWorkerVersion;
+  }
+}
+
+function isMissingWorkerVersionResponse(status: number, value: unknown): boolean {
+  if (status !== 404 || !isObjectRecord(value) || value.success !== false) return false;
+  if (!Array.isArray(value.errors) || value.errors.length === 0) return false;
+  return value.errors.every(
+    error => isObjectRecord(error) && error.code === WORKER_VERSION_NOT_FOUND_ERROR_CODE,
+  );
 }
 
 function unavailable(detail?: string): Error {
