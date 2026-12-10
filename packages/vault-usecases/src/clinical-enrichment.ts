@@ -67,13 +67,20 @@ const jobSchema = z.object({
   holdsDigest: digestSchema.optional(),
 }).strict();
 type Job = z.infer<typeof jobSchema>;
+export type ClinicalEnrichmentJobRecord = Job;
 export type ClinicalEnrichmentSource = Pick<z.infer<typeof sourceSchema>, "rawRef" | "sha256" | "mediaType" | "resource"> & { clinicalOccurredAt?: string; recordedAt?: string };
 export type ClinicalEnrichmentWork =
   | { status: "extract"; jobId: string; source: ClinicalEnrichmentSource; documentPath: string; page: number; timeZone: string; extractedText?: string; failures: number }
   | { status: "deferred"; jobId: string; nextAttemptAt: string }
   | { status: "apply" | "advance"; jobId: string };
 const indexSchema = z.object({ schema: z.literal("murph.clinical-enrichment-index.v1"), pending: z.array(digestSchema).max(128) }).strict();
-const currentExtractionCacheDirectory = "extraction-v4";
+export const CURRENT_CLINICAL_EXTRACTION_CACHE_DIRECTORY = "extraction-v4";
+export function parseClinicalEnrichmentIndexRecord(value: unknown): z.infer<typeof indexSchema> {
+  return indexSchema.parse(value);
+}
+export function parseClinicalEnrichmentJobRecord(value: unknown): ClinicalEnrichmentJobRecord {
+  return jobSchema.parse(value);
+}
 const families = ["labs", "measurements", "history"] as const;
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const rootPath = (vaultRoot: string) => path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "enrichment");
@@ -557,7 +564,7 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
   catch (error) { if (error instanceof Error && "code" in error && error.code === "ENOENT") return; throw error; }
   for await (const entry of directory) {
     input.signal.throwIfAborted();
-    if (entry.isDirectory() && entry.name.startsWith("extraction-v") && entry.name !== currentExtractionCacheDirectory) {
+    if (entry.isDirectory() && entry.name.startsWith("extraction-v") && entry.name !== CURRENT_CLINICAL_EXTRACTION_CACHE_DIRECTORY) {
       await removeCacheDirectory(path.join(root.absolutePath, entry.name));
     }
   }
@@ -588,6 +595,33 @@ function documentContentSha(job: Pick<Job, "keptAttachments">, attachmentIndex: 
   return job.keptAttachments?.find((kept) => kept.attachmentIndex === attachmentIndex)?.sha256 ?? sha256;
 }
 
+function clinicalDocumentTextWindowCacheSha(windowText: string, mediaWarning: boolean): string {
+  return hash(JSON.stringify(["clinical-text-window", windowText, mediaWarning]));
+}
+
+/**
+ * Shared text-window cache keys for every window of a multi-page text document.
+ * Matches `documentCacheIdentity` so cache pruning keeps live window entries.
+ */
+export function clinicalDocumentTextWindowCacheShas(input: {
+  mediaType: string;
+  extractedText?: string;
+  embeddedMedia?: boolean;
+}): string[] {
+  const { extractedText } = input;
+  if (extractedText === undefined || !isClinicalTextMediaType(input.mediaType)
+    || Buffer.byteLength(extractedText, "utf8") > CLINICAL_TEXT_DOCUMENT_MAX_BYTES) return [];
+  const first = clinicalDocumentTextWindow(extractedText, 1);
+  if (first.totalPages <= 1) return [];
+  const shas: string[] = [];
+  for (let page = 1; page <= first.totalPages; page++) {
+    const window = page === 1 ? first : clinicalDocumentTextWindow(extractedText, page);
+    const mediaWarning = input.embeddedMedia === true && page === window.totalPages;
+    shas.push(clinicalDocumentTextWindowCacheSha(window.text, mediaWarning));
+  }
+  return shas;
+}
+
 /**
  * The extraction cache keys of one document page: its own bytes first, then
  * any key it shares with other copies. A text document read in several
@@ -607,7 +641,7 @@ function documentCacheIdentity(job: Pick<Job, "keptAttachments">, attachmentInde
   const window = clinicalDocumentTextWindow(extractedText, page);
   if (window.totalPages === 1) return { shas: [bytes] };
   const mediaWarning = text.embeddedMedia === true && page === window.totalPages;
-  return { shas: [bytes, hash(JSON.stringify(["clinical-text-window", window.text, mediaWarning]))], totalPages: window.totalPages };
+  return { shas: [bytes, clinicalDocumentTextWindowCacheSha(window.text, mediaWarning)], totalPages: window.totalPages };
 }
 
 /**
@@ -678,8 +712,12 @@ async function readCachedClinicalProposal(vaultRoot: string, sha256: string, med
 
 // Version the cache when extraction semantics change. It is private, disposable
 // runtime state; current parent evidence and canonical authority are still checked.
+export function clinicalExtractionCacheDirectoryKey(sha256: string, mediaType: string, clinicalOccurredAt?: string): string {
+  return hash(JSON.stringify([digestSchema.parse(sha256), mediaType, clinicalOccurredAt ?? null]));
+}
+
 function extractionCachePath(vaultRoot: string, sha256: string, mediaType: string, page: number, clinicalOccurredAt?: string): string {
-  return path.join(rootPath(vaultRoot), currentExtractionCacheDirectory, hash(JSON.stringify([digestSchema.parse(sha256), mediaType, clinicalOccurredAt ?? null])), `${page}.json`);
+  return path.join(rootPath(vaultRoot), CURRENT_CLINICAL_EXTRACTION_CACHE_DIRECTORY, clinicalExtractionCacheDirectoryKey(sha256, mediaType, clinicalOccurredAt), `${page}.json`);
 }
 
 function stable(value: unknown): string {

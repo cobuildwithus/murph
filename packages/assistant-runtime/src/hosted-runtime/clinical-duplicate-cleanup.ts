@@ -1,7 +1,7 @@
 import { readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { HostedCanonicalWriteOutcomeUnknownError } from "@murphai/core";
+import { HostedCanonicalWriteOutcomeUnknownError, resolveVaultPathOnDisk } from "@murphai/core";
 import { emitHostedExecutionStructuredLog } from "@murphai/hosted-execution";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import {
@@ -13,13 +13,17 @@ import {
   chunkClinicalRawRetirement,
   classifyClinicalRawRetirement,
   hasClinicalRawEvidence,
+  pruneClinicalDuplicateCleanupRuntime,
   readClinicalRawBatchSetSha256,
   recheckClinicalRawRetirementUnderLocks,
   retireClinicalRawBatches,
   withClinicalDuplicateCleanupLocks,
   type ClinicalRawRetirementClassification,
+  type ClinicalRuntimePruneResult,
   type RetirableClinicalBatch,
 } from "@murphai/vault-usecases/clinical-duplicate-cleanup";
+
+import { readHostedSystemMailboxState } from "./system-mailbox-state.ts";
 
 export type HostedClinicalDuplicateCleanupMode = "off" | "dry-run" | "apply";
 
@@ -27,7 +31,7 @@ export type HostedClinicalDuplicateCleanupMode = "off" | "dry-run" | "apply";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE: HostedClinicalDuplicateCleanupMode = "apply";
 
 /** Changes when the retirement rules do, so a marker from earlier rules covers nothing and every vault runs once under the new ones. */
-export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v7";
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v8";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA = "murph.clinical-raw-retirement-attempt.v1";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS = 20 * 60 * 60 * 1000;
 /** A completed pass covers the batches it saw for a week, so a file whose pin is released since waits at most that long. */
@@ -85,6 +89,7 @@ export interface RunHostedClinicalDuplicateCleanupInput {
   persistCanonicalCleanupRun: <T>(write: () => Promise<T>) => Promise<T>;
   onFatalBeforeThrow?: () => Promise<void>;
   executeRetirement?: typeof retireClinicalRawBatches;
+  executeRuntimePrune?: typeof pruneClinicalDuplicateCleanupRuntime;
 }
 
 export type HostedClinicalDuplicateCleanupOutcome =
@@ -114,12 +119,13 @@ export type HostedClinicalDuplicateCleanupOutcome =
       retiredFiles: number;
       retiredBytes: number;
       recheckDroppedFiles: number;
+      runtimePrune?: ClinicalRuntimePruneResult;
       classification: ClinicalRawRetirementClassification;
     };
 
 type AppliedCounts = Pick<
   Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" }>,
-  "completed" | "attemptMarkerWritten" | "stoppedEarly" | "retiredCommits" | "retiredFiles" | "retiredBytes" | "recheckDroppedFiles"
+  "completed" | "attemptMarkerWritten" | "stoppedEarly" | "retiredCommits" | "retiredFiles" | "retiredBytes" | "recheckDroppedFiles" | "runtimePrune"
 >;
 
 function isMissingFileError(error: unknown): boolean {
@@ -283,6 +289,18 @@ function emitCleanupSummaryLog(input: {
             clinicalDuplicateCleanupRetiredFiles: applied.retiredFiles,
             clinicalDuplicateCleanupRetiredBytes: applied.retiredBytes,
             clinicalDuplicateCleanupRecheckDroppedFiles: applied.recheckDroppedFiles,
+            ...(applied.runtimePrune
+              ? {
+                  clinicalDuplicateCleanupPrunedRepeatEvidenceEntries: applied.runtimePrune.prunedRepeatEvidenceEntries,
+                  clinicalDuplicateCleanupPrunedRepeatEvidenceFiles: applied.runtimePrune.prunedRepeatEvidenceFiles,
+                  clinicalDuplicateCleanupPrunedEnrichmentJobs: applied.runtimePrune.prunedEnrichmentJobs,
+                  clinicalDuplicateCleanupPrunedExtractionCacheDirs: applied.runtimePrune.prunedExtractionCacheDirs,
+                  clinicalDuplicateCleanupPrunedExtractionCacheFiles: applied.runtimePrune.prunedExtractionCacheFiles,
+                  clinicalDuplicateCleanupPrunedRuntimeBytes: applied.runtimePrune.prunedBytes,
+                  clinicalDuplicateCleanupRuntimeSkippedActiveEnrichment: applied.runtimePrune.skippedDueToActiveEnrichment,
+                  clinicalDuplicateCleanupRuntimeUnreadableState: applied.runtimePrune.unreadableRuntimeState,
+                }
+              : {}),
           }
         : {}),
     },
@@ -397,11 +415,21 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
     }
 
     if (classification.retirableBatches.length === 0) {
+      let runtimePrune: ClinicalRuntimePruneResult | undefined;
+      let stoppedEarly = false;
+      if (!classification.unreadablePins) {
+        const deadlineAt = now() + (input.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS);
+        runtimePrune = await withClinicalDuplicateCleanupLocks(input.vaultRoot, () =>
+          executeHostedRuntimePrune({ input, deadlineAt, now, madeProgressBeforePrune: false }),
+        );
+        if (runtimePrune.skippedDueToActiveEnrichment) stoppedEarly = true;
+      }
       return await finishApplyPass({
         input, nowMs: now(), classification, preCleanupSnapshotPublished: false,
         counts: {
-          completed: false, attemptMarkerWritten: false, stoppedEarly: false,
+          completed: false, attemptMarkerWritten: false, stoppedEarly,
           retiredCommits: 0, retiredFiles: 0, retiredBytes: 0, recheckDroppedFiles: 0,
+          ...(runtimePrune ? { runtimePrune } : {}),
         },
       });
     }
@@ -470,9 +498,13 @@ async function finishApplyPass(params: {
   classification: ClinicalRawRetirementClassification;
   preCleanupSnapshotPublished: boolean;
   counts: AppliedCounts;
+  runtimePruneFailed?: boolean;
 }): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" }>> {
   const { input, nowMs, classification, counts } = params;
-  const completed = !counts.stoppedEarly && !classification.unreadablePins;
+  const unreadable = classification.unreadablePins
+    || counts.runtimePrune?.unreadableRuntimeState === true
+    || params.runtimePruneFailed === true;
+  const completed = !counts.stoppedEarly && !unreadable;
   let attemptMarkerWritten = false;
   if (completed) {
     await writeCompletionMarker(input.vaultRoot, classification.batchSetSha256, nowMs);
@@ -512,6 +544,89 @@ async function commitOneChunk(params: {
   return retired;
 }
 
+async function readPinnedClinicalEnrichmentWakeJobIds(vaultRoot: string): Promise<Set<string> | null> {
+  try {
+    // Validate ancestors and leaf so a dangling mailbox symlink fails closed instead of reading as empty.
+    await resolveVaultPathOnDisk(vaultRoot, ".runtime/operations/assistant/hosted-system-mailbox.json");
+    const state = await readHostedSystemMailboxState(vaultRoot);
+    const jobIds = new Set<string>();
+    for (const item of state.pending) {
+      if (item.wake.kind === "clinical-records.enrichment-requested") {
+        jobIds.add(item.wake.jobId);
+      }
+    }
+    return jobIds;
+  } catch {
+    return null;
+  }
+}
+
+async function executeHostedRuntimePrune(params: {
+  input: RunHostedClinicalDuplicateCleanupInput;
+  deadlineAt: number;
+  now: () => number;
+  madeProgressBeforePrune: boolean;
+}): Promise<ClinicalRuntimePruneResult> {
+  const { input, deadlineAt, now, madeProgressBeforePrune } = params;
+  const pinnedEnrichmentJobIds = await readPinnedClinicalEnrichmentWakeJobIds(input.vaultRoot);
+  if (!pinnedEnrichmentJobIds) {
+    return {
+      prunedRepeatEvidenceEntries: 0,
+      prunedRepeatEvidenceFiles: 0,
+      prunedEnrichmentJobs: 0,
+      prunedExtractionCacheDirs: 0,
+      prunedExtractionCacheFiles: 0,
+      prunedBytes: 0,
+      skippedDueToActiveEnrichment: false,
+      unreadableRuntimeState: true,
+    };
+  }
+  const prune = input.executeRuntimePrune ?? pruneClinicalDuplicateCleanupRuntime;
+  return await prune({
+    vaultRoot: input.vaultRoot,
+    signal: input.signal,
+    shouldYield: input.shouldYield,
+    pinnedEnrichmentJobIds,
+    deadlineAt,
+    now,
+    madeProgressBeforePrune,
+  });
+}
+
+async function runRuntimePruneAfterRawCommits(params: {
+  input: RunHostedClinicalDuplicateCleanupInput;
+  progress: CleanupPassProgress;
+  deadlineAt: number;
+  now: () => number;
+}): Promise<{ result?: ClinicalRuntimePruneResult; stoppedEarly: boolean; failed: boolean }> {
+  const { input, progress, deadlineAt, now } = params;
+  try {
+    const result = await executeHostedRuntimePrune({
+      input,
+      deadlineAt,
+      now,
+      madeProgressBeforePrune: progress.retiredCommits > 0,
+    });
+    return { result, stoppedEarly: result.skippedDueToActiveEnrichment, failed: false };
+  } catch (error) {
+    if (error instanceof ClinicalDuplicateCleanupYieldedError) {
+      return { stoppedEarly: true, failed: false };
+    }
+    if (isCheckpointWakeInterruptionError(error) || input.signal?.aborted === true) {
+      throw error;
+    }
+    const { errorName, errorCode } = readSafeErrorNameAndCode(error);
+    emitNonFatalCleanupErrorLog({
+      userId: input.userId,
+      mode: "apply",
+      errorName,
+      errorCode,
+      retiredCommits: progress.retiredCommits,
+    });
+    return { stoppedEarly: false, failed: true };
+  }
+}
+
 async function applyClinicalRawRetirement(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
   now: () => number;
@@ -530,6 +645,8 @@ async function applyClinicalRawRetirement(params: {
   const deadlineAt = now() + (input.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS);
   const retiredAt = new Date(now()).toISOString();
   const counts = { retiredFiles: 0, retiredBytes: 0, recheckDroppedFiles: 0, stoppedEarly: false };
+  let runtimePrune: ClinicalRuntimePruneResult | undefined;
+  let runtimePruneFailed = false;
 
   // One lock hold covers the recheck and every commit, so the recheck stays true for the whole loop.
   await withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
@@ -553,10 +670,23 @@ async function applyClinicalRawRetirement(params: {
       counts.retiredFiles += retired.retiredFileCount;
       counts.retiredBytes += retired.retiredByteCount;
     }
+    if (!counts.stoppedEarly && !classification.unreadablePins) {
+      if (input.signal?.aborted || input.shouldYield?.()) {
+        counts.stoppedEarly = true;
+      } else {
+        const pruned = await runRuntimePruneAfterRawCommits({ input, progress, deadlineAt, now });
+        runtimePrune = pruned.result;
+        runtimePruneFailed = pruned.failed;
+        if (pruned.stoppedEarly) counts.stoppedEarly = true;
+      }
+    }
   });
 
   return await finishApplyPass({
-    input, nowMs: now(), classification, preCleanupSnapshotPublished: true,
-    counts: { ...counts, completed: false, attemptMarkerWritten: false, retiredCommits: progress.retiredCommits },
+    input, nowMs: now(), classification, preCleanupSnapshotPublished: true, runtimePruneFailed,
+    counts: {
+      ...counts, completed: false, attemptMarkerWritten: false, retiredCommits: progress.retiredCommits,
+      ...(runtimePrune ? { runtimePrune } : {}),
+    },
   });
 }

@@ -458,3 +458,17 @@ landing; record the chosen posture here so the decision is reviewable.
   or provider history. No separate retention or compaction is planned while the
   aspect catalog is additive; any future catalog deprecation must define the
   delete/archive posture in the same change.
+- `.runtime/operations/clinical-records/repeat-evidence/*.json`,
+  `enrichment/<jobId>.json`, and `enrichment/extraction-v4/<hash>/*.json` are
+  disposable runtime lookup and extraction-cache state included in hosted
+  workspace snapshots. The standing quiescent clinical retirement pass (`v8+`)
+  prunes dead dated `bounded-window` repeat-evidence entries (unlinking empty
+  locator files), terminal enrichment job files whose root batch has a valid
+  manifest-bound `retired.json` and is referenced by neither `pending.json`,
+  pending hosted enrichment mailbox wakes, nor surviving repeat evidence, and
+  unreachable `extraction-v4` cache directories once enrichment is quiescent
+  (preserving all live, repeat-evidence, Apple Health, minimized, multi-page
+  text-window, structured-source, and live-event-cited keys, respecting pass
+  deadlines, and failing closed on symlinks or unreadable
+  runtime/manifest/ledger/mailbox state). This bounds steady-state clinical runtime file count to active and
+  retained batches rather than growing with historical daily syncs.

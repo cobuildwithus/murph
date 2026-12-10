@@ -1153,7 +1153,13 @@ live repeat locator, active enrichment job or minimized document names, except
 that a document copy named only by live records or facts can also retire once a
 kept copy holds the same content (recording its content digest when rendered).
 Dated `bounded-window` slices write no repeat locator and legacy ones do not pin
-older batches. A deleted
+older batches; the standing quiescent cleanup pass also prunes legacy
+`bounded-window` repeat-evidence entries, terminal enrichment job files whose
+root batch has a valid manifest-bound `retired.json` (and is referenced by
+neither `pending.json`, pending hosted enrichment mailbox wakes, nor surviving
+repeat evidence), and unreachable `extraction-v4` cache directories once
+enrichment is quiescent (failing closed on active enrichment, symlinks, or
+unreadable state). A deleted
 source record's current revision counts, since the import's keep proof and
 parser holds read the page it cites. An earlier revision, or a withdrawn fact
 (a deleted record with a facet), names only what an earlier read cited: the
