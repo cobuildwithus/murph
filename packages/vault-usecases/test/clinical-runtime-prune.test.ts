@@ -974,5 +974,32 @@ describe("pruneClinicalDuplicateCleanupRuntime", () => {
     );
     expect(corruptAttRes.unreadableRuntimeState).toBe(true);
     await writeFile(gen2AttPath, origAttBytes);
+
+    // 8. Unexplained missing unretired attachment fails closed instead of treating its cache as dead.
+    await rm(gen2AttPath);
+    const missingUnretiredRes = await withClinicalDuplicateCleanupLocks(vaultRoot, () =>
+      pruneClinicalDuplicateCleanupRuntime({ vaultRoot }),
+    );
+    expect(missingUnretiredRes.unreadableRuntimeState).toBe(true);
+    await writeFile(gen2AttPath, origAttBytes);
+
+    // 9. Blank-ID malformed rows do not overwrite one another in the revision map.
+    const blankIdDate = "2026-06-21T10:00:00.000Z";
+    const blankIdDocKeyFile = await writeCacheEntry(vaultRoot, clinicalExtractionCacheDirectoryKey(mal2.fileSha, "text/html", blankIdDate));
+    await writeFile(invalidShard, `${await readFile(invalidShard, "utf8")}${JSON.stringify({
+      id: "   ",
+      occurredAt: blankIdDate,
+      rawRefs: [mal2PageRel],
+      evidence: [{ rawRef: mal2PageRel, sourceLabel: "DocumentReference/doc-malformed-1" }],
+    })}\n${JSON.stringify({
+      id: "   ",
+      occurredAt: "2026-06-22T10:00:00.000Z",
+      rawRefs: [],
+    })}\n`);
+    const blankIdRes = await withClinicalDuplicateCleanupLocks(vaultRoot, () =>
+      pruneClinicalDuplicateCleanupRuntime({ vaultRoot }),
+    );
+    expect(blankIdRes.unreadableRuntimeState).toBe(false);
+    expect(await exists(blankIdDocKeyFile)).toBe(true);
   });
 });

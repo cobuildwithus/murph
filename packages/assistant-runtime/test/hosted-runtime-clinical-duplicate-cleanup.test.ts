@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
@@ -1688,10 +1688,32 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     });
     await expect(stat(jobPath)).resolves.toBeDefined();
 
+    // A dangling symlink at the mailbox path must also fail closed rather than reading as empty.
+    await rm(mailboxStatePath, { force: true });
+    await symlink("/nonexistent/hosted-system-mailbox.json", mailboxStatePath);
+    const danglingOutcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_mb_pin",
+      mode: "apply",
+      now: () => t0 + 1_000 + HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS + 1_000,
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+    expect(danglingOutcome).toMatchObject({
+      status: "applied",
+      completed: false,
+      attemptMarkerWritten: true,
+      runtimePrune: { prunedEnrichmentJobs: 0, unreadableRuntimeState: true },
+    });
+    await expect(stat(jobPath)).resolves.toBeDefined();
+
     // Once the mailbox wake settles and is cleared, the next pass prunes the dead retired job cleanly.
     await rm(mailboxStatePath, { force: true });
     await updateHostedSystemMailboxState(vaultRoot, () => ({ pending: [] }));
-    const afterBackoff = t0 + 1_000 + HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS + 5_000;
+    const afterBackoff = t0 + 1_000 + 2 * HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS + 5_000;
     const prunedOutcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
       vaultRoot,
       userId: "member_synthetic_mb_pin",

@@ -641,7 +641,7 @@ async function collectLiveEventClinicalRefs(
       control.checkInterrupt();
       for (const record of await readEventLedgerShardRecords({ vaultRoot, relativePath })) {
         const id = field(record, "id");
-        if (typeof id !== "string" || hasInvalidEventLifecycle(field(record, "lifecycle"))) {
+        if (typeof id !== "string" || id.trim().length === 0 || hasInvalidEventLifecycle(field(record, "lifecycle"))) {
           const normalized = normalizeOptionalIso(field(record, "occurredAt"));
           for (const rawRef of collectEventRawReferencePaths(record)) {
             refs.files.add(rawRef);
@@ -821,6 +821,8 @@ async function resolveRetiredTextWindowShas(params: {
             mediaType: holder.attachment.mediaType,
           },
         });
+        // A minimized holder's transformation is proven only for its own media type.
+        if (stored.receipt && holder.attachment.mediaType !== attachment.mediaType) continue;
         appendTextWindowShas(shas, stored.bytes, attachment.mediaType);
         return true;
       } catch (error) {
@@ -1085,6 +1087,7 @@ async function pinLiveAndEventCitedAttachments(
         ctx.control.rethrowIfInterrupted(error);
         return false;
       }
+      if (!onDisk && !batch.retiredFiles?.has(rawRef)) return false;
       const parentFile = batch.manifest.resourceFiles.find(
         (file) => file.sha256 === attachment.parentPageSha256 && file.resourceType === attachment.resourceType,
       );
@@ -1150,6 +1153,7 @@ async function pruneDeadExtractionCacheDirs(
     candidateNames.push(entry.name);
   }
   if (candidateNames.length === 0) return true;
+  control.checkDeadline(result.prunedEnrichmentJobs > 0 || result.prunedRepeatEvidenceEntries > 0);
 
   const liveEvents = await collectLiveEventClinicalRefs(vaultRoot, control);
   if (!liveEvents) return false;

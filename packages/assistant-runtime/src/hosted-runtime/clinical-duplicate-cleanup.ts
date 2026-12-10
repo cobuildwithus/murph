@@ -1,7 +1,7 @@
 import { readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { HostedCanonicalWriteOutcomeUnknownError } from "@murphai/core";
+import { HostedCanonicalWriteOutcomeUnknownError, resolveVaultPathOnDisk } from "@murphai/core";
 import { emitHostedExecutionStructuredLog } from "@murphai/hosted-execution";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import {
@@ -546,6 +546,8 @@ async function commitOneChunk(params: {
 
 async function readPinnedClinicalEnrichmentWakeJobIds(vaultRoot: string): Promise<Set<string> | null> {
   try {
+    // Validate ancestors and leaf so a dangling mailbox symlink fails closed instead of reading as empty.
+    await resolveVaultPathOnDisk(vaultRoot, ".runtime/operations/assistant/hosted-system-mailbox.json");
     const state = await readHostedSystemMailboxState(vaultRoot);
     const jobIds = new Set<string>();
     for (const item of state.pending) {
