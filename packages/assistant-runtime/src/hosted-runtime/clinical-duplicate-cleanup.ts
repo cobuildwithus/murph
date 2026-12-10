@@ -1,9 +1,11 @@
-import { readFile, rm, stat } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 
 import { HostedCanonicalWriteOutcomeUnknownError, resolveVaultPathOnDisk } from "@murphai/core";
 import { emitHostedExecutionStructuredLog } from "@murphai/hosted-execution";
-import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
+import { resolveRuntimePaths } from "@murphai/runtime-state/node";
 import {
   CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
   CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
@@ -151,33 +153,110 @@ export function resolveClinicalDuplicateCleanupMarkerPath(vaultRoot: string): st
   return clinicalRuntimePath(vaultRoot, CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME);
 }
 
-/** Dry-run logs once per vault, so later idle checkpoints don't rescan raw evidence. */
-function resolveClinicalDuplicateCleanupDryRunMarkerPath(vaultRoot: string): string {
-  return clinicalRuntimePath(vaultRoot, CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME);
-}
-
 export function resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot: string): string {
   return clinicalRuntimePath(vaultRoot, CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME);
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
+const CLINICAL_RUNTIME_DIR_SEGMENTS = [".runtime", "operations", "clinical-records"] as const;
+
+async function withVerifiedClinicalRuntimeDir<T>(
+  vaultRoot: string,
+  createIfMissing: boolean,
+  run: (verified: { vaultRootReal: string; dirReal: string; assertSameDir: () => Promise<void> }) => Promise<T>,
+): Promise<T | null> {
+  const vaultRootReal = await realpath(vaultRoot);
+  let relativeDir = "";
+  let lastHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let lastInfo: Awaited<ReturnType<Awaited<ReturnType<typeof open>>["stat"]>> | undefined;
   try {
-    await stat(targetPath);
-    return true;
-  } catch (error) {
-    if (isMissingFileError(error)) return false;
-    throw error;
+    for (const segment of CLINICAL_RUNTIME_DIR_SEGMENTS) {
+      relativeDir = relativeDir ? `${relativeDir}/${segment}` : segment;
+      const resolved = await resolveVaultPathOnDisk(vaultRoot, relativeDir);
+      if (createIfMissing) {
+        try {
+          await mkdir(resolved.absolutePath, { mode: 0o700 });
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+        }
+      }
+      let handle;
+      try {
+        handle = await open(resolved.absolutePath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      } catch (error) {
+        if (!createIfMissing && isMissingFileError(error)) return null;
+        throw error;
+      }
+      const info = await handle.stat();
+      if (!info.isDirectory()) {
+        await handle.close();
+        throw new Error("Clinical duplicate cleanup runtime path is not a directory.");
+      }
+      if (lastHandle) await lastHandle.close();
+      lastHandle = handle;
+      lastInfo = info;
+    }
+    const resolvedRoot = await resolveVaultPathOnDisk(vaultRoot, CLINICAL_RUNTIME_DIR_SEGMENTS.join("/"));
+    const dirReal = await realpath(resolvedRoot.absolutePath);
+    if (!dirReal.startsWith(`${vaultRootReal}${path.sep}`)) {
+      throw new Error("Clinical duplicate cleanup runtime directory escapes vault root.");
+    }
+    const expectedDev = lastInfo!.dev;
+    const expectedIno = lastInfo!.ino;
+    const assertSameDir = async () => {
+      const current = await lstat(dirReal);
+      const currentReal = await realpath(dirReal);
+      if (current.dev !== expectedDev || current.ino !== expectedIno
+        || currentReal !== dirReal || !currentReal.startsWith(`${vaultRootReal}${path.sep}`)) {
+        throw new Error("Clinical duplicate cleanup runtime directory changed.");
+      }
+    };
+    await assertSameDir();
+    return await run({ vaultRootReal, dirReal, assertSameDir });
+  } finally {
+    await lastHandle?.close().catch(() => undefined);
   }
 }
 
+async function openMarkerForRead(vaultRoot: string, filename: string) {
+  return await withVerifiedClinicalRuntimeDir(vaultRoot, false, async ({ dirReal, assertSameDir }) => {
+    await assertSameDir();
+    const targetPath = path.join(dirReal, filename);
+    let handle;
+    try {
+      handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if (isMissingFileError(error)) return null;
+      throw error;
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) {
+        throw new Error("Clinical duplicate cleanup marker path is not a regular file.");
+      }
+      return handle;
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+async function markerFileExists(vaultRoot: string, filename: string): Promise<boolean> {
+  const handle = await openMarkerForRead(vaultRoot, filename);
+  if (!handle) return false;
+  await handle.close();
+  return true;
+}
+
 /** A marker's fields, or null when it is missing or not a JSON object. */
-async function readMarker(markerPath: string): Promise<object | null> {
+async function readMarker(vaultRoot: string, filename: string): Promise<object | null> {
+  const handle = await openMarkerForRead(vaultRoot, filename);
+  if (!handle) return null;
   let raw: string;
   try {
-    raw = await readFile(markerPath, "utf8");
-  } catch (error) {
-    if (isMissingFileError(error)) return null;
-    throw error;
+    raw = await handle.readFile("utf8");
+  } finally {
+    await handle.close();
   }
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -187,6 +266,60 @@ async function readMarker(markerPath: string): Promise<object | null> {
   }
 }
 
+/** Atomically writes a JSON marker inside a verified, symlink-free runtime directory inside the vault. */
+async function writeMarkerJsonAtomic(vaultRoot: string, filename: string, value: unknown): Promise<void> {
+  await withVerifiedClinicalRuntimeDir(vaultRoot, true, async ({ dirReal, assertSameDir }) => {
+    const targetPath = path.join(dirReal, filename);
+    try {
+      const existing = await lstat(targetPath);
+      if (!existing.isFile() || existing.isSymbolicLink()) {
+        throw new Error("Clinical duplicate cleanup marker path is not a regular file.");
+      }
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
+    }
+    const tempPath = path.join(dirReal, `.${filename}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+    const payload = `${JSON.stringify(value, null, 2)}\n`;
+    let handle;
+    try {
+      await assertSameDir();
+      handle = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      await handle.writeFile(payload, "utf8");
+      await handle.sync();
+    } catch (error) {
+      await handle?.close().catch(() => undefined);
+      await unlink(tempPath).catch(() => undefined);
+      throw error;
+    }
+    await handle.close();
+    try {
+      await assertSameDir();
+      await rename(tempPath, targetPath);
+    } catch (error) {
+      await unlink(tempPath).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+async function removeMarkerIfExists(vaultRoot: string, filename: string): Promise<void> {
+  await withVerifiedClinicalRuntimeDir(vaultRoot, false, async ({ dirReal, assertSameDir }) => {
+    const targetPath = path.join(dirReal, filename);
+    let info;
+    try {
+      info = await lstat(targetPath);
+    } catch (error) {
+      if (isMissingFileError(error)) return;
+      throw error;
+    }
+    if (!info.isFile() || info.isSymbolicLink()) {
+      throw new Error("Clinical duplicate cleanup marker path is not a regular file.");
+    }
+    await assertSameDir();
+    await unlink(targetPath);
+  });
+}
+
 function isWithin(marker: object | null, field: string, nowMs: number, windowMs: number): boolean {
   const at = marker ? Reflect.get(marker, field) : undefined;
   const elapsed = nowMs - (typeof at === "string" ? Date.parse(at) : Number.NaN);
@@ -194,32 +327,37 @@ function isWithin(marker: object | null, field: string, nowMs: number, windowMs:
 }
 
 async function isWithinAttemptBackoff(vaultRoot: string, nowMs: number): Promise<boolean> {
-  const marker = await readMarker(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot));
+  const marker = await readMarker(vaultRoot, CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME);
   return isWithin(marker, "attemptedAt", nowMs, HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS);
 }
 
 /** A pass completed within the week covers the same batches; any sync that stored something reopens it. */
 async function isCoveredByCompletedPass(vaultRoot: string, nowMs: number): Promise<boolean> {
-  const marker = await readMarker(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot));
+  const marker = await readMarker(vaultRoot, CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME);
   return marker !== null && Reflect.get(marker, "schema") === HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA
     && isWithin(marker, "completedAt", nowMs, HOSTED_CLINICAL_DUPLICATE_CLEANUP_REFRESH_MS)
     && Reflect.get(marker, "batchSetSha256") === await readClinicalRawBatchSetSha256(vaultRoot);
 }
 
 async function writeAttemptMarker(vaultRoot: string, nowMs: number): Promise<void> {
-  await writeJsonFileAtomic(
-    resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot),
+  await writeMarkerJsonAtomic(
+    vaultRoot,
+    CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
     {
       schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA,
       attemptedAt: new Date(nowMs).toISOString(),
     },
-    { mode: 0o600 },
   );
 }
 
-async function writeAttemptMarkerBestEffort(vaultRoot: string, nowMs: number): Promise<void> {
+async function writeAttemptMarkerBestEffort(vaultRoot: string, nowMs: number): Promise<boolean> {
   // Best-effort backoff marker must never fail the normal idle checkpoint.
-  await writeAttemptMarker(vaultRoot, nowMs).catch(() => undefined);
+  try {
+    await writeAttemptMarker(vaultRoot, nowMs);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -238,7 +376,7 @@ async function publishPreCleanupSnapshotWithAttemptMarker(
   try {
     await input.publishPreCleanupSnapshot();
   } finally {
-    await rm(resolveClinicalDuplicateCleanupAttemptMarkerPath(input.vaultRoot), { force: true })
+    await removeMarkerIfExists(input.vaultRoot, CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME)
       .catch(() => undefined);
   }
   progress.publishingPreCleanupSnapshot = false;
@@ -252,7 +390,7 @@ async function clearStaleMarkersBestEffort(vaultRoot: string): Promise<void> {
     CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
     ...LEGACY_CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAMES,
   ]) {
-    await rm(clinicalRuntimePath(vaultRoot, filename), { force: true }).catch(() => undefined);
+    await removeMarkerIfExists(vaultRoot, filename).catch(() => undefined);
   }
 }
 
@@ -330,10 +468,10 @@ function emitNonFatalCleanupErrorLog(input: {
 }
 
 async function writeCompletionMarker(vaultRoot: string, batchSetSha256: string, nowMs: number): Promise<void> {
-  await writeJsonFileAtomic(
-    resolveClinicalDuplicateCleanupMarkerPath(vaultRoot),
+  await writeMarkerJsonAtomic(
+    vaultRoot,
+    CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME,
     { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, batchSetSha256, completedAt: new Date(nowMs).toISOString() },
-    { mode: 0o600 },
   );
   await clearStaleMarkersBestEffort(vaultRoot);
 }
@@ -359,15 +497,17 @@ async function checkCleanupFastSkips(
   ) {
     return { status: "skipped", reason: "ineligible_boundary" };
   }
+  // Check attempt backoff before completion marker so a persistently unreadable or symlinked
+  // completion marker respects the 20 h backoff window instead of failing at every checkpoint.
+  if (await isWithinAttemptBackoff(input.vaultRoot, nowMs)) {
+    return { status: "skipped", reason: "attempt_backoff" };
+  }
   if (
     mode === "dry-run"
-      ? await pathExists(resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot))
+      ? await markerFileExists(input.vaultRoot, CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME)
       : await isCoveredByCompletedPass(input.vaultRoot, nowMs)
   ) {
     return { status: "skipped", reason: "already_completed" };
-  }
-  if (await isWithinAttemptBackoff(input.vaultRoot, nowMs)) {
-    return { status: "skipped", reason: "attempt_backoff" };
   }
   if (!(await hasClinicalRawEvidence(input.vaultRoot))) {
     return { status: "skipped", reason: "no_clinical_raw" };
@@ -398,18 +538,29 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
     input.signal?.throwIfAborted();
     if (input.shouldYield?.()) return { status: "yielded" };
 
-    const classification = await classifyClinicalRawRetirement({
+    const pinnedEnrichmentJobIds = await readPinnedClinicalEnrichmentWakeJobIds(input.vaultRoot);
+    const rawClassification = await classifyClinicalRawRetirement({
       vaultRoot: input.vaultRoot,
+      pinnedEnrichmentJobIds: pinnedEnrichmentJobIds ?? undefined,
       signal: input.signal,
       shouldYield: input.shouldYield,
     });
+    const classification = pinnedEnrichmentJobIds === null
+      ? {
+          ...rawClassification,
+          unreadablePins: true,
+          retirableBatches: [],
+          retirableFileCount: 0,
+          retirableByteCount: 0,
+        }
+      : rawClassification;
 
     if (mode === "dry-run") {
       emitCleanupSummaryLog({ userId: input.userId, mode: "dry-run", classification });
-      await writeJsonFileAtomic(
-        resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot),
+      await writeMarkerJsonAtomic(
+        input.vaultRoot,
+        CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
         { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, batchSetSha256: classification.batchSetSha256 },
-        { mode: 0o600 },
       );
       return { status: "dry_run", classification };
     }
@@ -417,7 +568,9 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
     if (classification.retirableBatches.length === 0) {
       let runtimePrune: ClinicalRuntimePruneResult | undefined;
       let stoppedEarly = false;
-      if (!classification.unreadablePins) {
+      if (pinnedEnrichmentJobIds === null) {
+        runtimePrune = unreadableRuntimePruneResult();
+      } else if (!classification.unreadablePins) {
         const deadlineAt = now() + (input.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS);
         runtimePrune = await withClinicalDuplicateCleanupLocks(input.vaultRoot, () =>
           executeHostedRuntimePrune({ input, deadlineAt, now, madeProgressBeforePrune: false }),
@@ -509,8 +662,7 @@ async function finishApplyPass(params: {
   if (completed) {
     await writeCompletionMarker(input.vaultRoot, classification.batchSetSha256, nowMs);
   } else if (!counts.stoppedEarly) {
-    await writeAttemptMarkerBestEffort(input.vaultRoot, nowMs);
-    attemptMarkerWritten = true;
+    attemptMarkerWritten = await writeAttemptMarkerBestEffort(input.vaultRoot, nowMs);
   }
   const applied = { ...counts, completed, attemptMarkerWritten };
   emitCleanupSummaryLog({ userId: input.userId, mode: "apply", classification, applied });
@@ -546,8 +698,21 @@ async function commitOneChunk(params: {
 
 async function readPinnedClinicalEnrichmentWakeJobIds(vaultRoot: string): Promise<Set<string> | null> {
   try {
-    // Validate ancestors and leaf so a dangling mailbox symlink fails closed instead of reading as empty.
-    await resolveVaultPathOnDisk(vaultRoot, ".runtime/operations/assistant/hosted-system-mailbox.json");
+    // Validate ancestors and open leaf with O_NOFOLLOW | O_NONBLOCK so symlinks and FIFOs fail closed.
+    const resolved = await resolveVaultPathOnDisk(vaultRoot, ".runtime/operations/assistant/hosted-system-mailbox.json");
+    let handle;
+    try {
+      handle = await open(resolved.absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if (isMissingFileError(error)) return new Set<string>();
+      throw error;
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) return null;
+    } finally {
+      await handle.close();
+    }
     const state = await readHostedSystemMailboxState(vaultRoot);
     const jobIds = new Set<string>();
     for (const item of state.pending) {
@@ -561,26 +726,30 @@ async function readPinnedClinicalEnrichmentWakeJobIds(vaultRoot: string): Promis
   }
 }
 
+function unreadableRuntimePruneResult(): ClinicalRuntimePruneResult {
+  return {
+    prunedRepeatEvidenceEntries: 0,
+    prunedRepeatEvidenceFiles: 0,
+    prunedEnrichmentJobs: 0,
+    prunedExtractionCacheDirs: 0,
+    prunedExtractionCacheFiles: 0,
+    prunedBytes: 0,
+    skippedDueToActiveEnrichment: false,
+    unreadableRuntimeState: true,
+  };
+}
+
 async function executeHostedRuntimePrune(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
   deadlineAt: number;
   now: () => number;
   madeProgressBeforePrune: boolean;
+  pinnedEnrichmentJobIds?: ReadonlySet<string>;
 }): Promise<ClinicalRuntimePruneResult> {
   const { input, deadlineAt, now, madeProgressBeforePrune } = params;
-  const pinnedEnrichmentJobIds = await readPinnedClinicalEnrichmentWakeJobIds(input.vaultRoot);
-  if (!pinnedEnrichmentJobIds) {
-    return {
-      prunedRepeatEvidenceEntries: 0,
-      prunedRepeatEvidenceFiles: 0,
-      prunedEnrichmentJobs: 0,
-      prunedExtractionCacheDirs: 0,
-      prunedExtractionCacheFiles: 0,
-      prunedBytes: 0,
-      skippedDueToActiveEnrichment: false,
-      unreadableRuntimeState: true,
-    };
-  }
+  const pinnedEnrichmentJobIds = params.pinnedEnrichmentJobIds
+    ?? await readPinnedClinicalEnrichmentWakeJobIds(input.vaultRoot);
+  if (!pinnedEnrichmentJobIds) return unreadableRuntimePruneResult();
   const prune = input.executeRuntimePrune ?? pruneClinicalDuplicateCleanupRuntime;
   return await prune({
     vaultRoot: input.vaultRoot,
@@ -650,9 +819,14 @@ async function applyClinicalRawRetirement(params: {
 
   // One lock hold covers the recheck and every commit, so the recheck stays true for the whole loop.
   await withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
+    const lockedPinnedJobIds = await readPinnedClinicalEnrichmentWakeJobIds(input.vaultRoot);
+    if (!lockedPinnedJobIds) {
+      throw new Error("Clinical enrichment mailbox state could not be read under cleanup locks.");
+    }
     const rechecked = await recheckClinicalRawRetirementUnderLocks({
       vaultRoot: input.vaultRoot,
       classification,
+      pinnedEnrichmentJobIds: lockedPinnedJobIds,
       signal: input.signal,
       shouldYield: input.shouldYield,
     });

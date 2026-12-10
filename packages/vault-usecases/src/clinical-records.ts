@@ -50,7 +50,9 @@ import {
 } from "@murphai/runtime-state/node";
 import * as z from "@murphai/contracts/zod-runtime";
 
-import { currentClinicalSliceWasStaged, retainedClinicalPage, rememberClinicalPage } from "./clinical-repeat-evidence.ts";
+import {
+  currentClinicalSliceWasStaged, recordObservedClinicalRepeatSmokingEnds, rememberClinicalPage, retainedClinicalPage,
+} from "./clinical-repeat-evidence.ts";
 import { clinicalStructuredSources, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { retainUnchangedClinicalParserHolds } from "./clinical-parser-holds.ts";
 import { confirmUnchangedClinicalSources, keptClinicalSources, keptClinicalSourcesOnReplay, type ClinicalKeptAttachment, type ClinicalKeptSource } from "./clinical-source-resources.ts";
@@ -580,6 +582,27 @@ export async function checkRepeatedClinicalPage(input: ClinicalFhirSnapshotImpor
   }
 }
 
+async function verifyAndRecordRetainedPage(
+  input: ClinicalFhirSnapshotImportInput,
+  pageIndex: number,
+  manifest: ClinicalRawManifest,
+  retained: NonNullable<Awaited<ReturnType<typeof retainedClinicalPage>>>,
+  sources: ClinicalStructuredSource[],
+  keptAttachments: ClinicalKeptAttachment[],
+): Promise<boolean> {
+  if (sources.length || manifest.documentAttachments?.some(item => item.status === "downloaded")) {
+    const { terminalClinicalEnrichmentCovers } = await import("./clinical-enrichment.js");
+    // Web keeps offline_access only with an issued refresh token, so daily sync runs a later whole-history retrieval.
+    const scheduledRepeat = input.grantedScopes.includes("offline_access");
+    if (!await terminalClinicalEnrichmentCovers(input.vaultRoot, retained.manifestPath, retained.sha256, sources,
+      keptAttachments, scheduledRepeat)) return false;
+  }
+  if (!retained.nextObservedSmokingEnds) return true;
+  // Fail closed if the latest observed Epic smoking-status end cannot be persisted:
+  // an elided read must never hide a subsequent backward stop-date correction.
+  return await recordObservedClinicalRepeatSmokingEnds(input, pageIndex, retained.hint, retained.nextObservedSmokingEnds);
+}
+
 async function previewRetainedPage(input: ClinicalFhirSnapshotImportInput, pageIndex: number, predecessor?: PreviousPage) {
   const manifest = prepareClinicalFhirSnapshot(input).manifest;
   if (manifest.schemaVersion !== "murph.clinical-raw-manifest.v3") return null;
@@ -618,13 +641,9 @@ async function previewRetainedPage(input: ClinicalFhirSnapshotImportInput, pageI
       if (proof.witnesses?.length || !isDeepStrictEqual(proof.binding, retained.receipt.binding)) return null;
       labResultCount = proof.presentation.labResultCount;
     }
-    const sources = clinicalStructuredSources(plan, new Map([[page.rawPath, page.content]])).map(source => ({ ...source, rawRef: retained.rawPath }));
-    if (sources.length || manifest.documentAttachments?.some(item => item.status === "downloaded")) {
-      const { terminalClinicalEnrichmentCovers } = await import("./clinical-enrichment.js");
-      // Web keeps offline_access only with an issued refresh token, so daily sync runs a later whole-history retrieval.
-      const scheduledRepeat = input.grantedScopes.includes("offline_access");
-      if (!await terminalClinicalEnrichmentCovers(input.vaultRoot, retained.manifestPath, retained.sha256, sources,
-        confirmed.kept.flatMap(source => source.attachments), scheduledRepeat)) return null;
+    const sources = clinicalStructuredSources(plan, new Map([[page.rawPath, retained.content]])).map(source => ({ ...source, rawRef: retained.rawPath }));
+    if (!await verifyAndRecordRetainedPage(input, pageIndex, manifest, retained, sources, confirmed.kept.flatMap(source => source.attachments))) {
+      return null;
     }
     return {
       previous: { manifestPath: prepared.manifestPath, manifestContent, page: { relativePath: page.relativePath, content: page.content } },

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -33,6 +33,7 @@ import {
 } from "../src/clinical-duplicate-cleanup.ts";
 import {
   checkRepeatedClinicalPage,
+  importAppleHealthClinicalBatch,
   importClinicalFhirSnapshot,
   type ClinicalFhirSnapshotImportInput,
 } from "../src/clinical-records.ts";
@@ -324,7 +325,38 @@ describe("pruneClinicalDuplicateCleanupRuntime", () => {
       html: html2,
       rememberPageIndex: 0,
     });
-    // Also import an Apple Health batch to verify its attachment cache is protected.
+    // Also import a real Apple Health batch (healthkit-anchor manifest shape) to verify runtime pruning handles it cleanly.
+    const realApple = await importAppleHealthClinicalBatch({
+      vaultRoot,
+      acceptedAt: "2026-12-01T02:00:00.000Z",
+      assertCurrent: async () => {},
+      body: Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        enrollmentId: randomUUID(),
+        batchId: randomUUID(),
+        clinicalType: "vitalSignRecord",
+        chart: {
+          sourceBundleHash: sha256("real-apple-health-bundle"),
+          fhirBaseUrlHash: BASE_URL_HASH,
+          patientIdHash: PATIENT_HASH,
+        },
+        records: [{
+          release: "R4",
+          resourceJson: JSON.stringify({
+            resourceType: "Observation",
+            id: "apple-vital-1",
+            status: "final",
+            subject: { reference: "Patient/synthetic-prune-patient" },
+            effectiveDateTime: DOC_DATE,
+            meta: { lastUpdated: "2026-06-01T10:00:00.000Z" },
+            code: { coding: [{ system: "http://loinc.org", code: "8302-2" }] },
+            valueQuantity: { value: 175, system: "http://unitsofmeasure.org", code: "cm" },
+          }),
+        }],
+      })),
+    });
+    expect(realApple.snapshot?.manifestPath).toContain("raw/clinical/fhir/apple-health-");
+    // Also import an Apple-prefixed attachment batch with no enrichment job so all-connection attachment discovery is tested independently.
     const appleConn = `apple-health-${sha256("apple-bundle")}`;
     const apple = await importDocBatch({
       vaultRoot,

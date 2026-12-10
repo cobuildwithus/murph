@@ -1437,6 +1437,157 @@ test("importEventBatch keeps the active revision when a later retrieval reads th
   ]);
 });
 
+test("importEventBatch keeps retrieval-dated social-history Smoking Status source notes across daily effectivePeriod.end stamps", async () => {
+  const vaultRoot = await makeVault("murph-event-batch-smoking-reread");
+  const prefix = "Original source observation. Values and codes are preserved without metric normalization or inferred units.\n\n";
+  const epicSystem = `epic-fhir-${"a".repeat(64)}-${"b".repeat(64)}`;
+  const cernerSystem = `cerner-fhir-${"a".repeat(64)}-${"b".repeat(64)}`;
+  const buildDecision = (
+    version: string,
+    end: string,
+    overrides: {
+      system?: string;
+      resourceId?: string;
+      value?: string;
+      title?: string;
+      meta?: Record<string, unknown>;
+      retrievalRevision?: true;
+      splitAt?: number;
+    } = { retrievalRevision: true },
+  ) => {
+    const resource: Record<string, unknown> = {
+      category: [{ coding: [{ code: "social-history", system: "http://terminology.hl7.org/CodeSystem/observation-category" }] }],
+      code: { coding: [{ code: "72166-2", system: "http://loinc.org" }], text: "Smoking History" },
+      effectivePeriod: { end, start: "2024-10-25" },
+      issued: "2024-10-25T04:00:00Z",
+      ...(overrides.meta ? { meta: overrides.meta } : {}),
+      resourceType: "Observation",
+      status: "final",
+      valueCodeableConcept: { text: overrides.value ?? "Never" },
+    };
+    const body = `${prefix}${JSON.stringify(resource, null, 2)}`;
+    const sections = overrides.splitAt !== undefined
+      ? [
+          { heading: "Provider record — part 1", kind: "other" as const, text: body.slice(0, overrides.splitAt) },
+          { heading: "Provider record — part 2", kind: "other" as const, text: body.slice(overrides.splitAt) },
+        ]
+      : undefined;
+    return {
+      action: "upsert" as const,
+      ...(overrides.retrievalRevision ? { retrievalRevision: true as const } : {}),
+      payload: {
+        kind: "note" as const,
+        occurredAt: "2024-10-25T00:00:00.000Z",
+        source: "import" as const,
+        title: overrides.title ?? "Source observation: Smoking History",
+        noteType: "fhir_observation_source",
+        note: sections ? "The complete provider record is retained in the ordered sections below." : body,
+        ...(sections ? { sections } : {}),
+        externalRef: {
+          system: overrides.system ?? epicSystem,
+          resourceType: "observation",
+          resourceId: overrides.resourceId ?? "obs-smoking-1",
+          version,
+        },
+      },
+    };
+  };
+
+  await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-08T01:15:00.000Z", "2026-12-07")],
+    apply: true,
+  });
+
+  // Daily forward Epic retrieval-date end bump stays on the active revision.
+  const dailyReread = await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08")],
+    apply: true,
+  });
+  assert.equal(dailyReread.applied, false);
+  assert.equal(dailyReread.skippedExistingCount, 1);
+  assert.equal(dailyReread.supersededCount, 0);
+
+  // Exact unchanged end stays on the active revision even 10 days later.
+  const unchangedLater = await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-20T01:15:00.000Z", "2026-12-07")],
+    apply: false,
+  });
+  assert.equal(unchangedLater.skippedExistingCount, 1);
+  assert.equal(unchangedLater.supersededCount, 0);
+
+  // Backward end move supersedes (never discarded).
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-08T18:00:00.000Z", "2026-12-06")],
+    apply: false,
+  })).supersededCount, 1);
+
+  // Non-Epic provider supersedes.
+  await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-08T01:15:00.000Z", "2026-12-07", { retrievalRevision: true, system: cernerSystem })],
+    apply: true,
+  });
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", { retrievalRevision: true, system: cernerSystem })],
+    apply: false,
+  })).supersededCount, 1);
+
+  // Member-added meta in note body or altered section split boundary supersedes instead of matching.
+  await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-08T01:15:00.000Z", "2026-12-07", { retrievalRevision: true, resourceId: "obs-meta", meta: { tag: [{ code: "x" }] } })],
+    apply: true,
+  });
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", { retrievalRevision: true, resourceId: "obs-meta" })],
+    apply: false,
+  })).supersededCount, 1);
+
+  await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-08T01:15:00.000Z", "2026-12-07", { retrievalRevision: true, resourceId: "obs-split", splitAt: 220 })],
+    apply: true,
+  });
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", { retrievalRevision: true, resourceId: "obs-split", splitAt: 220 })],
+    apply: false,
+  })).skippedExistingCount, 1);
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", { retrievalRevision: true, resourceId: "obs-split", splitAt: 215 })],
+    apply: false,
+  })).supersededCount, 1);
+
+  // Without retrievalRevision (real provider version), historical end (>1d), title edit, or value change still supersede.
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", {})],
+    apply: false,
+  })).supersededCount, 1);
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-12T01:15:00.000Z", "2026-12-08")],
+    apply: false,
+  })).supersededCount, 1);
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", { retrievalRevision: true, title: "Edited title" })],
+    apply: false,
+  })).supersededCount, 1);
+  assert.equal((await importEventBatch({
+    vaultRoot,
+    decisions: [buildDecision("2026-12-09T01:15:00.000Z", "2026-12-08", { retrievalRevision: true, value: "Former" })],
+    apply: true,
+  })).supersededCount, 1);
+});
+
 test("importEventBatch rejects a versioned retraction when the stored source revision is unordered", async () => {
   const vaultRoot = await makeVault("murph-event-batch-unordered-retraction");
   const payload = buildSleepSessionPayload(10);

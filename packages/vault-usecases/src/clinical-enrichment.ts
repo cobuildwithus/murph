@@ -276,7 +276,7 @@ async function prepareCurrentClinicalResource(vaultRoot: string, job: Job, manif
     await saveJob(vaultRoot, job);
     return null;
   }
-  const proposal = await readCachedClinicalProposal(vaultRoot, resource.sha256, job.source.mediaType, 1, attested.parent.clinicalOccurredAt);
+  const proposal = await readCachedClinicalProposal(vaultRoot, unitSha256(job, job.source, attested.parent), job.source.mediaType, 1, attested.parent.clinicalOccurredAt);
   if (proposal?.totalPages === 1) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
@@ -297,7 +297,7 @@ export async function persistClinicalEnrichmentProposals(input: { vaultRoot: str
     const prepared = validateClinicalProposal({ resource: Boolean(job.source.resource), page: input.page, totalPages: input.totalPages, outputs: input.outputs });
     acceptClinicalProposal(job, prepared);
     await saveJob(input.vaultRoot, job);
-    const shas = job.source.resource ? [job.source.resource.sha256] : documentCacheIdentity(job, job.attachmentIndex, job.source, input.page, attested).shas;
+    const shas = job.source.resource ? [unitSha256(job, job.source, attested.parent)] : documentCacheIdentity(job, job.attachmentIndex, job.source, input.page, attested).shas;
     // This copy's key takes the accepted proposal; a shared window key keeps its first.
     for (const [position, sha256] of shas.entries()) {
       await saveCachedClinicalProposal(extractionCachePath(input.vaultRoot, sha256, job.source.mediaType, input.page, attested.parent.clinicalOccurredAt), job.prepared!, position === 0);
@@ -472,6 +472,9 @@ async function structuredSourceCached(vaultRoot: string, job: Job, reads: Clinic
   const source = job.structuredSources?.[resourceIndex];
   if (!source) return false;
   const file = await readClinicalStructuredSourceFile({ vaultRoot, manifestPath: job.root.manifestPath, manifest: reads.manifest, source, pages: reads.pages });
+  // An attested Epic smoking-status observation may bind to an earlier parent's canonical cache key;
+  // delegate to full unit attestation so the planner and cursor check the exact same cache path.
+  if (file.retrievalDated && file.comparison?.epicSmokingPeriodEnd) return false;
   return await pathExists(extractionCachePath(vaultRoot, source.sha256, file.mediaType, 1, file.clinicalOccurredAt));
 }
 
@@ -513,7 +516,7 @@ async function attestClinicalUnitSource(vaultRoot: string, job: Job, reads: Clin
     const resource = job.structuredSources?.[locator.resourceIndex];
     if (!resource) throw new Error("Clinical resource is not part of this job.");
     const attested = await attestClinicalStructuredSource({ vaultRoot, manifestPath: job.root.manifestPath, manifest, source: resource, pages: reads.pages });
-    return { ...attested, cacheShas: () => [resource.sha256], storedSha256: attested.source.sha256, resourceText: attested.extractedText };
+    return { ...attested, cacheShas: () => [unitSha256(job, attested.source, attested.parent)], storedSha256: attested.source.sha256, resourceText: attested.extractedText };
   }
   const attachment = "documentAttachments" in manifest ? manifest.documentAttachments?.[locator.attachmentIndex] : undefined;
   if (attachment?.status !== "downloaded") throw new Error("Clinical document is not downloaded.");
@@ -928,7 +931,13 @@ function recordPlannedReasons(job: Job, holds: PlannedHold[]) {
 // A hold's identity: the source it read, the page, what it held and why.
 const holdIdentity = (sourceSha256: string, page: number, subject: string, reason: string) =>
   hash(JSON.stringify([sourceSha256, page, subject, reason]));
-const unitSha256 = (job: Job, source: NonNullable<Job["source"]>) => source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, source.sha256);
+const unitSha256 = (
+  job: Job,
+  source: NonNullable<Job["source"]>,
+  parent?: { parentRevision: string; canonicalSourceSha256?: string },
+) => source.resource
+  ? (parent?.canonicalSourceSha256 ?? source.resource.sha256)
+  : documentContentSha(job, job.attachmentIndex, source.sha256);
 // Holds are added as a sum of their identities, so units may count in any order
 // and the same fact held twice counts twice.
 const noHolds = "0".repeat(64);
@@ -954,7 +963,7 @@ async function planClinicalEnrichmentPage(
   job: Job,
   prepared: NonNullable<Job["prepared"]>,
   source: NonNullable<Job["source"]>,
-  parent: { parentExternalRef: ExternalRef; parentRevision: string; clinicalOccurredAt?: string; retrievedAt: string; boundToEarlierRead?: boolean },
+  parent: { parentExternalRef: ExternalRef; parentRevision: string; clinicalOccurredAt?: string; retrievedAt: string; boundToEarlierRead?: boolean; canonicalSourceSha256?: string },
   sourceText?: string,
 ) {
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
@@ -968,7 +977,7 @@ async function planClinicalEnrichmentPage(
   const identities = new Set<string>();
   const verifiedIds: string[] = [];
   const evidence = clinicalResourceEvidence(source, sourceText);
-  const sourceSha256 = unitSha256(job, source);
+  const sourceSha256 = unitSha256(job, source, parent);
   // A hold names what it holds, so a recheck can tell which facts are held, not just how many.
   const holdFor = (subject: string, reason: string) => {
     holds.push({ reason, identity: holdIdentity(sourceSha256, prepared.page, subject, reason) });
@@ -1207,7 +1216,7 @@ function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment, schedule
 async function recheckClinicalUnit(vaultRoot: string, job: Job, reads: ClinicalJobReads,
   locator: ClinicalExtractionUnit["locator"], checked: RecheckedEnrichment, kept?: ClinicalKeptAttachment) {
   const { parent, source, extractedText } = await attestClinicalUnitSource(vaultRoot, job, reads, locator);
-  const sha256 = source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, source.sha256);
+  const sha256 = unitSha256(job, source, parent);
   if (kept && (parent.parentRevision !== kept.revision || sha256 !== (kept.sha256 ?? source.sha256))) return false;
   if (!parent.eligible) {
     if (!parent.reason) return false;

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -11,7 +12,9 @@ import {
   clinicalRawManifestSchema,
   clinicalRawPathSchema,
   clinicalRawRetirementSchema,
-  indexOriginalClinicalResources,
+  indexClinicalResourcesForComparison,
+  isEligibleEpicSmokingPeriodEndProgression,
+  type ClinicalComparisonOptions,
   type ClinicalRawManifest,
   type ClinicalRawRetirement,
 } from "@murphai/clinical-records";
@@ -29,8 +32,6 @@ import {
   withCanonicalResourceLocks,
   withCanonicalWriteLock,
 } from "@murphai/core";
-import { resolveRuntimePaths } from "@murphai/runtime-state/node";
-
 import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./clinical-document-content.ts";
 import { isBoundedWindowRepeatBatch } from "./clinical-repeat-evidence.ts";
 import {
@@ -168,6 +169,8 @@ interface RetiredAttachment {
 interface RawBatch {
   directory: string;
   manifestSha256: string;
+  sourceSystem: ClinicalRawManifest["sourceSystem"];
+  fetchedAt: string;
   fetchedAtMs: number;
   /** Null before any retirement; "unreadable" for a record that does not match this manifest. */
   retirement: ExistingRetirement | "unreadable" | null;
@@ -184,8 +187,18 @@ interface LiveRetiredContent {
   unreadableSummaries: Set<string>;
 }
 
+interface PageResourceComparison {
+  exactDigest: string;
+  epicSmoking?: {
+    templateDigest: string;
+    endMs: number;
+    fetchedAtMs: number;
+  };
+}
+
 interface HolderIndex {
   resourceDigests: Set<string>;
+  epicSmokingTemplates: Map<string, Array<{ endMs: number; fetchedAtMs: number }>>;
   attachmentPaths: Map<string, string[]>;
   renderedKeys: Set<string>;
   /** Each summary document's newest kept, readable version, by its batch's fetch time. */
@@ -327,28 +340,65 @@ async function collectReceiptPins(vaultRoot: string, pins: Pins, checkInterrupt:
   for (const receiptPath of await listClinicalReceiptRawReferences(vaultRoot)) pins.receiptFiles.add(receiptPath);
 }
 
-async function readRuntimeJsonFiles(directory: string, checkInterrupt: InterruptCheck): Promise<Map<string, unknown>> {
+async function readRuntimeJsonFiles(
+  vaultRoot: string,
+  subdir: "repeat-evidence" | "enrichment",
+  checkInterrupt: InterruptCheck,
+): Promise<Map<string, unknown>> {
   const files = new Map<string, unknown>();
-  let entries;
+  const vaultRootReal = await realpath(vaultRoot);
+  const resolved = await resolveVaultPathOnDisk(
+    vaultRoot,
+    path.posix.join(".runtime/operations/clinical-records", subdir),
+  );
+  let dirHandle;
   try {
-    entries = await readdir(directory, { withFileTypes: true });
+    dirHandle = await open(resolved.absolutePath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   } catch (error) {
     if (isMissingFileError(error)) return files;
     throw error;
   }
-  for (const entry of entries) {
-    checkInterrupt();
-    if (entry.isFile() && entry.name.endsWith(".json")) {
-      files.set(entry.name, JSON.parse(await readFile(path.join(directory, entry.name), "utf8")));
+  try {
+    const dirInfo = await dirHandle.stat();
+    if (!dirInfo.isDirectory()) {
+      throw new Error(`Clinical runtime ${subdir} path is not a directory.`);
     }
+    const dirReal = await realpath(resolved.absolutePath);
+    if (!dirReal.startsWith(`${vaultRootReal}${path.sep}`)) {
+      throw new Error(`Clinical runtime ${subdir} escapes vault root.`);
+    }
+    const entries = await readdir(dirReal, { withFileTypes: true });
+    for (const entry of entries) {
+      checkInterrupt();
+      if (!entry.name.endsWith(".json")) continue;
+      if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error(`Clinical runtime ${subdir} entry is not a regular file.`);
+      }
+      const currentDir = await lstat(dirReal);
+      if (currentDir.dev !== dirInfo.dev || currentDir.ino !== dirInfo.ino) {
+        throw new Error(`Clinical runtime ${subdir} directory changed during pin scan.`);
+      }
+      const filePath = path.join(dirReal, entry.name);
+      const fileHandle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await fileHandle.stat();
+        if (!info.isFile()) {
+          throw new Error(`Clinical runtime ${subdir} entry is not a regular file.`);
+        }
+        files.set(entry.name, JSON.parse(await fileHandle.readFile("utf8")));
+      } finally {
+        await fileHandle.close();
+      }
+    }
+  } finally {
+    await dirHandle.close();
   }
   return files;
 }
 
 /** The #5685 repeat locator reads whole batches it names; keep non-windowed ones whole. */
 async function collectRepeatEvidencePins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
-  const directory = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "repeat-evidence");
-  for (const value of (await readRuntimeJsonFiles(directory, checkInterrupt)).values()) {
+  for (const value of (await readRuntimeJsonFiles(vaultRoot, "repeat-evidence", checkInterrupt)).values()) {
     for (const page of repeatEvidenceFileSchema.parse(value).pages) {
       if (!page) continue;
       const directoryOfPage = batchDirectoryOf(page.manifestPath);
@@ -359,35 +409,48 @@ async function collectRepeatEvidencePins(vaultRoot: string, pins: Pins, checkInt
 }
 
 /**
- * Pending and prepared enrichment jobs still read their root batch's pages and
- * attachments by index; keep those batches whole. Terminal jobs read only their
- * own job file, except `terminalClinicalEnrichmentCovers`, which runs for
- * repeat-evidence batches (pinned above) and treats any read failure as "publish".
+ * Pending, prepared, and mailbox-pinned enrichment jobs still read their root
+ * batch's pages and attachments by index; keep those batches whole. Terminal
+ * jobs read only their own job file, except `terminalClinicalEnrichmentCovers`,
+ * which runs for repeat-evidence batches (pinned above) and treats any read
+ * failure as "publish".
  */
-async function collectEnrichmentPins(vaultRoot: string, pins: Pins, checkInterrupt: InterruptCheck): Promise<void> {
-  const directory = path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, "enrichment");
-  const files = await readRuntimeJsonFiles(directory, checkInterrupt);
+async function collectEnrichmentPins(
+  vaultRoot: string,
+  pins: Pins,
+  checkInterrupt: InterruptCheck,
+  pinnedEnrichmentJobIds?: ReadonlySet<string>,
+): Promise<void> {
+  const files = await readRuntimeJsonFiles(vaultRoot, "enrichment", checkInterrupt);
   const pending = new Set(files.has("pending.json") ? enrichmentPendingSchema.parse(files.get("pending.json")).pending : []);
+  const unresolvedPinned = new Set(pinnedEnrichmentJobIds ?? []);
   for (const [name, value] of files) {
     if (name === "pending.json") continue;
     const job = enrichmentJobSummarySchema.parse(value);
-    if (!ACTIVE_ENRICHMENT_STATUSES.has(job.status) && !pending.has(job.jobId)) continue;
+    if (!ACTIVE_ENRICHMENT_STATUSES.has(job.status)
+      && !pending.has(job.jobId)
+      && !unresolvedPinned.has(job.jobId)) continue;
     const root = batchDirectoryOf(job.root.manifestPath);
     if (!root) throw new Error("Clinical enrichment job root is not a clinical raw batch.");
     pins.dirs.add(root);
     pending.delete(job.jobId);
+    unresolvedPinned.delete(job.jobId);
   }
-  // An index entry without its job file leaves the root unknown.
-  if (pending.size > 0) pins.unreadable = true;
+  // An index or mailbox entry without its job file leaves the root unknown.
+  if (pending.size > 0 || unresolvedPinned.size > 0) pins.unreadable = true;
 }
 
-async function collectPins(vaultRoot: string, checkInterrupt: InterruptCheck): Promise<Pins> {
+async function collectPins(
+  vaultRoot: string,
+  checkInterrupt: InterruptCheck,
+  pinnedEnrichmentJobIds?: ReadonlySet<string>,
+): Promise<Pins> {
   const pins: Pins = { eventFiles: new Set(), liveDocuments: new Set(), receiptFiles: new Set(), dirs: new Set(), unreadable: false };
   try {
     await collectEventPins(vaultRoot, pins, checkInterrupt);
     await collectReceiptPins(vaultRoot, pins, checkInterrupt);
     await collectRepeatEvidencePins(vaultRoot, pins, checkInterrupt);
-    await collectEnrichmentPins(vaultRoot, pins, checkInterrupt);
+    await collectEnrichmentPins(vaultRoot, pins, checkInterrupt, pinnedEnrichmentJobIds);
   } catch (error) {
     if (error instanceof ClinicalDuplicateCleanupYieldedError) throw error;
     // A runtime abort propagates; any other read failure fails closed.
@@ -476,6 +539,8 @@ async function readRawBatch(vaultRoot: string, directory: string): Promise<RawBa
   return {
     directory,
     manifestSha256,
+    sourceSystem: manifest.sourceSystem,
+    fetchedAt: manifest.fetchedAt,
     fetchedAtMs: Date.parse(manifest.fetchedAt),
     retirement,
     files: files.filter((file) => !retired.has(file.relativePath)),
@@ -577,12 +642,10 @@ function pageResources(root: unknown): unknown[] | null {
   return resources.every((resource) => resource && typeof resource === "object") ? resources : null;
 }
 
-/**
- * Digests of every resource a page holds, by canonical original JSON (every
- * numeric lexeme and array position kept). Search diagnostics (`OperationOutcome`)
- * are not clinical content. Null when the page cannot be read completely.
- */
-export function clinicalPageResourceDigests(text: string): string[] | null {
+function clinicalPageResourceComparisons(
+  text: string,
+  options?: ClinicalComparisonOptions,
+): PageResourceComparison[] | null {
   let resources: unknown[] | null;
   try {
     resources = pageResources(JSON.parse(text));
@@ -590,18 +653,45 @@ export function clinicalPageResourceDigests(text: string): string[] | null {
     return null;
   }
   if (!resources) return null;
-  const index = indexOriginalClinicalResources(text);
-  const digests: string[] = [];
+  const index = indexClinicalResourcesForComparison(text, options);
+  const comparisons: PageResourceComparison[] = [];
   for (const resource of resources) {
     const type = Reflect.get(resource as object, "resourceType");
     if (type === "OperationOutcome") continue;
     const id = Reflect.get(resource as object, "id");
     if (typeof type !== "string" || typeof id !== "string") return null;
-    const canonical = index.get(`${type}/${id}`);
-    if (typeof canonical !== "string") return null;
-    digests.push(sha256Hex(`${type}/${id}\n${canonical}`));
+    const entry = index.get(`${type}/${id}`);
+    if (!entry) return null;
+    comparisons.push({
+      exactDigest: sha256Hex(`${type}/${id}\n${entry.exact}`),
+      ...(entry.epicSmokingPeriodEnd ? {
+        epicSmoking: {
+          templateDigest: sha256Hex(`${type}/${id}\n${entry.epicSmokingPeriodEnd.template}`),
+          endMs: entry.epicSmokingPeriodEnd.endMs,
+          fetchedAtMs: entry.epicSmokingPeriodEnd.fetchedAtMs,
+        },
+      } : {}),
+    });
   }
-  return digests;
+  return comparisons;
+}
+
+/**
+ * Exact digests of every resource a page holds, by canonical original JSON (every
+ * numeric lexeme and array position kept). Search diagnostics (`OperationOutcome`)
+ * are not clinical content. Null when the page cannot be read completely.
+ */
+export function clinicalPageResourceDigests(text: string): string[] | null {
+  const comparisons = clinicalPageResourceComparisons(text);
+  return comparisons ? comparisons.map((entry) => entry.exactDigest) : null;
+}
+
+function pageResourceHeldByKeepers(holders: HolderIndex, resource: PageResourceComparison): boolean {
+  if (holders.resourceDigests.has(resource.exactDigest)) return true;
+  const smoking = resource.epicSmoking;
+  if (!smoking) return false;
+  return holders.epicSmokingTemplates.get(smoking.templateDigest)
+    ?.some((keeper) => isEligibleEpicSmokingPeriodEndProgression(smoking, keeper)) ?? false;
 }
 
 /** Reads a listed file and returns it only when its bytes match the manifest. */
@@ -626,7 +716,12 @@ function renderedKey(file: ListedFile, bytes: Buffer, precomputed?: string | nul
   return digest === null ? null : JSON.stringify([file.rendered.resourceId, digest]);
 }
 
-async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile, fetchedAtMs: number): Promise<void> {
+async function addHolder(
+  vaultRoot: string,
+  index: HolderIndex,
+  file: ListedFile,
+  batch: Pick<RawBatch, "sourceSystem" | "fetchedAt" | "fetchedAtMs">,
+): Promise<void> {
   if (file.kind === "attachment") {
     if (await vaultFileExists(vaultRoot, `${file.relativePath}.storage.json`)) return;
     const paths = index.attachmentPaths.get(file.sha256) ?? [];
@@ -639,12 +734,21 @@ async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile
     if (!key) return;
     index.renderedKeys.add(key);
     // Only a version whose content can be read holds the earlier ones.
-    if (file.summary) index.newestSummaries.set(file.summary, Math.max(index.newestSummaries.get(file.summary) ?? fetchedAtMs, fetchedAtMs));
+    if (file.summary) index.newestSummaries.set(file.summary, Math.max(index.newestSummaries.get(file.summary) ?? batch.fetchedAtMs, batch.fetchedAtMs));
     return;
   }
   const bytes = await readVerifiedListedFile(vaultRoot, file);
-  const digests = bytes ? clinicalPageResourceDigests(bytes.toString("utf8")) : null;
-  for (const digest of digests ?? []) index.resourceDigests.add(digest);
+  const comparisons = bytes
+    ? clinicalPageResourceComparisons(bytes.toString("utf8"), { fetchedAt: batch.fetchedAt, sourceSystem: batch.sourceSystem })
+    : null;
+  for (const entry of comparisons ?? []) {
+    index.resourceDigests.add(entry.exactDigest);
+    if (entry.epicSmoking) {
+      const list = index.epicSmokingTemplates.get(entry.epicSmoking.templateDigest) ?? [];
+      list.push({ endMs: entry.epicSmoking.endMs, fetchedAtMs: entry.epicSmoking.fetchedAtMs });
+      index.epicSmokingTemplates.set(entry.epicSmoking.templateDigest, list);
+    }
+  }
 }
 
 /** Attachment holders are verified lazily: only digests a candidate needs are hashed. */
@@ -705,7 +809,13 @@ function pinReason(file: Pick<RetirableClinicalFile, "relativePath" | "documents
 
 /** Splits every batch's files into kept holders, event-pinned attachment checks, and target candidates. */
 async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
-  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), renderedKeys: new Set(), newestSummaries: new Map() };
+  const holders: HolderIndex = {
+    resourceDigests: new Set(),
+    epicSmokingTemplates: new Map(),
+    attachmentPaths: new Map(),
+    renderedKeys: new Set(),
+    newestSummaries: new Map(),
+  };
   const eventAttachments: Array<{ batch: RawBatch; file: ListedFile }> = [];
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
@@ -739,13 +849,13 @@ async function routeBatchFile(
 ): Promise<void> {
   const { batch, file, target } = input;
   if (!target) {
-    await addHolder(context.vaultRoot, input.holders, file, batch.fetchedAtMs);
+    await addHolder(context.vaultRoot, input.holders, file, batch);
     return;
   }
   const hard = hardPinReason(file, batch.directory, context.pins);
   if (hard) {
     increment(context.counts, hard);
-    await addHolder(context.vaultRoot, input.holders, file, batch.fetchedAtMs);
+    await addHolder(context.vaultRoot, input.holders, file, batch);
     return;
   }
   if (!isEventPinned(file, context.pins)) {
@@ -757,7 +867,7 @@ async function routeBatchFile(
     return;
   }
   increment(context.counts, "event_ref");
-  await addHolder(context.vaultRoot, input.holders, file, batch.fetchedAtMs);
+  await addHolder(context.vaultRoot, input.holders, file, batch);
 }
 
 /** Collects content identities of already-retired attachments that a live record or fact still cites. */
@@ -855,8 +965,11 @@ async function proveCandidate(
   // A page with no resources (an empty search window) holds no clinical content, so it
   // needs no holder. Bundle envelopes (paging links, totals) are not kept; the kept
   // manifest still records each page's query and digest.
-  const digests = clinicalPageResourceDigests(bytes.toString("utf8"));
-  return digests !== null && digests.every((digest) => holders.resourceDigests.has(digest))
+  const comparisons = clinicalPageResourceComparisons(bytes.toString("utf8"), {
+    fetchedAt: batch.fetchedAt,
+    sourceSystem: batch.sourceSystem,
+  });
+  return comparisons !== null && comparisons.every((entry) => pageResourceHeldByKeepers(holders, entry))
     ? retirableFile(file, bytes.length, null, false) : "unproven_page";
 }
 
@@ -873,7 +986,7 @@ async function classifyConnection(batches: Array<RawBatch | null>, context: Conn
       retirable.set(entry.batch, [...(retirable.get(entry.batch) ?? []), proven]);
     } else {
       increment(context.counts, "event_ref");
-      await addHolder(context.vaultRoot, holders, entry.file, entry.batch.fetchedAtMs);
+      await addHolder(context.vaultRoot, holders, entry.file, entry.batch);
     }
   }
   for (const candidate of candidates) {
@@ -905,11 +1018,12 @@ async function classifyConnection(batches: Array<RawBatch | null>, context: Conn
 
 export async function classifyClinicalRawRetirement(input: {
   vaultRoot: string;
+  pinnedEnrichmentJobIds?: ReadonlySet<string>;
   signal?: AbortSignal | null;
   shouldYield?: () => boolean;
 }): Promise<ClinicalRawRetirementClassification> {
   const checkInterrupt = createInterruptCheck(input.signal, input.shouldYield);
-  const pins = await collectPins(input.vaultRoot, checkInterrupt);
+  const pins = await collectPins(input.vaultRoot, checkInterrupt, input.pinnedEnrichmentJobIds);
   const directories = await listClinicalRawBatchDirectories(input.vaultRoot, checkInterrupt);
   const result: ClinicalRawRetirementClassification = {
     batchSetSha256: batchSetSha256(directories),
@@ -966,11 +1080,12 @@ class ClinicalRawRetirementPinsUnreadableError extends Error {
 export async function recheckClinicalRawRetirementUnderLocks(input: {
   vaultRoot: string;
   classification: Pick<ClinicalRawRetirementClassification, "retirableBatches">;
+  pinnedEnrichmentJobIds?: ReadonlySet<string>;
   signal?: AbortSignal | null;
   shouldYield?: () => boolean;
 }): Promise<RetirableClinicalBatch[]> {
   return withClinicalDuplicateCleanupLocks(input.vaultRoot, async () => {
-    const pins = await collectPins(input.vaultRoot, createInterruptCheck(input.signal, input.shouldYield));
+    const pins = await collectPins(input.vaultRoot, createInterruptCheck(input.signal, input.shouldYield), input.pinnedEnrichmentJobIds);
     if (pins.unreadable) throw new ClinicalRawRetirementPinsUnreadableError();
     return input.classification.retirableBatches.flatMap((batch) => {
       const files = batch.files.filter((file) => pinReason(file, batch.directory, pins) === null);

@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 
 import {
+  clinicalFhirResourceText,
   hashClinicalFhirBaseUrl,
   hashClinicalFhirPatientId,
   type ClinicalDocumentAttachment,
@@ -1851,4 +1852,127 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     },
     45_000,
   );
+
+  it("refuses symlinked clinical runtime root during marker reads and writes without writing outside the vault", async () => {
+    const vaultRoot = await createTempDir("murph-p1-marker-symlink-");
+    const outsideDir = await createTempDir("murph-p1-marker-outside-");
+    await seedThreeGenerationVault(vaultRoot);
+    const runtimeOpsDir = path.join(vaultRoot, ".runtime/operations");
+    await rm(path.join(runtimeOpsDir, "clinical-records"), { recursive: true, force: true });
+    await mkdir(runtimeOpsDir, { recursive: true });
+    await symlink(outsideDir, path.join(runtimeOpsDir, "clinical-records"));
+
+    const outcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_marker_symlink",
+      mode: "apply",
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+    expect(outcome).toMatchObject({ status: "failed_non_fatal", retiredCommits: 0 });
+    await expect(stat(path.join(outsideDir, path.basename(resolveClinicalDuplicateCleanupMarkerPath(vaultRoot))))).rejects.toThrow();
+    await expect(stat(path.join(outsideDir, path.basename(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot))))).rejects.toThrow();
+  });
+
+  it("checks attempt backoff before reading a symlinked completion marker", async () => {
+    const vaultRoot = await createTempDir("murph-p1-completion-symlink-");
+    const outsideDir = await createTempDir("murph-p1-completion-outside-");
+    await seedThreeGenerationVault(vaultRoot);
+    const outsideFile = path.join(outsideDir, "marker.json");
+    await writeFile(outsideFile, "{}");
+    const runtimeDir = path.join(vaultRoot, ".runtime/operations/clinical-records");
+    await mkdir(runtimeDir, { recursive: true });
+    await symlink(outsideFile, resolveClinicalDuplicateCleanupMarkerPath(vaultRoot));
+
+    const t0 = Date.parse("2026-12-09T12:00:00.000Z");
+    const first = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_comp_symlink",
+      mode: "apply",
+      now: () => t0,
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+    expect(first).toMatchObject({ status: "failed_non_fatal", retiredCommits: 0 });
+    await expect(stat(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot))).resolves.toBeDefined();
+
+    // Second checkpoint within 20 h skips immediately via attempt_backoff instead of failing again.
+    const second = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_comp_symlink",
+      mode: "apply",
+      now: () => t0 + 60_000,
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+    expect(second).toEqual({ status: "skipped", reason: "attempt_backoff" });
+  });
+
+  it("pins a mailbox-held terminal job's raw batch during raw retirement so its structured source page stays readable for runtime pruning", async () => {
+    const vaultRoot = await createTempDir("murph-p1-mailbox-structured-pin-");
+    const { gen2 } = await seedThreeGenerationVault(vaultRoot);
+    const gen2Manifest = JSON.parse(await readFile(path.join(vaultRoot, gen2.manifestPath), "utf8")) as {
+      resourceFiles: Array<{ relativePath: string; resourceType: string }>;
+    };
+    const sourceFile = gen2Manifest.resourceFiles[0]!;
+    const sourceRawRef = path.posix.join(path.posix.dirname(gen2.manifestPath), sourceFile.relativePath);
+    const sourceBundle = JSON.parse(await readFile(path.join(vaultRoot, sourceRawRef), "utf8")) as {
+      entry: Array<{ resource: Record<string, unknown> }>;
+    };
+    const sourceResource = sourceBundle.entry[0]!.resource;
+    const sourceId = String(sourceResource.id);
+    const enrDir = path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment");
+    await mkdir(enrDir, { recursive: true });
+    const jobId = gen2.manifestSha256;
+    await writeFile(path.join(enrDir, `${jobId}.json`), JSON.stringify({
+      schema: "murph.clinical-enrichment.v3",
+      jobId,
+      root: { manifestPath: gen2.manifestPath, sha256: jobId },
+      attachmentIndex: 1,
+      page: 1,
+      status: "complete",
+      structuredSources: [{
+        rawRef: sourceRawRef,
+        resourceType: sourceFile.resourceType,
+        resourceId: sourceId,
+        sha256: createHash("sha256").update(clinicalFhirResourceText(sourceResource)).digest("hex"),
+      }],
+      counts: { created: 0, existing: 0, held: 0, pages: 1, documents: 1 },
+      holdReasons: [],
+    }));
+    await admitHostedClinicalEnrichmentWake({
+      vaultRoot,
+      userId: "member_synthetic_mb_struct",
+      jobId,
+      occurredAt: "2026-12-09T11:30:00.000Z",
+    });
+
+    const outcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot,
+      userId: "member_synthetic_mb_struct",
+      mode: "apply",
+      now: () => Date.parse("2026-12-09T12:00:00.000Z"),
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    });
+    expect(outcome).toMatchObject({
+      status: "applied",
+      completed: true,
+      retiredFiles: 1,
+      runtimePrune: { prunedEnrichmentJobs: 0, unreadableRuntimeState: false },
+    });
+    await expect(stat(path.join(vaultRoot, sourceRawRef))).resolves.toBeDefined();
+  });
 });
