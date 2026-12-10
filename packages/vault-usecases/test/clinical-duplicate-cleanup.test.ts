@@ -740,6 +740,74 @@ describe("clinical raw retirement", () => {
     expect(rechecked.flatMap((b) => b.files.map((f) => f.relativePath))).not.toContain(v1Path);
   });
 
+  it("preserves a surviving copy of a live-cited retired summary across later passes when a stale newer fetch differs, then releases it once a newer revision is accepted", async () => {
+    const { readNextClinicalEnrichment } = await import("../src/clinical-enrichment.ts");
+    const ccda = (stamp: string, text: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>`
+      + `<ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/>`
+      + `<component><structuredBody><component><section><text>${text}</text></section></component></structuredBody></component></ClinicalDocument>`);
+    const vaultRoot = await createVault();
+    const doc = (lastUpdated: string) => documentReference("doc-stale-rev", "application/xml", { lastUpdated });
+    const importSummary = (runId: string, generation: number, fetchedAt: string, lastUpdated: string, bytes: Buffer, rememberLocator = false) =>
+      importRun({
+        vaultRoot, runId, generation, fetchedAt, bound: false,
+        pages: [{
+          slice: DOC_SUMMARY_SLICE_WHOLE,
+          content: searchBundle([doc(lastUpdated)]),
+          attachments: [{ resourceId: "doc-stale-rev", mediaType: "application/xml", bytes }],
+          rememberLocator,
+        }],
+      });
+
+    // Pass 1: publish A (live record cites A) and same-content B at the same revision; retire A, keeping B.
+    const bytesA = ccda("20261201010000", "Live summary body");
+    const bytesB = ccda("20261202010000", "Live summary body");
+    const [gen1] = await importSummary("run_gen_1", 1, "2026-12-01T01:00:00.000Z", "2026-11-20T10:00:00.000Z", bytesA);
+    const [gen2] = await importSummary("run_gen_2", 2, "2026-12-02T01:00:00.000Z", "2026-11-20T10:00:00.000Z", bytesB, true);
+    const pathA = `${path.posix.dirname(gen1!.manifestPath)}/attachments/${sha256(bytesA)}.bin`;
+    const pathB = `${path.posix.dirname(gen2!.manifestPath)}/attachments/${sha256(bytesB)}.bin`;
+
+    const pass1 = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(retirablePaths(pass1)).toContain(pathA);
+    await retireAll(vaultRoot, pass1);
+    expect(await exists(vaultRoot, pathA)).toBe(false);
+    expect(await exists(vaultRoot, pathB)).toBe(true);
+
+    // Publish different-content C with an OLDER meta.lastUpdated so Core skips it and the canonical record still cites A.
+    // Advance repeat-evidence to C and finish/compact its enrichment job so B is no longer repeat- or enrichment-pinned.
+    const bytesC = ccda("20261203010000", "Stale older summary body");
+    const [gen3] = await importSummary("run_gen_3", 3, "2026-12-03T01:00:00.000Z", "2026-11-10T10:00:00.000Z", bytesC, true);
+    expect(gen3!.canonical.supersededCount).toBe(0);
+    const { jobId } = await enqueueClinicalEnrichment({
+      vaultRoot, manifestPath: gen3!.manifestPath, manifestSha256: gen3!.manifestSha256, keptAttachments: gen3!.keptDocumentAttachments,
+    });
+    // Mark C's enrichment terminal (stale-parent hold) and compact it out of pending.json.
+    const jobFile = path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment", `${jobId}.json`);
+    const job = JSON.parse(await readFile(jobFile, "utf8"));
+    job.status = "blocked";
+    job.counts.held = 1;
+    job.reason = "Some clinical document records require review.";
+    await writeFile(jobFile, JSON.stringify(job, null, 2));
+    expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+
+    // Pass 2: B is the sole surviving copy of A's still-live content, so different-content C must NOT retire B.
+    const pass2 = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(retirablePaths(pass2)).not.toContain(pathB);
+    const rechecked2 = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification: pass2 });
+    if (rechecked2.length > 0) await retireAll(vaultRoot, pass2);
+    expect(await exists(vaultRoot, pathB)).toBe(true);
+    expect(await readFile(path.join(vaultRoot, pathB))).toEqual(bytesB);
+
+    // Pass 3: once an accepted NEWER revision D advances the canonical record off A, obsolete B retires normally.
+    const bytesD = ccda("20261204010000", "Accepted newer summary body");
+    const [gen4] = await importSummary("run_gen_4", 4, "2026-12-04T01:00:00.000Z", "2026-12-04T00:00:00.000Z", bytesD, true);
+    expect(gen4!.canonical.supersededCount).toBe(1);
+    const pass3 = await classifyClinicalRawRetirement({ vaultRoot });
+    expect(retirablePaths(pass3)).toContain(pathB);
+    await retireAll(vaultRoot, pass3);
+    expect(await exists(vaultRoot, pathB)).toBe(false);
+    expect((await validateVault({ vaultRoot })).valid).toBe(true);
+  });
+
   it("keeps whole batches a repeat locator or an active enrichment job reads", async () => {
     const vaultRoot = await createVault();
     const { gen2 } = await seedDailyRuns(vaultRoot);
