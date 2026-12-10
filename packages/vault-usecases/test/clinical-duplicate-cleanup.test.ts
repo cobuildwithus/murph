@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -10,7 +10,16 @@ import {
   type ClinicalFhirRetrievalSlice,
 } from "@murphai/clinical-records";
 import { CLINICAL_RECEIPT_PROTOCOL } from "@murphai/clinical-records/retrieval-limits";
-import { clinicalChangeRunRef, deleteEvent, initializeVault, readClinicalPresentationAliases, upsertEvent, validateVault } from "@murphai/core";
+import {
+  clinicalChangeRunRef,
+  deleteEvent,
+  initializeVault,
+  listEventLedgerShardPaths,
+  readClinicalPresentationAliases,
+  readEventLedgerShardRecords,
+  upsertEvent,
+  validateVault,
+} from "@murphai/core";
 import { buildExportPack, listCanonicalEntities, listMetricPoints, readVaultTolerant } from "@murphai/query";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -284,6 +293,25 @@ async function expectSameVaultReads(cleanedVault: string, controlVault: string) 
   expect(await exportPack(cleanedVault)).toEqual(await exportPack(controlVault));
 }
 
+/**
+ * Appends a revision of the record whose evidence names `label`, moving every path it
+ * names from one batch directory to another. It builds states the importer reaches
+ * only through older histories.
+ */
+async function moveRecordSource(vaultRoot: string, label: string, from: string, to: string) {
+  for (const relativePath of await listEventLedgerShardPaths(vaultRoot)) {
+    const current = (await readEventLedgerShardRecords({ vaultRoot, relativePath }))
+      .filter((record) => JSON.stringify(record.evidence ?? []).includes(`"${label}"`)).at(-1);
+    if (!current) continue;
+    const next = JSON.parse(JSON.stringify(current).replaceAll(from, to));
+    const lifecycle = current.lifecycle as { revision?: number } | undefined;
+    next.lifecycle = { ...lifecycle, revision: (lifecycle?.revision ?? 1) + 1 };
+    await appendFile(path.join(vaultRoot, relativePath), `${JSON.stringify(next)}\n`);
+    return;
+  }
+  throw new Error(`No record names ${label}.`);
+}
+
 async function exists(vaultRoot: string, relativePath: string): Promise<boolean> {
   return stat(path.join(vaultRoot, relativePath)).then(() => true, () => false);
 }
@@ -508,8 +536,9 @@ describe("clinical raw retirement", () => {
     expect(retirable).toContain(gen2Path(0, "20261208010000", "70"));
     // Its record still compares each new download with its first copy, so that one stays.
     expect(retirable).not.toContain(copyPath(gen1, 0, ccda("20261207010000", "70")));
-    // The second summary changed; only another document says what it said.
-    expect(retirable).not.toContain(gen2Path(0, "20261208010000", "71"));
+    // The second summary changed. Its newest version stays and holds the earlier one,
+    // though only another document says what that one said.
+    expect(retirable).toContain(gen2Path(0, "20261208010000", "71"));
     // A file two documents share is compared by its bytes.
     expect(retirable).not.toContain(gen2Path(0, "20261208010000", "68"));
     // A note is rendered again too: its record's first copy stays and the repeat goes.
@@ -524,6 +553,86 @@ describe("clinical raw retirement", () => {
       pages: pages("20261210010000", "72", "20261210010000", [{ resourceId: "doc-sum-3", bytes: ccda("20261210010000", "71") }]),
     });
     expect(gen4.map((result) => result.canonical.supersededCount)).toEqual([0, 0]);
+  });
+
+  it("keeps only the newest readable version of each Epic summary, and any version a record compares with", async () => {
+    const ccda = (stamp: string, text: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>`
+      + `<ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/>`
+      + `<component><structuredBody><component><section><text>${text}</text></section></component></structuredBody></component></ClinicalDocument>`);
+    const html = (text: string) => Buffer.from(`<html><body><p>${text}</p></body></html>`);
+    const vaultRoot = await createVault();
+    const run = (generation: number, summaries: Array<[string, Buffer]>, note: Buffer) => importRun({
+      vaultRoot, runId: `run_gen_${generation}`, generation, fetchedAt: `2026-12-0${generation}T01:00:00.000Z`, bound: false,
+      pages: [{
+        slice: DOC_SUMMARY_SLICE_WHOLE,
+        content: searchBundle(summaries.map(([id]) => documentReference(id, "application/xml"))),
+        attachments: summaries.map(([resourceId, bytes]) => ({ resourceId, mediaType: "application/xml", bytes })),
+      }, {
+        slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+        content: searchBundle([documentReference("doc-note-1", "text/html")]),
+        attachments: [{ resourceId: "doc-note-1", mediaType: "text/html", bytes: note }],
+      }],
+    });
+    // Epic renders each summary again with the chart as it is now; a note changes only when amended.
+    const gen1 = await run(1, [["doc-sum-1", ccda("20261201", "Weight 70 kg")], ["doc-sum-2", ccda("20261201", "Pulse 60")],
+      ["doc-sum-3", ccda("20261201", "Pulse 50")]], html("Plan A"));
+    const gen2 = await run(2, [["doc-sum-1", ccda("20261202", "Weight 71 kg")], ["doc-sum-2", ccda("20261202", "Pulse 61")],
+      ["doc-sum-3", ccda("20261202", "Pulse 51")]], html("Plan B"));
+    // The latest sync: the first summary changed again, the second says what it said under new stamps,
+    // and the third's newest version cannot be read.
+    const gen3 = await run(3, [["doc-sum-1", ccda("20261203", "Weight 72 kg")], ["doc-sum-2", ccda("20261203", "Pulse 61")],
+      ["doc-sum-3", Buffer.from([0x3c, 0xff, 0xfe, 0x3e])]], html("Plan B"));
+    const copy = (batch: { manifestPath: string }, bytes: Buffer) => `${path.posix.dirname(batch.manifestPath)}/attachments/${sha256(bytes)}.bin`;
+    const controlVault = await copyVault(vaultRoot);
+
+    const classification = await classifyClinicalRawRetirement({ vaultRoot });
+    const retirable = retirablePaths(classification);
+    // Earlier versions go once a newer one is kept.
+    expect(retirable).toContain(copy(gen1[0]!, ccda("20261201", "Weight 70 kg")));
+    expect(retirable).toContain(copy(gen2[0]!, ccda("20261202", "Weight 71 kg")));
+    expect(retirable).toContain(copy(gen1[0]!, ccda("20261201", "Pulse 60")));
+    // The record of the second summary still compares each download with this version.
+    expect(retirable).not.toContain(copy(gen2[0]!, ccda("20261202", "Pulse 61")));
+    // A version whose content cannot be read holds nothing.
+    expect(retirable).not.toContain(copy(gen2[0]!, ccda("20261202", "Pulse 51")));
+    // A note's earlier version is not a summary: it stays.
+    expect(retirable).not.toContain(copy(gen1[1]!, html("Plan A")));
+    expect(await exists(vaultRoot, copy(gen3[0]!, ccda("20261203", "Weight 72 kg")))).toBe(true);
+    await retireAll(vaultRoot, classification);
+    await expectSameVaultReads(vaultRoot, controlVault);
+    // The next sync still proves the unchanged summary and note unchanged.
+    const gen4 = await run(4, [["doc-sum-1", ccda("20261204", "Weight 72 kg")], ["doc-sum-2", ccda("20261204", "Pulse 61")],
+      ["doc-sum-3", Buffer.from([0x3c, 0xff, 0xfe, 0x3e])]], html("Plan B"));
+    expect(gen4.map((result) => result.canonical.supersededCount)).toEqual([0, 0]);
+  });
+
+  it("never retires a summary's newest version: not for an older kept version, nor for another document sharing its file", async () => {
+    const ccda = (stamp: string, text: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>`
+      + `<ClinicalDocument xmlns="urn:hl7-org:v3"><id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/>`
+      + `<component><structuredBody><component><section><text>${text}</text></section></component></structuredBody></component></ClinicalDocument>`);
+    const vaultRoot = await createVault();
+    const run = (generation: number, summaries: Array<[string, Buffer]>) => importRun({
+      vaultRoot, runId: `run_gen_${generation}`, generation, fetchedAt: `2026-12-0${generation}T01:00:00.000Z`, bound: false,
+      pages: [{
+        slice: DOC_SUMMARY_SLICE_WHOLE,
+        content: searchBundle(summaries.map(([id]) => documentReference(id, "application/xml"))),
+        attachments: summaries.map(([resourceId, bytes]) => ({ resourceId, mediaType: "application/xml", bytes })),
+      }],
+    });
+    const shared = ccda("20261201", "Shared text");
+    const [gen1] = await run(1, [["doc-sum-6", shared], ["doc-sum-7", shared], ["doc-sum-4", ccda("20261201", "Temp 36")]]);
+    const [gen2] = await run(2, [["doc-sum-4", ccda("20261202", "Temp 37")]]);
+    await run(3, [["doc-sum-6", ccda("20261203", "Changed text")]]);
+    const [dir1, dir2] = [gen1!, gen2!].map((batch) => path.posix.dirname(batch.manifestPath));
+    // The fourth summary's record compares with its older version; the seventh's names no copy of it.
+    await moveRecordSource(vaultRoot, "DocumentReference/doc-sum-4", dir2!, dir1!);
+    await moveRecordSource(vaultRoot, "DocumentReference/doc-sum-7", dir1!, dir2!);
+
+    const retirable = retirablePaths(await classifyClinicalRawRetirement({ vaultRoot }));
+    // The fourth summary's newest version is not held by its older, kept one.
+    expect(retirable).not.toContain(`${dir2}/attachments/${sha256(ccda("20261202", "Temp 37"))}.bin`);
+    // A newer sixth summary does not hold the file the seventh shares with it.
+    expect(retirable).not.toContain(`${dir1}/attachments/${sha256(shared)}.bin`);
   });
 
   it("keeps whole batches a repeat locator or an active enrichment job reads", async () => {

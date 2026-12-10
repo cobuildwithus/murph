@@ -45,9 +45,11 @@ import { clinicalDocumentContentDigest, isRerenderedClinicalDocument } from "./c
  * exact bytes, with one listing every retired file. Each connection's latest
  * retrieval is kept whole, so the newest copy always stays.
  * A rendered summary or note is held by a kept copy that says the same: its
- * renderer stamps each download, so no two copies share bytes. The documents a
- * live record's page lists for it stay, since each sync compares a fresh
- * download with them.
+ * renderer stamps each download, so no two copies share bytes. An Epic summary is
+ * also held by a newer kept version of the same document: Epic renders every
+ * summary again with the chart as it is now, so only the newest version is kept.
+ * The documents a live record's page lists for it stay, since each sync compares
+ * a fresh download with them.
  */
 
 // The name predates the standing pass. Runtimes before it skip whenever this file exists.
@@ -139,6 +141,8 @@ interface ListedFile {
   documents?: string[];
   /** A rendered summary or note: another copy of the same document with the same content digest also holds it. */
   rendered?: { resourceId: string; mediaType: string };
+  /** A rendered Epic summary's document identity: a newer kept version of it also holds it. */
+  summary?: string;
 }
 
 interface RawBatch {
@@ -155,6 +159,8 @@ interface HolderIndex {
   resourceDigests: Set<string>;
   attachmentPaths: Map<string, string[]>;
   renderedKeys: Set<string>;
+  /** Each summary document's newest kept, readable version, by its batch's fetch time. */
+  newestSummaries: Map<string, number>;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
@@ -377,14 +383,17 @@ function listedFiles(directory: string, manifest: ClinicalRawManifest): ListedFi
   for (const file of listed) {
     const existing = byPath.get(file.relativePath);
     if (existing && existing.sha256 !== file.sha256) return null;
-    if (existing) {
-      existing.documents = [...existing.documents ?? [], ...file.documents ?? []];
-      // A file two documents share is rendered only when both are the same document.
-      if (existing.rendered?.resourceId !== file.rendered?.resourceId) delete existing.rendered;
-    }
+    if (existing) mergeListing(existing, file);
     byPath.set(file.relativePath, existing ?? file);
   }
   return [...byPath.values()];
+}
+
+/** A file two documents share is rendered, or a summary version, only when both are the same document. */
+function mergeListing(existing: ListedFile, file: ListedFile): void {
+  existing.documents = [...existing.documents ?? [], ...file.documents ?? []];
+  if (existing.rendered?.resourceId !== file.rendered?.resourceId) delete existing.rendered;
+  if (existing.summary !== file.summary) delete existing.summary;
 }
 
 type DownloadedRawAttachment = Extract<NonNullable<ClinicalRawManifest["documentAttachments"]>[number], { status: "downloaded" }>;
@@ -392,14 +401,18 @@ type DownloadedRawAttachment = Extract<NonNullable<ClinicalRawManifest["document
 /** A downloaded document, the document key of the page that lists it, and whether that page's query renders it again. */
 function listedAttachment(directory: string, manifest: ClinicalRawManifest, attachment: DownloadedRawAttachment): ListedFile {
   const page = manifest.resourceFiles.find((file) => file.sha256 === attachment.parentPageSha256 && file.resourceType === attachment.resourceType);
-  const rendered = page !== undefined && "queryScopeId" in page && isRerenderedClinicalDocument(page.queryScopeId, attachment.mediaType);
+  const scope = page !== undefined && "queryScopeId" in page ? page.queryScopeId : undefined;
+  const rendered = isRerenderedClinicalDocument(scope, attachment.mediaType);
+  const { resourceType, resourceId, attachmentIndex, mediaType } = attachment;
   return {
     relativePath: `${directory}/${attachment.relativePath}`,
     sha256: attachment.sha256,
     byteLength: attachment.byteLength,
     kind: "attachment",
-    documents: page ? [documentKey(`${directory}/${page.relativePath}`, `${attachment.resourceType}/${attachment.resourceId}`)] : [],
-    ...(rendered ? { rendered: { resourceId: attachment.resourceId, mediaType: attachment.mediaType } } : {}),
+    documents: page ? [documentKey(`${directory}/${page.relativePath}`, `${resourceType}/${resourceId}`)] : [],
+    ...(rendered ? { rendered: { resourceId, mediaType } } : {}),
+    ...(rendered && scope === "document-references-summaries"
+      ? { summary: JSON.stringify([resourceType, resourceId, attachmentIndex, mediaType]) } : {}),
   };
 }
 
@@ -558,7 +571,7 @@ function renderedKey(file: ListedFile, bytes: Buffer): string | null {
   return digest === null ? null : JSON.stringify([file.rendered!.resourceId, digest]);
 }
 
-async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile): Promise<void> {
+async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile, fetchedAtMs: number): Promise<void> {
   if (file.kind === "attachment") {
     if (await vaultFileExists(vaultRoot, `${file.relativePath}.storage.json`)) return;
     const paths = index.attachmentPaths.get(file.sha256) ?? [];
@@ -568,7 +581,10 @@ async function addHolder(vaultRoot: string, index: HolderIndex, file: ListedFile
     if (!file.rendered) return;
     const bytes = await readVerifiedListedFile(vaultRoot, file);
     const key = bytes ? renderedKey(file, bytes) : null;
-    if (key) index.renderedKeys.add(key);
+    if (!key) return;
+    index.renderedKeys.add(key);
+    // Only a version whose content can be read holds the earlier ones.
+    if (file.summary) index.newestSummaries.set(file.summary, Math.max(index.newestSummaries.get(file.summary) ?? fetchedAtMs, fetchedAtMs));
     return;
   }
   const bytes = await readVerifiedListedFile(vaultRoot, file);
@@ -625,7 +641,7 @@ function pinReason(file: Pick<ListedFile, "relativePath" | "documents">, directo
 
 /** Splits every batch's files into kept holders and target candidates, counting why target files stay. */
 async function splitConnectionFiles(batches: Array<RawBatch | null>, context: ConnectionContext) {
-  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), renderedKeys: new Set() };
+  const holders: HolderIndex = { resourceDigests: new Set(), attachmentPaths: new Map(), renderedKeys: new Set(), newestSummaries: new Map() };
   const candidates: Array<{ batch: RawBatch; file: ListedFile }> = [];
   let targetBatchCount = 0;
   // Batches of one retrieval share its fetch time. A batch with an unreadable time is never a target.
@@ -645,10 +661,15 @@ async function splitConnectionFiles(batches: Array<RawBatch | null>, context: Co
         continue;
       }
       if (reason) increment(context.counts, reason);
-      await addHolder(context.vaultRoot, holders, file);
+      await addHolder(context.vaultRoot, holders, file, batch.fetchedAtMs);
     }
   }
   return { holders, candidates, targetBatchCount };
+}
+
+/** An Epic summary a newer kept version of the same document holds. */
+function heldByNewerSummary(holders: HolderIndex, batch: RawBatch, file: ListedFile): boolean {
+  return file.summary !== undefined && (holders.newestSummaries.get(file.summary) ?? -Infinity) > batch.fetchedAtMs;
 }
 
 /** An attachment no kept file holds, with the content key its other copies share. */
@@ -658,7 +679,7 @@ async function proveCandidate(
   context: ConnectionContext,
   holders: HolderIndex,
   verifiedAttachments: Map<string, boolean>,
-  file: ListedFile,
+  { batch, file }: { batch: RawBatch; file: ListedFile },
 ): Promise<RetirableClinicalFile | UnheldAttachment | ClinicalRawKeepReason> {
   if (await vaultFileExists(context.vaultRoot, `${file.relativePath}.storage.json`)) return "sidecar";
   const bytes = await readVerifiedListedFile(context.vaultRoot, file);
@@ -666,7 +687,7 @@ async function proveCandidate(
   const retirable = { relativePath: file.relativePath, sha256: file.sha256, byteLength: bytes.length, ...(file.documents?.length ? { documents: file.documents } : {}) };
   if (file.kind === "attachment") {
     const key = renderedKey(file, bytes);
-    return (key !== null && holders.renderedKeys.has(key))
+    return heldByNewerSummary(holders, batch, file) || (key !== null && holders.renderedKeys.has(key))
       || await hasVerifiedAttachmentHolder(context.vaultRoot, holders, verifiedAttachments, file.sha256)
       ? retirable : { unheld: key ?? JSON.stringify(["sha256", file.sha256]), retirable };
   }
@@ -683,9 +704,10 @@ async function classifyConnection(batches: Array<RawBatch | null>, context: Conn
   const verifiedAttachments = new Map<string, boolean>();
   const retirable = new Map<RawBatch, RetirableClinicalFile[]>();
   const unheld = new Map<string, Array<{ batch: RawBatch; retirable: RetirableClinicalFile }>>();
-  for (const { batch, file } of candidates) {
+  for (const candidate of candidates) {
+    const { batch } = candidate;
     context.checkInterrupt();
-    const outcome = await proveCandidate(context, holders, verifiedAttachments, file);
+    const outcome = await proveCandidate(context, holders, verifiedAttachments, candidate);
     if (typeof outcome === "string") {
       increment(context.counts, outcome);
     } else if ("unheld" in outcome) {

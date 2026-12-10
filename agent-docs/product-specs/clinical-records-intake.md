@@ -1139,7 +1139,11 @@ A clinical raw batch may carry `retired.json`
 lists manifest resource files and downloaded attachments that were deleted as
 copies of evidence kept elsewhere on the same connection, or as search pages
 that hold no resources. A regenerated summary or note counts as a copy of a
-kept one with the same content digest. Validation accepts
+kept one with the same content digest. An earlier version of an Epic summary
+counts as a copy of a newer kept version of the same document whose content
+can be read: Epic renders every summary again with the chart as it is now, so
+only the newest version is kept, with any version a reader still names.
+Validation accepts
 those listed files as absent, including where an event revision names one;
 every other manifest rule still applies. The hosted pass that writes it retires
 only copies from earlier retrievals that no record's current revision, receipt,

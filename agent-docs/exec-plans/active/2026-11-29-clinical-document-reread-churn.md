@@ -600,3 +600,28 @@ Every reader of deleted records was checked. Historical parser holds open a dele
   - the newer of two candidate copies stays and holds the older;
   - Core accepts a retired copy only when a bound record lists it.
 - Each rule fails its test when removed: all revisions pinned, all deleted records pinned or all skipped, the Core rule off, retired batches skipped, no union, retired files not excluded, no manifest binding, and either record guard off.
+
+## Part 8: keep only the newest version of each summary (Dec 9)
+
+With Part 7 applied, the member's vault copy still held an older version of almost every summary. One visit changed the chart, and Epic rendered every summary again with the new dates, values and encounters. Each older version differs from the newer one in content, so no kept copy held it. No current record cites these versions, yet they would stay forever, and every later chart change would add another full set.
+
+The owner decided that the cleanup keeps only the newest version of each Epic summary (`document-references-summaries`, XML).
+- **Rule** (`clinical-duplicate-cleanup.ts`): a kept version of the same document (type, id, attachment index and media type) holds every earlier version, if its content can be read and its batch is newer. Notes are unchanged: a note changes only when amended.
+- **Still kept:**
+  - a version a reader names (current record, live page, receipt, repeat locator, active enrichment);
+  - a version newer than every kept one;
+  - a file two documents share, which is compared by its bytes.
+- The pass marker moves to `v6`.
+
+**Verification:**
+- On the vault copy, every summary is down to one version, apart from copies current records cite. Validation reports no issues, and entities, metrics, presentation aliases and the export are identical. A second pass finds nothing more.
+- Tests:
+  - earlier versions go once a newer one is kept;
+  - a version a record compares with stays;
+  - a newest version whose content cannot be read holds nothing;
+  - a note's earlier version stays;
+  - an older kept version never holds a newer one;
+  - a newer version of one document never holds a file another document shares;
+  - the next sync still proves the unchanged documents unchanged.
+- Each rule fails a test when removed: the rule off, an unreadable version holding, notes included, the time order dropped, and the shared-file guard dropped.
+

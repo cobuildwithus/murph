@@ -27,7 +27,7 @@ export type HostedClinicalDuplicateCleanupMode = "off" | "dry-run" | "apply";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE: HostedClinicalDuplicateCleanupMode = "apply";
 
 /** Changes when the retirement rules do, so a marker from earlier rules covers nothing and every vault runs once under the new ones. */
-export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v5";
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v6";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA = "murph.clinical-raw-retirement-attempt.v1";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS = 20 * 60 * 60 * 1000;
 /** A completed pass covers the batches it saw for a week, so a file whose pin is released since waits at most that long. */
