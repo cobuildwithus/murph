@@ -353,6 +353,65 @@ describe("runDeployWorkerVersionCli", () => {
     }
   });
 
+  it("enables propagation waiting only for newly uploaded and patched versions, not existing live or recovery versions", async () => {
+    configureRecoveryUpload();
+    await syntheticDeployment("worker-only", recoveryEnv, true);
+    expect(releaseMocks.readWorkerVersion.mock.calls).toEqual([
+      ["hosted-worker", "version-direct"],
+      ["hosted-worker", recoveryVersionId],
+      ["hosted-worker", "uploaded-version-1", { waitForPropagation: true }],
+      ["hosted-worker", "patched-version-1", { waitForPropagation: true }],
+    ]);
+  });
+
+  it("waits for an unchanged pre-patch history to show the secret-retirement patch without repeating the patch", async () => {
+    releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({
+      configPath, promotionConfigPath: configPath, activeApplicationName: "serving", workerOnly: true, applications: [], retirements: [],
+    }));
+    releaseMocks.readWorkerVersion.mockImplementation(async (_worker, id) => ({ id, resources: { bindings:
+      id === "patched-version-1" ? [] : [{ name: "VERCEL_AI_API_KEY", type: "secret_text" }],
+    } }));
+    const readHistory = releaseMocks.readRecentWorkerVersionIds.getMockImplementation()!;
+    let postPatchPolls = 0;
+    releaseMocks.readRecentWorkerVersionIds.mockImplementation(async () => {
+      const ids = await readHistory();
+      if (releaseMocks.readRecentWorkerVersionIds.mock.calls.length === 4 && postPatchPolls++ === 0) {
+        return ["uploaded-version-1", "version-direct"];
+      }
+      return ids;
+    });
+    await syntheticDeployment("worker-only");
+    expect(releaseMocks.removeRetiredInferenceSecrets).toHaveBeenCalledOnce();
+    expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions").map(([args]) => args[2]))
+      .toEqual(["patched-version-1@100%"]);
+  });
+
+  it("stops before activation if the secret-retirement patch never appears in version history", async () => {
+    vi.useFakeTimers();
+    try {
+      releaseMocks.stageHostedRunnerRelease.mockImplementation(async ({ configPath }) => ({
+        configPath, promotionConfigPath: configPath, activeApplicationName: "serving", workerOnly: true, applications: [], retirements: [],
+      }));
+      releaseMocks.readWorkerVersion.mockImplementation(async (_worker, id) => ({ id, resources: { bindings:
+        id === "patched-version-1" ? [] : [{ name: "VERCEL_AI_API_KEY", type: "secret_text" }],
+      } }));
+      const readHistory = releaseMocks.readRecentWorkerVersionIds.getMockImplementation()!;
+      releaseMocks.readRecentWorkerVersionIds.mockImplementation(async () => {
+        if (releaseMocks.readRecentWorkerVersionIds.mock.calls.length >= 4) {
+          return ["uploaded-version-1", "version-direct"];
+        }
+        return readHistory();
+      });
+      const failure = expect(syntheticDeployment("worker-only")).rejects.toThrow("Patched Worker version did not appear in version history");
+      await vi.advanceTimersByTimeAsync(11_000);
+      await failure;
+      expect(releaseMocks.removeRetiredInferenceSecrets).toHaveBeenCalledOnce();
+      expect(wranglerMocks.runWranglerLogged.mock.calls.filter(([args]) => args[0] === "versions")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { HOSTED_EXECUTION_RECOVERY_VERSION_ID: recoveryVersionId },
     { ...recoveryEnv, HOSTED_EXECUTION_RECOVERY_VERSION_ID: [recoveryVersionId, recoveryVersionId].join(","), HOSTED_EXECUTION_RECOVERY_VERSION_TAG: "one,two" },

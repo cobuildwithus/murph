@@ -1860,9 +1860,15 @@ the original live version for staging or the verified stage for final promotion.
 After upload, the newest pair must be uploaded/source. If the list still shows
 the exact pre-upload snapshot, the workflow briefly polls the read until that
 pair appears. An unexpected version or predecessor stops deployment immediately.
-Polling never repeats the upload. Immediately before a
-secret patch, latest must still be that upload; afterwards the pair must be
-patched/uploaded. A required patch must return a distinct nonempty version ID.
+Polling never repeats the upload. Once version history confirms the uploaded or
+patched version ID, if Cloudflare's single-version read transiently returns
+HTTP 404 with error code `100146`, the workflow polls that read for up to 30
+seconds before failing; any other status, error code, or timeout stops
+deployment without activation, while existing live and recovery version reads
+remain fail-fast. Immediately before a secret patch, latest must still be that
+upload; afterwards the pair must be patched/uploaded, polling briefly if the
+list still shows the exact pre-patch snapshot. A required patch must return a
+distinct nonempty version ID.
 The final complete secret name/type inventory must match the original baseline
 plus synchronized rotations, excluding only the retired names. Canonical required
 secrets must remain present in that expected inventory. The verified final ID

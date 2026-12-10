@@ -131,6 +131,18 @@ export async function runDeployWorkerVersionCli(
         });
         const renderedContainers = await readRenderedContainerIdentities(staged.configPath);
         await assertLiveVersion(input.workerName, input.configPath, currentVersionId);
+        const readPropagatedWorkerVersion = (versionId: string) => releaseProvider.readWorkerVersion(
+          input.workerName,
+          versionId,
+          {
+            waitForPropagation: true,
+            ...(options.log ?? true ? {
+              onPropagationRetry: () => {
+                console.log("Uploaded Worker version read returned HTTP 404 (100146); waiting for Cloudflare version propagation.");
+              },
+            } : {}),
+          },
+        );
         const uploadVersion = async (configPath: string, expectedSourceVersionId: string): Promise<string> => {
           const expectedSecrets = await readExpectedWorkerSecrets({
             configPath, currentVersion, currentVersionId,
@@ -144,7 +156,7 @@ export async function runDeployWorkerVersionCli(
           ]);
           let versionId = parseWranglerWorkerVersionId(`${output.stdout}\n${output.stderr}`);
           await waitForUploadHistory(before, versionId, () => readHistory(expectedSourceVersionId));
-          let version = await releaseProvider.readWorkerVersion(input.workerName, versionId);
+          let version = await readPropagatedWorkerVersion(versionId);
           const retainedSecrets = recoveredRollback && expectedSourceVersionId === stageSourceVersionId
             ? await readRollbackSecretSources(currentVersion, currentVersionId, input.secretsFilePath) : undefined;
           if (hasRetiredInferenceSecrets(version, versionId) || retainedSecrets) {
@@ -154,12 +166,17 @@ export async function runDeployWorkerVersionCli(
               workerName: input.workerName, versionMessage: input.deploymentMessage, versionTag: input.versionTag,
               ...(retainedSecrets ? { retainedSecrets } : {}),
             });
-            const afterPatch = await releaseProvider.readRecentWorkerVersionIds(input.workerName);
-            if (patchedId === versionId || afterPatch.length !== 2 || afterPatch[0] !== patchedId || afterPatch[1] !== versionId) {
-              throw new Error("Worker version history changed during secret retirement; patched version will not be activated.");
-            }
+            await waitForUploadHistory(
+              beforePatch,
+              patchedId,
+              () => releaseProvider.readRecentWorkerVersionIds(input.workerName),
+              {
+                changedMessage: "Worker version history changed during secret retirement; patched version will not be activated.",
+                timeoutMessage: "Patched Worker version did not appear in version history; patched version will not be activated.",
+              },
+            );
             versionId = patchedId;
-            version = await releaseProvider.readWorkerVersion(input.workerName, versionId);
+            version = await readPropagatedWorkerVersion(versionId);
           }
           assertRetiredInferenceSecretsRemoved(version, versionId, expectedSecrets);
           return versionId;
@@ -289,17 +306,29 @@ export async function runDeployWorkerVersionCli(
   return result;
 }
 
-async function waitForUploadHistory(before: readonly string[], uploadedId: string, readHistory: () => Promise<string[]>): Promise<void> {
+async function waitForUploadHistory(
+  before: readonly string[],
+  uploadedId: string,
+  readHistory: () => Promise<string[]>,
+  messages: { changedMessage?: string; timeoutMessage?: string } = {},
+): Promise<void> {
+  const changedMessage = messages.changedMessage
+    ?? "Worker version history changed during upload; uploaded version will not be activated.";
+  const timeoutMessage = messages.timeoutMessage
+    ?? "Uploaded Worker version did not appear in version history; uploaded version will not be activated.";
+  if (before.includes(uploadedId)) {
+    throw new Error(changedMessage);
+  }
   const deadline = Date.now() + 10_000;
   const expected = [uploadedId, ...before].slice(0, Math.max(2, before.length));
   for (;;) {
     const observed = await readHistory();
     if (observed.length === expected.length && observed.every((id, index) => id === expected[index])) return;
     if (observed.length !== before.length || observed.some((id, i) => id !== before[i])) {
-      throw new Error("Worker version history changed during upload; uploaded version will not be activated.");
+      throw new Error(changedMessage);
     }
     if (Date.now() >= deadline) {
-      throw new Error("Uploaded Worker version did not appear in version history; uploaded version will not be activated.");
+      throw new Error(timeoutMessage);
     }
     await new Promise(resolve => setTimeout(resolve, 500));
   }
