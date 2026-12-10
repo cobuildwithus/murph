@@ -427,13 +427,14 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
     const classification = await classifyClinicalRawRetirement({ vaultRoot });
     const retired = classification.retirableBatches.flatMap((batch) => batch.files.map((file) => file.relativePath));
     expect(classification.unreadablePins).toBe(false);
-    // Every run here has bound receipts, so pages holding versioned resources stay; pages
-    // with none (empty windows, unversioned resources) go. Epic regenerates summary XML
-    // each day; the latest copy says the same under new stamps, so the earlier ones go too,
-    // except the copy each connection's summary record compares every new download with.
-    expect(classification.retirableFileCount).toBe(46);
-    expect(classification.keptFileCounts).toEqual({ event_ref: 8, receipt_ref: 30 });
-    expect(retired.filter((file) => file.includes("/attachments/"))).toHaveLength(10);
+    // Every run here has bound receipts, so all 36 pages holding versioned resources stay
+    // as receipt_ref; pages with none (empty windows, unversioned resources) go. Epic
+    // regenerates summary XML each day; the latest copy says the same under new stamps, so
+    // every earlier copy goes too (including the live record's copy, recording its content
+    // digest in retired.json).
+    expect(classification.retirableFileCount).toBe(48);
+    expect(classification.keptFileCounts).toEqual({ receipt_ref: 36 });
+    expect(retired.filter((file) => file.includes("/attachments/"))).toHaveLength(12);
     expect(retired.some((file) => file.includes("_run_gen_7-"))).toBe(false);
 
     const rechecked = await recheckClinicalRawRetirementUnderLocks({ vaultRoot, classification });

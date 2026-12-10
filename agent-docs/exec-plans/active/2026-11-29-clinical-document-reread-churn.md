@@ -625,3 +625,21 @@ The owner decided that the cleanup keeps only the newest version of each Epic su
   - the next sync still proves the unchanged documents unchanged.
 - Each rule fails a test when removed: the rule off, an unreadable version holding, notes included, the time order dropped, and the shared-file guard dropped.
 
+## Part 9: retire live-cited duplicate documents via `retired.json` digests, unpin dead bounded-window locators, and normalize Epic RTF version headers (Dec 10)
+
+With Part 8 applied, clinical raw still kept three duplicate buckets:
+- **Live-cited older document copies.** Every document kept both its latest copy (in the latest retrieval / repeat locator) and its older copy (named by live facts or its record's cited page so `sameClinicalDocument` could read it on future syncs).
+- **Dead dated `bounded-window` repeat locators.** Pre-Part-6 Epic daily windows (and Oracle daily windows) wrote per-day `repeat-evidence/*.json` files keyed by `daily-YYYY-MM-DD` whose exact millisecond `[from, to]` bounds can never match another run, pinning those batches indefinitely.
+- **Epic RTF header version stamps.** Across Epic releases, RTF clinical notes changed only the leading version control word (`{\rtf1\epicV<digits>\`), causing identical notes to keep multiple copies.
+
+The changes:
+- **Bound retirement digests** (`clinical-records`, `core`, `clinical-source-resources.ts`, `clinical-duplicate-cleanup.ts`): `retired.json` (`murph.clinical-raw-retirement.v1`) adds optional `contentDigests` mapping retired downloaded attachment paths to their content digests, validated by schema and Core `validateVault`. `readAttestedClinicalManifest` returns `manifestSha256`. When `sameClinicalDocument` compares a restamped fresh download against a retired earlier copy (`ENOENT`), it reads the batch's bound `retired.json` and verifies `manifestSha256`, `files`, and unambiguous media type; corrupt bytes on disk, unbound records, or missing digests still fail closed.
+- **Same-content event-pinned attachment retirement** (`clinical-duplicate-cleanup.ts`): an attachment named only by live records or facts retires once a kept copy holds the exact same bytes or content digest (never under `heldByNewerSummary` different-content supersession), recording its content digest when rendered. Re-retirement merges and preserves earlier `contentDigests`. The locked recheck still drops any different-content candidate if a live record starts citing it.
+- **Bounded-window repeat locators** (`clinical-repeat-evidence.ts`, `clinical-duplicate-cleanup.ts`): `rememberClinicalPage` and `retainedClinicalPage` skip `bounded-window` slices, and `collectRepeatEvidencePins` does not pin attested v3 `bounded-window` batches (failing closed on unreadable, v2, or non-windowed manifests).
+- **Epic RTF header version stamp** (`clinical-document-content.ts`): `noteDigest` ignores the leading `{\rtf1\epicV<digits>(?=\\)` control word when present, without colliding with unstamped RTF or matching anywhere else.
+- The pass marker moves to `v7`.
+
+**Verification:**
+- Local replay on a copy of the member's vault retires all remaining duplicate attachments and dead bounded-window batches; validation reports 0 issues, entities/metrics/aliases/export are identical, a second pass finds 0, and a side-by-side next-day repeat + restamped import replay produces 0 mismatches against the untouched copy.
+- Unit and integration tests cover schema/Core validation, RTF `\epicV` stamps and negative cases, retired `contentDigests` keep-proof/replay/repeat-check and fail-closed faults, bounded-window locator skipping, re-retirement digest preservation, locked recheck race protection, and Epic fidelity.
+

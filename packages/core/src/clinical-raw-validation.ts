@@ -75,14 +75,14 @@ export async function validateClinicalRawSnapshot(
   return issues;
 }
 
-type ManifestArtifact = { relativePath: string; sha256: string; byteSize?: number };
+type ManifestArtifact = { relativePath: string; sha256: string; byteSize?: number; attachment?: boolean };
 
 function manifestArtifacts(directory: string, manifest: ReturnType<typeof clinicalRawManifestSchema.parse>): ManifestArtifact[] {
   const artifacts: ManifestArtifact[] =
     manifest.resourceFiles.map(file => ({ relativePath: `${directory}/${file.relativePath}`, sha256: file.sha256 }));
   for (const attachment of manifest.documentAttachments ?? []) {
     if (attachment.status === "downloaded") {
-      artifacts.push({ relativePath: `${directory}/${attachment.relativePath}`, sha256: attachment.sha256, byteSize: attachment.byteLength });
+      artifacts.push({ relativePath: `${directory}/${attachment.relativePath}`, sha256: attachment.sha256, byteSize: attachment.byteLength, attachment: true });
     }
   }
   return artifacts;
@@ -151,7 +151,7 @@ async function readRetiredPaths(
   manifestPath: string,
   retirementPath: string,
   directory: string,
-  artifacts: ReadonlyArray<{ relativePath: string }>,
+  artifacts: ReadonlyArray<{ relativePath: string; attachment?: boolean }>,
   invalid: (message: string, artifactPath?: string) => void,
 ): Promise<Set<string>> {
   let parsed: ReturnType<typeof clinicalRawRetirementSchema.safeParse>;
@@ -163,9 +163,12 @@ async function readRetiredPaths(
   }
   const manifestFile = await safeStatAndHashVaultFile(vaultRoot, manifestPath);
   const listed = new Set(artifacts.map(artifact => artifact.relativePath));
+  const attachments = new Set(artifacts.filter(artifact => artifact.attachment).map(artifact => artifact.relativePath));
   const retired = new Set(parsed.success ? parsed.data.files.map(file => `${directory}/${file}`) : []);
+  const digestKeys = parsed.success ? Object.keys(parsed.data.contentDigests ?? {}) : [];
   if (!parsed.success || manifestFile.kind !== "ok" || manifestFile.integrity.sha256 !== parsed.data.manifestSha256
-    || retired.size !== parsed.data.files.length || [...retired].some(file => !listed.has(file))) {
+    || retired.size !== parsed.data.files.length || [...retired].some(file => !listed.has(file))
+    || digestKeys.some(file => !attachments.has(`${directory}/${file}`))) {
     invalid("Clinical raw retirement record does not match its snapshot manifest.", retirementPath);
     return new Set();
   }

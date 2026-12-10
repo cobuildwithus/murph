@@ -10,6 +10,7 @@ import {
   clinicalImportPlanSchema,
   clinicalRawManifestSchema,
   clinicalRawPathSchema,
+  clinicalRawRetirementSchema,
   classifyClinicalFhirSourceRevision,
   countClinicalFhirPageResources,
   externalRefForFhir,
@@ -708,5 +709,30 @@ describe("clinical FHIR source revision", () => {
     expect(resolveClinicalFhirSourceRevision({ lastUpdated: undefined, fetchedAt })).toBe(fetchedAt);
     expect(resolveClinicalFhirSourceRevision({ lastUpdated: "2026-07-10T12:00:00Z", fetchedAt })).toBe("2026-07-10T12:00:00Z");
     expect(resolveClinicalFhirSourceRevision({ lastUpdated: "2026-07-10", fetchedAt })).toBeUndefined();
+  });
+});
+
+describe("clinical raw retirement schema", () => {
+  it("accepts bounded contentDigests naming retired files and rejects empty or unlisted entries", () => {
+    const base = {
+      schemaVersion: "murph.clinical-raw-retirement.v1" as const,
+      manifestSha256: SHA256,
+      retiredAt: "2026-12-10T01:00:00.000Z",
+      files: [`attachments/${SHA256}.bin`],
+    };
+    expect(clinicalRawRetirementSchema.parse(base)).toEqual(base);
+    expect(clinicalRawRetirementSchema.parse({
+      ...base,
+      contentDigests: { [`attachments/${SHA256}.bin`]: "1".repeat(64) },
+    }).contentDigests).toEqual({ [`attachments/${SHA256}.bin`]: "1".repeat(64) });
+    expect(() => clinicalRawRetirementSchema.parse({ ...base, contentDigests: {} })).toThrow();
+    expect(() => clinicalRawRetirementSchema.parse({
+      ...base,
+      contentDigests: { [`attachments/${"2".repeat(64)}.bin`]: "1".repeat(64) },
+    })).toThrow();
+    expect(() => clinicalRawRetirementSchema.parse({
+      ...base,
+      contentDigests: { [`attachments/${SHA256}.bin`]: "not-a-digest" },
+    })).toThrow();
   });
 });

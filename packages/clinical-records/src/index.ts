@@ -679,7 +679,32 @@ export const clinicalRawRetirementSchema = z.object({
   retiredAt: z.string().refine((value) => isStrictIsoDateTime(value), "Invalid ISO date-time string."),
   files: z.array(clinicalRawRelativePathSchema).min(1)
     .max(CLINICAL_RAW_MANIFEST_MAX_RESOURCE_FILES + CLINICAL_DOCUMENT_MAX_ATTACHMENTS),
-}).strict();
+  /**
+   * Content digests of retired rendered clinical documents, keyed by manifest-relative
+   * path, so later syncs can prove an unchanged re-render without keeping the older copy.
+   */
+  contentDigests: z.record(clinicalRawRelativePathSchema, sha256HexSchema).optional(),
+}).strict().superRefine((record, context) => {
+  if (record.contentDigests === undefined) return;
+  const entries = Object.keys(record.contentDigests);
+  if (entries.length === 0 || entries.length > CLINICAL_DOCUMENT_MAX_ATTACHMENTS) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Clinical retirement content digests must be non-empty and bounded.",
+      path: ["contentDigests"],
+    });
+  }
+  const files = new Set(record.files);
+  for (const relativePath of entries) {
+    if (!files.has(relativePath)) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Clinical retirement content digest must name a retired file.",
+        path: ["contentDigests", relativePath],
+      });
+    }
+  }
+});
 export type ClinicalRawRetirement = z.infer<typeof clinicalRawRetirementSchema>;
 
 export const clinicalFhirExternalRefSchema = versionedExternalRefSchema.omit({ facet: true });

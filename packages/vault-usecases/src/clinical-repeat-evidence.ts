@@ -38,8 +38,15 @@ async function readIndex(file: string) {
   }
 }
 
+function isBoundedWindowSlice(input: ClinicalFhirSnapshotImportInput): boolean {
+  const page = input.pages[0];
+  if (!page) return false;
+  return input.retrievalSlices.some((slice) => slice.queryScopeId === page.queryScopeId
+    && slice.sliceId === page.sliceId && slice.coverage === "bounded-window");
+}
+
 export async function rememberClinicalPage(input: ClinicalFhirSnapshotImportInput, pageIndex: number, result: ClinicalFhirSnapshotImportResult) {
-  if (!input.generation || !input.batch || input.pages.length !== 1) return;
+  if (!input.generation || !input.batch || input.pages.length !== 1 || isBoundedWindowSlice(input)) return;
   const file = await indexFile(input);
   const pages = await readIndex(file);
   pages[pageIndex] = { manifestPath: result.manifestPath, sha256: result.manifestSha256, generation: input.generation };
@@ -93,6 +100,7 @@ async function sameDocument(vaultRoot: string, rawRef: string, earlier: Download
 
 /** A locator is a hint. Re-attest the immutable bytes and their successful publication on every reuse. */
 export async function retainedClinicalPage(input: ClinicalFhirSnapshotImportInput, current: Manifest, pageIndex: number) {
+  if (isBoundedWindowSlice(input)) return;
   const hint = (await readIndex(await indexFile(input)))[pageIndex];
   if (!hint) return;
   const { manifest, manifestPath } = await readAttestedClinicalManifest(input.vaultRoot, hint.manifestPath, current, "repeat", hint.sha256);

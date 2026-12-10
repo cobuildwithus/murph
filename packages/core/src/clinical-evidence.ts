@@ -5,7 +5,7 @@ import { CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalRawManifestSchema, clinic
 import { resolveVaultPathOnDisk } from "./path-safety.ts";
 
 type SourceBinding = Pick<ClinicalRawManifest, "connectionId" | "sourceSystem" | "fhirBaseUrlHash" | "patientIdHash">;
-type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string };
+type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string; manifestSha256: string };
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
 export async function readBoundedClinicalFile(vaultRoot: string, rawRef: string, maxBytes: number, label: string) {
@@ -22,13 +22,14 @@ export async function readAttestedClinicalManifest(vaultRoot: string, rawRef: st
   const parts = clinicalRawPathSchema.parse(rawRef).split("/");
   const manifestPath = `${parts.slice(0, 5).join("/")}/manifest.json`;
   const bytes = await readBoundedClinicalFile(vaultRoot, manifestPath, 4 * 1024 * 1024, label);
-  if (expectedDigest && sha256(bytes) !== expectedDigest) throw new Error("Clinical manifest integrity mismatch.");
+  const manifestSha256 = sha256(bytes);
+  if (expectedDigest && manifestSha256 !== expectedDigest) throw new Error("Clinical manifest integrity mismatch.");
   const manifest = clinicalRawManifestSchema.parse(JSON.parse(bytes.toString("utf8")));
   if (parts[3] !== manifest.connectionId || parts[4] !== manifest.retrievalJobId
     || manifest.sourceSystem !== binding.sourceSystem || manifest.fhirBaseUrlHash !== binding.fhirBaseUrlHash
     || ((expectedDigest || manifest.sourceSystem === "apple-health-fhir") && manifest.connectionId !== binding.connectionId)
     || manifest.patientIdHash !== binding.patientIdHash) throw new Error(`Clinical ${label} source binding is invalid.`);
-  return { manifest, manifestPath };
+  return { manifest, manifestPath, manifestSha256 };
 }
 
 /** Read one immutable raw page, checked against its own manifest and the current source binding. */

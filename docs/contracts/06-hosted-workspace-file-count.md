@@ -161,14 +161,17 @@ landing; record the chosen posture here so the decision is reviewable.
   whose content can be read: Epic renders every summary again with the chart as
   it is now, so only the newest version is kept, with any version a reader
   still names.
-  The document a live record's cited page lists for it stays, since each sync
-  compares a fresh download with it. When no kept file holds an attachment, its
+  A document copy a live record or fact names can also retire once a kept copy
+  holds the same content; for rendered documents, `retired.json` records its
+  content digest (`contentDigests`) so later syncs still prove an unchanged
+  re-render without keeping the older copy. Dated `bounded-window` slices write
+  no repeat locator and existing ones do not pin older batches. When no kept file holds an attachment, its
   newest copy stays and holds the older ones. Each connection's latest retrieval
   is kept whole. The pass runs again after any sync that stores a batch, when
   its rules change, and at least weekly. Each retired batch keeps its manifest
   and gains a `retired.json` listing the removed files; a later pass that
   retires more from it replaces that record, guarded by its exact bytes, with
-  one listing both. Storage can grow with real changes
+  one listing both and preserving earlier content digests. Storage can grow with real changes
   and conservative fallbacks.
   Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
   replaces one terminal outcome so a redelivered run returns its original counts.
