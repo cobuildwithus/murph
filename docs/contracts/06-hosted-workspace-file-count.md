@@ -157,6 +157,10 @@ landing; record the chosen posture here so the decision is reviewable.
   copy it cited; validation accepts that copy as absent once its batch's
   `retired.json` lists it. A regenerated summary or note is
   held by a kept copy with the same content digest, the rule repeat checks use.
+  An Epic summary is also held by a newer kept version of the same document
+  whose content can be read: Epic renders every summary again with the chart as
+  it is now, so only the newest version is kept, with any version a reader
+  still names.
   The document a live record's cited page lists for it stays, since each sync
   compares a fresh download with it. When no kept file holds an attachment, its
   newest copy stays and holds the older ones. Each connection's latest retrieval
