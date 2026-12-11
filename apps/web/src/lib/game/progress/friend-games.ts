@@ -13,8 +13,8 @@ import { openProgressMany, progressLookup } from "./crypto";
 import { EXERCISES, type DayAmount } from "./registry";
 import type { FriendMeasure } from "./friends";
 
-import { normalizeTask, type InferredMeasure } from "./infer";
-import { entryContribution, taskMeasureId, type ProgressTask, type PendingProgressTask } from "./series";
+import { normalizeTask, type CachedTaskMeasure } from "./infer";
+import { entryContribution, inferredMeasure, pendingTask, taskMeasureId, type CachedTaskRow, type ProgressTask, type PendingProgressTask } from "./series";
 import type { MeasureState } from "./state";
 
 export interface FriendGameSeries {
@@ -123,12 +123,12 @@ export async function readFriendGameSeries(memberIds: string[], timing = new Pro
     });
     const rows = tasks.size ? await db.gameProgressTaskMeasure.findMany({ where: { memberId: { in: memberIds }, lookup: { in: [...tasks.keys()] } },
       take: tasks.size, select: { memberId: true, lookup: true, measureEncrypted: true } }) : [];
-    const opened = await openProgressMany<InferredMeasure>(rows.map(row => ({ memberId: row.memberId,
+    const opened = await openProgressMany<CachedTaskMeasure>(rows.map(row => ({ memberId: row.memberId,
       table: "game_progress_task_measure", rowId: row.lookup, field: "measure", value: row.measureEncrypted })), false, signal);
-    const cached = new Map(rows.map((row, index) => [row.lookup, opened[index]]));
+    const cached = new Map<string, CachedTaskRow>(rows.map((row, index) => [row.lookup, { inferred: opened[index], measureEncrypted: row.measureEncrypted }]));
     const stateLookups = new Map<string, string>();
     for (const item of prepared) {
-      item.task.inferred = cached.get(item.lookup) ?? null;
+      item.task.inferred = cached.has(item.lookup) ? inferredMeasure(cached.get(item.lookup)!.inferred) : null;
       if (item.entry.kind === "reps" || item.entry.kind === "route") continue;
       const id = taskMeasureId(item.task);
       stateLookups.set(progressLookup(item.entry.memberId, "measure", [id]), id);
@@ -152,12 +152,13 @@ export async function readFriendGameSeries(memberIds: string[], timing = new Pro
     }
     for (const { entry, date, payload, task } of surviving.values()) {
       const data = payload !== null && ["reps", "route"].includes(entry.kind) ? JSON.parse(payload) as GameEntryData : undefined;
-      const contribution = entryContribution(entry.kind as GameEntryKind, data, task, states.get(entry.memberId) ?? new Map());
-      if (contribution.pending) {
-        pending.set(task.lookup, { ...task, memberId: entry.memberId });
+      const memberStates = states.get(entry.memberId) ?? new Map<string, MeasureState>();
+      const contribution = entryContribution(entry.kind as GameEntryKind, data, task, memberStates);
+      if (contribution.pending || contribution.id.endsWith(".days")) {
+        const next = pendingTask(task, entry.memberId, cached.get(task.lookup), memberStates);
+        if (next) pending.set(task.lookup, next);
         continue;
       }
-      if (contribution.id.endsWith(".days")) continue;
       const amounts = result.amounts.get(entry.memberId) ?? [];
       amounts.push({ measureId: contribution.id, date, amount: contribution.amount });
       result.amounts.set(entry.memberId, amounts);

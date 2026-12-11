@@ -217,7 +217,8 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
     const cache = await db.gameProgressTaskMeasure.findMany({ where: { memberId: { in: [ava, leo] } } });
     expect(cache).toHaveLength(1);
     expect(cache[0]).toMatchObject({ memberId: leo, lookup });
-    expect(await openProgress({ memberId: leo, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, cache[0].measureEncrypted)).toEqual(inferred);
+    expect(await openProgress({ memberId: leo, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, cache[0].measureEncrypted))
+      .toEqual({ ...inferred, v: inference.TASK_INFERENCE_VERSION });
     await expect(openProgress({ memberId: ava, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, cache[0].measureEncrypted)).rejects.toThrow();
     const second = friendsSchema.parse(await (await readFriends()).json());
     expect(second.incomplete).toBe(false);
@@ -252,7 +253,7 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
       const row = rows.find(row => row.memberId === memberId)!;
       expect(row.lookup).toBe(lookup);
       expect(await openProgress({ memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, row.measureEncrypted))
-        .toEqual({ name: "pushups", quantity: 40, unit: "reps" });
+        .toEqual({ name: "pushups", quantity: 40, unit: "reps", v: inference.TASK_INFERENCE_VERSION });
     }
   });
 
@@ -271,7 +272,7 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
     const lookup = progressLookup(leo, "task", ["10 pushups", "photo"]);
     const row = await db.gameProgressTaskMeasure.findUniqueOrThrow({ where: { memberId_lookup: { memberId: leo, lookup } } });
     expect(await openProgress({ memberId: leo, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, row.measureEncrypted))
-      .toEqual({ name: "pushups", quantity: 10, unit: "reps" });
+      .toEqual({ name: "pushups", quantity: 10, unit: "reps", v: inference.TASK_INFERENCE_VERSION });
     const second = friendsSchema.parse(await (await readFriends()).json());
     expect(second.rows.map(row => [row.memberId, row.total?.value])).toEqual([[ava, 120], [leo, 20]]);
     expect(JSON.stringify(second)).not.toContain("10 pushups");
@@ -298,6 +299,30 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
     await expect(mocks.after.mock.calls[0][0]()).rejects.toMatchObject({ code: loss === "session" ? "UNAUTHENTICATED" : "PROGRESS_FRIENDS_CHANGED" });
     expect(await db.gameProgressTaskMeasure.count({ where: { memberId: { in: [ava, leo] } } })).toBe(0);
     expect(await readAwards(ava)).toEqual([]);
+  });
+
+  it("reclassifies a friend's legacy digit-bearing days cache row once via CAS update", async () => {
+    const { ava, leo } = await fixture("10pushups");
+    const lookup = progressLookup(leo, "task", [inference.normalizeTask("10pushups"), "photo"]);
+    await db.gameProgressTaskMeasure.create({ data: { memberId: leo, lookup, measureEncrypted: await sealProgress({
+      memberId: leo, table: "game_progress_task_measure", rowId: lookup, field: "measure",
+    }, { name: "pushups", quantity: null, unit: "days" }) } });
+    const fetch = provider({ name: "pushups", quantity: 10, unit: "reps" });
+
+    const first = friendsSchema.parse(await (await readFriends()).json());
+    expect(first.rows.map(row => [row.memberId, row.total?.value])).toEqual([[ava, 120], [leo, 40]]);
+    expect(mocks.after).toHaveBeenCalledTimes(1);
+    await mocks.after.mock.calls[0][0]();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const row = await db.gameProgressTaskMeasure.findUniqueOrThrow({ where: { memberId_lookup: { memberId: leo, lookup } } });
+    expect(await openProgress({ memberId: leo, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, row.measureEncrypted))
+      .toEqual({ name: "pushups", quantity: 10, unit: "reps", v: inference.TASK_INFERENCE_VERSION });
+
+    const second = friendsSchema.parse(await (await readFriends()).json());
+    expect(second.rows.map(row => [row.memberId, row.total?.value])).toEqual([[ava, 120], [leo, 60]]);
+    expect(mocks.after).toHaveBeenCalledTimes(2); // settlement only, no second inference
+    await mocks.after.mock.calls[1][0]();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });
 

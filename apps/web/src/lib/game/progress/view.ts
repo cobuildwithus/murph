@@ -187,7 +187,7 @@ export async function readProgress(memberId: string, units: ClientUnits, beforeM
     attemptedInsert = await timing.measure("awards", () => settleAwards(memberId, gameCandidates(snapshot), beforeMutationTx,
       { awards: snapshot.awards, timeZone: profile.timeZone }));
   }
-  scheduleInference(snapshot.pending.map(task => ({ ...task, memberId })), beforeMutationTx);
+  scheduleInference(snapshot.pending, beforeMutationTx);
   // Deleting a friend can cascade-delete their awards after the snapshot.
   const stored = attemptedInsert || snapshot.awards.some(award => award.subjectMemberId !== null)
     ? await timing.measure("awards", () => readAwards(memberId)) : snapshot.awards;

@@ -598,5 +598,85 @@
       "unit": "days",
       "name": null
     }
+  },
+  {
+    "id": "case-61",
+    "text": "15min yoga",
+    "kind": "photo",
+    "expected": {
+      "quantity": 15,
+      "unit": "minutes",
+      "name": "yoga"
+    }
+  },
+  {
+    "id": "case-62",
+    "text": "10-min stretching",
+    "kind": "photo",
+    "expected": {
+      "quantity": 10,
+      "unit": "minutes",
+      "name": "stretching"
+    }
+  },
+  {
+    "id": "case-63",
+    "text": "30sec planks",
+    "kind": "photo",
+    "expected": {
+      "quantity": 30,
+      "unit": "seconds",
+      "name": "planks"
+    }
+  },
+  {
+    "id": "case-64",
+    "text": "5km run",
+    "kind": "photo",
+    "expected": {
+      "quantity": 5,
+      "unit": "km",
+      "name": "run"
+    }
+  },
+  {
+    "id": "case-65",
+    "text": "10k steps",
+    "kind": "photo",
+    "expected": {
+      "quantity": 10000,
+      "unit": "steps",
+      "name": "steps"
+    }
+  },
+  {
+    "id": "case-66",
+    "text": "Run 5k",
+    "kind": "photo",
+    "expected": {
+      "quantity": 5,
+      "unit": "km",
+      "name": "run"
+    }
+  },
+  {
+    "id": "case-67",
+    "text": "50pushups",
+    "kind": "photo",
+    "expected": {
+      "quantity": 50,
+      "unit": "reps",
+      "name": "pushups"
+    }
+  },
+  {
+    "id": "case-68",
+    "text": "No 10min runs",
+    "kind": "photo",
+    "expected": {
+      "quantity": null,
+      "unit": "days",
+      "name": "run"
+    }
   }
 ]

@@ -23,6 +23,8 @@ vi.mock("@/src/lib/hosted-groups/group-store", () => ({ readHostedGroupBoardData
 vi.mock("@/src/lib/game/progress/friend-sharing", () => ({ readFriendRooms: mocks.rooms }));
 import { GET } from "../app/api/game/v1/progress/friends/route";
 import { friendsSchema } from "@/src/lib/game/progress/contract";
+import { readFriendGameSeries } from "@/src/lib/game/progress/friend-games";
+import { TASK_INFERENCE_VERSION } from "@/src/lib/game/progress/infer";
 import { getHostedDomainRootUnwrapCache } from "@/src/lib/hosted-crypto/domain-root-unwrap-cache";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 
@@ -428,4 +430,26 @@ it("gates the Time pill and direct read, and refuses it on Everyone", async () =
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+it("queues legacy digit-bearing days rows for friend reclassification while skipping current-version days", async () => {
+  const shared = game("shared", ["ava", "leo"]);
+  shared.termsWordsEncrypted = JSON.stringify({ v: 1, versions: [{ n: 1, tasks: [
+    { seat: 0, text: "15min yoga" },
+    { seat: 1, text: "Lights out by 11" },
+  ], stakes: [] }] });
+  mocks.games.mockResolvedValue([shared]);
+  mocks.entries.mockResolvedValue(["ava", "leo"].map(memberId => ({ ...entry(memberId, "shared", memberId, 0, 0), kind: "photo", payloadEncrypted: null })));
+  const avaEncrypted = JSON.stringify({ name: "yoga", quantity: null, unit: "days" });
+  const leoEncrypted = JSON.stringify({ name: null, quantity: null, unit: "days", v: TASK_INFERENCE_VERSION });
+  mocks.tasks.mockResolvedValue([
+    { memberId: "ava", lookup: "ava:15min yoga:photo", measureEncrypted: avaEncrypted },
+    { memberId: "leo", lookup: "leo:lights out by 11:photo", measureEncrypted: leoEncrypted },
+  ]);
+  mocks.openTasks.mockImplementation((rows: { value: string }[]) => rows.map(row => JSON.parse(row.value)));
+
+  const result = await readFriendGameSeries(["ava", "leo"]);
+  expect(result.pending).toEqual([expect.objectContaining({
+    memberId: "ava", lookup: "ava:15min yoga:photo", text: "15min yoga", previousMeasureEncrypted: avaEncrypted,
+  })]);
 });
