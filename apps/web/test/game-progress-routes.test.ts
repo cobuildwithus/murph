@@ -470,6 +470,88 @@ describe("Progress HTTP contracts", () => {
     expect(second.medals.find(medal => medal.id === awardLookup)?.open.measureId).toBe("yoga.seconds");
     expect(mocks.after).toHaveBeenCalledTimes(1);
   });
+  it.each(["put-before-reclassify", "put-commits-after-reclassify"] as const)(
+    "preserves a saved per-day choice and idempotent PUT replay across concurrent reclassification (%s)",
+    async order => {
+      vi.stubEnv("OPENAI_API_KEY", "synthetic");
+      const row = gameRow();
+      row.termsWordsEncrypted = JSON.stringify({ v: 1, versions: [{ n: 1, tasks: [{ seat: 0, text: "50pushups" }], stakes: [] }] });
+      mocks.games.mockResolvedValue([row]);
+      mocks.entries.mockResolvedValue([0, 1, 2, 3, 4].map(day => ({ ...entryRow(day), kind: "photo", payloadEncrypted: null })));
+      const lookup = progressLookup(memberId, "task", ["50pushups", "photo"]);
+      const daysId = `h${lookup.slice(-12)}.days`;
+      const daysStateLookup = progressLookup(memberId, "measure", [daysId]);
+      let storedTasks = [{ lookup, measureEncrypted: await sealProgress({
+        memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure",
+      }, { quantity: null, unit: "days", name: "pushups" }) }];
+      let storedStates: { lookup: string; stateEncrypted: string }[] = [];
+      mocks.tasks.mockImplementation(async () => storedTasks);
+      mocks.states.mockImplementation(async ({ where }: { where: { lookup: { in: string[] } } }) =>
+        storedStates.filter(item => where.lookup.in.includes(item.lookup)));
+      mocks.updateTasks.mockImplementation(async ({ where, data }: { where: { memberId: string; lookup: string; measureEncrypted: string }; data: { measureEncrypted: string } }) => {
+        if (where.memberId === memberId && where.lookup === lookup && storedTasks[0]?.measureEncrypted === where.measureEncrypted) {
+          storedTasks = [{ lookup, measureEncrypted: data.measureEncrypted }];
+          return { count: 1 };
+        }
+        return { count: 0 };
+      });
+      mocks.suggest.mockResolvedValue({
+        status: "completed", output: [], output_text: JSON.stringify({ quantity: 50, unit: "reps", name: "pushups" }),
+      });
+      mocks.decisions.mockResolvedValue({
+        answers: ["amount", "stated", "activity"].map(name => ({ name, type: "predicate", probability: 0.99 })),
+      });
+      const savePerDayState = async (perDay: number) => {
+        storedStates = [{ lookup: daysStateLookup, stateEncrypted: await sealProgress({
+          memberId, table: "game_progress_measure", rowId: daysStateLookup, field: "state",
+        }, { perDay }) }];
+      };
+
+      const initial = progressSchema.parse(await (await GET(request())).json());
+      expect(initial.measures).toMatchObject([{ id: daysId, needsPerDay: true, total: { value: 5 } }]);
+      expect(mocks.after).toHaveBeenCalledTimes(1);
+      const reclassify = mocks.after.mock.calls[0][0];
+
+      if (order === "put-before-reclassify") {
+        mocks.patch.mockImplementationOnce(async (_m: string, id: string, body: { perDay: number }) => {
+          expect(id).toBe(daysId);
+          await savePerDayState(body.perDay);
+          return body;
+        });
+        const saved = await PUT(request(`/measures/${daysId}`, { perDay: 80 }), { params: Promise.resolve({ id: daysId }) });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, measure: { id: "pushups.reps", total: { value: 400 }, today: { value: 80 } } });
+        await reclassify();
+      } else {
+        mocks.patch.mockImplementationOnce(async (_m: string, id: string, body: { perDay: number }) => {
+          expect(id).toBe(daysId);
+          // Reclassification commits after PUT's initial read and before PUT commits the override.
+          await reclassify();
+          await savePerDayState(body.perDay);
+          return body;
+        });
+        const saved = await PUT(request(`/measures/${daysId}`, { perDay: 80 }), { params: Promise.resolve({ id: daysId }) });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, measure: { id: "pushups.reps", total: { value: 400 }, today: { value: 80 } } });
+      }
+
+      expect(mocks.updateTasks).toHaveBeenCalledTimes(1);
+      expect(await openProgress({ memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, storedTasks[0].measureEncrypted))
+        .toEqual({ quantity: 50, unit: "reps", name: "pushups", v: TASK_INFERENCE_VERSION });
+
+      const afterUpgrade = progressSchema.parse(await (await GET(request())).json());
+      expect(afterUpgrade.measures).toMatchObject([{
+        id: "pushups.reps", needsPerDay: false, total: { value: 400 }, today: { value: 80 },
+      }]);
+      expect(afterUpgrade.checkIns).toMatchObject([{ gameId: "game-one", dayIndex: 4, measureId: "pushups.reps" }]);
+
+      mocks.patch.mockClear();
+      const replay = await PUT(request(`/measures/${daysId}`, { perDay: 80 }), { params: Promise.resolve({ id: daysId }) });
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toMatchObject({ ok: true, measure: { id: "pushups.reps", total: { value: 400 }, today: { value: 80 } } });
+      expect(mocks.patch).not.toHaveBeenCalled();
+    },
+  );
   it("does not reclassify a current-version days cache row or a digit-less legacy days row", async () => {
     const row = gameRow();
     row.terms.versions.push({ n: 2, fromDay: 1, schedule: { count: 7 }, stakes: [] });

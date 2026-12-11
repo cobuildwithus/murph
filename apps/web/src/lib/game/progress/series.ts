@@ -69,7 +69,7 @@ type Contribution = Pick<MeasureSeries, "id" | "name" | "pending" | "needsPerDay
 function taskContribution(task: ProgressTask, states: ReadonlyMap<string, MeasureState>): Contribution {
   const id = taskMeasureId(task);
   const name = task.inferred?.name ?? id.split(".")[0];
-  const perDay = states.get(id)?.perDay;
+  const perDay = states.get(taskDaysId(task))?.perDay;
   if (perDay !== undefined) return { id: `${name}.reps`, name, amount: perDay, pending: false, needsPerDay: false };
   const pending = task.inferred === null;
   const amount = task.inferred?.quantity === null || task.inferred === null ? 1 : task.inferred.quantity * factors[task.inferred.unit];
@@ -227,7 +227,9 @@ async function readProgressGameInputs(memberId: string, clock: Date, timing: Pro
     const hit = byLookup.get(task.lookup)?.inferred;
     task.inferred = hit ? inferredMeasure(hit) : null;
   }
-  const ids = new Set(facts.flatMap(game => [...game.tasks.values()].flatMap(task => [taskMeasureId(task), `${task.inferred?.name ?? `h${task.lookup.slice(-12)}`}.reps`])));
+  const ids = new Set(facts.flatMap(game => [...game.tasks.values()].flatMap(task => [
+    taskMeasureId(task), taskDaysId(task), `${task.inferred?.name ?? `h${task.lookup.slice(-12)}`}.reps`,
+  ])));
   for (const payload of payloads.values()) {
     if ("count" in payload) ids.add(READERS[0].measureId(payload));
     else if ("distanceM" in payload) ids.add(READERS[1].measureId(payload));

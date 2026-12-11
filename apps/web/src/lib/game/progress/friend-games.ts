@@ -14,7 +14,7 @@ import { EXERCISES, type DayAmount } from "./registry";
 import type { FriendMeasure } from "./friends";
 
 import { normalizeTask, type CachedTaskMeasure } from "./infer";
-import { entryContribution, inferredMeasure, pendingTask, taskMeasureId, type CachedTaskRow, type ProgressTask, type PendingProgressTask } from "./series";
+import { entryContribution, inferredMeasure, pendingTask, taskDaysId, taskMeasureId, type CachedTaskRow, type ProgressTask, type PendingProgressTask } from "./series";
 import type { MeasureState } from "./state";
 
 export interface FriendGameSeries {
@@ -130,8 +130,9 @@ export async function readFriendGameSeries(memberIds: string[], timing = new Pro
     for (const item of prepared) {
       item.task.inferred = cached.has(item.lookup) ? inferredMeasure(cached.get(item.lookup)!.inferred) : null;
       if (item.entry.kind === "reps" || item.entry.kind === "route") continue;
-      const id = taskMeasureId(item.task);
+      const id = taskMeasureId(item.task), daysId = taskDaysId(item.task);
       stateLookups.set(progressLookup(item.entry.memberId, "measure", [id]), id);
+      stateLookups.set(progressLookup(item.entry.memberId, "measure", [daysId]), daysId);
     }
     const stateRows = stateLookups.size ? await db.gameProgressMeasure.findMany({ where: { memberId: { in: memberIds }, lookup: { in: [...stateLookups.keys()] } },
       take: stateLookups.size, select: { memberId: true, lookup: true, stateEncrypted: true } }) : [];

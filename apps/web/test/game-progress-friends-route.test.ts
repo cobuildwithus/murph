@@ -453,3 +453,30 @@ it("queues legacy digit-bearing days rows for friend reclassification while skip
     memberId: "ava", lookup: "ava:15min yoga:photo", text: "15min yoga", previousMeasureEncrypted: avaEncrypted,
   })]);
 });
+
+it("keeps an explicit per-day override authoritative on Friends reads after task reclassification", async () => {
+  const shared = game("shared", ["ava", "leo"]);
+  shared.termsWordsEncrypted = JSON.stringify({ v: 1, versions: [{ n: 1, defaultTask: "50pushups", tasks: [], stakes: [] }] });
+  mocks.games.mockResolvedValue([shared]);
+  mocks.entries.mockResolvedValue([
+    ...[0, 1, 2, 3, 4].map(day => ({ ...entry(`ava-${day}`, "shared", "ava", day, 0), kind: "photo", payloadEncrypted: null })),
+    { ...entry("leo-0", "shared", "leo", 0, 0), kind: "photo", payloadEncrypted: null },
+  ]);
+  const avaTaskLookup = "ava:50pushups:photo";
+  const avaDaysId = `h${avaTaskLookup.slice(-12)}.days`;
+  const avaDaysStateLookup = `ava:${avaDaysId}`;
+  mocks.tasks.mockResolvedValue([
+    { memberId: "ava", lookup: avaTaskLookup, measureEncrypted: JSON.stringify({ name: "pushups", quantity: 50, unit: "reps", v: TASK_INFERENCE_VERSION }) },
+    { memberId: "leo", lookup: "leo:50pushups:photo", measureEncrypted: JSON.stringify({ name: "pushups", quantity: 50, unit: "reps", v: TASK_INFERENCE_VERSION }) },
+  ]);
+  mocks.states.mockImplementation(({ where }: { where: { lookup: { in: string[] } } }) =>
+    where.lookup.in.includes(avaDaysStateLookup)
+      ? [{ memberId: "ava", lookup: avaDaysStateLookup, stateEncrypted: JSON.stringify({ perDay: 80 }) }]
+      : []);
+  mocks.openTasks.mockImplementation((rows: { value: string }[]) => rows.map(row => JSON.parse(row.value)));
+
+  const result = await readFriendGameSeries(["ava", "leo"]);
+  expect(result.pending).toEqual([]);
+  expect(result.amounts.get("ava")?.reduce((sum, item) => sum + item.amount, 0)).toBe(400);
+  expect(result.amounts.get("leo")?.reduce((sum, item) => sum + item.amount, 0)).toBe(50);
+});
