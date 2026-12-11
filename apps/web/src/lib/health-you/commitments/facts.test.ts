@@ -6,6 +6,7 @@ import { buildViews } from "../views";
 import type { YouInputs } from "../evidence";
 import { runTotals, type TimedRun } from "./runs";
 import { commitmentFacts } from "./facts";
+import { mondayOf, week } from "./catalog";
 
 /** The weeks between two kept doses of one row, the way goal pricing compares them. */
 function weeksMoving(evidence: YouInputs["evidence"], asOf: string, key: string, from: number, to: number) {
@@ -141,4 +142,27 @@ it("requires every pair to overlap even when the middle copy comes from the watc
   }
   const watch = runTotals([day], [spans[1], spans[2]]);
   expect(runTotals(watch.runs, watch.timedRuns, [spans[0]]).runs).toEqual([day, day]);
+});
+
+it("credits one weekly run when a wearable keeps recording after the phone stops", () => {
+  const day = "2035-02-08";
+  const start = Date.parse(day + "T14:00:00Z");
+  const minute = 60_000;
+  const input: YouInputs = {
+    asOf: day, historyFrom: day, timeZone: "UTC", evidence: { profile: {} }, markers: [], sourceRevision: "synthetic",
+    hasWearableData: true, hasRecentLabReport: false, workouts: { runs: [day], lifts: [], zone2: [], recent: true },
+    typedWorkouts: [{ provider: "whoop", kind: "running", sourceId: "wearable-recording",
+      start: new Date(start - 30_000).toISOString(), end: new Date(start + 38 * minute).toISOString(),
+      movingMs: null, distance_m: null }],
+  };
+  const saved = commitmentFacts(input, null);
+  const phone: TimedRun = { day, interval: [start, start + 30 * minute], meters: 5200 };
+  const totals = runTotals(saved.runs, saved.timedRuns!, [phone]);
+  expect(totals).toMatchObject({ runs: [day], runMeters: { [day]: 5200 } });
+  expect(week({ ...saved, ...totals }, { idea: "runs", goal: 2, threshold: null, weeks: null }, mondayOf(day), new Set()).count).toBe(1);
+
+  const second: TimedRun = { ...phone, interval: [start + 120 * minute, start + 150 * minute] };
+  expect(runTotals(saved.runs, saved.timedRuns!, [phone, second]).runs).toEqual([day, day]);
+  const nestedBriefRun: TimedRun = { ...phone, interval: [start, start + 5 * minute] };
+  expect(runTotals(saved.runs, saved.timedRuns!, [nestedBriefRun]).runs).toEqual([day, day]);
 });
