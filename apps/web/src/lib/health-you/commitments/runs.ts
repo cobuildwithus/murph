@@ -7,11 +7,28 @@ function byStart(a: TimedRun, b: TimedRun) {
   return a.interval[0] - b.interval[0] || b.interval[1] - a.interval[1];
 }
 
+/**
+ * A device can keep recording through cooldown after the phone run stops.
+ * Only use this fallback across recorder types, for full containment with
+ * a start or finish within a minute and at least 75% matching duration.
+ */
+function matchesPaddedRun(left: Span, right: Span) {
+  const [short, long] = left[1] - left[0] <= right[1] - right[0] ? [left, right] : [right, left];
+  return long[0] <= short[0] && short[1] <= long[1]
+    && 4 * (short[1] - short[0]) >= 3 * (long[1] - long[0])
+    && Math.min(short[0] - long[0], long[1] - short[1]) <= 60_000;
+}
+
 /** Keep every interval so a later phone copy must also match every earlier watch copy. */
 function groupRuns(watch: WatchRun[], phone: TimedRun[]) {
   const groups: WatchRun[][] = [];
+  const wearable = new Set(watch);
   for (const run of [...watch.slice().sort(byStart), ...phone.slice().sort(byStart)]) {
-    const group = groups.find(copies => copies.every(copy => sameOccurrence(copy.interval, run.interval)));
+    const exact = groups.find(copies => copies.every(copy => sameOccurrence(copy.interval, run.interval)));
+    const padded = !exact && !wearable.has(run) ? groups.filter(copies => copies.every(copy =>
+      sameOccurrence(copy.interval, run.interval)
+        || (wearable.has(copy) && matchesPaddedRun(copy.interval, run.interval)))) : [];
+    const group = exact ?? (padded.length === 1 ? padded[0] : undefined);
     if (group) group.push(run);
     else groups.push([run]);
   }
