@@ -6302,8 +6302,10 @@ definition. All are private content: even public landmark text identifies an
 owner's accomplishment when attached to an award. Reader units never enter
 settlement or award identity. The evaluator version is evidence, never part of
 its key. Health/friend award content remains with its lane owner.
-The inference envelope contains only `{quantity, unit, name}`; task words stay
-in their existing sealed game owner. The keyed cache input is NFKC-normalized,
+The inference envelope contains only `{quantity, unit, name}` plus the optional
+integer inference version `v`; task words stay in their existing sealed game
+owner. Legacy digit-bearing `days` rows without the current version reclassify
+once in `after()` through a compare-and-swap update on the existing lookup. The keyed cache input is NFKC-normalized,
 trimmed, whitespace-collapsed, lowercase text plus check-in kind. Member identity
 is included by the keyed lookup owner. The internal goal is `{rungId}`, `{route}`
 or `{found}`; the public pick still accepts only a bank/found id or two route

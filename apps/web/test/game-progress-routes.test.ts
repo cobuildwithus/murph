@@ -4,7 +4,7 @@ import type { Prisma } from "@prisma/client";
 import type { TermWords } from "../src/lib/game/rules";
 
 const mocks = vi.hoisted(() => ({ profile: vi.fn(), games: vi.fn(), entries: vi.fn(), tasks: vi.fn(), states: vi.fn(), awards: vi.fn(),
-  createAwards: vi.fn(), updateSeen: vi.fn(), patch: vi.fn(), after: vi.fn(), auth: vi.fn(), current: vi.fn(), health: vi.fn(), transaction: vi.fn(), suggest: vi.fn(), pictures: vi.fn(), resolveRoute: vi.fn(), preview: vi.fn(), consume: vi.fn(),
+  createAwards: vi.fn(), updateSeen: vi.fn(), createTasks: vi.fn(), updateTasks: vi.fn(), patch: vi.fn(), after: vi.fn(), auth: vi.fn(), current: vi.fn(), health: vi.fn(), transaction: vi.fn(), suggest: vi.fn(), decisions: vi.fn(), pictures: vi.fn(), resolveRoute: vi.fn(), preview: vi.fn(), consume: vi.fn(),
   profileCreatedAt: { value: new Date("2026-11-01T12:00:00Z") } }));
 vi.mock("@/src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: mocks.consume }) }));
 vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
@@ -26,7 +26,7 @@ vi.mock("@/src/lib/game/progress/state", () => ({ patchMeasureState: mocks.patch
 vi.mock("@/src/lib/game/progress/mapbox", () => ({ resolveRoute: mocks.resolveRoute, previewRoute: async (from: string, to: string, fix?: unknown) => mocks.preview.getMockImplementation()
   ? mocks.preview(from, to, fix) : ({ leg: await mocks.resolveRoute(from, to), query: { from, to }, fixed: null }), PlaceNotFound: class PlaceNotFound extends Error { constructor(readonly typed: string) { super(typed); } } }));
 vi.mock("@/src/lib/game/progress/infer", async original => ({ ...await original<typeof import("../src/lib/game/progress/infer")>(),
-  inferenceClient: () => ({ responses: { create: mocks.suggest } }) }));
+  inferenceClient: () => ({ responses: { create: mocks.suggest }, post: mocks.decisions }) }));
 // Keep the test port's sealed content opaque to the rows and exercise the production batch bindings.
 vi.mock("@/src/lib/game/crypto", () => ({ openGameTexts: async (entries: { value: string }[]) => entries.map(entry => entry.value) }));
 
@@ -35,9 +35,9 @@ import { GET as goals } from "../app/api/game/v1/progress/goals/route";
 import { PUT } from "../app/api/game/v1/progress/measures/[id]/route";
 import { POST } from "../app/api/game/v1/progress/seen/route";
 import { progressSchema, goalsSchema } from "../src/lib/game/progress/contract";
-import { progressLookup, sealProgress } from "../src/lib/game/progress/crypto";
+import { progressLookup, openProgress, sealProgress } from "../src/lib/game/progress/crypto";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
-import { normalizeTask } from "../src/lib/game/progress/infer";
+import { normalizeTask, TASK_INFERENCE_VERSION } from "../src/lib/game/progress/infer";
 import { ladder } from "../src/lib/game/progress/bank";
 import { encodePolyline } from "../src/lib/game/progress/route-geometry";
 import type { MeasureState } from "../src/lib/game/progress/state";
@@ -82,7 +82,10 @@ beforeEach(() => {
   mocks.createAwards.mockImplementation(async ({ data }: { data: AwardRow[] }) => {
     for (const row of data) if (!awards.some(award => award.lookup === row.lookup)) awards.push(row);
   });
-  mocks.transaction.mockImplementation(async (run: (tx: object) => Promise<void>) => run({ gameProgressAward: { createMany: mocks.createAwards, updateMany: mocks.updateSeen } }));
+  mocks.transaction.mockImplementation(async (run: (tx: object) => Promise<void>) => run({
+    gameProgressAward: { createMany: mocks.createAwards, updateMany: mocks.updateSeen },
+    gameProgressTaskMeasure: { createMany: mocks.createTasks, updateMany: mocks.updateTasks },
+  }));
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
@@ -412,6 +415,161 @@ describe("Progress HTTP contracts", () => {
     expect(lookup).not.toBe(progressLookup("member-leo", "task", ["40 pushups", "photo"]));
     expect(lookup).not.toBe(progressLookup(memberId, "task", ["40 pushups", "any"]));
     expect(lookup).not.toBe(createHash("sha256").update("40 pushups").digest("hex"));
+  });
+  it("reclassifies a legacy digit-bearing days cache row via CAS update and upgrades its measure and medals", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "synthetic");
+    const row = gameRow();
+    row.termsWordsEncrypted = JSON.stringify({ v: 1, versions: [{ n: 1, tasks: [{ seat: 0, text: "15min yoga" }], stakes: [] }] });
+    mocks.games.mockResolvedValue([row]);
+    mocks.entries.mockResolvedValue([0, 1, 2, 3, 4].map(day => ({ ...entryRow(day), kind: "photo", payloadEncrypted: null })));
+    const lookup = progressLookup(memberId, "task", ["15min yoga", "photo"]);
+    const oldMeasureId = `h${lookup.slice(-12)}.days`;
+    const legacyEncrypted = await sealProgress({
+      memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure",
+    }, { quantity: null, unit: "days", name: "yoga" });
+    let stored = [{ lookup, measureEncrypted: legacyEncrypted }];
+    mocks.tasks.mockImplementation(async () => stored);
+    mocks.updateTasks.mockImplementation(async ({ where, data }: { where: { memberId: string; lookup: string; measureEncrypted: string }; data: { measureEncrypted: string } }) => {
+      if (where.memberId === memberId && where.lookup === lookup && stored[0]?.measureEncrypted === where.measureEncrypted) {
+        stored = [{ lookup, measureEncrypted: data.measureEncrypted }];
+        return { count: 1 };
+      }
+      return { count: 0 };
+    });
+    const awardLookup = progressLookup(memberId, "award", [`total:${oldMeasureId}:10`]);
+    awards.push({ memberId, lookup: awardLookup, earnedOn: new Date("2026-11-04"), createdAt: new Date("2026-11-04"), seenAt: null,
+      dataEncrypted: await sealProgress({ memberId, table: "game_progress_award", rowId: awardLookup, field: "data" }, {
+        key: `total:${oldMeasureId}:10`, kind: "days", measureId: oldMeasureId, subjectMemberId: null, on: "2026-11-04",
+        data: { value: 10, unit: "days", noun: "yoga", page: "totals" },
+      }) });
+    mocks.suggest.mockResolvedValue({
+      status: "completed", output: [], output_text: JSON.stringify({ quantity: 15, unit: "minutes", name: "yoga" }),
+    });
+    mocks.decisions.mockResolvedValue({
+      answers: ["amount", "stated", "activity"].map(name => ({ name, type: "predicate", probability: 0.99 })),
+    });
+
+    const first = progressSchema.parse(await (await GET(request())).json());
+    expect(first.measures).toMatchObject([{ id: oldMeasureId, total: { value: 5, text: "5", unit: "days" } }]);
+    expect(mocks.after).toHaveBeenCalledTimes(1);
+    expect(mocks.createAwards).not.toHaveBeenCalled();
+
+    await mocks.after.mock.calls[0][0]();
+    expect(mocks.suggest).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(mocks.suggest.mock.calls[0][0].input)).toEqual({ text: "15 min yoga", kind: "photo" });
+    expect(mocks.createTasks).not.toHaveBeenCalled();
+    expect(mocks.updateTasks).toHaveBeenCalledTimes(1);
+    expect(await openProgress({ memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, stored[0].measureEncrypted))
+      .toEqual({ quantity: 15, unit: "minutes", name: "yoga", v: TASK_INFERENCE_VERSION });
+
+    const second = progressSchema.parse(await (await GET(request())).json());
+    expect(second.measures).toMatchObject([{
+      id: "yoga.seconds", noun: "of yoga", total: { value: 4500, text: "1h 15m", unit: "seconds" }, today: { value: 900, text: "15m", unit: "seconds" },
+    }]);
+    expect(second.checkIns).toMatchObject([{ gameId: "game-one", dayIndex: 4, measureId: "yoga.seconds" }]);
+    expect(second.medals.find(medal => medal.id === awardLookup)?.open.measureId).toBe("yoga.seconds");
+    expect(mocks.after).toHaveBeenCalledTimes(1);
+  });
+  it.each(["put-before-reclassify", "put-commits-after-reclassify"] as const)(
+    "preserves a saved per-day choice and idempotent PUT replay across concurrent reclassification (%s)",
+    async order => {
+      vi.stubEnv("OPENAI_API_KEY", "synthetic");
+      const row = gameRow();
+      row.termsWordsEncrypted = JSON.stringify({ v: 1, versions: [{ n: 1, tasks: [{ seat: 0, text: "50pushups" }], stakes: [] }] });
+      mocks.games.mockResolvedValue([row]);
+      mocks.entries.mockResolvedValue([0, 1, 2, 3, 4].map(day => ({ ...entryRow(day), kind: "photo", payloadEncrypted: null })));
+      const lookup = progressLookup(memberId, "task", ["50pushups", "photo"]);
+      const daysId = `h${lookup.slice(-12)}.days`;
+      const daysStateLookup = progressLookup(memberId, "measure", [daysId]);
+      let storedTasks = [{ lookup, measureEncrypted: await sealProgress({
+        memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure",
+      }, { quantity: null, unit: "days", name: "pushups" }) }];
+      let storedStates: { lookup: string; stateEncrypted: string }[] = [];
+      mocks.tasks.mockImplementation(async () => storedTasks);
+      mocks.states.mockImplementation(async ({ where }: { where: { lookup: { in: string[] } } }) =>
+        storedStates.filter(item => where.lookup.in.includes(item.lookup)));
+      mocks.updateTasks.mockImplementation(async ({ where, data }: { where: { memberId: string; lookup: string; measureEncrypted: string }; data: { measureEncrypted: string } }) => {
+        if (where.memberId === memberId && where.lookup === lookup && storedTasks[0]?.measureEncrypted === where.measureEncrypted) {
+          storedTasks = [{ lookup, measureEncrypted: data.measureEncrypted }];
+          return { count: 1 };
+        }
+        return { count: 0 };
+      });
+      mocks.suggest.mockResolvedValue({
+        status: "completed", output: [], output_text: JSON.stringify({ quantity: 50, unit: "reps", name: "pushups" }),
+      });
+      mocks.decisions.mockResolvedValue({
+        answers: ["amount", "stated", "activity"].map(name => ({ name, type: "predicate", probability: 0.99 })),
+      });
+      const savePerDayState = async (perDay: number) => {
+        storedStates = [{ lookup: daysStateLookup, stateEncrypted: await sealProgress({
+          memberId, table: "game_progress_measure", rowId: daysStateLookup, field: "state",
+        }, { perDay }) }];
+      };
+
+      const initial = progressSchema.parse(await (await GET(request())).json());
+      expect(initial.measures).toMatchObject([{ id: daysId, needsPerDay: true, total: { value: 5 } }]);
+      expect(mocks.after).toHaveBeenCalledTimes(1);
+      const reclassify = mocks.after.mock.calls[0][0];
+
+      if (order === "put-before-reclassify") {
+        mocks.patch.mockImplementationOnce(async (_m: string, id: string, body: { perDay: number }) => {
+          expect(id).toBe(daysId);
+          await savePerDayState(body.perDay);
+          return body;
+        });
+        const saved = await PUT(request(`/measures/${daysId}`, { perDay: 80 }), { params: Promise.resolve({ id: daysId }) });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, measure: { id: "pushups.reps", total: { value: 400 }, today: { value: 80 } } });
+        await reclassify();
+      } else {
+        mocks.patch.mockImplementationOnce(async (_m: string, id: string, body: { perDay: number }) => {
+          expect(id).toBe(daysId);
+          // Reclassification commits after PUT's initial read and before PUT commits the override.
+          await reclassify();
+          await savePerDayState(body.perDay);
+          return body;
+        });
+        const saved = await PUT(request(`/measures/${daysId}`, { perDay: 80 }), { params: Promise.resolve({ id: daysId }) });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, measure: { id: "pushups.reps", total: { value: 400 }, today: { value: 80 } } });
+      }
+
+      expect(mocks.updateTasks).toHaveBeenCalledTimes(1);
+      expect(await openProgress({ memberId, table: "game_progress_task_measure", rowId: lookup, field: "measure" }, storedTasks[0].measureEncrypted))
+        .toEqual({ quantity: 50, unit: "reps", name: "pushups", v: TASK_INFERENCE_VERSION });
+
+      const afterUpgrade = progressSchema.parse(await (await GET(request())).json());
+      expect(afterUpgrade.measures).toMatchObject([{
+        id: "pushups.reps", needsPerDay: false, total: { value: 400 }, today: { value: 80 },
+      }]);
+      expect(afterUpgrade.checkIns).toMatchObject([{ gameId: "game-one", dayIndex: 4, measureId: "pushups.reps" }]);
+
+      mocks.patch.mockClear();
+      const replay = await PUT(request(`/measures/${daysId}`, { perDay: 80 }), { params: Promise.resolve({ id: daysId }) });
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toMatchObject({ ok: true, measure: { id: "pushups.reps", total: { value: 400 }, today: { value: 80 } } });
+      expect(mocks.patch).not.toHaveBeenCalled();
+    },
+  );
+  it("does not reclassify a current-version days cache row or a digit-less legacy days row", async () => {
+    const row = gameRow();
+    row.terms.versions.push({ n: 2, fromDay: 1, schedule: { count: 7 }, stakes: [] });
+    row.termsWordsEncrypted = JSON.stringify({ v: 1, versions: [
+      { n: 1, tasks: [{ seat: 0, text: "Lights out by 11" }], stakes: [] },
+      { n: 2, tasks: [{ seat: 0, text: "Morning yoga" }], stakes: [] },
+    ] });
+    mocks.games.mockResolvedValue([row]);
+    mocks.entries.mockResolvedValue([0, 1].map(day => ({ ...entryRow(day), kind: "photo", payloadEncrypted: null })));
+    const lightsLookup = progressLookup(memberId, "task", ["lights out by 11", "photo"]);
+    const yogaLookup = progressLookup(memberId, "task", ["morning yoga", "photo"]);
+    mocks.tasks.mockResolvedValue([
+      { lookup: lightsLookup, measureEncrypted: await sealProgress({ memberId, table: "game_progress_task_measure", rowId: lightsLookup, field: "measure" }, { quantity: null, unit: "days", name: null, v: TASK_INFERENCE_VERSION }) },
+      { lookup: yogaLookup, measureEncrypted: await sealProgress({ memberId, table: "game_progress_task_measure", rowId: yogaLookup, field: "measure" }, { quantity: null, unit: "days", name: "yoga" }) },
+    ]);
+    const view = progressSchema.parse(await (await GET(request())).json());
+    expect(view.measures).toHaveLength(2);
+    expect(mocks.after).not.toHaveBeenCalled();
   });
   it("denies a session revoked between read and settlement without writing", async () => {
     mocks.entries.mockResolvedValue([{ ...entryRow(), payloadEncrypted: JSON.stringify({ exercise: "pushups", count: 100, reps: [] }) }]);

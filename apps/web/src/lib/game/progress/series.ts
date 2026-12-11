@@ -9,14 +9,18 @@ import { hasGameIdentity } from "../roster";
 import { getPrisma } from "../../prisma";
 import { runWithFreshHostedDomainRootUnwrapCache } from "../../hosted-crypto/domain-root-unwrap-cache";
 import { openProgressMany, progressLookup, sealProgressMany } from "./crypto";
-import { inferTask, inferenceClient, normalizeTask, type InferredMeasure, type TaskInput } from "./infer";
+import {
+  inferTask, inferenceClient, needsTaskReinference, normalizeTask, TASK_INFERENCE_VERSION,
+  type CachedTaskMeasure, type InferredMeasure, type TaskInput,
+} from "./infer";
 import { EXERCISES, READERS, type DayAmount } from "./registry";
 import type { BeforeProgressMutation, MeasureState } from "./state";
 import { gameDays, type GameDaysSource } from "./game-days";
 import { readAwards } from "./awards";
 
 export interface ProgressTask extends TaskInput { lookup: string; inferred: InferredMeasure | null }
-export interface PendingProgressTask extends ProgressTask { memberId: string }
+export interface PendingProgressTask extends ProgressTask { memberId: string; previousMeasureEncrypted?: string }
+export interface CachedTaskRow { inferred: CachedTaskMeasure; measureEncrypted: string }
 export interface ProgressGame extends GameDaysSource { tasks: Map<number, ProgressTask>; payloads: Map<string, GameEntryData> }
 export interface MeasureSeries {
   id: string; name: string; label: string; noun: string; icon: string;
@@ -27,7 +31,22 @@ export interface MeasureSeries {
 
 const factors = { reps: 1, seconds: 1, minutes: 60, hours: 3600, meters: 1, km: 1000, miles: 1609.344, steps: 1, days: 1 };
 
-const taskDaysId = (task: ProgressTask) => `h${task.lookup.slice(-12)}.days`;
+export const taskDaysId = (task: ProgressTask) => `h${task.lookup.slice(-12)}.days`;
+
+export const inferredMeasure = (cached: CachedTaskMeasure): InferredMeasure => ({
+  quantity: cached.quantity, unit: cached.unit, name: cached.name,
+});
+
+/** Build the pending insert or CAS upgrade descriptor when a task needs (re)classification. */
+export function pendingTask(
+  task: ProgressTask,
+  memberId: string,
+  hit: CachedTaskRow | undefined,
+  states: ReadonlyMap<string, MeasureState>,
+): PendingProgressTask | null {
+  if (!needsTaskReinference(task.text, hit?.inferred, states.get(taskDaysId(task))?.perDay !== undefined)) return null;
+  return { ...task, memberId, ...(hit ? { previousMeasureEncrypted: hit.measureEncrypted } : {}) };
+}
 
 export function taskMeasureId(task: ProgressTask): string {
   const inferred = task.inferred;
@@ -50,7 +69,7 @@ type Contribution = Pick<MeasureSeries, "id" | "name" | "pending" | "needsPerDay
 function taskContribution(task: ProgressTask, states: ReadonlyMap<string, MeasureState>): Contribution {
   const id = taskMeasureId(task);
   const name = task.inferred?.name ?? id.split(".")[0];
-  const perDay = states.get(id)?.perDay;
+  const perDay = states.get(taskDaysId(task))?.perDay;
   if (perDay !== undefined) return { id: `${name}.reps`, name, amount: perDay, pending: false, needsPerDay: false };
   const pending = task.inferred === null;
   const amount = task.inferred?.quantity === null || task.inferred === null ? 1 : task.inferred.quantity * factors[task.inferred.unit];
@@ -202,10 +221,15 @@ async function readProgressGameInputs(memberId: string, clock: Date, timing: Pro
   });
   if (limits && tasks.size > limits.measures) throw new Error("Game series exceeds its task budget.");
   const cached = await db.gameProgressTaskMeasure.findMany({ where: { memberId, lookup: { in: [...tasks.keys()] } }, select: { lookup: true, measureEncrypted: true } });
-  const inferred = await openProgressMany<InferredMeasure>(cached.map(row => ({ memberId, table: "game_progress_task_measure", rowId: row.lookup, field: "measure", value: row.measureEncrypted })), false, signal);
-  const byLookup = new Map(cached.map((row, i) => [row.lookup, inferred[i]]));
-  for (const game of facts) for (const task of game.tasks.values()) task.inferred = byLookup.get(task.lookup) ?? null;
-  const ids = new Set(facts.flatMap(game => [...game.tasks.values()].flatMap(task => [taskMeasureId(task), `${task.inferred?.name ?? `h${task.lookup.slice(-12)}`}.reps`])));
+  const inferred = await openProgressMany<CachedTaskMeasure>(cached.map(row => ({ memberId, table: "game_progress_task_measure", rowId: row.lookup, field: "measure", value: row.measureEncrypted })), false, signal);
+  const byLookup = new Map(cached.map((row, i) => [row.lookup, { inferred: inferred[i], measureEncrypted: row.measureEncrypted }]));
+  for (const game of facts) for (const task of game.tasks.values()) {
+    const hit = byLookup.get(task.lookup)?.inferred;
+    task.inferred = hit ? inferredMeasure(hit) : null;
+  }
+  const ids = new Set(facts.flatMap(game => [...game.tasks.values()].flatMap(task => [
+    taskMeasureId(task), taskDaysId(task), `${task.inferred?.name ?? `h${task.lookup.slice(-12)}`}.reps`,
+  ])));
   for (const payload of payloads.values()) {
     if ("count" in payload) ids.add(READERS[0].measureId(payload));
     else if ("distanceM" in payload) ids.add(READERS[1].measureId(payload));
@@ -244,7 +268,11 @@ export async function readGameSeries(memberId: string, clock: Date, timing = new
       if (entry && entry.kind !== "reps" && entry.kind !== "route") untyped.add(game.tasks.get(termsForDay(game.state.game.terms, day.dayIndex).n)!.lookup);
     }
   }
-  const pending = [...tasks.values()].filter(task => untyped.has(task.lookup) && !byLookup.has(task.lookup));
+  const pending = [...tasks.values()].flatMap(task => {
+    if (!untyped.has(task.lookup)) return [];
+    const next = pendingTask(task, memberId, byLookup.get(task.lookup), states);
+    return next ? [next] : [];
+  });
   const measures = gameSeries(facts, memberId, states);
   // Even removal of the final post preserves completed ladders/routes and their editable goal.
   for (const id of savedMeasures) if (!measures.some(measure => measure.id === id)) {
@@ -266,13 +294,13 @@ function measureSuccessors(tasks: Iterable<ProgressTask>, states: ReadonlyMap<st
   return successors;
 }
 
-/** Deduplicated, sequential provider work after the response; one batched cache insert. */
+/** Deduplicated, sequential provider work after the response; batched inserts plus CAS upgrades. */
 export function scheduleInference(pending: readonly PendingProgressTask[], beforeMutationTx: BeforeProgressMutation): void {
   if (!pending.length) return;
   after(async () => {
     if (!process.env.OPENAI_API_KEY) return;
     const client = inferenceClient();
-    const resolved = new Map<string, { task: ProgressTask; inferred: InferredMeasure }[]>();
+    const resolved = new Map<string, { task: PendingProgressTask; inferred: InferredMeasure }[]>();
     for (const task of pending) {
       const inferred = await inferTask({ text: normalizeTask(task.text), kind: task.kind }, client);
       if (inferred) {
@@ -282,14 +310,30 @@ export function scheduleInference(pending: readonly PendingProgressTask[], befor
     }
     if (!resolved.size) return;
     await runWithFreshHostedDomainRootUnwrapCache(async () => {
-      const data: { memberId: string; lookup: string; measureEncrypted: string }[] = [];
+      const creates: { memberId: string; lookup: string; measureEncrypted: string }[] = [];
+      const updates: { memberId: string; lookup: string; previousMeasureEncrypted: string; measureEncrypted: string }[] = [];
       for (const [memberId, tasks] of resolved) {
-        const sealed = await sealProgressMany(memberId, tasks.map(({ task, inferred }) => ({ table: "game_progress_task_measure", rowId: task.lookup, field: "measure", value: inferred })));
-        data.push(...tasks.map(({ task }, i) => ({ memberId, lookup: task.lookup, measureEncrypted: sealed[i] })));
+        const sealed = await sealProgressMany(memberId, tasks.map(({ task, inferred }) => ({
+          table: "game_progress_task_measure", rowId: task.lookup, field: "measure",
+          value: { ...inferred, v: TASK_INFERENCE_VERSION },
+        })));
+        tasks.forEach(({ task }, i) => {
+          if (task.previousMeasureEncrypted !== undefined) {
+            updates.push({ memberId, lookup: task.lookup, previousMeasureEncrypted: task.previousMeasureEncrypted, measureEncrypted: sealed[i] });
+          } else {
+            creates.push({ memberId, lookup: task.lookup, measureEncrypted: sealed[i] });
+          }
+        });
       }
       await getPrisma().$transaction(async tx => {
         await beforeMutationTx(tx);
-        await tx.gameProgressTaskMeasure.createMany({ skipDuplicates: true, data });
+        if (creates.length) await tx.gameProgressTaskMeasure.createMany({ skipDuplicates: true, data: creates });
+        for (const row of updates) {
+          await tx.gameProgressTaskMeasure.updateMany({
+            where: { memberId: row.memberId, lookup: row.lookup, measureEncrypted: row.previousMeasureEncrypted },
+            data: { measureEncrypted: row.measureEncrypted },
+          });
+        }
       });
     });
   });
