@@ -83,5 +83,7 @@ In the eight trials with additional stage timings, the App Server accounted for 
 
 The shared host was heavily loaded. Warm model-start times ranged from 278 to 8045 ms on the original run, 265 to 11782 ms before deferring SDKs, 297 to 10787 ms after deferral and 294 to 2426 ms on the final run. Earlier runs varied in both directions. Excluded incomplete runs included startup errors, missing telemetry and extra runtime attempts. This exercise verifies the local paths and the work eliminated. A production latency claim needs a rollout and observations under similar traffic. These local tests did not contact members or deploy production.
 
-All 3,248 focused Web, PostgreSQL, Cloudflare and assistant tests passed, as did the three application and package typechecks, Web lint, complexity, workspace boundaries, provider request checks, dependency checks, documentation gardening and the whitespace check. Documentation hygiene still flags three pre-existing active plans over the age limit. No provider input or stored format changed.
+The first PR run found a message-edit test double that expected separate route and workspace reads. It now verifies both lookup arguments and returns a missing workspace, preserving the check that the transaction repairs it before appending. The expanded Web suite passed 1,310 tests in 42 files.
+
+All 3,250 focused Web, PostgreSQL, Cloudflare and assistant tests passed, as did the three application and package typechecks, Web lint, complexity, workspace boundaries, provider request checks, dependency checks, documentation gardening and the whitespace check. Documentation hygiene still flags three pre-existing active plans over the age limit. No provider input or stored format changed.
 Completed: 2026-12-14

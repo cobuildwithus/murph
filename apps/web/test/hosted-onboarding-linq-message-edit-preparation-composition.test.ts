@@ -73,6 +73,7 @@ vi.mock("@/src/lib/hosted-crypto/gcp-kms", async (importOriginal) => {
 });
 
 import {
+  createHostedExternalThreadIdentityLookupKeyReadCandidates,
   createHostedLinqChatLookupKey,
   createHostedLinqMessageLookupKey,
   createHostedLinqMessageLookupKeyReadCandidates,
@@ -299,7 +300,7 @@ describe("Linq message-edit preparation composition", () => {
       "route-authority",
       "access-authority",
       "chat-ownership-lock",
-      "thread-route-read",
+      "thread-route-and-workspace-read",
       "workspace-ensure",
       "mailbox-dedupe-lock",
       "mailbox-dedupe-read",
@@ -651,6 +652,19 @@ function createPrismaStub(input: {
       recordDatastoreCall("member-lock");
       return [{ value: 1 }];
     }
+    if (lowerSql.includes("from hosted_thread_route")) {
+      expect(lowerSql).toContain("channel = 'linq'");
+      expect(lowerSql).toContain("from hosted_workspace");
+      expect(invocation.values).toEqual([
+        createHostedExternalThreadIdentityLookupKeyReadCandidates({
+          channel: "linq",
+          threadId: TEST_CHAT_ID,
+        }),
+        TEST_USER_ID,
+      ]);
+      recordDatastoreCall("thread-route-and-workspace-read");
+      return [{ containerMemberId: null, workspaceExists: false }];
+    }
     if (lowerSql.includes("insert into hosted_mailbox_lane_counter")) {
       recordDatastoreCall("mailbox-sequences");
       const seq = BigInt(input.sourceRows.length + 1);
@@ -751,15 +765,6 @@ function createPrismaStub(input: {
       }),
     },
     hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
-    hostedThreadRoute: {
-      findFirst: vi.fn(async (findInput: unknown) => {
-        expect(findInput).toMatchObject({
-          where: { channel: "linq" },
-        });
-        recordDatastoreCall("thread-route-read");
-        return null;
-      }),
-    },
     hostedUserCryptoEnvelope: {
       findMany: vi.fn(async (findInput: unknown) => {
         recordDatastoreCall("root-envelope-batch");
@@ -777,7 +782,6 @@ function createPrismaStub(input: {
       }),
     },
     hostedWorkspace: {
-      findUnique: vi.fn(async () => null),
       createMany: vi.fn(async (createInput: unknown) => {
         expect(createInput).toMatchObject({
           data: [{ userId: TEST_USER_ID }],
