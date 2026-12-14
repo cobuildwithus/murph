@@ -278,6 +278,53 @@ describe("unified runner identity and binding", () => {
     assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
   });
 
+  it("registers a single cold launch even when the runtime reply is lost", async () => {
+    const invoke = vi.fn(async () => Response.json({ error: "synthetic reply loss" }, { status: 500 }));
+    const h = runnerHarness({ invoke });
+    const web = webOwner({ ...owner("starting"), workspaceVersion: "0" });
+    const result = await h.container.bindReadyAndStartSupervisedInvocation({
+      ...claimInput(),
+      ...invocation(),
+      launch: { platformAiUsageAllowed: false, providerEgressTokenHash: null },
+      orchestrationAttemptId: "cold-job",
+      readinessDeadlineAtEpochMs: Date.now() + 5_000,
+      timeoutMs: 5_000,
+    });
+    assert.equal(result.stage, "started");
+    await Promise.all(h.pending);
+    assert.equal(h.calls.start, 1);
+    assert.equal(web.commands.filter(command => command.operation === "prepare_launch").length, 1);
+    assert.equal(invoke.mock.calls.length, 1);
+    assert.equal(new RunnerInvocationReceiptStore(h.sql).read()?.state, "registered");
+  });
+
+  it("does not launch a cold job after the caller's readiness deadline", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { container } = runnerHarness();
+    const input = claimInput();
+    const deadline = Date.now() + 60;
+    const start = vi.spyOn(container, "startSupervisedInvocation").mockResolvedValue({ accepted: true });
+    const ready = vi.spyOn(container, "bindAndEnsureReadyForProcessing").mockImplementation(async () => {
+      vi.setSystemTime(deadline);
+      return {
+        binding: { bound: true, ...input },
+        readiness: { action: "started", kind: "ready", preparesSupervisedLaunch: true },
+        stage: "ready",
+      };
+    });
+    await assert.rejects(container.bindReadyAndStartSupervisedInvocation({
+      ...input,
+      ...invocation(),
+      launch: { platformAiUsageAllowed: true, providerEgressTokenHash: null },
+      orchestrationAttemptId: "late-cold-readiness",
+      readinessDeadlineAtEpochMs: deadline,
+      timeoutMs: 1_000,
+    }), { name: "TimeoutError" });
+    assert.equal(ready.mock.calls[0]?.[0].timeoutMs, 60);
+    assert.equal(start.mock.calls.length, 0);
+    assert.equal(vi.mocked(commandHostedRuntimeOwner).mock.calls.length, 0);
+  });
+
   it("stops bindReadyAndStartSupervisedInvocation at readiness_failed without calling prepare_launch", async () => {
     const { container, sql } = runnerHarness({
       fetchHealth: async () => {

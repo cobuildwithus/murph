@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
+  detachStoppedBenchmarkSlotForTest,
   listHostedRuntimeLogsForTest,
   readHostedIngressLatencyTraceForTest,
   readHostedMailboxItemForTest,
@@ -30,6 +31,7 @@ import type {
 import {
   HOSTED_R2_CHECKSUM_MODE_ENABLED,
   HOSTED_R2_CHECKSUM_MODE_HEADER,
+  createHostedR2PresignedGetUrl,
   createHostedR2PresignedHeadUrl,
   readHostedR2PresignEnvironment,
   type HostedR2PresignEnvironment,
@@ -55,8 +57,10 @@ import {
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
+  measureLinqChatSignals,
   startHostedLocalLinqStub,
   type HostedLocalLinqStub,
+  type LinqChatSignalTimings,
   type ObservedLinqRequest,
 } from "./helpers/hosted-local-linq-support.js";
 
@@ -93,9 +97,15 @@ const setupTimeoutMs =
     : 300_000;
 const execFileAsync = promisify(execFile);
 
-interface ColdStartSample {
-  acceptedToProviderMs?: number;
-  acceptedToRunnerAcceptedMs?: number;
+interface ColdStartSample extends LinqChatSignalTimings {
+  acceptedToProviderMs: number;
+  webhookToAcceptedMs: number;
+  webhookToCodexMs: number;
+  acceptedToRunnerAcceptedMs: number;
+  directRunnerPath?: string;
+  directTargetSelectMs?: number;
+  directReadinessMs?: number;
+  directInvocationStartMs?: number;
   assistantPhaseCallbackToAssistantPhaseMs?: number;
   assistantAutoReplyBootstrapMs?: number;
   automationBootstrapMs?: number;
@@ -110,7 +120,7 @@ interface ColdStartSample {
   foregroundPassToWorkspaceForegroundPassMs?: number;
   mailboxImportDoneToAssistantPhaseMs?: number;
   mailboxImportDoneToForegroundPassMs?: number;
-  nodeStartupMs?: number;
+  nodeStartupMs: number;
   objectFetchMs?: number;
   preparedRestore?: boolean;
   presignGetMs?: number;
@@ -172,7 +182,6 @@ describe("hosted local cold-start benchmark e2e", () => {
       expectedAuthorizationToken: linqApiToken,
     });
     scenario = await startBenchmarkScenario({
-      resetLocalDatabase: true,
       resetPersistDir: true,
     });
   }, setupTimeoutMs);
@@ -235,7 +244,6 @@ describe("hosted local cold-start benchmark e2e", () => {
 
 async function startBenchmarkScenario(input: {
   restartEnvironment?: NodeJS.ProcessEnv;
-  resetLocalDatabase: boolean;
   resetPersistDir: boolean;
 }): Promise<HostedLocalFullStackScenario> {
   return await startHostedLocalFullStackScenario({
@@ -243,11 +251,8 @@ async function startBenchmarkScenario(input: {
       ...(input.restartEnvironment ?? {}),
       HOSTED_ASSISTANT_MODEL: assistantModel,
       HOSTED_ASSISTANT_PROVIDER: "openai",
-      HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS:
-        benchmarkTarget === "established-v2-r2" ? "1000" : "1",
-      // Trials never overlap member runtimes. A short TTL keeps first-contact
-      // trials isolated and established setup stacks short-lived.
-
+      // Use the supported minimum. Each trial awaits the previous runtime's exit.
+      HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS: "1000",
       HOSTED_ONBOARDING_LINQ_LOCAL_ALLOWED_INBOUND_PHONE_NUMBERS:
         trialUserIds.map(buildLinqRecipientPhoneNumber).join(","),
       LINQ_API_BASE_URL: requireLinqStub().runnerBaseUrl,
@@ -263,7 +268,8 @@ async function startBenchmarkScenario(input: {
     localDatabaseUrl: requireBenchmarkDatabaseUrl(),
     persistDirOverride: requireBenchmarkWorkerPersistDir(),
     persistDirPrefix: "murph-hosted-local-cold-start-benchmark-",
-    resetLocalDatabase: input.resetLocalDatabase,
+    // Each run creates a fresh database and keeps it across runner restarts.
+    resetLocalDatabase: false,
     resetPersistDir: input.resetPersistDir,
     requiredRunnerEnvProfile: "linq",
     reuseLocalDatabase: true,
@@ -297,9 +303,9 @@ async function runColdStartTrial(
     recipientPhone: buildLinqRecipientPhoneNumber(userId),
   });
 
-  const establishedSnapshotRef = benchmarkTarget === "established-v2-r2"
+  const { snapshotRef: establishedSnapshotRef, priorGeneration } = benchmarkTarget === "established-v2-r2"
     ? await prepareEstablishedWorkspaceTrial({ chatId, ordinal, userId })
-    : null;
+    : { snapshotRef: null, priorGeneration: 0n };
   const activeScenario = requireScenario();
   if (!establishedSnapshotRef) {
     // The inbound webhook owns the only processing ensure, so activation and
@@ -384,52 +390,25 @@ async function runColdStartTrial(
   });
   expect(mailboxItem.consumedAt).toEqual(expect.any(String));
 
-  const trace = establishedSnapshotRef
-    ? await waitForMeasuredLatencyTrace({
-        mailboxItemId: mailboxItem.id,
-        userId,
-      })
-    : null;
+  const trace = await waitForMeasuredLatencyTrace({
+    mailboxItemId: mailboxItem.id,
+    requireRestore: Boolean(establishedSnapshotRef),
+    userId,
+  });
+  const runtimeAttemptId = trace.runtimeAttemptId;
+  if (!runtimeAttemptId) throw new Error("Expected the benchmark runtime attempt id.");
   const runtimeLogRows = await waitForMeasuredRuntimeLogs({
-    expectedAttemptId: trace?.runtimeAttemptId ?? undefined,
+    expectedAttemptId: runtimeAttemptId,
     fromAt: measuredWindowStartedAt,
     userId,
   });
   expect(runtimeLogRows.length).toBeLessThan(500);
-  // App Server traces are persisted asynchronously and can arrive after the
-  // reply is delivered. Discover the measured attempt from the full bounded
-  // query, then retain both its complete trace and every entry before delivery
-  // so a failed/retried foreground attempt still invalidates the sample.
-  const appServerInitializationLogs = runtimeLogRows.filter((entry) =>
-    entry.eventCode === "assistant.automation_detail"
-    && entry.redactedJson?.providerTraceKind === "codex.app_server_timing"
-    && (
-      entry.redactedJson.codexTimingStage === "initialized"
-      || entry.redactedJson.codexTimingStage === "preinitialized"
-    )
-  );
-  expect(appServerInitializationLogs).toHaveLength(1);
-  const appServerInitializationLog = appServerInitializationLogs[0];
-  if (!appServerInitializationLog) {
-    throw new Error("Expected one App Server initialization trace.");
-  }
-  expect(appServerInitializationLog.redactedJson).toMatchObject({
-    codexTimingColdStartReason: "node-process-first-use",
-  });
-  const runtimeAttemptId = appServerInitializationLog.attemptId;
-  if (!runtimeAttemptId) {
-    throw new Error("Expected the benchmark runtime attempt id.");
-  }
+  // Include every attempt up to delivery, plus delayed logs from this turn.
   const runtimeLogs = runtimeLogRows.filter((entry) =>
     entry.attemptId === runtimeAttemptId
     || Date.parse(entry.at) <= deliveryObservedAtEpochMs
   );
   const preparation = readRunnerPreparationLog(runtimeAttemptId);
-  assertSingleSuccessfulColdStartAttempt(
-    runtimeLogs,
-    runtimeAttemptId,
-    preparation.workspaceWriteFenceGeneration,
-  );
   // The attributed mailbox event proves the same attempt consumed the exact
   // measured input. First-contact trials also consume activation in that pass.
   expect(runtimeLogs).toContainEqual(expect.objectContaining({
@@ -442,37 +421,59 @@ async function runColdStartTrial(
     }),
   }));
 
+  const phaseBreakdown = requirePhaseBreakdown(trace.phaseBreakdown);
+  const turnStartedAt = Date.parse(requireIso(trace.providerStartAt));
+  // The Temporal wake can win the race. Only attribute direct Worker spans
+  // when its response reports that it started this exact invocation.
+  const orchestration = phaseBreakdown.orchestration;
+  const directStart = orchestration?.directEnsureRuntimeAttemptId === runtimeAttemptId
+    && (orchestration.directEnsureAction === "started" || orchestration.directEnsureAction === "replaced")
+    ? orchestration : undefined;
+  expect(turnStartedAt).toBeGreaterThanOrEqual(webhookStartedAtEpochMs);
+  expect(turnStartedAt).toBeLessThanOrEqual(providerObservedAtEpochMs);
+
   const baseSample: ColdStartSample = {
+    ...measureLinqChatSignals({
+      chatId,
+      deliveredAt: deliveryObservedAtEpochMs,
+      requests: activeLinqStub.observedRequests,
+      startedAt: webhookStartedAtEpochMs,
+    }),
     webhookToDeliveryMs: deliveryObservedAtEpochMs - webhookStartedAtEpochMs,
     webhookToProviderMs: providerObservedAtEpochMs - webhookStartedAtEpochMs,
-  };
-  if (!establishedSnapshotRef) {
-    return baseSample;
-  }
-
-  if (!trace) {
-    throw new Error("Expected the established-workspace latency trace.");
-  }
-  assertEstablishedR2ColdStartAttempt({
-    expectedEncryptedBytes: establishedSnapshotRef.archive.encryptedByteSize,
-    expectedPlainBytes: establishedSnapshotRef.archive.totalPlainBytes,
-    runtimeLogs,
-    successfulAttemptId: runtimeAttemptId,
-    trace,
-    workspaceWriteFenceGeneration: preparation.workspaceWriteFenceGeneration,
-  });
-  const phaseBreakdown = requirePhaseBreakdown(trace.phaseBreakdown);
-  const restore = requireRestoreBreakdown(phaseBreakdown);
-  const importBreakdown = phaseBreakdown.import;
-  const preProviderBreakdown = phaseBreakdown.preProvider;
-
-  return {
-    ...baseSample,
+    webhookToAcceptedMs: elapsedEpochMs(webhookStartedAtEpochMs, Date.parse(trace.acceptedAt)),
+    webhookToCodexMs: turnStartedAt - webhookStartedAtEpochMs,
+    directRunnerPath: directStart?.runnerTargetPathKind,
+    directTargetSelectMs: directStart?.runnerTargetSelectElapsedMs,
+    directReadinessMs: directStart?.containerReadinessElapsedMs,
+    // Combined launches include readiness here.
+    directInvocationStartMs: directStart?.invocationStartElapsedMs,
     acceptedToProviderMs: elapsedIso(trace.acceptedAt, requireIso(trace.providerStartAt)),
     acceptedToRunnerAcceptedMs: elapsedIso(
       trace.acceptedAt,
       requireIso(trace.runnerJobAcceptedAt),
     ),
+    nodeStartupMs: requireTiming(phaseBreakdown.boot?.nodeStartupMs, "nodeStartupMs"),
+  };
+  if (!establishedSnapshotRef) {
+    assertSingleSuccessfulColdStartAttempt(runtimeLogs, runtimeAttemptId, preparation.workspaceWriteFenceGeneration);
+    return baseSample;
+  }
+
+  assertEstablishedR2ColdStartAttempt({
+    expectedEncryptedBytes: establishedSnapshotRef.archive.encryptedByteSize,
+    expectedPlainBytes: establishedSnapshotRef.archive.totalPlainBytes,
+    priorGeneration,
+    runtimeLogs,
+    successfulAttemptId: runtimeAttemptId,
+    trace,
+    workspaceWriteFenceGeneration: preparation.workspaceWriteFenceGeneration,
+  });
+  const restore = requireRestoreBreakdown(phaseBreakdown);
+  const importBreakdown = phaseBreakdown.import;
+  const preProviderBreakdown = phaseBreakdown.preProvider;
+  return {
+    ...baseSample,
     assistantPhaseCallbackToAssistantPhaseMs: requireTiming(
       preProviderBreakdown?.assistantPhaseCallbackToAssistantPhaseMs,
       "assistantPhaseCallbackToAssistantPhaseMs",
@@ -514,7 +515,6 @@ async function runColdStartTrial(
       preProviderBreakdown?.mailboxImportDoneToForegroundPassMs,
       "mailboxImportDoneToForegroundPassMs",
     ),
-    nodeStartupMs: requireTiming(phaseBreakdown.boot?.nodeStartupMs, "nodeStartupMs"),
     objectFetchMs: requireTiming(restore.objectFetchMs, "objectFetchMs"),
     preparedRestore: preparation.preparedSnapshotRestorePresent,
     presignGetMs: requireTiming(restore.presignGetMs, "presignGetMs"),
@@ -562,7 +562,7 @@ async function prepareEstablishedWorkspaceTrial(input: {
   chatId: string;
   ordinal: number;
   userId: string;
-}): Promise<HostedWorkspaceSnapshotV2Ref> {
+}): Promise<{ snapshotRef: HostedWorkspaceSnapshotV2Ref; priorGeneration: bigint }> {
   const activeScenario = requireScenario();
   const activeLinqStub = requireLinqStub();
   const setupInboundText = `Cold-start benchmark setup ${input.ordinal}.`;
@@ -637,8 +637,8 @@ async function prepareEstablishedWorkspaceTrial(input: {
 
   await activeScenario.stop();
   scenario = null;
+  const priorGeneration = await detachStoppedBenchmarkSlotForTest(activeScenario.runtimeEnv, input.userId);
   scenario = await startBenchmarkScenario({
-    resetLocalDatabase: false,
     // The database and R2 object are authoritative. A fresh local Durable
     // Object store models a new runner owner without carrying the terminated
     // container's local write fence into the measured wake.
@@ -656,7 +656,7 @@ async function prepareEstablishedWorkspaceTrial(input: {
   }
   await assertHostedLocalSnapshotObject(restartedSnapshotRef);
   await seedHostedLocalR2LocatorMarker(restartedSnapshotRef);
-  return restartedSnapshotRef;
+  return { snapshotRef: restartedSnapshotRef, priorGeneration };
 }
 
 async function waitForEstablishedSnapshot(input: {
@@ -713,9 +713,19 @@ async function assertHostedLocalSnapshotObject(
   );
   expect(response.headers.get("x-amz-meta-schema")).toBe(ref.schema);
   expect(response.headers.get("x-amz-meta-snapshotid")).toBe(ref.snapshotId);
-  expect(response.headers.get("x-amz-checksum-sha256")).toBe(
-    Buffer.from(ref.archive.encryptedObjectSha256, "hex").toString("base64"),
-  );
+  const checksum = response.headers.get("x-amz-checksum-sha256");
+  if (checksum !== null) {
+    expect(checksum).toBe(Buffer.from(ref.archive.encryptedObjectSha256, "hex").toString("base64"));
+    return;
+  }
+  // Some local MinIO responses omit the optional HEAD checksum. Verify the
+  // encrypted fixture bytes directly before starting the measured request.
+  const get = await createHostedR2PresignedGetUrl({ environment, key: ref.objectKey });
+  const object = await fetch(get.url, { signal: AbortSignal.timeout(30_000) });
+  expect(object.status).toBe(200);
+  const digest = createHash("sha256");
+  for await (const chunk of object.body!) digest.update(chunk);
+  expect(digest.digest("hex")).toBe(ref.archive.encryptedObjectSha256);
 }
 
 async function seedHostedLocalR2LocatorMarker(
@@ -754,43 +764,44 @@ function readHostedLocalR2ControlEnvironment(): HostedR2PresignEnvironment {
 
 async function waitForMeasuredLatencyTrace(input: {
   mailboxItemId: string;
+  requireRestore: boolean;
   userId: string;
 }) {
   const startedAt = Date.now();
-  let lastError: unknown = null;
-  while (Date.now() - startedAt < 30_000) {
+  let missing = "trace row";
+  // Allow delayed log batches after delivery without extending any sample.
+  while (Date.now() - startedAt < 90_000) {
     try {
       const trace = await readHostedIngressLatencyTraceForTest({
         environment: requireScenario().runtimeEnv,
         mailboxItemId: input.mailboxItemId,
         userId: input.userId,
       });
-      if (
-        trace.providerStartAt
-        && trace.runnerJobAcceptedAt
-        && trace.runtimeAttemptId
-        && trace.workspaceRestoreDoneAt
-        && trace.phaseBreakdown
-      ) {
-        return trace;
-      }
-    } catch (error) {
-      lastError = error;
+      missing = [
+        !trace.providerStartAt && "provider start",
+        !trace.runnerJobAcceptedAt && "runner acceptance",
+        !trace.runtimeAttemptId && "attempt",
+        input.requireRestore && !trace.workspaceRestoreDoneAt && "workspace restore",
+        !trace.phaseBreakdown && "phase breakdown",
+      ].filter(Boolean).join(", ");
+      if (!missing) return trace;
+    } catch {
+      missing = "trace row";
     }
-    await sleep(100);
+    await sleep(250);
   }
-  throw new Error(`Timed out waiting for the measured latency trace: ${formatError(lastError)}`);
+  throw new Error(`Timed out waiting for measured latency evidence (${missing}).`);
 }
 
 async function waitForMeasuredRuntimeLogs(input: {
-  expectedAttemptId?: string;
+  expectedAttemptId: string;
   fromAt: Date;
   userId: string;
 }): Promise<Awaited<ReturnType<typeof listHostedRuntimeLogsForTest>>> {
   const startedAt = Date.now();
-  let lastRows: Awaited<ReturnType<typeof listHostedRuntimeLogsForTest>> = [];
-  while (Date.now() - startedAt < 30_000) {
-    lastRows = await listHostedRuntimeLogsForTest({
+  let missing = "runtime logs";
+  while (Date.now() - startedAt < 90_000) {
+    const lastRows = await listHostedRuntimeLogsForTest({
       environment: requireScenario().runtimeEnv,
       fromAt: input.fromAt,
       limit: 500,
@@ -803,28 +814,32 @@ async function waitForMeasuredRuntimeLogs(input: {
         entry.redactedJson.codexTimingStage === "initialized"
         || entry.redactedJson.codexTimingStage === "preinitialized"
       )
-      && (!input.expectedAttemptId || entry.attemptId === input.expectedAttemptId)
     );
-    const attemptId = input.expectedAttemptId
-      ?? (appServerInitializationLogs.length === 1
-        ? appServerInitializationLogs[0]?.attemptId
-        : null);
-    const hasMailboxImport = Boolean(attemptId) && lastRows.some((entry) =>
-      entry.attemptId === attemptId
+    if (appServerInitializationLogs.length > 1) {
+      throw new Error("Cold start had multiple App Server initializations.");
+    }
+    const initialization = appServerInitializationLogs[0];
+    if (initialization && initialization.attemptId !== input.expectedAttemptId) {
+      throw new Error("Cold start trace and App Server initialization have different attempts.");
+    }
+    const hasMailboxImport = lastRows.some((entry) =>
+      entry.attemptId === input.expectedAttemptId
       && entry.component === "mailbox"
       && entry.eventCode === "mailbox.imported"
     );
-    if (
-      appServerInitializationLogs.length === 1
-      && hasMailboxImport
-    ) {
+    if (initialization && hasMailboxImport) {
+      expect(initialization.redactedJson).toMatchObject({
+        codexTimingColdStartReason: "node-process-first-use",
+      });
       return lastRows;
     }
-    await sleep(100);
+    missing = [
+      !initialization && "App Server initialization",
+      !hasMailboxImport && "mailbox import",
+    ].filter(Boolean).join(", ");
+    await sleep(250);
   }
-  throw new Error(
-    `Timed out waiting for measured runtime logs after observing ${lastRows.length} rows.`,
-  );
+  throw new Error(`Timed out waiting for measured runtime logs for ${missing}.`);
 }
 
 function readRunnerPreparationLog(runtimeAttemptId: string): {
@@ -970,6 +985,9 @@ function buildSamplePercentileRecord(
     "cleanupMs",
     "dataKeyUnwrapMs",
     "decryptMs",
+    "directInvocationStartMs",
+    "directReadinessMs",
+    "directTargetSelectMs",
     "durableRootReplaceMs",
     "executionTargetHydrateMs",
     "extractMs",
@@ -989,6 +1007,10 @@ function buildSamplePercentileRecord(
     "workspaceForegroundPassToAssistantPhaseCallbackMs",
     "workspaceReadMs",
     "workspaceRestoreDoneToStagedMs",
+    "webhookToAcceptedMs",
+    "webhookToCodexMs",
+    "webhookToReadMs",
+    "webhookToTypingMs",
   ] as const;
   const result: Record<string, number> = {};
   for (const field of fields) {
@@ -1062,10 +1084,6 @@ function elapsedEpochMs(startMs: number, endMs: number): number {
 
 function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function readTrialCount(

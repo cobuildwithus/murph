@@ -17,7 +17,6 @@ import {
   createAssistantUsageId,
   type AssistantUsageRecord,
 } from "@murphai/hosted-execution/assistant-usage";
-import OpenAI from "openai";
 import type {
   Response,
   ResponseCreateParamsNonStreaming,
@@ -27,8 +26,7 @@ import {
   appendPreparedHostedMailboxEnvelopeTx,
   prepareHostedMailboxEnvelopeAppend,
   readHostedMailboxItemByDedupeKey,
-  readHostedMailboxRecentLiveConversationItemIds,
-  readHostedMailboxWakeByItemId,
+  readHostedMailboxPreviousLiveConversationWake,
 } from "../hosted-mailbox/store";
 import {
   openHostedUserSecureBoxString,
@@ -80,7 +78,11 @@ import {
   readHostedMemberRoutingRecord,
 } from "./hosted-member-routing-store";
 import { resolveHostedMemberDirectRoute } from "../hosted-routing/member-direct-route";
-import { readActiveHostedMemberAccess, readHostedRuntimeAiAccessDecision } from "./member-access";
+import {
+  hostedRuntimeAiMemberAccessSelect,
+  readActiveHostedMemberAccess,
+  readHostedRuntimeAiAccessDecision,
+} from "./member-access";
 import {
   createHostedLinqChatLookupKeyReadCandidates,
   createHostedLinqMessageLookupKeyReadCandidates,
@@ -166,47 +168,38 @@ export function readHostedLinqOpeningDeliveries(input: {
   prisma: PrismaClient | Prisma.TransactionClient;
   request: HostedLinqFirstContactAdmissionRequest;
 }) {
-  // Accepted delivery evidence survives account deletion. Only this account's
-  // lifetime can consume its opening allowance; pending current claims count too.
+  const chatKeys = Prisma.join(createHostedLinqChatLookupKeyReadCandidates(input.linqChatId));
+  const idempotencyKey = requireHostedLinqInstantFirstTurnIdempotencyLookupKey(
+    buildHostedLinqInstantFirstTurnIdempotencyKey(input.request.eventId),
+  );
+  // Replays take precedence even after the conversation advances. Check the
+  // unique key and the bounded history in one snapshot, without loading bodies.
+  // Only claims from this account's lifetime count towards the opening cap.
   return input.prisma.$queryRaw<Array<{
+    replay: boolean;
     acceptedAt: Date | null;
     messageLookupKey: string | null;
   }>>`
-    SELECT accepted_at AS "acceptedAt", message_lookup_key AS "messageLookupKey"
-    FROM hosted_linq_delivery
-    WHERE linq_chat_lookup_key IN (${Prisma.join(createHostedLinqChatLookupKeyReadCandidates(input.linqChatId))})
-      AND source_ref <> ${createHostedLinqDeliverySourceRefLookupKey(input.request.eventId)}
-      AND template = ${HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE}
-      AND attempted_at >= (SELECT created_at FROM hosted_member WHERE id = ${input.memberId})
-    LIMIT 3
+    WITH replay AS (
+      SELECT TRUE AS replay, accepted_at AS "acceptedAt", message_lookup_key AS "messageLookupKey"
+      FROM hosted_linq_delivery
+      WHERE idempotency_key = ${idempotencyKey}
+        AND linq_chat_lookup_key IN (${chatKeys})
+        AND template = ${HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE}
+        AND (accepted_at IS NOT NULL OR payload_ciphertext <> '')
+    )
+    SELECT * FROM replay
+    UNION ALL (
+      SELECT FALSE AS replay, accepted_at AS "acceptedAt", message_lookup_key AS "messageLookupKey"
+      FROM hosted_linq_delivery
+      WHERE NOT EXISTS (SELECT 1 FROM replay)
+        AND linq_chat_lookup_key IN (${chatKeys})
+        AND source_ref <> ${createHostedLinqDeliverySourceRefLookupKey(input.request.eventId)}
+        AND template = ${HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE}
+        AND attempted_at >= (SELECT created_at FROM hosted_member WHERE id = ${input.memberId})
+      LIMIT 3
+    )
   `;
-}
-
-async function hasReplayableOpeningDelivery(input: {
-  linqChatId: string;
-  prisma: PrismaClient | Prisma.TransactionClient;
-  request: HostedLinqFirstContactAdmissionRequest;
-}): Promise<boolean> {
-  const row = await input.prisma.hostedLinqDelivery.findUnique({
-    select: {
-      acceptedAt: true,
-      linqChatLookupKey: true,
-      payloadCiphertext: true,
-      template: true,
-    },
-    where: {
-      idempotencyKey: requireHostedLinqInstantFirstTurnIdempotencyLookupKey(
-        buildHostedLinqInstantFirstTurnIdempotencyKey(input.request.eventId),
-      ),
-    },
-  });
-  return Boolean(
-    row
-    && row.template === HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE
-    && createHostedLinqChatLookupKeyReadCandidates(input.linqChatId)
-      .includes(row.linqChatLookupKey ?? "")
-    && (row.acceptedAt || row.payloadCiphertext),
-  );
 }
 
 async function readHostedLinqOpeningContinuation(input: {
@@ -217,48 +210,39 @@ async function readHostedLinqOpeningContinuation(input: {
 }): Promise<OpeningContext | undefined> {
   // Replays recover the existing obligation even after the conversation advanced.
   // The persisted body is reused; this tone is never used to regenerate it.
-  if (await hasReplayableOpeningDelivery(input)) return { tone: "casual", question: "identity" };
   const prior = await readHostedLinqOpeningDeliveries(input);
+  if (prior[0]?.replay) return { tone: "casual", question: "identity" };
   if (prior.length < 1 || prior.length > 2
     || prior.some((delivery) => !delivery.acceptedAt || !delivery.messageLookupKey)) {
     return undefined;
   }
-  if (!(await readHostedRuntimeAiAccessDecision({
+  const member = await input.prisma.hostedMember.findUnique({
+    select: { ...hostedRuntimeAiMemberAccessSelect, assistantTone: true },
+    where: { id: input.memberId },
+  });
+  if (!member || !(await readHostedRuntimeAiAccessDecision({
     memberId: input.memberId,
+    memberState: member,
     prisma: input.prisma,
   })).allowed) return undefined;
-  // The immediately preceding confirmed question determines the next reply.
-  // Exact webhook replay may already have appended this inbound message.
-  const ids = await readHostedMailboxRecentLiveConversationItemIds({
+
+  const wake = await readHostedMailboxPreviousLiveConversationWake({
     availableAt: new Date(),
-    limit: 3,
+    excludeEventId: input.request.eventId,
     prisma: input.prisma,
     userId: input.memberId,
   });
-  for (const mailboxItemId of ids) {
-    const wake = await readHostedMailboxWakeByItemId({
-      mailboxItemId,
-      prisma: input.prisma,
-    });
-    if (!wake) return undefined;
-    if (wake.eventId === input.request.eventId) continue;
-    const question = prior.length === 1 ? "identity" : "aspiration";
-    if (!prior.some((delivery) => isConfirmedOpeningPredecessor(
-      wake, input, delivery.messageLookupKey!, question,
-    ))) {
-      return undefined;
-    }
-    const member = await input.prisma.hostedMember.findUnique({
-      select: { assistantTone: true },
-      where: { id: input.memberId },
-    });
-    return { tone: member?.assistantTone === "formal" ? "formal" : "casual", question };
+  const question = prior.length === 1 ? "identity" : "aspiration";
+  if (!wake || wake.eventId === input.request.eventId || !prior.some((delivery) =>
+    isConfirmedOpeningPredecessor(wake, input, delivery.messageLookupKey!, question),
+  )) {
+    return undefined;
   }
-  return undefined;
+  return { tone: member.assistantTone === "formal" ? "formal" : "casual", question };
 }
 
 function isConfirmedOpeningPredecessor(
-  wake: NonNullable<Awaited<ReturnType<typeof readHostedMailboxWakeByItemId>>>,
+  wake: NonNullable<Awaited<ReturnType<typeof readHostedMailboxPreviousLiveConversationWake>>>,
   input: { memberId: string; linqChatId: string },
   messageLookupKey: string,
   question: OpeningContext["question"],
@@ -345,15 +329,13 @@ export async function claimHostedLinqInstantFirstTurn(input: {
       }
       // The same chat lock serializes opening claims with another inbound.
       // Existing delivery rows are the cap; there is no onboarding counter.
-      if (
-        opening
-        && input.continuationMemberId
-        && (await readHostedLinqOpeningDeliveries({
+      if (opening && input.continuationMemberId) {
+        const current = await readHostedLinqOpeningDeliveries({
           ...input, memberId: input.continuationMemberId, prisma: tx,
-        })).length !== (opening.question === "identity" ? 1 : 2)
-        && !await hasReplayableOpeningDelivery({ ...input, prisma: tx })
-      ) {
-        return { kind: "unavailable" } as const;
+        });
+        if (!current[0]?.replay && current.length !== (opening.question === "identity" ? 1 : 2)) {
+          return { kind: "unavailable" } as const;
+        }
       }
       if (await releaseStaleHostedLinqInstantFirstTurnAndCheckConflictTx({
         eventId: input.request.eventId,
@@ -826,6 +808,7 @@ async function generateHostedLinqInstantFirstTurn(input: {
   const signal = input.signal
     ? AbortSignal.any([input.signal, timeoutSignal])
     : timeoutSignal;
+  const { default: OpenAI } = await import("openai");
   const openAi = new OpenAI({
     adminAPIKey: null,
     apiKey,

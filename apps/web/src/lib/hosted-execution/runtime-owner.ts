@@ -206,12 +206,18 @@ export async function requireHostedRuntimeOwnerTx(
   tx: OwnerTransaction,
   identity: HostedRuntimeIdentity,
 ): Promise<HostedRuntimeOwner> {
-  const members = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM hosted_member WHERE id = ${identity.userId} FOR UPDATE
+  // An exact attempt already exists. Make the owner lock depend on the
+  // member lock so cleanup's retained owner cannot authorize a deleted member.
+  // FOR UPDATE returns the current owner even after a wait on either row.
+  const [owner] = await tx.$queryRaw<HostedRuntimeOwner[]>`
+    SELECT ${runtimeOwnerColumns}
+    FROM hosted_runtime_owner AS owner
+    WHERE owner.user_id = (
+      SELECT id FROM hosted_member WHERE id = ${identity.userId} FOR UPDATE
+    )
+    FOR UPDATE OF owner
   `;
-  const owner = await lockHostedRuntimeOwnerRowTx(tx, identity.userId);
-  // Cleanup retains the owner row after account deletion; it is no longer authority.
-  if (!members[0] || !owner || owner.attemptId !== identity.attemptId
+  if (!owner || owner.attemptId !== identity.attemptId
     || owner.generation.toString() !== identity.generation
     || (owner.phase !== "starting" && owner.phase !== "active")) {
     throw staleRuntimeError();

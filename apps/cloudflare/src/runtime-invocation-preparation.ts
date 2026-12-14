@@ -152,7 +152,14 @@ export class RuntimeInvocationPreparation {
   }): FreshStartRuntimeInvocationPreparer {
     const preparationInputs = this.prepareInputs(input);
     let inputsSettled = false;
-    const settled = preparationInputs.then(
+    // The outer promise starts these reads. A combined standby start also
+    // needs their results. While they are pending, let the slot bind and
+    // check readiness in parallel instead of waiting to issue the first RPC.
+    const settled = preparationInputs.then((inputs) => Promise.all([
+      inputs.preparedSnapshotRestore,
+      inputs.runnerSecrets,
+      inputs.workspaceSnapshotPathHashSecret,
+    ])).then(
       () => { inputsSettled = true; },
       () => { inputsSettled = true; },
     );

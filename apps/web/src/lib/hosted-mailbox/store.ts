@@ -65,6 +65,7 @@ import {
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import {
   acquireHostedLinqChatOwnershipLockTx,
+  type HostedLinqChatOwnershipLock,
 } from "../hosted-routing/linq-chat-ownership-lock";
 import {
   decryptHostedMailboxPayloadStrings,
@@ -710,6 +711,7 @@ async function readHostedScheduledDeviceSyncRecoveryFrontierTx(input: {
  * exact local ingress-root capability used by the final append.
  */
 export async function appendHostedMailboxEnvelopeWithPreparedCryptoTx(input: {
+  linqChatLock?: HostedLinqChatOwnershipLock;
   envelope: HostedMailboxProducerEnvelope;
   expiresAt?: Date | string | null;
   itemId?: string;
@@ -760,8 +762,7 @@ export async function prepareHostedMailboxEnvelopeAppend(input: {
       )
     : null;
   const reserved = await input.prisma.$transaction(async (tx) => {
-    await assertHostedMailboxEnvelopeWorkspaceTargetTx({ envelope, tx });
-    await ensureHostedMailboxWorkspaceTx({ tx, userId: envelope.userId });
+    await ensureHostedMailboxWorkspaceTx({ envelope, tx });
     await acquireHostedMailboxDedupeAppendLockTx({
       dedupeKey: envelope.eventId,
       tx,
@@ -939,6 +940,7 @@ export async function appendPreparedHostedMailboxEnvelopeTx(input: {
 }
 
 export async function appendHostedMailboxEnvelopeWithSourceMessageTx(input: {
+  linqChatLock?: HostedLinqChatOwnershipLock;
   envelope: HostedMailboxProducerEnvelope;
   sourceMessageLookupKey: string;
   tx: HostedMailboxMutationTx;
@@ -967,6 +969,7 @@ export async function appendHostedMailboxEnvelopeWithIdentityTx(input: {
 }
 
 async function appendHostedMailboxEnvelopeInternalTx(input: {
+  linqChatLock?: HostedLinqChatOwnershipLock;
   acceptRuntimeOwnedRetiredDuplicate?: boolean;
   encryption: HostedMailboxAppendEncryptionOwner;
   envelope: HostedMailboxProducerEnvelope;
@@ -976,11 +979,7 @@ async function appendHostedMailboxEnvelopeInternalTx(input: {
   tx: HostedMailboxMutationTx;
 }): Promise<AppendHostedMailboxItemInternalResult> {
   const envelope = input.envelope;
-  await assertHostedMailboxEnvelopeWorkspaceTargetTx({
-    envelope,
-    tx: input.tx,
-  });
-  await ensureHostedMailboxWorkspaceTx({ tx: input.tx, userId: envelope.userId });
+  await ensureHostedMailboxWorkspaceTx({ envelope, linqChatLock: input.linqChatLock, tx: input.tx });
   const encodedPayload = serializeHostedMailboxPayload(envelope);
   const lane = resolveHostedMailboxLaneForKind(envelope.kind);
   const assistantInputLookupKey = envelope.kind === "conversation.message"
@@ -1104,71 +1103,73 @@ function hasSameMealPhotoCapture(
 }
 
 async function ensureHostedMailboxWorkspaceTx(input: {
-  tx: HostedMailboxMutationTx;
-  userId: string;
-}): Promise<void> {
-  // An empty-update upsert issues three reads. Read only existence, and avoid
-  // an insert on the warm path: even ON CONFLICT DO NOTHING can wait behind a
-  // concurrent checkpoint update to an existing row.
-  const existing = await input.tx.hostedWorkspace.findUnique({
-    select: { userId: true },
-    where: { userId: input.userId },
-  });
-  if (!existing) {
-    await input.tx.hostedWorkspace.createMany({
-      data: [{ userId: input.userId }],
-      skipDuplicates: true,
-    });
-  }
-}
-
-async function assertHostedMailboxEnvelopeWorkspaceTargetTx(input: {
   envelope: HostedMailboxProducerEnvelope;
+  linqChatLock?: HostedLinqChatOwnershipLock;
   tx: HostedMailboxMutationTx;
 }): Promise<void> {
-  if (input.envelope.kind !== "conversation.message") {
-    return;
-  }
-
-  const message = input.envelope.message;
-  if (message.channel === "linq") {
-    const authority = message.routeAuthority;
-    const ownsMessageTarget = authority?.channel === "linq"
-      && authority.containerMemberId === input.envelope.userId
-      && authority.threadId === message.linqMessage.chatId;
-    if (message.linqMessage.threadIsDirect === false && !ownsMessageTarget) {
+  const { envelope, tx } = input;
+  const userId = envelope.userId;
+  if (envelope.kind === "conversation.message" && envelope.message.channel === "linq") {
+    const { linqMessage, routeAuthority } = envelope.message;
+    const ownsMessageTarget = routeAuthority?.channel === "linq"
+      && routeAuthority.containerMemberId === userId
+      && routeAuthority.threadId === linqMessage.chatId;
+    if (linqMessage.threadIsDirect === false && !ownsMessageTarget) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
 
     await acquireHostedLinqChatOwnershipLockTx({
-      chatId: message.linqMessage.chatId,
-      tx: input.tx,
+      chatId: linqMessage.chatId,
+      held: input.linqChatLock,
+      tx,
     });
-    const threadIdentityLookupKeys =
-      createHostedExternalThreadIdentityLookupKeyReadCandidates({
-        channel: "linq",
-        threadId: message.linqMessage.chatId,
-      });
-    const route = await input.tx.hostedThreadRoute.findFirst({
-      select: {
-        containerMemberId: true,
-      },
-      where: {
-        channel: "linq",
-        threadIdentityLookupKey: {
-          in: threadIdentityLookupKeys,
-        },
-      },
+    const keys = createHostedExternalThreadIdentityLookupKeyReadCandidates({
+      channel: "linq",
+      threadId: linqMessage.chatId,
     });
-    if (route && (!ownsMessageTarget || route.containerMemberId !== input.envelope.userId)) {
+    // Keep a fresh post-lock route check, including writes by this transaction.
+    // Read workspace existence in the same snapshot without locking checkpoints.
+    const [target] = await tx.$queryRaw<Array<{
+      containerMemberId: string | null;
+      workspaceExists: boolean;
+    }>>`SELECT
+      (SELECT container_member_id FROM hosted_thread_route
+       WHERE channel = 'linq' AND thread_identity_lookup_key = ANY(${keys}::text[])
+       LIMIT 1) AS "containerMemberId",
+      EXISTS (SELECT 1 FROM hosted_workspace WHERE user_id = ${userId}) AS "workspaceExists"
+    `;
+    if (!target) throwHostedMailboxGroupWorkspaceTargetMismatch();
+    if (target.containerMemberId !== null && (!ownsMessageTarget || target.containerMemberId !== userId)) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
-    if (!route && (message.linqMessage.threadIsDirect === false || authority)) {
+    if (target.containerMemberId === null && (linqMessage.threadIsDirect === false || routeAuthority)) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
-    return;
+    if (target.workspaceExists) return;
+  } else {
+    if (envelope.kind === "conversation.message") {
+      await assertHostedEmailMailboxWorkspaceTargetTx({ envelope, tx });
+    }
+    const existing = await tx.hostedWorkspace.findUnique({
+      select: { userId: true },
+      where: { userId },
+    });
+    if (existing) return;
   }
 
+  // Even ON CONFLICT DO NOTHING can wait behind a concurrent checkpoint.
+  // Only issue it on a cold miss.
+  await tx.hostedWorkspace.createMany({
+    data: [{ userId }],
+    skipDuplicates: true,
+  });
+}
+
+async function assertHostedEmailMailboxWorkspaceTargetTx(input: {
+  envelope: HostedExecutionConversationMessageWake;
+  tx: HostedMailboxMutationTx;
+}): Promise<void> {
+  const message = input.envelope.message;
   if (message.channel !== "email") {
     return;
   }
@@ -1976,44 +1977,28 @@ export async function readHostedMailboxLiveItemById(input: {
     : null;
 }
 
-export async function readHostedMailboxRecentLiveConversationItemIds(input: {
+export async function readHostedMailboxPreviousLiveConversationWake(input: {
   availableAt: Date;
-  limit: number;
+  excludeEventId: string;
   prisma?: HostedMailboxStoreClient;
   userId: string;
-}): Promise<string[]> {
+}): Promise<HostedExecutionWake | null> {
   const prisma = input.prisma ?? getPrisma();
-  const userId = requireNonEmptyString(
-    input.userId,
-    "Hosted mailbox userId",
-  );
-  if (
-    !Number.isSafeInteger(input.limit) ||
-    input.limit <= 0 ||
-    input.limit > 100
-  ) {
-    throw new ContractValidationError(
-      "Hosted mailbox recent conversation limit must be between 1 and 100.",
-    );
-  }
-
-  const records = await prisma.hostedMailboxItem.findMany({
-    orderBy: {
-      laneSeq: "desc",
-    },
-    select: {
-      id: true,
-    },
-    take: input.limit,
+  // Conversation appends use the event ID as their unique per-member dedupe
+  // key. Skip only that replay, never an intervening message on another chat.
+  const record = await prisma.hostedMailboxItem.findFirst({
+    orderBy: { laneSeq: "desc" },
     where: {
       ...buildHostedMailboxLiveItemWhere(input.availableAt),
+      dedupeKey: { not: requireNonEmptyString(input.excludeEventId, "Hosted mailbox event id") },
       kind: "conversation.message",
       lane: "conversation",
-      userId,
+      userId: requireNonEmptyString(input.userId, "Hosted mailbox userId"),
     },
   });
-
-  return records.map((record) => record.id);
+  return readHostedMailboxItemWake(prisma, record
+    ? projectHostedMailboxItem(record, { payloadAvailabilityAt: input.availableAt })
+    : null);
 }
 
 export async function fetchHostedMailboxPayload(input: {

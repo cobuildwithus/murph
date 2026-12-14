@@ -896,6 +896,8 @@ function createUsageResetPrismaFixture(input: {
     hostedMember: {
       findUnique: vi.fn(async () => ({
         ...activeMember,
+        hostedMailboxItems: [],
+        routing: { memberId: MEMBER_ID },
         accountGroupMemberships: [],
         billingRef: null,
         consentGrants: [],

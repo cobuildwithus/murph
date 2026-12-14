@@ -25,6 +25,7 @@ import {
   activeHostedMemberAccessWhere,
   readActiveHostedMemberAccess,
   readHostedRuntimeAiAccessDecision,
+  readHostedRuntimeAiMemberForMailboxEventTx,
 } from "./member-access";
 import {
   hostedOnboardingError,
@@ -228,8 +229,10 @@ import {
 import {
   getHostedDomainRootUnwrapCache,
 } from "../hosted-crypto/domain-root-unwrap-cache";
+import { requireHostedMailboxLane } from "../hosted-mailbox/projection";
 import {
   acquireHostedLinqChatOwnershipLockTx,
+  type HostedLinqChatOwnershipLock,
 } from "../hosted-routing/linq-chat-ownership-lock";
 import { getHostedOnboardingEnvironment } from "./runtime";
 
@@ -829,6 +832,7 @@ function requirePreparedHostedLinqDirectIngressRoot(input: {
 }
 
 async function appendHostedLinqDirectMailboxEnvelopeTx(input: {
+  linqChatLock: HostedLinqChatOwnershipLock;
   envelope: ReturnType<typeof buildHostedLinqConversationWakeForMailbox>;
   prepared: PreparedHostedLinqDirectMailboxPayloadRoot | null;
   sourceMessageLookupKey: string;
@@ -1362,7 +1366,7 @@ async function lockHostedLinqMessageChatOwnershipTx(input: {
     });
   // Preserve participant -> chat -> member, including while signup holds the
   // participant lock. The route read below gets its own post-lock snapshot.
-  await acquireHostedLinqChatOwnershipLockTx({
+  return acquireHostedLinqChatOwnershipLockTx({
     chatId: summary.chatId,
     ...(lockParticipant ? { participantContact } : {}),
     tx: input.prisma,
@@ -1415,7 +1419,7 @@ export async function planHostedOnboardingLinqWebhook(
       retryAfterGroupLineMoveAdoption: input.preparedGroupLineMove.retryAfterAdoption };
   }
 
-  await lockHostedLinqMessageChatOwnershipTx({ context, prisma: input.prisma });
+  const linqChatLock = await lockHostedLinqMessageChatOwnershipTx({ context, prisma: input.prisma });
   await assertHostedLinqMessageChatNotLeftTx({ messageEvent, prisma: input.prisma });
 
   const directMailboxPreparationProvided = Object.prototype.hasOwnProperty.call(
@@ -1792,6 +1796,7 @@ export async function planHostedOnboardingLinqWebhook(
   if (existingMember && existingMemberEffectiveActive) {
     return planHostedLinqActiveMemberDirectWebhook({
       context,
+      linqChatLock,
       existingMember,
       existingMemberEffectiveActive,
       existingMemberMatch,
@@ -1924,8 +1929,14 @@ async function admitHostedLinqExistingDirectMemberTx(admission: {
   if (!preparedDirectMailboxControlAuthority) {
     await lockHostedMemberRow(input.prisma, existingMember.id);
   }
+  const { existingMailboxItem, memberState } = await readHostedRuntimeAiMemberForMailboxEventTx({
+    dedupeKey: input.event.event_id,
+    prisma: input.prisma,
+    userId: existingMember.id,
+  });
   const exactMemberAccess = await readHostedRuntimeAiAccessDecision({
     memberId: existingMember.id,
+    memberState,
     noticeSeed: input.event.event_id,
     now: new Date(occurredAt),
     prisma: input.prisma,
@@ -1937,11 +1948,6 @@ async function admitHostedLinqExistingDirectMemberTx(admission: {
   // The committed mailbox row is the canonical classification for this exact
   // member/event pair. Repair its wake before mutable Family, group, quota, or
   // routing state can reinterpret a provider redelivery.
-  const existingMailboxItem = await readHostedMailboxItemByDedupeKey({
-    dedupeKey: input.event.event_id,
-    prisma: input.prisma,
-    userId: existingMember.id,
-  });
   if (existingMailboxItem) {
     return logHostedLinqWebhookPlannerDecisionAndReturn(
       buildActiveMemberDirectPlan({
@@ -1953,9 +1959,6 @@ async function admitHostedLinqExistingDirectMemberTx(admission: {
           ok: true,
           reason: "duplicate-webhook-event",
         },
-        // No checkpoint on the duplicate read: this transaction did not run
-        // the append-path workspace ensure, so the retry keeps the legacy
-        // signal path that repairs a missing workspace row.
         wakeHandoffs: [{
           conversationIsGroup: resolveHostedLinqThreadIsDirect(messageEvent) === false,
           eventId: input.event.event_id,
@@ -1963,6 +1966,13 @@ async function admitHostedLinqExistingDirectMemberTx(admission: {
           mailboxItemId: existingMailboxItem.id,
           source: "linq",
           userId: existingMember.id,
+          wakeMailboxCheckpoint: {
+            // The receipt proves the pointer alone. Recheck active access and
+            // repair a missing workspace before the signal or direct hint.
+            ensureWorkspace: true,
+            lane: requireHostedMailboxLane(existingMailboxItem.lane),
+            laneSeq: existingMailboxItem.laneSeq.toString(),
+          },
         }],
       }),
       buildHostedLinqWebhookPlannerDetails(input.event, context, {
@@ -2529,6 +2539,7 @@ async function planHostedLinqFallbackSignupTx({
 }
 
 async function planHostedLinqActiveMemberDirectWebhook(input: {
+  linqChatLock: HostedLinqChatOwnershipLock;
   context: ReturnType<typeof resolveHostedOnboardingLinqMessageContext>;
   existingMember: HostedMemberCoreState;
   existingMemberEffectiveActive: boolean;
@@ -2741,6 +2752,7 @@ async function planHostedLinqActiveMemberDirectWebhook(input: {
   );
   const mailboxAppend = await appendHostedLinqDirectMailboxEnvelopeTx({
     envelope: mailboxWake,
+    linqChatLock: input.linqChatLock,
     prepared: preparedDirectMailbox,
     sourceMessageLookupKey,
     tx: plannerInput.prisma,

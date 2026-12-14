@@ -73,11 +73,7 @@ export async function maybeHandoffHostedExecutionWebhookWake(input: {
     && wakeMailboxCheckpoint.lane.length > 0
     && typeof wakeMailboxCheckpoint.laneSeq === "string"
     && wakeMailboxCheckpoint.laneSeq.length > 0
-      ? {
-          lane: wakeMailboxCheckpoint.lane,
-          laneSeq: wakeMailboxCheckpoint.laneSeq,
-          userId,
-        }
+      ? { ...wakeMailboxCheckpoint, userId }
       : undefined;
 
   const handoffTiming = startHostedOnboardingTiming(

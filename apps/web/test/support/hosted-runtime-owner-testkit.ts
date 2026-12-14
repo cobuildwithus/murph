@@ -23,6 +23,23 @@ export async function readPostgresRuntimeIdentityForTest(environment: NodeJS.Pro
   } finally { await client.end(); }
 }
 
+/** After the local stack stops, the cold fixture discards its entire slot
+ * store. Do not leave an assignment to a destroyed slot in the retained DB. */
+export async function detachStoppedBenchmarkSlotForTest(environment: NodeJS.ProcessEnv, userId: string): Promise<bigint> {
+  const client = localTestClient(environment);
+  try {
+    await client.connect();
+    const result = await client.query<{ generation: string }>(`
+      UPDATE hosted_runtime_owner
+      SET runner_container_name = NULL, allocation_id = NULL, updated_at = now()
+      WHERE user_id = $1 AND phase = 'idle' AND attempt_id IS NULL
+      RETURNING generation::text
+    `, [userId]);
+    if (!result.rows[0]) throw new Error("Cold-start setup requires a stopped, idle runtime.");
+    return BigInt(result.rows[0].generation);
+  } finally { await client.end(); }
+}
+
 /** Deliberate fault injection into the actual admission owner. The local-only
  * database guard prevents this test API from targeting a hosted database. */
 export async function startStuckPostgresRuntimeForTest(environment: NodeJS.ProcessEnv, userId: string, startedAgoMs = 0) {

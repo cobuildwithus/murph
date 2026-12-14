@@ -984,6 +984,7 @@ function createPrisma(input: {
       return {
         accountGroupMemberships: [],
         billingStatus: HostedBillingStatus.active,
+        hostedMailboxItems: [],
         consentGrants:
           where.id === "member_active_participant_123"
             ? [{

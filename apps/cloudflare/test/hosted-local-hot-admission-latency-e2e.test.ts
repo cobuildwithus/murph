@@ -20,6 +20,7 @@ import {
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
+  measureLinqChatSignals,
   startHostedLocalLinqStub,
   type HostedLocalLinqStub,
 } from "./helpers/hosted-local-linq-support.js";
@@ -62,8 +63,11 @@ describe("hosted local hot admission benchmark", () => {
       },
       assistantProviderMode: "stub",
       assistantProviderStubModelId: "gpt-6.2-sol",
+      // Seeding the encrypted workspace writes one local R2 locator marker.
+      faultInjection: true,
       persistDirPrefix: "murph-hosted-local-hot-admission-",
       requiredRunnerEnvProfile: "linq",
+      resetLocalDatabase: false,
       scenarioLabel: "Local hosted hot admission benchmark",
       streamLogs: false,
       testControls: true,
@@ -72,6 +76,7 @@ describe("hosted local hot admission benchmark", () => {
     await scenario.seedActiveHostedLinqMember({ homePhone, memberId, memberPhone });
     await scenario.bindActiveHostedLinqHomeChat({ chatId, memberId, recipientPhone: memberPhone });
     await seedVault(scenario, memberId);
+    expect(scenario.harness.interventionCount).toBe(1);
     process.stdout.write("Hot admission benchmark: workspace seeded; starting warm-up.\n");
     const samples: Record<string, number>[] = [];
     let attempt: string | null = null;
@@ -79,7 +84,9 @@ describe("hosted local hot admission benchmark", () => {
       const text = `Hot admission sample ${index}.`;
       const reply = `Acknowledged sample ${index}.`;
       const eventId = `evt_hot_admission_${run}_${index}`;
-      const baselineCount = linq.countObservedSends(`/chats/${chatId}/messages`);
+      const replyPath = `/chats/${chatId}/messages`;
+      const baselineCount = linq.countObservedSends(replyPath);
+      expect(baselineCount).toBe(index);
       scenario.queueAssistantResponses([reply], { matchInputContains: text });
       const body = JSON.stringify(buildHostedLinqInboundEvent(memberId, chatId, {
         eventId,
@@ -88,6 +95,7 @@ describe("hosted local hot admission benchmark", () => {
       }));
       const timestamp = String(Math.floor(Date.now() / 1000));
       const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+      const webhookStartedAt = Date.now();
       const response = await fetch(`${scenario.harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
         method: "POST",
         headers: {
@@ -100,7 +108,7 @@ describe("hosted local hot admission benchmark", () => {
       expect(response.status).toBe(202);
       const sent = await linq.waitForAdditionalSend({
         baselineCount,
-        expectedPath: `/chats/${chatId}/messages`,
+        expectedPath: replyPath,
         scenario,
         userId: memberId,
       });
@@ -118,11 +126,22 @@ describe("hosted local hot admission benchmark", () => {
       if (index >= 2) {
         expect(Date.parse(trace.runtimePhaseStartedAt!)).toBeLessThan(accepted);
         expect(trace.phaseBreakdown?.orchestration?.activeWakeAccepted).toBe(true);
+        expect(provider).toBeGreaterThanOrEqual(webhookStartedAt);
+        expect(sent.observedAtEpochMs).toBeGreaterThanOrEqual(provider);
         const sample: Record<string, number> = {
+          ...measureLinqChatSignals({
+            chatId,
+            deliveredAt: sent.observedAtEpochMs,
+            requests: linq.observedRequests,
+            startedAt: webhookStartedAt,
+          }),
           acceptedToStagedMs: staged - accepted,
           stagedToCodexMs: provider - staged,
           acceptedToCodexMs: provider - accepted,
         };
+        addSlice(sample, "webhookToAcceptedMs", accepted, webhookStartedAt);
+        addSlice(sample, "webhookToCodexMs", provider, webhookStartedAt);
+        addSlice(sample, "webhookToDeliveryMs", sent.observedAtEpochMs, webhookStartedAt);
         const p = trace.phaseBreakdown;
         addSlice(sample, "acceptedToSignalMs", Date.parse(trace.temporalSignalAcceptedAt!), accepted);
         addSlice(sample, "acceptedToWakeMs", p?.wake?.runtimeWakeNotifiedAtEpochMs, accepted);
@@ -142,7 +161,9 @@ describe("hosted local hot admission benchmark", () => {
       // so the next sample measures a new hot turn rather than active steering.
       await waitForAssistantPassFinished(scenario, memberId, trace);
       await sleep(300);
+      expect(linq.countObservedSends(replyPath)).toBe(baselineCount + 1);
     }
+    expect(scenario.harness.interventionCount).toBe(1);
     const summary: Record<string, { count: number; mean: number; p50: number; p95: number }> = {};
     for (const key of new Set(samples.flatMap((sample) => Object.keys(sample)))) {
       const values = samples.flatMap((sample) => typeof sample[key] === "number" ? [sample[key]!] : []).sort((a, b) => a - b);
@@ -184,15 +205,24 @@ async function waitForAssistantPassFinished(
 }
 
 async function waitForTrace(active: HostedLocalFullStackScenario, userId: string, mailboxItemId: string) {
-  const deadline = Date.now() + 30_000;
+  // Telemetry can flush after delivery. The wait stays outside each sample.
+  const deadline = Date.now() + 90_000;
+  let missing = "staged input";
   while (Date.now() < deadline) {
     try {
       const trace = await readHostedIngressLatencyTraceForTest({ environment: active.runtimeEnv, userId, mailboxItemId });
-      if (trace.providerStartAt && trace.runtimeAttemptId && trace.runtimePhaseStartedAt && trace.phaseBreakdown?.assistant?.assistantInputAcceptedForExecutionAtEpochMs) return trace;
+      if (trace.providerStartAt && trace.runtimeAttemptId && trace.runtimePhaseStartedAt
+          && trace.phaseBreakdown?.assistant?.assistantInputAcceptedForExecutionAtEpochMs) return trace;
+      missing = [
+        !trace.providerStartAt && "provider start",
+        !trace.runtimeAttemptId && "attempt",
+        !trace.runtimePhaseStartedAt && "runtime start",
+        !trace.phaseBreakdown?.assistant?.assistantInputAcceptedForExecutionAtEpochMs && "execution",
+      ].filter(Boolean).join(", ");
     } catch { /* Best-effort telemetry can arrive after delivery. */ }
-    await sleep(100);
+    await sleep(250);
   }
-  throw new Error("Hot admission benchmark timed out waiting for complete timing evidence.");
+  throw new Error(`Hot admission benchmark timed out waiting for ${missing}.`);
 }
 
 async function seedVault(active: HostedLocalFullStackScenario, userId: string): Promise<void> {

@@ -170,9 +170,6 @@ import {
   maybeHandoffHostedExecutionWebhookWake,
 } from "./webhook-service-wake";
 import {
-  signalHostedPhoneCallResultNotificationRecovery,
-} from "../phone-calls/reconciliation-workflow-start";
-import {
   assertHostedThreadRouteEgressAuthority,
   markHostedLinqThreadRouteParticipantAdditionPendingTx,
   readHostedThreadRouteByThreadIdentity,
@@ -193,10 +190,10 @@ import {
 import {
   createHostedPhoneLookupKey,
 } from "./contact-privacy";
+import { hostedMemberRoutingStateSelect } from "./hosted-member-routing-state";
 import { readUnchangedHostedLinqHomeRoute } from "./hosted-member-routing-linq";
 import {
   projectHostedMemberRoutingState,
-  readHostedMemberRoutingRecord,
   readHostedMemberRoutingControlRootKeyIds,
   resolveHostedMemberCoreByTelegramUserId,
   type HostedMemberRoutingRecord,
@@ -206,7 +203,7 @@ import {
   isHostedMemberSuspended,
 } from "./entitlement";
 import {
-  readActiveHostedMemberAccess,
+  readHostedMemberAccessWithRouting,
   readHostedRuntimeAiAccessDecision,
 } from "./member-access";
 import {
@@ -2356,8 +2353,12 @@ async function rearmHostedPhoneCallResultRecoveriesAfterCommitRequired(input: {
   prisma: PrismaClient;
   memberIds: readonly string[];
 }): Promise<void> {
-  const memberIds = [...new Set(input.memberIds)];
-  for (const memberId of memberIds) {
+  if (input.memberIds.length === 0) {
+    return;
+  }
+  const { signalHostedPhoneCallResultNotificationRecovery } =
+    await import("../phone-calls/reconciliation-workflow-start");
+  for (const memberId of new Set(input.memberIds)) {
     await signalHostedPhoneCallResultNotificationRecovery({
       memberId,
       prisma: input.prisma,
@@ -3238,13 +3239,10 @@ async function prepareHostedLinqDirectMailboxPayloadRoot(input: {
   }
 
   const context = resolveHostedOnboardingLinqMessageContext(input.event);
-  const accessAllowed = await readActiveHostedMemberAccess({
+  const { accessAllowed, routingRecord } = await readHostedMemberAccessWithRouting({
     memberId,
     prisma: input.prisma,
-  });
-  const routingRecord = await readHostedMemberRoutingRecord({
-    memberId,
-    prisma: input.prisma,
+    routingSelect: hostedMemberRoutingStateSelect,
   });
   const preparedFamilyInvite = context.participantContact?.kind === "phone"
     ? await resolveHostedFamilyPhoneInvitePreparation({

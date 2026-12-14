@@ -63,6 +63,12 @@ vi.mock("@/src/lib/hosted-onboarding/member-access", async (importOriginal) => {
     readActiveHostedMemberAccess: async (
       input: Parameters<typeof actual.readActiveHostedMemberAccess>[0],
     ) => await actual.readActiveHostedMemberAccessState(input) !== null,
+    readHostedMemberAccessWithRouting: async (
+      input: Parameters<typeof actual.readHostedMemberAccessWithRouting>[0],
+    ) => ({
+      accessAllowed: await actual.readActiveHostedMemberAccessState(input) !== null,
+      routingRecord: await mocks.readHostedMemberRoutingRecord({ memberId: input.memberId, prisma: input.prisma }),
+    }),
   };
 });
 
@@ -1502,6 +1508,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       id: "hgrpm_web_joined",
     });
     prisma.hostedMember.findUnique.mockResolvedValue({
+      hostedMailboxItems: [],
       accountGroupMemberships: [],
       billingStatus: HostedBillingStatus.not_started,
       suspendedAt: null,
@@ -1808,12 +1815,14 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
     });
     prisma.hostedMember.findUnique
       .mockResolvedValueOnce({
+        hostedMailboxItems: [],
         accountGroupMemberships: [],
         billingStatus: HostedBillingStatus.active,
         suspendedAt: null,
         threadContainer: null,
       })
       .mockResolvedValueOnce({
+        hostedMailboxItems: [],
         accountGroupMemberships: [],
         billingStatus: HostedBillingStatus.not_started,
         suspendedAt: null,
@@ -1822,6 +1831,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       // The new product projection also denies before the home-route lock.
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
+        hostedMailboxItems: [],
         accountGroupMemberships: [],
         billingStatus: HostedBillingStatus.active,
         suspendedAt: null,
@@ -2054,7 +2064,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
   });
 
   it("repairs duplicate active-member Linq wakes without recounting or appending input", async () => {
-    const prisma = createPrismaStub();
+    const prisma = createPrismaStub({ id: "mailbox_evt_123", lane: "conversation", laneSeq: 8n });
     mocks.getPrisma.mockReturnValue(prisma);
     mocks.lookupHostedMemberIdentityByPhoneNumber.mockResolvedValue({
       core: {
@@ -2067,9 +2077,6 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       linqChatId: "chat_123",
       linqRecipientPhone: "+15550000000",
       memberId: "member_123",
-    });
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
-      id: "mailbox_evt_123",
     });
 
     const response = await handleHostedOnboardingLinqWebhook({
@@ -2092,6 +2099,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       abortSignal: expect.any(AbortSignal),
       expectedUserId: "member_123",
       mailboxItemId: "mailbox_evt_123",
+      knownCheckpoint: { ensureWorkspace: true, lane: "conversation", laneSeq: "8", userId: "member_123" },
     });
     expect(mocks.materializePendingHostedGroupJoinConfirmationsBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
@@ -2107,7 +2115,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
   });
 
   it("dedupes active-member Linq replays after preflight and before route mutation", async () => {
-    const prisma = createPrismaStub();
+    const prisma = createPrismaStub({ id: "mailbox_evt_123", lane: "conversation", laneSeq: 8n });
     mocks.getPrisma.mockReturnValue(prisma);
     mocks.lookupHostedMemberIdentityByPhoneNumber.mockResolvedValue({
       core: {
@@ -2115,9 +2123,6 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
         id: "member_123",
         suspendedAt: null,
       },
-    });
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
-      id: "mailbox_evt_123",
     });
     const response = await handleHostedOnboardingLinqWebhook({
       rawBody: buildLinqMessageWebhookBody({
@@ -2134,11 +2139,17 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       ok: true,
       reason: "duplicate-webhook-event",
     });
-    expect(mocks.readHostedMailboxItemByDedupeKey).toHaveBeenCalledWith({
-      dedupeKey: "evt_123",
-      prisma,
-      userId: "member_123",
+    expect(prisma.hostedMember.findUnique).toHaveBeenCalledWith({
+      select: expect.objectContaining({
+        hostedMailboxItems: {
+          select: { id: true, lane: true, laneSeq: true },
+          take: 1,
+          where: { dedupeKey: "evt_123" },
+        },
+      }),
+      where: { id: "member_123" },
     });
+    expect(mocks.readHostedMailboxItemByDedupeKey).not.toHaveBeenCalled();
     expect(mocks.projectHostedMemberRoutingState).toHaveBeenCalledTimes(1);
     expect(mocks.acquireHostedMemberHomeLinqRouteLockTx).not.toHaveBeenCalled();
     expect(mocks.upsertHostedMemberHomeLinqBindingTx).not.toHaveBeenCalled();
@@ -2150,6 +2161,7 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       abortSignal: expect.any(AbortSignal),
       expectedUserId: "member_123",
       mailboxItemId: "mailbox_evt_123",
+      knownCheckpoint: { ensureWorkspace: true, lane: "conversation", laneSeq: "8", userId: "member_123" },
     });
   });
 });
@@ -2224,7 +2236,7 @@ function readRawQuerySql(query: TemplateStringsArray | { sql?: string }): string
     : ("sql" in query && typeof query.sql === "string" ? query.sql : "");
 }
 
-function createPrismaStub() {
+function createPrismaStub(receipt?: { id: string; lane: string; laneSeq: bigint }) {
   const prisma = {
     hostedLinqGroupLeave: { findFirst: vi.fn().mockResolvedValue(null) },
     $executeRaw: vi.fn().mockResolvedValue([]),
@@ -2311,6 +2323,7 @@ function createPrismaStub() {
       // Unified access read (readActiveHostedMemberAccess): member_123 is a
       // direct-paid active member with no sponsorships.
       findUnique: vi.fn().mockResolvedValue({
+        hostedMailboxItems: receipt ? [receipt] : [],
         accountGroupMemberships: [],
         billingStatus: HostedBillingStatus.active,
         suspendedAt: null,

@@ -24,6 +24,7 @@ export function assertSingleSuccessfulColdStartAttempt(
   runtimeLogs: readonly ColdStartRuntimeLog[],
   successfulAttemptId: string,
   workspaceWriteFenceGeneration: string,
+  priorGeneration = 0n,
 ): void {
   const failedLog = runtimeLogs.find((entry) =>
     entry.level === "error" || entry.phase === "error"
@@ -35,10 +36,17 @@ export function assertSingleSuccessfulColdStartAttempt(
   const attemptIds = new Set(
     runtimeLogs.flatMap((entry) => entry.attemptId ? [entry.attemptId] : []),
   );
+  const nextGeneration = workspaceWriteFenceGeneration === String(priorGeneration + 1n);
   if (attemptIds.size !== 1 || !attemptIds.has(successfulAttemptId)) {
-    throw new Error("Cold-start benchmark observed more than one runtime attempt.");
+    const other = runtimeLogs.filter(entry => entry.attemptId && entry.attemptId !== successfulAttemptId);
+    throw new Error("Cold-start benchmark expected exactly one runtime attempt. " + JSON.stringify({
+      attempts: attemptIds.size,
+      nextGeneration,
+      otherInvocation: other.some(entry => entry.phase === "invoke"),
+      otherMailboxActivity: other.some(entry => entry.component === "mailbox"),
+    }));
   }
-  if (workspaceWriteFenceGeneration !== "1") {
+  if (!nextGeneration) {
     throw new Error("Cold-start benchmark observed a recovered fresh runtime generation.");
   }
 }
@@ -46,6 +54,7 @@ export function assertSingleSuccessfulColdStartAttempt(
 export function assertEstablishedR2ColdStartAttempt(input: {
   expectedEncryptedBytes: number;
   expectedPlainBytes: number;
+  priorGeneration?: bigint;
   runtimeLogs: readonly ColdStartRuntimeLog[];
   successfulAttemptId: string;
   trace: ColdStartLatencyTrace;
@@ -55,6 +64,7 @@ export function assertEstablishedR2ColdStartAttempt(input: {
     input.runtimeLogs,
     input.successfulAttemptId,
     input.workspaceWriteFenceGeneration,
+    input.priorGeneration,
   );
 
   if (input.trace.runtimeAttemptId !== input.successfulAttemptId) {

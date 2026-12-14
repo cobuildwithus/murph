@@ -146,16 +146,6 @@ vi.mock("@/src/lib/hosted-crypto/domain-root-store", async (importOriginal) => {
   };
 });
 
-vi.mock("@/src/lib/hosted-onboarding/member-access", async (importOriginal) => {
-  const actual = await importOriginal<
-    typeof import("@/src/lib/hosted-onboarding/member-access")
-  >();
-  return {
-    ...actual,
-    readActiveHostedMemberAccess: vi.fn(async () => true),
-  };
-});
-
 vi.mock("@/src/lib/hosted-onboarding/family-plan", async (importOriginal) => {
   const actual = await importOriginal<
     typeof import("@/src/lib/hosted-onboarding/family-plan")
@@ -407,6 +397,10 @@ function buildPrewarmPrisma() {
     },
     hostedMemberIdentity: {
       findUnique: vi.fn<() => Promise<unknown>>(async () => null),
+    },
+    $queryRaw: vi.fn(async () => []),
+    hostedMember: {
+      findUnique: vi.fn<() => Promise<unknown>>(async () => ({ routing: null })),
     },
     hostedMemberRouting: {
       findUnique: vi.fn<() => Promise<unknown>>(async () => null),
@@ -696,7 +690,7 @@ describe("hosted Linq mailbox payload root prewarm", () => {
         };
       });
       const prisma = buildPrewarmPrisma();
-      prisma.hostedMemberRouting.findUnique.mockResolvedValue({
+      prisma.hostedMember.findUnique.mockResolvedValue({ routing: {
         linqChatIdEncrypted,
         linqChatLookupKey: null,
         linqHomeLineAssignedAt: null,
@@ -716,7 +710,7 @@ describe("hosted Linq mailbox payload root prewarm", () => {
         replyAliasLookupKey: null,
         telegramUserIdEncrypted: null,
         telegramUserLookupKey: null,
-      });
+      } });
 
       await expect(handleHostedOnboardingLinqWebhook({
         prisma: prisma as never,
@@ -987,7 +981,7 @@ describe("hosted Linq mailbox payload root prewarm", () => {
         };
       });
       const prisma = buildPrewarmPrisma();
-      prisma.hostedMemberRouting.findUnique.mockResolvedValue({
+      prisma.hostedMember.findUnique.mockResolvedValue({ routing: {
         ...privateColumns,
         linqChatLookupKey: null,
         linqHomeLineAssignedAt: null,
@@ -1002,7 +996,7 @@ describe("hosted Linq mailbox payload root prewarm", () => {
         pendingLinqRecipientPhoneLookupKey: null,
         replyAliasLookupKey: null,
         telegramUserLookupKey: null,
-      });
+      } });
 
       await expect(handleHostedOnboardingLinqWebhook({
         prisma: prisma as never,
@@ -1175,6 +1169,59 @@ describe("hosted Linq mailbox payload root prewarm", () => {
       })).rejects.toBeInstanceOf(RequestInputError);
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
       expect(calls).not.toContain("prepare-route");
+    });
+
+    it("uses the active access snapshot even when the member has no route", async () => {
+      const { readHostedThreadRouteByThreadIdentity } = await import("@/src/lib/hosted-routing/thread-route-store");
+      vi.mocked(readHostedThreadRouteByThreadIdentity).mockResolvedValueOnce(null);
+      const prisma = buildPrewarmPrisma();
+      await handleHostedOnboardingLinqWebhook({
+        prisma: prisma as never,
+        rawBody: buildLinqMessageWebhookBody({ chatIsGroup: false }),
+        signature: null,
+        timestamp: null,
+      });
+      expect(prisma.hostedMember.findUnique).toHaveBeenCalledExactlyOnceWith({
+        select: { routing: { select: expect.objectContaining({ memberId: true }) } },
+        where: expect.objectContaining({ suspendedAt: null, OR: expect.any(Array) }),
+      });
+      expect(prisma.hostedMemberRouting.findUnique).not.toHaveBeenCalled();
+      expect(prisma.$transaction).toHaveBeenCalledOnce();
+    });
+
+    it("still reads routing for an inactive member outside the planner transaction", async () => {
+      const { readHostedThreadRouteByThreadIdentity } = await import("@/src/lib/hosted-routing/thread-route-store");
+      vi.mocked(readHostedThreadRouteByThreadIdentity).mockResolvedValueOnce(null);
+      const prisma = buildPrewarmPrisma();
+      prisma.hostedMember.findUnique.mockResolvedValueOnce(null);
+      await handleHostedOnboardingLinqWebhook({
+        prisma: prisma as never,
+        rawBody: buildLinqMessageWebhookBody({ chatIsGroup: false }),
+        signature: null,
+        timestamp: null,
+      });
+      expect(prisma.hostedMemberRouting.findUnique).toHaveBeenCalledOnce();
+      expect(prisma.hostedMemberRouting.findUnique).toHaveBeenCalledBefore(prisma.$transaction);
+    });
+
+    it("passes an access snapshot failure to duplicate recovery without another routing read", async () => {
+      const { readHostedThreadRouteByThreadIdentity } = await import("@/src/lib/hosted-routing/thread-route-store");
+      const { planHostedOnboardingLinqWebhook } = await import("@/src/lib/hosted-onboarding/webhook-provider-linq");
+      vi.mocked(readHostedThreadRouteByThreadIdentity).mockResolvedValueOnce(null);
+      const prisma = buildPrewarmPrisma();
+      const failure = new Error("fixture snapshot unavailable");
+      prisma.hostedMember.findUnique.mockRejectedValueOnce(failure);
+      vi.mocked(planHostedOnboardingLinqWebhook).mockImplementationOnce(async (input) => {
+        throw input.directMailboxPreparationFailure;
+      });
+      await expect(handleHostedOnboardingLinqWebhook({
+        prisma: prisma as never,
+        rawBody: buildLinqMessageWebhookBody({ chatIsGroup: false }),
+        signature: null,
+        timestamp: null,
+      })).rejects.toBe(failure);
+      expect(prisma.hostedMemberRouting.findUnique).not.toHaveBeenCalled();
+      expect(prisma.$transaction).toHaveBeenCalledOnce();
     });
 
     it("re-prepares a changed direct member outside one fresh transaction", async () => {

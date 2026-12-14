@@ -371,7 +371,36 @@ describe.skipIf(!enabled)("Postgres runtime ownership", () => {
       .toMatchObject({ status: "blocked", reason: "admission" });
   });
 
-  it("reads callback authority in the two lock queries without fetching either row twice", async () => {
+  it("locks the member before the owner and sees retirement while blocked", async () => {
+    const userId = await member();
+    const runtime = identity((await claim(userId)).owner);
+    const readerPid = await backendPid(first);
+    const holderPid = await backendPid(blockerClient);
+    const locked = deferred();
+    const release = deferred();
+    const holding = blockerClient.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM hosted_member WHERE id = ${userId} FOR UPDATE`;
+      locked.resolve();
+      await release.promise;
+    });
+    await locked.promise;
+    const reading = first.$transaction((tx) => requireHostedRuntimeOwnerTx(tx, runtime));
+    const settled = Promise.allSettled([reading]);
+    try {
+      await waitBlocked(observer, readerPid, holderPid);
+      // An owner-only retirement must be able to finish before the member is released.
+      await second.$transaction(async (tx) => {
+        await tx.$executeRaw`SET LOCAL lock_timeout = '1s'`;
+        await tx.hostedRuntimeOwner.update({ where: { userId }, data: { phase: "retiring" } });
+      });
+    } finally {
+      release.resolve();
+      await Promise.all([holding, settled]);
+    }
+    await expect(reading).rejects.toMatchObject({ code: "HOSTED_RUNTIME_OWNER_STALE" });
+  });
+
+  it("locks the member and fetches current callback authority in one statement", async () => {
     const userId = await member();
     const claimed = (await claim(userId)).owner;
     const expected = await observer.hostedRuntimeOwner.update({ where: { userId }, data: {
@@ -392,7 +421,7 @@ describe.skipIf(!enabled)("Postgres runtime ownership", () => {
       const memberRead = vi.spyOn(tx.hostedMember, "findUnique");
       try {
         expect(await requireHostedRuntimeOwnerTx(tx, identity(expected))).toEqual(expected);
-        expect(raw.mock.calls.length + ownerRead.mock.calls.length + memberRead.mock.calls.length).toBe(2);
+        expect(raw.mock.calls.length + ownerRead.mock.calls.length + memberRead.mock.calls.length).toBe(1);
       } finally {
         raw.mockRestore();
         ownerRead.mockRestore();
@@ -666,7 +695,7 @@ describe.skipIf(!enabled)("Postgres runtime ownership", () => {
         prisma: first, userId, command,
       }));
       expect(result).toMatchObject({ cutover: "postgres", status: "updated", owner: { runnerContainerName } });
-      expect(operations, command.operation).toHaveLength(3);
+      expect(operations, command.operation).toHaveLength(2);
     }
   });
 
@@ -2095,7 +2124,7 @@ describe.skipIf(!enabled)("Postgres runtime ownership", () => {
       .toEqual(["HostedRuntimePutDrain.findFirst", "HostedRuntimePutDrain.createMany"]);
     // Bound includes every raw authority lock and orphan operation, independent
     // of the 36-upload cardinality; one short transaction owns all of them.
-    expect(operations).toHaveLength(7);
+    expect(operations).toHaveLength(6);
     const rows = () => observer.hostedRuntimePutDrain.findMany({ where: { userId }, orderBy: { writeId: "asc" } });
     expect(await rows()).toHaveLength(36);
     expect((await rows()).every(row => row.uploadId && row.completedAt === null && row.drainUntil === null)).toBe(true);

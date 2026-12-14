@@ -1,4 +1,3 @@
-import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { Buffer } from "node:buffer";
 
 import {
@@ -13,6 +12,7 @@ import {
 import { serializeHostedEmailThreadTarget } from "@murphai/runtime-state";
 import { describe, expect, it, vi } from "vitest";
 
+import { acquireHostedLinqChatOwnershipLockTx } from "@/src/lib/hosted-routing/linq-chat-ownership-lock";
 import { buildHostedDeviceSyncWake } from "@/src/lib/device-sync/wake";
 import {
   buildHostedDeviceSyncScheduledReconcileWakeEventId,
@@ -39,7 +39,7 @@ import {
   readHostedMailboxLatestPendingConversationItem,
   readHostedMailboxLiveItemById,
   readHostedMailboxMaxSeqByLane,
-  readHostedMailboxRecentLiveConversationItemIds,
+  readHostedMailboxPreviousLiveConversationWake,
   readHostedMailboxUserIdsByKind,
   readHostedMailboxWakeAfterDedupeLockTx,
   readHostedMailboxWakeByItemId,
@@ -134,34 +134,28 @@ describe("readHostedMailboxLiveItemById", () => {
   });
 });
 
-describe("readHostedMailboxRecentLiveConversationItemIds", () => {
-  it("returns only the member's recent live conversation rows newest first", async () => {
-    const findMany = vi.fn().mockResolvedValue([
-      { id: "mailbox-newer" },
-      { id: "mailbox-older" },
-    ]);
-
-    await expect(readHostedMailboxRecentLiveConversationItemIds({
+describe("readHostedMailboxPreviousLiveConversationWake", () => {
+  it("reads only the newest live conversation before a replay in one query", async () => {
+    const hostedMailboxItem = createHostedMailboxItemDelegate();
+    const { findFirst } = hostedMailboxItem;
+    const tx = createHostedMailboxTx({
+      hostedMailboxItem,
+      hostedMailboxPayload: createHostedMailboxPayloadDelegate(),
+    });
+    await expect(readHostedMailboxPreviousLiveConversationWake({
       availableAt: FIXED_NOW,
-      limit: 100,
-      prisma: {
-        hostedMailboxItem: { findMany },
-      } as never,
+      excludeEventId: "fixture-retry",
+      prisma: tx,
       userId: "member_mailbox_1",
-    })).resolves.toEqual(["mailbox-newer", "mailbox-older"]);
-
-    expect(findMany).toHaveBeenCalledWith({
-      orderBy: {
-        laneSeq: "desc",
-      },
-      select: {
-        id: true,
-      },
-      take: 100,
+    })).resolves.toBeNull();
+    expect(findFirst).toHaveBeenCalledOnce();
+    expect(findFirst).toHaveBeenCalledWith({
+      orderBy: { laneSeq: "desc" },
       where: {
         createdAt: {
           gt: new Date(FIXED_NOW.getTime() - HOSTED_MAILBOX_TEST_RETENTION_MS),
         },
+        dedupeKey: { not: "fixture-retry" },
         kind: "conversation.message",
         lane: "conversation",
         OR: [
@@ -171,21 +165,6 @@ describe("readHostedMailboxRecentLiveConversationItemIds", () => {
         userId: "member_mailbox_1",
       },
     });
-  });
-
-  it.each([0, 101, 1.5])("rejects an invalid scan limit of %s", async (limit) => {
-    const findMany = vi.fn();
-
-    await expect(readHostedMailboxRecentLiveConversationItemIds({
-      availableAt: FIXED_NOW,
-      limit,
-      prisma: {
-        hostedMailboxItem: { findMany },
-      } as never,
-      userId: "member_mailbox_1",
-    })).rejects.toThrow(ContractValidationError);
-
-    expect(findMany).not.toHaveBeenCalled();
   });
 });
 
@@ -965,15 +944,10 @@ describe("appendHostedMailboxEnvelopeTx", () => {
   it("rejects a non-direct Linq envelope whose authority names another workspace", async () => {
     const hostedMailboxItem = createHostedMailboxItemDelegate();
     const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const hostedThreadRoute = {
-      findFirst: vi.fn(async () => ({
-        containerMemberId: "member_other_container_123",
-      })),
-    };
     const tx = createHostedMailboxTx({
       hostedMailboxItem,
       hostedMailboxPayload,
-      hostedThreadRoute,
+      routeMemberId: "member_other_container_123",
     });
     const envelope = buildHostedGroupLinqEnvelope("member_personal_123");
     envelope.message.routeAuthority.containerMemberId = "member_other_container_123";
@@ -986,7 +960,7 @@ describe("appendHostedMailboxEnvelopeTx", () => {
       retryable: true,
     });
 
-    expect(hostedThreadRoute.findFirst).not.toHaveBeenCalled();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
     expect(tx.hostedWorkspace.createMany).not.toHaveBeenCalled();
     expect(hostedMailboxItem.create).not.toHaveBeenCalled();
   });
@@ -994,13 +968,9 @@ describe("appendHostedMailboxEnvelopeTx", () => {
   it("rejects a non-direct Linq envelope unless a persisted thread route owns the target workspace", async () => {
     const hostedMailboxItem = createHostedMailboxItemDelegate();
     const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const hostedThreadRoute = {
-      findFirst: vi.fn(async () => null),
-    };
     const tx = createHostedMailboxTx({
       hostedMailboxItem,
       hostedMailboxPayload,
-      hostedThreadRoute,
     });
 
     await expect(appendHostedMailboxEnvelopeTx({
@@ -1011,32 +981,39 @@ describe("appendHostedMailboxEnvelopeTx", () => {
       retryable: true,
     });
 
-    expect(hostedThreadRoute.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({
-        channel: "linq",
-        threadIdentityLookupKey: {
-          in: expect.arrayContaining([
-            expect.stringMatching(/^hbidx:external-thread-identity:v\d+:/u),
-          ]),
-        },
-      }),
-    }));
+    expect(tx.$queryRaw).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.arrayContaining([expect.stringMatching(/^hbidx:external-thread-identity:v\d+:/u)]),
+      "member_personal_123",
+    );
     expect(tx.hostedWorkspace.createMany).not.toHaveBeenCalled();
     expect(hostedMailboxItem.create).not.toHaveBeenCalled();
+  });
+
+  it("only reuses a chat lock in the same transaction for the same chat", async () => {
+    const tx = { $executeRaw: vi.fn().mockResolvedValue(1) };
+    const otherTx = { $executeRaw: vi.fn().mockResolvedValue(1) };
+    const held = await acquireHostedLinqChatOwnershipLockTx({ tx, chatId: "fixture-a" });
+    await acquireHostedLinqChatOwnershipLockTx({ tx, chatId: "fixture-a", held });
+    expect(tx.$executeRaw).toHaveBeenCalledOnce();
+    await acquireHostedLinqChatOwnershipLockTx({ tx, chatId: "fixture-b", held });
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    await acquireHostedLinqChatOwnershipLockTx({ tx: otherTx, chatId: "fixture-a", held });
+    expect(otherTx.$executeRaw).toHaveBeenCalledOnce();
+
+    const root = { $connect: vi.fn(), $executeRaw: vi.fn().mockResolvedValue(1) };
+    const outside = await acquireHostedLinqChatOwnershipLockTx({ tx: root, chatId: "fixture-a" });
+    await acquireHostedLinqChatOwnershipLockTx({ tx: root, chatId: "fixture-a", held: outside });
+    expect(root.$executeRaw).toHaveBeenCalledTimes(2);
   });
 
   it("rejects a reported-direct Linq envelope when a persisted route owns another workspace", async () => {
     const hostedMailboxItem = createHostedMailboxItemDelegate();
     const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const hostedThreadRoute = {
-      findFirst: vi.fn(async () => ({
-        containerMemberId: "member_thread_container_123",
-      })),
-    };
     const tx = createHostedMailboxTx({
       hostedMailboxItem,
       hostedMailboxPayload,
-      hostedThreadRoute,
+      routeMemberId: "member_thread_container_123",
     });
     const envelope = buildHostedGroupLinqEnvelope("member_personal_123");
     const reportedDirectEnvelope = {
@@ -1059,7 +1036,7 @@ describe("appendHostedMailboxEnvelopeTx", () => {
       retryable: true,
     });
 
-    expect(hostedThreadRoute.findFirst).toHaveBeenCalledTimes(1);
+    expect(tx.$queryRaw).toHaveBeenCalledOnce();
     expect(tx.hostedWorkspace.createMany).not.toHaveBeenCalled();
     expect(hostedMailboxItem.create).not.toHaveBeenCalled();
   });
@@ -1067,15 +1044,10 @@ describe("appendHostedMailboxEnvelopeTx", () => {
   it("admits a non-direct Linq envelope only for its persisted thread container", async () => {
     const hostedMailboxItem = createHostedMailboxItemDelegate();
     const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const hostedThreadRoute = {
-      findFirst: vi.fn(async () => ({
-        containerMemberId: "member_thread_container_123",
-      })),
-    };
     const tx = createHostedMailboxTx({
       hostedMailboxItem,
       hostedMailboxPayload,
-      hostedThreadRoute,
+      routeMemberId: "member_thread_container_123",
     });
 
     const envelope = buildHostedGroupLinqEnvelope("member_thread_container_123");
@@ -1129,11 +1101,7 @@ describe("appendHostedMailboxEnvelopeTx", () => {
     const tx = createHostedMailboxTx({
       hostedMailboxItem,
       hostedMailboxPayload: createHostedMailboxPayloadDelegate(),
-      hostedThreadRoute: {
-        findFirst: vi.fn(async () => ({
-          containerMemberId: "member_thread_container_123",
-        })),
-      },
+      routeMemberId: "member_thread_container_123",
     });
     const envelope = buildHostedGroupLinqEnvelope("member_thread_container_123");
 
@@ -2253,13 +2221,16 @@ function createHostedMailboxTx(input: {
   hostedMailboxLaneCounter?: { findUnique: ReturnType<typeof vi.fn> };
   hostedMailboxPayload: ReturnType<typeof createHostedMailboxPayloadDelegate>;
   hostedThreadContainer?: { findUnique: ReturnType<typeof vi.fn> };
-  hostedThreadRoute?: { findFirst: ReturnType<typeof vi.fn> };
+  routeMemberId?: string;
 }) {
   return Object.assign(Object.create(null), {
     hostedMember: { updateMany: vi.fn() },
     $executeRaw: vi.fn(async () => 1),
     $queryRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join("?");
+      if (sql.includes("FROM hosted_thread_route")) {
+        return [{ containerMemberId: input.routeMemberId ?? null, workspaceExists: false }];
+      }
       if (sql.includes("hosted_mailbox_lane_counter")) {
         return [{ causalSeq: 1n, laneSeq: 1n }];
       }
@@ -2300,9 +2271,6 @@ function createHostedMailboxTx(input: {
     },
     hostedThreadContainer: input.hostedThreadContainer ?? {
       findUnique: vi.fn(async () => null),
-    },
-    hostedThreadRoute: input.hostedThreadRoute ?? {
-      findFirst: vi.fn(async () => null),
     },
     hostedWorkspace: {
       findUnique: vi.fn(async () => null),

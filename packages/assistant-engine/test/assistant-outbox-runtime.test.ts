@@ -915,7 +915,7 @@ describe('assistant outbox runtime', () => {
     120_000,
   )
 
-  it('reads projected route intents with bounded concurrency and preserves chronological order', async () => {
+  it('keeps projected reads moving past a slow intent with bounded concurrency and chronological results', async () => {
     const { paths, vaultRoot } = await createAssistantVault('assistant-outbox-route-concurrency-')
     const routeTarget = 'route-concurrency'
     const seeded = await createIntent(vaultRoot, {
@@ -980,13 +980,15 @@ describe('assistant outbox runtime', () => {
     })
     try {
       await vi.waitFor(() => expect(pendingReads.size).toBe(4))
-      const firstBatch = [...pendingReads]
-      for (const [, release] of firstBatch.slice(1).reverse()) release()
-      await vi.waitFor(() => expect(completedPaths).toHaveLength(3))
-      expect(startedPaths).toHaveLength(4)
-      expect(completedPaths).not.toContain(firstBatch[0]![0])
+      const initial = [...pendingReads]
+      const [slowPath, releaseSlow] = initial[0]!
       deferReads = false
-      firstBatch[0]![1]()
+      for (const [, release] of initial.slice(1).reverse()) release()
+      // Three readers can finish all remaining work while the first is stuck.
+      await vi.waitFor(() => expect(completedPaths).toHaveLength(intents.length - 1))
+      expect(startedPaths).toHaveLength(intents.length)
+      expect(completedPaths).not.toContain(slowPath)
+      releaseSlow()
       const result = await reading
       expect(result.map((intent) => intent.intentId)).toEqual(intents.map((intent) => intent.intentId))
       expect(maximumReads).toBe(4)

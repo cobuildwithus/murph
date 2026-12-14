@@ -37,6 +37,37 @@ export interface ObservedLinqRequest {
   url: string;
 }
 
+export interface LinqChatSignalTimings {
+  webhookToReadMs?: number;
+  webhookToTypingMs?: number;
+}
+
+export function measureLinqChatSignals(input: {
+  chatId: string;
+  deliveredAt: number | undefined;
+  requests: readonly ObservedLinqRequest[];
+  startedAt: number;
+}): LinqChatSignalTimings {
+  const { deliveredAt, startedAt } = input;
+  const timings: LinqChatSignalTimings = {};
+  if (deliveredAt === undefined) return timings;
+  const path = `/chats/${encodeURIComponent(input.chatId)}`;
+  for (const { authorizationStatus, method, observedAtEpochMs: at, url } of input.requests) {
+    if (
+      authorizationStatus !== "expected" || method !== "POST"
+      || at === undefined || at < startedAt || at > deliveredAt
+    ) {
+      continue;
+    }
+    if (url === `${path}/read`) {
+      timings.webhookToReadMs = Math.min(timings.webhookToReadMs ?? Infinity, at - startedAt);
+    } else if (url === `${path}/typing`) {
+      timings.webhookToTypingMs = Math.min(timings.webhookToTypingMs ?? Infinity, at - startedAt);
+    }
+  }
+  return timings;
+}
+
 export type ObservedLinqRequestMatcher = (request: ObservedLinqRequest) => boolean;
 export type HostedLocalLinqWaitScenario = Pick<
   HostedLocalFullStackScenario,
