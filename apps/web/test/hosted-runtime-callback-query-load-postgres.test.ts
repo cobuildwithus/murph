@@ -166,7 +166,8 @@ describe.skipIf(!enabled)("signed runtime callback SQL load", () => {
           phaseMs: { authentication: expect.any(Number), transaction_acquire: expect.any(Number),
             authority: expect.any(Number), mailbox: expect.any(Number), transaction_finish: expect.any(Number) } });
         expect(timing.poolAcquisitionCount).toBeGreaterThanOrEqual(2);
-        expect(timing.dbOperationCount).toBeGreaterThanOrEqual(5);
+        // Replay protection, a single member/owner lock, access and the empty mailbox.
+        expect(timing.dbOperationCount).toBe(4);
         expect(timing.poolBeforeAcquire[0]).toMatchObject({ idleConnections: 0, totalConnections: 0 });
         expect(JSON.stringify(timing)).not.toContain(owner);
         log.mockClear();

@@ -180,7 +180,9 @@ const mocks = vi.hoisted(() => {
     })),
     readHostedLinqDailyState: vi.fn<() => Promise<HostedLinqDailyState | null>>(async () => null),
     readHostedMailboxItemByDedupeKey: vi.fn(
-      async (): Promise<{ id: string } | null> => null,
+      async (_input: { dedupeKey: string; userId: string; prisma: unknown }): Promise<
+        Pick<import("@/src/lib/hosted-mailbox/store").HostedMailboxItemRecord, "id" | "lane" | "laneSeq"> | null
+      > => null,
     ),
     planHostedLinqMessageEditedWebhook: vi.fn(),
     appendHostedMailboxEnvelopeTx: vi.fn(async (input: {
@@ -341,7 +343,28 @@ vi.mock("@/src/lib/hosted-onboarding/member-access", async () => {
     readActiveHostedMemberAccess: async (
       input: Parameters<typeof actual.readActiveHostedMemberAccess>[0],
     ) => await actual.readActiveHostedMemberAccessState(input) !== null,
+    readHostedMemberAccessWithRouting: async (
+      input: Parameters<typeof actual.readHostedMemberAccessWithRouting>[0],
+    ) => ({
+      accessAllowed: await actual.readActiveHostedMemberAccessState(input) !== null,
+      routingRecord: await input.prisma.hostedMemberRouting.findUnique({
+        select: input.routingSelect,
+        where: { memberId: input.memberId },
+      }),
+    }),
     readHostedRuntimeAiAccessDecision: mocks.readHostedRuntimeAiAccessDecision,
+    readHostedRuntimeAiMemberForMailboxEventTx: async (
+      input: Parameters<typeof actual.readHostedRuntimeAiMemberForMailboxEventTx>[0],
+    ) => {
+      const member = await input.prisma.hostedMember.findUnique({
+        select: actual.hostedRuntimeAiMemberAccessSelect,
+        where: { id: input.userId },
+      });
+      return {
+        memberState: member,
+        existingMailboxItem: await mocks.readHostedMailboxItemByDedupeKey(input),
+      };
+    },
   };
 });
 
@@ -4574,7 +4597,11 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         ? records.map(record => ({ ...record, pendingLinqChatIdEncrypted: "changed-under-lock" }))
         : records;
     });
-    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({ id: "synthetic-committed-mailbox-item" });
+    mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
+      id: "synthetic-committed-mailbox-item",
+      lane: "conversation",
+      laneSeq: "1",
+    });
     try {
       await expect(handleHostedOnboardingLinqWebhook({
         prisma, rawBody: buildHostedLinqWebhookBody({ chatIsGroup: false, eventId: "evt_duplicate_routing_drift" }),
@@ -4663,7 +4690,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     );
     mocks.readHostedMailboxItemByDedupeKey
       .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ id: "mailbox_evt_direct_group_transition" })
+      .mockResolvedValueOnce({ id: "mailbox_evt_direct_group_transition", lane: "conversation", laneSeq: "5" })
       .mockResolvedValueOnce(null);
     mocks.signalHostedMailboxAppendRuntime.mockRejectedValueOnce(
       new Error("Temporal unavailable"),
@@ -4788,6 +4815,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       abortSignal: expect.any(AbortSignal),
       expectedUserId: "member_123",
       mailboxItemId: "mailbox_evt_direct_group_transition",
+      knownCheckpoint: { ensureWorkspace: true, lane: "conversation", laneSeq: "5", userId: "member_123" },
     });
     expect(hostedInviteCreate).not.toHaveBeenCalled();
     expect(mocks.sendHostedLinqChatMessage).not.toHaveBeenCalled();
@@ -5404,6 +5432,8 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       if (authority === "duplicate") {
         mocks.readHostedMailboxItemByDedupeKey.mockResolvedValueOnce({
           id: "mailbox_existing_null_preflight",
+          lane: "conversation",
+          laneSeq: "6",
         });
       } else {
         mocks.readHostedRuntimeAiAccessDecision.mockResolvedValueOnce({
@@ -5474,7 +5504,9 @@ describe("handleHostedOnboardingLinqWebhook", () => {
             source: "linq",
             userId: "member_123",
           });
-          expect(wakeHandoff).not.toHaveProperty("wakeMailboxCheckpoint");
+          expect(wakeHandoff.wakeMailboxCheckpoint).toEqual({
+            ensureWorkspace: true, lane: "conversation", laneSeq: "6",
+          });
           const acceptedMailboxItem = {
             id: "mailbox_accepted_first_turn",
             lane: "conversation" as const,

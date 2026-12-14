@@ -30,6 +30,7 @@ import {
   compareAssistantTimestampsAscending,
   ensureAssistantStateDirectory,
   isMissingFileError,
+  mapWithConcurrency,
   normalizeNullableString,
   writeJsonFileAtomic,
 } from '../shared.js'
@@ -175,41 +176,22 @@ export async function listAssistantOutboxIntentsLocal(
   const inventoryEntries = entries.filter(
     (entry) => entry.isFile() && entry.name.endsWith('.json'),
   )
-  const intents: AssistantOutboxIntent[] = []
   let bytesRead = 0
   let filesRead = 0
-
-  for (
-    let index = 0;
-    index < inventoryEntries.length;
-    index += ASSISTANT_OUTBOX_READ_CONCURRENCY
-  ) {
-    const batch = inventoryEntries.slice(
-      index,
-      index + ASSISTANT_OUTBOX_READ_CONCURRENCY,
-    )
-    const batchIntents = await Promise.all(
-      batch.map((entry) =>
-        readAssistantOutboxIntentInventoryEntry(
-          vault,
-          path.join(paths.outboxDirectory, entry.name),
-          (bytes) => {
-            bytesRead += bytes
-            filesRead += 1
-          },
-        ),
-      ),
-    )
-    for (const intent of batchIntents) {
-      if (intent) {
-        intents.push(intent)
-      }
-    }
-  }
-
+  const intents = await mapWithConcurrency(
+    inventoryEntries,
+    ASSISTANT_OUTBOX_READ_CONCURRENCY,
+    (entry) => readAssistantOutboxIntentInventoryEntry(
+      vault,
+      path.join(paths.outboxDirectory, entry.name),
+      (bytes) => {
+        bytesRead += bytes
+        filesRead += 1
+      },
+    ),
+  )
   onScan?.({ bytesRead, filesRead })
-
-  return sortAssistantOutboxIntents(intents)
+  return sortAssistantOutboxIntents(intents.filter((intent) => intent !== null))
 }
 
 export async function pruneAssistantTerminalOutboxIntents(input: {
@@ -727,31 +709,21 @@ async function readAssistantOutboxProjectedIntents(input: {
   paths: AssistantStatePaths
   vault: string
 }): Promise<AssistantOutboxIntent[]> {
-  const intents: AssistantOutboxIntent[] = []
-  for (
-    let index = 0;
-    index < input.intentIds.length;
-    index += ASSISTANT_OUTBOX_READ_CONCURRENCY
-  ) {
-    const batch = input.intentIds.slice(
-      index,
-      index + ASSISTANT_OUTBOX_READ_CONCURRENCY,
-    )
-    const batchIntents = await Promise.all(batch.map((intentId) =>
-      readAssistantOutboxIntentAtPath(
+  const intents = await mapWithConcurrency(
+    input.intentIds,
+    ASSISTANT_OUTBOX_READ_CONCURRENCY,
+    async (intentId) => {
+      const intent = await readAssistantOutboxIntentAtPath(
         resolveAssistantOutboxIntentPath(input.paths.outboxDirectory, intentId),
         { vault: input.vault },
-      ),
-    ))
-    for (const [batchIndex, intent] of batchIntents.entries()) {
-      if (intent) {
-        intents.push(intent)
-        continue
+      )
+      if (!intent) {
+        await removeAssistantOutboxDedupeProjectionIntent(input.paths, intentId)
       }
-      await removeAssistantOutboxDedupeProjectionIntent(input.paths, batch[batchIndex]!)
-    }
-  }
-  return sortAssistantOutboxIntents(intents)
+      return intent
+    },
+  )
+  return sortAssistantOutboxIntents(intents.filter((intent) => intent !== null))
 }
 
 function sortAssistantOutboxIntents(

@@ -123,6 +123,39 @@ describe("hosted runner container identity", () => {
     expect(started).toHaveLength(2);
   });
 
+  it("keeps standby readiness independent of a slow runner input", async () => {
+    const stateStore = createPreparationOwnerFixture();
+    const token = await stateStore.beginWriteFence({ runnerContainerName: TEST_USER_ID, userId: TEST_USER_ID });
+    const stores = await createTestRunnerStores(TEST_USER_ID);
+    const gate = createVoidGate();
+    const readRunnerSecrets = vi.fn(async () => {
+      await gate.promise;
+      return {};
+    });
+    const service = createRuntimeInvocationPreparation({
+      allowedRunnerSecretKeys: "EXAMPLE_LOOKUP_KEY",
+      loadRunnerStores: async () => ({ ...stores, readRunnerSecrets }),
+      invokedContainerNames: [],
+      runnerRuntimeEnvSource: { HOSTED_ASSISTANT_PROVIDER: "openai", OPENAI_API_KEY: "fixture-key" },
+      stateStore,
+    });
+    const prepare = service.prepareForFreshStart({
+      input: { orchestrationAttemptId: "slow-input", userId: TEST_USER_ID },
+    });
+    try {
+      await vi.waitFor(() => expect(readRunnerSecrets).toHaveBeenCalledOnce());
+      expect(await prepare.waitForInputsReadyWithin?.(0)).toBe(false);
+      expect(await prepare.waitForInputsReadyWithin?.(1)).toBe(false);
+      expect((await stateStore.readWriteFenceToken())?.workspaceVersion).toBeNull();
+    } finally {
+      gate.resolve();
+    }
+    expect(await prepare.waitForInputsReadyWithin?.(1_000)).toBe(true);
+    expect(await prepare.waitForInputsReadyWithin?.(0)).toBe(true);
+    await prepare(token);
+    expect(readRunnerSecrets).toHaveBeenCalledOnce();
+  });
+
   it("prepares a fresh workspace without loading unused runtime keys", async () => {
     const stateStore = createPreparationOwnerFixture();
     const token = await stateStore.beginWriteFence({ runnerContainerName: TEST_USER_ID, userId: TEST_USER_ID });

@@ -6,6 +6,7 @@ import {
   buildHostedLinqInboundEvent,
   HOSTED_LOCAL_LINQ_API_TOKEN,
   postHostedLocalLinqWebhook,
+  measureLinqChatSignals,
   startHostedLocalLinqStub,
   type HostedLocalLinqWaitScenario,
 } from "./hosted-local-linq-support.js";
@@ -19,6 +20,35 @@ const passiveWaitScenario = {
     summaryLines.join("\n"),
 } satisfies HostedLocalLinqWaitScenario;
 const providerHeaders = { authorization: `Bearer ${HOSTED_LOCAL_LINQ_API_TOKEN}` };
+
+it("times the earliest authorized read and typing starts for just this chat and turn", () => {
+  const request = {
+    authorizationStatus: "expected",
+    body: "",
+    host: null,
+    method: "POST",
+    observedAtEpochMs: 105,
+    url: "/chats/test%2Fturn/typing",
+  } as const;
+  const window = { chatId: "test/turn", deliveredAt: 160, startedAt: 100 };
+  const excluded = [
+    { ...request, authorizationStatus: "missing" as const },
+    { ...request, method: "DELETE" },
+    { ...request, url: "/chats/other/read" },
+    { ...request, observedAtEpochMs: 90 },
+    { ...request, observedAtEpochMs: 175 },
+  ];
+  expect(measureLinqChatSignals({ ...window, requests: excluded })).toEqual({});
+  expect(measureLinqChatSignals({
+    ...window,
+    requests: [
+      ...excluded,
+      { ...request, observedAtEpochMs: 150 },
+      { ...request, observedAtEpochMs: 125 },
+      { ...request, url: "/chats/test%2Fturn/read", observedAtEpochMs: 100 },
+    ],
+  })).toEqual({ webhookToReadMs: 0, webhookToTypingMs: 25 });
+});
 
 describe("hosted local Linq webhook redelivery", () => {
   const input = {

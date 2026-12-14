@@ -233,6 +233,29 @@ describe("hosted runtime Temporal signaling", () => {
     expect(mocks.signalWithStart).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("revalidates a replay checkpoint without rereading its mailbox item (suspended=%s)", async (suspended) => {
+    if (suspended) {
+      mocks.hostedMemberFindUnique.mockResolvedValue(buildActiveMemberRecord({ suspendedAt: new Date() }));
+    }
+    const signal = signalHostedMailboxAppendRuntime({
+      client: buildClient(),
+      expectedUserId: "member_123",
+      knownCheckpoint: { ensureWorkspace: true, lane: "conversation", laneSeq: "9", userId: "member_123" },
+      mailboxItemId: "replayed-receipt",
+    });
+    if (suspended) {
+      await expect(signal).rejects.toThrow("Hosted runtime user is not active.");
+      expect(mocks.ensureHostedWorkspace).not.toHaveBeenCalled();
+      expect(mocks.signalWithStart).not.toHaveBeenCalled();
+    } else {
+      await expect(signal).resolves.toMatchObject({ signalAccepted: true });
+      expect(mocks.ensureHostedWorkspace).toHaveBeenCalledOnce();
+      expect(mocks.signalWithStart).toHaveBeenCalledOnce();
+    }
+    expect(mocks.hostedMemberFindUnique).toHaveBeenCalledOnce();
+    expect(mocks.readHostedMailboxItemCheckpointById).not.toHaveBeenCalled();
+  });
+
   it("signals committed planner lane facts without rediscovering admission", async () => {
     // A database outage after commit must not prevent the durable handoff.
     mocks.hostedMemberFindUnique.mockRejectedValue(new Error("synthetic database unavailable"));

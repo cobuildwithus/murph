@@ -30,6 +30,7 @@ import {
   appendHostedMailboxEnvelopeWithSourceMessageTx,
   appendHostedMailboxEnvelopeTx,
   HostedMailboxSourceConversationPreparationMismatchError,
+  readHostedMailboxPreviousLiveConversationWake,
   readHostedMailboxSourceConversationEntriesTx,
   readHostedMailboxSourceConversationPreparation,
 } from "@/src/lib/hosted-mailbox/store";
@@ -405,9 +406,23 @@ describe.skipIf(!runPostgresConcurrencyProof)(
             expect(lockIndex).toBeGreaterThan(0);
             const commitIndex = queries.findIndex((query, index) => index > lockIndex && /^\s*COMMIT\b/iu.test(query));
             expect(commitIndex).toBeGreaterThan(lockIndex);
+            const preflightQueries = queries.slice(0, lockIndex);
+            // The blind home-owner lookup stays separate. The private route
+            // and access check share one snapshot, including a missing route.
+            const preflightRouting = preflightQueries.filter(query => query.includes("linq_chat_id_encrypted"));
+            expect(preflightRouting).toHaveLength(1);
+            expect(preflightRouting[0]).toContain('FROM "public"."hosted_member"');
+            expect(preflightQueries).toHaveLength(6);
             const plannerQueries = queries.slice(lockIndex, commitIndex);
-            // The 21 statements plus BEGIN/COMMIT include one member activity write.
-            expect(plannerQueries).toHaveLength(21);
+            // One chat lock, a fresh route check shared with workspace lookup,
+            // and one member activity write. BEGIN/COMMIT are outside this count.
+            expect(plannerQueries).toHaveLength(18);
+            const snapshots = plannerQueries.filter(query => query.includes('FROM "public"."hosted_member"')
+              && query.includes('FROM "public"."hosted_mailbox_item"'));
+            expect(snapshots).toHaveLength(1);
+            expect(snapshots[0]).not.toContain("payload_inline_ciphertext");
+            expect(plannerQueries.filter(query => query.includes("FROM hosted_thread_route")
+              && query.includes("FROM hosted_workspace"))).toHaveLength(1);
             expect(plannerQueries.filter(query => /^UPDATE /iu.test(query) && query.includes('"runtime_last_interaction_at"'))).toHaveLength(1);
             expect(plannerQueries.filter(query => query.includes('FROM "public"."hosted_member_routing"'))).toHaveLength(1);
           }
@@ -421,6 +436,10 @@ describe.skipIf(!runPostgresConcurrencyProof)(
             sourceMessageLookupKey: createHostedLinqMessageLookupKey(messageId),
           }]);
           await expect(admit()).resolves.toMatchObject({ duplicate: true });
+          expect(channelWelcomeTestHooks.signal).toHaveBeenLastCalledWith(expect.objectContaining({
+            expectedUserId: memberId,
+            knownCheckpoint: { ensureWorkspace: true, lane: "conversation", laneSeq: "1", userId: memberId },
+          }));
           expect(await prisma.hostedMailboxItem.count({ where: { userId: memberId } })).toBe(1);
           if (lockHolder === "foreign-key insert") {
             expect(await prisma.hostedProductFeedback.findUnique({ where: { id: feedbackId } })).toBeNull();
@@ -451,8 +470,10 @@ describe.skipIf(!runPostgresConcurrencyProof)(
         log: [{ emit: "event", level: "query" }],
       });
       const workspaceQueries: string[] = [];
+      let itemReads = 0;
       prisma.$on("query", ({ query }) => {
-        if (query.includes('"public"."hosted_workspace"')) {
+        if (query.includes('FROM "public"."hosted_mailbox_item"')) itemReads++;
+        if (query.includes('"public"."hosted_workspace"') || query.includes("FROM hosted_workspace")) {
           workspaceQueries.push(query);
         }
       });
@@ -525,6 +546,20 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           orderBy: { causalSeq: "asc" },
           select: { causalSeq: true, laneSeq: true },
         })).toEqual([1n, 2n, 3n].map((seq) => ({ causalSeq: seq, laneSeq: seq })));
+
+        // Simultaneous sends can commit in either order. The predecessor is
+        // authoritative by lane sequence, even on a retry of the latest event.
+        const prior = await prisma.hostedMailboxItem.findUniqueOrThrow({
+          where: { userId_lane_laneSeq: { userId: memberId, lane: "conversation", laneSeq: 2n } },
+          select: { dedupeKey: true },
+        });
+        for (const [eventId, expected] of [["third", prior.dedupeKey], ["fourth", "third"]] as const) {
+          itemReads = 0;
+          await expect(readHostedMailboxPreviousLiveConversationWake({
+            availableAt: new Date(), excludeEventId: eventId, prisma, userId: memberId,
+          })).resolves.toMatchObject({ eventId: expected, userId: memberId });
+          expect(itemReads).toBe(1);
+        }
       } finally {
         releaseCheckpoint.resolve();
         await checkpointResult;

@@ -325,6 +325,7 @@ export interface HostedExecutionContainerStubLike extends Partial<HostedRunnerSl
     orchestration?: HostedExecutionContainerSupervisedInvocationRequest["orchestration"];
     orchestrationAttemptId: string;
     processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    readinessDeadlineAtEpochMs?: number;
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
@@ -851,12 +852,14 @@ export class RunnerContainer extends Container {
     orchestration?: HostedExecutionContainerSupervisedInvocationRequest["orchestration"];
     orchestrationAttemptId: string;
     processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    readinessDeadlineAtEpochMs?: number;
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
     timeoutMs: number;
     userId: string;
   }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindReadyAndStartResult> {
+    const deadline = input.readinessDeadlineAtEpochMs;
     const bound = await this.bindAndEnsureReadyForProcessing({
       claimId: input.claimId,
       orchestrationAttemptId: input.orchestrationAttemptId,
@@ -864,12 +867,17 @@ export class RunnerContainer extends Container {
       releaseId: input.releaseId,
       region: input.region,
       slotName: input.slotName,
-      timeoutMs: input.timeoutMs,
+      timeoutMs: deadline === undefined
+        ? input.timeoutMs
+        : Math.min(input.timeoutMs, requireRunnerSlotRemainingTime(deadline)),
       userId: input.userId,
     });
     if (bound.stage !== "ready" || bound.readiness.kind !== "ready") {
       return bound;
     }
+    // Native readiness can settle during cancellation. A late success must
+    // not initiate a launch the Worker would have abandoned.
+    if (deadline !== undefined) requireRunnerSlotRemainingTime(deadline);
     const started = await this.startSupervisedInvocation({
       job: input.job,
       launch: input.launch,

@@ -23,8 +23,7 @@ const mocks = vi.hoisted(() => ({
   readOpeningDeliveries: vi.fn(),
   hostedMemberFindUnique: vi.fn(),
   hostedThreadRouteFindMany: vi.fn(),
-  readHostedMailboxRecentLiveConversationItemIds: vi.fn(),
-  readHostedMailboxWakeByItemId: vi.fn(),
+  readHostedMailboxPreviousLiveConversationWake: vi.fn(),
   hostedLinqDeliveryUpdate: vi.fn(),
   hostedLinqDeliveryUpdateMany: vi.fn(),
   hostedMailboxItemUpdateMany: vi.fn(),
@@ -112,8 +111,7 @@ vi.mock("@/src/lib/hosted-mailbox/store", () => ({
     mocks.prepareHostedMailboxEnvelopeAppend,
   readHostedMailboxItemByDedupeKey:
     mocks.readHostedMailboxItemByDedupeKey,
-  readHostedMailboxRecentLiveConversationItemIds: mocks.readHostedMailboxRecentLiveConversationItemIds,
-  readHostedMailboxWakeByItemId: mocks.readHostedMailboxWakeByItemId,
+  readHostedMailboxPreviousLiveConversationWake: mocks.readHostedMailboxPreviousLiveConversationWake,
 }));
 
 vi.mock("@/src/lib/hosted-execution/usage", () => ({
@@ -294,8 +292,7 @@ describe("hosted Linq instant first turn", () => {
     });
     mocks.readOpeningDeliveries.mockResolvedValue([]);
     mocks.hostedMemberFindUnique.mockResolvedValue({ assistantTone: "formal" });
-    mocks.readHostedMailboxRecentLiveConversationItemIds.mockResolvedValue(["mailbox_welcome"]);
-    mocks.readHostedMailboxWakeByItemId.mockResolvedValue({
+    mocks.readHostedMailboxPreviousLiveConversationWake.mockResolvedValue({
       eventId: "welcome_event", kind: "conversation.message", userId: WAKE_HANDOFF.userId,
       message: { channel: "linq", linqMessage: {
         chatId: "chat_123", messageId: "welcome_message", isFromMe: true, threadIsDirect: true,
@@ -368,6 +365,18 @@ describe("hosted Linq instant first turn", () => {
     ]);
   }
 
+  it("checks a returning chat in one bounded ledger query without reading a payload", async () => {
+    const claim = await claimHostedLinqInstantFirstTurn({
+      continuationMemberId: WAKE_HANDOFF.userId, linqChatId: WAKE_HANDOFF.linqChatId,
+      prisma: createPrisma(), request: REQUEST,
+    });
+    expect(claim).toEqual({ kind: "unavailable" });
+    expect(mocks.readOpeningDeliveries).toHaveBeenCalledOnce();
+    expect(mocks.hostedLinqDeliveryFindUnique).not.toHaveBeenCalled();
+    expect(mocks.readHostedMailboxPreviousLiveConversationWake).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).not.toHaveBeenCalled();
+  });
+
   it("admits a second opening reply for an ordinary private chat without a thread container", async () => {
     prepareContinuation();
     const prisma = createPrisma();
@@ -378,6 +387,14 @@ describe("hosted Linq instant first turn", () => {
       prisma,
       request,
     });
+    expect(mocks.hostedMemberFindUnique).toHaveBeenCalledOnce();
+    expect(mocks.readHostedRuntimeAiAccessDecision).toHaveBeenCalledWith(expect.objectContaining({
+      memberState: expect.objectContaining({ assistantTone: "formal" }),
+    }));
+    expect(mocks.readHostedMailboxPreviousLiveConversationWake).toHaveBeenCalledWith(expect.objectContaining({
+      excludeEventId: request.eventId,
+      userId: WAKE_HANDOFF.userId,
+    }));
     expect(claim).toEqual({ attemptedAt: ATTEMPTED_AT, kind: "generate", opening: { tone: "formal", question: "identity" } });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(buildOpenAiResponse({
       kind: "answer", message: "Ignored model wording",
@@ -416,7 +433,7 @@ describe("hosted Linq instant first turn", () => {
       { acceptedAt: new Date(), messageLookupKey: "message:welcome_message" },
       { acceptedAt: new Date(), messageLookupKey: "message:identity_message" },
     ]);
-    mocks.readHostedMailboxWakeByItemId.mockResolvedValue({
+    mocks.readHostedMailboxPreviousLiveConversationWake.mockResolvedValue({
       eventId: "identity_event", kind: "conversation.message", userId: WAKE_HANDOFF.userId,
       message: { channel: "linq", linqMessage: {
         chatId: "chat_123", messageId: "identity_message", isFromMe: true, threadIsDirect: true,
@@ -508,7 +525,7 @@ describe("hosted Linq instant first turn", () => {
     });
     expect(claim).toEqual({ kind: "unavailable" });
     expect(mocks.claimHostedLinqDeliveryProviderDispatchTx).not.toHaveBeenCalled();
-    expect(mocks.readHostedMailboxWakeByItemId).not.toHaveBeenCalled();
+    expect(mocks.readHostedMailboxPreviousLiveConversationWake).not.toHaveBeenCalled();
   });
 
   it("uses the prior confirmed welcome for one second reply and the existing ledger for the cap", async () => {
@@ -528,20 +545,17 @@ describe("hosted Linq instant first turn", () => {
     expect(mocks.claimHostedLinqDeliveryProviderDispatchTx).toHaveBeenCalledOnce();
   });
 
-  it.each(["second", "third"])("recovers the exact accepted %s reply after later messages without regenerating", async (stage) => {
-    if (stage === "third") prepareAspiration();
-    else prepareContinuation();
-    mocks.hostedLinqDeliveryFindUnique.mockResolvedValue({
-      template: "instant_first_turn_v1", linqChatLookupKey: "chat:chat_123",
-      acceptedAt: new Date(), payloadCiphertext: null,
-    });
-    mocks.readHostedMailboxWakeByItemId.mockResolvedValue(null);
+  it("recovers the exact accepted reply after later messages without regenerating", async () => {
+    mocks.readOpeningDeliveries.mockResolvedValue([
+      { replay: true, acceptedAt: new Date(), messageLookupKey: null },
+    ]);
+    mocks.readHostedMailboxPreviousLiveConversationWake.mockResolvedValue(null);
     mocks.claimHostedLinqDeliveryProviderDispatchTx.mockResolvedValue({ claimed: false, outcome: "completed" });
     const claim = await claimHostedLinqInstantFirstTurn({
       continuationMemberId: WAKE_HANDOFF.userId, linqChatId: "chat_123", prisma: createPrisma(), request: REQUEST,
     });
     expect(claim.kind).toBe("completed");
-    expect(mocks.readHostedMailboxWakeByItemId).not.toHaveBeenCalled();
+    expect(mocks.readHostedMailboxPreviousLiveConversationWake).not.toHaveBeenCalled();
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     await startHostedLinqInstantFirstTurnGeneration({ claim: requireAvailableClaim(claim), request: REQUEST });
@@ -576,11 +590,11 @@ describe("hosted Linq instant first turn", () => {
 
   it("leaves returning, missing-history, and non-welcome conversations to the runtime", async () => {
     prepareContinuation();
-    mocks.readHostedMailboxWakeByItemId.mockResolvedValue(null);
+    mocks.readHostedMailboxPreviousLiveConversationWake.mockResolvedValue(null);
     await expect(claimHostedLinqInstantFirstTurn({
       continuationMemberId: WAKE_HANDOFF.userId, linqChatId: "chat_123", prisma: createPrisma(), request: REQUEST,
     })).resolves.toEqual({ kind: "unavailable" });
-    mocks.readHostedMailboxWakeByItemId.mockResolvedValue({
+    mocks.readHostedMailboxPreviousLiveConversationWake.mockResolvedValue({
       eventId: "earlier_inbound", kind: "conversation.message", userId: WAKE_HANDOFF.userId,
       message: { channel: "linq", linqMessage: { isFromMe: false, parts: [] } },
     });

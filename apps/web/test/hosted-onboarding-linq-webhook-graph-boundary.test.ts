@@ -1,7 +1,17 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const loadedSdks = vi.hoisted(() => new Set<string>());
+vi.mock("openai", () => {
+  loadedSdks.add("openai");
+  return {};
+});
+vi.mock("retell-sdk", () => {
+  loadedSdks.add("retell-sdk");
+  return {};
+});
 
 const webDir = path.resolve(import.meta.dirname, "..");
 
@@ -9,6 +19,12 @@ const webDir = path.resolve(import.meta.dirname, "..");
 // in each process, and Linq traffic is sparse enough that most inbound messages
 // pay it. Keep other providers' handlers and optional SDKs off that graph.
 describe("Linq webhook route graph boundary", () => {
+  it("loads the route without the optional classifier and phone SDKs", async () => {
+    const { POST } = await import("../app/api/hosted-onboarding/linq/webhook/route");
+    expect(POST).toBeTypeOf("function");
+    expect([...loadedSdks]).toEqual([]);
+  });
+
   it("keeps the Linq webhook service off the Stripe webhook and group tool modules", () => {
     const source = readSource("src/lib/hosted-onboarding/webhook-service.ts");
 

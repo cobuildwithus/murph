@@ -453,24 +453,28 @@ function isMissingCompositeRunnerRpcError(error: unknown, methodName: string): b
     && /(does not implement|not a function|no such method|unimplemented)/iu.test(message);
 }
 
-async function tryBindReadyAndStartStandbySlot(input: {
+async function tryBindReadyAndStartSlot(input: {
   allocationId: string;
   container: ReturnType<ProcessingContext["namespace"]["getByName"]>;
   ctx: ProcessingContext;
   owner: HostedRuntimeOwnerSnapshot;
   prepare: FreshStartRuntimeInvocationPreparer;
   releaseId: string;
+  standby: boolean;
   target: string;
 }): Promise<
   | { kind: "completed"; result: HostedRunnerSlotBindReadyAndStartResult }
   | { kind: "fallback"; prepared?: PreparedRuntimeInvocation }
 > {
-  if (typeof input.container.bindReadyAndStartSupervisedInvocation !== "function") {
+  if (!isConversationStart(input.ctx) || typeof input.container.bindReadyAndStartSupervisedInvocation !== "function") {
     return { kind: "fallback" };
   }
+  // Never delay a cold boot waiting for inputs. A prepared standby can spare
+  // the short grace period to save a second slot round trip.
+  const waitMs = input.standby ? HOSTED_STANDBY_COMBINED_START_PREP_WAIT_MS : 0;
   const inputsReady = input.prepare.waitForInputsReadyWithin
-    ? await input.prepare.waitForInputsReadyWithin(HOSTED_STANDBY_COMBINED_START_PREP_WAIT_MS)
-    : true;
+    ? await input.prepare.waitForInputsReadyWithin(waitMs)
+    : input.standby;
   if (!inputsReady) {
     return { kind: "fallback" };
   }
@@ -485,6 +489,9 @@ async function tryBindReadyAndStartStandbySlot(input: {
   const prepared = await input.ctx.step("prepare_invocation", () =>
     input.prepare(ownerToken(input.owner), plannedBinding));
   try {
+    // Keep the cold readiness cutoff on the slot while leaving supervised
+    // launch the rest of the command budget, as in the two-call path.
+    const timeoutMs = readRuntimeProcessingCommandStepTimeoutMs({ budget: input.ctx.budget, stepTimeoutMs: 15_000 });
     const result = await input.ctx.step("bind_ready_and_start", () =>
       input.container.bindReadyAndStartSupervisedInvocation!({
         claimId: input.allocationId,
@@ -499,9 +506,10 @@ async function tryBindReadyAndStartStandbySlot(input: {
         releaseId: input.releaseId,
         region: HOSTED_RUNNER_REGION,
         slotName: input.target,
-        timeoutMs: readRuntimeProcessingCommandStepTimeoutMs({ budget: input.ctx.budget, stepTimeoutMs: 15_000 }),
+        ...(input.standby ? {} : { readinessDeadlineAtEpochMs: Date.now() + timeoutMs }),
+        timeoutMs,
         userId: input.ctx.input.userId,
-      }), 15_000);
+      }), input.standby ? 15_000 : undefined);
     return { kind: "completed", result };
   } catch (error) {
     if (!isMissingCompositeRunnerRpcError(error, "bindReadyAndStartSupervisedInvocation")) {
@@ -575,9 +583,9 @@ async function bindRuntimeTarget(
   const container = ctx.namespace.getByName(target);
   const slot = requireHostedRunnerSlotLifecycle(container);
   let prepared: PreparedRuntimeInvocation | undefined;
-  if (standby !== null && target === standby) {
-    const combined = await tryBindReadyAndStartStandbySlot({
-      allocationId, container, ctx, owner: selected.owner, prepare, releaseId, target,
+  if (target === candidate) {
+    const combined = await tryBindReadyAndStartSlot({
+      allocationId, container, ctx, owner: selected.owner, prepare, releaseId, standby: standby !== null, target,
     });
     if (combined.kind === "completed") {
       return {
@@ -602,10 +610,14 @@ async function bindRuntimeTarget(
   return { owner: selected.owner, binding: { ...bound, state: "bound" }, ...(prepared ? { prepared } : {}) };
 }
 
+function isConversationStart(ctx: ProcessingContext): boolean {
+  return ctx.mode === "default"
+    && (ctx.input.orchestration?.triggeredByWebDirect === true || ctx.input.conversationWorkPending === true);
+}
+
 /** A claimed ready standby slot name, or null for the allocation-derived cold fallback. */
 async function claimStandbyTarget(ctx: ProcessingContext, allocationId: string, releaseId: string): Promise<string | null> {
-  if (ctx.mode !== "default" || readHostedStandbyMode(ctx.source) !== "allocate" || !ctx.source.STANDBY_COORDINATOR
-    || !(ctx.input.orchestration?.triggeredByWebDirect === true || ctx.input.conversationWorkPending === true)) return null;
+  if (!isConversationStart(ctx) || readHostedStandbyMode(ctx.source) !== "allocate" || !ctx.source.STANDBY_COORDINATOR) return null;
   try {
     const standby = await ctx.step("claim_standby", () => ctx.source.STANDBY_COORDINATOR!.getByName(
       resolveHostedStandbyCoordinatorName({ releaseId, region: HOSTED_RUNNER_REGION }),

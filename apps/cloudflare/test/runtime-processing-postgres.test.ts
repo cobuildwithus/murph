@@ -18,14 +18,16 @@ import type { WorkerActiveRuntimeUserFenceResult } from "../src/worker-contracts
 
 vi.mock("../src/runtime-owner-client.ts", () => ({ commandHostedRuntimeOwner: vi.fn() }));
 vi.mock("../src/runtime-owner-completion.ts", () => ({ recordHostedRuntimeOwnerCompletion: vi.fn(async () => ({ completed: true })) }));
+const waitForInputsReadyWithin = vi.fn(async (_waitMs: number) => true);
 vi.mock("../src/runtime-invocation-preparation.ts", () => ({
   RuntimeInvocationPreparation: class {
     constructor(private readonly input: ConstructorParameters<typeof RuntimeInvocationPreparation>[0]) {}
     prepareForFreshStart() {
-      return async (token: RunnerWriteFenceToken) => {
+      const prepare = async (token: RunnerWriteFenceToken) => {
         const bound = await this.input.bindInvocation({ token, workspaceVersion: "0", platformAiUsageAllowed: true });
         return { platformAiUsageAllowed: true, job: { request: {} }, token: bound, input: {}, workspaceVersion: "0", workspaceCheckpointedAt: null };
       };
+      return Object.assign(prepare, { waitForInputsReadyWithin });
     }
   },
 }));
@@ -1321,18 +1323,30 @@ describe("completed demand recovery deadline", () => {
     expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
   });
 
-  it("starts a warm standby hit in one bindReadyAndStartSupervisedInvocation RPC and falls back cleanly on rollout skew", async () => {
-    for (const mode of ["one_rpc", "missing_method_fallback"] as const) {
-      vi.clearAllMocks();
+  describe.each(["standby", "cold"] as const)("%s conversation launch", (kind) => {
+    const cases = ["one_rpc", "pending_inputs", "missing_method_fallback", "target_changed", "timeout"] as const;
+    it.each(cases)("starts only once with the appropriate slot calls (%s)", async (mode) => {
+      vi.useFakeTimers();
+      waitForInputsReadyWithin.mockResolvedValue(mode !== "pending_inputs");
       const h = harness();
-      const standbySlot = `runner--v-release_1--${"2".repeat(32)}`;
-      const claimReadyStandby = vi.fn(async () => ({ outcome: "claimed" as const, slotName: standbySlot }));
+      const candidate = kind === "standby"
+        ? `runner--v-release_1--${"2".repeat(32)}`
+        : `runner--v-release_1--${allocationId.slice("standby-claim-".length).replaceAll("-", "")}`;
+      const claimReadyStandby = vi.fn(async () => kind === "standby"
+        ? { outcome: "claimed" as const, slotName: candidate }
+        : { outcome: "no_ready_slot" as const });
       const coordinatorGetByName = vi.fn(() => ({
         claimReadyStandby,
         ensureReadyStandby: vi.fn(async () => ({ accepted: true as const })),
         reportStandbySlotStopped: vi.fn(async () => undefined),
       }));
       const bindReadyAndStartSupervisedInvocation = vi.fn(async (input) => {
+        if (kind === "cold" && mode === "one_rpc") {
+          // Readiness can finish just inside 15 s. The subsequent launch
+          // still owns the remaining command budget.
+          await new Promise((resolve) => setTimeout(resolve, 15_100));
+        }
+        if (mode === "timeout") throw new DOMException("Synthetic timeout", "TimeoutError");
         if (mode === "missing_method_fallback") {
           throw new Error("The Durable Object does not implement method bindReadyAndStartSupervisedInvocation.");
         }
@@ -1374,7 +1388,8 @@ describe("completed demand recovery deadline", () => {
         STANDBY_COORDINATOR: { getByName: coordinatorGetByName },
       };
       const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
-      const startingSelected = owner({ phase: "starting", runnerContainerName: standbySlot, workspaceVersion: null });
+      const startingSelected = owner({ phase: "starting",
+        runnerContainerName: mode === "target_changed" ? target : candidate, workspaceVersion: null });
       vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
         if (command.operation === "claim") return response(startingUnassigned, "claimed");
         if (command.operation === "select_target") return response(startingSelected, "updated");
@@ -1382,19 +1397,36 @@ describe("completed demand recovery deadline", () => {
         throw new Error(`Unexpected command: ${command.operation}`);
       });
 
-      await expect(ensurePostgresRuntimeProcessing(source, {
-        ...request,
-        conversationWorkPending: true,
-      })).resolves.toMatchObject({
-        kind: "runtime_processing_accepted",
-        action: "started",
-      });
+      const startedAt = Date.now();
+      const outcome = ensurePostgresRuntimeProcessing(source, { ...request, conversationWorkPending: true });
+      if (kind === "cold" && mode === "one_rpc") await vi.advanceTimersByTimeAsync(15_100);
+      if (mode === "timeout") {
+        expect(await outcome).toMatchObject({ kind: "retry_later" });
+        expect(h.container.retireStandbySlot).not.toHaveBeenCalled();
+        expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command.operation))
+          .toEqual(["claim", "select_target"]);
+      } else {
+        expect(await outcome).toMatchObject({ kind: "runtime_processing_accepted", action: "started" });
+      }
       expect(coordinatorGetByName).toHaveBeenCalledWith(
         "standby-coordinator--v-release_1--r-global",
         { locationHint: "enam" },
       );
-      expect(bindReadyAndStartSupervisedInvocation).toHaveBeenCalledOnce();
-      if (mode === "one_rpc") {
+      if (mode === "target_changed") {
+        expect(waitForInputsReadyWithin).not.toHaveBeenCalled();
+      } else {
+        expect(waitForInputsReadyWithin).toHaveBeenCalledWith(kind === "standby" ? 25 : 0);
+      }
+      const combined = mode !== "pending_inputs" && mode !== "target_changed";
+      expect(bindReadyAndStartSupervisedInvocation).toHaveBeenCalledTimes(combined ? 1 : 0);
+      if (combined && kind === "cold") {
+        expect(bindReadyAndStartSupervisedInvocation).toHaveBeenCalledWith(expect.objectContaining({
+          readinessDeadlineAtEpochMs: startedAt + 15_000,
+          slotName: candidate,
+          timeoutMs: 15_000,
+        }));
+      }
+      if (mode === "one_rpc" || mode === "timeout") {
         expect(bindAndEnsureReadyForProcessing).not.toHaveBeenCalled();
         expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
         expect(h.container.ensureReadyForProcessing).not.toHaveBeenCalled();
@@ -1403,6 +1435,6 @@ describe("completed demand recovery deadline", () => {
         expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
         expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
       }
-    }
+    });
   });
 });

@@ -147,11 +147,15 @@ starts combine slot binding and container readiness into one
 `bindAndEnsureReadyForProcessing` Durable Object RPC under a single lifecycle
 lock (returning typed `ready`, `readiness_cleanup_unsettled`, or
 `readiness_failed` outcomes that preserve in-place retirement on owned-start
-readiness failures), and warm standby hits whose preparation inputs are already
-ready combine bind, readiness, and supervised launch into one
-`bindReadyAndStartSupervisedInvocation` RPC (preserving in-process
-`prepare_launch`, durable receipt registration, and typed non-ready stages),
-with mixed-version fallback to `bindAndEnsureReadyForProcessing` or
+readiness failures). A fresh conversation can combine binding, readiness and
+supervised launch in one `bindReadyAndStartSupervisedInvocation` RPC when
+Postgres selected the proposed slot and preparation inputs are ready. A standby
+hit can wait up to 25 ms for those inputs. A cold allocation checks immediately
+and starts readiness in parallel with any unfinished reads. On the combined
+cold path the slot enforces the caller's readiness deadline before launch.
+Launch retains the remaining command budget, in-process `prepare_launch`,
+durable receipt registration and typed non-ready stages.
+Mixed-version fallback uses `bindAndEnsureReadyForProcessing` or
 `bindStandbySlot` + `ensureReadyForProcessing` + `startSupervisedInvocation`
 when a rolling receiver does not implement the composite methods. Unified
 runner slot and per-release standby coordinator lookups pass the existing
@@ -526,8 +530,10 @@ above the supported plaintext maximum. Partial recovery does not claim the
 missing canonical files were restored.
 Deploy the Web recovery reader before enabling protected recovery workflow modes.
 
-Canonical publication locks return the current row and read member existence
-from the member lock itself. These mutations retain three ordered lock queries.
+For an existing attempt, one statement locks the member and uses its returned
+ID to lock the current runtime owner. Canonical publication then takes the
+workspace lock separately. A missing member cannot authorize a retained owner.
+Claims still take a separate member lock before discovering or creating an owner.
 External-effect and signed callback preflights use the same single committed-state
 snapshot instead: their former locks ended before the handler or provider I/O
 and could not make subsequent work atomic with revocation. Callback handlers

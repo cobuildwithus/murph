@@ -28,6 +28,23 @@ afterEach(async () => {
 })
 
 describe('assistant shared helpers', () => {
+  it('stops scheduling queued reads after a worker fails', async () => {
+    const { mapWithConcurrency } = await loadSharedModule()
+    const started: number[] = []
+    let release!: () => void
+    const slowRead = new Promise<void>((resolve) => { release = resolve })
+    const failure = new Error('Inventory unavailable')
+    const reading = mapWithConcurrency([0, 1, 2], 2, async (index) => {
+      started.push(index)
+      if (index === 1) throw failure
+      await slowRead
+    })
+    await expect(reading).rejects.toBe(failure)
+    release()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(started).toEqual([0, 1])
+  })
+
   it('normalizes environment strings and provider option keys', async () => {
     const {
       normalizeAssistantProviderOptionKey,

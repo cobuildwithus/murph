@@ -27,6 +27,7 @@ import { hostedOnboardingError } from "./errors";
 import { hasHostedRecoverableBilling, isHostedLapsedBillingStatus } from "./lifecycle";
 import { activeHostedPersonAccessWhere, strictHostedPersonAccessWhere, hostedMemberActivationProofWhere } from "./member-access-projections";
 export { activeHostedPersonAccessWhere, strictHostedPersonAccessWhere, activeHostedPersonAccessSql, strictHostedPersonAccessSql } from "./member-access-projections";
+import type { hostedMemberRoutingStateSelect } from "./hosted-member-routing-state";
 import type { HostedOnboardingReadClient } from "./shared";
 
 /**
@@ -372,6 +373,31 @@ export function activeHostedMemberAccessWithParticipantsWhere(now = new Date(), 
   };
 }
 
+// Match the ordinary access predicate used by readActiveHostedMemberAccess.
+// An eligible member with no route still returns a row, so a cold routing
+// miss does not need a second query. Game-only access uses its exact check.
+export async function readHostedMemberAccessWithRouting(input: {
+  memberId: string;
+  prisma: HostedOnboardingReadClient;
+  routingSelect: typeof hostedMemberRoutingStateSelect;
+}) {
+  const { memberId, prisma } = input;
+  const now = new Date();
+  const member = await prisma.hostedMember.findUnique({
+    select: { routing: { select: input.routingSelect } },
+    where: { ...activeHostedMemberAccessWithParticipantsWhere(now, false), id: memberId },
+  });
+  if (member) return { accessAllowed: true, routingRecord: member.routing };
+  const rooms = await readGameChatAccessIds({ memberIds: [memberId], now, prisma });
+  return {
+    accessAllowed: rooms.has(memberId),
+    routingRecord: await prisma.hostedMemberRouting.findUnique({
+      select: input.routingSelect,
+      where: { memberId },
+    }),
+  };
+}
+
 export async function readActiveHostedMemberAccess(input: {
   memberId: string;
   forRuntimeStart?: boolean;
@@ -558,6 +584,30 @@ export async function readActiveHostedFamilySponsorship(input: {
   return membership !== null;
 }
 
+/** Read the committed receipt and lane position after the member lock.
+ * The append still checks for races under the dedupe lock. */
+export async function readHostedRuntimeAiMemberForMailboxEventTx(input: {
+  dedupeKey: string;
+  prisma: Prisma.TransactionClient;
+  userId: string;
+}) {
+  const memberState = await input.prisma.hostedMember.findUnique({
+    select: {
+      ...hostedRuntimeAiMemberAccessSelect,
+      hostedMailboxItems: {
+        select: { id: true, lane: true, laneSeq: true },
+        take: 1,
+        where: { dedupeKey: input.dedupeKey.trim() },
+      },
+    },
+    where: { id: input.userId },
+  });
+  return {
+    memberState,
+    existingMailboxItem: memberState?.hostedMailboxItems[0] ?? null,
+  };
+}
+
 /**
  * Runtime entitlement guard. Usage accounting is a separate mandatory gate,
  * so model-capable work proceeds only when both access and usage allow it.
@@ -568,7 +618,7 @@ export async function readHostedRuntimeAiAccessDecision(input: {
   /** Room funding/creation must retain strict eligibility, never personal credit. */
   sponsorshipOnly?: boolean;
   memberId: string;
-  memberState?: HostedRuntimeAiMemberAccessState;
+  memberState?: HostedRuntimeAiMemberAccessState | null;
   /**
    * Per-delivery discriminator so repeated notices to the same member rotate
    * copy variants instead of repeating one sentence verbatim. Omit to keep the

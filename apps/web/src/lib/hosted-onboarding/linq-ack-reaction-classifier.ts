@@ -7,7 +7,7 @@
  * change it only with a fresh eval run.
  */
 
-import OpenAI from "openai";
+import type OpenAiClient from "openai";
 
 export const HOSTED_LINQ_ACK_REACTION_MODEL = "gpt-6-luna";
 export const HOSTED_LINQ_ACK_REACTION_HEAVY_THRESHOLD = 0.5;
@@ -196,12 +196,15 @@ export function stepHostedLinqAckReactionBurst(
   };
 }
 
-type HostedLinqAckReactionOpenAiClient = Pick<OpenAI, "post">;
+type HostedLinqAckReactionOpenAiClient = Pick<OpenAiClient, "post">;
 
 let cachedClient: { apiKey: string; client: HostedLinqAckReactionOpenAiClient } | null = null;
 
 /** One SDK client per key: no retries, and the 3 s budget doubles as its timeout. */
-function readHostedLinqAckReactionOpenAiClient(apiKey: string): HostedLinqAckReactionOpenAiClient {
+async function readHostedLinqAckReactionOpenAiClient(
+  apiKey: string,
+): Promise<HostedLinqAckReactionOpenAiClient> {
+  const { default: OpenAI } = await import("openai");
   if (cachedClient?.apiKey !== apiKey) {
     cachedClient = {
       apiKey,
@@ -226,7 +229,7 @@ export async function classifyHostedLinqAckReaction(input: {
   message: HostedLinqAckReactionMessage;
   signal: AbortSignal;
 }): Promise<HostedLinqAckReactionDecision | null> {
-  const client = input.client ?? readHostedLinqAckReactionOpenAiClient(input.apiKey);
+  const client = input.client ?? await readHostedLinqAckReactionOpenAiClient(input.apiKey);
   const response = await client.post<unknown>("/decisions", {
     body: buildHostedLinqAckReactionDecisionsRequest(input.message),
     maxRetries: 0,

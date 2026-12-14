@@ -479,10 +479,11 @@ describe.skipIf(!enabled)("daily clinical admission PostgreSQL", () => {
       const clinicalWantsChat = lockBarrier();
       const acquireChat = chatLock.acquireHostedLinqChatOwnershipLockTx;
       const interleave = vi.spyOn(chatLock, "acquireHostedLinqChatOwnershipLockTx").mockImplementationOnce(async input => {
-        await acquireChat(input);
+        const held = await acquireChat(input);
         ordinaryHasChat.resolve();
         await clinicalWantsChat.promise;
-      }).mockImplementationOnce(async input => { clinicalWantsChat.resolve(); await acquireChat(input); });
+        return held;
+      }).mockImplementationOnce(input => { clinicalWantsChat.resolve(); return acquireChat(input); });
       const ordinaryPending = authorizeEgress(request({ target: f.threadId,
         targetKind: "thread", answeredMailboxItemIds: [], authorityCheckOnly: true }));
       await ordinaryHasChat.promise;

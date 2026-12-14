@@ -23,6 +23,32 @@ export {
   compareNullableIsoTimestampsAscending as compareAssistantNullableTimestampsAscending,
 } from '@murphai/contracts'
 
+/** Run independent async work with bounded concurrency while preserving input order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const runner = async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++
+      try {
+        results[index] = await worker(items[index]!, index)
+      } catch (error) {
+        // In-flight reads can finish, but a rejected scan must start no more.
+        nextIndex = items.length
+        throw error
+      }
+    }
+  }
+  const count = Math.min(Math.max(1, limit), items.length)
+  await Promise.all(Array.from({ length: count }, runner))
+  return results
+}
+
 export {
   errorMessage,
   formatStructuredErrorMessage,

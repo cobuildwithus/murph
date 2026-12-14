@@ -208,6 +208,9 @@ function createPrismaStub(): PrismaClient {
       if (sql.includes("SELECT root_key_id AS \"rootKeyId\"")) {
         return [{ rootKeyId: TEST_ROOT_KEY_ID }];
       }
+      if (sql.includes("FROM hosted_thread_route")) {
+        return [{ containerMemberId: TEST_USER_ID, workspaceExists: false }];
+      }
       if (sql.includes("INSERT INTO hosted_mailbox_lane_counter")) {
         return [{ causalSeq: 1n, laneSeq: 1n }];
       }
@@ -250,9 +253,6 @@ function createPrismaStub(): PrismaClient {
       create: vi.fn(async () => {
         throw new Error("Reaction payload unexpectedly used sidecar storage.");
       }),
-    },
-    hostedThreadRoute: {
-      findFirst: vi.fn(async () => ({ containerMemberId: TEST_USER_ID })),
     },
     hostedWorkspace: {
       findUnique: vi.fn(async () => null),

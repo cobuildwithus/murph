@@ -3,12 +3,10 @@ import type { HostedOnboardingTelegramWebhookResponse } from "./webhook-provider
 import type { HostedOnboardingLinqWebhookResponse } from "./webhook-provider-linq-types";
 import type { HostedLinqThreadRouteEgressAuthority } from "../hosted-routing/thread-route-store";
 
-// Lane facts from the planner's own mailbox append/dedupe row. Presence means
-// the planning transaction already proved the active member, admission, and
-// workspace row for this wake, so Linq handoff can include them in its
-// Temporal signal and, after that signal is accepted, fire the direct runtime
-// ensure fast path.
+// The planner proves the lane and owner from a committed mailbox row.
+// A replay that skipped append must still revalidate active workspace access.
 export type HostedWebhookWakeMailboxCheckpoint = {
+  ensureWorkspace?: true;
   lane: HostedMailboxLane;
   laneSeq: string;
 };

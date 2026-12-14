@@ -1,5 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
-import OpenAI, { APIError } from "openai";
+import type { APIError as OpenAiApiError } from "openai";
 import type { ResponseCreateParamsNonStreaming } from "openai/resources/responses/responses";
 
 import type { HostedLinqFirstContactAdmissionMode } from "./env";
@@ -236,6 +236,7 @@ export async function classifyHostedLinqFirstContactAdmission(input: {
     errorResponse: null,
     transportError: null,
   };
+  const { APIError, default: OpenAI } = await import("openai");
   const openAi = new OpenAI({
     adminAPIKey: null,
     apiKey,
@@ -949,7 +950,7 @@ async function readHostedLinqFirstContactAdmissionProviderError(
 }
 
 function readHostedLinqFirstContactAdmissionApiError(
-  error: APIError,
+  error: OpenAiApiError,
 ): HostedLinqFirstContactAdmissionProviderError {
   const errorRecord = readRecord(error.error);
   return {

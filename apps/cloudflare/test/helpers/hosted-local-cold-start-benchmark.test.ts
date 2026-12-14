@@ -60,7 +60,7 @@ describe("hosted local cold-start benchmark integrity", () => {
         { attemptId: "attempt-retried", level: "warn", phase: "invoke" },
         { attemptId: "attempt-success", level: "info", phase: "idle" },
       ], "attempt-success", "1")
-    ).toThrow("more than one runtime attempt");
+    ).toThrow("expected exactly one runtime attempt");
   });
 
   it("rejects a recovered fresh generation before target-specific validation", () => {
@@ -71,6 +71,15 @@ describe("hosted local cold-start benchmark integrity", () => {
         "2",
       )
     ).toThrow("recovered fresh runtime generation");
+  });
+
+  it("requires exactly one generation after the persisted setup generation", () => {
+    const prior = 9007199254740993n;
+    const check = (generation: bigint) =>
+      assertSingleSuccessfulColdStartAttempt(validMeasuredRuntimeLogs, "attempt-success", String(generation), prior);
+    expect(() => check(prior + 1n)).not.toThrow();
+    expect(() => check(prior)).toThrow("recovered fresh runtime generation");
+    expect(() => check(prior + 2n)).toThrow("recovered fresh runtime generation");
   });
 
   it("accepts one measured cold v2 restore after setup logs were excluded", () => {
@@ -169,6 +178,6 @@ describe("hosted local cold-start benchmark integrity", () => {
         runtimeAttemptId: "attempt-success",
       },
       workspaceWriteFenceGeneration: "1",
-    })).toThrow("more than one runtime attempt");
+    })).toThrow('"attempts":2');
   });
 });
