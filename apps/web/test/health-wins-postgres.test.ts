@@ -514,8 +514,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(offered).toMatchObject([{ kind: "winReady", action: { kind: "post", winId: before.candidates[0].id } }]);
     const stored = () => db.healthWinSet.findMany({ where: { memberId: viewer.id } });
     const sealed = await stored();
-    const presentation = () => db.healthWinNudge.findUniqueOrThrow({ where: { memberId: viewer.id } });
-    const lastPresented = await presentation();
+    expect(await db.healthWinNudge.findUnique({ where: { memberId: viewer.id } })).toBeNull();
     const source = vi.spyOn(inputs, "readMeasureInputs").mockResolvedValue({ input, observed: true });
     const response = await shared.read(viewer);
     expect(response.status).toBe(200);
@@ -530,7 +529,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(Object.keys(result.friend).sort()).toEqual(["unit", "value"]);
     source.mockResolvedValue({ input: { member: input.member }, observed: false });
     expect(await (await shared.read(viewer)).json()).toEqual({ measure, card: null, reason: "no_labs", friend: null });
-    expect(await presentation()).toEqual(lastPresented);
+    expect(await db.healthWinNudge.findUnique({ where: { memberId: viewer.id } })).toBeNull();
     expect(await (await wins(viewer.request("wins"))).json()).toEqual(before);
     expect(await stored()).toEqual(sealed);
     const post = await db.healthPost.findUniqueOrThrow({ where: { id: shared.postId },

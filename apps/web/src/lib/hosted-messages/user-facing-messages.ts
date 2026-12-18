@@ -25,7 +25,6 @@ const USER_FACING_MESSAGE_TEMPLATE_KEYS = [
   "linq.invite_signup",
   "linq.daily_quota",
   "linq.home_redirect",
-  "linq.health_win",
   "linq.device_delivery_stalled",
   "linq.apple_health_delivery_stalled",
   "linq.device_connection_check",
@@ -44,8 +43,6 @@ export type UserFacingMessageTemplateKey =
 
 const MINIMUM_VARIANTS_BY_KEY: Partial<Record<UserFacingMessageTemplateKey, number>> = {
   "linq.home_redirect": HOME_REDIRECT_MESSAGE_MIN_VARIANT_COUNT,
-  // Health win texts use one approved lock-screen question.
-  "linq.health_win": 1,
 }
 
 export interface UserFacingMessageContextByKey {
@@ -64,9 +61,6 @@ export interface UserFacingMessageContextByKey {
   }
   "linq.home_redirect": {
     homeRecipientPhone: string
-  }
-  "linq.health_win": {
-    winUrl: string
   }
   "linq.device_delivery_stalled": {
     companionAppName: string
@@ -612,10 +606,6 @@ Sound good?`,
 {homeRecipientPhone}`,
     `Resend your last message on the number where I answer you:
 {homeRecipientPhone}`,
-  ],
-  "linq.health_win": [
-    `You have a new win in Murph. Want to share it with your friends?
-{winUrl}`,
   ],
   "linq.apple_health_delivery_stalled": [
     `I haven't received new Apple Health data for a while. When you have a moment, open Murph and tap “Check for new data.”`,

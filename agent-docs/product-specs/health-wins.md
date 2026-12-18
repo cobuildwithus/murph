@@ -88,33 +88,14 @@ post and photo to the author.
 
 ## Texting a new win
 
-A feed member can receive at most one iMessage about a new win per local day
-after opening the composer. The first complete set with an eligible achievement establishes a silent baseline. Murph
-remembers achievements the member has seen in the composer, including on partial
-and cached reads. On later days it picks the highest-ranked fresh, unseen
-achievement in the engine's deterministic order. It consumes the other observed
-achievements that day as well.
+Proactive iMessages about new wins are turned off. Opening the composer no
+longer enrolls a member for win texts or attaches `winRef` to candidate cards,
+no scheduled sweep queues win texts, and signed Linq egress rejects any
+remaining `health-win:v1:` delivery attempt as superseded.
 
-Eligible wins include trends, best months, threshold counts and session counts
-for the current calendar month. A personal record must fall within the latest
-three local dates. A lab change or lab percentile must fall within the latest
-90 local dates. Multiple results from one experiment share an identity.
-Murph skips streaks, standing totals, wearable percentiles, game cards,
-lab-range cards and activities the member recorded.
-
-The question and link preview are generic. The link opens a compatible
-companion through `/wins/<ref>`. An eligible candidate in the member's normal
-authenticated wins response can include an opaque `winRef` for local matching.
-A previously cached candidate without an achievement descriptor has no reference.
-The browser landing page offers **Open in Murph** for any well-formed reference.
-
-The minute sweep claims an enrolled member's day once, between 10:00 and
-13:30 in their game profile time zone. Detection requires complete inputs,
-current health consent and active access, an awake account and an established
-direct iMessage thread with inbound activity in the 90-day window. Opening the composer
-during evaluation or before dispatch suppresses the pending text. Three
-accepted win texts within 28 days pause further texts until the member writes
-to Murph or posts a win, or the oldest text ages out.
+The browser landing page at `/wins/<ref>` stays available and offers **Open in
+Murph** for any well-formed reference so previously delivered links continue to
+open the companion cleanly.
 
 ## Recording an activity
 
@@ -527,8 +508,9 @@ rollout. Deploy the activity migration and recording-capable Web before enabling
 Keep the compatible Web writer and exporter available once summaries exist. GPS recording
 and recording-based session wins have separate rollout steps.
 
-Members enroll in win texts by opening the composer. On rollback, keep the signed egress rejection for this key family until all
-queued and already imported delivery work has reached a terminal state.
+Win texts are turned off. Keep the signed egress rejection for the `health-win:v1:`
+key family and its model-free mailbox classification until all queued and
+already imported delivery work has reached a terminal state.
 
 Deploy the activity-kind cache migrations and finish rolling out Web readers
 and writers that support `name` before releasing a client that sends it. The

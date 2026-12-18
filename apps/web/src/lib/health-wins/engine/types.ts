@@ -4,7 +4,6 @@ import type { LabNormMetric } from "../../game/progress/norms";
 import type { ActivityCharts } from "./activities";
 import type { DailyCharts } from "./daily";
 import type { DietCharts } from "./diet";
-import type { Nutrient } from "./foods";
 import type { CombineCharts } from "./combine";
 import type { GameResultCharts } from "./game-result";
 import type { LabCharts } from "./labs";
@@ -204,31 +203,14 @@ export type CardSpec = DetectedCard & {
   share: { caption_tips: readonly string[] };
 };
 
-/** Private detector evidence. The period is the observed month, event day, or intervention start. */
-export type HealthWinAchievement = (
-  | { kind: "trend_change" | "threshold_count" | "personal_record"; subject: Metric }
-  | { kind: "best_month"; subject: Metric | `${Nutrient}_g` }
-  | { kind: "sessions"; subject: SessionType }
-  | { kind: "lab_change" | "lab_percentile"; subject: Analyte }
-  | { kind: "experiment_result"; subject: string }
-) & { period: string };
-
 export interface SelectedHealthWin {
   card: CardSpec;
   eventDate: string;
 }
 
-export interface DetectedHealthWins {
-  cards: CardSpec[];
-  achievements: Map<string, HealthWinAchievement>;
-  /** Engine rank order with private dates for display ordering after Decisions. */
-  selected: SelectedHealthWin[];
-}
-
 /** Private ranking evidence. Effect and noise use the same units. */
 export interface Candidate {
   card: DetectedCard;
-  achievement?: HealthWinAchievement;
   /** Daily metric behind a trend, threshold, streak, monthly best or record. */
   metric?: Metric;
   /** Recency evidence used to select cards. */
