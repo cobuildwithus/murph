@@ -143,7 +143,7 @@ async function buildReplacementHealthWinSet(input: {
   signal: AbortSignal;
 }) {
   const { memberId, today, sourceRevision, now, observed, source, checkAuthority, signal } = input;
-  const { selected } = source.detect();
+  const selected = source.detect();
   if (!selected.length && !source.milestones.length && !source.complete && observed) return null;
   await checkAuthority();
   const ranked = await rankHealthCards(selected, signal);

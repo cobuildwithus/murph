@@ -1,5 +1,5 @@
 import { dayNumber } from "./shared";
-import type { Candidate, CardKind, CardSpec, DetectedHealthWins, Filter, HealthWinAchievement, SelectedHealthWin } from "./types";
+import type { Candidate, CardKind, CardSpec, Filter, SelectedHealthWin } from "./types";
 
 export type { SelectedHealthWin } from "./types";
 
@@ -37,7 +37,7 @@ function distinctClaims(group: Scored[]): Scored[] {
 }
 
 /** A full year of recency and a personal record are each worth one effect-to-noise unit. */
-export function rankCandidates(candidates: readonly Candidate[], today: string): DetectedHealthWins {
+export function rankCandidates(candidates: readonly Candidate[], today: string): SelectedHealthWin[] {
   const asOf = dayNumber(today);
   // Two different accounts of the same achievement cannot establish which card is true.
   const unique = new Map<string, Candidate | null>();
@@ -83,12 +83,7 @@ export function rankCandidates(candidates: readonly Candidate[], today: string):
     const firstForFilter = missingFilters.delete(candidate.card.filter);
     if (firstForFilter || selected.length < 24 - missingFilters.size) selected.push(candidate);
   }
-  const achievements = new Map<string, HealthWinAchievement>();
-  const ranked = selected.map(({ card, achievement, eventDate, date }) => {
-    if (achievement) achievements.set(card.id, achievement);
-    return { card: decorateCard(card), eventDate: eventDate ?? date };
-  });
-  return { cards: ranked.map(({ card }) => card), achievements, selected: ranked };
+  return selected.map(({ card, eventDate, date }) => ({ card: decorateCard(card), eventDate: eventDate ?? date }));
 }
 
 /** The stable sort keeps the existing rank for achievements on the same day. */

@@ -59,7 +59,6 @@ function bestMonth(nutrient: Nutrient, current: Month, prior: readonly Month[], 
   const series = [...comparison, current];
   return {
     date: lastKnown, eventDate: today, effect: current.value - median(values), noise: Math.max(1, mad(values)),
-    achievement: { kind: "best_month", subject: `${nutrient}_g`, period: current.month },
     card: {
       id: `best_month:${nutrient}_g:${current.month}`, kind: "best_month", filter: "Diet",
       title: { number: formatNumber(current.value, 0), measure: `g ${nutrient}` },

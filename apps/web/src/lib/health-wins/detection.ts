@@ -1,6 +1,6 @@
 import "server-only";
 import { isHostedOnboardingError } from "../hosted-onboarding/errors";
-import { detectHealthWins } from "./engine";
+import { selectHealthWins } from "./engine";
 import { readHealthWinInputs } from "./inputs";
 
 interface DetectionRequest {
@@ -20,7 +20,7 @@ export async function readHealthWinDetection({ memberId, today, checkAuthority, 
     requestSignal.throwIfAborted();
     if (deadline.aborted) return null;
     return { milestones: source.milestones ?? [], complete: source.complete, sourceRevision: source.sourceRevision, distanceArtUrl: source.distanceArtUrl,
-      detect: () => detectHealthWins(source.input) };
+      detect: () => selectHealthWins(source.input) };
   } catch (error) {
     if (isHostedOnboardingError(error) && [401, 403].includes(error.httpStatus)) throw error;
     requestSignal.throwIfAborted();

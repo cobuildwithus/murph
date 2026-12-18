@@ -7,20 +7,20 @@ import { labCandidates } from "./labs";
 import { percentileCandidates } from "./percentiles";
 import { newestHealthWinsFirst, rankCandidates } from "./ranking";
 import { dayNumber, isDate } from "./shared";
-import type { CardSpec, DetectedHealthWins, HealthWinsInput, SelectedHealthWin } from "./types";
+import type { CardSpec, HealthWinsInput, SelectedHealthWin } from "./types";
 
 export { canonicalProvider } from "./daily-clean";
 export { metricInfo } from "./metrics";
 
 export type {
-  Analyte, CardKind, CardSpec, DailySample, Experiment, Filter, Game, GameStreakDay, HealthWinAchievement, HealthWinRank,
+  Analyte, CardKind, CardSpec, DailySample, Experiment, Filter, Game, GameStreakDay, HealthWinRank,
   HealthWinRankResult, HealthWinsInput, LabDraw, MealDay, Measure, Metric, RankMetric, Session, SessionType,
 } from "./types";
 
-/** Detect one member's selected cards and private nudge evidence in engine rank order. */
-export function detectHealthWins(input: HealthWinsInput): DetectedHealthWins {
+/** Select cards in engine rank order for the optional Decisions pass. */
+export function selectHealthWins(input: HealthWinsInput): SelectedHealthWin[] {
   const { today } = input.member;
-  if (!isDate(today)) return { cards: [], achievements: new Map(), selected: [] };
+  if (!isDate(today)) return [];
   const daily = cleanDaily(input.daily ?? [], today);
   const rank = input.rank ?? defaultHealthWinRank;
   return rankCandidates([
@@ -31,11 +31,6 @@ export function detectHealthWins(input: HealthWinsInput): DetectedHealthWins {
     ...labCandidates(input, rank).filter(({ date }) => dayNumber(today) - dayNumber(date) <= 365),
     ...activityCandidates(input),
   ], today);
-}
-
-/** Select cards in engine rank order for the optional Decisions pass. */
-export function selectHealthWins(input: HealthWinsInput): SelectedHealthWin[] {
-  return detectHealthWins(input).selected;
 }
 
 /** Generate one member's suggested cards, newest achievement first. */

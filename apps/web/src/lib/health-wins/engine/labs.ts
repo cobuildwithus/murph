@@ -136,7 +136,6 @@ function labChange(latest: LabDraw, move: LabMove | undefined, rule: LabRule, da
   const { values, baseline, delta, effect, step, fastingKnown } = move;
   return {
     date: latest.date, effect, noise: Math.max(step, mad(values)),
-    achievement: { kind: "lab_change", subject: latest.analyte, period: latest.date },
     card: {
       id: `lab-change-${latest.analyte}-${cardDateKey(latest.date)}`, kind: "lab_change", filter: "Labs", measure: latest.analyte,
       title: { number: `${delta > 0 ? "+" : "−"}${formatLabValue(effect, rule.unit === "%" ? "points" : latest.unit)}`, measure: measures[latest.analyte].label },
@@ -179,9 +178,7 @@ export function labCandidates(input: HealthWinsInput, rank: HealthWinRank,
       id: analyte, label: measures[analyte].label, displayValue, unit: latest.unit, filter: "Labs", date: latest.date,
       observation: `Lab draw on ${dateLabel}`,
     }, input.member.today, options.minBetterShare);
-    if (percentile) candidates.push({
-      ...percentile, achievement: { kind: "lab_percentile", subject: analyte, period: latest.date },
-    });
+    if (percentile) candidates.push(percentile);
     if (interval && within && rangeOffered(options.rangeMode, change ?? percentile, move)) candidates.push({
       date: latest.date, effect: 0, noise: 1,
       card: {
