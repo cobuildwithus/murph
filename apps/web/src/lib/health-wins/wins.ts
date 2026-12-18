@@ -15,12 +15,9 @@ import {
   findCandidate, freezeHealthSelections, healthCandidateDisplay, prepareHealthCandidates, previewHealthCandidate, withDistanceTrendUnits,
   type CachedHealthCandidate, type HealthCardSelection,
 } from "./card-options";
-import { readHealthWinIdentities } from "./achievement";
 import { openHealthTexts, sealHealthTexts } from "./crypto";
 import { rankHealthCards } from "./decisions";
 import { readHealthWinDetection } from "./detection";
-import { isHealthEnabled } from "./flag";
-import { recordHealthWinPresentationTx } from "./nudge-state";
 import { postedCardKeys } from "./posted-card-keys";
 
 export type { FrozenHealthCard, HealthCardSelection } from "./card-options";
@@ -78,23 +75,10 @@ async function present(auth: HostedNativeMemberAuth, row: HealthWinSet, { signal
   signal.throwIfAborted();
   const cached = fresh ? fresh.map(withDistanceTrendUnits) : await openSet(row, signal);
   const memberId = auth.member.id;
-  const textEnabled = isHealthEnabled();
-  const eligible = cached.flatMap(({ id, achievement }) => achievement ? [{ id, achievement }] : []);
-  const observations = textEnabled
-    ? readHealthWinIdentities(memberId, eligible.map(({ achievement }) => achievement), row.day)
-    : null;
-  const refs = new Map(observations?.items.map((item, i) => [eligible[i].id, item.winRef]));
-  const candidates = cached.map(candidate => {
-    const display = healthCandidateDisplay(candidate, units);
-    const winRef = refs.get(candidate.id);
-    return { ...previewHealthCandidate(display), ...(winRef && { winRef }) };
-  });
+  const candidates = cached.map(candidate => previewHealthCandidate(healthCandidateDisplay(candidate, units)));
   const keys = postedCardKeys(memberId, candidates.map(card => card.id));
   const posted = await getPrisma().$transaction(async tx => {
-    await assertAuthority(auth, tx, textEnabled ? "write" : "read");
-    if (textEnabled) await recordHealthWinPresentationTx(tx, {
-      memberId, observations, complete: cached.some(candidate => candidate.sourceComplete === true),
-    });
+    await assertAuthority(auth, tx);
     if (!keys.size) return [];
     return tx.$queryRaw<{ key: string }[]>`
       SELECT DISTINCT card.key
@@ -159,13 +143,12 @@ async function buildReplacementHealthWinSet(input: {
   signal: AbortSignal;
 }) {
   const { memberId, today, sourceRevision, now, observed, source, checkAuthority, signal } = input;
-  const { selected, achievements } = source.detect();
+  const { selected } = source.detect();
   if (!selected.length && !source.milestones.length && !source.complete && observed) return null;
   await checkAuthority();
   const ranked = await rankHealthCards(selected, signal);
-  const nudge = isHealthEnabled() ? { achievements, complete: source.complete } : undefined;
   const readyAt = await priorOfferTimes(observed, signal);
-  const candidates = prepareHealthCandidates(memberId, [...ranked, ...source.milestones], source.distanceArtUrl, nudge)
+  const candidates = prepareHealthCandidates(memberId, [...ranked, ...source.milestones], source.distanceArtUrl)
     .map(candidate => ({ ...candidate, readyAt: readyAt.get(candidate.id) ?? now.toISOString() }));
   const revision = randomUUID();
   const [candidatesEncrypted] = await sealHealthTexts([{ ...cipherTarget(memberId, revision), value: JSON.stringify(candidates) }], signal);

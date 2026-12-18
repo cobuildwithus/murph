@@ -6904,23 +6904,14 @@ One author-indexed query returns at most one matching digest per candidate (up t
 This filter leaves the stored set and its revision available to open composers.
 If the opaque-ID keyring is unavailable, Web skips the filter and logs the error class.
 
-For win texts, detectors identify achievements before card IDs and
-units change for display. Web seals the descriptor in the candidate wrapper.
-A successful composer read records its presentation and returns an opaque,
-member-bound `winRef` on eligible candidates. The landing page validates only
-the reference format. It has no data lookup.
-
-The minute sweep reads the same inputs and deterministic detector order.
-Only the composer publishes candidate sets and creates `health_win_nudge` rows.
-The sweep pages these rows by member ID and
-claims up to 25 feed members for evaluation within its four-minute budget.
-A row lock on `health_win_nudge` serializes presentations, local-day claims
-and the final diff with mailbox append. A crash consumes the claim. Web prepares encryption outside
-the transaction, queues one expiring exact-text wake, then signals the runtime.
-Signed Linq egress checks the evaluation start against the presentation
-watermark and rechecks current eligibility and the local dispatch window.
-Each outbox attempt obtains a fresh dispatch claim. Its question, trailing
-rich link and immediate plain-link fallback share that claim.
+Proactive win texts are turned off. The composer no longer writes
+`health_win_nudge` rows or emits `winRef`, and no scheduled sweep queues win
+notifications. Signed Linq egress keeps a reject-only gate (`409`
+`HEALTH_WIN_TEXT_SUPERSEDED`, `retryable: false`) for `health-win:v1:` keys,
+and `orchestration-control.ts` keeps the prefix model-free so any in-flight
+mailbox wake drains without invoking the model. The `/wins/<ref>` landing page
+validates only the reference format, has no data lookup, and stays live for
+previously sent links.
 
 To publish a suggestion the client submits its candidate ID, option and opaque set
 revision. A superseded set returns 409. The post freezes each selected spec
@@ -7019,8 +7010,8 @@ Health wins metadata supports ownership, access, ordering and retries. Web seals
 | `health_working_on` | Daily readings stay in the private replica or the exact board projection | Member-keyed factor lookup, selection day and position. A retained selection keeps its start day when reordered. |
 | `health_notification_read` | No health values | One read-through timestamp per member. Settings exports it and account deletion cascades it. |
 | `health_working_on_cheer` | No health values | Cheering member, selection owner, keyed factor reference and event time for newly created cheers. Either account deletion or selection removal cascades. |
-| `health_win_set` | `candidates_encrypted`, including unpublished card specs, options and private achievement descriptors | `member_id` and local calendar `day` identify the daily set. `revision` identifies the published set, `created_at` records generation time and `checked_at` bounds hourly revalidation. The keyed lookup is described above. |
-| `health_win_nudge` | None | `member_id` owns the row. `seen_keys` holds lifetime member-bound keyed digests under a separate purpose from link references. `seen_version` identifies the keyring and achievement identity versions. `baseline_at` marks the first complete nonempty observation, `last_presented_at` fences pending delivery and `last_evaluated_day` claims a local day once. An incompatible version disables sending pending explicit handling. Account deletion cascades this operational state. |
+| `health_win_set` | `candidates_encrypted`, including unpublished card specs and options | `member_id` and local calendar `day` identify the daily set. `revision` identifies the published set, `created_at` records generation time and `checked_at` bounds hourly revalidation. The keyed lookup is described above. |
+| `health_win_nudge` | None | Legacy retired table for disabled win texts; no longer written or read by the runtime. Retained temporarily for rollout compatibility; account deletion continues to cascade existing rows. |
 | `health_post_attachment` | `storage_key_encrypted` identifies a legacy sealed photo until its Progress object is purged. | `id` identifies the attachment, `member_id` owns it, nullable `post_id` binds it to a post, `kind` selects the photo or painting slot, `image_key` identifies its private Images object, `status` tracks its lifecycle and `created_at` records admission. |
 
 Post and comment IDs bind a retry to its actor and target. Deletion keeps a

@@ -1,6 +1,3 @@
-import * as winAuthority from "@/src/lib/browser-vault/authority";
-import { healthWinTextKeys } from "@/src/lib/health-wins/nudge-delivery";
-import { readHealthWinIdentities } from "@/src/lib/health-wins/achievement";
 import { linqRoster } from "./support/linq-roster";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { buildHostedExecutionLinqConversationMessageWake, buildHostedExecutionAssistantNotificationRequestedWake, createHostedExecutionPrivateAssistantAskCompletionDeliveryKey, buildHostedMemberChannelWelcomeDeliveryIdentity } from "@murphai/hosted-execution";
@@ -3102,56 +3099,23 @@ describe("hosted Linq egress authority", () => {
   });
 
   describe("health win dispatch", () => {
-    const memberId = "member-1", day = "2032-05-08";
-    const { base } = healthWinTextKeys(memberId, day);
-    const at = new Date(`${day}T10:15:00Z`);
-    function prepare() {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(at);
-      vi.stubEnv("MURPH_GAME_ENABLED", "true");
-      const authority = vi.spyOn(winAuthority, "assertBrowserVaultMemberAuthority").mockResolvedValue(undefined);
-      onTestFinished(() => { vi.useRealTimers(); vi.unstubAllEnvs(); authority.mockRestore(); });
-      const prisma = createPrismaStub({ homeChatId: "chat-home" });
-      const startedAt = new Date(`${day}T10:02:00Z`);
-      prisma.hostedMailboxItem.findUnique.mockResolvedValue({ expiresAt: new Date(`${day}T13:30:00Z`), occurredAt: startedAt });
-      prisma.$queryRaw.mockResolvedValue([{ baselineAt: new Date("2032-05-06"), lastEvaluatedDay: day,
-        lastPresentedAt: new Date("2032-05-07"), seenVersion: readHealthWinIdentities(memberId, [], day)!.version }]);
-      mocks.getPrisma.mockReturnValue(prisma);
-      return { prisma, authority, startedAt };
-    }
+    const base = "health-win:v1:member-1:2032-05-08";
     const send = (key: string, authorityCheckOnly = false) => postHostedLinqEgressEngagement(routeAuthorityRequest({
       authorityCheckOnly, target: "chat-home", idempotencyKey: key,
     }));
-    it.each(["", ":link", ":fallback", ":link:fallback", ":bubble:0:link:fallback"])("admits a current provider request with suffix %s", async suffix => {
-      const { prisma } = prepare();
-      await setService(prisma, "iMessage");
-      const response = await send(base + suffix);
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ ok: true, providerDispatchClaimed: true });
-    });
-    async function setService(prisma: ReturnType<typeof createPrismaStub>, service: string | null, isGroup = false) {
-      const health = await prisma.hostedLinqChatHealth.findFirst();
-      prisma.hostedLinqChatHealth.findFirst.mockResolvedValue({ ...health, service, isGroup });
-    }
-    it.each(["group thread", "flag removed", "consent withdrawn", "dormant", "window ended", "next day", "new time zone", "post", "presentation", "SMS", "RCS", "unknown service"])("rejects queued text and link fallback after %s", async change => {
-      const { prisma, authority, startedAt } = prepare();
-      let service: string | null = "iMessage";
-      switch (change) {
-        case "flag removed": vi.stubEnv("MURPH_GAME_ENABLED", "false"); break;
-        case "consent withdrawn": authority.mockRejectedValue(hostedOnboardingError({ code: "CONSENT_REQUIRED", message: "Consent required.", httpStatus: 403 })); break;
-        case "dormant": prisma.hostedMember.findUnique.mockResolvedValue({ runtimeDormantAt: at }); break;
-        case "window ended": vi.setSystemTime(new Date(`${day}T13:30:00Z`)); break;
-        case "next day": vi.setSystemTime(new Date("2032-05-09T10:15:00Z")); break;
-        case "new time zone": prisma.gameProfile.findUnique.mockResolvedValue({ timeZone: "America/Los_Angeles" }); break;
-        case "post": prisma.healthPost.findFirst.mockResolvedValue({ id: "synthetic-post" }); break;
-        case "presentation": prisma.$queryRaw.mockResolvedValue([{ baselineAt: at, lastEvaluatedDay: day,
-          lastPresentedAt: startedAt, seenVersion: readHealthWinIdentities(memberId, [], day)!.version }]); break;
-        case "SMS": case "RCS": service = change; break;
-        case "unknown service": service = null; break;
-      }
-      await setService(prisma, service, change === "group thread");
-      for (const key of [base, `${base}:link`, `${base}:link:fallback`]) {
-        const response = await send(key);
+
+    it.each([
+      base,
+      `${base}:link`,
+      `${base}:fallback`,
+      `${base}:link:fallback`,
+      `${base}:bubble:0:link:fallback`,
+      `assistant.notification.requested:${base}`,
+    ])("rejects disabled health win egress key %s without claiming a delivery", async key => {
+      const prisma = createPrismaStub({ homeChatId: "chat-home" });
+      mocks.getPrisma.mockReturnValue(prisma);
+      for (const authorityCheckOnly of [false, true]) {
+        const response = await send(key, authorityCheckOnly);
         expect(response.status).toBe(409);
         expect(await response.json()).toMatchObject({ error: { code: "HEALTH_WIN_TEXT_SUPERSEDED", retryable: false } });
       }

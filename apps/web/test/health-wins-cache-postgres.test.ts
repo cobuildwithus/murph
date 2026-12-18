@@ -8,9 +8,6 @@ import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../
 import { assertHealthSetCurrent, changeHealthWin, readHealthWins, resolveHealthCards } from "../src/lib/health-wins/wins";
 import { createHealthPost, deleteHealthPost, patchHealthPost } from "../src/lib/health-wins/writes";
 import * as cardOptions from "../src/lib/health-wins/card-options";
-import * as chatHealth from "../src/lib/hosted-onboarding/linq-provider-health-store";
-import * as destinations from "../src/lib/hosted-routing/assistant-notification-destination";
-import { drainHealthWinTexts } from "../src/lib/health-wins/nudge-job";
 import * as crypto from "../src/lib/health-wins/crypto";
 import type { HealthWinsInput } from "../src/lib/health-wins/engine";
 import { seeYoursCard } from "../src/lib/health-wins/engine/see-yours";
@@ -173,96 +170,16 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     await expect(resolveHealthCards(auth, first.setRevision, [{ candidateId, option: "original" }])).rejects.toMatchObject({ httpStatus: 409 });
   });
 
-  it("enrolls on presentation, including legacy, throttled, partial and fallback sets", async ({ onTestFinished }) => {
+  it("serves composer wins without enrolling health win texts or exposing win refs", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2032-02-19T11:04:00Z"));
-    vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 22).toString("base64url"));
-    const auth = await fixture(3), memberId = auth.member.id;
-    const where = { memberId };
-    const throttleId = `arl_${authLookupKey("verification", "rate-limit", `health-wins-refresh:member:${memberId}`)}`;
-    onTestFinished(async () => { await db.hostedAuthRecord.deleteMany({ where: { model: "verification", id: throttleId } }); });
-    const read = (refresh = false) => readHealthWins(auth, { signal, refresh });
-    source.mockImplementation((_memberId, _check, today: string) => sessionInputs(today));
-    vi.stubEnv("MURPH_GAME_ENABLED", "false");
-    const legacy = await read();
-    expect(await db.healthWinNudge.findUnique({ where })).toBeNull();
-
-    vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    expect(await read()).toEqual(legacy);
-    expect(await db.healthWinNudge.findUniqueOrThrow({ where })).toMatchObject({ baselineAt: null, lastPresentedAt: expect.any(Date) });
-    source.mockImplementationOnce((_memberId, _check, today: string) => sessionInputs(today, 22, false));
-    const partial = await read(true);
-    const card = partial.candidates.find(candidate => candidate.kind === "sessions")!;
-    expect(card.winRef).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-    expect(JSON.stringify(partial)).not.toMatch(/"achievement"|"sourceComplete"|"seenKey"/u);
-    expect(await db.healthWinNudge.findUniqueOrThrow({ where })).toMatchObject({ baselineAt: null });
-    for (const refresh of [false, true]) {
-      await db.healthWinNudge.update({ where, data: { lastPresentedAt: new Date(0) } });
-      expect(await read(refresh)).toEqual(partial);
-      const state = await db.healthWinNudge.findUniqueOrThrow({ where });
-      expect(state.lastPresentedAt.getTime()).toBeGreaterThan(0);
-      expect(state.baselineAt).toBeNull();
-    }
-    expect(source).toHaveBeenCalledTimes(2);
-    vi.setSystemTime(new Date("2032-02-20T11:04:00Z"));
-    await db.healthWinNudge.update({ where, data: { lastPresentedAt: new Date(0) } });
-    const deadline = new AbortController(), nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const budget = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => ms === 8_000 ? deadline.signal : nativeTimeout(ms));
-    source.mockImplementationOnce((_memberId, _check, _today, sourceSignal: AbortSignal) => {
-      deadline.abort(new DOMException("Test input timeout", "TimeoutError"));
-      sourceSignal.throwIfAborted();
-    });
-    expect(await read()).toEqual(partial);
-    expect((await db.healthWinNudge.findUniqueOrThrow({ where })).lastPresentedAt.getTime()).toBeGreaterThan(0);
-    budget.mockRestore();
-    const complete = await read();
-    const refreshed = complete.candidates.find(candidate => candidate.kind === "sessions")!;
-    expect(refreshed.winRef).toBe(card.winRef);
-    const baseline = await db.healthWinNudge.findUniqueOrThrow({ where });
-    expect(baseline.baselineAt).toBeInstanceOf(Date);
-    expect(baseline.seenKeys).toHaveLength(1);
-    expect(baseline.seenKeys).not.toContain(card.winRef);
-    const peer = await fixture();
-    const peerCard = (await readHealthWins(peer, { signal })).candidates.find(candidate => candidate.kind === "sessions")!;
-    expect(peerCard.winRef).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-    expect(peerCard.winRef).not.toBe(card.winRef);
-
-    vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", "");
-    vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    await db.healthWinNudge.update({ where, data: { lastPresentedAt: new Date(0) } });
-    const withoutKeys = await read();
-    expect(withoutKeys.candidates.find(candidate => candidate.id === refreshed.id)).toBeDefined();
-    expect(withoutKeys.candidates.every(candidate => candidate.winRef === undefined)).toBe(true);
-    expect((await db.healthWinNudge.findUniqueOrThrow({ where })).lastPresentedAt.getTime()).toBeGreaterThan(0);
-  });
-
-  it("accepts a held composer selection after a complete background detection reads changed inputs", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2032-04-14T10:17:00Z"));
     const auth = await fixture(3), memberId = auth.member.id;
     source.mockImplementation((_memberId, _check, today: string) => sessionInputs(today));
-    const held = await readHealthWins(auth, { signal });
-    const selection = held.candidates.find(candidate => candidate.kind === "sessions")!;
-    vi.setSystemTime(new Date("2032-04-14T11:07:00Z"));
-    const now = new Date();
-    await db.hostedLinqDailyState.create({ data: { memberId, dayUtc: new Date("2032-04-14T00:00:00Z"),
-      inboundCount: 1, firstSeenAt: now, lastSeenAt: now } });
-    vi.spyOn(destinations, "resolveHostedAssistantNotificationDestination").mockResolvedValue({
-      conversationShape: "direct-member", externalThreadRouteAuthority: null,
-      route: { channel: "linq", actorId: null, identityId: "fixture-identity", threadId: "fixture-thread",
-        threadIsDirect: true, delivery: { kind: "thread", target: "fixture-thread" } },
-    });
-    vi.spyOn(chatHealth, "readHostedLinqChatHealth").mockResolvedValue({
-      service: "iMessage", linqChatLookupKey: "fixture-thread", phoneNumberLookupKey: null,
-      providerObservedAt: now, providerUpdatedAt: now, providerStatus: "HEALTHY",
-    });
-    source.mockImplementation((_memberId, _check, today: string) => sessionInputs(today, 38));
-    expect(await drainHealthWinTexts({ prisma: db, signal })).toMatchObject({ claimed: 1, computed: 1, errors: 0 });
-    expect(source).toHaveBeenCalledTimes(2);
-    expect((await db.healthWinNudge.findUniqueOrThrow({ where: { memberId } })).lastEvaluatedDay).toBe(held.day);
-    const id = randomUUID();
-    await createHealthPost(auth, { id, setRevision: held.setRevision, cards: [{ candidateId: selection.id, option: "original" }] });
-    expect(await db.healthPost.count({ where: { id } })).toBe(1);
+    const presented = await readHealthWins(auth, { signal });
+    const card = presented.candidates.find(candidate => candidate.kind === "sessions");
+    expect(card).toBeDefined();
+    expect(JSON.stringify(presented)).not.toMatch(/"winRef"|"achievement"|"sourceComplete"|"seenKey"/u);
+    expect(await db.healthWinNudge.findUnique({ where: { memberId } })).toBeNull();
   });
 
   it("offers only cards absent from live posts as a member posts, edits, and deletes", async () => {
@@ -348,7 +265,6 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     onTestFinished(() => { vi.unstubAllEnvs(); });
     expect(await readHealthWins(auth, { signal })).toEqual(first);
     expect(warn.mock.calls).toEqual([
-      ["Health win achievement keys unavailable.", { errorClass: "TypeError" }],
       ["Health win card keys unavailable.", { errorClass: "TypeError" }],
     ]);
   });
@@ -453,8 +369,6 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     const mi = us.candidates.find(card => card.kind === "trend_change")!;
     expect(km.chart).toMatchObject({ unit: "km", pills: ["Usual 3.77 km", "Jul 5.28 km"] });
     expect(mi.id).not.toBe(km.id);
-    expect(mi.winRef).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-    expect(km.winRef).toBe(mi.winRef);
     expect(mi).toMatchObject({ title: { number: "+0.94 mi" }, chart: { unit: "mi",
       baseline: expect.closeTo(2.34), delta: expect.closeTo(0.94), pills: ["Usual 2.34 mi", "Jul 3.28 mi"],
       series: [2.34, 2.34, 2.34, 3.28].map(value => ({ value: expect.closeTo(value) })),
@@ -462,7 +376,7 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     for (const card of [km, mi]) {
       const selection = { candidateId: card.id, option: "original" };
       const changed = await changeHealthWin(auth, { ...selection, setRevision: us.setRevision });
-      expect({ ...changed.card, winRef: mi.winRef }).toEqual(card);
+      expect(changed.card).toEqual(card);
       expect((await resolveHealthCards(auth, us.setRevision, [selection])).cards[0]).toMatchObject({
         id: card.id, specRevision: card.specRevision, spec: { title: card.title, chart: card.chart },
       });

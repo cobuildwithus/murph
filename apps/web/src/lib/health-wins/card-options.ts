@@ -3,7 +3,7 @@ import type { ClientUnits } from "../companion/client-info";
 import { createHostedOpaqueIdentifier } from "../hosted-onboarding/contact-privacy";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { invalidGameRequest } from "../game/http/errors";
-import type { CardSpec, HealthWinAchievement } from "./engine";
+import type { CardSpec } from "./engine";
 import { gameClimbMetricDisplay } from "./engine/activities";
 import { convertTrend, dailyDistanceAlternative } from "./engine/daily-distance";
 import { formatNumber, milesFromKm } from "./engine/shared";
@@ -84,9 +84,6 @@ export interface CachedHealthCandidate extends CandidateDisplay {
   meters?: CandidateDisplay;
   /** First offer in consecutive composer sets, shared by all unit variants. */
   readyAt?: string;
-  /** Private detector evidence on the sealed wrapper, independent of its units or variants. */
-  achievement?: HealthWinAchievement;
-  sourceComplete?: boolean;
 }
 
 export function healthCandidateDisplay(candidate: CachedHealthCandidate, units: ClientUnits = "us"): CandidateDisplay {
@@ -144,13 +141,8 @@ function prepareMemberCandidate(
 /** Store each derived option in the authenticated set. Later deploys can replay exactly what the composer displayed. */
 export function prepareHealthCandidates(
   memberId: string, cards: readonly CardSpec[], distanceArtUrl: string | null = null,
-  detection?: { achievements: ReadonlyMap<string, HealthWinAchievement>; complete: boolean },
 ): CachedHealthCandidate[] {
-  return cards.map(card => {
-    const candidate = prepareMemberCandidate(memberId, card, () => randomUUID(), distanceArtUrl);
-    const achievement = detection?.achievements.get(card.id);
-    return achievement ? { ...candidate, achievement, sourceComplete: detection?.complete } : candidate;
-  });
+  return cards.map(card => prepareMemberCandidate(memberId, card, () => randomUUID(), distanceArtUrl));
 }
 
 export function prepareSeeYoursCandidate(memberId: string, card: CardSpec, units: ClientUnits): CachedHealthCandidate {
