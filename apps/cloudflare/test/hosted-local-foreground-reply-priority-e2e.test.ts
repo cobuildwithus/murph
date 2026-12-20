@@ -128,7 +128,8 @@ type ForegroundPriorityOrderingEventOfKind<
   Kind extends ForegroundPriorityOrderingEventKind,
 > = Extract<HostedLocalForegroundPriorityOrderingEvent, { kind: Kind }>;
 
-const systemMailboxProbe = createProbeIdentity("system-mailbox");
+const systemOnlyProbe = createProbeIdentity("system-mailbox");
+const memberActionProbe = createProbeIdentity("member-action");
 const journalHandoffProbe = createProbeIdentity("journal-handoff");
 const journalOrderingProbe = createProbeIdentity("journal-ordering");
 const journalPriorityProbe = createProbeIdentity("journal-priority");
@@ -151,7 +152,8 @@ const orderingProbeIdentities = [
   canonicalPublicationOrderingProbe,
 ] as const;
 const allProbeIdentities = [
-  systemMailboxProbe,
+  systemOnlyProbe,
+  memberActionProbe,
   journalHandoffProbe,
   retentionProbe,
   stuckInvocationProbe,
@@ -194,6 +196,8 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
       assistantProviderStubModelId: productionLikeAssistantModel,
       faultInjection: true,
       localDatabaseUrl,
+      // Without an explicit database the harness creates an empty one for this suite.
+      resetLocalDatabase: localDatabaseUrl !== undefined,
       persistDirOverride: workerPersistDirOverride,
       persistDirPrefix: "murph-hosted-local-foreground-reply-priority-",
       requiredRunnerEnvProfile: "linq",
@@ -322,25 +326,35 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
     );
   }, 300_000);
 
-  it("retains the authorized foreground owner and preserves durable system continuation", async () => {
+  it.each([
+    { mode: "system_mailbox", identity: systemOnlyProbe },
+    { mode: "default", identity: memberActionProbe },
+  ] as const)("retains the $mode owner and preserves durable system continuation", async ({
+    mode,
+    identity: systemMailboxProbe,
+  }) => {
     // Production maintains the memberless standby before member traffic arrives.
     // Establish that real precondition before starting the deliberately heavy
     // system-mailbox runtime so the local machine does not provision both
     // container roles concurrently.
-    const readyStandbySlotNames = await waitForReadyStandbySlots();
+    const readyStandbySlotNames = await waitForReadyStandbySlots(systemMailboxProbe.userId);
     await seedProbe(systemMailboxProbe);
     const stagedMealPhoto = await stageMealPhotoForProbe(systemMailboxProbe);
-    const systemWakes = buildEverySystemWake(
+    const allSystemWakes = buildEverySystemWake(
       systemMailboxProbe,
       stagedMealPhoto,
+      `${runId}_${mode}`,
     );
-    expect(systemWakes.map((wake) => wake.kind).sort()).toEqual(
+    expect(allSystemWakes.map((wake) => wake.kind).sort()).toEqual(
       HOSTED_EXECUTION_WAKE_KINDS
-        .filter((kind) =>
-          kind !== "conversation.message"
-        )
+        .filter((kind) => kind !== "conversation.message")
         .sort(),
     );
+    // Web prioritizes an unimported interactive action over a device-sync head.
+    // Exercise the complete set and the same backlog without that override.
+    const systemWakes = mode === "default"
+      ? allSystemWakes
+      : allSystemWakes.filter((wake) => wake.kind !== "member.action.requested");
     const deviceSyncWake = systemWakes.find((wake) =>
       wake.kind === "device-sync.wake"
     );
@@ -380,11 +394,13 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
       systemMailboxProbe.userId,
       latestAppend.wake.seq,
       systemWakes.length,
+      mode,
     );
     // Background work must leave every observed pristine slot unclaimed.
-    await expect(waitForReadyStandbySlots(readyStandbySlotNames)).resolves
+    await expect(waitForReadyStandbySlots(systemMailboxProbe.userId, readyStandbySlotNames)).resolves
       .toEqual(expect.arrayContaining(readyStandbySlotNames));
-    const inboundText = "Reply while the full system mailbox is active.";
+    const label = `${mode} foreground continuation`;
+    const inboundText = `Check the queue for the ${mode} case.`;
     const replyText = "Foreground reply continued on the authorized runtime.";
     const providerRequestBaseline = countAssistantProviderInputs(inboundText);
     const providerStartObservations: Array<{
@@ -403,7 +419,7 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
       const foregroundReply = sendInboundAndRequirePromptReply({
         identity: systemMailboxProbe,
         inboundText,
-        label: "system mailbox foreground continuation",
+        label,
         onAssistantProviderStart: async () => {
           const providerStartedAt = new Date();
           const [activeFence, status, deviceMailboxItem] =
@@ -442,6 +458,7 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
         inboundText,
         providerRequestBaseline,
         systemAttemptId: systemFence.attemptId,
+        expectedMode: mode,
         userId: systemMailboxProbe.userId,
       });
       // This owner already has foreground authority. After its canonical
@@ -464,7 +481,7 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
         ));
       }
       expect(providerStart.activeFence).toEqual(systemFence);
-      await expect(waitForReadyStandbySlots(readyStandbySlotNames)).resolves
+      await expect(waitForReadyStandbySlots(systemMailboxProbe.userId, readyStandbySlotNames)).resolves
         .toEqual(expect.arrayContaining(readyStandbySlotNames));
       if (!providerStart.systemLane) {
         throw new Error(await requireScenario().buildFailureMessage(
@@ -495,7 +512,7 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
       }
       await assertExactlyOneAcceptedReplyAfterBoundary({
         identity: systemMailboxProbe,
-        label: "system mailbox foreground continuation",
+        label,
         replyText,
       });
       expect(countAssistantProviderInputs(inboundText)).toBe(
@@ -525,7 +542,7 @@ describe("hosted local foreground reply priority e2e", { concurrent: false }, ()
       ).catch(() => undefined);
     }
 
-    writeLatencyProof("system_mailbox", latencyMs);
+    writeLatencyProof(mode, latencyMs);
   }, 300_000);
 
   it("replies promptly while retention-only work owns the runner", async () => {
@@ -1247,6 +1264,7 @@ describe("hosted local foreground checkpoint ordering e2e", { concurrent: false 
       assistantProviderStubModelId: productionLikeAssistantModel,
       faultInjection: true,
       localDatabaseUrl,
+      resetLocalDatabase: localDatabaseUrl !== undefined,
       persistDirOverride: workerPersistDirOverride,
       persistDirPrefix: "murph-hosted-local-foreground-ordering-",
       requiredRunnerEnvProfile: "linq",
@@ -2591,6 +2609,7 @@ async function waitForSystemWakeStormCanonicalCommit(
   userId: string,
   expectedImportedSeq: string,
   expectedFetchedCount: number,
+  expectedMode: "default" | "system_mailbox",
 ): Promise<NonNullable<Awaited<ReturnType<typeof readActiveRuntimeFenceForTest>>>> {
   const deadlineAt = Date.now() + 60_000;
   let lastStatus = await requireScenario().harness.readUserStatus(userId);
@@ -2613,7 +2632,7 @@ async function waitForSystemWakeStormCanonicalCommit(
       && ordering.barrierState === "entered"
       && ordering.barrierTarget === "canonical_post_commit"
       && importLog
-      && fence?.processingMode === "system_mailbox"
+      && fence?.processingMode === expectedMode
     ) {
       return fence;
     }
@@ -2622,6 +2641,7 @@ async function waitForSystemWakeStormCanonicalCommit(
 
   throw new Error(await requireScenario().buildFailureMessage(userId, [
     "The complete system wake storm did not reach its held post-commit acknowledgement.",
+    `expected processing mode: ${expectedMode}`,
     `expected imported sequence: ${expectedImportedSeq}`,
     `expected fetched count: ${expectedFetchedCount}`,
     `last status: ${JSON.stringify(lastStatus)}`,
@@ -2716,6 +2736,7 @@ async function waitForConversationMailboxLag(userId: string): Promise<void> {
 }
 
 async function requireSystemOwnerPreservedWhileCanonicalAckHeld(input: {
+  expectedMode: "default" | "system_mailbox";
   inboundText: string;
   providerRequestBaseline: number;
   systemAttemptId: string;
@@ -2739,7 +2760,7 @@ async function requireSystemOwnerPreservedWhileCanonicalAckHeld(input: {
     }
     if (
       activeFence?.attemptId !== input.systemAttemptId
-      || activeFence.processingMode !== "system_mailbox"
+      || activeFence.processingMode !== input.expectedMode
     ) {
       throw new Error(await requireScenario().buildFailureMessage(input.userId, [
         "Foreground admission replaced the system owner before its committed checkpoint acknowledged.",
@@ -2776,7 +2797,7 @@ async function readActiveRuntimeFenceForTest(
   );
 }
 
-async function waitForReadyStandbySlots(expectedSlotNames: readonly string[] = []): Promise<string[]> {
+async function waitForReadyStandbySlots(userId: string, expectedSlotNames: readonly string[] = []): Promise<string[]> {
   const deadlineAt = Date.now() + 90_000;
   type StandbyState = {
     provisioningSlotNames: string[];
@@ -2798,7 +2819,7 @@ async function waitForReadyStandbySlots(expectedSlotNames: readonly string[] = [
   }
 
   throw new Error(await requireScenario().buildFailureMessage(
-    systemMailboxProbe.userId,
+    userId,
     [`Timed out waiting for a real standby slot: ${JSON.stringify(lastState)}`],
   ));
 }
@@ -2989,6 +3010,7 @@ function buildEverySystemWake(
     mealPhotoKey: string;
     sha256: string;
   },
+  runId: string,
 ): HostedExecutionWake[] {
   const requestedAt = new Date().toISOString();
   const completedAt = new Date(Date.parse(requestedAt) + 60_000).toISOString();
@@ -2997,8 +3019,8 @@ function buildEverySystemWake(
   ).toISOString();
   const askRequestId = `haask_priority_${runId}`;
   const clinicalRunId = `clinical_run_priority_${runId}`;
-  const requestedActionId = "2f1c1fdc-c7b0-4d90-b902-8e6295959243";
-  const completedActionId = "3f1c1fdc-c7b0-4d90-b902-8e6295959243";
+  const requestedActionId = randomUUID();
+  const completedActionId = randomUUID();
   const buildRuntimeControlWake = (
     kind:
       | "runtime.manual-requested"
