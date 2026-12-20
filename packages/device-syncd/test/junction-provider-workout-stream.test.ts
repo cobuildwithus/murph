@@ -532,6 +532,34 @@ test.each([
   assert.deepEqual(harness.streamRequests, ["failed-workout"]);
 });
 
+test.each(["resource", "backfill"] as const)(
+  "Junction %s imports a workout with a negative distance sample and the next workout",
+  async (kind) => {
+    const harness = createJunctionWorkoutStreamTestProvider({
+      listWorkoutIds: () => ["route-a", "route-b"],
+      streamResponse: (id) => createJsonResponse({
+        time: [1_775_131_200, 1_775_131_380],
+        distance: id === "route-a" ? [-3, 480] : [0, 620],
+        heartrate: [112, 132],
+      }),
+    });
+    const importSnapshot = vi.fn(async (_snapshot: unknown) => ({ imported: true }));
+    const job = kind === "resource" ? createJunctionWorkoutStreamResourceJob() : createJob(kind, {
+      timeseriesCursor: "2026-04-02T00:00:00.000Z",
+      timeseriesResourceCursor: "workout_stream",
+      windowStart: "2026-04-02T00:00:00.000Z",
+      windowEnd: "2026-04-03T00:00:00.000Z",
+    });
+    await executeJunctionJob(harness.provider, createJunctionWorkoutStreamJobContext({ importSnapshot }), job);
+    assert.deepEqual(harness.streamRequests, ["route-a", "route-b"]);
+    assert.equal(importSnapshot.mock.calls.length, 2);
+    assert.partialDeepStrictEqual(importSnapshot.mock.calls.map(([snapshot]) => snapshot), [
+      { timeseries: { workout_stream: [{ workoutId: "route-a", distanceMeters: 480, averageHeartRate: 122 }] } },
+      { timeseries: { workout_stream: [{ workoutId: "route-b", distanceMeters: 620 }] } },
+    ]);
+  },
+);
+
 test("Junction workout_stream skips empty or malformed streams without blocking valid workouts", async () => {
   const importedSnapshots: unknown[] = [];
   const warningCodes: string[] = [];

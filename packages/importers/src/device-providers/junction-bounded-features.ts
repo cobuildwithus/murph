@@ -240,7 +240,6 @@ export function reduceJunctionWorkoutStreamPayload(
 
   const points: WorkoutPoint[] = [];
   let lastMs = Number.NEGATIVE_INFINITY;
-  let lastDistance = Number.NEGATIVE_INFINITY;
   let distanceMeters: number | undefined;
   for (let index = 0; index < times.length; index += 1) {
     const at = timestampMs(times[index]);
@@ -248,15 +247,13 @@ export function reduceJunctionWorkoutStreamPayload(
       invalid("workout timestamps were not monotonic");
     }
     const distance = optionalNumber(distances?.[index], "distance");
-    if (distance !== undefined) {
-      if (distance < 0) invalid("workout distance was negative");
-      distanceMeters = Math.max(distanceMeters ?? 0, distance);
-    }
-    const pointDistance = distance !== undefined && distance >= lastDistance
+    // Keep the timestamp for other metrics, but only use nonnegative,
+    // nondecreasing readings for the cumulative distance and split boundaries.
+    const pointDistance = distance !== undefined && distance >= (distanceMeters ?? 0)
       ? distance
       : undefined;
     if (pointDistance !== undefined) {
-      lastDistance = pointDistance;
+      distanceMeters = pointDistance;
     }
     points.push(stripUndefined({
       distanceMeters: pointDistance,

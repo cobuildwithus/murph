@@ -319,6 +319,32 @@ test("workout stream reduction preserves heart-rate halves and cycling cadence s
   assert.equal(feature.maxSpeed, 8);
 });
 
+test("negative workout distances behave like missing readings without shifting other metrics", () => {
+  const reduce = (distance: (number | null)[]) => reduceJunctionWorkoutStreamPayload({
+    maxSamples: 5,
+    summary: { id: "trail", sourceProviderSlug: "garmin", sport: "hiking" },
+    stream: {
+      time: [1_800_000_000, 1_800_000_060, 1_800_000_120, 1_800_000_180, 1_800_000_240],
+      heartrate: [90, 110, 140, 130, 120],
+      distance,
+    },
+  });
+  const mixed = reduce([-4, 0, -1, 1_000, 930]);
+  assert.ok(mixed);
+  assert.deepEqual(mixed, reduce([null, 0, null, 1_000, null]));
+  assert.equal(mixed.distanceMeters, 1_000);
+  assert.equal(mixed.averageHeartRate, 118);
+  assert.partialDeepStrictEqual(mixed.splits, [{ index: 1, durationSeconds: 120 }]);
+
+  const missing = reduce([-3, -2, null, -5, -1]);
+  assert.ok(missing);
+  assert.equal(missing.distanceMeters, undefined);
+  assert.deepEqual(missing.splits, []);
+  assert.equal(missing.sampleCount, 5);
+  assert.equal(missing.maxHeartRate, 140);
+  assert.throws(() => reduce([0, 1, Number.NaN, 3, 4]), /distance was not finite/u);
+});
+
 test("workout stream splits interpolate fixed boundaries and omit partial starts", () => {
   const run = reduceJunctionWorkoutStreamPayload({
     maxSamples: 10,
