@@ -152,6 +152,13 @@ runtime requirement. Keep Verify fraud protection enabled and
 qualify the intended destination countries before activation. See the
 [restricted-key permissions](https://www.twilio.com/docs/iam/api-keys/restricted-api-keys).
 
+All phone verification entry points share two database-backed send limits: 12
+attempts per minute and 60 per 24-hour window. Each window starts with the
+first reservation. A denied send preserves the pending code; a provider failure
+uses the reservation. Email delivery and checks of existing codes use their
+own admission controls. These are attempt limits, and SMS prices vary by
+destination. Configure allowed destination countries in Verify before enabling SMS.
+
 The private SMS owner replaces the existing encrypted verification record under
 the OTP contact lock, then starts Verify outside the transaction. A late send
 response may attach its verification SID only to that exact, unexpired record.

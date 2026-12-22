@@ -76,7 +76,7 @@ import { issueHostedInvite } from "../src/lib/hosted-onboarding/invite-service";
 import { sendHostedAuthOtp } from "../src/lib/better-auth/send-otp";
 import { isHostedAuthReviewMember } from "../src/lib/better-auth/review-account";
 import { prepareHostedAuthSmsOtp } from "../src/lib/better-auth/sms-otp";
-import { syntheticSmsVerification } from "./support/better-auth-sms-verification";
+import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 import { hostedAuthOtpIdentifier } from "../src/lib/better-auth/otp-store";
 import { authLookupKey, openAuthRecord, sealAuthRecord } from "../src/lib/better-auth/record-crypto";
 import { hostedAuthAdapter } from "../src/lib/better-auth/adapter";
@@ -107,8 +107,9 @@ const FIXTURE_PHONES = ["+12025550179", "+12025550169"];
 let livePhoneFixtures = 0;
 
 describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 17).toString("base64url"));
+    await resetSmsSendBudget(getPrisma());
     vi.stubEnv("HOSTED_BETTER_AUTH_ENABLED", "false");
     vi.stubEnv("VERCEL", "");
     provider.signal.mockReset();

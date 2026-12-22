@@ -29,7 +29,7 @@ import { prepareHostedAuthOtpMember } from "@/src/lib/better-auth/member";
 import { sendHostedAuthOtp } from "@/src/lib/better-auth/send-otp";
 import { commitHostedAuthOtp } from "@/src/lib/better-auth/otp-transaction";
 import { authLookupKey } from "@/src/lib/better-auth/record-crypto";
-import { syntheticSmsVerification } from "./support/better-auth-sms-verification";
+import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 import { POST as sendNativePhone } from "../app/api/device-sync/companion/auth/messaging/phone/send/route";
 import { POST as verifyNativePhone } from "../app/api/device-sync/companion/auth/messaging/phone/verify/route";
 import { GET as readNativeOnboarding } from "../app/api/device-sync/companion/initial-onboarding/route";
@@ -90,6 +90,7 @@ describe.skipIf(!runPostgresProof)(
         HOSTED_BETTER_AUTH_ENABLED: "true", HOSTED_BETTER_AUTH_SECRET: secret,
         HOSTED_ONBOARDING_PUBLIC_BASE_URL: baseURL, VERCEL: "1",
       });
+      await resetSmsSendBudget(prisma);
       const address = `companion-phone-${randomUUID()}@example.test`;
       const contact = createHostedLinqParticipantContact({ kind: "email", value: address });
       if (!contact) throw new Error("Expected synthetic email contact.");

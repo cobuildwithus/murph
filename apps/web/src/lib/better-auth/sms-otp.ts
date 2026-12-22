@@ -7,6 +7,7 @@ import { runWithHostedDomainRootProviderCallsDisabled } from "../hosted-crypto/d
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { hostedAuthTransactionAdapter } from "./adapter";
 import { lockHostedAuthOtpTx } from "./otp-store";
+import { hostedAuthRateLimitStorage } from "./rate-limit";
 import { authLookupKey } from "./record-crypto";
 import type { AuthRecord } from "./record";
 import type { HostedAuthSmsVerification } from "./twilio-verify";
@@ -22,6 +23,20 @@ type Challenge = z.infer<typeof challengeSchema>;
 export async function sendHostedAuthSmsOtp(input: {
   prisma: PrismaClient; phoneNumber: string; verification: HostedAuthSmsVerification;
 }): Promise<void> {
+  // Reserve before replacing an existing code. Provider errors and timeouts
+  // still consume the reservation because delivery may already have started.
+  const limits = hostedAuthRateLimitStorage(input.prisma);
+  for (const [key, max, window] of [
+    ["sms:send:global:minute", 12, 60],
+    ["sms:send:global:day", 60, 86_400],
+  ] as const) {
+    if (!(await limits.consume(key, { max, window })).allowed) {
+      throw hostedOnboardingError({
+        code: "AUTH_RATE_LIMITED", httpStatus: 429, retryable: true,
+        message: "SMS verification is temporarily unavailable. Try again later.",
+      });
+    }
+  }
   const id = randomUUID();
   const now = new Date();
   const state: Challenge = { version: "twilio-verify-v1", verificationSid: null, attempts: 0, approvedCode: null };

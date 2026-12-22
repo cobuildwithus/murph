@@ -6,7 +6,7 @@ import { authLookupKey } from "../src/lib/better-auth/record-crypto";
 import type { AuthRecord } from "../src/lib/better-auth/record";
 import { prepareHostedAuthSmsOtp, sendHostedAuthSmsOtp, verifyHostedAuthSmsOtpTx } from "../src/lib/better-auth/sms-otp";
 import { getPrisma } from "../src/lib/prisma";
-import { syntheticSmsVerification } from "./support/better-auth-sms-verification";
+import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
 if (enabled) {
@@ -18,7 +18,10 @@ if (enabled) {
 }
 
 describe.skipIf(!enabled)("Twilio Verify challenge PostgreSQL composition", () => {
-  beforeEach(() => vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 17).toString("base64url")));
+  beforeEach(async () => {
+    vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 17).toString("base64url"));
+    await resetSmsSendBudget(getPrisma());
+  });
   afterAll(async () => { if (enabled) await getPrisma().$disconnect(); });
 
   async function fixture(run: (input: ReturnType<typeof setup>) => Promise<void>) {
@@ -46,6 +49,23 @@ describe.skipIf(!enabled)("Twilio Verify challenge PostgreSQL composition", () =
     });
     return { ...input, adapter, read, prepare, expire, verify };
   }
+
+  it("shares send capacity across concurrent destinations and preserves an issued code when full", () => fixture(async (input) => {
+    await sendHostedAuthSmsOtp(input);
+    const numbers = Array.from({ length: 13 }, (_, i) => `+120255501${String(i).padStart(2, "0")}`);
+    try {
+      const results = await Promise.allSettled(numbers.map((phoneNumber) => sendHostedAuthSmsOtp({ ...input, phoneNumber })));
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(11);
+      expect(results.filter((result) => result.status === "rejected").map((result) => result.reason.code))
+        .toEqual(["AUTH_RATE_LIMITED", "AUTH_RATE_LIMITED"]);
+      await expect(sendHostedAuthSmsOtp(input)).rejects.toMatchObject({ code: "AUTH_RATE_LIMITED" });
+      expect(input.verification.send).toHaveBeenCalledTimes(12);
+      await expect(input.prepare()).resolves.toBeTypeOf("string");
+    } finally {
+      const keys = numbers.map((phoneNumber) => authLookupKey("verification", "identifier", phoneNumber));
+      await input.prisma.hostedAuthRecord.deleteMany({ where: { model: "verification", lookupKey: { in: keys } } });
+    }
+  }));
 
   it("reserves at most three checks under contention and blocks further checks", () => fixture(async (input) => {
     await sendHostedAuthSmsOtp(input);

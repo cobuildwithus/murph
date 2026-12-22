@@ -40,7 +40,7 @@ import { handleConnectionMcp } from "../src/lib/custom-connections/gateway";
 import { createHostedLinqParticipantContact } from "../src/lib/hosted-onboarding/linq-participant-contact";
 import { getPrisma } from "../src/lib/prisma";
 import { authenticator } from "./approval-webauthn-fixture";
-import { syntheticSmsVerification } from "./support/better-auth-sms-verification";
+import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 
 let sms = syntheticSmsVerification(mocks.codes);
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
@@ -62,8 +62,9 @@ type GatewayResult = { content: { text: string }[]; isError?: boolean };
 describe.skipIf(!enabled)("a first passkey for an MCP write in PostgreSQL", () => {
   const calls: unknown[] = [];
   let ip = "";
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 17).toString("base64url"));
+    await resetSmsSendBudget(getPrisma());
     vi.stubEnv("HOSTED_BETTER_AUTH_ENABLED", "true");
     vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", secret);
     vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", baseURL);

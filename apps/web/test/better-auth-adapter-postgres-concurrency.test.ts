@@ -7,7 +7,7 @@ import { getPrisma } from "../src/lib/prisma";
 import { createHostedBetterAuth } from "../src/lib/better-auth/auth";
 import { commitHostedAuthOtp, type HostedAuthOtp } from "../src/lib/better-auth/otp-transaction";
 import { sendHostedAuthSmsOtp, prepareHostedAuthSmsOtp } from "../src/lib/better-auth/sms-otp";
-import { syntheticSmsVerification } from "./support/better-auth-sms-verification";
+import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 import { hostedAuthAdapter } from "../src/lib/better-auth/adapter";
 import { hostedAuthRateLimitStorage } from "../src/lib/better-auth/rate-limit";
 import { authLookupKey } from "../src/lib/better-auth/record-crypto";
@@ -31,7 +31,10 @@ const options: BetterAuthOptions = {
 const dates = () => ({ createdAt: new Date(), updatedAt: new Date() });
 
 describe.skipIf(!enabled)("encrypted Better Auth adapter with PostgreSQL", () => {
-  beforeEach(() => vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 17).toString("base64url")));
+  beforeEach(async () => {
+    vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 17).toString("base64url"));
+    await resetSmsSendBudget(getPrisma());
+  });
   afterAll(async () => { if (enabled) await getPrisma().$disconnect(); });
 
   async function fixture(run: (f: { adapter: DBAdapter; memberId: string; email: string; token: string }) => Promise<void>) {
