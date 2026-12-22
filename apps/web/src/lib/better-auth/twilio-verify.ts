@@ -27,7 +27,8 @@ export function hostedAuthSmsVerification(signal?: AbortSignal): HostedAuthSmsVe
     async send({ phoneNumber }) {
       if (!phonePattern.test(phoneNumber)) throw verificationError("send", "invalid_request");
       const result = await requestVerify("send", "Verifications", {
-        To: phoneNumber, Channel: "sms", RiskCheck: "enable",
+        // Let the service apply its destination permissions and Fraud Guard.
+        To: phoneNumber, Channel: "sms",
       }, signal);
       if (!result || result.status !== "pending" || result.to !== phoneNumber || result.channel !== "sms"
         || typeof result.sid !== "string" || !verificationPattern.test(result.sid)) throw verificationError("send", "invalid_response");

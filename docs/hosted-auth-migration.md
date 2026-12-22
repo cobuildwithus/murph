@@ -157,7 +157,11 @@ attempts per minute and 60 per 24-hour window. Each window starts with the
 first reservation. A denied send preserves the pending code; a provider failure
 uses the reservation. Email delivery and checks of existing codes use their
 own admission controls. These are attempt limits, and SMS prices vary by
-destination. Configure allowed destination countries in Verify before enabling SMS.
+destination. Before enabling SMS, configure Verify Geo Permissions for the
+intended markets, enable Fraud Guard on the service and select fraud monitoring
+for allowed destinations. Review the Verify Safe List for exceptions. Send requests
+omit the per-attempt risk override so the service applies its destination policy.
+See [Verify Geo Permissions](https://static1.twilio.com/docs/verify/preventing-toll-fraud/verify-geo-permissions).
 
 The private SMS owner replaces the existing encrypted verification record under
 the OTP contact lock, then starts Verify outside the transaction. A late send
