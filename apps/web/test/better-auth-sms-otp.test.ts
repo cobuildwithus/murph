@@ -3,12 +3,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthRecord } from "../src/lib/better-auth/record";
 import type { HostedAuthSmsVerification } from "../src/lib/better-auth/twilio-verify";
 
-const m = vi.hoisted(() => ({ findOne: vi.fn(), update: vi.fn() }));
+const m = vi.hoisted(() => ({ findOne: vi.fn(), update: vi.fn(), consume: vi.fn() }));
 vi.mock("server-only", () => ({}));
 vi.mock("../src/lib/better-auth/adapter", () => ({ hostedAuthTransactionAdapter: () => ({ findOne: m.findOne, update: m.update }) }));
 vi.mock("../src/lib/better-auth/otp-store", () => ({ lockHostedAuthOtpTx: async () => undefined }));
 
-import { prepareHostedAuthSmsOtp } from "../src/lib/better-auth/sms-otp";
+vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: m.consume }) }));
+
+import { prepareHostedAuthSmsOtp, sendHostedAuthSmsOtp } from "../src/lib/better-auth/sms-otp";
 
 const phoneNumber = "+12025550149";
 const prisma = { $transaction: async (run: (tx: object) => Promise<unknown>) => run({}) } as unknown as PrismaClient;
@@ -39,5 +41,21 @@ describe("hosted SMS challenge reads", () => {
     }
     expect(verification.check).not.toHaveBeenCalled();
     expect(m.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("shared SMS send limits", () => {
+  it.each([1, 2])("stops at exhausted budget %i before replacing a challenge or contacting Verify", async (blockedAt) => {
+    m.consume.mockReset();
+    if (blockedAt === 2) m.consume.mockResolvedValueOnce({ allowed: true });
+    m.consume.mockResolvedValueOnce({ allowed: false });
+    await expect(sendHostedAuthSmsOtp({ prisma, phoneNumber, verification })).rejects.toMatchObject({
+      code: "AUTH_RATE_LIMITED", httpStatus: 429,
+    });
+    expect(m.consume.mock.calls).toEqual([
+      ["sms:send:global:minute", { max: 12, window: 60 }],
+      ["sms:send:global:day", { max: 60, window: 86_400 }],
+    ].slice(0, blockedAt));
+    expect(verification.send).not.toHaveBeenCalled();
   });
 });

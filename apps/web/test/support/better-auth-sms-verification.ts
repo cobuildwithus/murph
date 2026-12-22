@@ -1,4 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
+import type { PrismaClient } from "@prisma/client";
+import { authLookupKey } from "../../src/lib/better-auth/record-crypto";
 import { expect, vi } from "vitest";
 import { areHostedDomainRootProviderCallsDisabled } from "../../src/lib/hosted-crypto/domain-root-unwrap-cache";
 import type { HostedAuthSmsVerification } from "../../src/lib/better-auth/twilio-verify";
@@ -24,4 +26,12 @@ export function syntheticSmsVerification(codes = new Map<string, string>()) {
     }),
   };
   return { ...verification, codes };
+}
+
+/** Each PostgreSQL test worker runs its cases serially in an isolated database. */
+export async function resetSmsSendBudget(prisma: PrismaClient) {
+  const ids = ["sms:send:global:minute", "sms:send:global:day"].map(
+    (key) => `arl_${authLookupKey("verification", "rate-limit", key)}`,
+  );
+  await prisma.hostedAuthRecord.deleteMany({ where: { model: "verification", id: { in: ids } } });
 }

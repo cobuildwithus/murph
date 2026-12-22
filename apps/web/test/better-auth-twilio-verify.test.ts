@@ -211,14 +211,14 @@ describe("Twilio Verify SMS transport", () => {
     await expect(hostedAuthSmsVerification(controller.signal).send({ phoneNumber })).rejects.toMatchObject({ cause: { message: "Twilio Verify send: aborted." } });
   });
 
-  it("starts a provider-generated SMS challenge with fraud controls and no custom code", async () => {
+  it("starts an SMS challenge using the service fraud and destination policy", async () => {
     request.mockResolvedValue(Response.json(payload("pending"), { status: 201 }));
     expect(await hostedAuthSmsVerification().send({ phoneNumber })).toBe(sid);
     const [url, init] = request.mock.calls[0]!;
     expect(url).toBe(`https://verify.twilio.com/v2/Services/${service}/Verifications`);
     expect(init).toMatchObject({ method: "POST", redirect: "error", cache: "no-store" });
     expect(init?.signal).toBeInstanceOf(AbortSignal);
-    expect(Object.fromEntries(init?.body as URLSearchParams)).toEqual({ To: phoneNumber, Channel: "sms", RiskCheck: "enable" });
+    expect(Object.fromEntries(init?.body as URLSearchParams)).toEqual({ To: phoneNumber, Channel: "sms" });
   });
 
   it("checks the exact saved verification and accepts only a matching approved SMS", async () => {
