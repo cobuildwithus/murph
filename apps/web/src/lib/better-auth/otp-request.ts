@@ -29,7 +29,7 @@ export async function sendHostedAuthOtpRequest(request: Request, transport: Host
   }
   await sendHostedAuthOtp({
     ...requireHostedBetterAuthConfig(), prisma, contact, delivery: hostedAuthDelivery(request.signal),
-    smsVerification: hostedAuthSmsVerification(request.signal),
+    source: transport, smsVerification: hostedAuthSmsVerification(request.signal),
   });
 }
 

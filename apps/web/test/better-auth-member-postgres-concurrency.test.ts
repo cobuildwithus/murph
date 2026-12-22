@@ -76,6 +76,7 @@ import { issueHostedInvite } from "../src/lib/hosted-onboarding/invite-service";
 import { sendHostedAuthOtp } from "../src/lib/better-auth/send-otp";
 import { isHostedAuthReviewMember } from "../src/lib/better-auth/review-account";
 import { prepareHostedAuthSmsOtp } from "../src/lib/better-auth/sms-otp";
+import { hostedAuthRateLimitStorage } from "../src/lib/better-auth/rate-limit";
 import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 import { hostedAuthOtpIdentifier } from "../src/lib/better-auth/otp-store";
 import { authLookupKey, openAuthRecord, sealAuthRecord } from "../src/lib/better-auth/record-crypto";
@@ -120,7 +121,7 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
 
   async function send(kind: "email" | "phone", value: string) {
     let code = "";
-    await sendHostedAuthOtp({ ...configuration(), contact: contact(kind, value),
+    await sendHostedAuthOtp({ source: "browser", ...configuration(), contact: contact(kind, value),
       delivery: { email: async (input) => { code = input.code; } }, smsVerification: sms,
     });
     if (kind === "phone") code = provider.codes.get(value)!;
@@ -1349,6 +1350,42 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
     }
   });
 
+  it("uses the server route to isolate SMS limits while leaving native email available", async () => {
+    const prisma = getPrisma();
+    const baseURL = "http://localhost:3000";
+    vi.stubEnv("HOSTED_BETTER_AUTH_ENABLED", "true");
+    vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", Buffer.alloc(32, 29).toString("base64url"));
+    vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", baseURL);
+    vi.stubEnv("VERCEL", "1");
+    const ip = `2001:db8::${randomUUID().slice(0, 4)}`;
+    const phone = "+14155550176";
+    const email = `delivery-${randomUUID()}@example.test`;
+    const request = (kind: "email" | "phone", path = "device-sync/companion/auth") =>
+      new Request(`${baseURL}/api/${path}/otp/send`, {
+        method: "POST", headers: { "content-type": "application/json", origin: baseURL, "x-vercel-forwarded-for": ip },
+        body: JSON.stringify({ kind, value: kind === "phone" ? phone : email, source: "credential" }),
+      });
+    const limits = hostedAuthRateLimitStorage(prisma);
+    try {
+      for (let i = 0; i < 30; i++) await limits.consume("sms:send:native:day", { max: 30, window: 86_400 });
+      expect((await sendNativeCode(request("phone"))).status).toBe(429);
+      expect(sms.send).not.toHaveBeenCalled();
+      expect((await sendBrowserCode(request("phone", "auth"))).status).toBe(200);
+      expect(sms.send).toHaveBeenCalledTimes(1);
+      expect((await sendNativeCode(request("email"))).status).toBe(200);
+      expect(provider.codes.get(email)).toMatch(/^\d{6}$/u);
+    } finally {
+      const keys = [`send:ip:${ip}`, ...[`phone:${phone}`, `email:${email}`].flatMap((key) =>
+        [`send:contact:${key}`, `send:cooldown:${key}`])];
+      const ids = keys.map((key) => `arl_${authLookupKey("verification", "rate-limit", key)}`);
+      const lookupKeys = [contact("phone", phone), contact("email", email)]
+        .map((item) => authLookupKey("verification", "identifier", hostedAuthOtpIdentifier(item)));
+      await prisma.hostedAuthRecord.deleteMany({ where: { model: "verification", OR: [
+        { id: { in: ids } }, { lookupKey: { in: lookupKeys } },
+      ] } });
+    }
+  });
+
   it("signs the review account in natively with its configured code and sends it no email", async () => {
     const prisma = getPrisma();
     const baseURL = "http://localhost:3000";
@@ -1490,7 +1527,7 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
       deliveredAfterCommit = rows.length === 1;
     };
     try {
-      await sendHostedAuthOtp({ ...configuration(), contact: selected, delivery: { email: deliver }, smsVerification: {
+      await sendHostedAuthOtp({ source: "browser", ...configuration(), contact: selected, delivery: { email: deliver }, smsVerification: {
         ...sms, send: async (input) => {
           const sid = await sms.send(input);
           await deliver({ code: provider.codes.get(value)! });

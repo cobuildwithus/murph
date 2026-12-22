@@ -153,9 +153,13 @@ qualify the intended destination countries before activation. See the
 [restricted-key permissions](https://www.twilio.com/docs/iam/api-keys/restricted-api-keys).
 
 All phone verification entry points share two database-backed send limits: 12
-attempts per minute and 60 per 24-hour window. Each window starts with the
-first reservation. A denied send preserves the pending code; a provider failure
-uses the reservation. Email delivery and checks of existing codes use their
+attempts per minute and 60 per 24-hour window. Browser and native sign-in
+each reserve up to 6 per minute and 30 per 24 hours before the shared limits.
+The route selects the channel. Authenticated phone changes use the shared
+limits directly. Each window starts with its first reservation. An unconfigured
+provider consumes no SMS send capacity. A denied send preserves the pending
+code. Provider errors after admission consume the reservation.
+Email delivery and checks of existing codes use their
 own admission controls. These are attempt limits, and SMS prices vary by
 destination. Before enabling SMS, configure Verify Geo Permissions for the
 intended markets, enable Fraud Guard on the service and select fraud monitoring
