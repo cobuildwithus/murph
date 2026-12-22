@@ -3,6 +3,7 @@ import { areHostedDomainRootProviderCallsDisabled } from "../hosted-crypto/domai
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 
 export interface HostedAuthSmsVerification {
+  assertSendConfigured(): void;
   send(input: { phoneNumber: string }): Promise<string>;
   check(input: { phoneNumber: string; verificationSid: string; code: string }): Promise<boolean>;
 }
@@ -24,6 +25,9 @@ type VerifyResponseFailure = {
 /** Only closed statuses and bound verification IDs escape this provider boundary. */
 export function hostedAuthSmsVerification(signal?: AbortSignal): HostedAuthSmsVerification {
   return {
+    assertSendConfigured() {
+      if (!readVerifyConfig()) throw verificationError("send", "configuration");
+    },
     async send({ phoneNumber }) {
       if (!phonePattern.test(phoneNumber)) throw verificationError("send", "invalid_request");
       const result = await requestVerify("send", "Verifications", {

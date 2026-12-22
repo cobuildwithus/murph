@@ -121,7 +121,7 @@ describe.skipIf(!enabled)("encrypted Better Auth adapter with PostgreSQL", () =>
     const prisma = getPrisma();
     await prisma.hostedAuthRecord.deleteMany({ where: { model: "user", id: memberId } });
     const phone = "+12025550123"; const verification = syntheticSmsVerification();
-    await sendHostedAuthSmsOtp({ prisma, phoneNumber: phone, verification });
+    await sendHostedAuthSmsOtp({ prisma, phoneNumber: phone, verification, source: "browser" });
     const code = verification.codes.get(phone)!;
     const verificationId = await prepareHostedAuthSmsOtp({ prisma, phoneNumber: phone, code, verification });
     const configuration = { baseURL: "https://www.withmurph.ai", secret: "synthetic-better-auth-secret-for-tests-only", prisma };
@@ -196,7 +196,7 @@ describe.skipIf(!enabled)("encrypted Better Auth adapter with PostgreSQL", () =>
     const verification = syntheticSmsVerification();
     if (kind === "email") await auth.api.sendVerificationOTP({ body: { email, type: "sign-in" } });
     else {
-      await sendHostedAuthSmsOtp({ prisma, phoneNumber: phone, verification });
+      await sendHostedAuthSmsOtp({ prisma, phoneNumber: phone, verification, source: "browser" });
       delivered = verification.codes.get(phone)!;
     }
     const otp: HostedAuthOtp = kind === "email"
@@ -237,7 +237,7 @@ describe.skipIf(!enabled)("encrypted Better Auth adapter with PostgreSQL", () =>
     const verification = syntheticSmsVerification();
     if (kind === "email") await auth.api.sendVerificationOTP({ body: { email, type: "sign-in" } });
     else {
-      await sendHostedAuthSmsOtp({ prisma, phoneNumber: phone, verification });
+      await sendHostedAuthSmsOtp({ prisma, phoneNumber: phone, verification, source: "browser" });
       delivered = verification.codes.get(phone)!;
     }
     const wrong = `${delivered[0] === "0" ? "1" : "0"}${delivered.slice(1)}`;

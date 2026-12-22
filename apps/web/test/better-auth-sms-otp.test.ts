@@ -1,7 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthRecord } from "../src/lib/better-auth/record";
-import type { HostedAuthSmsVerification } from "../src/lib/better-auth/twilio-verify";
+import { hostedAuthSmsVerification, type HostedAuthSmsVerification } from "../src/lib/better-auth/twilio-verify";
 
 const m = vi.hoisted(() => ({ findOne: vi.fn(), update: vi.fn(), consume: vi.fn() }));
 vi.mock("server-only", () => ({}));
@@ -14,7 +14,7 @@ import { prepareHostedAuthSmsOtp, sendHostedAuthSmsOtp } from "../src/lib/better
 
 const phoneNumber = "+12025550149";
 const prisma = { $transaction: async (run: (tx: object) => Promise<unknown>) => run({}) } as unknown as PrismaClient;
-const verification = { send: vi.fn<HostedAuthSmsVerification["send"]>(), check: vi.fn<HostedAuthSmsVerification["check"]>() };
+const verification = { assertSendConfigured: vi.fn(), send: vi.fn<HostedAuthSmsVerification["send"]>(), check: vi.fn<HostedAuthSmsVerification["check"]>() };
 const prepare = () => prepareHostedAuthSmsOtp({ prisma, phoneNumber, code: "123456", verification });
 
 function stored(value: string): AuthRecord {
@@ -45,11 +45,36 @@ describe("hosted SMS challenge reads", () => {
 });
 
 describe("shared SMS send limits", () => {
+  it("preserves all send capacity when the provider is unconfigured", async () => {
+    m.consume.mockReset().mockResolvedValue({ allowed: true });
+    vi.stubEnv("HOSTED_AUTH_TWILIO_VERIFY_SERVICE_SID", "");
+    try {
+      await expect(sendHostedAuthSmsOtp({
+        prisma, phoneNumber, verification: hostedAuthSmsVerification(), source: "native",
+      })).rejects.toMatchObject({ code: "AUTH_DELIVERY_UNAVAILABLE", httpStatus: 503 });
+      expect(m.consume).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["browser", "native"] as const)("stops a %s burst before the shared daily limit", async (source) => {
+    m.consume.mockReset().mockResolvedValueOnce({ allowed: true }).mockResolvedValueOnce({ allowed: false });
+    await expect(sendHostedAuthSmsOtp({ prisma, phoneNumber, verification, source })).rejects.toMatchObject({
+      code: "AUTH_RATE_LIMITED", httpStatus: 429,
+    });
+    expect(m.consume.mock.calls).toEqual([
+      [`sms:send:${source}:minute`, { max: 6, window: 60 }],
+      [`sms:send:${source}:day`, { max: 30, window: 86_400 }],
+    ]);
+    expect(verification.send).not.toHaveBeenCalled();
+  });
+
   it.each([1, 2])("stops at exhausted budget %i before replacing a challenge or contacting Verify", async (blockedAt) => {
     m.consume.mockReset();
     if (blockedAt === 2) m.consume.mockResolvedValueOnce({ allowed: true });
     m.consume.mockResolvedValueOnce({ allowed: false });
-    await expect(sendHostedAuthSmsOtp({ prisma, phoneNumber, verification })).rejects.toMatchObject({
+    await expect(sendHostedAuthSmsOtp({ prisma, phoneNumber, verification, source: "credential" })).rejects.toMatchObject({
       code: "AUTH_RATE_LIMITED", httpStatus: 429,
     });
     expect(m.consume.mock.calls).toEqual([

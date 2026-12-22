@@ -40,7 +40,10 @@ export async function sendHostedCredentialOtp(input: Input & { delivery: HostedA
     const contact = createHostedLinqParticipantContact({ kind: "phone", value: input.change.value });
     if (!contact) throw invalidCode();
     await input.prisma.$transaction((tx) => runWithHostedDomainRootProviderCallsDisabled(() => input.prepared.lockAndRevalidate(tx)), { maxWait: 5_000, timeout: 10_000 });
-    await sendHostedAuthOtp({ ...config, prisma: input.prisma, contact, delivery: input.delivery, smsVerification: hostedAuthSmsVerification(input.request.signal) });
+    await sendHostedAuthOtp({
+      ...config, prisma: input.prisma, contact, delivery: input.delivery,
+      source: "credential", smsVerification: hostedAuthSmsVerification(input.request.signal),
+    });
     return;
   }
   const code = await input.prisma.$transaction((tx) => runWithHostedDomainRootProviderCallsDisabled(async () => {

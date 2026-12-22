@@ -6,6 +6,7 @@ import * as z from "@murphai/contracts/zod-runtime";
 import { runWithHostedDomainRootProviderCallsDisabled } from "../hosted-crypto/domain-root-unwrap-cache";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { hostedAuthTransactionAdapter } from "./adapter";
+import type { HostedAuthTransport } from "./admission";
 import { lockHostedAuthOtpTx } from "./otp-store";
 import { hostedAuthRateLimitStorage } from "./rate-limit";
 import { authLookupKey } from "./record-crypto";
@@ -20,13 +21,22 @@ const challengeSchema = z.object({
 }).strict();
 type Challenge = z.infer<typeof challengeSchema>;
 
+export type HostedAuthSmsSource = HostedAuthTransport | "credential";
+
 export async function sendHostedAuthSmsOtp(input: {
+  source: HostedAuthSmsSource;
   prisma: PrismaClient; phoneNumber: string; verification: HostedAuthSmsVerification;
 }): Promise<void> {
+  input.verification.assertSendConfigured();
   // Reserve before replacing an existing code. Provider errors and timeouts
   // still consume the reservation because delivery may already have started.
   const limits = hostedAuthRateLimitStorage(input.prisma);
   for (const [key, max, window] of [
+    // Neither public entry point can take the full shared allowance alone.
+    ...(input.source === "credential" ? [] : [
+      [`sms:send:${input.source}:minute`, 6, 60] as const,
+      [`sms:send:${input.source}:day`, 30, 86_400] as const,
+    ]),
     ["sms:send:global:minute", 12, 60],
     ["sms:send:global:day", 60, 86_400],
   ] as const) {

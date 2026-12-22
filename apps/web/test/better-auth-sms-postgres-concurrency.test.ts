@@ -35,7 +35,7 @@ describe.skipIf(!enabled)("Twilio Verify challenge PostgreSQL composition", () =
   function setup() {
     const prisma = getPrisma(); const phoneNumber = "+12025550149";
     const verification = syntheticSmsVerification();
-    const input = { prisma, phoneNumber, verification };
+    const input = { prisma, phoneNumber, verification, source: "credential" as const };
     const adapter = hostedAuthAdapter(prisma)({});
     const read = () => adapter.findOne<AuthRecord>({ model: "verification", where: [{ field: "identifier", value: phoneNumber }] });
     const prepare = (code = verification.codes.get(phoneNumber)!) => prepareHostedAuthSmsOtp({ ...input, code });
@@ -50,17 +50,25 @@ describe.skipIf(!enabled)("Twilio Verify challenge PostgreSQL composition", () =
     return { ...input, adapter, read, prepare, expire, verify };
   }
 
-  it("shares send capacity across concurrent destinations and preserves an issued code when full", () => fixture(async (input) => {
-    await sendHostedAuthSmsOtp(input);
-    const numbers = Array.from({ length: 13 }, (_, i) => `+120255501${String(i).padStart(2, "0")}`);
+  it.each([
+    ["credential", 12], ["native", 6], ["browser", 6],
+  ] as const)("bounds concurrent %s sends and preserves an issued code", (source, limit) => fixture(async (input) => {
+    const send = (phoneNumber = input.phoneNumber) => sendHostedAuthSmsOtp({ ...input, phoneNumber, source });
+    await send();
+    const numbers = Array.from({ length: limit + 1 }, (_, i) => `+120255501${String(i).padStart(2, "0")}`);
     try {
-      const results = await Promise.allSettled(numbers.map((phoneNumber) => sendHostedAuthSmsOtp({ ...input, phoneNumber })));
-      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(11);
+      const results = await Promise.allSettled(numbers.map((number) => send(number)));
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(limit - 1);
       expect(results.filter((result) => result.status === "rejected").map((result) => result.reason.code))
         .toEqual(["AUTH_RATE_LIMITED", "AUTH_RATE_LIMITED"]);
-      await expect(sendHostedAuthSmsOtp(input)).rejects.toMatchObject({ code: "AUTH_RATE_LIMITED" });
-      expect(input.verification.send).toHaveBeenCalledTimes(12);
+      await expect(send()).rejects.toMatchObject({ code: "AUTH_RATE_LIMITED" });
+      expect(input.verification.send).toHaveBeenCalledTimes(limit);
       await expect(input.prepare()).resolves.toBeTypeOf("string");
+      if (source !== "credential") {
+        await sendHostedAuthSmsOtp({ ...input, source: source === "native" ? "browser" : "native" });
+        await sendHostedAuthSmsOtp(input);
+        expect(input.verification.send).toHaveBeenCalledTimes(limit + 2);
+      }
     } finally {
       const keys = numbers.map((phoneNumber) => authLookupKey("verification", "identifier", phoneNumber));
       await input.prisma.hostedAuthRecord.deleteMany({ where: { model: "verification", lookupKey: { in: keys } } });

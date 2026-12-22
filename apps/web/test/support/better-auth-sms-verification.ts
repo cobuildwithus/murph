@@ -9,6 +9,7 @@ import type { HostedAuthSmsVerification } from "../../src/lib/better-auth/twilio
 export function syntheticSmsVerification(codes = new Map<string, string>()) {
   const pending = new Map<string, { phoneNumber: string; code: string }>();
   const verification = {
+    assertSendConfigured: vi.fn<HostedAuthSmsVerification["assertSendConfigured"]>(),
     send: vi.fn<HostedAuthSmsVerification["send"]>(async ({ phoneNumber }) => {
       expect(areHostedDomainRootProviderCallsDisabled()).toBe(false);
       const sid = `VE${randomUUID().replaceAll("-", "")}`;
@@ -30,7 +31,9 @@ export function syntheticSmsVerification(codes = new Map<string, string>()) {
 
 /** Each PostgreSQL test worker runs its cases serially in an isolated database. */
 export async function resetSmsSendBudget(prisma: PrismaClient) {
-  const ids = ["sms:send:global:minute", "sms:send:global:day"].map(
+  const ids = ["global", "browser", "native"].flatMap((source) =>
+    ["minute", "day"].map((window) => `sms:send:${source}:${window}`),
+  ).map(
     (key) => `arl_${authLookupKey("verification", "rate-limit", key)}`,
   );
   await prisma.hostedAuthRecord.deleteMany({ where: { model: "verification", id: { in: ids } } });

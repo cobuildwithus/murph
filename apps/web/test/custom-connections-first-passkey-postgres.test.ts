@@ -95,7 +95,7 @@ describe.skipIf(!enabled)("a first passkey for an MCP write in PostgreSQL", () =
     const contact = createHostedLinqParticipantContact({ kind, value });
     if (!contact) throw new Error("Invalid synthetic contact");
     let code = "";
-    await sendHostedAuthOtp({ baseURL, secret, prisma, contact, smsVerification: sms, delivery: { email: async (input) => { code = input.code; } } });
+    await sendHostedAuthOtp({ source: "browser", baseURL, secret, prisma, contact, smsVerification: sms, delivery: { email: async (input) => { code = input.code; } } });
     const otp: HostedAuthOtp = kind === "email" ? { kind, address: value, code } : { kind, phoneNumber: value, code: mocks.codes.get(value)!,
       verificationId: await prepareHostedAuthSmsOtp({ prisma, phoneNumber: value, code: mocks.codes.get(value)!, verification: sms }) };
     const issued = await commitHostedAuthOtp({ baseURL, secret, prisma, ...await prepareHostedAuthOtpMember({ prisma, contact }), otp });

@@ -111,7 +111,7 @@ describe.skipIf(!runPostgresProof)(
         const issued = await runWithFreshHostedDomainRootUnwrapCache(async () => {
           const prepared = await prepareHostedAuthOtpMember({ prisma, contact });
           let code = "";
-          await sendHostedAuthOtp({ baseURL, secret, prisma, contact,
+          await sendHostedAuthOtp({ source: "native", baseURL, secret, prisma, contact,
             delivery: { email: async (value) => { code = value.code; } },
           });
           return commitHostedAuthOtp({ baseURL, secret, prisma, ...prepared,

@@ -7,17 +7,17 @@ import { createHostedBetterAuth, type HostedAuthDelivery } from "./auth";
 import { hostedAuthAdapter, hostedAuthTransactionAdapter } from "./adapter";
 import { hostedAuthOtpIdentifier, lockHostedAuthOtpTx } from "./otp-store";
 import { hostedAuthReviewSignInCode } from "./review-account";
-import { sendHostedAuthSmsOtp } from "./sms-otp";
+import { sendHostedAuthSmsOtp, type HostedAuthSmsSource } from "./sms-otp";
 import { hostedAuthSmsVerification, type HostedAuthSmsVerification } from "./twilio-verify";
 
 export async function sendHostedAuthOtp(input: {
   baseURL: string; secret: string; prisma: PrismaClient;
   contact: HostedLinqParticipantContact; delivery: HostedAuthDelivery;
-  smsVerification?: HostedAuthSmsVerification;
+  source: HostedAuthSmsSource; smsVerification?: HostedAuthSmsVerification;
 }): Promise<void> {
   if (input.contact.kind === "phone") {
     return sendHostedAuthSmsOtp({
-      prisma: input.prisma, phoneNumber: input.contact.value,
+      prisma: input.prisma, phoneNumber: input.contact.value, source: input.source,
       verification: input.smsVerification ?? hostedAuthSmsVerification(),
     });
   }
