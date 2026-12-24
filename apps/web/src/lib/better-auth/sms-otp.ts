@@ -1,14 +1,13 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import type { DBAdapter } from "better-auth/adapters";
 import * as z from "@murphai/contracts/zod-runtime";
 import { runWithHostedDomainRootProviderCallsDisabled } from "../hosted-crypto/domain-root-unwrap-cache";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { hostedAuthTransactionAdapter } from "./adapter";
-import type { HostedAuthTransport } from "./admission";
 import { lockHostedAuthOtpTx } from "./otp-store";
-import { hostedAuthRateLimitStorage } from "./rate-limit";
+import { reserveHostedAuthSmsTx, type HostedAuthSmsSource } from "./sms-send-budget";
 import { authLookupKey } from "./record-crypto";
 import type { AuthRecord } from "./record";
 import type { HostedAuthSmsVerification } from "./twilio-verify";
@@ -21,36 +20,17 @@ const challengeSchema = z.object({
 }).strict();
 type Challenge = z.infer<typeof challengeSchema>;
 
-export type HostedAuthSmsSource = HostedAuthTransport | "credential";
-
 export async function sendHostedAuthSmsOtp(input: {
   source: HostedAuthSmsSource;
   prisma: PrismaClient; phoneNumber: string; verification: HostedAuthSmsVerification;
 }): Promise<void> {
   input.verification.assertSendConfigured();
-  // Reserve before replacing an existing code. Provider errors and timeouts
-  // still consume the reservation because delivery may already have started.
-  const limits = hostedAuthRateLimitStorage(input.prisma);
-  for (const [key, max, window] of [
-    // Neither public entry point can take the full shared allowance alone.
-    ...(input.source === "credential" ? [] : [
-      [`sms:send:${input.source}:minute`, 6, 60] as const,
-      [`sms:send:${input.source}:day`, 30, 86_400] as const,
-    ]),
-    ["sms:send:global:minute", 12, 60],
-    ["sms:send:global:day", 60, 86_400],
-  ] as const) {
-    if (!(await limits.consume(key, { max, window })).allowed) {
-      throw hostedOnboardingError({
-        code: "AUTH_RATE_LIMITED", httpStatus: 429, retryable: true,
-        message: "SMS verification is temporarily unavailable. Try again later.",
-      });
-    }
-  }
+  assertSmsDestinationAllowed(input.phoneNumber);
   const id = randomUUID();
-  const now = new Date();
   const state: Challenge = { version: "twilio-verify-v1", verificationSid: null, attempts: 0, approvedCode: null };
-  await withChallengeLock(input, async (adapter) => {
+  await withChallengeLock(input, async (adapter, tx) => {
+    // Commit before contacting Verify. A lost response can still mean a billed send.
+    const now = await reserveHostedAuthSmsTx(tx, input);
     await adapter.deleteMany({ model: "verification", where: [{ field: "identifier", value: input.phoneNumber }] });
     await adapter.create({ model: "verification", forceAllowId: true, data: {
       id, identifier: input.phoneNumber, value: JSON.stringify(state),
@@ -63,6 +43,20 @@ export async function sendHostedAuthSmsOtp(input: {
     if (current.record.id !== id) throw invalidCode();
     await writeChallenge(adapter, current.record, { ...state, verificationSid });
   });
+}
+
+// Mirror only unambiguous calling codes here. Twilio remains authoritative
+// for countries sharing a prefix. Denied sends cannot consume the shared budget.
+function assertSmsDestinationAllowed(phoneNumber: string): void {
+  const blocked = process.env.HOSTED_AUTH_SMS_BLOCKED_CALLING_CODES;
+  if (!blocked) return;
+  const prefixes = blocked.split(",").map((code) => code.trim());
+  if (prefixes.some((code) => !/^\+[1-9]\d{0,2}$/u.test(code) || phoneNumber.startsWith(code))) {
+    throw hostedOnboardingError({
+      code: "AUTH_DELIVERY_UNAVAILABLE", httpStatus: 503,
+      message: "SMS verification is unavailable for this number.",
+    });
+  }
 }
 
 /** Reserves an attempt before external work; approval survives a later DB rollback. */
@@ -130,11 +124,11 @@ async function writeChallenge(adapter: DBAdapter, record: AuthRecord, state: Cha
 }
 
 function withChallengeLock<T>(
-  input: { prisma: PrismaClient; phoneNumber: string }, run: (adapter: DBAdapter) => Promise<T>,
+  input: { prisma: PrismaClient; phoneNumber: string }, run: (adapter: DBAdapter, tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
   return input.prisma.$transaction((tx) => runWithHostedDomainRootProviderCallsDisabled(async () => {
     await lockHostedAuthOtpTx(tx, input.phoneNumber);
-    return run(hostedAuthTransactionAdapter(input.prisma, tx, {}));
+    return run(hostedAuthTransactionAdapter(input.prisma, tx, {}), tx);
   }), { maxWait: 5_000, timeout: 10_000 });
 }
 

@@ -50,6 +50,29 @@ describe.skipIf(!enabled)("Twilio Verify challenge PostgreSQL composition", () =
     return { ...input, adapter, read, prepare, expire, verify };
   }
 
+  it("serializes the last affordable send across sources and retains a lost response", () => fixture(async (input) => {
+    const phones = ["+447700900145", "+447700900146", "+447700900147", "+447700900148"];
+    const [existing, ...contenders] = phones;
+    try {
+      input.verification.send.mockRejectedValueOnce(new Error("Synthetic timeout"));
+      const send = () => sendHostedAuthSmsOtp({ ...input, phoneNumber: existing });
+      await expect(send()).rejects.toThrow("Synthetic timeout");
+      for (let i = 0; i < 3; i++) await send();
+      const code = input.verification.codes.get(existing)!;
+      const results = await Promise.allSettled((["native", "browser", "credential"] as const)
+        .map((source, i) => sendHostedAuthSmsOtp({ ...input, phoneNumber: contenders[i], source })));
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected").map((r) => r.reason.code))
+        .toEqual(["AUTH_RATE_LIMITED", "AUTH_RATE_LIMITED"]);
+      await expect(send()).rejects.toMatchObject({ code: "AUTH_RATE_LIMITED" });
+      expect(input.verification.send).toHaveBeenCalledTimes(5);
+      await expect(prepareHostedAuthSmsOtp({ ...input, phoneNumber: existing, code })).resolves.toBeTypeOf("string");
+    } finally {
+      const keys = phones.map((phone) => authLookupKey("verification", "identifier", phone));
+      await input.prisma.hostedAuthRecord.deleteMany({ where: { model: "verification", lookupKey: { in: keys } } });
+    }
+  }));
+
   it.each([
     ["credential", 12], ["native", 6], ["browser", 6],
   ] as const)("bounds concurrent %s sends and preserves an issued code", (source, limit) => fixture(async (input) => {

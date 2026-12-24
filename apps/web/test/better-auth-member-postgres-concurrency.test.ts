@@ -76,7 +76,7 @@ import { issueHostedInvite } from "../src/lib/hosted-onboarding/invite-service";
 import { sendHostedAuthOtp } from "../src/lib/better-auth/send-otp";
 import { isHostedAuthReviewMember } from "../src/lib/better-auth/review-account";
 import { prepareHostedAuthSmsOtp } from "../src/lib/better-auth/sms-otp";
-import { hostedAuthRateLimitStorage } from "../src/lib/better-auth/rate-limit";
+import { reserveHostedAuthSmsTx } from "../src/lib/better-auth/sms-send-budget";
 import { resetSmsSendBudget, syntheticSmsVerification } from "./support/better-auth-sms-verification";
 import { hostedAuthOtpIdentifier } from "../src/lib/better-auth/otp-store";
 import { authLookupKey, openAuthRecord, sealAuthRecord } from "../src/lib/better-auth/record-crypto";
@@ -1365,9 +1365,10 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
         method: "POST", headers: { "content-type": "application/json", origin: baseURL, "x-vercel-forwarded-for": ip },
         body: JSON.stringify({ kind, value: kind === "phone" ? phone : email, source: "credential" }),
       });
-    const limits = hostedAuthRateLimitStorage(prisma);
     try {
-      for (let i = 0; i < 30; i++) await limits.consume("sms:send:native:day", { max: 30, window: 86_400 });
+      for (const phoneNumber of ["+447700900117", "+447700900118", phone, phone]) {
+        await prisma.$transaction((tx) => reserveHostedAuthSmsTx(tx, { source: "native", phoneNumber }));
+      }
       expect((await sendNativeCode(request("phone"))).status).toBe(429);
       expect(sms.send).not.toHaveBeenCalled();
       expect((await sendBrowserCode(request("phone", "auth"))).status).toBe(200);

@@ -7,7 +7,8 @@ import { createHostedBetterAuth, type HostedAuthDelivery } from "./auth";
 import { hostedAuthAdapter, hostedAuthTransactionAdapter } from "./adapter";
 import { hostedAuthOtpIdentifier, lockHostedAuthOtpTx } from "./otp-store";
 import { hostedAuthReviewSignInCode } from "./review-account";
-import { sendHostedAuthSmsOtp, type HostedAuthSmsSource } from "./sms-otp";
+import { sendHostedAuthSmsOtp } from "./sms-otp";
+import type { HostedAuthSmsSource } from "./sms-send-budget";
 import { hostedAuthSmsVerification, type HostedAuthSmsVerification } from "./twilio-verify";
 
 export async function sendHostedAuthOtp(input: {

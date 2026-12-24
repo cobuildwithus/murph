@@ -106,6 +106,7 @@ remain in use.
 | `HOSTED_AUTH_REVIEW_EMAIL`, `HOSTED_AUTH_REVIEW_CODE` | One dedicated app-store review account signs in with this fixed six-digit email code and receives no email; the companion also lets that verified member past messaging setup, because reviewers cannot receive its texts. Every other address keeps random emailed codes and required messaging setup, and expiry, attempt and rate limits are unchanged | Unset either value to disable it. Use a review-only account with no real member data, and rotate the code when a review cycle ends. |
 | `HOSTED_AUTH_TELEGRAM_CLIENT_ID` | Numeric Telegram login client ID; verified token audience and browser popup configuration | Qualify the registered Web origin, profile ID and bot messaging scopes before Telegram login is exposed. |
 | `HOSTED_AUTH_TWILIO_ACCOUNT_SID`, `HOSTED_AUTH_TWILIO_API_KEY_SID`, `HOSTED_AUTH_TWILIO_API_KEY_SECRET`, `HOSTED_AUTH_TWILIO_VERIFY_SERVICE_SID` | Dedicated Twilio Verify SMS service and API key | Qualify six-digit codes, destination coverage and fraud controls before exposing phone login. |
+| `HOSTED_AUTH_SMS_BLOCKED_CALLING_CODES` | Optional comma-separated calling codes with a leading plus | Mirror only fully blocked calling codes. Leave shared calling codes to Verify Geo Permissions. Invalid syntax pauses SMS sends. |
 
 All secret provisioning occurs through the reviewed hosted configuration path.
 Use the same stable values across compatible builds in one environment. The
@@ -152,19 +153,27 @@ runtime requirement. Keep Verify fraud protection enabled and
 qualify the intended destination countries before activation. See the
 [restricted-key permissions](https://www.twilio.com/docs/iam/api-keys/restricted-api-keys).
 
-All phone verification entry points share two database-backed send limits: 12
-attempts per minute and 60 per 24-hour window. Browser and native sign-in
-each reserve up to 6 per minute and 30 per 24 hours before the shared limits.
+All phone verification entry points share a rolling limit of 12 attempts per
+minute and USD 10 in reservations per 24 hours. Browser and native sign-in
+each use at most six per minute and USD 5 per 24 hours within those limits.
 The route selects the channel. Authenticated phone changes use the shared
-limits directly. Each window starts with its first reservation. An unconfigured
-provider consumes no SMS send capacity. A denied send preserves the pending
-code. Provider errors after admission consume the reservation.
-Email delivery and checks of existing codes use their
-own admission controls. These are attempt limits, and SMS prices vary by
-destination. Before enabling SMS, configure Verify Geo Permissions for the
-intended markets, enable Fraud Guard on the service and select fraud monitoring
-for allowed destinations. Review the Verify Safe List for exceptions. Send requests
-omit the per-attempt risk override so the service applies its destination policy.
+limits directly. Each send reserves USD 0.50 for a standard +1 numbering-plan
+destination or USD 2 elsewhere. These conservative estimates cover expected
+segment and approval fees. Actual rates, message length, carrier charges and
+other account usage can change the final invoice. Review allowances against
+current pricing before expanding coverage.
+
+The database serializes reservations across replicas. A local rejection
+preserves the existing code and spends no reservation. Provider errors and
+timeouts keep their reservation. Email and code checks remain independent.
+Pause sends when migrating from the older fixed-window counters so no paid
+traffic straddles the change. Let prior sends age out before reopening.
+
+Before enabling SMS, configure Verify Geo Permissions and service Fraud Guard,
+check country overrides and review the Verify Safe List. Maintain any local
+calling-code exclusions alongside changes to the corresponding provider rules.
+Verify remains authoritative for shared codes. Send requests omit the
+per-attempt risk override so the service applies its destination policy.
 See [Verify Geo Permissions](https://static1.twilio.com/docs/verify/preventing-toll-fraud/verify-geo-permissions).
 
 The private SMS owner replaces the existing encrypted verification record under
