@@ -1,6 +1,7 @@
 ---
 title: 'Hosted-local latency benchmarks reject valid snapshot setup as an intervention or retry'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5754'
 ---
 
 ## Expected Behavior
